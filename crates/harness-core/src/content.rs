@@ -1,0 +1,153 @@
+use std::any::Any;
+use std::borrow::Cow;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+pub type Content = Vec<Box<dyn Block>>;
+
+#[typetag::serde(tag = "type")]
+pub trait Block: std::fmt::Debug + Send + Sync + 'static {
+    fn as_any(&self) -> &dyn Any;
+    fn clone_box(&self) -> Box<dyn Block>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Text {
+    pub text: String,
+}
+
+#[typetag::serde(name = "text")]
+impl Block for Text {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn Block> {
+        Box::new(self.clone())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Image {
+    pub media_type: String,
+    pub data: String,
+}
+
+#[typetag::serde(name = "image")]
+impl Block for Image {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn Block> {
+        Box::new(self.clone())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolUse {
+    pub id: String,
+    pub name: String,
+    pub input: serde_json::Value,
+}
+
+#[typetag::serde(name = "tool_use")]
+impl Block for ToolUse {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn Block> {
+        Box::new(self.clone())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub id: String,
+    pub content: Content,
+    pub is_error: bool,
+}
+
+#[typetag::serde(name = "tool_result")]
+impl Block for ToolResult {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn Block> {
+        Box::new(ToolResult {
+            id: self.id.clone(),
+            content: self.content.iter().map(|b| b.clone_box()).collect(),
+            is_error: self.is_error,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Role(Cow<'static, str>);
+
+impl Role {
+    pub const SYSTEM: Role = Role(Cow::Borrowed("system"));
+    pub const DEVELOPER: Role = Role(Cow::Borrowed("developer"));
+    pub const USER: Role = Role(Cow::Borrowed("user"));
+    pub const ASSISTANT: Role = Role(Cow::Borrowed("assistant"));
+    pub const TOOL: Role = Role(Cow::Borrowed("tool"));
+
+    pub fn custom(s: impl Into<Cow<'static, str>>) -> Role {
+        Role(s.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: Content,
+}
+
+impl Message {
+    pub fn user(text: impl Into<String>) -> Self {
+        Self { role: Role::USER, content: vec![Box::new(Text { text: text.into() })] }
+    }
+
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self { role: Role::ASSISTANT, content: vec![Box::new(Text { text: text.into() })] }
+    }
+
+    pub fn system(text: impl Into<String>) -> Self {
+        Self { role: Role::SYSTEM, content: vec![Box::new(Text { text: text.into() })] }
+    }
+
+    pub fn tool_results(results: Content) -> Self {
+        Self { role: Role::TOOL, content: results }
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for block in &self.content {
+            if let Some(t) = block.as_any().downcast_ref::<Text>() {
+                out.push_str(&t.text);
+            }
+        }
+        out
+    }
+
+    pub fn tool_uses(&self) -> Vec<&ToolUse> {
+        self.content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolUse>()).collect()
+    }
+}
+
+pub fn content_text(content: &[Box<dyn Block>]) -> String {
+    let mut out = String::new();
+    for block in content {
+        if let Some(t) = block.as_any().downcast_ref::<Text>() {
+            out.push_str(&t.text);
+        }
+    }
+    out
+}
+
+pub fn content_tool_uses(content: &[Box<dyn Block>]) -> Vec<&ToolUse> {
+    content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolUse>()).collect()
+}

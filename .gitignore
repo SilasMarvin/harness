@@ -1,0 +1,30 @@
+# Build artifacts
+/target
+**/target
+Cargo.lock.bak
+
+# Local config / state
+.env
+.env.*
+!.env.example
+*.local
+
+# Editor / IDE
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs / runtime output
+*.log
+log.txt
+
+# Secrets — never commit API keys even though they're env-only today
+*.pem
+*.key
+secrets/

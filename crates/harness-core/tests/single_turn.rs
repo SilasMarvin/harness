@@ -1,0 +1,51 @@
+//! Acceptance tests for the Chat turn lifecycle (spec §12.1).
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::ScriptStep;
+use common::ScriptedProvider;
+use harness_core::Agent;
+use harness_core::Chat;
+use harness_core::Harness;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_turn_no_tools() {
+    let provider = ScriptedProvider::new(vec![ScriptStep::deltas("hello world")]);
+
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider, Arc::new(Chat));
+    let handle = harness.spawn(agent, "hi").await.unwrap();
+    let msg = handle.join().await.unwrap();
+
+    let texts: Vec<String> = msg
+        .content
+        .iter()
+        .filter_map(|b| b.as_any().downcast_ref::<harness_core::Text>())
+        .map(|t| t.text.clone())
+        .collect();
+    assert_eq!(texts, vec!["hello world".to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_emits_expected_event_sequence() {
+    let provider = ScriptedProvider::new(vec![ScriptStep::deltas("ok")]);
+
+    let harness = Harness::builder().build();
+    let rx = harness.subscribe();
+
+    let agent = Agent::new(provider, Arc::new(Chat));
+    let handle = harness.spawn(agent, "go").await.unwrap();
+
+    let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let kinds: Vec<&str> = events.iter().map(|e| common::event_kind(&**e)).collect();
+    let _ = handle.join().await.unwrap();
+
+    for needed in
+        ["agent_spawned", "turn_started", "message_appended", "turn_completed", "agent_finished"]
+    {
+        assert!(kinds.contains(&needed), "missing {needed} in {kinds:?}");
+    }
+}

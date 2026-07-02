@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+#MISE description="Run cargo test for the harness workspace"
+set -euo pipefail
+
+REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+cd "${REPO_ROOT}"
+
+echo "==> cargo test --workspace --all-targets" >&2
+cargo test --workspace --all-targets
+
+echo "==> all tests passed" >&2

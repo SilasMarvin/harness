@@ -1,0 +1,12 @@
+experimental_monorepo_root = true
+
+[monorepo]
+config_roots = ["crates/*"]
+
+[tools]
+rust = "stable"
+
+[settings]
+experimental = true
+[settings.task]
+monorepo_depth = 5

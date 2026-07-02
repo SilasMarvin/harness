@@ -1,0 +1,34 @@
+[package]
+name = "harness-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Primitives + runtime + reference policies for the harness agent library."
+
+[features]
+default = ["schema-validation"]
+schema-validation = ["dep:jsonschema"]
+
+[dependencies]
+tokio        = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util   = { workspace = true }
+futures      = { workspace = true }
+async-trait  = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+typetag      = { workspace = true }
+thiserror    = { workspace = true }
+uuid         = { workspace = true }
+tracing      = { workspace = true }
+parking_lot  = { workspace = true }
+jsonschema   = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio        = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+futures      = { workspace = true }
+async-stream = "0.3"
+async-trait  = { workspace = true }
+serde_json   = { workspace = true }
+middleware   = { path = "../middleware" }
