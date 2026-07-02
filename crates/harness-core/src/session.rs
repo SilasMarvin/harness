@@ -23,7 +23,6 @@ use crate::event::TurnStarted;
 use crate::mailbox::Signal;
 use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
-use crate::middleware::Next;
 use crate::middleware::Outcome;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolInvoke;
@@ -120,7 +119,7 @@ impl Session {
         let turn = self.cx.turn();
         self.cx.emit(TurnStarted { agent: self.cx.agent_id(), turn });
 
-        let chain = chained::<ModelCall>(
+        let chain = crate::middleware::chained::<ModelCall>(
             self.cx.inner.rt.model_mw.clone(),
             self.agent_model_mw.clone(),
             self.cx.inner.rt.model_terminal.clone(),
@@ -195,7 +194,7 @@ impl Session {
                 continue;
             }
 
-            let chain = chained::<ToolCall>(
+            let chain = crate::middleware::chained::<ToolCall>(
                 self.cx.inner.rt.tool_mw.clone(),
                 self.agent_tool_mw.clone(),
                 self.cx.inner.rt.tool_terminal.clone(),
@@ -286,17 +285,6 @@ impl Session {
             None => None,
         }
     }
-}
-
-fn chained<Op: crate::middleware::Operation>(
-    outer: Arc<[Arc<dyn Middleware<Op>>]>,
-    inner: Arc<[Arc<dyn Middleware<Op>>]>,
-    terminal: Arc<dyn crate::middleware::Terminal<Op>>,
-) -> Next<Op> {
-    let mut v: Vec<Arc<dyn Middleware<Op>>> = Vec::with_capacity(outer.len() + inner.len());
-    v.extend(outer.iter().cloned());
-    v.extend(inner.iter().cloned());
-    Next::new(v.into(), terminal)
 }
 
 pub(crate) async fn run_provider_stream(

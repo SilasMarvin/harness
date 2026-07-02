@@ -8,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::Event;
 use crate::id::AgentId;
-use crate::middleware::Middleware;
 use crate::middleware::Spawn;
 use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
@@ -121,10 +120,13 @@ impl Cx {
             depth: self.depth() + 1,
             live_agents: self.inner.rt.live_agents.load(std::sync::atomic::Ordering::SeqCst),
         };
-        let chain: Arc<[Arc<dyn Middleware<Spawn>>]> = self.inner.rt.spawn_mw.clone();
-        let terminal: Arc<dyn crate::middleware::Terminal<Spawn>> =
-            self.inner.rt.spawn_terminal.clone();
-        let next = crate::middleware::Next::new(chain, terminal);
+        let runtime_mw = self.inner.rt.spawn_mw.clone();
+        let agent_mw = req.agent.spawn_mw.clone();
+        let next = crate::middleware::chained::<Spawn>(
+            runtime_mw,
+            agent_mw,
+            self.inner.rt.spawn_terminal.clone(),
+        );
         next.run(req, self.clone()).await
     }
 }

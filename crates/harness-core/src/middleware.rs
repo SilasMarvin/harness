@@ -103,6 +103,23 @@ impl<Op: Operation> Next<Op> {
     }
 }
 
+/// Build the standard outer-then-inner middleware chain. Runtime-level
+/// middleware wraps per-agent middleware. Either half may be a `Vec`
+/// (the shape used by `Agent`'s per-agent fields) or an `Arc<[...]>`
+/// (the shape used by `RuntimeShared`'s runtime-level fields).
+pub(crate) fn chained<Op: Operation>(
+    outer: impl Into<Arc<[Arc<dyn Middleware<Op>>]>>,
+    inner: impl Into<Arc<[Arc<dyn Middleware<Op>>]>>,
+    terminal: Arc<dyn Terminal<Op>>,
+) -> Next<Op> {
+    let outer: Arc<[Arc<dyn Middleware<Op>>]> = outer.into();
+    let inner: Arc<[Arc<dyn Middleware<Op>>]> = inner.into();
+    let mut v: Vec<Arc<dyn Middleware<Op>>> = Vec::with_capacity(outer.len() + inner.len());
+    v.extend(outer.iter().cloned());
+    v.extend(inner.iter().cloned());
+    Next::new(v.into(), terminal)
+}
+
 #[async_trait]
 pub trait Terminal<Op: Operation>: Send + Sync {
     async fn run(&self, input: Op::In, cx: Cx) -> Result<Op::Out>;

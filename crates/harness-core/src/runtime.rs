@@ -208,6 +208,13 @@ impl Harness {
         self.shared.broadcast.subscribe()
     }
 
+    /// Build a root `Cx` backed by this harness's runtime. Useful for
+    /// driving `Tool::call` from outside an agent — for example, a tool
+    /// that needs to spawn sub-agents via `cx.spawn(...)`.
+    pub fn root_cx(&self) -> Cx {
+        root_cx(self.shared.clone())
+    }
+
     /// Cancel all in-flight work and await the dispatch task to finish. Idempotent.
     pub async fn shutdown(&self) {
         self.shared.cancel_root.cancel();
@@ -365,6 +372,10 @@ impl Agent {
         self
     }
 
+    pub fn tools(&self) -> &[Arc<dyn crate::tool::Tool>] {
+        &self.tools
+    }
+
     pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
         self.spawn_mw.push(m);
         self
@@ -435,6 +446,9 @@ struct SpawnTerminal;
 #[async_trait]
 impl Terminal<Spawn> for SpawnTerminal {
     async fn run(&self, req: SpawnReq, cx: Cx) -> Result<AgentHandle> {
+        // `spawn_mw` is intentionally not threaded into the terminal — it
+        // already ran in the chain built by `Cx::spawn_with_history`. We pull
+        // only `model_mw` and `tool_mw` into extensions for the session to use.
         let Agent { provider, tools, spawn_mw: _, model_mw, tool_mw, policy, params } = req.agent;
 
         let shared: Arc<RuntimeShared> = cx
