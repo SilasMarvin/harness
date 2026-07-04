@@ -37,10 +37,7 @@ use serde_json::Value;
 use crate::streaming::assemble;
 use crate::wire::ContentBlock;
 use crate::wire::ImageSource;
-use crate::wire::Mode;
-use crate::wire::Named as NamedTool;
 use crate::wire::ToolChoice as WireToolChoice;
-use crate::wire::ToolKind;
 
 #[derive(Clone, Debug)]
 pub struct Anthropic {
@@ -233,12 +230,10 @@ fn block_to_wire(b: &dyn Block) -> ContentBlock {
 
 fn wire_tool_choice(c: &ToolChoice) -> WireToolChoice {
     match c {
-        ToolChoice::Auto => WireToolChoice::Mode(Mode::Auto),
-        ToolChoice::Required => WireToolChoice::Mode(Mode::Any),
-        ToolChoice::None => WireToolChoice::Mode(Mode::None),
-        ToolChoice::Named(name) => {
-            WireToolChoice::Named(NamedTool { kind: ToolKind::Tool, name: name.clone() })
-        }
+        ToolChoice::Auto => WireToolChoice::Auto,
+        ToolChoice::Required => WireToolChoice::Any,
+        ToolChoice::None => WireToolChoice::None,
+        ToolChoice::Named(name) => WireToolChoice::Tool { name: name.clone() },
     }
 }
 
@@ -257,6 +252,10 @@ impl Provider for Anthropic {
                 req_builder = req_builder.bearer_auth(&self.api_key);
             }
         }
+        let url_for_error = url.clone();
+        let body_for_error = serde_json::to_string(&wire)
+            .map(|s| if s.len() > 2000 { format!("{}…", &s[..2000]) } else { s })
+            .unwrap_or_else(|e| format!("<failed to serialize wire: {e}>"));
         let send_fut = req_builder.send();
         Box::pin(async_stream::stream! {
             let response = match send_fut.await {
@@ -268,7 +267,19 @@ impl Provider for Anthropic {
             };
             if !response.status().is_success() {
                 let status = response.status();
-                yield ProviderEvent::Error(format!("http {status} from messages endpoint"));
+                let body = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
+                let body_trimmed = body.trim();
+                let body_one_line = if body_trimmed.len() > 800 {
+                    format!("{}…", &body_trimmed[..800])
+                } else {
+                    body_trimmed.to_string()
+                };
+                yield ProviderEvent::Error(format!(
+                    "http {status} from {url_for_error}\n\nrequest body:\n{body_for_error}\n\nresponse body:\n{body_one_line}"
+                ));
                 return;
             }
             let parser = eventsource_stream::EventStream::new(response.bytes_stream());

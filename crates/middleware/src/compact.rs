@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::context::Cx;
 use harness_core::error::Result;
-use harness_core::middleware::Middleware;
+use harness_core::middleware::InLoopMiddleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::Next;
 use harness_core::middleware::Outcome;
@@ -23,7 +23,7 @@ impl Compact {
 }
 
 #[async_trait]
-impl Middleware<ModelCall> for Compact {
+impl InLoopMiddleware<ModelCall> for Compact {
     async fn handle(&self, mut req: Request, cx: Cx, next: Next<ModelCall>) -> Result<Outcome> {
         if req.messages.len() > self.max_messages {
             let drop_n = req.messages.len() - self.max_messages;

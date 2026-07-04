@@ -66,7 +66,7 @@ impl Tool for TaskTool {
                 ToolError::InvalidArguments { message: "prompt must be non-empty".into() }.into()
             );
         }
-        let handle = cx.spawn(self.agent.clone(), prompt).await?;
+        let handle = cx.spawn(self.agent.clone()).prompt(prompt).execute().await?;
         let message = handle.join().await?;
 
         let mut out: Content = Vec::new();
@@ -93,8 +93,9 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream::BoxStream;
     use harness_core::Chat;
+    use harness_core::Cx;
     use harness_core::Harness;
-    use harness_core::Middleware;
+    use harness_core::InLoopMiddleware;
     use harness_core::ModelCall;
     use harness_core::Next;
     use harness_core::Operation;
@@ -106,6 +107,7 @@ mod tests {
     use harness_core::Text;
     use harness_core::ToolUse;
     use harness_core::content::Content;
+    use harness_core::mailbox::Inbox;
     use harness_core::provider::Delta;
     use harness_core::provider::Provider;
     use harness_core::provider::ProviderEvent;
@@ -218,7 +220,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl Middleware<ModelCall> for RecordingMw {
+    impl InLoopMiddleware<ModelCall> for RecordingMw {
         async fn handle(
             &self,
             input: <ModelCall as Operation>::In,
@@ -238,7 +240,7 @@ mod tests {
         let parent_hits: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         struct ParentMw(Arc<Mutex<Vec<&'static str>>>);
         #[async_trait]
-        impl Middleware<ModelCall> for ParentMw {
+        impl InLoopMiddleware<ModelCall> for ParentMw {
             async fn handle(
                 &self,
                 input: Request,
@@ -276,7 +278,7 @@ mod tests {
         let harness =
             Harness::builder().layer_model(Arc::new(ParentMw(parent_hits.clone()))).build();
 
-        let _ = harness.spawn(parent, "go").await.unwrap().join().await.unwrap();
+        let _ = harness.spawn(parent).prompt("go").execute().await.unwrap().join().await.unwrap();
 
         // Parent harness middleware ran for parent's own model calls
         // AND for the sub-agent's model call (sub-agent inherits the
@@ -296,21 +298,20 @@ mod tests {
     }
 
     /// Records when its `handle` runs so we can assert per-agent
-    /// `Middleware<Spawn>` was actually invoked.
+    /// `BoundaryMiddleware<Spawn>` was actually invoked.
     struct RecordingSpawnMw {
         hits: Arc<Mutex<u32>>,
     }
 
     #[async_trait]
-    impl Middleware<Spawn> for RecordingSpawnMw {
+    impl harness_core::BoundaryMiddleware<Spawn> for RecordingSpawnMw {
         async fn handle(
             &self,
             input: SpawnReq,
-            cx: Cx,
-            next: Next<Spawn>,
+            next: harness_core::BoundaryNext<Spawn>,
         ) -> harness_core::Result<harness_core::AgentHandle> {
             *self.hits.lock().unwrap() += 1;
-            next.run(input, cx).await
+            next.run(input).await
         }
     }
 
@@ -334,7 +335,7 @@ mod tests {
             Agent::new(parent_provider, Arc::new(Chat)).params(Default::default()).tool(task);
 
         let harness = Harness::builder().build();
-        let _ = harness.spawn(parent, "go").await.unwrap().join().await.unwrap();
+        let _ = harness.spawn(parent).prompt("go").execute().await.unwrap().join().await.unwrap();
 
         assert_eq!(
             *sub_hits.lock().unwrap(),
@@ -357,7 +358,7 @@ mod tests {
         let agent = Agent::new(provider, Arc::new(Chat)).layer_spawn(budget);
 
         let harness = Harness::builder().build();
-        let result = harness.spawn(agent, "go").await;
+        let result = harness.spawn(agent).prompt("go").execute().await;
 
         let err = match result {
             Ok(_) => panic!("per-agent budget with max_depth=0 must reject the root spawn"),
@@ -378,10 +379,8 @@ mod tests {
         let tool = task_tool(agent);
 
         let harness = Harness::builder().build();
-        let out = tool
-            .call(json!({ "prompt": "do the thing" }), harness.root_cx())
-            .await
-            .expect("task call");
+        let cx = Cx::for_test(&harness, Inbox::new());
+        let out = tool.call(json!({ "prompt": "do the thing" }), cx).await.expect("task call");
         assert_eq!(text_of(out), "sub-agent reply");
         harness.shutdown().await;
     }
@@ -393,10 +392,9 @@ mod tests {
         let tool = task_tool(agent);
 
         let harness = Harness::builder().build();
-        let err = tool
-            .call(json!({ "prompt": "x" }), harness.root_cx())
-            .await
-            .expect_err("provider error must surface");
+        let cx = Cx::for_test(&harness, Inbox::new());
+        let err =
+            tool.call(json!({ "prompt": "x" }), cx).await.expect_err("provider error must surface");
         let msg = err.to_string();
         assert!(msg.contains("upstream 503"), "expected provider error message, got: {msg}",);
         harness.shutdown().await;
@@ -409,10 +407,8 @@ mod tests {
         let tool = task_tool(agent);
 
         let harness = Harness::builder().build();
-        let err = tool
-            .call(json!({}), harness.root_cx())
-            .await
-            .expect_err("missing prompt must be rejected");
+        let cx = Cx::for_test(&harness, Inbox::new());
+        let err = tool.call(json!({}), cx).await.expect_err("missing prompt must be rejected");
         let msg = err.to_string();
         assert!(
             msg.contains("missing field") || msg.contains("prompt"),
@@ -428,8 +424,9 @@ mod tests {
         let tool = task_tool(agent);
 
         let harness = Harness::builder().build();
+        let cx = Cx::for_test(&harness, Inbox::new());
         let err = tool
-            .call(json!({ "prompt": "   " }), harness.root_cx())
+            .call(json!({ "prompt": "   " }), cx)
             .await
             .expect_err("whitespace-only prompt must be rejected");
         assert!(err.to_string().contains("non-empty"));

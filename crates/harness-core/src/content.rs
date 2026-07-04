@@ -6,6 +6,13 @@ use serde::Serialize;
 
 pub type Content = Vec<Box<dyn Block>>;
 
+/// Deep-clone a `Content` by routing each `Block` through its
+/// `clone_box`. Avoids the orphan-impl problem of making
+/// `Box<dyn Block>` itself `Clone`.
+pub fn clone_content(content: &[Box<dyn Block>]) -> Vec<Box<dyn Block>> {
+    content.iter().map(|b| b.clone_box()).collect()
+}
+
 #[typetag::serde(tag = "type")]
 pub trait Block: std::fmt::Debug + Send + Sync + 'static {
     fn as_any(&self) -> &dyn Any;
@@ -67,17 +74,19 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+impl Clone for ToolResult {
+    fn clone(&self) -> Self {
+        Self { id: self.id.clone(), content: clone_content(&self.content), is_error: self.is_error }
+    }
+}
+
 #[typetag::serde(name = "tool_result")]
 impl Block for ToolResult {
     fn as_any(&self) -> &dyn Any {
         self
     }
     fn clone_box(&self) -> Box<dyn Block> {
-        Box::new(ToolResult {
-            id: self.id.clone(),
-            content: self.content.iter().map(|b| b.clone_box()).collect(),
-            is_error: self.is_error,
-        })
+        Box::new(self.clone())
     }
 }
 
@@ -104,6 +113,12 @@ impl Role {
 pub struct Message {
     pub role: Role,
     pub content: Content,
+}
+
+impl Clone for Message {
+    fn clone(&self) -> Self {
+        Self { role: self.role.clone(), content: clone_content(&self.content) }
+    }
 }
 
 impl Message {

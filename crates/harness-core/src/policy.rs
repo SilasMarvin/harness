@@ -58,3 +58,77 @@ impl Policy for Service {
         Ok(session.last_assistant().unwrap_or_else(|| Arc::new(Message::assistant(""))))
     }
 }
+
+/// Mailbox-driven policy for multi-agent conversations. Each
+/// iteration: drain any pending signals non-blocking (they
+/// become user messages in the history), call the model, dispatch
+/// any tool calls. The agent does NOT block waiting for a signal
+/// — it does work, and signals get folded into the conversation
+/// as they arrive. The loop exits when the model produces
+/// EndTurn, when [`exit_on_tool`] is dispatched (if set), or when
+/// an `Interrupt` signal is received.
+///
+/// Use [`exit_on_tool`] for 'the agent signals it's done by
+/// dispatching a specific tool' (e.g. `finish_review`). Leave
+/// `None` for an open-ended policy that runs until interrupted.
+pub struct Collaborative {
+    /// If set, the policy exits as soon as a tool call with this
+    /// name is dispatched.
+    pub exit_on_tool: Option<String>,
+}
+
+impl Collaborative {
+    pub fn new() -> Self {
+        Self { exit_on_tool: None }
+    }
+
+    pub fn exit_on_tool(mut self, name: impl Into<String>) -> Self {
+        self.exit_on_tool = Some(name.into());
+        self
+    }
+}
+
+impl Default for Collaborative {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Policy for Collaborative {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        loop {
+            // Drain pending signals. `Deliver` becomes a user
+            // message in history; `Interrupt` exits the loop. Tools
+            // that want to block on the next inbound `Deliver` do
+            // so themselves via `cx.inbox().wait_for(...)` and let
+            // the `Deliver` stay in the inbox for the next drain.
+            while let Some(signal) = session.try_signal() {
+                match signal {
+                    Signal::Deliver(d) => {
+                        session
+                            .push(Message { role: crate::content::Role::USER, content: d.content });
+                    }
+                    Signal::Interrupt => break,
+                }
+            }
+
+            let outcome = session.call(session.build_request().force_tool_call()).await?;
+
+            match outcome.stop {
+                crate::provider::StopReason::EndTurn => break,
+                crate::provider::StopReason::ToolUse => {
+                    let completed = self
+                        .exit_on_tool
+                        .as_deref()
+                        .is_some_and(|name| outcome.tool_uses.iter().any(|tu| tu.name == name));
+                    session.dispatch(outcome.tool_uses).await?;
+                    if completed {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(session.last_assistant().unwrap_or_else(|| Arc::new(Message::assistant(""))))
+    }
+}

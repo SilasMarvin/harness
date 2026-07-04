@@ -96,6 +96,16 @@ pub struct Request {
     pub params: ModelParams,
 }
 
+impl Request {
+    /// Force the model to call at least one tool on this turn.
+    /// Maps to the provider's `tool_choice: any` (Anthropic) /
+    /// `tool_choice: required` (OpenAI) at the wire layer.
+    pub fn force_tool_call(mut self) -> Self {
+        self.params.tool_choice = Some(ToolChoice::Required);
+        self
+    }
+}
+
 pub trait Provider: Send + Sync {
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent>;
 

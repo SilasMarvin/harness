@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
     let agent =
         Agent::new(provider, Arc::new(Chat)).layer_model(budget.clone()).layer_spawn(budget);
 
-    let handle = harness.spawn(agent, &prompt).await?;
+    let handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
 
     for block in &message.content {

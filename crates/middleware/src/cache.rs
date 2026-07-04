@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use harness_core::content::Message;
 use harness_core::context::Cx;
 use harness_core::error::Result;
-use harness_core::middleware::Middleware;
+use harness_core::middleware::InLoopMiddleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::Next;
 use harness_core::middleware::Outcome;
@@ -54,7 +54,7 @@ impl Cache {
 }
 
 #[async_trait]
-impl Middleware<ModelCall> for Cache {
+impl InLoopMiddleware<ModelCall> for Cache {
     async fn handle(&self, req: Request, cx: Cx, next: Next<ModelCall>) -> Result<Outcome> {
         let k = Self::hash(&req);
         if let Some(cached) = self.inner.read().get(&k) {

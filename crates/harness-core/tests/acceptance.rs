@@ -17,7 +17,7 @@ use harness_core::Harness;
 use harness_core::Record;
 use harness_core::Service;
 use harness_core::journal::project;
-use harness_core::middleware::Middleware;
+use harness_core::middleware::InLoopMiddleware;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -29,7 +29,7 @@ async fn tool_round_trip() {
     let harness = Harness::builder().build();
     let mut agent = Agent::new(provider, Arc::new(Chat));
     agent = agent.tool(Arc::new(EchoTool));
-    let handle = harness.spawn(agent, "use echo").await.unwrap();
+    let handle = harness.spawn(agent).prompt("use echo").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let text: String = msg
         .content
@@ -55,7 +55,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message() {
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(EchoTool));
     let rx = harness.subscribe();
-    let handle = harness.spawn(agent, "do both").await.unwrap();
+    let handle = harness.spawn(agent).prompt("do both").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
         msg.content
@@ -101,7 +101,7 @@ async fn tool_panic_isolated() {
     ]);
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(PanicTool));
-    let handle = harness.spawn(agent, "explode").await.unwrap();
+    let handle = harness.spawn(agent).prompt("explode").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let text: String = msg
         .content
@@ -140,7 +140,7 @@ async fn tool_error_surfaces_as_is_error_result() {
     ]);
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(ErrTool));
-    let handle = harness.spawn(agent, "go").await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
         msg.content
@@ -160,7 +160,7 @@ async fn schema_validation_rejects_bad_input() {
     ]);
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(EchoTool));
-    let handle = harness.spawn(agent, "go").await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
         msg.content
@@ -196,7 +196,7 @@ async fn parallel_tool_calls_run_concurrently() {
     let agent = Agent::new(provider, Arc::new(Chat))
         .tool(Arc::new(SlowTool { delay: Duration::from_millis(150) }));
     let start = std::time::Instant::now();
-    let handle = harness.spawn(agent, "go").await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let elapsed = start.elapsed();
     let text: String = msg
@@ -219,7 +219,7 @@ async fn message_appended_fold_reconstructs_history() {
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness.spawn(agent, "hi").await.unwrap();
+    let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let _ = handle.join().await.unwrap();
 
     let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
@@ -244,20 +244,21 @@ async fn message_appended_fold_reconstructs_history() {
 #[tokio::test(flavor = "multi_thread")]
 async fn budget_max_turns() {
     use async_trait::async_trait;
+    use harness_core::middleware::BoundaryMiddleware;
+    use harness_core::middleware::BoundaryNext;
     use harness_core::middleware::Next;
     use harness_core::middleware::Operation;
     use harness_core::middleware::Spawn;
 
     struct PassthroughSpawn;
     #[async_trait]
-    impl Middleware<Spawn> for PassthroughSpawn {
+    impl BoundaryMiddleware<Spawn> for PassthroughSpawn {
         async fn handle(
             &self,
             req: harness_core::middleware::SpawnReq,
-            cx: Cx,
-            next: Next<Spawn>,
+            next: BoundaryNext<Spawn>,
         ) -> harness_core::Result<harness_core::runtime::AgentHandle> {
-            next.run(req, cx).await
+            next.run(req).await
         }
     }
 
@@ -268,7 +269,7 @@ async fn budget_max_turns() {
         type Out = harness_core::middleware::Outcome;
     }
     #[async_trait]
-    impl Middleware<harness_core::middleware::ModelCall> for TurnLimit {
+    impl InLoopMiddleware<harness_core::middleware::ModelCall> for TurnLimit {
         async fn handle(
             &self,
             req: harness_core::provider::Request,
@@ -301,10 +302,10 @@ async fn budget_max_turns() {
         .build();
     // Layer the turn-limiting ModelCall middleware directly onto the agent
     // alongside a pass-through spawn middleware. No factory, no special API.
-    let model: Arc<dyn Middleware<harness_core::middleware::ModelCall>> = Arc::new(TurnLimit);
-    let spawn: Arc<dyn Middleware<Spawn>> = Arc::new(PassthroughSpawn);
+    let model: Arc<dyn InLoopMiddleware<harness_core::middleware::ModelCall>> = Arc::new(TurnLimit);
+    let spawn: Arc<dyn BoundaryMiddleware<Spawn>> = Arc::new(PassthroughSpawn);
     let agent = Agent::new(provider, Arc::new(Chat)).layer_model(model).layer_spawn(spawn);
-    let handle = harness.spawn(agent, "go").await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
     assert!(result.is_err(), "expected budget error");
 }
@@ -338,7 +339,7 @@ async fn cancel_mid_tool() {
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(Chat))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(5) }));
-    let handle = harness.spawn(agent, "go").await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.cancel();
     let joined = tokio::time::timeout(Duration::from_secs(2), handle.join()).await;
     let result = match joined {
@@ -359,7 +360,7 @@ async fn service_ends_when_inbox_closes() {
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(Service));
-    let handle = harness.spawn(agent, "").await.unwrap();
+    let handle = harness.spawn(agent).prompt("").execute().await.unwrap();
     drop(handle);
     let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
     let saw_finished = events
@@ -376,8 +377,8 @@ async fn service_two_agents_exchange_messages() {
     let rx = harness.subscribe();
     let a_agent = Agent::new(a_provider, Arc::new(Service));
     let b_agent = Agent::new(b_provider, Arc::new(Service));
-    let a_handle = harness.spawn(a_agent, "").await.unwrap();
-    let b_handle = harness.spawn(b_agent, "").await.unwrap();
+    let a_handle = harness.spawn(a_agent).prompt("").execute().await.unwrap();
+    let b_handle = harness.spawn(b_agent).prompt("").execute().await.unwrap();
     let a_id = a_handle.id;
     let b_id = b_handle.id;
     let a_addr = a_handle.address();
@@ -464,7 +465,7 @@ async fn harness_resume_replays_journal_into_history() {
     // Subscribe BEFORE spawning so we don't miss the AgentSpawned event.
     let rx = harness.subscribe();
     let agent1 = Agent::new(provider1, Arc::new(Chat)).tool(Arc::new(EchoTool));
-    let handle1 = harness.spawn(agent1, "go").await.unwrap();
+    let handle1 = harness.spawn(agent1).prompt("go").execute().await.unwrap();
     let _ = handle1.join().await.unwrap();
 
     // Drain until AgentFinished so the bus has flushed every event this
@@ -472,11 +473,19 @@ async fn harness_resume_replays_journal_into_history() {
     // resumed agent will read from the journal). Then find the AgentSpawned
     // event among the drained events.
     let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
-    let child_id = events
+    let spawned = events
         .iter()
         .find_map(|e| e.as_any().downcast_ref::<harness_core::event::AgentSpawned>())
-        .expect("no AgentSpawned observed")
-        .agent;
+        .expect("no AgentSpawned observed");
+    // Root spawns have no parent — `AgentSpawned.parent` must be
+    // `None`, not a fabricated ID. This locks in the `Option<AgentId>`
+    // change to `SpawnReq.parent` and the `Harness::spawn` plumbing.
+    assert!(
+        spawned.parent.is_none(),
+        "root harness spawn must produce AgentSpawned with parent=None, got {:?}",
+        spawned.parent,
+    );
+    let child_id = spawned.agent;
 
     // Second run: resume a fresh agent from the same id, with no provider
     // calls needed — the seeded history should be the projected messages.
@@ -520,7 +529,7 @@ async fn budget_max_turns_inclusive() {
     let budget = Arc::new(Budget::new(Limits { max_turns: 1, ..Limits::default() }));
     let agent =
         Agent::new(provider, Arc::new(Chat)).layer_model(budget.clone()).layer_spawn(budget);
-    let handle = harness.spawn(agent, "go").await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
     assert!(result.is_ok(), "first turn with max_turns=1 must succeed, got: {:?}", result.err());
 }

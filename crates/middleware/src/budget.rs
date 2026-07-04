@@ -1,13 +1,14 @@
-//! Token and turn budget middleware. Two pieces installed side-by-side so
-//! the same `Arc<Budget>` instance is shared between the `ModelCall` and
-//! `Spawn` chains:
+//! Token and turn budget middleware. Three pieces installed side-by-side so
+//! the same `Arc<Budget>` instance is shared between the `ModelCall` (in-loop),
+//! `Spawn` (boundary), and `ToolCall` (in-loop) chains:
 //!
 //! ```ignore
 //! use middleware::budget::Budget;
 //! let budget = Arc::new(Budget::new(limits));
 //! harness_core::Agent::new(provider, policy)
 //!     .layer_model(budget.clone())
-//!     .layer_spawn(budget);
+//!     .layer_spawn(budget.clone())
+//!     .layer_tool(budget);
 //! ```
 //!
 //! No default installation: opt in like any other middleware.
@@ -20,7 +21,9 @@ use harness_core::config::Limits;
 use harness_core::context::Cx;
 use harness_core::error::Error;
 use harness_core::error::Result;
-use harness_core::middleware::Middleware;
+use harness_core::middleware::BoundaryMiddleware;
+use harness_core::middleware::BoundaryNext;
+use harness_core::middleware::InLoopMiddleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::Next;
 use harness_core::middleware::Outcome;
@@ -42,20 +45,20 @@ impl Budget {
 }
 
 #[async_trait]
-impl Middleware<Spawn> for Budget {
-    async fn handle(&self, req: SpawnReq, cx: Cx, next: Next<Spawn>) -> Result<AgentHandle> {
+impl BoundaryMiddleware<Spawn> for Budget {
+    async fn handle(&self, req: SpawnReq, next: BoundaryNext<Spawn>) -> Result<AgentHandle> {
         if req.depth > self.limits.max_depth {
             return Err(Error::BudgetExceeded("depth".into()));
         }
         if req.live_agents >= self.limits.max_live {
             return Err(Error::BudgetExceeded("live".into()));
         }
-        next.run(req, cx).await
+        next.run(req).await
     }
 }
 
 #[async_trait]
-impl Middleware<ModelCall> for Budget {
+impl InLoopMiddleware<ModelCall> for Budget {
     async fn handle(
         &self,
         req: harness_core::provider::Request,
@@ -82,10 +85,10 @@ impl Middleware<ModelCall> for Budget {
     }
 }
 
-// No-op `Middleware<ToolCall>` so callers can `.layer_tool(Arc::new(Budget::new(...)))`
+// No-op `InLoopMiddleware<ToolCall>` so callers can `.layer_tool(Arc::new(Budget::new(...)))`
 // without a type mismatch.
 #[async_trait]
-impl Middleware<ToolCall> for Budget {
+impl InLoopMiddleware<ToolCall> for Budget {
     async fn handle(
         &self,
         req: ToolInvoke,

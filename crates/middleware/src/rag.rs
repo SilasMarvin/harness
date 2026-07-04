@@ -8,7 +8,7 @@ use harness_core::content::Role;
 use harness_core::content::Text;
 use harness_core::context::Cx;
 use harness_core::error::Result;
-use harness_core::middleware::Middleware;
+use harness_core::middleware::InLoopMiddleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::Next;
 use harness_core::middleware::Outcome;
@@ -31,7 +31,7 @@ impl Rag {
 }
 
 #[async_trait]
-impl Middleware<ModelCall> for Rag {
+impl InLoopMiddleware<ModelCall> for Rag {
     async fn handle(&self, mut req: Request, cx: Cx, next: Next<ModelCall>) -> Result<Outcome> {
         let last_user = req
             .messages

@@ -8,9 +8,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::Event;
 use crate::id::AgentId;
-use crate::middleware::Spawn;
+use crate::mailbox::Inbox;
+use crate::mailbox::InboxListener;
 use crate::runtime::Agent;
-use crate::runtime::AgentHandle;
 use crate::runtime::RuntimeShared;
 
 #[derive(Clone)]
@@ -26,9 +26,11 @@ pub(crate) struct CxInner {
     pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
     pub(crate) turn: Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) inbox: Inbox,
 }
 
 impl Cx {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         agent_id: AgentId,
         depth: usize,
@@ -37,8 +39,20 @@ impl Cx {
         extensions: Extensions,
         rt: Arc<RuntimeShared>,
         turn: Arc<std::sync::atomic::AtomicU32>,
+        inbox: Inbox,
     ) -> Self {
-        Self { inner: Arc::new(CxInner { agent_id, depth, cancel, events, extensions, rt, turn }) }
+        Self {
+            inner: Arc::new(CxInner {
+                agent_id,
+                depth,
+                cancel,
+                events,
+                extensions,
+                rt,
+                turn,
+                inbox,
+            }),
+        }
     }
 
     /// Build a `Cx` for a child agent: inherits the runtime's extensions, merges the
@@ -51,6 +65,7 @@ impl Cx {
         cancel: CancellationToken,
         runtime: Arc<RuntimeShared>,
         extras: Extensions,
+        inbox: Inbox,
     ) -> Self {
         let mut ext = runtime.extensions.inherited();
         for (k, v) in extras.map.iter() {
@@ -60,7 +75,7 @@ impl Cx {
         // must not be clobbered by caller-supplied overrides.
         ext.insert(runtime.clone());
         let turn = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        Self::new(agent_id, depth, cancel, runtime.events.clone(), ext, runtime, turn)
+        Self::new(agent_id, depth, cancel, runtime.events.clone(), ext, runtime, turn, inbox)
     }
 
     pub fn agent_id(&self) -> AgentId {
@@ -83,6 +98,13 @@ impl Cx {
         self.inner.cancel.cancel();
     }
 
+    /// Get a cloneable, read-only handle to the inbox. Tools can use
+    /// this to peek at what's queued or wait for new arrivals.
+    /// Every Cx has an inbox (the root Cx's is closed at creation).
+    pub fn inbox(&self) -> InboxListener {
+        self.inner.inbox.listener()
+    }
+
     pub fn emit<E: Event>(&self, event: E) {
         let _ = self.inner.events.send(Arc::new(event));
     }
@@ -95,39 +117,35 @@ impl Cx {
         &self.inner.extensions
     }
 
-    pub async fn spawn(
-        &self,
-        agent: Agent,
-        input: impl Into<String>,
-    ) -> crate::error::Result<AgentHandle> {
-        let prompt = input.into();
-        let seed = vec![Arc::new(crate::content::Message::user(prompt))];
-        self.spawn_with_history(agent, seed).await
+    /// Begin spawning a sub-agent. Returns a builder that must be
+    /// configured with at least `.prompt(...)` or `.history(...)`
+    /// before `.execute()`. The spawned agent has this `Cx`'s
+    /// agent as its `parent`.
+    pub fn spawn(&self, agent: Agent) -> crate::spawn::Spawn<'_, Self> {
+        crate::spawn::Spawn::new(self, agent)
     }
 
-    /// Spawn an agent with an explicit message history. Useful for callers
-    /// that want to inject system/developer messages before the user prompt.
-    pub async fn spawn_with_history(
-        &self,
-        agent: Agent,
-        seed: Vec<Arc<crate::content::Message>>,
-    ) -> crate::error::Result<AgentHandle> {
-        let req = crate::middleware::SpawnReq {
-            agent,
-            seed,
-            labels: Default::default(),
-            parent: self.agent_id(),
-            depth: self.depth() + 1,
-            live_agents: self.inner.rt.live_agents.load(std::sync::atomic::Ordering::SeqCst),
-        };
-        let runtime_mw = self.inner.rt.spawn_mw.clone();
-        let agent_mw = req.agent.spawn_mw.clone();
-        let next = crate::middleware::chained::<Spawn>(
-            runtime_mw,
-            agent_mw,
-            self.inner.rt.spawn_terminal.clone(),
-        );
-        next.run(req, self.clone()).await
+    /// Build a `Cx` for testing a `Tool` outside an agent. The
+    /// returned `Cx` belongs to a "test agent" that never runs —
+    /// it has a real `AgentId`, a real open inbox, a real cancel
+    /// token, and the runtime's extensions, but no session or
+    /// policy. Use this in tests that need to call
+    /// `Tool::call(input, cx)` without going through an agent.
+    ///
+    /// Sub-agents spawned from this `Cx` will have the test
+    /// agent's `AgentId` as their `parent`. The test agent itself
+    /// does not appear in the event log unless a tool emits events
+    /// on its behalf.
+    pub fn for_test(harness: &crate::runtime::Harness, inbox: Inbox) -> Self {
+        let shared = harness.shared.clone();
+        Self::child(
+            AgentId::alloc(),
+            0,
+            shared.cancel_root.clone(),
+            shared,
+            crate::context::Extensions::new(),
+            inbox,
+        )
     }
 }
 
@@ -152,11 +170,6 @@ impl Extensions {
 
     pub fn inherited(&self) -> Extensions {
         Extensions { map: self.map.clone() }
-    }
-
-    pub fn with<T: Send + Sync + 'static>(mut self, value: T) -> Self {
-        self.insert(value);
-        self
     }
 }
 

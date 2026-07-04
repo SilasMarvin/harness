@@ -56,7 +56,7 @@ async fn main() -> Result<()> {
 
     let harness = Harness::builder().observer(print_observer("")).build();
 
-    let handle = harness.spawn(agent, &prompt).await?;
+    let handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
 
     for block in &message.content {

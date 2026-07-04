@@ -38,34 +38,16 @@ pub struct Tool {
     pub input_schema: Value,
 }
 
-/// `tool_choice` accepts a bare string (`"auto"`, `"any"`, `"none"`) or the object
+/// `tool_choice` is an object with a `type` discriminator:
+/// `{"type": "auto"}`, `{"type": "any"}`, `{"type": "none"}`, or
 /// `{"type": "tool", "name": "..."}`.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolChoice {
-    Mode(Mode),
-    Named(Named),
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
     Auto,
     Any,
     None,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Named {
-    #[serde(rename = "type")]
-    pub kind: ToolKind,
-    pub name: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolKind {
-    Tool,
+    Tool { name: String },
 }
 
 /// A block within a user/assistant message (and recursively inside `tool_result.content`).

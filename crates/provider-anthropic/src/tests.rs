@@ -29,10 +29,7 @@ use crate::streaming::assemble;
 use crate::wire::ContentBlock;
 use crate::wire::ContentDelta;
 use crate::wire::ImageSource;
-use crate::wire::Mode;
-use crate::wire::Named as NamedTool;
 use crate::wire::StreamEvent;
-use crate::wire::ToolKind;
 use crate::wire::{self};
 
 fn provider() -> Arc<Anthropic> {
@@ -117,16 +114,13 @@ fn request_tool_choice_serializes_both_forms() {
         tools: vec![],
         temperature: None,
         stream: true,
-        tool_choice: Some(wire::ToolChoice::Mode(Mode::Any)),
+        tool_choice: Some(wire::ToolChoice::Any),
     };
     let v = serde_json::to_value(&req).unwrap();
-    assert_eq!(v["tool_choice"], "any");
+    assert_eq!(v["tool_choice"]["type"], "any");
 
     let req = wire::Request {
-        tool_choice: Some(wire::ToolChoice::Named(NamedTool {
-            kind: ToolKind::Tool,
-            name: "search".into(),
-        })),
+        tool_choice: Some(wire::ToolChoice::Tool { name: "search".into() }),
         ..req
     };
     let v = serde_json::to_value(&req).unwrap();
@@ -333,7 +327,7 @@ fn tool_choice_required_serializes_as_any() {
     };
     let wire = p.build_wire(&req);
     let v = serde_json::to_value(&wire).unwrap();
-    assert_eq!(v["tool_choice"], "any");
+    assert_eq!(v["tool_choice"]["type"], "any");
     assert_eq!(v["tools"][0]["name"], "search");
 }
 

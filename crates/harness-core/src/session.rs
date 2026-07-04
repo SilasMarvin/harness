@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::StreamExt;
-use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -20,8 +19,9 @@ use crate::event::ToolCallCompleted;
 use crate::event::ToolCallRequested;
 use crate::event::TurnCompleted;
 use crate::event::TurnStarted;
+use crate::mailbox::Inbox;
 use crate::mailbox::Signal;
-use crate::middleware::Middleware;
+use crate::middleware::InLoopMiddleware;
 use crate::middleware::ModelCall;
 use crate::middleware::Outcome;
 use crate::middleware::ToolCall;
@@ -37,10 +37,10 @@ use crate::tool::ToolSet;
 pub struct Session {
     pub(crate) cx: Cx,
     pub(crate) tools: Arc<ToolSet>,
-    pub(crate) agent_model_mw: Arc<[Arc<dyn Middleware<ModelCall>>]>,
-    pub(crate) agent_tool_mw: Arc<[Arc<dyn Middleware<ToolCall>>]>,
+    pub(crate) agent_model_mw: Arc<[Arc<dyn InLoopMiddleware<ModelCall>>]>,
+    pub(crate) agent_tool_mw: Arc<[Arc<dyn InLoopMiddleware<ToolCall>>]>,
     pub(crate) history: Vec<Arc<Message>>,
-    pub(crate) inbox_rx: Option<mpsc::Receiver<Signal>>,
+    pub(crate) inbox: Option<Inbox>,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
     pub(crate) config: Arc<RuntimeConfig>,
 }
@@ -57,10 +57,10 @@ impl Session {
         cx: Cx,
         _provider: Arc<dyn Provider>,
         tools: Arc<ToolSet>,
-        agent_model_mw: Arc<[Arc<dyn Middleware<ModelCall>>]>,
-        agent_tool_mw: Arc<[Arc<dyn Middleware<ToolCall>>]>,
+        agent_model_mw: Arc<[Arc<dyn InLoopMiddleware<ModelCall>>]>,
+        agent_tool_mw: Arc<[Arc<dyn InLoopMiddleware<ToolCall>>]>,
         history: Vec<Arc<Message>>,
-        inbox_rx: mpsc::Receiver<Signal>,
+        inbox: Inbox,
         snapshot_tx: watch::Sender<HistorySnapshot>,
         config: Arc<RuntimeConfig>,
     ) -> Self {
@@ -74,7 +74,7 @@ impl Session {
             agent_model_mw,
             agent_tool_mw,
             history,
-            inbox_rx: Some(inbox_rx),
+            inbox: Some(inbox),
             snapshot_tx,
             config,
         }
@@ -119,7 +119,7 @@ impl Session {
         let turn = self.cx.turn();
         self.cx.emit(TurnStarted { agent: self.cx.agent_id(), turn });
 
-        let chain = crate::middleware::chained::<ModelCall>(
+        let chain = crate::middleware::in_loop::chained::<ModelCall>(
             self.cx.inner.rt.model_mw.clone(),
             self.agent_model_mw.clone(),
             self.cx.inner.rt.model_terminal.clone(),
@@ -194,7 +194,7 @@ impl Session {
                 continue;
             }
 
-            let chain = crate::middleware::chained::<ToolCall>(
+            let chain = crate::middleware::in_loop::chained::<ToolCall>(
                 self.cx.inner.rt.tool_mw.clone(),
                 self.agent_tool_mw.clone(),
                 self.cx.inner.rt.tool_terminal.clone(),
@@ -273,15 +273,15 @@ impl Session {
     }
 
     pub async fn next_signal(&mut self) -> Option<Signal> {
-        match self.inbox_rx.as_mut() {
-            Some(rx) => rx.recv().await,
+        match self.inbox.as_ref() {
+            Some(i) => i.recv().await,
             None => None,
         }
     }
 
     pub fn try_signal(&mut self) -> Option<Signal> {
-        match self.inbox_rx.as_mut() {
-            Some(rx) => rx.try_recv().ok(),
+        match self.inbox.as_ref() {
+            Some(i) => i.try_recv(),
             None => None,
         }
     }
