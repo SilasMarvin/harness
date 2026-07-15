@@ -28,3 +28,7 @@ log.txt
 *.pem
 *.key
 secrets/
+
+# Local build-orchestration state (problem contracts, phased plans,
+# worker reports). Ephemeral working state — not part of the project.
+.pi/
