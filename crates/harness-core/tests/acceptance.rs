@@ -13,9 +13,13 @@ use common::SlowTool;
 use harness_core::Agent;
 use harness_core::Chat;
 use harness_core::Cx;
+use harness_core::Delivery;
 use harness_core::Harness;
+use harness_core::Interactive;
 use harness_core::Record;
 use harness_core::Service;
+use harness_core::Signal;
+use harness_core::Text;
 use harness_core::journal::project;
 use harness_core::middleware::InLoopMiddleware;
 use serde_json::json;
@@ -537,3 +541,175 @@ async fn budget_max_turns_inclusive() {
 // Unit-level test for `ObserverQueue` directly: verify drop-oldest and Lagged
 // marker behaviour. Lives inside the runtime module so the `pub(crate)` type
 // is reachable.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interactive_waits_for_deliver_before_calling_model() {
+    // The Interactive policy blocks on `next_signal` until a Deliver
+    // or Interrupt arrives. Spawning with no initial prompt and no
+    // external signal must NOT call the model.
+    let provider = ScriptedProvider::new(vec![ScriptStep::text("should never be called")]);
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider, Arc::new(Interactive));
+    let rx = harness.subscribe();
+
+    let handle = harness.spawn(agent).prompt("init").execute().await.unwrap();
+
+    // Give the policy plenty of time to (incorrectly) call the
+    // model. It must not, because no Deliver has been pushed.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Drop the handle: this closes the inbox and unblocks the
+    // policy's `next_signal().await` so the join task can complete.
+    drop(handle);
+
+    // Drain remaining events. We assert that no TurnStarted event
+    // was emitted during the idle window.
+    let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let turn_starts = events
+        .iter()
+        .filter(|e| e.as_any().downcast_ref::<harness_core::event::TurnStarted>().is_some())
+        .count();
+    assert_eq!(turn_starts, 0, "no model call should have happened while idle");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interactive_loops_on_tool_use() {
+    // One Deliver triggers a full turn: tool_call → tool dispatch →
+    // re-call → EndTurn. The model is called twice and the final
+    // assistant text is from the second call.
+    let provider = ScriptedProvider::new(vec![
+        ScriptStep::tool_call("c1", "echo", json!({"text": "ping"})),
+        ScriptStep::text("done"),
+    ]);
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider, Arc::new(Interactive)).tool(Arc::new(EchoTool));
+    let handle = harness.spawn(agent).prompt("init").execute().await.unwrap();
+
+    handle
+        .address()
+        .send(Signal::Deliver(Delivery {
+            from: harness_core::AgentId::alloc(),
+            content: vec![Box::new(Text { text: "use echo".into() })],
+            correlation: None,
+            reply_to: None,
+        }))
+        .await
+        .unwrap();
+
+    // Wait for the second TurnCompleted (proves the model was
+    // re-called after the tool result), then Interrupt so the
+    // policy returns.
+    let mut rx = harness.subscribe();
+    let mut turn_completeds = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while turn_completeds < 2 && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if ev.as_any().downcast_ref::<harness_core::event::TurnCompleted>().is_some() {
+                    turn_completeds += 1;
+                }
+            }
+            _ => continue,
+        }
+    }
+    assert_eq!(turn_completeds, 2, "model should be called twice (tool + after-tool)");
+
+    handle.address().send(Signal::Interrupt).await.unwrap();
+
+    let last = tokio::time::timeout(Duration::from_secs(3), handle.join())
+        .await
+        .expect("policy must exit on Interrupt")
+        .expect("policy must return Ok on Interrupt");
+
+    let text: String = last
+        .content
+        .iter()
+        .filter_map(|b| b.as_any().downcast_ref::<Text>())
+        .map(|t| t.text.clone())
+        .collect();
+    assert_eq!(text, "done", "final assistant text comes from the re-call");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interactive_exits_on_interrupt() {
+    let provider = ScriptedProvider::new(vec![ScriptStep::text("hello")]);
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider, Arc::new(Interactive));
+    let handle = harness.spawn(agent).prompt("init").execute().await.unwrap();
+
+    handle
+        .address()
+        .send(Signal::Deliver(Delivery {
+            from: harness_core::AgentId::alloc(),
+            content: vec![Box::new(Text { text: "hi".into() })],
+            correlation: None,
+            reply_to: None,
+        }))
+        .await
+        .unwrap();
+
+    // Wait for the first TurnCompleted.
+    let mut rx = harness.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut got_turn = false;
+    while !got_turn && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if ev.as_any().downcast_ref::<harness_core::event::TurnCompleted>().is_some() {
+                    got_turn = true;
+                }
+            }
+            _ => continue,
+        }
+    }
+    assert!(got_turn, "first turn must complete");
+
+    handle.address().send(Signal::Interrupt).await.unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(3), handle.join())
+        .await
+        .expect("policy must exit promptly on Interrupt")
+        .expect("policy must return Ok on Interrupt");
+    let text: String = result
+        .content
+        .iter()
+        .filter_map(|b| b.as_any().downcast_ref::<Text>())
+        .map(|t| t.text.clone())
+        .collect();
+    assert_eq!(text, "hello");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_agent_resolves_live_and_clears_on_finish() {
+    // While the agent is running, Harness::agent(id) returns Some.
+    // After the join task emits AgentFinished, the same call returns
+    // None. The id we use is the one the harness allocated.
+    let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider, Arc::new(Chat));
+    let handle = harness.spawn(agent).prompt("init").execute().await.unwrap();
+    let id = handle.id;
+
+    let r = harness.agent(id);
+    assert!(r.is_some(), "live agent must resolve");
+    let aref = r.unwrap();
+    let _snap = aref.snapshot();
+    let _addr = aref.address();
+
+    let _msg = handle.join().await.unwrap();
+
+    // Give the join task's tail a moment to remove the entry.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while harness.agent(id).is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(harness.agent(id).is_none(), "finished agent must be gone from the map");
+
+    harness.shutdown().await;
+}

@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use crate::content::Message;
 use crate::error::Result;
 use crate::mailbox::Signal;
+use crate::provider::StopReason;
 use crate::session::Session;
 
 /// A policy drives a `Session`. The two reference policies are `Chat` (single-shot
@@ -13,6 +14,16 @@ use crate::session::Session;
 #[async_trait]
 pub trait Policy: Send + Sync {
     async fn run(&self, session: Session) -> Result<Arc<Message>>;
+}
+
+async fn run_turn_until_end_turn(session: &mut Session) -> Result<()> {
+    loop {
+        let outcome = session.call(session.build_request()).await?;
+        match outcome.stop {
+            StopReason::EndTurn => return Ok(()),
+            StopReason::ToolUse => session.dispatch(outcome.tool_uses).await?,
+        }
+    }
 }
 
 pub struct Chat;
@@ -53,6 +64,35 @@ impl Policy for Service {
                         .last_assistant()
                         .unwrap_or_else(|| Arc::new(Message::assistant(""))));
                 }
+            }
+        }
+        Ok(session.last_assistant().unwrap_or_else(|| Arc::new(Message::assistant(""))))
+    }
+}
+
+/// Mailbox-driven policy that loops on tool calls within a turn. Each
+/// `Deliver` becomes a user message; the agent then runs a full
+/// turn (call → dispatch on `ToolUse` → re-call → …) until the model
+/// produces `EndTurn`, then waits for the next signal. Exits on
+/// `Interrupt` or when the inbox closes.
+///
+/// Differs from [`Service`] (which dispatches tool calls but does
+/// not re-call the model with the tool results) and from
+/// [`Collaborative`] (which exits the outer loop on `EndTurn`).
+/// `Interactive` is the right default for chat-style frontends that
+/// want multi-turn conversations with tool support.
+pub struct Interactive;
+
+#[async_trait]
+impl Policy for Interactive {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        while let Some(signal) = session.next_signal().await {
+            match signal {
+                Signal::Deliver(d) => {
+                    session.push(Message { role: crate::content::Role::USER, content: d.content });
+                    run_turn_until_end_turn(&mut session).await?;
+                }
+                Signal::Interrupt => break,
             }
         }
         Ok(session.last_assistant().unwrap_or_else(|| Arc::new(Message::assistant(""))))

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -8,6 +9,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent_ref::AgentRef;
 use crate::config::RuntimeConfig;
 use crate::content::Message;
 use crate::context::Cx;
@@ -56,6 +58,7 @@ pub struct RuntimeShared {
     pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
     pub(crate) broadcast: tokio::sync::broadcast::Sender<Arc<dyn Event>>,
     pub(crate) live_agents: Arc<AtomicUsize>,
+    pub(crate) agents: parking_lot::Mutex<HashMap<AgentId, AgentRef>>,
     pub(crate) config: Arc<RuntimeConfig>,
     pub(crate) cancel_root: CancellationToken,
     pub(crate) journal: Option<Arc<dyn Journal>>,
@@ -64,6 +67,17 @@ pub struct RuntimeShared {
 pub struct Harness {
     pub(crate) shared: Arc<RuntimeShared>,
     dispatch: std::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Clone for Harness {
+    fn clone(&self) -> Self {
+        // The clone shares the runtime's live-agent state (via `Arc<RuntimeShared>`)
+        // but gets a fresh dispatch handle. Calling `shutdown` on the clone is a
+        // no-op for waiting on the dispatch task — only the original handle awaits
+        // it. This is sufficient for peers (e.g. the frontend bridge) that only
+        // need to query live agents.
+        Self { shared: self.shared.clone(), dispatch: std::sync::Mutex::new(None) }
+    }
 }
 
 impl Harness {
@@ -89,6 +103,14 @@ impl Harness {
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<dyn Event>> {
         self.shared.broadcast.subscribe()
+    }
+
+    /// Look up a live agent by id. Returns `None` after the agent's
+    /// `AgentFinished` event has been emitted, or for ids the runtime
+    /// never knew about. The returned [`AgentRef`] is a non-consuming
+    /// handle safe to clone and hold alongside an `AgentHandle`.
+    pub fn agent(&self, id: AgentId) -> Option<AgentRef> {
+        self.shared.agents.lock().get(&id).cloned()
     }
 
     /// Cancel all in-flight work and await the dispatch task to finish. Idempotent.
@@ -204,6 +226,7 @@ impl HarnessBuilder {
             events: events_tx,
             broadcast,
             live_agents,
+            agents: parking_lot::Mutex::new(HashMap::new()),
             config,
             cancel_root,
             journal: self.journal,
@@ -370,6 +393,15 @@ impl BoundaryTerminal<Spawn> for SpawnTerminal {
             policy: policy_label,
         }) as Arc<dyn Event>);
 
+        // Register the live-agent handle before the join task can
+        // emit AgentFinished, so observers that race on AgentSpawned
+        // and call `Harness::agent(id)` always see Some during the
+        // agent's lifetime.
+        shared
+            .agents
+            .lock()
+            .insert(child_id, AgentRef::new(cancel.clone(), addr.clone(), snap_rx.clone()));
+
         let history: Vec<Arc<Message>> = req.seed.to_vec();
         for m in &history {
             let _ = shared
@@ -402,6 +434,7 @@ impl BoundaryTerminal<Spawn> for SpawnTerminal {
                 events
                     .send(Arc::new(AgentFinished { agent: child_id, error: err_str })
                         as Arc<dyn Event>);
+            shared.agents.lock().remove(&child_id);
             result
         });
 
