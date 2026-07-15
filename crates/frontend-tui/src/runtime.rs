@@ -1,0 +1,581 @@
+//! Frontend runtime: the Tui/TuiBuilder entry point, the `Runtime` struct that
+//! owns the panel/plugin set and the command queue, and the spec §4 event loop.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use anyhow::Result;
+use crossterm::event::Event as CtEvent;
+use crossterm::event::EventStream;
+use futures::StreamExt;
+use harness_core::Event as HarnessEvent;
+use harness_core::Harness;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tracing::warn;
+
+use crate::bridge::HarnessBridge;
+use crate::bridge::spawn_drain;
+use crate::event::Event;
+use crate::event::InputEvent;
+use crate::event::Message;
+use crate::event::TuiEvent;
+use crate::layout::compute as compute_layout;
+use crate::panel::Handled;
+use crate::panel::Panel;
+use crate::panel::PanelContext;
+use crate::panel::PanelId;
+use crate::panel::Placement;
+use crate::panel::Plugin;
+use crate::panel::PluginContext;
+
+/// A command queued by a panel or plugin. Applied at the next frame boundary.
+pub enum Command {
+    Open(PanelId, Box<dyn Panel>),
+    Close(PanelId),
+    Focus(PanelId),
+    Emit(Box<dyn Message>),
+}
+
+pub struct PanelEntry {
+    pub panel: Box<dyn Panel>,
+    pub placement: Placement,
+}
+
+/// Per-loop state. The runtime loop holds one of these; the [`TuiBuilder`]
+/// constructs it on `build` and transfers ownership to [`Tui::run`].
+pub struct Runtime {
+    pub(super) bridge: HarnessBridge,
+    pub(super) pending: Vec<Command>,
+    pub(super) owned_by: HashMap<PanelId, HashSet<PanelId>>,
+    pub(super) panels: HashMap<PanelId, PanelEntry>,
+    pub(super) focus: Option<PanelId>,
+    pub(super) modal_stack: Vec<PanelId>,
+    pub(super) plugins: Vec<Box<dyn Plugin>>,
+    pub(super) dirty: bool,
+    /// Test-only: events pushed here are processed by `step()`.
+    pub(super) pending_harness: VecDeque<Arc<dyn HarnessEvent>>,
+    pub(super) pending_input: VecDeque<InputEvent>,
+    pub(super) pending_tui: VecDeque<TuiEvent>,
+    /// Set by the global `q`/Esc/Ctrl-C binding; surfaces through `step`.
+    pub(super) quit_requested: bool,
+}
+
+impl Runtime {
+    fn new(bridge: HarnessBridge, plugins: Vec<Box<dyn Plugin>>) -> Self {
+        Self {
+            bridge,
+            pending: Vec::new(),
+            owned_by: HashMap::new(),
+            panels: HashMap::new(),
+            focus: None,
+            modal_stack: Vec::new(),
+            plugins,
+            dirty: true,
+            pending_harness: VecDeque::new(),
+            pending_input: VecDeque::new(),
+            pending_tui: VecDeque::new(),
+            quit_requested: false,
+        }
+    }
+
+    pub(super) fn queue_close_checked(&mut self, owner: PanelId, target: PanelId) {
+        if target == owner || self.owned_by.get(&owner).is_some_and(|s| s.contains(&target)) {
+            self.pending.push(Command::Close(target));
+        } else {
+            warn!(
+                owner = owner.as_u64(),
+                target = target.as_u64(),
+                "close of non-owned id rejected"
+            );
+        }
+    }
+
+    /// Walk plugins then panels, dispatching `event` to each. Broadcast
+    /// return values are ignored. Uses `mem::take` to break the borrow
+    /// conflict between `&mut self.plugins[i]` and `&mut self` (the context).
+    fn dispatch_broadcast(&mut self, event: &Event) {
+        let mut plugins = std::mem::take(&mut self.plugins);
+        for plugin in &mut plugins {
+            let mut cx = PluginContext { runtime: self };
+            plugin.update(event, &mut cx);
+        }
+        self.plugins = plugins;
+
+        let mut panels = std::mem::take(&mut self.panels);
+        let ids: Vec<PanelId> = panels.keys().copied().collect();
+        for id in ids {
+            if let Some(entry) = panels.get_mut(&id) {
+                let mut cx = PanelContext { id, bound: None, runtime: self };
+                let _ = entry.panel.update(event, &mut cx);
+            }
+        }
+        self.panels = panels;
+    }
+
+    /// Direct dispatch for `Event::Input`. Returns whether the input was
+    /// consumed (by a panel, a modal, or a global binding).
+    fn direct(&mut self, event: &Event) -> Handled {
+        // 1. Top modal (if any) captures input.
+        if let Some(id) = self.modal_stack.last().copied() {
+            let mut panels = std::mem::take(&mut self.panels);
+            let outcome = if let Some(entry) = panels.get_mut(&id) {
+                let mut cx = PanelContext { id, bound: None, runtime: self };
+                entry.panel.update(event, &mut cx)
+            } else {
+                Handled::Ignored
+            };
+            self.panels = panels;
+            if outcome == Handled::Consumed {
+                return Handled::Consumed;
+            }
+        }
+        // 2. Focused panel (if not a modal — modals already tried above).
+        if let Some(id) = self.focus {
+            if !self.modal_stack.contains(&id) {
+                let mut panels = std::mem::take(&mut self.panels);
+                let outcome = if let Some(entry) = panels.get_mut(&id) {
+                    let mut cx = PanelContext { id, bound: None, runtime: self };
+                    entry.panel.update(event, &mut cx)
+                } else {
+                    Handled::Ignored
+                };
+                self.panels = panels;
+                if outcome == Handled::Consumed {
+                    return Handled::Consumed;
+                }
+            }
+        }
+        // 3. Global bindings.
+        if let Event::Input(InputEvent::Key(k)) = event {
+            use crossterm::event::KeyCode;
+            use crossterm::event::KeyModifiers;
+            let quit = matches!(k.code, KeyCode::Char('q'))
+                || matches!(k.code, KeyCode::Esc)
+                || (matches!(k.code, KeyCode::Char('c'))
+                    && k.modifiers.contains(KeyModifiers::CONTROL));
+            if quit {
+                self.quit_requested = true;
+                return Handled::Consumed;
+            }
+            if matches!(k.code, KeyCode::Tab) {
+                self.cycle_focus();
+                return Handled::Consumed;
+            }
+        }
+        Handled::Ignored
+    }
+
+    fn cycle_focus(&mut self) {
+        let focusable: Vec<PanelId> = self
+            .panels
+            .iter()
+            .filter(|(_, e)| !matches!(e.placement, Placement::Modal))
+            .map(|(id, _)| *id)
+            .collect();
+        if focusable.is_empty() {
+            return;
+        }
+        let next = match self.focus {
+            Some(cur) => focusable
+                .iter()
+                .position(|id| *id == cur)
+                .map(|i| focusable[(i + 1) % focusable.len()])
+                .unwrap_or(focusable[0]),
+            None => focusable[0],
+        };
+        let prev = self.focus;
+        self.focus = Some(next);
+        self.dirty = true;
+        if prev != Some(next) {
+            self.pending_tui.push_back(TuiEvent::FocusChanged { from: prev, to: Some(next) });
+        }
+    }
+
+    /// Drain queued commands, applying them to runtime state and emitting the
+    /// resulting `TuiEvent`s (PanelOpened / PanelClosed / FocusChanged).
+    fn apply_commands(&mut self) {
+        let cmds = std::mem::take(&mut self.pending);
+        for cmd in cmds {
+            match cmd {
+                Command::Open(id, panel) => {
+                    let placement = panel.placement();
+                    self.panels.insert(id, PanelEntry { panel, placement });
+                    self.dirty = true;
+                    if matches!(placement, Placement::Main) && self.focus.is_none() {
+                        self.focus = Some(id);
+                    }
+                    if matches!(placement, Placement::Modal) {
+                        self.modal_stack.push(id);
+                        let prev = self.focus;
+                        self.focus = Some(id);
+                        if prev != Some(id) {
+                            self.pending_tui
+                                .push_back(TuiEvent::FocusChanged { from: prev, to: Some(id) });
+                        }
+                    }
+                    self.pending_tui.push_back(TuiEvent::PanelOpened(id));
+                }
+                Command::Close(id) => {
+                    if self.panels.remove(&id).is_some() {
+                        self.dirty = true;
+                        self.owned_by.remove(&id);
+                        for owned in self.owned_by.values_mut() {
+                            owned.remove(&id);
+                        }
+                        if self.focus == Some(id) {
+                            self.focus = None;
+                        }
+                        if let Some(pos) = self.modal_stack.iter().position(|m| *m == id) {
+                            self.modal_stack.remove(pos);
+                            let new_focus = self.modal_stack.last().copied().or_else(|| {
+                                self.panels
+                                    .iter()
+                                    .find(|(_, e)| matches!(e.placement, Placement::Main))
+                                    .map(|(id, _)| *id)
+                            });
+                            if new_focus != self.focus {
+                                self.pending_tui.push_back(TuiEvent::FocusChanged {
+                                    from: Some(id),
+                                    to: new_focus,
+                                });
+                                self.focus = new_focus;
+                            }
+                        }
+                        self.pending_tui.push_back(TuiEvent::PanelClosed(id));
+                    }
+                }
+                Command::Focus(id) => {
+                    if self.panels.contains_key(&id) && self.focus != Some(id) {
+                        let prev = self.focus;
+                        self.focus = Some(id);
+                        self.dirty = true;
+                        self.pending_tui
+                            .push_back(TuiEvent::FocusChanged { from: prev, to: Some(id) });
+                    }
+                }
+                Command::Emit(message) => {
+                    self.pending_tui.push_back(TuiEvent::Message(message));
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of one `Runtime::step` call. Used by both the live loop and tests.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// A draw should be issued (state changed or dirty).
+    #[default]
+    Drew,
+    /// No state change; the renderer can skip this iteration.
+    NoOp,
+    /// The global `q`/Esc/Ctrl-C binding fired; the loop should exit.
+    Quit,
+}
+
+/// Public entry point. Construct via [`Tui::builder`], then `build(&harness).run().await`.
+pub struct Tui {
+    runtime: Runtime,
+    panels_to_register: Vec<Box<dyn Panel>>,
+}
+
+impl Tui {
+    pub fn builder() -> TuiBuilder {
+        TuiBuilder::new()
+    }
+
+    /// Run the TUI. Sets up the terminal, runs the event loop, restores the
+    /// terminal on exit (RAII guard).
+    pub async fn run(mut self) -> Result<()> {
+        let _guard = TerminalGuard::new().context("entering raw mode")?;
+
+        let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))
+            .context("creating ratatui terminal")?;
+        terminal.clear().ok();
+
+        for panel in self.panels_to_register.drain(..) {
+            let id = PanelId::alloc();
+            self.runtime.pending.push(Command::Open(id, panel));
+        }
+        self.runtime.apply_commands();
+
+        let mut harness_rx = self.runtime.bridge.harness.subscribe();
+        let mut input = EventStream::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            let outcome = self.runtime.step(&mut harness_rx, &mut input, &mut tick).await;
+            self.runtime.apply_commands();
+            match outcome {
+                StepOutcome::Quit => break,
+                StepOutcome::Drew => {
+                    let placed = compute_layout(&self.runtime, terminal.get_frame().area());
+                    terminal
+                        .draw(|f| {
+                            for p in &placed {
+                                if let Some(entry) = self.runtime.panels.get_mut(&p.id) {
+                                    entry.panel.draw(f, p.area, p.focused);
+                                }
+                            }
+                        })
+                        .context("drawing frame")?;
+                    self.runtime.dirty = false;
+                }
+                StepOutcome::NoOp => {}
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl Runtime {
+    /// Drain one event (harness / input / tui / tick) and dispatch it.
+    /// The caller is responsible for calling `apply_commands()` afterwards.
+    pub(super) async fn step(
+        &mut self,
+        harness_rx: &mut tokio::sync::broadcast::Receiver<Arc<dyn HarnessEvent>>,
+        input: &mut EventStream,
+        tick: &mut tokio::time::Interval,
+    ) -> StepOutcome {
+        // Test seams first: drain any events the test injected.
+        if let Some(ev) = self.pending_harness.pop_front() {
+            self.dispatch_broadcast(&Event::Harness(ev));
+            return if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp };
+        }
+        if let Some(ev) = self.pending_tui.pop_front() {
+            self.dispatch_broadcast(&Event::Tui(ev));
+            return if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp };
+        }
+        if let Some(ev) = self.pending_input.pop_front() {
+            let ev = Event::Input(ev);
+            if self.direct(&ev) == Handled::Consumed {
+                if self.quit_requested {
+                    return StepOutcome::Quit;
+                }
+                return if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp };
+            }
+            return StepOutcome::NoOp;
+        }
+
+        enum Source {
+            Harness(Option<Arc<dyn HarnessEvent>>),
+            Input(Option<CtEvent>),
+            Tick,
+        }
+        let cr = tokio::select! {
+            biased;
+            res = harness_rx.recv() => Source::Harness(res.ok()),
+            ce = input.next() => Source::Input(ce.and_then(|r| r.ok())),
+            _ = tick.tick() => Source::Tick,
+        };
+        match cr {
+            Source::Harness(Some(he)) => {
+                self.dispatch_broadcast(&Event::Harness(he));
+                if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp }
+            }
+            Source::Harness(None) => StepOutcome::Quit,
+            Source::Input(Some(ct)) => {
+                match ct {
+                    CtEvent::Key(k) => {
+                        if self.direct(&Event::Input(InputEvent::Key(k))) == Handled::Consumed
+                            && self.quit_requested
+                        {
+                            return StepOutcome::Quit;
+                        }
+                    }
+                    CtEvent::Mouse(m) => {
+                        let _ = self.direct(&Event::Input(InputEvent::Mouse(m)));
+                    }
+                    CtEvent::Paste(s) => {
+                        let _ = self.direct(&Event::Input(InputEvent::Paste(s)));
+                    }
+                    CtEvent::Resize(_, _) => self.dirty = true,
+                    CtEvent::FocusGained | CtEvent::FocusLost => {}
+                }
+                if self.quit_requested {
+                    StepOutcome::Quit
+                } else if self.dirty {
+                    StepOutcome::Drew
+                } else {
+                    StepOutcome::NoOp
+                }
+            }
+            Source::Input(None) => StepOutcome::NoOp,
+            Source::Tick => {
+                self.dispatch_broadcast(&Event::Tui(TuiEvent::Tick));
+                if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp }
+            }
+        }
+    }
+}
+
+/// RAII guard: restore terminal on drop (including panic).
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn new() -> Result<Self> {
+        crossterm::terminal::enable_raw_mode().context("enable_raw_mode")?;
+        let mut stdout = std::io::stdout();
+        crossterm::execute!(
+            stdout,
+            crossterm::event::EnableMouseCapture,
+            crossterm::terminal::EnterAlternateScreen,
+        )
+        .context("entering alternate screen")?;
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut stdout = std::io::stdout();
+        let _ = crossterm::execute!(
+            stdout,
+            crossterm::event::DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen,
+        );
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// Builder for [`Tui`]. Collects panels and plugins, then `build` borrows the
+/// harness to wire up the bridge and drain task.
+pub struct TuiBuilder {
+    plugins: Vec<Box<dyn Plugin>>,
+    panels: Vec<Box<dyn Panel>>,
+}
+
+impl Default for TuiBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TuiBuilder {
+    pub fn new() -> Self {
+        Self { plugins: Vec::new(), panels: Vec::new() }
+    }
+
+    pub fn plugin(&mut self, p: Box<dyn Plugin>) -> &mut Self {
+        self.plugins.push(p);
+        self
+    }
+
+    pub fn panel(&mut self, p: Box<dyn Panel>) -> &mut Self {
+        self.panels.push(p);
+        self
+    }
+
+    pub fn build(self, harness: &Harness) -> Tui {
+        let harness = Arc::new(harness.clone());
+        let (bridge, rx) = HarnessBridge::new(harness.clone());
+        let _ = spawn_drain(harness.clone(), rx);
+        let runtime = Runtime::new(bridge, self.plugins);
+        Tui { runtime, panels_to_register: self.panels }
+    }
+}
+
+/// Test-only API. Lets integration tests construct a runtime, inject events,
+/// and step the dispatch loop without a real terminal or harness.
+#[doc(hidden)]
+pub mod test_seam {
+    pub use super::StepOutcome;
+    use super::*;
+    use crate::event::Message;
+
+    pub fn runtime() -> Runtime {
+        let harness: Arc<Harness> = Arc::new(Harness::builder().build());
+        let (bridge, _rx) = HarnessBridge::new(harness);
+        Runtime::new(bridge, Vec::new())
+    }
+
+    pub fn alloc_panel() -> PanelId {
+        PanelId::alloc()
+    }
+
+    impl Runtime {
+        /// Inject a harness event to be processed on the next `step_one`.
+        pub fn inject_harness(&mut self, ev: Arc<dyn HarnessEvent>) {
+            self.pending_harness.push_back(ev);
+        }
+        /// Inject a tui event to be processed on the next `step_one`.
+        pub fn inject_tui(&mut self, ev: TuiEvent) {
+            self.pending_tui.push_back(ev);
+        }
+        /// Inject an input event to be processed on the next `step_one`.
+        pub fn inject_input(&mut self, ev: InputEvent) {
+            self.pending_input.push_back(ev);
+        }
+        /// Process one injected event (or return `NoOp` if none pending).
+        /// Returns the step outcome. Use [`commit_commands`] afterwards.
+        pub fn step_one(&mut self) -> StepOutcome {
+            if let Some(ev) = self.pending_harness.pop_front() {
+                self.dispatch_broadcast(&Event::Harness(ev));
+            } else if let Some(ev) = self.pending_tui.pop_front() {
+                self.dispatch_broadcast(&Event::Tui(ev));
+            } else if let Some(ev) = self.pending_input.pop_front() {
+                let ev = Event::Input(ev);
+                if self.direct(&ev) == Handled::Consumed && self.quit_requested {
+                    Runtime::apply_commands(self);
+                    return StepOutcome::Quit;
+                }
+            } else {
+                return StepOutcome::NoOp;
+            }
+            if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp }
+        }
+        /// Apply pending commands and dispatch the auto-generated TuiEvents
+        /// (PanelOpened, PanelClosed, FocusChanged) to plugins/panels, draining
+        /// the TuiEvent queue. The production loop dispatches these in the
+        /// next step(); the test_seam collapses that into one call so tests
+        /// don't have to drain lifecycle noise.
+        pub fn commit_commands(&mut self) {
+            Runtime::apply_commands(self);
+            while let Some(ev) = self.pending_tui.pop_front() {
+                self.dispatch_broadcast(&Event::Tui(ev));
+            }
+        }
+        pub fn focus(&self) -> Option<PanelId> {
+            self.focus
+        }
+        pub fn panels(&self) -> &HashMap<PanelId, PanelEntry> {
+            &self.panels
+        }
+        pub fn modal_stack(&self) -> &[PanelId] {
+            &self.modal_stack
+        }
+        pub fn open_panel(&mut self, panel: Box<dyn Panel>) -> PanelId {
+            let id = PanelId::alloc();
+            self.pending.push(Command::Open(id, panel));
+            id
+        }
+        pub fn close_panel(&mut self, id: PanelId) {
+            self.pending.push(Command::Close(id));
+        }
+        pub fn focus_panel(&mut self, id: PanelId) {
+            self.pending.push(Command::Focus(id));
+        }
+        pub fn emit(&mut self, message: Box<dyn Message>) {
+            self.pending.push(Command::Emit(message));
+        }
+        pub fn bridge(&self) -> &crate::bridge::HarnessBridge {
+            &self.bridge
+        }
+        /// Test-only entry to the id-ownership close check.
+        pub fn queue_close_checked_pub(&mut self, owner: PanelId, target: PanelId) {
+            self.queue_close_checked(owner, target);
+        }
+    }
+}

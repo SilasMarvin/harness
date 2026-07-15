@@ -1,0 +1,14 @@
+//! Manual smoke: empty TUI loop. Opens the terminal, renders a black screen,
+//! exits on `q`/`Esc`/`Ctrl-C`, restores the terminal on exit.
+//!
+//! Run with `cargo run -p frontend-tui --example empty_loop`.
+
+use anyhow::Result;
+use frontend_tui::Tui;
+use harness_core::Harness;
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<()> {
+    let harness = Harness::builder().build();
+    Tui::builder().build(&harness).run().await
+}
