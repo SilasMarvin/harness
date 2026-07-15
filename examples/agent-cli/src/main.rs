@@ -1,17 +1,19 @@
-//! Minimal agent CLI: takes one prompt, runs an agent equipped with
-//! read_file, edit_file, bash, and task tools, prints the final
-//! assistant text. No flags, no streaming UI, no interactive loop —
-//! just one prompt in, one response out.
+//! Interactive ratatui chat. Spawns one Interactive-policy agent equipped
+//! with `read_file`, `edit_file`, `bash`, and the optional `task` subagent
+//! tool, then runs the TUI with conversation / agent tree / status bar.
 
 use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
+use frontend_tui::Tui;
+use frontend_tui::builtins::AgentTreePanel;
+use frontend_tui::builtins::ConversationPanel;
+use frontend_tui::builtins::StatusBar;
 use harness_core::Agent;
-use harness_core::Chat;
 use harness_core::Harness;
+use harness_core::Interactive;
 use harness_core::ModelParams;
-use harness_core::Text;
 use provider_anthropic::Anthropic;
 use provider_anthropic::AuthHeader;
 use tools::BashTool;
@@ -19,13 +21,8 @@ use tools::EditFileTool;
 use tools::ReadFileTool;
 use tools::task_tool;
 
-mod observer;
-use observer::print_observer;
-
 #[tokio::main]
 async fn main() -> Result<()> {
-    let prompt = std::env::args().nth(1).context("usage: agent-cli <prompt>")?;
-
     let api_key = std::env::var("MINIMAX_API_KEY")
         .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
         .context("set MINIMAX_API_KEY or ANTHROPIC_API_KEY")?;
@@ -40,31 +37,33 @@ async fn main() -> Result<()> {
 
     let params = ModelParams::default();
 
-    let sub = Agent::new(provider.clone(), Arc::new(Chat))
+    // Subagent for the optional `task` tool. Uses the default `Chat` policy
+    // because it is one-shot when invoked as a tool — the parent gets the
+    // sub-agent's final message as the tool result and continues.
+    let sub = Agent::new(provider.clone(), Arc::new(harness_core::Chat))
         .params(params.clone())
         .tool(ReadFileTool::new())
         .tool(EditFileTool::new())
         .tool(BashTool::new());
-    let task = task_tool(sub);
 
-    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+    // Root agent: mailbox-driven, tool-looping `Interactive` policy. The TUI
+    // input box is the only source of user input — Enter posts a `Deliver`
+    // signal; tool calls auto-continue within each turn.
+    let agent = Agent::new(provider, Arc::new(Interactive))
         .params(params)
         .tool(ReadFileTool::new())
         .tool(EditFileTool::new())
         .tool(BashTool::new())
-        .tool(task);
+        .tool(task_tool(sub));
 
-    let harness = Harness::builder().observer(print_observer("")).build();
+    let harness = Harness::builder().build();
+    let root = harness.spawn(agent).execute().await?;
 
-    let handle = harness.spawn(agent).prompt(&prompt).execute().await?;
-    let message = handle.join().await?;
-
-    for block in &message.content {
-        if let Some(text) = block.as_any().downcast_ref::<Text>() {
-            print!("{}", text.text);
-        }
-    }
-    println!();
+    let mut tui = Tui::builder();
+    tui.panel(Box::new(ConversationPanel::new(root.id)))
+        .panel(Box::new(AgentTreePanel::new(root.id)))
+        .panel(Box::new(StatusBar::new()));
+    tui.build(&harness).run().await?;
 
     harness.shutdown().await;
     Ok(())

@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Minimal working agent CLI: takes one prompt, runs an agent equipped with read_file, edit_file, bash, and task tools, prints the final assistant text."
+description = "Interactive ratatui chat for an agent with read_file, edit_file, bash tools, plus the option of a task subagent."
 
 [[bin]]
 name = "agent-cli"
@@ -16,6 +16,7 @@ path = "src/main.rs"
 harness-core       = { path = "../../crates/harness-core" }
 provider-anthropic = { path = "../../crates/provider-anthropic" }
 tools              = { path = "../../crates/tools" }
+frontend-tui       = { path = "../../crates/frontend-tui" }
 tokio              = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 async-trait        = "0.1"
 anyhow             = "1"
