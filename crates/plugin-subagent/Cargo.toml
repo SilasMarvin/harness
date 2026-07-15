@@ -1,0 +1,17 @@
+[package]
+name = "plugin-subagent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Reference plugin: researcher sub-agent tool + SubAgentUi frontend plugin (TUI viewer for spawned sub-agents)."
+
+[dependencies]
+harness-core = { workspace = true }
+frontend-tui = { path = "../frontend-tui" }
+ratatui      = "0.30"
+crossterm    = { version = "0.29", features = ["event-stream"] }
+tokio        = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
