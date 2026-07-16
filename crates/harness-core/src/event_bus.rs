@@ -20,7 +20,18 @@ use crate::journal::Journal;
 
 #[async_trait::async_trait]
 pub trait Observer: Send + Sync {
-    async fn observe(&self, event: &dyn Event);
+    /// Receive an event by reference. The default is a no-op so impls that
+    /// only override [`observe_arc`] compile without a stub. Override this
+    /// when the observer does not need to take ownership of the `Arc`.
+    async fn observe(&self, _event: &dyn Event) {}
+
+    /// Receive an `Arc<dyn Event>` directly, avoiding any clone/serialization
+    /// in the observer. The default delegates to [`observe`] for backwards
+    /// compatibility. Override to take ownership of the existing `Arc` for
+    /// cheap storage.
+    async fn observe_arc(&self, event: Arc<dyn Event>) {
+        self.observe(&*event).await;
+    }
 }
 
 pub(crate) struct ObserverEntry {

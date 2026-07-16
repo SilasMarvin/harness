@@ -27,7 +27,6 @@ use ratatui::layout::Rect;
 #[derive(Default)]
 struct RecordingPanel {
     events: Vec<String>,
-    closed: bool,
 }
 
 impl RecordingPanel {
@@ -50,11 +49,7 @@ impl Panel for RecordingPanel {
         Handled::Ignored
     }
 
-    fn draw(&mut self, _frame: &mut Frame, _area: Rect, _focused: bool) {
-        if self.closed {
-            return;
-        }
-    }
+    fn draw(&mut self, _frame: &mut Frame, _area: Rect, _focused: bool) {}
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -198,7 +193,7 @@ async fn broadcast_tui_event_reaches_every_panel() {
     rt.inject_tui(TuiEvent::Tick);
     let _ = rt.step_one();
     let mut count = 0;
-    for (_, entry) in rt.panels() {
+    for entry in rt.panels().values() {
         let p = entry.panel.as_any().downcast_ref::<RecordingPanel>().unwrap();
         count += p.events.iter().filter(|e: &&String| e.as_str() == "tui").count();
     }

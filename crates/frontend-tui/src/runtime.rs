@@ -66,7 +66,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    fn new(bridge: HarnessBridge, plugins: Vec<Box<dyn Plugin>>) -> Self {
+    pub fn new(bridge: HarnessBridge, plugins: Vec<Box<dyn Plugin>>) -> Self {
         Self {
             bridge,
             pending: Vec::new(),
@@ -115,6 +115,7 @@ impl Runtime {
             }
         }
         self.panels = panels;
+        self.dirty = true;
     }
 
     /// Direct dispatch for `Event::Input`. Returns whether the input was
@@ -131,6 +132,7 @@ impl Runtime {
             };
             self.panels = panels;
             if outcome == Handled::Consumed {
+                self.dirty = true;
                 return Handled::Consumed;
             }
         }
@@ -146,6 +148,7 @@ impl Runtime {
                 };
                 self.panels = panels;
                 if outcome == Handled::Consumed {
+                    self.dirty = true;
                     return Handled::Consumed;
                 }
             }
@@ -160,10 +163,12 @@ impl Runtime {
                     && k.modifiers.contains(KeyModifiers::CONTROL));
             if quit {
                 self.quit_requested = true;
+                self.dirty = true;
                 return Handled::Consumed;
             }
             if matches!(k.code, KeyCode::Tab) {
                 self.cycle_focus();
+                self.dirty = true;
                 return Handled::Consumed;
             }
         }
@@ -312,22 +317,22 @@ impl Tui {
         loop {
             let outcome = self.runtime.step(&mut harness_rx, &mut input, &mut tick).await;
             self.runtime.apply_commands();
-            match outcome {
-                StepOutcome::Quit => break,
-                StepOutcome::Drew => {
-                    let placed = compute_layout(&self.runtime, terminal.get_frame().area());
-                    terminal
-                        .draw(|f| {
-                            for p in &placed {
-                                if let Some(entry) = self.runtime.panels.get_mut(&p.id) {
-                                    entry.panel.draw(f, p.area, p.focused);
-                                }
+            let draw = matches!(outcome, StepOutcome::Drew) || self.runtime.dirty;
+            if matches!(outcome, StepOutcome::Quit) {
+                break;
+            }
+            if draw {
+                let placed = compute_layout(&self.runtime, terminal.get_frame().area());
+                terminal
+                    .draw(|f| {
+                        for p in &placed {
+                            if let Some(entry) = self.runtime.panels.get_mut(&p.id) {
+                                entry.panel.draw(f, p.area, p.focused);
                             }
-                        })
-                        .context("drawing frame")?;
-                    self.runtime.dirty = false;
-                }
-                StepOutcome::NoOp => {}
+                        }
+                    })
+                    .context("drawing frame")?;
+                self.runtime.dirty = false;
             }
         }
 
@@ -481,7 +486,7 @@ impl TuiBuilder {
     pub fn build(self, harness: &Harness) -> Tui {
         let harness = Arc::new(harness.clone());
         let (bridge, rx) = HarnessBridge::new(harness.clone());
-        let _ = spawn_drain(harness.clone(), rx);
+        drop(spawn_drain(harness.clone(), rx));
         let runtime = Runtime::new(bridge, self.plugins);
         Tui { runtime, panels_to_register: self.panels }
     }
@@ -495,11 +500,32 @@ pub mod test_seam {
     use super::*;
     use crate::event::Message;
 
+    /// Build a runtime wired to a fresh empty harness with no plugins. Used
+    /// by the in-crate unit tests; consumers outside the crate should use
+    /// [`with`] to attach their own harness and plugin list.
     pub fn runtime() -> Runtime {
         let harness: Arc<Harness> = Arc::new(Harness::builder().build());
         let (bridge, _rx) = HarnessBridge::new(harness);
         Runtime::new(bridge, Vec::new())
     }
+
+    /// Build a runtime wired to `harness` with `plugins` installed, and
+    /// spawn the bridge drain task so any panel whose `update` calls
+    /// `cx.harness().send(...)` (e.g. `ConversationPanel::send_input` on
+    /// Enter) actually delivers to the agent's inbox. Mirrors what the
+    /// production [`TuiBuilder::build`] does. The drain's `JoinHandle` is
+    /// dropped via [`drop`] (rather than `let _ =`) to satisfy
+    /// `clippy::let_underscore_future`; the harness outlives any test
+    /// that holds the runtime, and the channel closes when the runtime
+    /// drops, ending the task.
+    pub fn with(harness: Arc<Harness>, plugins: Vec<Box<dyn Plugin>>) -> Runtime {
+        let (bridge, rx) = HarnessBridge::new(harness.clone());
+        drop(spawn_drain(harness, rx));
+        Runtime::new(bridge, plugins)
+    }
+
+    pub use crate::layout::Placed;
+    pub use crate::layout::compute as compute_layout;
 
     pub fn alloc_panel() -> PanelId {
         PanelId::alloc()
@@ -553,8 +579,22 @@ pub mod test_seam {
         pub fn panels(&self) -> &HashMap<PanelId, PanelEntry> {
             &self.panels
         }
+        pub fn panels_mut(&mut self) -> &mut HashMap<PanelId, PanelEntry> {
+            &mut self.panels
+        }
         pub fn modal_stack(&self) -> &[PanelId] {
             &self.modal_stack
+        }
+        /// Current dirty flag. Set by runtime commands (open/close/focus)
+        /// and by global key bindings; cleared by the caller after a draw.
+        pub fn dirty(&self) -> bool {
+            self.dirty
+        }
+        /// Clear the dirty flag. The driver calls this after a successful
+        /// `Terminal::draw` so the next `step_one` returns `NoOp` when no
+        /// further events are pending.
+        pub fn clear_dirty(&mut self) {
+            self.dirty = false;
         }
         pub fn open_panel(&mut self, panel: Box<dyn Panel>) -> PanelId {
             let id = PanelId::alloc();

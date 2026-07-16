@@ -199,7 +199,7 @@ impl HarnessBuilder {
             let q2 = queue.clone();
             tokio::spawn(async move {
                 while let Some(ev) = q2.recv().await {
-                    o2.observe(&*ev).await;
+                    o2.observe_arc(ev).await;
                 }
             });
             observers.push(ObserverEntry { queue });

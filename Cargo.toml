@@ -12,6 +12,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 harness-core        = { path = "crates/harness-core" }
+frontend-tui        = { path = "crates/frontend-tui" }
 provider-anthropic  = { path = "crates/provider-anthropic" }
 provider-openai     = { path = "crates/provider-openai" }
 middleware          = { path = "crates/middleware" }

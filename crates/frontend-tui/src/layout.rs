@@ -13,7 +13,7 @@ use crate::panel::Side;
 use crate::runtime::Runtime;
 
 /// One panel's draw geometry for this frame.
-pub(super) struct Placed {
+pub struct Placed {
     pub id: PanelId,
     pub area: Rect,
     pub focused: bool,
@@ -21,7 +21,7 @@ pub(super) struct Placed {
 
 /// Compute frame rectangles. Iterates `runtime.panels` so the caller can pass
 /// a borrow that doesn't conflict with later mutation.
-pub(super) fn compute(runtime: &Runtime, area: Rect) -> Vec<Placed> {
+pub fn compute(runtime: &Runtime, area: Rect) -> Vec<Placed> {
     let mut out = Vec::new();
 
     let status: Vec<PanelId> = runtime

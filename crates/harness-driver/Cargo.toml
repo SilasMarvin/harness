@@ -1,0 +1,32 @@
+[package]
+name = "harness-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "In-process façade for driving the harness loop, observing events, capturing tracing, and rendering the TUI offscreen."
+
+[dependencies]
+harness-core        = { workspace = true }
+frontend-tui        = { workspace = true }
+ratatui             = "0.30"
+crossterm           = { version = "0.29" }
+tokio               = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tracing             = { workspace = true }
+tracing-subscriber  = "0.3"
+serde               = { workspace = true }
+serde_json          = { workspace = true }
+typetag             = { workspace = true }
+parking_lot         = { workspace = true }
+anyhow              = { workspace = true }
+futures             = { workspace = true }
+async-trait         = { workspace = true }
+
+[dev-dependencies]
+harness-core        = { workspace = true }
+serde_json          = { workspace = true }
+tempfile            = { workspace = true }
+async-stream        = "0.3"
+crossterm           = { version = "0.29" }
+tracing-subscriber  = { version = "0.3", features = ["fmt"] }
