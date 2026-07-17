@@ -96,7 +96,14 @@ where
         match &self.destination {
             LogDestination::Stdout | LogDestination::Stderr | LogDestination::File(_) => {
                 let line = format_record_line(&record);
-                self.destination.write_line(&line);
+                // Phase 3 made `write_line` fallible. The tracing layer
+                // is not the primary sink-error surface — the session
+                // owns that. We log via `tracing::warn!` here for
+                // parity with the pre-Phase-3 behaviour and keep the
+                // buffer-side record.
+                if let Err(e) = self.destination.write_line(&line) {
+                    tracing::warn!(error = %e, destination = ?self.destination, "tracing sink write failed");
+                }
             }
             _ => {}
         }

@@ -62,8 +62,8 @@ use harness_core::event::AgentFinished;
 use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
 use harness_core::event::TurnCompleted;
-use harness_driver::Driver;
-use harness_driver::DriverBuilder;
+use harness_driver::DriverSession;
+use harness_driver::EventMode;
 use harness_driver::LogDestination;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -286,22 +286,23 @@ impl Plugin for InlineSubAgentUi {
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_single_turn_assistant_message() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi back")]);
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
+    let session = DriverSession::builder(Harness::builder())
+        .with_event_destination(LogDestination::Capture)
+        .try_build()
+        .unwrap();
+    let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
-    let driver = DriverBuilder::new(harness_arc.clone(), event_log).build().unwrap();
-    assert_eq!(driver.render(), "", "render in harness-only mode is the empty string");
+    assert_eq!(session.render(), "", "render in harness-only mode is the empty string");
 
-    driver.send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>]).unwrap();
+    session.send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>]).unwrap();
 
     let turn_seen = wait_for_event(
-        || driver.events(),
+        || session.events(),
         |ev| ev.as_any().downcast_ref::<TurnCompleted>().is_some_and(|tc| tc.agent == root_id),
         5,
     )
@@ -311,14 +312,14 @@ async fn scenario_single_turn_assistant_message() {
     address.send(harness_core::Signal::Interrupt).await.unwrap();
 
     let finished_seen = wait_for_event(
-        || driver.events(),
+        || session.events(),
         |ev| ev.as_any().downcast_ref::<AgentFinished>().is_some_and(|af| af.agent == root_id),
         5,
     )
     .await;
     assert!(finished_seen, "expected AgentFinished for root within 5s");
 
-    let events = driver.events();
+    let events = session.events();
     let kinds = event_kinds(&events);
     for required in
         ["agent_spawned", "turn_started", "message_appended", "turn_completed", "agent_finished"]
@@ -341,9 +342,9 @@ async fn scenario_single_turn_assistant_message() {
     assert!(assistant_hi_back, "assistant message 'hi back' must appear in MessageAppended");
 
     assert!(
-        driver.tracing_logs().is_empty(),
+        session.tracing_logs().is_empty(),
         "clean turn must not emit warnings; got {:?}",
-        driver.tracing_logs()
+        session.tracing_logs()
     );
 
     drop(handle);
@@ -355,23 +356,23 @@ async fn scenario_single_turn_with_tool_use() {
         ScriptStep::tool_call("c1", "echo", json!({ "text": "ping" })),
         ScriptStep::text("done"),
     ]);
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
+    let session = DriverSession::builder(Harness::builder())
+        .with_event_destination(LogDestination::Capture)
+        .try_build()
+        .unwrap();
+    let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive)).tool(Arc::new(EchoTool));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
-    let driver = DriverBuilder::new(harness_arc.clone(), event_log).build().unwrap();
-
-    driver
+    session
         .send(root_id, vec![Box::new(Text { text: "use echo".into() }) as Box<dyn Block>])
         .unwrap();
 
     let done_seen = wait_for_event(
-        || driver.events(),
+        || session.events(),
         |ev| {
             ev.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
                 m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("done")
@@ -384,14 +385,14 @@ async fn scenario_single_turn_with_tool_use() {
 
     address.send(harness_core::Signal::Interrupt).await.unwrap();
     let finished_seen = wait_for_event(
-        || driver.events(),
+        || session.events(),
         |ev| ev.as_any().downcast_ref::<AgentFinished>().is_some_and(|af| af.agent == root_id),
         5,
     )
     .await;
     assert!(finished_seen, "expected AgentFinished for root within 5s");
 
-    let events = driver.events();
+    let events = session.events();
     let requested = events.iter().any(|e| {
         e.as_any()
             .downcast_ref::<harness_core::event::ToolCallRequested>()
@@ -423,37 +424,42 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
         ScriptStep::text("second reply"),
     ]);
 
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
-
+    // The session's harness is built first so we can spawn an agent
+    // and get its `root_id`. The TUI runtime mounts the
+    // ConversationPanel once we know the id, via the session's
+    // late-attachment `open_panel` API.
+    let mut session = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 80, height: 24 })
+        .with_event_destination(LogDestination::Capture)
+        .try_build()
+        .unwrap();
+    let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
-    let mut driver = DriverBuilder::new(harness_arc.clone(), event_log)
-        .with_tui(80, 24)
-        .with_panel(Box::new(frontend_tui::builtins::ConversationPanel::new(root_id)))
-        .build()
+    let _panel_id = session
+        .open_panel(Box::new(frontend_tui::builtins::ConversationPanel::new(root_id)))
         .unwrap();
+    session.step();
 
     // The `ConversationPanel`'s `send_input` (triggered by Enter) calls
     // `cx.harness().send(...)`, which goes through the runtime's bridge.
     // `test_seam::with` now spawns that bridge's drain task, so the panel
-    // itself delivers to the agent's inbox. `driver.send` is intentionally
+    // itself delivers to the agent's inbox. `session.send` is intentionally
     // omitted — using only `inject_key` exercises the panel-driven path
     // end-to-end and keeps one Deliver per round, which keeps the
     // `ScriptedProvider`'s two-step budget aligned with the two turns.
-    driver.inject_key(KeyCode::Char('h')).unwrap();
-    driver.inject_key(KeyCode::Char('i')).unwrap();
-    driver.inject_key(KeyCode::Enter).unwrap();
+    session.inject_key(KeyCode::Char('h')).unwrap();
+    session.inject_key(KeyCode::Char('i')).unwrap();
+    session.inject_key(KeyCode::Enter).unwrap();
 
     let mut turn_count = 0usize;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while turn_count < 1 && tokio::time::Instant::now() < deadline {
-        driver.step();
-        turn_count = driver
+        session.step();
+        turn_count = session
             .events()
             .iter()
             .filter(|e| e.as_any().downcast_ref::<TurnCompleted>().is_some())
@@ -469,23 +475,23 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     // broadcast triggers a redraw that captures the first round's
     // accumulated transcript without waiting for round-2 input.
     for _ in 0..16 {
-        driver.step();
+        session.step();
     }
 
-    let rendered = driver.render();
+    let rendered = session.render();
     assert!(
         rendered.contains("hi") && rendered.contains("first reply"),
         "rendered framebuffer must contain user 'hi' and assistant 'first reply' after the first turn, got:\n{rendered}"
     );
 
-    driver.inject_key(KeyCode::Char('o')).unwrap();
-    driver.inject_key(KeyCode::Char('k')).unwrap();
-    driver.inject_key(KeyCode::Enter).unwrap();
+    session.inject_key(KeyCode::Char('o')).unwrap();
+    session.inject_key(KeyCode::Char('k')).unwrap();
+    session.inject_key(KeyCode::Enter).unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while turn_count < 2 && tokio::time::Instant::now() < deadline {
-        driver.step();
-        turn_count = driver
+        session.step();
+        turn_count = session
             .events()
             .iter()
             .filter(|e| e.as_any().downcast_ref::<TurnCompleted>().is_some())
@@ -494,7 +500,7 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     }
     assert!(turn_count >= 2, "second TurnCompleted must be observed within 5s");
 
-    let events = driver.events();
+    let events = session.events();
     let turns =
         events.iter().filter(|e| e.as_any().downcast_ref::<TurnCompleted>().is_some()).count();
     assert!(turns >= 2, "events must include two TurnCompleted events, got {turns}");
@@ -511,9 +517,14 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     ]);
     let child_provider = ScriptedProvider::new(vec![ScriptStep::text("child reply")]);
 
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
+    let mut session = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 80, height: 24 })
+        .with_event_destination(LogDestination::Capture)
+        .with_plugin(Box::new(InlineSubAgentUi))
+        .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
+        .try_build()
+        .unwrap();
+    let harness_arc = session.harness().clone();
 
     let parent_agent = Agent::new(parent_provider, Arc::new(Interactive))
         .tool(inline_researcher_tool(child_provider));
@@ -521,14 +532,7 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     let root_id = handle.id;
     let address = handle.address();
 
-    let mut driver = DriverBuilder::new(harness_arc.clone(), event_log)
-        .with_tui(80, 24)
-        .with_plugin(Box::new(InlineSubAgentUi))
-        .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
-        .build()
-        .unwrap();
-
-    driver
+    session
         .send(root_id, vec![Box::new(Text { text: "ask researcher".into() }) as Box<dyn Block>])
         .unwrap();
 
@@ -540,8 +544,8 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     let mut child_id = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !(spawned_seen && finished_seen) && tokio::time::Instant::now() < deadline {
-        driver.step();
-        for ev in driver.events() {
+        session.step();
+        for ev in session.events() {
             if let Some(spawned) = ev.as_any().downcast_ref::<AgentSpawned>() {
                 if spawned.parent == Some(root_id) {
                     spawned_seen = true;
@@ -560,16 +564,16 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     // Drive a few extra steps so the modal's draw reflects the child's
     // accumulated transcript.
     for _ in 0..16 {
-        driver.step();
+        session.step();
     }
 
-    let events = driver.events();
+    let events = session.events();
     let any_child = events.iter().any(|e| {
         e.as_any().downcast_ref::<AgentSpawned>().is_some_and(|s| s.parent == Some(root_id))
     });
     assert!(any_child, "events must include AgentSpawned with parent=Some(root_id)");
 
-    let rendered = driver.render();
+    let rendered = session.render();
     let has_transcript = rendered.contains("child reply");
     let has_id_stub = child_id
         .map(|id| {
@@ -592,21 +596,19 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
         ScriptStep::tool_call("c1", "boom", json!({})),
         ScriptStep::text("done"),
     ]);
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
+    let session = DriverSession::builder(Harness::builder())
+        .with_event_destination(LogDestination::Capture)
+        .with_tracing(tracing::Level::WARN)
+        .try_build()
+        .unwrap();
+    let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive)).tool(Arc::new(PanicTool));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
-    let driver = DriverBuilder::new(harness_arc.clone(), event_log)
-        .with_tracing(tracing::Level::WARN)
-        .build()
-        .unwrap();
-
-    driver
+    session
         .send(root_id, vec![Box::new(Text { text: "use boom".into() }) as Box<dyn Block>])
         .unwrap();
 
@@ -621,7 +623,7 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
     // is anchored on the explicit `tracing::warn!` we fire afterwards —
     // that survives any future change to the harness-side path.
     let done_seen = wait_for_event(
-        || driver.events(),
+        || session.events(),
         |ev| {
             ev.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
                 m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("done")
@@ -634,7 +636,7 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
 
     address.send(harness_core::Signal::Interrupt).await.unwrap();
     let finished_seen = wait_for_event(
-        || driver.events(),
+        || session.events(),
         |ev| ev.as_any().downcast_ref::<AgentFinished>().is_some_and(|af| af.agent == root_id),
         5,
     )
@@ -649,7 +651,7 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
     tracing::warn!(tool = "boom", "explicit test warn");
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let logs = driver.tracing_logs();
+    let logs = session.tracing_logs();
     assert!(
         logs.iter().any(|r| {
             r.message.contains("boom")
@@ -679,38 +681,38 @@ async fn scenario_no_double_delivery_in_with_tui() {
         ScriptStep::text("and only one more"),
     ]);
 
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
+    let mut session = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 80, height: 24 })
+        .with_event_destination(LogDestination::Capture)
+        .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
+        .try_build()
+        .unwrap();
+    let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
-    let mut driver = DriverBuilder::new(harness_arc.clone(), event_log)
-        .with_tui(80, 24)
-        .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
-        .build()
-        .unwrap();
-
-    // `driver.send` in `WithTui` mode now routes through
+    // `session.send` in `WithTui` mode now routes through
     // `tui.runtime.bridge().send(...)`, which is consumed by the single
     // drain task spawned by `test_seam::with`. That yields exactly one
     // `Signal::Deliver` to the agent.
-    driver.send(root_id, vec![Box::new(Text { text: "first".into() }) as Box<dyn Block>]).unwrap();
+    session
+        .send(root_id, vec![Box::new(Text { text: "first".into() }) as Box<dyn Block>])
+        .unwrap();
 
     // Fire an input event to exercise the runtime's `direct` dispatch
     // path. `ScenarioRecordingPanel`'s update returns `Handled::Ignored`
     // for input, so this does not deliver anything to the agent; it only
     // proves the runtime stays live while the bridge drain delivers.
-    driver.inject_key(KeyCode::Char('x')).unwrap();
-    driver.step();
-    driver.step();
+    session.inject_key(KeyCode::Char('x')).unwrap();
+    session.step();
+    session.step();
 
     // Wait for the scripted first reply.
     let reply_seen = wait_for_event(
-        || driver.events(),
+        || session.events(),
         |ev| {
             ev.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
                 m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("only one")
@@ -727,14 +729,14 @@ async fn scenario_no_double_delivery_in_with_tui() {
     address.send(harness_core::Signal::Interrupt).await.unwrap();
 
     let finished_seen = wait_for_event(
-        || driver.events(),
+        || session.events(),
         |ev| ev.as_any().downcast_ref::<AgentFinished>().is_some_and(|af| af.agent == root_id),
         5,
     )
     .await;
     assert!(finished_seen, "expected AgentFinished for root within 5s");
 
-    let events = driver.events();
+    let events = session.events();
     let first_user_msgs: Vec<_> = events
         .iter()
         .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())

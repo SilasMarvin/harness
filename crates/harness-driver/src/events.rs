@@ -1,17 +1,23 @@
 //! In-memory event log fed by an [`Observer`] attached to a live harness.
 //!
-//! Events arrive asynchronously through the [`EventLogObserver`] (which is
-//! wired into the harness's
-//! [`HarnessBuilder::observer`](harness_core::HarnessBuilder::observer)
-//! queue). The log itself is a `VecDeque<Arc<dyn Event>>` guarded by a
-//! [`parking_lot::Mutex`]. Writes are O(1); reads clone the deque.
+//! This module exists to back the legacy `events()` accessor on
+//! [`crate::session::DriverSession`] — the Phase 4 plan will eventually
+//! remove the legacy accessor and the in-memory deque, but until then
+//! Phase 3 keeps the same shape (a `VecDeque<Arc<dyn Event>>` guarded
+//! by a [`parking_lot::Mutex`]) and just makes the construction and
+//! destination-mutation paths private to the crate.
 //!
-//! The [`LogDestination`] is held in a [`parking_lot::RwLock`] so the
-//! builder's [`with_event_destination`](crate::driver::DriverBuilder::with_event_destination)
-//! can rebind it without rebuilding the log. Setting `Discard` causes every
-//! subsequent push to be skipped (the deque never grows).
+//! The log is written to by an internal [`EventLogObserver`] wired
+//! into the harness builder at session construction time. Callers no
+//! longer construct the log or the observer directly — the session
+//! always installs the pair so the observer and the log cannot be
+//! mismatched.
 //!
-//! [`LogDestination`]: crate::sink::LogDestination
+//! The destination is fixed at construction. Subsequent attempts to
+//! rebind it are rejected with a panic so a misuse is loud rather than
+//! silently re-routing events.
+//!
+//! [`Observer`]: harness_core::event_bus::Observer
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -19,70 +25,68 @@ use std::sync::Arc;
 use harness_core::Event;
 use harness_core::event_bus::Observer;
 use parking_lot::Mutex;
-use parking_lot::RwLock;
 
 use crate::sink::LogDestination;
+use crate::sink::SinkErrorSink;
 
+/// In-memory event log fed by an [`EventLogObserver`].
+///
+/// `EventLog` is private-in-crate: callers construct it via
+/// [`crate::session::DriverSession`] and inspect it through the
+/// session's `events()` accessor. Public exposure would invite a
+/// caller to attach an observer to one harness and a log to a
+/// different driver — the exact mismatch Phase 3 closes.
 pub struct EventLog {
     inner: Mutex<VecDeque<Arc<dyn Event>>>,
-    destination: RwLock<LogDestination>,
+    destination: LogDestination,
+    sink_errors: SinkErrorSink,
 }
 
 impl EventLog {
-    pub fn new(destination: LogDestination) -> Self {
-        Self { inner: Mutex::new(VecDeque::new()), destination: RwLock::new(destination) }
+    /// Construct a log with the supplied destination. Internal-only —
+    /// callers go through [`crate::session::DriverSessionBuilder`].
+    pub(crate) fn new(destination: LogDestination, sink_errors: SinkErrorSink) -> Self {
+        Self { inner: Mutex::new(VecDeque::new()), destination, sink_errors }
     }
 
-    pub fn push(&self, ev: Arc<dyn Event>) {
-        let dest = self.destination.read().clone();
-        if matches!(dest, LogDestination::Discard) {
+    pub(crate) fn push(&self, ev: Arc<dyn Event>) {
+        if matches!(self.destination, LogDestination::Discard) {
             return;
         }
-        if matches!(dest, LogDestination::Stdout | LogDestination::Stderr | LogDestination::File(_))
-        {
+        if matches!(
+            self.destination,
+            LogDestination::Stdout | LogDestination::Stderr | LogDestination::File(_)
+        ) {
             let line =
                 serde_json::to_string(&ev).unwrap_or_else(|_| "<unserializable event>".to_string());
-            dest.write_line(&line);
+            if let Err(e) = self.destination.write_line(&line) {
+                tracing::warn!(error = %e, destination = ?self.destination, "sink write failed");
+                self.sink_errors
+                    .record(crate::sink::SinkError { destination: self.destination.clone(), error: e });
+            }
         }
         self.inner.lock().push_back(ev);
     }
 
-    pub fn snapshot(&self) -> Vec<Arc<dyn Event>> {
+    pub(crate) fn snapshot(&self) -> Vec<Arc<dyn Event>> {
         self.inner.lock().iter().cloned().collect()
     }
 
-    pub fn clear(&self) {
-        self.inner.lock().clear();
-    }
-
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.inner.lock().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.lock().is_empty()
-    }
-
-    pub fn destination(&self) -> LogDestination {
-        self.destination.read().clone()
-    }
-
-    pub fn set_destination(&self, dest: LogDestination) {
-        *self.destination.write() = dest;
     }
 }
 
-pub struct EventLogObserver {
+/// Observer that forwards every event into an [`EventLog`]. Private
+/// in-crate — the session owns one instance per `DriverSession` and
+/// no public surface lets a caller attach it to a different log.
+pub(crate) struct EventLogObserver {
     log: Arc<EventLog>,
 }
 
 impl EventLogObserver {
-    pub fn new(log: Arc<EventLog>) -> Self {
+    pub(crate) fn new(log: Arc<EventLog>) -> Self {
         Self { log }
-    }
-
-    pub fn log(&self) -> Arc<EventLog> {
-        self.log.clone()
     }
 }
 

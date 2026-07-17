@@ -1,32 +1,41 @@
 //! In-process façade for driving a [`harness_core::Harness`].
 //!
-//! The driver holds a harness, an in-memory event log, an optional tracing
-//! capture layer, and a tokio drain task that forwards `send`/`cancel` calls
-//! into live agent mailboxes. In Phase 1 the driver only supports the
-//! harness-only mode — there is no TUI rendering. `render()` returns `""`.
+//! The driver exposes a [`DriverSession`] that owns the harness, an
+//! in-memory event log, an optional tracing capture layer, and an
+//! `EventStream` that drains the harness broadcast into a sequenced
+//! surface. Construction goes through [`DriverSession::builder`],
+//! which accepts a [`harness_core::HarnessBuilder`] and installs the
+//! session's internal observer into the harness before calling
+//! `try_build`. See [`DriverSessionBuilder`] for the configuration
+//! surface.
 //!
-//! See [`DriverBuilder`] for the construction API. Each destination
-//! (`HARNESS_DRIVER_EVENTS`, `HARNESS_DRIVER_LOG`) is resolved at `build()`
-//! time with the precedence: explicit builder method > env var > default
-//! (`LogDestination::Capture`).
+//! Two env vars are honoured when
+//! [`EnvironmentSource::Enabled`](session::EnvironmentSource::Enabled)
+//! is in effect: `HARNESS_DRIVER_EVENTS` and `HARNESS_DRIVER_LOG`.
+//! The default is `Disabled` (env vars are ignored). When env lookup
+//! is enabled, an env value that is set but unrecognised is surfaced
+//! as a typed [`session::ConfigError::InvalidValue`] from `build()` —
+//! there is no silent fallback.
 
-pub mod driver;
 pub mod events;
 pub mod runtime;
+pub mod session;
 pub mod sink;
 pub mod stream;
 pub mod tracing_capture;
 
-pub use driver::Driver;
-pub use driver::DriverBuilder;
-pub use driver::Mode;
-pub use driver::StepOutcome;
-pub use events::EventLog;
-pub use events::EventLogObserver;
-pub use runtime::DriverTui;
-pub use sink::LogDestination;
-pub use stream::EventStream;
-pub use stream::EventsSinceOutcome;
-pub use stream::WaitOutcome;
-pub use tracing_capture::LogRecord;
-pub use tracing_capture::TracingCapture;
+pub use crate::session::ConfigError;
+pub use crate::session::DriverSession;
+pub use crate::session::DriverSessionBuilder;
+pub use crate::session::EnvironmentSource;
+pub use crate::session::EventMode;
+pub use crate::session::RetentionPolicy;
+pub use crate::session::StepOutcome;
+pub use crate::runtime::DriverTui;
+pub use crate::sink::LogDestination;
+pub use crate::sink::SinkError;
+pub use crate::stream::EventStream;
+pub use crate::stream::EventsSinceOutcome;
+pub use crate::stream::WaitOutcome;
+pub use crate::tracing_capture::LogRecord;
+pub use crate::tracing_capture::TracingCapture;

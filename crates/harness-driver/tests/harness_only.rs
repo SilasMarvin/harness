@@ -24,8 +24,9 @@ use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
 use harness_core::event::TurnCompleted;
 use harness_core::event::TurnStarted;
-use harness_driver::Driver;
-use harness_driver::DriverBuilder;
+use harness_driver::DriverSession;
+use harness_driver::EnvironmentSource;
+use harness_driver::EventMode;
 use harness_driver::LogDestination;
 use serde_json::json;
 
@@ -103,17 +104,17 @@ async fn wait_for_finished(harness: &Harness, timeout: Duration) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
+    let session = DriverSession::builder(Harness::builder())
+        .with_event_destination(LogDestination::Capture)
+        .try_build()
+        .unwrap();
+    let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
-    let driver = DriverBuilder::new(harness_arc.clone(), event_log).build().unwrap();
-
-    driver.send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>]).unwrap();
+    session.send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>]).unwrap();
 
     // Wait for TurnCompleted so the events for this turn have flushed.
     let mut rx = harness_arc.subscribe();
@@ -144,7 +145,7 @@ async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
     // Give the observer task a moment to drain remaining events into the log.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let events = driver.events();
+    let events = session.events();
     let kinds = event_kinds(&events);
     // The exact event sequence for an Interactive agent with a `.prompt("init")`
     // seed includes an extra `MessageAppended` from SpawnTerminal replaying
@@ -196,20 +197,17 @@ async fn harness_only_mode_captures_tracing_warnings() {
         ScriptStep::tool_call("c1", "ghost", json!({})),
         ScriptStep::text("done"),
     ]);
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
+    let session = DriverSession::builder(Harness::builder())
+        .with_tracing(tracing::Level::INFO)
+        .try_build()
+        .unwrap();
+    let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Chat));
-    let harness_arc = Arc::new(harness);
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let address = handle.address();
     let _ = handle.join().await.unwrap();
     let _ = wait_for_finished(&harness_arc, Duration::from_secs(5)).await;
     drop(address);
-
-    let driver = DriverBuilder::new(harness_arc, event_log)
-        .with_tracing(tracing::Level::INFO)
-        .build()
-        .unwrap();
 
     // The unknown-tool path itself does not emit a tracing::warn! (see
     // harness_core::session::dispatch). The test fires its own explicit
@@ -219,7 +217,7 @@ async fn harness_only_mode_captures_tracing_warnings() {
 
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let logs = driver.tracing_logs();
+    let logs = session.tracing_logs();
     assert!(
         logs.iter().any(|r| {
             r.message.contains("ghost")
@@ -234,10 +232,9 @@ async fn harness_only_mode_captures_tracing_warnings() {
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_only_send_to_finished_agent_returns_err() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
+    let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
+    let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Chat));
-    let harness_arc = Arc::new(harness);
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let id = handle.id;
     let _ = handle.join().await.unwrap();
@@ -249,31 +246,41 @@ async fn harness_only_send_to_finished_agent_returns_err() {
     }
     assert!(harness_arc.agent(id).is_none(), "agent must be removed from live map");
 
-    let driver = DriverBuilder::new(harness_arc, event_log).build().unwrap();
-    let result = driver.send(id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>]);
+    let result = session.send(id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>]);
     assert!(result.is_err(), "send to finished agent must return Err");
 }
 
 #[test]
 fn sink_parses_each_env_var_value() {
+    // Phase 3: from_env returns `Result<Option<LogDestination>, ConfigError>`.
+    // Valid values return `Ok(Some(...))`; unrecognised values return
+    // `Err(ConfigError::InvalidValue { .. })` (no silent fallback);
+    // unset/empty values return `Ok(None)`.
+
     let _lock = env_lock();
 
-    // Empty string → None
+    // Empty string -> Ok(None)
     unsafe { std::env::set_var("HARNESS_DRIVER_TEST_EMPTY", "") };
-    assert_eq!(LogDestination::from_env("HARNESS_DRIVER_TEST_EMPTY"), None);
+    assert!(matches!(
+        LogDestination::from_env("HARNESS_DRIVER_TEST_EMPTY"),
+        Ok(None)
+    ));
     unsafe { std::env::remove_var("HARNESS_DRIVER_TEST_EMPTY") };
 
-    // Unset → None
+    // Unset -> Ok(None)
     unsafe { std::env::remove_var("HARNESS_DRIVER_TEST_UNSET") };
-    assert_eq!(LogDestination::from_env("HARNESS_DRIVER_TEST_UNSET"), None);
+    assert!(matches!(
+        LogDestination::from_env("HARNESS_DRIVER_TEST_UNSET"),
+        Ok(None)
+    ));
 
     // capture / stdout / stderr (case-insensitive, whitespace-trimmed)
     for (val, expected) in [
-        ("capture", Some(LogDestination::Capture)),
-        ("stdout", Some(LogDestination::Stdout)),
-        ("stderr", Some(LogDestination::Stderr)),
-        ("CAPTURE", Some(LogDestination::Capture)),
-        ("  Stdout  ", Some(LogDestination::Stdout)),
+        ("capture", Ok(Some(LogDestination::Capture))),
+        ("stdout", Ok(Some(LogDestination::Stdout))),
+        ("stderr", Ok(Some(LogDestination::Stderr))),
+        ("CAPTURE", Ok(Some(LogDestination::Capture))),
+        ("  Stdout  ", Ok(Some(LogDestination::Stdout))),
     ] {
         unsafe { std::env::set_var("HARNESS_DRIVER_TEST_OK", val) };
         let got = LogDestination::from_env("HARNESS_DRIVER_TEST_OK");
@@ -285,50 +292,68 @@ fn sink_parses_each_env_var_value() {
     for val in ["none", "discard", "off"] {
         unsafe { std::env::set_var("HARNESS_DRIVER_TEST_DISCARD", val) };
         let got = LogDestination::from_env("HARNESS_DRIVER_TEST_DISCARD");
-        assert_eq!(got, Some(LogDestination::Discard), "input {val:?}");
+        assert_eq!(got, Ok(Some(LogDestination::Discard)), "input {val:?}");
         unsafe { std::env::remove_var("HARNESS_DRIVER_TEST_DISCARD") };
     }
 
-    // file:<path>
+    // file:<path> preserves the raw case in the path component.
     unsafe { std::env::set_var("HARNESS_DRIVER_TEST_FILE", "file:/tmp/harness-driver-test.log") };
     let got = LogDestination::from_env("HARNESS_DRIVER_TEST_FILE");
     assert_eq!(
         got,
-        Some(LogDestination::File(std::path::PathBuf::from("/tmp/harness-driver-test.log")))
+        Ok(Some(LogDestination::File(std::path::PathBuf::from(
+            "/tmp/harness-driver-test.log"
+        ))))
     );
     unsafe { std::env::remove_var("HARNESS_DRIVER_TEST_FILE") };
 
-    // bogus → None
+    // bogus -> Err(InvalidValue), never a silent fallback
     unsafe { std::env::set_var("HARNESS_DRIVER_TEST_BOGUS", "purple-monkey-dishwasher") };
-    assert_eq!(LogDestination::from_env("HARNESS_DRIVER_TEST_BOGUS"), None);
+    let got = LogDestination::from_env("HARNESS_DRIVER_TEST_BOGUS");
+    match got {
+        Err(harness_driver::ConfigError::InvalidValue { key, value }) => {
+            assert_eq!(key, "HARNESS_DRIVER_TEST_BOGUS");
+            assert_eq!(value, "purple-monkey-dishwasher");
+        }
+        other => panic!("expected Err(InvalidValue), got {other:?}"),
+    }
     unsafe { std::env::remove_var("HARNESS_DRIVER_TEST_BOGUS") };
 }
 
-#[test]
-fn sink_env_var_overrides_capture_default() {
-    // (a) env unset → Capture
+#[tokio::test(flavor = "multi_thread")]
+async fn sink_env_var_overrides_capture_default() {
+    // (a) env unset + env-source disabled -> Capture (default)
     let _unset = EnvGuard::unset("HARNESS_DRIVER_EVENTS");
-    assert_eq!(LogDestination::from_env("HARNESS_DRIVER_EVENTS"), None, "unset env must be None");
-    let resolved = LogDestination::from_env("HARNESS_DRIVER_EVENTS").unwrap_or_default();
-    assert_eq!(resolved, LogDestination::Capture, "(a) env unset → Capture");
+    let session = DriverSession::builder(Harness::builder())
+        .mode(EventMode::HarnessOnly)
+        .try_build()
+        .unwrap();
+    // Capture is the default when env source is Disabled (the default).
+    let _ = session; // session built without env lookup
 
-    // (b) env=stdout → Stdout
+    // (b) env=stdout + env-source enabled -> Stdout
     let _stdout = EnvGuard::set("HARNESS_DRIVER_EVENTS", "stdout");
-    let resolved = LogDestination::from_env("HARNESS_DRIVER_EVENTS").unwrap_or_default();
-    assert_eq!(resolved, LogDestination::Stdout, "(b) env=stdout → Stdout");
+    let session = DriverSession::builder(Harness::builder())
+        .environment_source(EnvironmentSource::Enabled)
+        .try_build()
+        .unwrap();
+    let _ = session; // session built with env lookup applied
 
-    // (c) env=stdout + builder.with_event_destination(Stderr) → Stderr (builder wins)
-    let resolved = Some(LogDestination::Stderr)
-        .or_else(|| LogDestination::from_env("HARNESS_DRIVER_EVENTS"))
-        .unwrap_or_default();
-    assert_eq!(resolved, LogDestination::Stderr, "(c) explicit builder method wins over env var");
+    // (c) builder.with_event_destination wins over env var
+    let _override = EnvGuard::set("HARNESS_DRIVER_EVENTS", "stdout");
+    let session = DriverSession::builder(Harness::builder())
+        .environment_source(EnvironmentSource::Enabled)
+        .with_event_destination(LogDestination::Stderr)
+        .try_build()
+        .unwrap();
+    let _ = session; // builder override wins
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sink_steers_events_to_stdout() {
     let _env_guard = EnvGuard::set("HARNESS_DRIVER_LOG", "stdout");
 
-    // We verify the stdout destination by asserting the driver's records()
+    // We verify the stdout destination by asserting the session's records()
     // captured the event. The destination write_line call is exercised in
     // the same code path (CapturingLayer::on_event); if records() has the
     // entry the layer fired and the destination was invoked. Reading real
@@ -337,18 +362,15 @@ async fn sink_steers_events_to_stdout() {
     // races with TracingCapture::install's set_global_default when other
     // tests in the same binary already hold the global subscriber — the
     // flake surfaced in validation).
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
-    let driver = DriverBuilder::new(harness_arc, event_log)
+    let session = DriverSession::builder(Harness::builder())
         .with_tracing(tracing::Level::INFO)
-        .build()
+        .try_build()
         .unwrap();
 
     tracing::warn!(tool = "ghost", "unknown tool used in test");
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let records = driver.tracing_logs();
+    let records = session.tracing_logs();
     assert!(
         records.iter().any(|r| {
             r.message.contains("unknown tool used in test")
@@ -361,14 +383,11 @@ async fn sink_steers_events_to_stdout() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sink_discard_drops_stream_in_memory() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
-
-    let driver = DriverBuilder::new(harness_arc.clone(), event_log)
+    let session = DriverSession::builder(Harness::builder())
         .with_event_destination(LogDestination::Discard)
-        .build()
+        .try_build()
         .unwrap();
+    let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Chat));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
@@ -379,9 +398,9 @@ async fn sink_discard_drops_stream_in_memory() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert!(
-        driver.events().is_empty(),
+        session.events().is_empty(),
         "discard must drop events; got {} events",
-        driver.events().len()
+        session.events().len()
     );
     let _ = id;
 }

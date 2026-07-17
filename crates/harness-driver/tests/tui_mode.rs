@@ -25,9 +25,8 @@ use harness_core::Text;
 use harness_core::event::AgentFinished;
 use harness_core::event::TextDelta;
 use harness_core::mailbox::Signal;
-use harness_driver::Driver;
-use harness_driver::DriverBuilder;
-use harness_driver::LogDestination;
+use harness_driver::DriverSession;
+use harness_driver::EventMode;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::Paragraph;
@@ -133,18 +132,14 @@ async fn wait_for_finished(harness: &Harness, timeout: Duration) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_injects_key_into_panel() {
     let record: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
-
-    let mut driver = DriverBuilder::new(harness_arc, event_log)
-        .with_tui(40, 5)
+    let mut session = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 40, height: 5 })
         .with_panel(Box::new(RecordingPanel::new(record.clone())))
-        .build()
+        .try_build()
         .unwrap();
 
-    driver.inject_key(KeyCode::Char('x')).unwrap();
-    driver.step();
+    session.inject_key(KeyCode::Char('x')).unwrap();
+    session.step();
 
     let record = record.lock().unwrap();
     assert!(
@@ -155,20 +150,16 @@ async fn tui_mode_injects_key_into_panel() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_render_returns_text_after_panel_writes() {
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
-
-    let mut driver = DriverBuilder::new(harness_arc, event_log)
-        .with_tui(40, 5)
+    let mut session = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 40, height: 5 })
         .with_panel(Box::new(HelloPanel))
-        .build()
+        .try_build()
         .unwrap();
 
     // First step draws the initial framebuffer; HelloPanel paints "hello".
-    driver.step();
+    session.step();
 
-    let rendered = driver.render();
+    let rendered = session.render();
     assert!(
         rendered.contains("hello"),
         "expected rendered framebuffer to contain `hello`, got: {rendered:?}"
@@ -178,12 +169,15 @@ async fn tui_mode_render_returns_text_after_panel_writes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_can_be_combined_with_harness_events() {
     let record: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    let harness_arc = Arc::new(harness);
+    let session = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 40, height: 5 })
+        .with_panel(Box::new(RecordingPanel::new(record.clone())))
+        .try_build()
+        .unwrap();
+    let harness_arc = session.harness().clone();
 
     // Drive a scripted agent so we get a `TextDelta` broadcast. Using
-    // `Interactive` (rather than `Chat`) lets `driver.send` deterministically
+    // `Interactive` (rather than `Chat`) lets `session.send` deterministically
     // trigger the turn even after the driver has subscribed to the broadcast
     // bus; `Chat` would race against `execute().await` returning.
     let provider = ScriptedProvider::new(vec![ScriptStep::deltas("hi")]);
@@ -192,15 +186,10 @@ async fn tui_mode_can_be_combined_with_harness_events() {
     let root_id = handle.id;
     let address = handle.address();
 
-    let mut driver = DriverBuilder::new(harness_arc.clone(), event_log)
-        .with_tui(40, 5)
-        .with_panel(Box::new(RecordingPanel::new(record.clone())))
-        .build()
-        .unwrap();
-
+    let mut driver = session;
     driver.send(root_id, vec![Box::new(Text { text: "go".into() }) as Box<dyn Block>]).unwrap();
 
-    // The `send` only enqueues a `Deliver` onto the driver's bridge task;
+    // The `send` only enqueues a `Deliver` onto the session's bridge task;
     // the agent needs to actually run a turn and broadcast a TextDelta, and
     // the driver needs to drain that event into the runtime. All of that is
     // async, so poll the recording panel until it sees the event or we hit

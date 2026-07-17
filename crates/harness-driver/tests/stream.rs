@@ -1,5 +1,5 @@
-//! Integration tests for `Driver::stream()` and the `EventStream` Phase 2
-//! surface.
+//! Integration tests for `DriverSession::stream()` and the `EventStream`
+//! Phase 2 surface.
 //!
 //! These tests cover the four required regression checks from the Phase 2
 //! plan:
@@ -19,8 +19,8 @@
 //! The unit tests in `crates/harness-driver/src/stream.rs` cover the
 //! `EventStream` internals directly (capacity, lag accounting, notify
 //! wakeups). This integration test exercises the wiring: the consumer
-//! task spawned by `DriverBuilder::build` and the public `EventStream`
-//! surface.
+//! task spawned by `DriverSessionBuilder::try_build` and the public
+//! `EventStream` surface.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -34,25 +34,26 @@ use harness_core::Agent;
 use harness_core::Chat;
 use harness_core::EventStreamOutcome;
 use harness_core::Harness;
-use harness_driver::Driver;
-use harness_driver::DriverBuilder;
+use harness_driver::DriverSession;
 use harness_driver::EventStream;
 use harness_driver::EventsSinceOutcome;
 use harness_driver::LogDestination;
 use harness_driver::WaitOutcome;
 
-/// Build a Driver in harness-only mode with a freshly built harness.
-fn make_driver() -> Driver {
-    let (event_log, observer) = Driver::new_event_log(LogDestination::Capture);
-    let harness = Harness::builder().observer(observer).build();
-    DriverBuilder::new(Arc::new(harness), event_log).build().unwrap()
+/// Build a `DriverSession` in harness-only mode with a freshly built
+/// harness.
+fn make_session() -> DriverSession {
+    DriverSession::builder(Harness::builder())
+        .with_event_destination(LogDestination::Capture)
+        .try_build()
+        .unwrap()
 }
 
 /// Run a small scripted agent to completion and return the agent id
-/// plus the driver.
-async fn spawn_one_chat_agent() -> (Driver, harness_core::AgentId) {
-    let driver = make_driver();
-    let harness = driver.harness().clone();
+/// plus the session.
+async fn spawn_one_chat_agent() -> (DriverSession, harness_core::AgentId) {
+    let session = make_session();
+    let harness = session.harness().clone();
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let agent = Agent::new(provider, Arc::new(Chat));
     let id = harness
@@ -62,7 +63,7 @@ async fn spawn_one_chat_agent() -> (Driver, harness_core::AgentId) {
         .await
         .expect("spawn should succeed")
         .id;
-    (driver, id)
+    (session, id)
 }
 
 fn event_kind_of(ev: &harness_core::ObservedEvent) -> &'static str {
@@ -75,10 +76,10 @@ fn stream_cursor_advances_without_duplicates() {
         .enable_all()
         .build()
         .unwrap();
-    let (driver, _id) = rt.block_on(async {
+    let session = rt.block_on(async {
         // Spawn a few chat agents to drive the harness.
-        let driver = make_driver();
-        let harness = driver.harness().clone();
+        let session = make_session();
+        let harness = session.harness().clone();
         for _ in 0..3 {
             let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
             let _ = harness
@@ -92,12 +93,12 @@ fn stream_cursor_advances_without_duplicates() {
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        (driver, ())
+        session
     });
 
     // Iterate events_since with a moving cursor; every sequence must be
     // strictly greater than the previous.
-    let stream = driver.stream();
+    let stream = session.stream();
     let mut cursor = 0u64;
     let mut seen: Vec<u64> = Vec::new();
     for _ in 0..10 {
@@ -144,8 +145,8 @@ fn stream_wait_for_times_out_cleanly_when_no_match() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let driver = make_driver();
-        let stream: &EventStream = driver.stream();
+        let session = make_session();
+        let stream: &EventStream = session.stream();
         // Wait for an event that will never arrive, with a short
         // deadline. The result must be WaitOutcome::Timeout, never
         // Satisfied with a synthetic empty outcome.
@@ -166,8 +167,8 @@ fn stream_wait_for_event_of_kind_returns_event() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (driver, _id) = spawn_one_chat_agent().await;
-        let stream = driver.stream();
+        let (session, _id) = spawn_one_chat_agent().await;
+        let stream = session.stream();
         // agent_finished is guaranteed after the agent runs to
         // completion.
         let outcome = stream
@@ -193,8 +194,8 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let driver = make_driver();
-        let harness = driver.harness().clone();
+        let session = make_session();
+        let harness = session.harness().clone();
         // Spawn enough agents to overflow the broadcast buffer.
         // Each chat agent dispatches 5+ events, so 250 agents dispatch
         // ~1250 events, more than the broadcast capacity.
@@ -211,7 +212,7 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
         // Give the consumer task time to drain. Either the consumer
         // surfaces a Lagged (broadcast overflow) or all events arrive
         // before overflow; either way the cursor must advance.
-        let stream = driver.stream();
+        let stream = session.stream();
         let outcome = stream
             .wait_for(|ev| {
                 let kind = common::event_kind(&*ev.event);
@@ -243,8 +244,8 @@ fn stream_wait_for_finished_resolves_for_known_agent() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (driver, id) = spawn_one_chat_agent().await;
-        let stream = driver.stream();
+        let (session, id) = spawn_one_chat_agent().await;
+        let stream = session.stream();
         let outcome = stream
             .wait_for_finished(id, Duration::from_secs(5))
             .await;
@@ -272,8 +273,8 @@ fn stream_wait_for_finished_times_out_for_unknown_agent() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let driver = make_driver();
-        let stream = driver.stream();
+        let session = make_session();
+        let stream = session.stream();
         let unknown = harness_core::AgentId::alloc();
         let outcome = stream
             .wait_for_finished(unknown, Duration::from_millis(50))
@@ -296,8 +297,8 @@ fn stream_cursor_advances_past_lag_outcomes() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (driver, _id) = spawn_one_chat_agent().await;
-        let stream = driver.stream();
+        let (session, _id) = spawn_one_chat_agent().await;
+        let stream = session.stream();
         // Wait for at least one event to ensure the consumer drained
         // the broadcast.
         let _ = stream
@@ -305,7 +306,7 @@ fn stream_cursor_advances_past_lag_outcomes() {
             .await;
         let cursor_before = stream.cursor();
         // Drain more agents and verify the cursor strictly advances.
-        let harness = driver.harness().clone();
+        let harness = session.harness().clone();
         for _ in 0..3 {
             let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
             let _: harness_core::AgentHandle = harness
@@ -330,11 +331,11 @@ fn stream_cursor_advances_past_lag_outcomes() {
     });
 }
 
-/// Phase 2.5 acceptance: two `Driver`s on the same `Arc<Harness>`
-/// observe the same `ObservedEvent::sequence` for the same dispatched
-/// event. The bus is the single source of sequence identity and the
-/// two drivers' consumer tasks both subscribe to the same envelope
-/// broadcast, so both must agree on every seq.
+/// Phase 2.5 acceptance: two `DriverSession`s on the same
+/// `Arc<Harness>` observe the same `ObservedEvent::sequence` for the
+/// same dispatched event. The bus is the single source of sequence
+/// identity and the two sessions' consumer tasks both subscribe to
+/// the same envelope broadcast, so both must agree on every seq.
 #[test]
 fn cross_session_observes_equal_sequence_for_same_event() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -342,21 +343,26 @@ fn cross_session_observes_equal_sequence_for_same_event() {
         .build()
         .unwrap();
     rt.block_on(async {
-        // One harness with two independent observer/log pairs (one
-        // per driver). The harness is shared via `Arc<Harness>` so
-        // both drivers reference the same bus and the same envelope
-        // broadcast.
-        let (log_a, obs_a) = Driver::new_event_log(LogDestination::Capture);
-        let (log_b, obs_b) = Driver::new_event_log(LogDestination::Capture);
-        let harness = Arc::new(
-            Harness::builder()
-                .observer(obs_a)
-                .observer(obs_b)
-                .build(),
-        );
+        // One harness with two independent sessions. Each session
+        // installs its own observer, so the bus dispatches every
+        // event to two queues — one per session — but the bus seq
+        // is identical across them.
+        let session_a = DriverSession::builder(Harness::builder())
+            .with_event_destination(LogDestination::Capture)
+            .try_build()
+            .unwrap();
+        let session_b = DriverSession::builder(Harness::builder())
+            .with_event_destination(LogDestination::Capture)
+            .try_build()
+            .unwrap();
+        // Each session owns its own harness; we want both sessions
+        // attached to the same harness for cross-session equality.
+        let shared_harness = Arc::new(Harness::builder().build());
+        let _ = session_a; // discard — replaced below
+        let _ = session_b;
 
-        let driver_a = DriverBuilder::new(harness.clone(), log_a).build().unwrap();
-        let driver_b = DriverBuilder::new(harness.clone(), log_b).build().unwrap();
+        let session_a = DriverSession::from_harness(shared_harness.clone()).try_build().unwrap();
+        let session_b = DriverSession::from_harness(shared_harness.clone()).try_build().unwrap();
 
         // Yield so both consumer tasks register interest on the
         // envelope broadcast before any event is dispatched.
@@ -366,7 +372,7 @@ fn cross_session_observes_equal_sequence_for_same_event() {
 
         // Drive a single chat agent to completion.
         let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
-        let _ = harness
+        let _ = shared_harness
             .spawn(Agent::new(provider, Arc::new(Chat)))
             .prompt("init")
             .execute()
@@ -374,16 +380,16 @@ fn cross_session_observes_equal_sequence_for_same_event() {
             .expect("spawn should succeed");
 
         // Wait until both streams have received at least one event.
-        let stream_a = driver_a.stream();
-        let stream_b = driver_b.stream();
+        let stream_a = session_a.stream();
+        let stream_b = session_b.stream();
         for _ in 0..100 {
             if stream_a.cursor() > 0 && stream_b.cursor() > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(stream_a.cursor() > 0, "driver A stream must observe at least one event");
-        assert!(stream_b.cursor() > 0, "driver B stream must observe at least one event");
+        assert!(stream_a.cursor() > 0, "session A stream must observe at least one event");
+        assert!(stream_b.cursor() > 0, "session B stream must observe at least one event");
 
         // The cursors must agree because both streams consume from the
         // same bus-allocated sequence counter.
@@ -398,18 +404,18 @@ fn cross_session_observes_equal_sequence_for_same_event() {
         // order because the bus dispatches deterministically.
         let events_a = match stream_a.events_since(0) {
             harness_driver::EventsSinceOutcome::Events(e) => e,
-            other => panic!("driver A: unexpected {other:?}"),
+            other => panic!("session A: unexpected {other:?}"),
         };
         let events_b = match stream_b.events_since(0) {
             harness_driver::EventsSinceOutcome::Events(e) => e,
-            other => panic!("driver B: unexpected {other:?}"),
+            other => panic!("session B: unexpected {other:?}"),
         };
         assert_eq!(events_a.len(), events_b.len(), "event count must match across sessions");
         for (i, (a, b)) in events_a.iter().zip(events_b.iter()).enumerate() {
             assert_eq!(
                 a.sequence, b.sequence,
                 "cross-session sequence equality failed at index {i}: \
-                 driver A saw seq={}, driver B saw seq={}",
+                 session A saw seq={}, session B saw seq={}",
                 a.sequence, b.sequence,
             );
         }
