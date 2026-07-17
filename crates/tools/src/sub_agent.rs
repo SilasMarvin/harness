@@ -162,12 +162,11 @@ mod tests {
                     }
                     Step::Error(e) => yield ProviderEvent::Error(e),
                     Step::ToolCall { name, input } => {
-                        let mut content: Content = Vec::new();
-                        content.push(Box::new(ToolUse {
+                        let content: Content = vec![Box::new(ToolUse {
                             id: "test-call-id".into(),
                             name,
                             input,
-                        }));
+                        })];
                         yield ProviderEvent::Done {
                             content,
                             stop: StopReason::ToolUse,

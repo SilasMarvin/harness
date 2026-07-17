@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use frontend_tui::runtime::Runtime;
-use harness_core::Event as HarnessEvent;
+use harness_core::ObservedEvent;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::broadcast::Receiver;
@@ -19,14 +19,14 @@ use tokio::sync::broadcast::Receiver;
 pub struct DriverTui {
     pub runtime: Runtime,
     pub terminal: Terminal<TestBackend>,
-    pub harness_rx: Receiver<Arc<dyn HarnessEvent>>,
+    pub harness_rx: Receiver<Arc<ObservedEvent>>,
 }
 
 impl DriverTui {
     pub fn new(
         runtime: Runtime,
         terminal: Terminal<TestBackend>,
-        harness_rx: Receiver<Arc<dyn HarnessEvent>>,
+        harness_rx: Receiver<Arc<ObservedEvent>>,
     ) -> Self {
         Self { runtime, terminal, harness_rx }
     }

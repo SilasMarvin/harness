@@ -49,6 +49,17 @@ pub trait Journal: Send + Sync {
         let _ = (agent, history_json);
         Ok(())
     }
+
+    /// Maximum `Record::seq` value persisted across all agents, used by
+    /// `HarnessBuilder::try_build` to rehydrate the bus's sequence
+    /// counter so restart-stable `Record::seq` values survive a process
+    /// restart. The default impl returns `Ok(None)` so journals that
+    /// cannot cheaply answer (in-memory caches, write-only sinks, etc.)
+    /// opt out cleanly. File-backed journals should override and
+    /// implement a tail-first scan.
+    fn max_seq(&self) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
 }
 
 pub fn project(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>> {
@@ -77,4 +88,6 @@ impl Journal for NoopJournal {
     fn load(&self, _agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
         Box::pin(futures::stream::empty())
     }
+    // Inherits the default `max_seq` returning `Ok(None)`: a no-op
+    // journal has no persisted state to rehydrate from.
 }

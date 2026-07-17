@@ -90,8 +90,8 @@ async fn wait_for_finished(harness: &Harness, timeout: Duration) -> bool {
             return false;
         }
         match tokio::time::timeout(remaining, rx.recv()).await {
-            Ok(Ok(ev)) => {
-                if ev.as_any().downcast_ref::<AgentFinished>().is_some() {
+            Ok(Ok(observed)) => {
+                if observed.event.as_any().downcast_ref::<AgentFinished>().is_some() {
                     return true;
                 }
             }
@@ -126,8 +126,8 @@ async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
         )
         .await
         {
-            Ok(Ok(ev)) => {
-                if ev.as_any().downcast_ref::<TurnCompleted>().is_some() {
+            Ok(Ok(observed)) => {
+                if observed.event.as_any().downcast_ref::<TurnCompleted>().is_some() {
                     turn_done = true;
                 }
             }

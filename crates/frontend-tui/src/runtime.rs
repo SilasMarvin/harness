@@ -14,6 +14,7 @@ use crossterm::event::EventStream;
 use futures::StreamExt;
 use harness_core::Event as HarnessEvent;
 use harness_core::Harness;
+use harness_core::ObservedEvent;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tracing::warn;
@@ -345,7 +346,7 @@ impl Runtime {
     /// The caller is responsible for calling `apply_commands()` afterwards.
     pub(super) async fn step(
         &mut self,
-        harness_rx: &mut tokio::sync::broadcast::Receiver<Arc<dyn HarnessEvent>>,
+        harness_rx: &mut tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
         input: &mut EventStream,
         tick: &mut tokio::time::Interval,
     ) -> StepOutcome {
@@ -370,7 +371,7 @@ impl Runtime {
         }
 
         enum Source {
-            Harness(Option<Arc<dyn HarnessEvent>>),
+            Harness(Option<Arc<ObservedEvent>>),
             Input(Option<CtEvent>),
             Tick,
         }
@@ -382,7 +383,11 @@ impl Runtime {
         };
         match cr {
             Source::Harness(Some(he)) => {
-                self.dispatch_broadcast(&Event::Harness(he));
+                // Forward the bus-allocated envelope's inner event to the
+                // dispatch layer; the envelope carries the sequence number
+                // for cursor-aware consumers but the panel surface only
+                // needs the underlying `Arc<dyn Event>`.
+                self.dispatch_broadcast(&Event::Harness(he.event.clone()));
                 if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp }
             }
             Source::Harness(None) => StepOutcome::Quit,

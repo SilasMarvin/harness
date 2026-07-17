@@ -14,6 +14,7 @@ pub mod driver;
 pub mod events;
 pub mod runtime;
 pub mod sink;
+pub mod stream;
 pub mod tracing_capture;
 
 pub use driver::Driver;
@@ -24,5 +25,8 @@ pub use events::EventLog;
 pub use events::EventLogObserver;
 pub use runtime::DriverTui;
 pub use sink::LogDestination;
+pub use stream::EventStream;
+pub use stream::EventsSinceOutcome;
+pub use stream::WaitOutcome;
 pub use tracing_capture::LogRecord;
 pub use tracing_capture::TracingCapture;

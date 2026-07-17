@@ -241,7 +241,7 @@ mod tests {
 
     use super::SubAgentViewer;
 
-    fn viewer<'a>(rt: &'a Runtime, id: PanelId) -> &'a SubAgentViewer {
+    fn viewer(rt: &Runtime, id: PanelId) -> &SubAgentViewer {
         rt.panels()
             .get(&id)
             .expect("panel registered")

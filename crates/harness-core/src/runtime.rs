@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -56,12 +57,37 @@ pub struct RuntimeShared {
     pub(crate) tool_terminal: Arc<dyn Terminal<ToolCall>>,
     pub(crate) extensions: Extensions,
     pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
-    pub(crate) broadcast: tokio::sync::broadcast::Sender<Arc<dyn Event>>,
+    /// Single bus-allocated broadcast channel. Carries the
+    /// [`crate::event_envelope::ObservedEvent`] envelope — every
+    /// consumer subscribes via [`Harness::subscribe`] and dereferences
+    /// `ObservedEvent::event` to reach the underlying `Arc<dyn Event>`.
+    pub(crate) envelope_broadcast: tokio::sync::broadcast::Sender<Arc<crate::event_envelope::ObservedEvent>>,
     pub(crate) live_agents: Arc<AtomicUsize>,
     pub(crate) agents: parking_lot::Mutex<HashMap<AgentId, AgentRef>>,
     pub(crate) config: Arc<RuntimeConfig>,
     pub(crate) cancel_root: CancellationToken,
     pub(crate) journal: Option<Arc<dyn Journal>>,
+    /// Observer entries owned by the runtime. Each entry pairs an
+    /// observer queue with the [`JoinHandle`] of the task that drains
+    /// it; the runtime exposes these via [`Harness::take_observer_tasks`]
+    /// and joins them in [`Harness::shutdown_observers`].
+    pub(crate) observers: parking_lot::Mutex<Vec<ObserverEntry>>,
+}
+
+/// Result of [`Harness::shutdown_observers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownObserverResult {
+    /// Number of observer task [`JoinHandle`]s that resolved within
+    /// the deadline.
+    pub joined: usize,
+    /// Number of observer task [`JoinHandle`]s that did not resolve
+    /// within the deadline.
+    pub remaining: usize,
+    /// True when the dispatch task finished before its portion of the
+    /// deadline elapsed. The bus closes observer queues during its
+    /// shutdown path; if the dispatch task did not finish in time the
+    /// shutdown helper closes the queues itself before joining.
+    pub dispatch_finished: bool,
 }
 
 pub struct Harness {
@@ -77,6 +103,18 @@ impl Clone for Harness {
         // it. This is sufficient for peers (e.g. the frontend bridge) that only
         // need to query live agents.
         Self { shared: self.shared.clone(), dispatch: std::sync::Mutex::new(None) }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        // Cancel the runtime's cancellation token so the bus exits its
+        // recv loop, which in turn closes every observer queue. The
+        // observer tasks wake from `permits.acquire()` and exit. We
+        // cannot await the join handles from `Drop`; callers that need
+        // to observe completion must call [`Harness::shutdown_observers`]
+        // or [`Harness::take_observer_tasks`] before dropping.
+        self.shared.cancel_root.cancel();
     }
 }
 
@@ -101,8 +139,22 @@ impl Harness {
         self.spawn(agent).resume_from(id).execute().await
     }
 
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<dyn Event>> {
-        self.shared.broadcast.subscribe()
+    /// Subscribe to the bus's [`ObservedEvent`] envelope channel. The
+    /// returned receiver carries the bus-allocated [`Sequence`] for
+    /// every dispatched event; it is identical to the `Record::seq`
+    /// persisted by the bus at the same instant. Two consumers on the
+    /// same `Arc<Harness>` see the same `Sequence` for the same
+    /// dispatched event because both receive the same envelope.
+    ///
+    /// Dereference [`crate::event_envelope::ObservedEvent::event`] to
+    /// reach the underlying `&dyn Event` for pattern-matching; the
+    /// `Arc<dyn Event>` deref is transparent and existing downcast
+    /// call sites (`as_any().downcast_ref::<Variant>()`) compile
+    /// unchanged after the deref.
+    pub fn subscribe(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<Arc<crate::event_envelope::ObservedEvent>> {
+        self.shared.envelope_broadcast.subscribe()
     }
 
     /// Look up a live agent by id. Returns `None` after the agent's
@@ -120,6 +172,66 @@ impl Harness {
         if let Some(h) = handle {
             let _ = h.await;
         }
+    }
+
+    /// Take the observer task [`JoinHandle`]s out of the runtime.
+    ///
+    /// Each handle drives one [`Observer`] task that drains an
+    /// [`ObserverQueue`](crate::event_bus::ObserverQueue). After
+    /// this call the runtime no longer tracks them, so a second call
+    /// returns an empty `Vec`. Used by [`Harness::shutdown_observers`]
+    /// and by tests that need to await observer task completion
+    /// directly.
+    pub fn take_observer_tasks(&self) -> Vec<JoinHandle<()>> {
+        self.shared
+            .observers
+            .lock()
+            .iter_mut()
+            .filter_map(|entry| entry.task.lock().take())
+            .collect()
+    }
+
+    /// Shutdown every observer task with a deadline.
+    ///
+    /// Cancels the runtime's cancellation token, awaits the dispatch
+    /// task to finish (within half the deadline), then joins every
+    /// observer task within the remaining time. If the dispatch task
+    /// did not finish in time the helper closes each observer queue
+    /// itself so the consumer tasks can exit their recv loops.
+    ///
+    /// This is the canonical lifecycle helper for callers — including
+    /// the planned `DriverSession::shutdown` — that own a [`Harness`]
+    /// and need to wait for observer tasks to terminate before
+    /// reporting shutdown complete.
+    pub async fn shutdown_observers(&self, deadline: Duration) -> ShutdownObserverResult {
+        self.shared.cancel_root.cancel();
+
+        let dispatch_budget = deadline / 2;
+        let dispatch_handle = self.dispatch.lock().unwrap().take();
+        let dispatch_finished = match dispatch_handle {
+            Some(h) => tokio::time::timeout(dispatch_budget, h).await.is_ok(),
+            None => true,
+        };
+        if !dispatch_finished {
+            // The bus did not exit in time. Close the queues
+            // synchronously so the consumer tasks can finish.
+            let entries = self.shared.observers.lock();
+            for entry in entries.iter() {
+                entry.queue.close();
+            }
+        }
+
+        let observer_tasks = self.take_observer_tasks();
+        let join_budget = deadline.saturating_sub(dispatch_budget);
+        let mut joined = 0usize;
+        let mut remaining = 0usize;
+        for task in observer_tasks {
+            match tokio::time::timeout(join_budget, task).await {
+                Ok(_) => joined += 1,
+                Err(_) => remaining += 1,
+            }
+        }
+        ShutdownObserverResult { joined, remaining, dispatch_finished }
     }
 }
 
@@ -181,35 +293,62 @@ impl HarnessBuilder {
         self
     }
 
-    pub fn build(self) -> Harness {
+    /// Construct the harness. Any error from the journal's
+    /// [`crate::journal::Journal::max_seq`] read is surfaced via
+    /// [`Result`]; the bus atomic is **never** silently reset to `0`
+    /// after a journal read failure.
+    ///
+    /// Use this in production code that needs to handle rehydration
+    /// errors explicitly. Tests and examples that do not need typed
+    /// error handling can continue to call [`Self::build`], which
+    /// delegates here and panics loudly on journal read failure.
+    pub fn try_build(self) -> crate::Result<Harness> {
         let model_mw = self.model_mw;
         let spawn_mw = self.spawn_mw;
         let config = Arc::new(self.config);
+
+        // Phase 2.5: seed the bus's sequence counter from the journal's
+        // high-water mark so the first record appended after a process
+        // restart is `max(prior seq) + 1`. A journal whose `max_seq`
+        // returns `Ok(None)` (the default impl) falls back to `0`,
+        // preserving the behavior of pre-Phase-2.5 harnesses. A journal
+        // whose `max_seq` returns `Err` propagates the error and the
+        // harness is not constructed.
+        let start_seq: u64 = match &self.journal {
+            Some(j) => j
+                .max_seq()?
+                .map(|n| n.saturating_add(1))
+                .unwrap_or(0),
+            None => 0,
+        };
 
         let cancel_root = CancellationToken::new();
         let live_agents = Arc::new(AtomicUsize::new(0));
         let (events_tx, events_rx) = mpsc::unbounded_channel::<Arc<dyn Event>>();
 
-        let (broadcast, _) = tokio::sync::broadcast::channel(1024);
+        let (envelope_broadcast, _) =
+            tokio::sync::broadcast::channel::<Arc<crate::event_envelope::ObservedEvent>>(1024);
 
         let mut observers: Vec<ObserverEntry> = Vec::new();
+        let mut bus_queues: Vec<Arc<ObserverQueue>> = Vec::with_capacity(self.observers.len());
         for o in self.observers {
             let queue = Arc::new(ObserverQueue::new(256));
             let o2 = o.clone();
             let q2 = queue.clone();
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 while let Some(ev) = q2.recv().await {
                     o2.observe_arc(ev).await;
                 }
             });
-            observers.push(ObserverEntry { queue });
+            observers.push(ObserverEntry { queue: queue.clone(), task: parking_lot::Mutex::new(Some(task)) });
+            bus_queues.push(queue);
         }
 
         let bus = EventBus {
-            observers,
+            observers: bus_queues,
             journal: self.journal.clone(),
-            broadcast: broadcast.clone(),
-            seq: Arc::new(AtomicUsize::new(0)),
+            envelope_broadcast: envelope_broadcast.clone(),
+            seq: Arc::new(AtomicUsize::new(start_seq as usize)),
             shutdown: cancel_root.clone(),
         };
 
@@ -224,15 +363,33 @@ impl HarnessBuilder {
             tool_terminal: Arc::new(ToolCallTerminal),
             extensions: self.extensions,
             events: events_tx,
-            broadcast,
+            envelope_broadcast,
             live_agents,
             agents: parking_lot::Mutex::new(HashMap::new()),
             config,
             cancel_root,
             journal: self.journal,
+            observers: parking_lot::Mutex::new(observers),
         });
 
-        Harness { shared, dispatch: std::sync::Mutex::new(Some(dispatch)) }
+        Ok(Harness { shared, dispatch: std::sync::Mutex::new(Some(dispatch)) })
+    }
+
+    /// Construct the harness. Delegates to [`Self::try_build`] and
+    /// panics with a descriptive message if the journal's
+    /// [`crate::journal::Journal::max_seq`] read fails.
+    ///
+    /// Pre-Phase-2.5 callers that did not propagate a `Result` continue
+    /// to use this entry point. Callers that need typed error handling
+    /// should call [`Self::try_build`] directly.
+    pub fn build(self) -> Harness {
+        match self.try_build() {
+            Ok(h) => h,
+            Err(e) => panic!(
+                "HarnessBuilder::build: journal rehydration failed: {e}. \
+                 Use HarnessBuilder::try_build for typed error handling."
+            ),
+        }
     }
 }
 

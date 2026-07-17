@@ -14,15 +14,61 @@ use harness_core::Agent;
 use harness_core::Chat;
 use harness_core::Cx;
 use harness_core::Delivery;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Interactive;
+use harness_core::ObservedEvent;
 use harness_core::Record;
 use harness_core::Service;
 use harness_core::Signal;
 use harness_core::Text;
+use harness_core::event::AgentFinished;
 use harness_core::journal::project;
 use harness_core::middleware::InLoopMiddleware;
 use serde_json::json;
+
+/// Drain the harness envelope broadcast bus until `expected_finished`
+/// `AgentFinished` events are observed, or `timeout` elapses. Mirrors
+/// `common::drain_bus` but takes the post-Phase-2.6 envelope receiver
+/// (`Receiver<Arc<ObservedEvent>>`) and returns the inner
+/// `Arc<dyn Event>` list for callers that want to keep their existing
+/// `for ev in &events { ev.as_any()... }` pattern-matching shape.
+///
+/// `RecvError::Lagged` is treated as "continue draining" — events
+/// between the old and new receiver positions are skipped. Tests that
+/// assert on specific kinds should tolerate gaps in that case.
+async fn drain_bus_envelope(
+    mut rx: tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
+    expected_finished: usize,
+    timeout: Duration,
+) -> Vec<Arc<dyn Event>> {
+    assert!(expected_finished > 0, "expected_finished must be > 0");
+    match tokio::time::timeout(timeout, async {
+        let mut out = Vec::new();
+        let mut seen = 0usize;
+        while seen < expected_finished {
+            match rx.recv().await {
+                Ok(observed) => {
+                    let ev = observed.event.clone();
+                    if ev.as_any().downcast_ref::<AgentFinished>().is_some() {
+                        seen += 1;
+                    }
+                    out.push(ev);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        out
+    })
+    .await
+    {
+        Ok(events) => events,
+        Err(_) => panic!(
+            "drain_bus_envelope: timed out after {timeout:?} waiting for {expected_finished} AgentFinished"
+        ),
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_round_trip() {
@@ -70,7 +116,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message() {
         vec!["done"]
     );
 
-    let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = drain_bus_envelope(rx, 1, Duration::from_secs(3)).await;
     let mut tool_appends = 0;
     let mut appended_blocks: Vec<(String, bool)> = Vec::new();
     for ev in &events {
@@ -226,7 +272,7 @@ async fn message_appended_fold_reconstructs_history() {
     let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let _ = handle.join().await.unwrap();
 
-    let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = drain_bus_envelope(rx, 1, Duration::from_secs(3)).await;
     let records: Vec<Record> = events
         .into_iter()
         .enumerate()
@@ -366,7 +412,7 @@ async fn service_ends_when_inbox_closes() {
     let agent = Agent::new(provider, Arc::new(Service));
     let handle = harness.spawn(agent).prompt("").execute().await.unwrap();
     drop(handle);
-    let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = drain_bus_envelope(rx, 1, Duration::from_secs(3)).await;
     let saw_finished = events
         .iter()
         .any(|e| e.as_any().downcast_ref::<harness_core::event::AgentFinished>().is_some());
@@ -400,7 +446,7 @@ async fn service_two_agents_exchange_messages() {
     drop(b_addr);
     drop(a_handle);
     drop(b_handle);
-    let events = common::drain_bus(rx, 2, Duration::from_secs(3)).await;
+    let events = drain_bus_envelope(rx, 2, Duration::from_secs(3)).await;
     let mut a_finished = false;
     let mut b_finished = false;
     for ev in &events {
@@ -476,7 +522,7 @@ async fn harness_resume_replays_journal_into_history() {
     // run produced (including the assistant MessageAppended that the
     // resumed agent will read from the journal). Then find the AgentSpawned
     // event among the drained events.
-    let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = drain_bus_envelope(rx, 1, Duration::from_secs(3)).await;
     let spawned = events
         .iter()
         .find_map(|e| e.as_any().downcast_ref::<harness_core::event::AgentSpawned>())
@@ -564,7 +610,7 @@ async fn interactive_waits_for_deliver_before_calling_model() {
 
     // Drain remaining events. We assert that no TurnStarted event
     // was emitted during the idle window.
-    let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = drain_bus_envelope(rx, 1, Duration::from_secs(3)).await;
     let turn_starts = events
         .iter()
         .filter(|e| e.as_any().downcast_ref::<harness_core::event::TurnStarted>().is_some())
@@ -606,8 +652,13 @@ async fn interactive_loops_on_tool_use() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while turn_completeds < 2 && tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-            Ok(Ok(ev)) => {
-                if ev.as_any().downcast_ref::<harness_core::event::TurnCompleted>().is_some() {
+            Ok(Ok(observed)) => {
+                if observed
+                    .event
+                    .as_any()
+                    .downcast_ref::<harness_core::event::TurnCompleted>()
+                    .is_some()
+                {
                     turn_completeds += 1;
                 }
             }
@@ -658,8 +709,13 @@ async fn interactive_exits_on_interrupt() {
     let mut got_turn = false;
     while !got_turn && tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-            Ok(Ok(ev)) => {
-                if ev.as_any().downcast_ref::<harness_core::event::TurnCompleted>().is_some() {
+            Ok(Ok(observed)) => {
+                if observed
+                    .event
+                    .as_any()
+                    .downcast_ref::<harness_core::event::TurnCompleted>()
+                    .is_some()
+                {
                     got_turn = true;
                 }
             }

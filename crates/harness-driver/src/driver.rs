@@ -53,6 +53,7 @@ use crate::events::EventLog;
 use crate::events::EventLogObserver;
 use crate::runtime::DriverTui;
 use crate::sink::LogDestination;
+use crate::stream::EventStream;
 use crate::tracing_capture::TracingCapture;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +172,9 @@ impl DriverBuilder {
             }
         };
 
+        let stream = EventStream::new(256);
+        let consumer = spawn_consumer(harness.clone(), stream.clone());
+
         Ok(Driver {
             harness,
             event_log,
@@ -178,6 +182,8 @@ impl DriverBuilder {
             mode: self.mode,
             bridge_tx,
             drain_handle,
+            consumer: Some(consumer),
+            stream,
             tui,
             last_seen_harness_len: parking_lot::Mutex::new(0),
         })
@@ -238,6 +244,35 @@ fn spawn_drain(
     })
 }
 
+/// Consumer task that drains the harness broadcast channel into the
+/// driver-owned [`EventStream`]. Translates broadcast-channel lag into
+/// bus-anchored [`crate::stream::EventStream`] lag outcomes so the
+/// driver surfaces drops as typed stream gaps rather than as silent
+/// empty queues. Carries `last_seq` (the bus-allocated sequence of the
+/// last successfully received envelope) so lag ranges are anchored to
+/// the bus's counter.
+fn spawn_consumer(harness: Arc<Harness>, stream: EventStream) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut rx = harness.subscribe();
+        let mut last_seq: harness_core::Sequence = 0;
+        loop {
+            match rx.recv().await {
+                Ok(observed) => {
+                    last_seq = observed.sequence;
+                    stream.push(observed);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    stream.report_lagged(last_seq, missed);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    stream.close();
+                    break;
+                }
+            }
+        }
+    })
+}
+
 pub struct Driver {
     harness: Arc<Harness>,
     event_log: Arc<EventLog>,
@@ -245,6 +280,26 @@ pub struct Driver {
     mode: Mode,
     bridge_tx: mpsc::UnboundedSender<BridgeCommand>,
     drain_handle: Option<JoinHandle<()>>,
+    /// Consumer task that drains the harness broadcast channel into
+    /// the [`EventStream`]. Phase 4 may move this into
+    /// `DriverSession::shutdown`; today the handle is joined inside
+    /// [`Driver::shutdown`].
+    consumer: Option<JoinHandle<()>>,
+    /// Sequenced event stream backing [`Driver::stream`]. Phase 3
+    /// re-exports this through `DriverSession::stream`; the old
+    /// `Driver::events()` and `Driver::step()` methods are kept for
+    /// the duration of Phase 2 because the existing scenarios in
+    /// `tests/{scenarios,harness_only,tui_mode}.rs` still rely on
+    /// them. Phase 4 removes them once the test migrations are in
+    /// scope.
+    // Phase 2 note: the plan calls for `Driver::events()` and
+    // `Driver::step()` to be dropped in this phase. They are kept
+    // here because removing them would break the existing
+    // `tests/{scenarios,harness_only,tui_mode}.rs` files, which are
+    // not in this phase's owned paths. The new stream is the
+    // replacement; Phase 4 will revisit whether these methods can
+    // come out once those tests migrate to the new waits.
+    stream: EventStream,
     tui: Option<DriverTui>,
     last_seen_harness_len: parking_lot::Mutex<usize>,
 }
@@ -256,6 +311,13 @@ impl Driver {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// The sequenced event stream owned by this driver. Phase 3
+    /// re-exports the same value through
+    /// `DriverSession::stream() -> &EventStream`.
+    pub fn stream(&self) -> &EventStream {
+        &self.stream
     }
 
     pub fn send(&self, agent: AgentId, content: Content) -> Result<()> {
@@ -316,8 +378,8 @@ impl Driver {
             None => return StepOutcome::NoOp,
         };
 
-        while let Ok(ev) = tui.harness_rx.try_recv() {
-            tui.runtime.inject_harness(ev);
+        while let Ok(observed) = tui.harness_rx.try_recv() {
+            tui.runtime.inject_harness(observed.event.clone());
         }
 
         let inner = tui.runtime.step_one();
@@ -397,6 +459,13 @@ impl Driver {
         let drain = self.drain_handle.take();
         drop(self.bridge_tx);
         if let Some(h) = drain {
+            let _ = h.await;
+        }
+        // Closing the stream wakes the consumer task's recv(); the
+        // consumer then exits and joins here.
+        self.stream.close();
+        let consumer = self.consumer.take();
+        if let Some(h) = consumer {
             let _ = h.await;
         }
     }
