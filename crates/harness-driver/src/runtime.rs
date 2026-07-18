@@ -45,12 +45,11 @@ pub enum StepOutcome {
 
 /// Typed error variant for stepping operations.
 ///
-/// `step` does not return this enum -- its witness type is
-/// [`StepOutcome`]. Only [`crate::session::TuiSession::step_until_idle`]
-/// returns `Result<StepOutcome, StepError>` (because it is the one
-/// TUI-stepping operation that can fail: hitting the cap, or being
-/// called through the wrong typed view).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Both [`crate::session::TuiSession::step`] and
+/// [`crate::session::TuiSession::step_until_idle`] return
+/// `Result<StepOutcome, StepError>` so callers program against a
+/// single shape across both stepping methods.
+#[derive(Debug)]
 pub enum StepError {
     /// `step_until_idle` exceeded the configured cap before the
     /// runtime quiesced. The runtime is still running; callers may
@@ -66,6 +65,15 @@ pub enum StepError {
     /// Operation requires the TUI runtime to be live, but it has
     /// already been dropped (e.g. `shutdown()` was called).
     RuntimeMissing,
+    /// I/O failure surfaced from a real terminal draw. Production
+    /// terminals (`Crossterm`, `Termion`, `Termwiz`) report I/O
+    /// errors in pathological cases; the offscreen `TestBackend`
+    /// used in tests is **infallible** at the type level (its
+    /// associated `Error` is [`core::convert::Infallible`]), so
+    /// this variant is unobserved in the current test suite but
+    /// kept on the enum for symmetry with a future real-backend
+    /// build configuration.
+    Io(std::io::Error),
 }
 
 impl std::fmt::Display for StepError {
@@ -78,11 +86,39 @@ impl std::fmt::Display for StepError {
             Self::RuntimeMissing => {
                 write!(f, "TUI runtime was dropped before the call completed")
             }
+            Self::Io(err) => write!(f, "terminal draw I/O error: {err}"),
         }
     }
 }
 
-impl std::error::Error for StepError {}
+impl std::error::Error for StepError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for StepError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// The `Terminal<B>::draw` call on a `TestBackend`-backed terminal
+/// returns `Result<CompletedFrame, Infallible>`. The `?` operator in
+/// [`crate::session::TuiSession::step`] needs a `From<Infallible>`
+/// impl to bridge that into `StepError`. The impl is unreachable at
+/// runtime because `Infallible` has no inhabitants; it exists purely
+/// to make the type system happy and is documented accordingly. A
+/// future real-backend configuration would replace this with
+/// `From<std::io::Error>` via the `Io` variant above.
+impl From<std::convert::Infallible> for StepError {
+    fn from(e: std::convert::Infallible) -> Self {
+        match e {}
+    }
+}
 
 /// Inner TUI runtime owned by [`crate::session::TuiSession`].
 ///

@@ -459,7 +459,7 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     let address = handle.address();
 
     let _panel_id = tui.open_panel(Box::new(frontend_tui::builtins::ConversationPanel::new(root_id)));
-    tui.step();
+    let _ = tui.step();
 
     tui.inject_key(KeyCode::Char('h'));
     tui.inject_key(KeyCode::Char('i'));
@@ -473,7 +473,7 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut first_turn_seen = false;
     while !first_turn_seen && tokio::time::Instant::now() < deadline {
-        tui.step();
+        let _ = tui.step();
         let observed = observed_events(tui.stream());
         for oe in &observed {
             if common::event_kind(&*oe.event) == "turn_completed" {
@@ -489,7 +489,7 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     // first turn has been forwarded through the runtime to the
     // `ConversationPanel`.
     for _ in 0..16 {
-        tui.step();
+        let _ = tui.step();
     }
 
     let rendered = tui.render();
@@ -515,7 +515,7 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     let mut second_turn_seen = false;
     while !second_turn_seen && tokio::time::Instant::now() < deadline {
         // Step the runtime to drain any pending harness events.
-        tui.step();
+        let _ = tui.step();
         // Read the post-cursor portion of the stream and count
         // turn_completed events. `cursor_after_first` is `cursor + 1`,
         // so the first turn's events are excluded and only NEW
@@ -585,7 +585,7 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     let mut spawned_seen = false;
     let mut finished_seen = false;
     while !(spawned_seen && finished_seen) && tokio::time::Instant::now() < deadline {
-        tui.step();
+        let _ = tui.step();
         let observed = observed_events(tui.stream());
         for oe in &observed {
             let kind = common::event_kind(&*oe.event);
@@ -608,7 +608,7 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     // Drive a few extra steps so the modal's draw reflects the child's
     // accumulated transcript.
     for _ in 0..16 {
-        tui.step();
+        let _ = tui.step();
     }
 
     let observed = observed_events(tui.stream());
@@ -734,8 +734,8 @@ async fn scenario_no_double_delivery_in_with_tui() {
     .unwrap();
 
     tui.inject_key(KeyCode::Char('x'));
-    tui.step();
-    tui.step();
+    let _ = tui.step();
+    let _ = tui.step();
 
     let reply_seen = wait_until_contains(
         tui.stream(),

@@ -505,7 +505,7 @@ fn spawn_consumer(
 /// // `built.stream()` and `built.shutdown()` are shared surface.
 /// // `built.step()` would be a compile error.
 /// let mut tui = built.into_tui()?;
-/// tui.step(); // OK -- TuiSession has step.
+/// tui.step()?; // OK -- TuiSession has step, returns Result.
 /// // `tui.into_harness()` is not exposed; the typed views do not
 /// // // cross-convert.
 /// ```
@@ -552,7 +552,9 @@ fn spawn_consumer(
 /// # }
 /// ```
 ///
-/// The TUI view's `step` compiles and returns [`StepOutcome`]:
+/// The TUI view's `step` compiles and returns `Result<StepOutcome,
+/// StepError>`. Callers that discard the terminal-draw failure use
+/// `let _ = ...`; callers that propagate use `?`:
 ///
 /// ```no_run
 /// # use harness_core::Harness;
@@ -561,7 +563,7 @@ fn spawn_consumer(
 /// let built: BuiltSession = DriverSession::builder(Harness::builder())
 ///     .try_build()?;
 /// let mut tui = built.into_tui()?;
-/// let outcome: StepOutcome = tui.step();
+/// let outcome: StepOutcome = tui.step()?;
 /// # let _ = outcome;
 /// # Ok(())
 /// # }
@@ -942,7 +944,14 @@ impl TuiSession {
     /// drained into `pending_harness` first; the runtime's
     /// `step_one` processes one event; commands are committed; a
     /// draw fires when the runtime reports a change.
-    pub fn step(&mut self) -> StepOutcome {
+    ///
+    /// Returns `Result<StepOutcome, StepError>` for shape symmetry
+    /// with [`Self::step_until_idle`]. The only failure path is the
+    /// terminal draw: a [`StepError::Io`] surfaces when
+    /// `tui.terminal.draw(...)` fails (production terminals can
+    /// report I/O errors in pathological cases; the offscreen
+    /// `TestBackend` used in tests does not).
+    pub fn step(&mut self) -> Result<StepOutcome, StepError> {
         use frontend_tui::test_seam;
         let tui = &mut self.tui;
         while let Ok(observed) = tui.harness_rx.try_recv() {
@@ -956,21 +965,21 @@ impl TuiSession {
             let area = tui.terminal.get_frame().area();
             let placed = test_seam::compute_layout(&tui.runtime, area);
             let runtime_ref = &mut tui.runtime;
-            let _ = tui.terminal.draw(|f| {
+            tui.terminal.draw(|f| {
                 for p in &placed {
                     if let Some(entry) = runtime_ref.panels_mut().get_mut(&p.id) {
                         entry.panel.draw(f, p.area, p.focused);
                     }
                 }
-            });
+            })?;
             runtime_ref.clear_dirty();
         }
 
-        match inner {
+        Ok(match inner {
             test_seam::StepOutcome::Quit => StepOutcome::Quit,
             test_seam::StepOutcome::Drew => StepOutcome::Drew,
             test_seam::StepOutcome::NoOp => StepOutcome::NoOp,
-        }
+        })
     }
 
     /// Drain until the runtime reaches a quiescent state. Returns
@@ -978,7 +987,8 @@ impl TuiSession {
     /// `step_cap` iterations. Returns
     /// `Err(StepError::CapExceeded { cap })` when the cap is
     /// exceeded; the runtime is still running in that case (callers
-    /// may shut it down or set a larger cap and resume).
+    /// may shut it down or set a larger cap and resume). I/O
+    /// failures from [`Self::step`] propagate as `Err(StepError::Io)`.
     pub async fn step_until_idle(&mut self) -> Result<StepOutcome, StepError> {
         let cap = self.tui.step_cap;
         let mut count: usize = 0;
@@ -987,7 +997,7 @@ impl TuiSession {
                 return Err(StepError::CapExceeded { cap });
             }
             tokio::task::yield_now().await;
-            let outcome = self.step();
+            let outcome = self.step()?;
             count += 1;
             if outcome == StepOutcome::NoOp {
                 return Ok(outcome);

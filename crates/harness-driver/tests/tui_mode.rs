@@ -133,7 +133,7 @@ async fn tui_mode_injects_key_into_panel() {
         .into_tui()
         .expect("WithTui session must project onto TuiSession");
     tui.inject_key(KeyCode::Char('x'));
-    tui.step();
+    let _ = tui.step();
 
     let record = record.lock().unwrap();
     assert!(
@@ -154,7 +154,7 @@ async fn tui_mode_render_returns_text_after_panel_writes() {
         .expect("WithTui session must project onto TuiSession");
 
     // First step draws the initial framebuffer; HelloPanel paints "hello".
-    tui.step();
+    let _ = tui.step();
 
     let rendered = tui.render();
     assert!(
@@ -209,7 +209,7 @@ async fn tui_mode_can_be_combined_with_harness_events() {
             break;
         }
         tokio::task::yield_now().await;
-        tui.step();
+        let _ = tui.step();
     }
 
     let record_snapshot = record.lock().unwrap().clone();
