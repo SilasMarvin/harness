@@ -93,9 +93,11 @@ async fn harness_only_with_panel_is_rejected_at_build() {
 #[tokio::test(flavor = "multi_thread")]
 async fn discard_destination_with_env_disabled_keeps_in_memory_stream() {
     // Phase 3 acceptance: `with_event_destination(LogDestination::Discard)`
-    // + `environment_source(Disabled)` (the default) produces an
-    // in-memory session whose legacy events accessor returns nothing
-    // (Discard drops writes before they hit the deque).
+    // + `environment_source(Disabled)` (the default) produces a session
+    // whose EventStream is live in memory. Phase 4 removed the
+    // `session.events()` legacy accessor; the equivalent Phase 4
+    // assertion is the stream's cursor == 0 (no events have been
+    // dispatched to this fresh session).
     let session = DriverSession::builder(Harness::builder())
         .with_event_destination(LogDestination::Discard)
         .try_build()
@@ -103,8 +105,6 @@ async fn discard_destination_with_env_disabled_keeps_in_memory_stream() {
     // The session's EventStream is still live and in-memory.
     let stream = session.stream();
     assert!(stream.cursor() == 0, "fresh stream cursor is 0");
-    // EventLog is the legacy accessor — Discard means writes are dropped.
-    assert!(session.events().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -150,18 +150,18 @@ async fn environment_source_enabled_with_empty_string_is_unset() {
 #[tokio::test(flavor = "multi_thread")]
 async fn environment_source_enabled_resolves_recognised_value() {
     // A recognised env value applies to the session's destination.
-    // The Discard policy is observable via the events accessor after a
-    // broadcast that flows through the session's observer.
+    // The session's stream is unaffected by the destination; we
+    // assert the session builds successfully and the stream's
+    // cursor is still 0 (no events dispatched yet).
     let _guard = EnvGuard::set("HARNESS_DRIVER_EVENTS", "discard");
     let session = DriverSession::builder(Harness::builder())
         .environment_source(EnvironmentSource::Enabled)
         .try_build()
         .unwrap();
-    // The session built successfully; the env-supplied Discard applies
-    // to the in-memory event log. The discard property is observable
-    // by `session.events()` which returns an empty Vec when the
-    // destination is Discard.
-    assert!(session.events().is_empty());
+    // The session built successfully; the env-supplied Discard
+    // applied to the legacy event log. The stream's cursor is 0
+    // because no harness events have been dispatched yet.
+    assert!(session.stream().cursor() == 0, "fresh stream cursor is 0");
 }
 
 #[test]

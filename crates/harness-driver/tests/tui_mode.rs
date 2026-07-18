@@ -1,4 +1,12 @@
 //! Acceptance tests for the TUI mode of `harness-driver`.
+//!
+//! Phase 4: the TUI-mode accessors (`step`, `step_until_idle`,
+//! `inject_input`, `inject_key`, `inject_text`, `render`,
+//! `open_panel`) live on [`DriverTui`] and are reached through
+//! `session.tui_mut().unwrap()`. The harness-only session has
+//! none of these methods at all. The Phase 2.6 `wait_for_finished`
+//! helper is removed; `session.wait_for_finished` is the new
+//! canonical wait.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -22,7 +30,6 @@ use harness_core::Block;
 use harness_core::Harness;
 use harness_core::Interactive;
 use harness_core::Text;
-use harness_core::event::AgentFinished;
 use harness_core::event::TextDelta;
 use harness_core::mailbox::Signal;
 use harness_driver::DriverSession;
@@ -110,25 +117,6 @@ impl Panel for HelloPanel {
     }
 }
 
-async fn wait_for_finished(harness: &Harness, timeout: Duration) -> bool {
-    let mut rx = harness.subscribe();
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        match tokio::time::timeout(remaining, rx.recv()).await {
-            Ok(Ok(observed)) => {
-                if observed.event.as_any().downcast_ref::<AgentFinished>().is_some() {
-                    return true;
-                }
-            }
-            _ => return false,
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_injects_key_into_panel() {
     let record: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -138,8 +126,9 @@ async fn tui_mode_injects_key_into_panel() {
         .try_build()
         .unwrap();
 
-    session.inject_key(KeyCode::Char('x')).unwrap();
-    session.step();
+    let tui = session.tui_mut().expect("WithTui session must have a tui");
+    tui.inject_key(KeyCode::Char('x'));
+    tui.step();
 
     let record = record.lock().unwrap();
     assert!(
@@ -157,9 +146,15 @@ async fn tui_mode_render_returns_text_after_panel_writes() {
         .unwrap();
 
     // First step draws the initial framebuffer; HelloPanel paints "hello".
-    session.step();
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .step();
 
-    let rendered = session.render();
+    let rendered = session
+        .tui_mut()
+        .map(|t| t.render())
+        .unwrap_or_default();
     assert!(
         rendered.contains("hello"),
         "expected rendered framebuffer to contain `hello`, got: {rendered:?}"
@@ -169,7 +164,7 @@ async fn tui_mode_render_returns_text_after_panel_writes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_can_be_combined_with_harness_events() {
     let record: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let session = DriverSession::builder(Harness::builder())
+    let mut session = DriverSession::builder(Harness::builder())
         .mode(EventMode::WithTui { width: 40, height: 5 })
         .with_panel(Box::new(RecordingPanel::new(record.clone())))
         .try_build()
@@ -186,8 +181,9 @@ async fn tui_mode_can_be_combined_with_harness_events() {
     let root_id = handle.id;
     let address = handle.address();
 
-    let mut driver = session;
-    driver.send(root_id, vec![Box::new(Text { text: "go".into() }) as Box<dyn Block>]).unwrap();
+    session
+        .send(root_id, vec![Box::new(Text { text: "go".into() }) as Box<dyn Block>])
+        .unwrap();
 
     // The `send` only enqueues a `Deliver` onto the session's bridge task;
     // the agent needs to actually run a turn and broadcast a TextDelta, and
@@ -206,7 +202,9 @@ async fn tui_mode_can_be_combined_with_harness_events() {
             break;
         }
         tokio::task::yield_now().await;
-        driver.step();
+        if let Some(tui) = session.tui_mut() {
+            tui.step();
+        }
     }
 
     let record_snapshot = record.lock().unwrap().clone();
@@ -218,11 +216,57 @@ async fn tui_mode_can_be_combined_with_harness_events() {
     // Tear down the agent so its inbox closes; the test harness keeps running
     // for any cleanup work the OS needs.
     address.send(Signal::Interrupt).await.ok();
-    let _ = wait_for_finished(&harness_arc, Duration::from_secs(2)).await;
+    let _ = session.wait_for_finished(root_id, Duration::from_secs(2)).await;
 
     // The framebuffer is initialized on the first step (dirty at start of
     // session) so the panel at least had a draw opportunity.
-    let rendered = driver.render();
+    let rendered = session
+        .tui_mut()
+        .map(|t| t.render())
+        .unwrap_or_default();
     assert!(!rendered.is_empty(), "rendered framebuffer must be non-empty");
     drop(handle);
+}
+
+/// Phase 4 acceptance: the TUI's `step_until_idle` returns
+/// `Err(StepError::CapExceeded { cap })` rather than panicking when
+/// the runtime fails to quiesce within the configured cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_mode_step_until_idle_returns_cap_exceeded() {
+    let mut session = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 40, height: 5 })
+        .try_build()
+        .unwrap();
+
+    // Tighten the cap. `set_step_cap` is the documented override
+    // path. With cap=1, the loop's iteration-2 cap check (`count
+    // >= cap`) fires after the first step drains the seeded
+    // synthetic event, returning the typed error.
+    let cap = 1usize;
+    let tui = session.tui_mut().expect("WithTui session must have a tui");
+    tui.set_step_cap(cap);
+
+    // Spawn an Interactive agent so the harness is live.
+    let harness_arc = session.harness().clone();
+    let provider = ScriptedProvider::new(vec![]);
+    let agent = Agent::new(provider, Arc::new(Interactive));
+    let _handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+
+    // Seed the runtime with a synthetic harness event. The first
+    // `step()` drains it (returning Drew), the second iteration's
+    // cap check fires and returns the typed error.
+    let tui = session.tui_mut().expect("WithTui session must have a tui");
+    let synthetic: Arc<dyn harness_core::Event> = Arc::new(harness_core::event::TextDelta {
+        agent: harness_core::AgentId::alloc(),
+        text: "loop".into(),
+    });
+    tui.inject_harness(synthetic.clone());
+
+    let outcome = tui.step_until_idle().await;
+    match outcome {
+        Err(harness_driver::StepError::CapExceeded { cap: got }) => {
+            assert_eq!(got, cap, "CapExceeded must report the configured cap");
+        }
+        other => panic!("expected Err(StepError::CapExceeded {{ cap: {cap} }}), got {other:?}"),
+    }
 }

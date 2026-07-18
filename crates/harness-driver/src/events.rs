@@ -68,10 +68,20 @@ impl EventLog {
         self.inner.lock().push_back(ev);
     }
 
+    /// Snapshot of every event the log has retained. Retained for
+    /// the Phase 3 `events()` accessor and possible future restart
+    /// diagnostics; Phase 4 removed the legacy accessor and the
+    /// method is now unused in the in-workspace code. The accessor
+    /// is preserved in case a Phase 5+ diagnostic path needs it.
+    #[allow(dead_code)]
     pub(crate) fn snapshot(&self) -> Vec<Arc<dyn Event>> {
         self.inner.lock().iter().cloned().collect()
     }
 
+    /// Number of events currently in the log. Same rationale as
+    /// [`Self::snapshot`] -- preserved for possible future
+    /// diagnostics, unused today.
+    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.inner.lock().len()
     }

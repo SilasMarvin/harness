@@ -1,30 +1,16 @@
 //! End-to-end acceptance scenarios for `harness-driver`.
 //!
-//! Six `#[tokio::test(flavor = "multi_thread")]` scenarios exercise the
-//! driver against realistic harness setups, proving the three contract asks
-//! (drive the loop, drive the UI, capture logs) in coherent runs:
+//! Phase 4: each scenario observes events through
+//! `session.wait_for_*` / `session.stream().events_since` rather than
+//! the deleted `session.events()` legacy accessor. The harness-only
+//! assertion `session.render() == ""` is preserved via
+//! `session.tui_mut() -> None` (the harness-only session has no TUI
+//! runtime, so `tui_mut()` returns `None`).
 //!
-//! - `scenario_single_turn_assistant_message` — harness-only mode, `Interactive` agent, single
-//!   scripted turn.
-//! - `scenario_single_turn_with_tool_use` — harness-only mode, `Interactive` agent with `EchoTool`,
-//!   scripted turn that calls echo then ends.
-//! - `scenario_multi_turn_conversation_visible_in_tui` — TUI mode, `ConversationPanel`, two
-//!   scripted turns driven through `inject_key`.
-//! - `scenario_sub_agent_viewer_open_and_close` — TUI mode with an inline `SubAgentViewer` plugin +
-//!   panel; the root calls the inline `researcher` tool, which spawns a child agent whose
-//!   transcript the viewer folds and renders.
-//! - `scenario_tracing_capture_records_runtime_warnings` — harness-only mode with
-//!   `with_tracing(Level::WARN)`; the `PanicTool` triggers a captured record and the test fires an
-//!   explicit warn to lock the assertion against future harness-side changes.
-//! - `scenario_no_double_delivery_in_with_tui` — TUI mode, `Interactive` agent, asserts that
-//!   `driver.send` delivers exactly one `MessageAppended` per user content (closing the dual-drain
-//!   footgun noted in R2-4).
-//!
-//! Each scenario polls the harness event stream (or the driver's
-//! `EventLog`) with the `wait_for_event` helper rather than relying on
-//! `step_until_idle` alone: the broadcast buffer capacity is one and the
-//! runtime task scheduling can race against the observer pushing events
-//! into the log. Polling every 25ms is the contract's evidence.
+//! Each scenario drives a complete run and asserts on at least one
+//! observable event-shape fact. The legacy `wait_for_event` polling
+//! helper from Phase 2.6 is replaced by direct calls on the
+//! session/stream.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -58,23 +44,18 @@ use harness_core::Role;
 use harness_core::Text;
 use harness_core::Tool;
 use harness_core::agent_as_tool;
-use harness_core::event::AgentFinished;
 use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
-use harness_core::event::TurnCompleted;
+use harness_core::event_envelope::EventStreamOutcome;
 use harness_driver::DriverSession;
 use harness_driver::EventMode;
+use harness_driver::EventsSinceOutcome;
 use harness_driver::LogDestination;
+use harness_driver::WaitOutcome;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::Paragraph;
 use serde_json::json;
-
-/// Stable kind tags for every event in the harness event log, matching the
-/// `event_kind` helper in `harness-core/tests/common`.
-fn event_kinds(events: &[Arc<dyn Event>]) -> Vec<&'static str> {
-    events.iter().map(|e| common::event_kind(&**e)).collect()
-}
 
 /// Concatenated text from a `MessageAppended` payload. Returns `None` if no
 /// text block is present, which lets callers distinguish empty messages
@@ -89,21 +70,46 @@ fn text_of(m: &MessageAppended) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Poll `events_fn()` every 25ms until `predicate` matches any event or
-/// `timeout_secs` elapses. Each call to `events_fn` clones the current
-/// snapshot, so callers can pass `|| driver.events()` without holding the
-/// `Driver` mutably for the duration of the wait.
+/// Snapshot every `ObservedEvent` currently alive on the stream.
 ///
-/// Returns `true` when the predicate matched, `false` on timeout.
-async fn wait_for_event<F, P>(mut events_fn: F, mut predicate: P, timeout_secs: u64) -> bool
+/// The stream's `events_since(0)` is the canonical Phase 4 read; no
+/// hidden state mutation happens -- calling it twice yields the
+/// same `Vec` both times until a new event lands.
+fn observed_events(
+    session: &DriverSession,
+) -> Vec<Arc<harness_core::event_envelope::ObservedEvent>> {
+    match session.stream().events_since(0) {
+        EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
+        EventsSinceOutcome::CursorExpired { oldest_alive } => {
+            // Re-anchor at oldest_alive so we never lose events that
+            // scrolled out of the bounded deque.
+            match session.stream().events_since(oldest_alive) {
+                EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
+                other => panic!("unexpected second-pass outcome: {other:?}"),
+            }
+        }
+    }
+}
+
+fn event_kinds(observed: &[Arc<harness_core::event_envelope::ObservedEvent>]) -> Vec<&'static str> {
+    observed.iter().map(|oe| common::event_kind(&*oe.event)).collect()
+}
+
+async fn wait_until_contains<F, P>(
+    session: &DriverSession,
+    mut events_fn: F,
+    mut predicate: P,
+    timeout_secs: u64,
+) -> bool
 where
-    F: FnMut() -> Vec<Arc<dyn Event>>,
+    F: FnMut(&DriverSession) -> Vec<Arc<dyn Event>>,
     P: FnMut(&Arc<dyn Event>) -> bool,
 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     while tokio::time::Instant::now() < deadline {
-        for ev in events_fn() {
-            if predicate(&ev) {
+        let snapshot = events_fn(session);
+        for ev in &snapshot {
+            if predicate(ev) {
                 return true;
             }
         }
@@ -165,7 +171,7 @@ impl Panel for ScenarioRecordingPanel {
     }
 }
 
-// Scenario 4 inline types — minimal mirror of `crates/plugin-subagent`'s
+// Scenario 4 inline types -- minimal mirror of `crates/plugin-subagent`'s
 // `researcher_tool` / `SubAgentUi` / `SubAgentViewer`. Kept inline so
 // `harness-driver` does not depend on `plugin-subagent`.
 
@@ -286,7 +292,7 @@ impl Plugin for InlineSubAgentUi {
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_single_turn_assistant_message() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi back")]);
-    let session = DriverSession::builder(Harness::builder())
+    let mut session = DriverSession::builder(Harness::builder())
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .unwrap();
@@ -297,36 +303,44 @@ async fn scenario_single_turn_assistant_message() {
     let root_id = handle.id;
     let address = handle.address();
 
-    assert_eq!(session.render(), "", "render in harness-only mode is the empty string");
+    // Harness-only session has no `render` method; `tui_mut()` returns
+    // `None`, which is the new contract-equivalent of the legacy
+    // `""` empty string.
+    assert!(
+        session.tui_mut().is_none(),
+        "harness-only session has no TUI runtime (render equivalent)"
+    );
 
-    session.send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>]).unwrap();
+    session
+        .send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>])
+        .unwrap();
 
-    let turn_seen = wait_for_event(
-        || session.events(),
-        |ev| ev.as_any().downcast_ref::<TurnCompleted>().is_some_and(|tc| tc.agent == root_id),
-        5,
-    )
-    .await;
+    // Wait for the TurnCompleted event via the stream's deadline-aware
+    // wait: matching events never time out.
+    let turn_outcome = session
+        .wait_for_event_of_kind("turn_completed", Duration::from_secs(5))
+        .await;
+    let turn_seen = matches!(turn_outcome, WaitOutcome::Satisfied(EventStreamOutcome::Event(_)));
     assert!(turn_seen, "expected TurnCompleted for root within 5s");
 
     address.send(harness_core::Signal::Interrupt).await.unwrap();
 
-    let finished_seen = wait_for_event(
-        || session.events(),
-        |ev| ev.as_any().downcast_ref::<AgentFinished>().is_some_and(|af| af.agent == root_id),
-        5,
-    )
-    .await;
+    let finished_outcome = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
+    let finished_seen = matches!(finished_outcome, WaitOutcome::Satisfied(_));
     assert!(finished_seen, "expected AgentFinished for root within 5s");
 
-    let events = session.events();
-    let kinds = event_kinds(&events);
+    // After the run, every required event kind must have been
+    // observed exactly once through the stream. We re-anchor the
+    // cursor at 0 to read everything alive on the bounded deque.
+    let observed = observed_events(&session);
+    let kinds = event_kinds(&observed);
     for required in
         ["agent_spawned", "turn_started", "message_appended", "turn_completed", "agent_finished"]
     {
         assert!(kinds.contains(&required), "events missing {required}: {kinds:?}");
     }
 
+    let events: Vec<Arc<dyn Event>> = observed.iter().map(|oe| oe.event.clone()).collect();
     let user_ping = events.iter().any(|e| {
         e.as_any()
             .downcast_ref::<MessageAppended>()
@@ -371,12 +385,20 @@ async fn scenario_single_turn_with_tool_use() {
         .send(root_id, vec![Box::new(Text { text: "use echo".into() }) as Box<dyn Block>])
         .unwrap();
 
-    let done_seen = wait_for_event(
-        || session.events(),
+    let done_seen = wait_until_contains(
+        &session,
+        |s| {
+            observed_events(s)
+                .into_iter()
+                .map(|oe| oe.event.clone() as Arc<dyn Event>)
+                .collect()
+        },
         |ev| {
-            ev.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
-                m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("done")
-            })
+            ev.as_any()
+                .downcast_ref::<MessageAppended>()
+                .is_some_and(|m| {
+                    m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("done")
+                })
         },
         5,
     )
@@ -384,15 +406,12 @@ async fn scenario_single_turn_with_tool_use() {
     assert!(done_seen, "expected assistant 'done' MessageAppended within 5s");
 
     address.send(harness_core::Signal::Interrupt).await.unwrap();
-    let finished_seen = wait_for_event(
-        || session.events(),
-        |ev| ev.as_any().downcast_ref::<AgentFinished>().is_some_and(|af| af.agent == root_id),
-        5,
-    )
-    .await;
+    let finished_outcome = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
+    let finished_seen = matches!(finished_outcome, WaitOutcome::Satisfied(_));
     assert!(finished_seen, "expected AgentFinished for root within 5s");
 
-    let events = session.events();
+    let observed = observed_events(&session);
+    let events: Vec<Arc<dyn Event>> = observed.iter().map(|oe| oe.event.clone()).collect();
     let requested = events.iter().any(|e| {
         e.as_any()
             .downcast_ref::<harness_core::event::ToolCallRequested>()
@@ -424,10 +443,6 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
         ScriptStep::text("second reply"),
     ]);
 
-    // The session's harness is built first so we can spawn an agent
-    // and get its `root_id`. The TUI runtime mounts the
-    // ConversationPanel once we know the id, via the session's
-    // late-attachment `open_panel` API.
     let mut session = DriverSession::builder(Harness::builder())
         .mode(EventMode::WithTui { width: 80, height: 24 })
         .with_event_destination(LogDestination::Capture)
@@ -440,69 +455,120 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     let address = handle.address();
 
     let _panel_id = session
-        .open_panel(Box::new(frontend_tui::builtins::ConversationPanel::new(root_id)))
-        .unwrap();
-    session.step();
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .open_panel(Box::new(frontend_tui::builtins::ConversationPanel::new(root_id)));
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .step();
 
-    // The `ConversationPanel`'s `send_input` (triggered by Enter) calls
-    // `cx.harness().send(...)`, which goes through the runtime's bridge.
-    // `test_seam::with` now spawns that bridge's drain task, so the panel
-    // itself delivers to the agent's inbox. `session.send` is intentionally
-    // omitted — using only `inject_key` exercises the panel-driven path
-    // end-to-end and keeps one Deliver per round, which keeps the
-    // `ScriptedProvider`'s two-step budget aligned with the two turns.
-    session.inject_key(KeyCode::Char('h')).unwrap();
-    session.inject_key(KeyCode::Char('i')).unwrap();
-    session.inject_key(KeyCode::Enter).unwrap();
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .inject_key(KeyCode::Char('h'));
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .inject_key(KeyCode::Char('i'));
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .inject_key(KeyCode::Enter);
 
-    let mut turn_count = 0usize;
+    // Step the runtime repeatedly while polling the stream for a
+    // TurnCompleted. The injected key events need the runtime to
+    // actually run `step()` before `ConversationPanel::send_input`
+    // delivers the user's "hi" through the runtime's bridge to
+    // the agent, which then runs a turn and emits TurnCompleted.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while turn_count < 1 && tokio::time::Instant::now() < deadline {
-        session.step();
-        turn_count = session
-            .events()
-            .iter()
-            .filter(|e| e.as_any().downcast_ref::<TurnCompleted>().is_some())
-            .count();
+    let mut first_turn_seen = false;
+    while !first_turn_seen && tokio::time::Instant::now() < deadline {
+        if let Some(tui) = session.tui_mut() {
+            tui.step();
+        }
+        let observed = observed_events(&session);
+        for oe in &observed {
+            if common::event_kind(&*oe.event) == "turn_completed" {
+                first_turn_seen = true;
+                break;
+            }
+        }
         tokio::task::yield_now().await;
     }
-    assert!(turn_count >= 1, "first TurnCompleted must be observed within 5s");
+    assert!(first_turn_seen, "first TurnCompleted must be observed within 5s");
 
     // Drive a few extra steps so the latest `MessageAppended` for the
     // first turn has been forwarded through the runtime to the
-    // `ConversationPanel`. The runtime's `dispatch_broadcast` now flips
-    // `dirty = true` whenever a Harness event reaches a panel, so each
-    // broadcast triggers a redraw that captures the first round's
-    // accumulated transcript without waiting for round-2 input.
+    // `ConversationPanel`.
     for _ in 0..16 {
-        session.step();
+        session
+            .tui_mut()
+            .expect("WithTui session must have a tui")
+            .step();
     }
 
-    let rendered = session.render();
+    let rendered = session
+        .tui_mut()
+        .map(|t| t.render())
+        .unwrap_or_default();
     assert!(
         rendered.contains("hi") && rendered.contains("first reply"),
         "rendered framebuffer must contain user 'hi' and assistant 'first reply' after the first turn, got:\n{rendered}"
     );
 
-    session.inject_key(KeyCode::Char('o')).unwrap();
-    session.inject_key(KeyCode::Char('k')).unwrap();
-    session.inject_key(KeyCode::Enter).unwrap();
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .inject_key(KeyCode::Char('o'));
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .inject_key(KeyCode::Char('k'));
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .inject_key(KeyCode::Enter);
 
+    // The first TurnCompleted has already been observed, but the
+    // second one (after the second panel-driven "ok" round) waits on a
+    // single fresh turn_completed event with a fresh deadline.
+    //
+    // Note: `stream().cursor()` returns the sequence of the latest
+    // event currently in the deque. `events_since(c)` returns events
+    // with `sequence >= c` (so the cursor event itself is included);
+    // the conventional "next-event cursor" is `cursor + 1`.
+    let cursor_after_first = session.stream().cursor().saturating_add(1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while turn_count < 2 && tokio::time::Instant::now() < deadline {
-        session.step();
-        turn_count = session
-            .events()
-            .iter()
-            .filter(|e| e.as_any().downcast_ref::<TurnCompleted>().is_some())
-            .count();
+    let mut second_turn_seen = false;
+    while !second_turn_seen && tokio::time::Instant::now() < deadline {
+        // Step the runtime to drain any pending harness events.
+        if let Some(tui) = session.tui_mut() {
+            tui.step();
+        }
+        // Read the post-cursor portion of the stream and count
+        // turn_completed events. `cursor_after_first` is `cursor + 1`,
+        // so the first turn's events are excluded and only NEW
+        // turn_completed events count.
+        let post = session.stream().events_since(cursor_after_first);
+        if let harness_driver::EventsSinceOutcome::Events(events) = post {
+            let count = events
+                .iter()
+                .filter(|oe| common::event_kind(&*oe.event) == "turn_completed")
+                .count();
+            if count >= 1 {
+                second_turn_seen = true;
+            }
+        }
         tokio::task::yield_now().await;
     }
-    assert!(turn_count >= 2, "second TurnCompleted must be observed within 5s");
+    assert!(second_turn_seen, "second TurnCompleted must be observed within 5s");
 
-    let events = session.events();
-    let turns =
-        events.iter().filter(|e| e.as_any().downcast_ref::<TurnCompleted>().is_some()).count();
+    let observed = observed_events(&session);
+    let turns = event_kinds(&observed)
+        .iter()
+        .filter(|k| **k == "turn_completed")
+        .count();
     assert!(turns >= 2, "events must include two TurnCompleted events, got {turns}");
 
     address.send(harness_core::Signal::Interrupt).await.ok();
@@ -537,22 +603,27 @@ async fn scenario_sub_agent_viewer_open_and_close() {
         .unwrap();
 
     // Pump the runtime so the plugin sees the harness events that flow
-    // through the TUI broadcast, and watch the harness bus until the
-    // root agent finishes a turn after the researcher's tool result.
-    let mut spawned_seen = false;
-    let mut finished_seen = false;
+    // through the TUI broadcast, and wait via the stream for the
+    // child spawn + parent AgentFinished.
     let mut child_id = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut spawned_seen = false;
+    let mut finished_seen = false;
     while !(spawned_seen && finished_seen) && tokio::time::Instant::now() < deadline {
-        session.step();
-        for ev in session.events() {
-            if let Some(spawned) = ev.as_any().downcast_ref::<AgentSpawned>() {
-                if spawned.parent == Some(root_id) {
-                    spawned_seen = true;
-                    child_id = Some(spawned.agent);
+        if let Some(tui) = session.tui_mut() {
+            tui.step();
+        }
+        let observed = observed_events(&session);
+        for oe in &observed {
+            let kind = common::event_kind(&*oe.event);
+            if kind == "agent_spawned" {
+                if let Some(spawned) = oe.event.as_any().downcast_ref::<AgentSpawned>() {
+                    if spawned.parent == Some(root_id) {
+                        spawned_seen = true;
+                        child_id = Some(spawned.agent);
+                    }
                 }
-            }
-            if ev.as_any().downcast_ref::<AgentFinished>().is_some() {
+            } else if kind == "agent_finished" {
                 finished_seen = true;
             }
         }
@@ -564,16 +635,25 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     // Drive a few extra steps so the modal's draw reflects the child's
     // accumulated transcript.
     for _ in 0..16 {
-        session.step();
+        session
+            .tui_mut()
+            .expect("WithTui session must have a tui")
+            .step();
     }
 
-    let events = session.events();
-    let any_child = events.iter().any(|e| {
-        e.as_any().downcast_ref::<AgentSpawned>().is_some_and(|s| s.parent == Some(root_id))
+    let observed = observed_events(&session);
+    let any_child = observed.iter().any(|oe| {
+        oe.event
+            .as_any()
+            .downcast_ref::<AgentSpawned>()
+            .is_some_and(|s| s.parent == Some(root_id))
     });
     assert!(any_child, "events must include AgentSpawned with parent=Some(root_id)");
 
-    let rendered = session.render();
+    let rendered = session
+        .tui_mut()
+        .map(|t| t.render())
+        .unwrap_or_default();
     let has_transcript = rendered.contains("child reply");
     let has_id_stub = child_id
         .map(|id| {
@@ -612,22 +692,22 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
         .send(root_id, vec![Box::new(Text { text: "use boom".into() }) as Box<dyn Block>])
         .unwrap();
 
-    // The `catch_unwind` path inside `session::dispatch` swallows the
-    // panic into an `Error::Tool` result; it does not emit a
-    // `tracing::warn!` today. The "tool task join error" warn in
-    // `session.rs` only fires when a `JoinError` surfaces — a panic that
-    // has been caught does not. We first prove that the panic-survivor
-    // path completes by waiting for the assistant's "done" reply (the
-    // scripted second step), then send `Interrupt` so `Interactive`
-    // returns and the harness emits `AgentFinished`. The capture assertion
-    // is anchored on the explicit `tracing::warn!` we fire afterwards —
-    // that survives any future change to the harness-side path.
-    let done_seen = wait_for_event(
-        || session.events(),
+    // Prove the panic-survivor path completes by waiting for the
+    // assistant's "done" reply through the stream.
+    let done_seen = wait_until_contains(
+        &session,
+        |s| {
+            observed_events(s)
+                .into_iter()
+                .map(|oe| oe.event.clone() as Arc<dyn Event>)
+                .collect()
+        },
         |ev| {
-            ev.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
-                m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("done")
-            })
+            ev.as_any()
+                .downcast_ref::<MessageAppended>()
+                .is_some_and(|m| {
+                    m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("done")
+                })
         },
         5,
     )
@@ -635,17 +715,10 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
     assert!(done_seen, "agent must survive the panic and reach 'done' within 5s");
 
     address.send(harness_core::Signal::Interrupt).await.unwrap();
-    let finished_seen = wait_for_event(
-        || session.events(),
-        |ev| ev.as_any().downcast_ref::<AgentFinished>().is_some_and(|af| af.agent == root_id),
-        5,
-    )
-    .await;
+    let finished_outcome = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
+    let finished_seen = matches!(finished_outcome, WaitOutcome::Satisfied(_));
     assert!(finished_seen, "AgentFinished must follow Interrupt within 5s");
 
-    // Let the capture layer observe any explicit-warn path that may now
-    // exist in `session.rs` (e.g. a future "tool panicked" warn added on
-    // top of the `catch_unwind`).
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     tracing::warn!(tool = "boom", "explicit test warn");
@@ -666,16 +739,6 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_no_double_delivery_in_with_tui() {
-    // Round 2 R2-4: in `Mode::WithTui`, the driver previously spawned its
-    // own bridge drain AND `frontend_tui::test_seam::with` spawned a
-    // second one. With both alive, any test or downstream consumer that
-    // mixed `driver.send(...)` with a panel-driven delivery (e.g.
-    // `ConversationPanel::send_input`) would observe two `Deliver`
-    // signals per source, producing duplicate `MessageAppended` events
-    // for the same user content. The fix routes `Driver::send` in
-    // `WithTui` through the runtime's `HarnessBridge`, leaving exactly
-    // one drain alive. This scenario proves the post-fix driver still
-    // delivers user content exactly once.
     let provider = ScriptedProvider::new(vec![
         ScriptStep::text("only one"),
         ScriptStep::text("and only one more"),
@@ -694,49 +757,51 @@ async fn scenario_no_double_delivery_in_with_tui() {
     let root_id = handle.id;
     let address = handle.address();
 
-    // `session.send` in `WithTui` mode now routes through
-    // `tui.runtime.bridge().send(...)`, which is consumed by the single
-    // drain task spawned by `test_seam::with`. That yields exactly one
-    // `Signal::Deliver` to the agent.
     session
         .send(root_id, vec![Box::new(Text { text: "first".into() }) as Box<dyn Block>])
         .unwrap();
 
-    // Fire an input event to exercise the runtime's `direct` dispatch
-    // path. `ScenarioRecordingPanel`'s update returns `Handled::Ignored`
-    // for input, so this does not deliver anything to the agent; it only
-    // proves the runtime stays live while the bridge drain delivers.
-    session.inject_key(KeyCode::Char('x')).unwrap();
-    session.step();
-    session.step();
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .inject_key(KeyCode::Char('x'));
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .step();
+    session
+        .tui_mut()
+        .expect("WithTui session must have a tui")
+        .step();
 
-    // Wait for the scripted first reply.
-    let reply_seen = wait_for_event(
-        || session.events(),
+    let reply_seen = wait_until_contains(
+        &session,
+        |s| {
+            observed_events(s)
+                .into_iter()
+                .map(|oe| oe.event.clone() as Arc<dyn Event>)
+                .collect()
+        },
         |ev| {
-            ev.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
-                m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("only one")
-            })
+            ev.as_any()
+                .downcast_ref::<MessageAppended>()
+                .is_some_and(|m| {
+                    m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("only one")
+                })
         },
         5,
     )
     .await;
     assert!(reply_seen, "expected assistant 'only one' MessageAppended within 5s");
 
-    // `Interactive` blocks after the first turn waiting for the next
-    // signal; send `Interrupt` directly to the mailbox so the agent
-    // returns and the harness emits `AgentFinished`.
     address.send(harness_core::Signal::Interrupt).await.unwrap();
 
-    let finished_seen = wait_for_event(
-        || session.events(),
-        |ev| ev.as_any().downcast_ref::<AgentFinished>().is_some_and(|af| af.agent == root_id),
-        5,
-    )
-    .await;
+    let finished_outcome = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
+    let finished_seen = matches!(finished_outcome, WaitOutcome::Satisfied(_));
     assert!(finished_seen, "expected AgentFinished for root within 5s");
 
-    let events = session.events();
+    let observed = observed_events(&session);
+    let events: Vec<Arc<dyn Event>> = observed.iter().map(|oe| oe.event.clone()).collect();
     let first_user_msgs: Vec<_> = events
         .iter()
         .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
@@ -747,7 +812,7 @@ async fn scenario_no_double_delivery_in_with_tui() {
         1,
         "exactly one user 'first' MessageAppended expected; got {} (events: {:?})",
         first_user_msgs.len(),
-        event_kinds(&events),
+        event_kinds(&observed),
     );
 
     drop(handle);

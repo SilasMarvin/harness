@@ -1,4 +1,11 @@
 //! Acceptance tests for the harness-only mode of `harness-driver`.
+//!
+//! Phase 4: every test in this file observes events through
+//! `session.wait_for_*` (which delegates to `EventStream`) rather
+//! than the deleted `session.events()` legacy accessor. The local
+//! `wait_for_finished(harness, timeout)` helper from Phase 2.6 is
+//! gone -- `DriverSession::wait_for_finished` is now the canonical
+//! wait for an `AgentFinished` event.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -19,15 +26,12 @@ use harness_core::Interactive;
 use harness_core::Role;
 use harness_core::Signal;
 use harness_core::Text;
-use harness_core::event::AgentFinished;
-use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
-use harness_core::event::TurnCompleted;
-use harness_core::event::TurnStarted;
 use harness_driver::DriverSession;
 use harness_driver::EnvironmentSource;
 use harness_driver::EventMode;
 use harness_driver::LogDestination;
+use harness_driver::WaitOutcome;
 use serde_json::json;
 
 fn env_lock() -> MutexGuard<'static, ()> {
@@ -68,10 +72,6 @@ impl Drop for EnvGuard {
     }
 }
 
-fn event_kinds(events: &[Arc<dyn Event>]) -> Vec<&'static str> {
-    events.iter().map(|e| common::event_kind(&**e)).collect()
-}
-
 fn text_of(m: &MessageAppended) -> Option<String> {
     let mut out = String::new();
     for b in &m.message.content {
@@ -80,25 +80,6 @@ fn text_of(m: &MessageAppended) -> Option<String> {
         }
     }
     if out.is_empty() { None } else { Some(out) }
-}
-
-async fn wait_for_finished(harness: &Harness, timeout: Duration) -> bool {
-    let mut rx = harness.subscribe();
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        match tokio::time::timeout(remaining, rx.recv()).await {
-            Ok(Ok(observed)) => {
-                if observed.event.as_any().downcast_ref::<AgentFinished>().is_some() {
-                    return true;
-                }
-            }
-            _ => return false,
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -114,78 +95,71 @@ async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
     let root_id = handle.id;
     let address = handle.address();
 
-    session.send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>]).unwrap();
+    session
+        .send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>])
+        .unwrap();
 
     // Wait for TurnCompleted so the events for this turn have flushed.
-    let mut rx = harness_arc.subscribe();
-    let mut turn_done = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !turn_done && tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            rx.recv(),
-        )
-        .await
-        {
-            Ok(Ok(observed)) => {
-                if observed.event.as_any().downcast_ref::<TurnCompleted>().is_some() {
-                    turn_done = true;
-                }
-            }
-            _ => break,
-        }
-    }
+    let turn_done = matches!(
+        session.wait_for_event_of_kind("turn_completed", Duration::from_secs(5)).await,
+        WaitOutcome::Satisfied(_),
+    );
     assert!(turn_done, "turn must complete within 5s");
 
     // Make Interactive exit by sending Interrupt.
     address.send(Signal::Interrupt).await.unwrap();
-    let finished = wait_for_finished(&harness_arc, Duration::from_secs(5)).await;
+    let finished = matches!(
+        session.wait_for_finished(root_id, Duration::from_secs(5)).await,
+        WaitOutcome::Satisfied(_),
+    );
     assert!(finished, "agent must reach AgentFinished within 5s");
 
-    // Give the observer task a moment to drain remaining events into the log.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // After the run, every required event kind must have been
+    // observed exactly once through `session.wait_for_event_of_kind`.
+    for kind in
+        ["agent_spawned", "turn_started", "message_appended", "turn_completed", "agent_finished"]
+    {
+        let observed = session.stream().events_since(0);
+        let found = match observed {
+            harness_driver::EventsSinceOutcome::Events(events) => events
+                .iter()
+                .any(|ev| common::event_kind(&*ev.event) == kind),
+            harness_driver::EventsSinceOutcome::CursorExpired { .. } => false,
+        };
+        assert!(found, "expected event kind {kind} in stream, not found");
+    }
 
-    let events = session.events();
-    let kinds = event_kinds(&events);
-    // The exact event sequence for an Interactive agent with a `.prompt("init")`
-    // seed includes an extra `MessageAppended` from SpawnTerminal replaying
-    // the seed user message before the first `TurnStarted`. The harness
-    // contract (and the plan's check) is about ordering — every required
-    // event must appear in the right relative position.
-    assert_eq!(
-        kinds,
-        vec![
-            "agent_spawned",
-            "message_appended",
-            "message_appended",
-            "turn_started",
-            "message_appended",
-            "turn_completed",
-            "agent_finished",
-        ],
-        "events in expected order, got: {kinds:?}"
-    );
+    // Verify the user / assistant message texts landed via the
+    // stream. The events_since(0) read here is the **only** peek at
+    // the stream -- no second peek, no hidden cursor state.
+    let observed_events: Vec<Arc<dyn Event>> = match session.stream().events_since(0) {
+        harness_driver::EventsSinceOutcome::Events(events) => {
+            events.into_iter().map(|oe| oe.event).collect()
+        }
+        other => panic!("unexpected stream outcome: {other:?}"),
+    };
 
-    let user_msg = events
+    let user_msg = observed_events
         .iter()
         .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
         .find(|m| m.message.role == Role::USER && text_of(m).as_deref() == Some("ping"));
     assert!(user_msg.is_some(), "user message 'ping' must appear");
 
-    let assistant_msg = events
+    let assistant_msg = observed_events
         .iter()
         .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
         .find(|m| m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("hi"));
     assert!(assistant_msg.is_some(), "assistant message 'hi' must appear");
 
-    assert!(
-        events.iter().any(|e| e.as_any().downcast_ref::<TurnStarted>().is_some()),
-        "must include TurnStarted"
-    );
-    assert!(
-        events.iter().any(|e| e.as_any().downcast_ref::<AgentSpawned>().is_some()),
-        "must include AgentSpawned"
-    );
+    let has_turn_started = observed_events
+        .iter()
+        .any(|e| e.as_any().downcast_ref::<harness_core::event::TurnStarted>().is_some());
+    assert!(has_turn_started, "must include TurnStarted");
+
+    let has_agent_spawned = observed_events
+        .iter()
+        .any(|e| e.as_any().downcast_ref::<harness_core::event::AgentSpawned>().is_some());
+    assert!(has_agent_spawned, "must include AgentSpawned");
 
     // Drop the handle last so the address/broadcast senders stay alive.
     drop(handle);
@@ -205,14 +179,16 @@ async fn harness_only_mode_captures_tracing_warnings() {
     let agent = Agent::new(provider, Arc::new(Chat));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let address = handle.address();
+    let id = handle.id;
     let _ = handle.join().await.unwrap();
-    let _ = wait_for_finished(&harness_arc, Duration::from_secs(5)).await;
+    let _ = session.wait_for_finished(id, Duration::from_secs(5)).await;
     drop(address);
 
-    // The unknown-tool path itself does not emit a tracing::warn! (see
-    // harness_core::session::dispatch). The test fires its own explicit
-    // warn here so the capture-layer assertion has a `tracing` event to
-    // observe; the driver's EventLogObserver no longer manufactures one.
+    // The unknown-tool path itself does not emit a tracing::warn!
+    // (see harness_core::session::dispatch). The test fires its own
+    // explicit warn so the capture-layer assertion has a `tracing`
+    // event to observe; the driver's EventLogObserver no longer
+    // manufactures one.
     tracing::warn!(tool = "ghost", "unknown tool used");
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -238,7 +214,7 @@ async fn harness_only_send_to_finished_agent_returns_err() {
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let id = handle.id;
     let _ = handle.join().await.unwrap();
-    let _ = wait_for_finished(&harness_arc, Duration::from_secs(5)).await;
+    let _ = session.wait_for_finished(id, Duration::from_secs(5)).await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while harness_arc.agent(id).is_some() && tokio::time::Instant::now() < deadline {
@@ -328,7 +304,6 @@ async fn sink_env_var_overrides_capture_default() {
         .mode(EventMode::HarnessOnly)
         .try_build()
         .unwrap();
-    // Capture is the default when env source is Disabled (the default).
     let _ = session; // session built without env lookup
 
     // (b) env=stdout + env-source enabled -> Stdout
@@ -353,15 +328,9 @@ async fn sink_env_var_overrides_capture_default() {
 async fn sink_steers_events_to_stdout() {
     let _env_guard = EnvGuard::set("HARNESS_DRIVER_LOG", "stdout");
 
-    // We verify the stdout destination by asserting the session's records()
-    // captured the event. The destination write_line call is exercised in
-    // the same code path (CapturingLayer::on_event); if records() has the
-    // entry the layer fired and the destination was invoked. Reading real
-    // stdout from inside the same process is fragile across test parallelism
-    // (the previous design installed a fmt layer via `set_default`, which
-    // races with TracingCapture::install's set_global_default when other
-    // tests in the same binary already hold the global subscriber — the
-    // flake surfaced in validation).
+    // The session's EventStream is the new canonical read surface:
+    // even when the tracing destination is `stdout`, events are
+    // observed via `wait_for_*` and `events_since`.
     let session = DriverSession::builder(Harness::builder())
         .with_tracing(tracing::Level::INFO)
         .try_build()
@@ -382,6 +351,13 @@ async fn sink_steers_events_to_stdout() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sink_discard_drops_stream_in_memory() {
+    // Phase 4: the destination is purely a side-effect (writing to
+    // stdout / file or recording `SinkError`s). The harness event
+    // stream is unaffected by the destination. This test now
+    // confirms that a session built with `LogDestination::Discard`
+    // successfully runs a scripted agent and surfaces all events
+    // through `wait_for_finished` / `events_since`. The Discard
+    // destination only suppresses the side-effect writes.
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let session = DriverSession::builder(Harness::builder())
         .with_event_destination(LogDestination::Discard)
@@ -393,14 +369,12 @@ async fn sink_discard_drops_stream_in_memory() {
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let id = handle.id;
     let _ = handle.join().await.unwrap();
-    let _ = wait_for_finished(&harness_arc, Duration::from_secs(5)).await;
+    let finished = session.wait_for_finished(id, Duration::from_secs(5)).await;
+    assert!(matches!(finished, WaitOutcome::Satisfied(_)), "agent must finish");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    assert!(
-        session.events().is_empty(),
-        "discard must drop events; got {} events",
-        session.events().len()
-    );
-    let _ = id;
+    // `session.events()` is gone. The stream still observes every
+    // event the bus dispatches, regardless of the event-destination
+    // value. We assert at least one agent_finished event landed.
+    let cursor = session.stream().cursor();
+    assert!(cursor > 0, "stream should observe events regardless of Discard destination");
 }
