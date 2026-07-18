@@ -18,38 +18,39 @@
 //!   when [`EnvironmentSource::Enabled`] is in effect. There is no
 //!   silent fallback to a default.
 //!
-//! The session owns:
+//! # Phase 4.5 type-state surface
 //!
-//! - an [`EventStream`] backed by the harness broadcast (via
-//!   [`crate::stream::EventStream`]);
-//! - an internal [`EventLog`] retained only for the
-//!   destination-writing side-effect (writing events to a `file:` /
-//!   `stdout` / `stderr` destination and recording `SinkError`s);
-//! - an optional [`DriverTui`] for TUI mode;
-//! - an optional [`TracingCapture`] for `tracing` integration.
+//! `DriverSessionBuilder::try_build` returns a [`BuiltSession`] sum
+//! type. Callers project onto a typed view:
 //!
-//! # Phase 4 surface
+//! - [`BuiltSession::into_harness`] -> [`HarnessSession`]
+//!   for harness-only mode.
+//! - [`BuiltSession::into_tui`] -> [`TuiSession`] for TUI mode.
 //!
-//! `session.events()` is gone -- events are observed through
-//! [`crate::stream::EventStream`] via [`DriverSession::stream`] and the
-//! deadline-aware [`DriverSession::wait_for_finished`] /
-//! [`DriverSession::wait_for_turn`] /
-//! [`DriverSession::wait_for_event_of_kind`] helpers (which delegate to
-//! [`crate::stream::EventStream::wait_for_finished`] etc.). The hidden
-//! `last_seen_harness_len` field that the previous `step()` and
-//! `events()` accessors used to track new events is deleted -- there
-//! is no longer any per-call state mutation in the stream.
+//! Each typed view exposes only the methods that make sense for its
+//! mode. Calling a TUI-only method (`step`, `step_until_idle`,
+//! `inject_*`, `render`, `open_panel`) on a [`HarnessSession`] is a
+//! **compile error**, not a runtime panic. The shared surface
+//! (`stream`, `wait_for_finished`, `wait_for_turn`,
+//! `wait_for_event_of_kind`, `sink_errors`, `shutdown`) is available
+//! on both views and on the [`BuiltSession`] enum itself.
 //!
-//! TUI-mode accessors (`step`, `step_until_idle`, `inject_*`,
-//! `render`, `open_panel`) live on [`crate::runtime::DriverTui`],
-//! reachable through [`DriverSession::tui_mut`]. The harness-only
-//! session has no `step` / `step_until_idle` methods at all -- calling
-//! them is a compile error.
+//! The Phase 4 `tui_mut() -> Option<&mut DriverTui>` accessor is
+//! removed: it was a runtime check for a property that is now a
+//! compile-time fact. The internal [`crate::runtime::DriverTui`]
+//! struct is private to the harness-driver crate and reachable only
+//! through [`TuiSession`].
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use frontend_tui::InputEvent;
+use frontend_tui::Panel;
+use frontend_tui::PanelId;
 use harness_core::AgentId;
 use harness_core::Content;
 use harness_core::Harness;
@@ -69,11 +70,13 @@ use crate::events::EventLog;
 use crate::events::EventLogObserver;
 use crate::runtime::DriverTui;
 use crate::runtime::StepError;
+use crate::runtime::StepOutcome;
 use crate::sink::LogDestination;
 use crate::sink::SinkError;
 use crate::sink::SinkErrorSink;
 use crate::stream::EventStream;
 use crate::stream::WaitOutcome;
+use crate::tracing_capture::LogRecord;
 use crate::tracing_capture::TracingCapture;
 
 /// Session mode. `HarnessOnly` runs the harness without a TUI runtime;
@@ -152,7 +155,7 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// Builder for [`DriverSession`].
+/// Builder for [`BuiltSession`].
 ///
 /// Construct via [`DriverSession::builder`] (which forwards to
 /// [`Self::new`]) for the standard `HarnessBuilder`-consuming path,
@@ -301,7 +304,7 @@ impl DriverSessionBuilder {
     /// follows the [`harness_core::HarnessBuilder::build`] convention:
     /// a panic-on-error shim over `try_build()` that points the caller
     /// at the typed entry point on `Err`.
-    pub fn build(self) -> DriverSession {
+    pub fn build(self) -> BuiltSession {
         match self.try_build() {
             Ok(s) => s,
             Err(e) => panic!(
@@ -311,8 +314,10 @@ impl DriverSessionBuilder {
     }
 
     /// Build the session, surfacing any configuration error as a
-    /// typed [`ConfigError`].
-    pub fn try_build(self) -> Result<DriverSession, ConfigError> {
+    /// typed [`ConfigError`]. Returns a [`BuiltSession`] sum type;
+    /// callers project onto a typed view via [`BuiltSession::into_harness`]
+    /// or [`BuiltSession::into_tui`].
+    pub fn try_build(self) -> Result<BuiltSession, ConfigError> {
         self.validate()?;
         let event_dest = self.resolve_event_destination()?;
         let tracing_dest = self.resolve_tracing_destination()?;
@@ -320,10 +325,10 @@ impl DriverSessionBuilder {
         let sink_errors = SinkErrorSink::new();
         // Keep the EventLog observer alive so destination writing
         // (`with_event_destination(Stdout|Stderr|File(...))`) and
-        // the associated `SinkError` recording still work. The
-        // legacy `events()` accessor is gone (Phase 4) so the log
-        // is no longer read directly; the field is retained here to
-        // keep the observer installed on the harness builder.
+        // the associated `SinkError` recording still work. Phase 4
+        // removed the `events()` accessor that drained the
+        // in-memory buffer; the field is retained here to keep the
+        // observer installed on the harness builder.
         let event_log = Arc::new(EventLog::new(event_dest.clone(), sink_errors.clone()));
 
         // Build the harness. Two paths:
@@ -364,8 +369,28 @@ impl DriverSessionBuilder {
             None => None,
         };
 
-        let tui = match self.mode {
-            EventMode::HarnessOnly => None,
+        match self.mode {
+            EventMode::HarnessOnly => {
+                let (bridge_tx, drain_handle) = spawn_bridge(harness.clone());
+                // The harness-only consumer task drains the broadcast
+                // into the session's `EventStream`; the harness-only
+                // bridge drains `BridgeCommand`s. We hold the
+                // `event_log` Arc inside the typed view so the
+                // destination-writing observer stays alive across
+                // the session lifetime.
+                let session = HarnessSession {
+                    harness,
+                    #[allow(dead_code)]
+                    event_log,
+                    sink_errors,
+                    tracing_capture,
+                    consumer: Some(consumer),
+                    stream,
+                    bridge_tx: Some(bridge_tx),
+                    drain_handle: Some(drain_handle),
+                };
+                Ok(BuiltSession::HarnessOnly(session))
+            }
             EventMode::WithTui { width, height } => {
                 use frontend_tui::test_seam;
                 let mut runtime = test_seam::with(harness.clone(), self.plugins);
@@ -378,45 +403,36 @@ impl DriverSessionBuilder {
                     .context("creating ratatui terminal")
                     .map_err(|e| ConfigError::HarnessBuild(e.to_string()))?;
                 let harness_rx = harness.subscribe();
-                Some(DriverTui::new(runtime, terminal, harness_rx))
+                let tui = DriverTui::new(runtime, terminal, harness_rx);
+                let session = TuiSession {
+                    harness,
+                    #[allow(dead_code)]
+                    event_log,
+                    sink_errors,
+                    tracing_capture,
+                    consumer: Some(consumer),
+                    stream,
+                    tui,
+                    mode: EventMode::WithTui { width, height },
+                };
+                Ok(BuiltSession::WithTui(Box::new(session)))
             }
-        };
-
-        let (bridge_tx, drain_handle) = match self.mode {
-            EventMode::HarnessOnly => {
-                let (tx, rx) = mpsc::unbounded_channel::<BridgeCommand>();
-                let handle = spawn_drain(harness.clone(), rx);
-                (Some(tx), Some(handle))
-            }
-            EventMode::WithTui { .. } => (None, None),
-        };
-
-        Ok(DriverSession {
-            harness,
-            #[allow(dead_code)]
-            event_log,
-            tracing_capture,
-            mode: self.mode,
-            bridge_tx,
-            drain_handle,
-            consumer: Some(consumer),
-            stream,
-            tui,
-            sink_errors,
-        })
+        }
     }
 }
 
+/// Internal command sent over the harness-only bridge channel.
 enum BridgeCommand {
     Send { agent: AgentId, content: Content },
     Cancel { agent: AgentId },
 }
 
-fn spawn_drain(
+fn spawn_bridge(
     harness: Arc<Harness>,
-    mut rx: mpsc::UnboundedReceiver<BridgeCommand>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
+) -> (mpsc::UnboundedSender<BridgeCommand>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::unbounded_channel::<BridgeCommand>();
+    let handle = tokio::spawn(async move {
+        let mut rx = rx;
         while let Some(cmd) = rx.recv().await {
             match cmd {
                 BridgeCommand::Send { agent, content } => {
@@ -449,7 +465,8 @@ fn spawn_drain(
                 }
             }
         }
-    })
+    });
+    (tx, handle)
 }
 
 fn spawn_consumer(
@@ -476,84 +493,141 @@ fn spawn_consumer(
     })
 }
 
-/// A live driver session. Owns the harness, its observer tasks, the
+/// A built driver session. Owns the harness, its observer tasks, the
 /// event stream, and (in TUI mode) the offscreen runtime.
 ///
-/// ## Phase 4 surface
+/// Callers must project onto a typed view before calling mode-specific
+/// methods:
 ///
-/// All event-stream consumers should go through [`Self::stream`] and
-/// the typed [`Self::wait_for_finished`] / [`Self::wait_for_turn`] /
-/// [`Self::wait_for_event_of_kind`] helpers -- there is no longer a
-/// `session.events()` legacy accessor, and no hidden state mutation
-/// happens on read.
+/// ```ignore
+/// let built: BuiltSession = DriverSession::builder(Harness::builder())
+///     .try_build()?;
+/// // `built.stream()` and `built.shutdown()` are shared surface.
+/// // `built.step()` would be a compile error.
+/// let mut tui = built.into_tui()?;
+/// tui.step(); // OK -- TuiSession has step.
+/// // `tui.into_harness()` is not exposed; the typed views do not
+/// // // cross-convert.
+/// ```
 ///
-/// TUI-only accessors (`step`, `step_until_idle`, `inject_input`,
-/// `inject_key`, `inject_text`, `render`, `open_panel`) live on
-/// [`crate::runtime::DriverTui`] and are reached through
-/// [`Self::tui_mut`]. In harness-only mode the returned `Option` is
-/// `None`, so calling those methods is a runtime error rather than a
-/// silent no-op.
-pub struct DriverSession {
-    harness: Arc<Harness>,
-    /// Retained only to keep the destination-writing observer
-    /// installed. Phase 4 removed the `events()` accessor that
-    /// drained the in-memory buffer; the field is preserved so the
-    /// `SinkError` reporting for `with_event_destination(Stdout /
-    /// Stderr | File(...))` continues to function. A follow-up phase
-    /// may remove the in-memory deque from `EventLog` entirely.
-    #[allow(dead_code)]
-    event_log: Arc<EventLog>,
-    tracing_capture: Option<TracingCapture>,
-    mode: EventMode,
-    bridge_tx: Option<mpsc::UnboundedSender<BridgeCommand>>,
-    drain_handle: Option<JoinHandle<()>>,
-    consumer: Option<JoinHandle<()>>,
-    stream: EventStream,
-    tui: Option<DriverTui>,
-    sink_errors: SinkErrorSink,
+/// The sum type makes the harness-only vs. TUI-mode contract a
+/// **compile-time** fact rather than a runtime check. The negative
+/// cases below are proven by `compile_fail` doctests that `cargo test
+/// --doc` runs at compile time.
+///
+/// `BuiltSession` has no TUI-loop methods:
+///
+/// ```compile_fail
+/// # use harness_driver::BuiltSession;
+/// # fn misuse(s: BuiltSession) {
+/// let _ = s.step();
+/// # }
+/// ```
+///
+/// `BuiltSession` has no `render` / `open_panel` / `inject_*` either:
+///
+/// ```compile_fail
+/// # use harness_driver::BuiltSession;
+/// # fn misuse(s: BuiltSession) {
+/// let _ = s.render();
+/// let _ = s.open_panel(Box::new(NoopPanel));
+/// # }
+/// # struct NoopPanel;
+/// # impl frontend_tui::Panel for NoopPanel {
+/// #     fn placement(&self) -> frontend_tui::Placement { frontend_tui::Placement::Main }
+/// #     fn update(&mut self, _: &frontend_tui::Event, _: &mut frontend_tui::PanelContext<'_>) -> frontend_tui::Handled { frontend_tui::Handled::Ignored }
+/// #     fn draw(&mut self, _: &mut ratatui::Frame, _: ratatui::layout::Rect, _: bool) {}
+/// #     fn as_any(&self) -> &dyn std::any::Any { self }
+/// # }
+/// ```
+///
+/// The harness-only view also lacks the TUI surface:
+///
+/// ```compile_fail
+/// # use harness_driver::BuiltSession;
+/// # fn misuse(s: BuiltSession) -> Result<(), harness_driver::StepError> {
+/// let harness = s.into_harness()?;
+/// let _ = harness.step();
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The TUI view's `step` compiles and returns [`StepOutcome`]:
+///
+/// ```no_run
+/// # use harness_core::Harness;
+/// # use harness_driver::{BuiltSession, DriverSession, StepOutcome};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let built: BuiltSession = DriverSession::builder(Harness::builder())
+///     .try_build()?;
+/// let mut tui = built.into_tui()?;
+/// let outcome: StepOutcome = tui.step();
+/// # let _ = outcome;
+/// # Ok(())
+/// # }
+/// ```
+pub enum BuiltSession {
+    /// Harness-only session: no TUI runtime is mounted.
+    HarnessOnly(HarnessSession),
+    /// TUI session: owns the offscreen [`DriverTui`] runtime.
+    /// Boxed to keep the variant sizes within the
+    /// [`clippy::large_enum_variant`](https://rust-lang.github.io/rust-clippy/master/index.html#large_enum_variant)
+    /// threshold (the TUI runtime is intrinsically much larger
+    /// than the harness-only state).
+    WithTui(Box<TuiSession>),
 }
 
-impl DriverSession {
-    /// Begin a session builder from a [`HarnessBuilder`].
-    pub fn builder(harness_builder: HarnessBuilder) -> DriverSessionBuilder {
-        DriverSessionBuilder::new(harness_builder)
-    }
-
-    /// Begin a session builder from a pre-built harness.
-    pub fn from_harness(harness: Arc<Harness>) -> DriverSessionBuilder {
-        DriverSessionBuilder::attach(harness)
-    }
-
+impl BuiltSession {
+    /// Borrow the session's harness.
     pub fn harness(&self) -> &Arc<Harness> {
-        &self.harness
+        match self {
+            Self::HarnessOnly(s) => s.harness(),
+            Self::WithTui(s) => s.harness(),
+        }
     }
 
+    /// The session's mode (set at build time).
     pub fn mode(&self) -> EventMode {
-        self.mode
+        match self {
+            Self::HarnessOnly(_) => EventMode::HarnessOnly,
+            Self::WithTui(s) => s.mode(),
+        }
     }
 
     /// The session's sequenced event stream.
     pub fn stream(&self) -> &EventStream {
-        &self.stream
+        match self {
+            Self::HarnessOnly(s) => s.stream(),
+            Self::WithTui(s) => s.stream(),
+        }
     }
 
     /// Sink failures recorded during the run. Phase 3 surfaces every
     /// `io::Error` from `LogDestination::write_line` here in addition
     /// to logging `tracing::warn!`.
     pub fn sink_errors(&self) -> Vec<SinkError> {
-        self.sink_errors.snapshot()
+        match self {
+            Self::HarnessOnly(s) => s.sink_errors(),
+            Self::WithTui(s) => s.sink_errors(),
+        }
     }
 
     /// Drain sink failures recorded during the run, leaving the
     /// buffer empty. Equivalent to [`Self::sink_errors`] followed by
     /// clearing the buffer.
     pub fn drain_sink_errors(&self) -> Vec<SinkError> {
-        self.sink_errors.drain()
+        match self {
+            Self::HarnessOnly(s) => s.drain_sink_errors(),
+            Self::WithTui(s) => s.drain_sink_errors(),
+        }
     }
 
     /// Snapshot of captured tracing records.
-    pub fn tracing_logs(&self) -> Vec<crate::tracing_capture::LogRecord> {
-        self.tracing_capture.as_ref().map(|c| c.records()).unwrap_or_default()
+    pub fn tracing_logs(&self) -> Vec<LogRecord> {
+        match self {
+            Self::HarnessOnly(s) => s.tracing_logs(),
+            Self::WithTui(s) => s.tracing_logs(),
+        }
     }
 
     /// Wait until an [`AgentFinished`](harness_core::AgentFinished)
@@ -566,7 +640,7 @@ impl DriverSession {
         agent: AgentId,
         deadline: Duration,
     ) -> WaitOutcome<EventStreamOutcome> {
-        self.stream.wait_for_finished(agent, deadline).await
+        self.stream().wait_for_finished(agent, deadline).await
     }
 
     /// Wait until a [`TurnStarted`](harness_core::TurnStarted) event
@@ -577,7 +651,7 @@ impl DriverSession {
         agent: AgentId,
         deadline: Duration,
     ) -> WaitOutcome<EventStreamOutcome> {
-        self.stream.wait_for_turn(agent, deadline).await
+        self.stream().wait_for_turn(agent, deadline).await
     }
 
     /// Wait until an event of the supplied kind is observed, or the
@@ -590,33 +664,156 @@ impl DriverSession {
         kind: &str,
         deadline: Duration,
     ) -> WaitOutcome<EventStreamOutcome> {
+        self.stream().wait_for_event_of_kind(kind, deadline).await
+    }
+
+    /// Queue a `Signal::Deliver` to `agent`'s inbox. The delivery
+    /// path differs by mode: in harness-only mode it goes through an
+    /// internal bridge channel; in TUI mode it goes through the TUI
+    /// runtime's own bridge.
+    pub fn send(&self, agent: AgentId, content: Content) -> anyhow::Result<()> {
+        match self {
+            Self::HarnessOnly(s) => s.send(agent, content),
+            Self::WithTui(s) => s.send(agent, content),
+        }
+    }
+
+    /// Queue a cancel for `agent`. Like [`Self::send`], the cancel
+    /// path differs by mode.
+    pub fn cancel(&self, agent: AgentId) -> anyhow::Result<()> {
+        match self {
+            Self::HarnessOnly(s) => s.cancel(agent),
+            Self::WithTui(s) => s.cancel(agent),
+        }
+    }
+
+    /// Consume the session and shut everything down. Drops the TUI
+    /// runtime (if any), closes the bridge channel (if any), joins
+    /// the harness-only drain (if any), closes the event stream,
+    /// joins the consumer task, and cancels + joins the harness's
+    /// observer tasks with a deadline.
+    pub async fn shutdown(self) {
+        match self {
+            Self::HarnessOnly(s) => s.shutdown().await,
+            Self::WithTui(s) => s.shutdown().await,
+        }
+    }
+
+    /// Consume the session and yield the typed harness-only view.
+    /// Returns `Err(StepError::NoPanel)` if the session was built in
+    /// TUI mode (use [`Self::into_tui`] instead).
+    pub fn into_harness(self) -> Result<HarnessSession, StepError> {
+        match self {
+            Self::HarnessOnly(s) => Ok(s),
+            Self::WithTui(_) => Err(StepError::NoPanel),
+        }
+    }
+
+    /// Consume the session and yield the typed TUI view. Returns
+    /// `Err(StepError::NoPanel)` if the session was built in
+    /// harness-only mode (use [`Self::into_harness`] instead).
+    pub fn into_tui(self) -> Result<TuiSession, StepError> {
+        match self {
+            Self::HarnessOnly(_) => Err(StepError::NoPanel),
+            Self::WithTui(s) => Ok(*s),
+        }
+    }
+
+    /// Non-consuming borrow of the harness-only view.
+    pub fn as_harness(&self) -> Option<&HarnessSession> {
+        match self {
+            Self::HarnessOnly(s) => Some(s),
+            Self::WithTui(_) => None,
+        }
+    }
+
+    /// Non-consuming borrow of the TUI view.
+    pub fn as_tui(&self) -> Option<&TuiSession> {
+        match self {
+            Self::HarnessOnly(_) => None,
+            Self::WithTui(s) => Some(s),
+        }
+    }
+}
+
+/// A live driver session in harness-only mode.
+///
+/// `HarnessSession` exposes the shared session surface (`stream`,
+/// `wait_for_*`, `sink_errors`, `shutdown`, `send`, `cancel`) and
+/// **does not** carry the TUI-loop methods (`step`,
+/// `step_until_idle`, `inject_*`, `render`, `open_panel`). Calling
+/// any of those is a **compile error** — the type-state split makes
+/// the harness-only vs. TUI-mode contract a static fact.
+pub struct HarnessSession {
+    harness: Arc<Harness>,
+    /// Retained only to keep the destination-writing observer
+    /// installed. Phase 4 removed the `events()` accessor that
+    /// drained the in-memory buffer; the field is preserved so the
+    /// `SinkError` reporting for `with_event_destination(Stdout /
+    /// Stderr | File(...))` continues to function. A follow-up phase
+    /// may remove the in-memory deque from `EventLog` entirely.
+    #[allow(dead_code)]
+    event_log: Arc<EventLog>,
+    sink_errors: SinkErrorSink,
+    tracing_capture: Option<TracingCapture>,
+    consumer: Option<JoinHandle<()>>,
+    stream: EventStream,
+    bridge_tx: Option<mpsc::UnboundedSender<BridgeCommand>>,
+    drain_handle: Option<JoinHandle<()>>,
+}
+
+impl HarnessSession {
+    pub fn harness(&self) -> &Arc<Harness> {
+        &self.harness
+    }
+
+    pub fn mode(&self) -> EventMode {
+        EventMode::HarnessOnly
+    }
+
+    pub fn stream(&self) -> &EventStream {
+        &self.stream
+    }
+
+    pub fn sink_errors(&self) -> Vec<SinkError> {
+        self.sink_errors.snapshot()
+    }
+
+    pub fn drain_sink_errors(&self) -> Vec<SinkError> {
+        self.sink_errors.drain()
+    }
+
+    pub fn tracing_logs(&self) -> Vec<LogRecord> {
+        self.tracing_capture.as_ref().map(|c| c.records()).unwrap_or_default()
+    }
+
+    pub async fn wait_for_finished(
+        &self,
+        agent: AgentId,
+        deadline: Duration,
+    ) -> WaitOutcome<EventStreamOutcome> {
+        self.stream.wait_for_finished(agent, deadline).await
+    }
+
+    pub async fn wait_for_turn(
+        &self,
+        agent: AgentId,
+        deadline: Duration,
+    ) -> WaitOutcome<EventStreamOutcome> {
+        self.stream.wait_for_turn(agent, deadline).await
+    }
+
+    pub async fn wait_for_event_of_kind(
+        &self,
+        kind: &str,
+        deadline: Duration,
+    ) -> WaitOutcome<EventStreamOutcome> {
         self.stream.wait_for_event_of_kind(kind, deadline).await
-    }
-
-    /// Borrow the TUI-mode runtime if the session was built with
-    /// `EventMode::WithTui`. Returns `None` in harness-only mode.
-    /// The TUI-only methods (`step`, `step_until_idle`, `inject_*`,
-    /// `render`, `open_panel`) live on [`crate::runtime::DriverTui`]
-    /// and are reachable through this accessor.
-    pub fn tui_mut(&mut self) -> Option<&mut DriverTui> {
-        self.tui.as_mut()
-    }
-
-    /// Convenience: report [`StepError::NoPanel`] if the session is
-    /// in harness-only mode, otherwise yield the [`DriverTui`].
-    /// Use the `?` operator to propagate the error:
-    /// `let tui = session.tui()?;`.
-    pub fn tui(&mut self) -> Result<&mut DriverTui, StepError> {
-        self.tui.as_mut().ok_or(StepError::NoPanel)
     }
 
     pub fn send(&self, agent: AgentId, content: Content) -> anyhow::Result<()> {
         if self.harness.agent(agent).is_none() {
             return Err(anyhow::anyhow!("unknown or finished agent"));
-        }
-        if let Some(tui) = self.tui.as_ref() {
-            tui.runtime.bridge().send(agent, content);
-            return Ok(());
         }
         let tx = self
             .bridge_tx
@@ -630,10 +827,6 @@ impl DriverSession {
         if self.harness.agent(agent).is_none() {
             return Err(anyhow::anyhow!("unknown or finished agent"));
         }
-        if let Some(tui) = self.tui.as_ref() {
-            tui.runtime.bridge().cancel(agent);
-            return Ok(());
-        }
         let tx = self
             .bridge_tx
             .as_ref()
@@ -642,21 +835,7 @@ impl DriverSession {
             .map_err(|_| anyhow::anyhow!("session bridge is closed"))
     }
 
-    /// Consume the session and shut everything down. Drops the TUI
-    /// runtime, closes the bridge channel, joins the harness-only
-    /// drain, closes the event stream, joins the consumer task, and
-    /// cancels + joins the harness's observer tasks with a deadline.
-    ///
-    /// Phase 6 will tighten the contract (e.g. define how shutdown
-    /// interacts with parked `wait_for` callers and partial observer
-    /// task completion). Phase 4's `shutdown` is the conservative
-    /// stop-the-line: it cancels, drains, and joins everything in
-    /// order so a caller that drops the session without explicit
-    /// `shutdown` still gets a quiet harness teardown via the
-    /// `Harness` `Drop` impl (which cancels the cancellation token
-    /// without awaiting).
     pub async fn shutdown(mut self) {
-        drop(self.tui);
         let drain = self.drain_handle.take();
         drop(self.bridge_tx.take());
         if let Some(h) = drain {
@@ -672,3 +851,245 @@ impl DriverSession {
         let _ = self.harness.shutdown_observers(Duration::from_secs(5)).await;
     }
 }
+
+/// A live driver session in TUI mode.
+///
+/// `TuiSession` owns the offscreen TUI runtime and exposes the full
+/// TUI surface (`step`, `step_until_idle`, `inject_*`, `render`,
+/// `open_panel`) in addition to the shared session surface.
+pub struct TuiSession {
+    harness: Arc<Harness>,
+    /// Retained only to keep the destination-writing observer
+    /// installed. Same rationale as on [`HarnessSession`].
+    #[allow(dead_code)]
+    event_log: Arc<EventLog>,
+    sink_errors: SinkErrorSink,
+    tracing_capture: Option<TracingCapture>,
+    consumer: Option<JoinHandle<()>>,
+    stream: EventStream,
+    tui: DriverTui,
+    /// Layout dimensions captured at build time so [`Self::mode`]
+    /// can report them without mutably borrowing the terminal.
+    mode: EventMode,
+}
+
+impl TuiSession {
+    pub fn harness(&self) -> &Arc<Harness> {
+        &self.harness
+    }
+
+    pub fn mode(&self) -> EventMode {
+        self.mode
+    }
+
+    pub fn stream(&self) -> &EventStream {
+        &self.stream
+    }
+
+    pub fn sink_errors(&self) -> Vec<SinkError> {
+        self.sink_errors.snapshot()
+    }
+
+    pub fn drain_sink_errors(&self) -> Vec<SinkError> {
+        self.sink_errors.drain()
+    }
+
+    pub fn tracing_logs(&self) -> Vec<LogRecord> {
+        self.tracing_capture.as_ref().map(|c| c.records()).unwrap_or_default()
+    }
+
+    pub async fn wait_for_finished(
+        &self,
+        agent: AgentId,
+        deadline: Duration,
+    ) -> WaitOutcome<EventStreamOutcome> {
+        self.stream.wait_for_finished(agent, deadline).await
+    }
+
+    pub async fn wait_for_turn(
+        &self,
+        agent: AgentId,
+        deadline: Duration,
+    ) -> WaitOutcome<EventStreamOutcome> {
+        self.stream.wait_for_turn(agent, deadline).await
+    }
+
+    pub async fn wait_for_event_of_kind(
+        &self,
+        kind: &str,
+        deadline: Duration,
+    ) -> WaitOutcome<EventStreamOutcome> {
+        self.stream.wait_for_event_of_kind(kind, deadline).await
+    }
+
+    pub fn send(&self, agent: AgentId, content: Content) -> anyhow::Result<()> {
+        if self.harness.agent(agent).is_none() {
+            return Err(anyhow::anyhow!("unknown or finished agent"));
+        }
+        self.tui.runtime.bridge().send(agent, content);
+        Ok(())
+    }
+
+    pub fn cancel(&self, agent: AgentId) -> anyhow::Result<()> {
+        if self.harness.agent(agent).is_none() {
+            return Err(anyhow::anyhow!("unknown or finished agent"));
+        }
+        self.tui.runtime.bridge().cancel(agent);
+        Ok(())
+    }
+
+    /// Drive the TUI runtime one step. The harness broadcast is
+    /// drained into `pending_harness` first; the runtime's
+    /// `step_one` processes one event; commands are committed; a
+    /// draw fires when the runtime reports a change.
+    pub fn step(&mut self) -> StepOutcome {
+        use frontend_tui::test_seam;
+        let tui = &mut self.tui;
+        while let Ok(observed) = tui.harness_rx.try_recv() {
+            tui.runtime.inject_harness(observed.event.clone());
+        }
+
+        let inner = tui.runtime.step_one();
+        tui.runtime.commit_commands();
+
+        if inner == test_seam::StepOutcome::Drew || tui.runtime.dirty() {
+            let area = tui.terminal.get_frame().area();
+            let placed = test_seam::compute_layout(&tui.runtime, area);
+            let runtime_ref = &mut tui.runtime;
+            let _ = tui.terminal.draw(|f| {
+                for p in &placed {
+                    if let Some(entry) = runtime_ref.panels_mut().get_mut(&p.id) {
+                        entry.panel.draw(f, p.area, p.focused);
+                    }
+                }
+            });
+            runtime_ref.clear_dirty();
+        }
+
+        match inner {
+            test_seam::StepOutcome::Quit => StepOutcome::Quit,
+            test_seam::StepOutcome::Drew => StepOutcome::Drew,
+            test_seam::StepOutcome::NoOp => StepOutcome::NoOp,
+        }
+    }
+
+    /// Drain until the runtime reaches a quiescent state. Returns
+    /// `Ok(StepOutcome)` when the runtime reports `NoOp` within
+    /// `step_cap` iterations. Returns
+    /// `Err(StepError::CapExceeded { cap })` when the cap is
+    /// exceeded; the runtime is still running in that case (callers
+    /// may shut it down or set a larger cap and resume).
+    pub async fn step_until_idle(&mut self) -> Result<StepOutcome, StepError> {
+        let cap = self.tui.step_cap;
+        let mut count: usize = 0;
+        loop {
+            if count >= cap {
+                return Err(StepError::CapExceeded { cap });
+            }
+            tokio::task::yield_now().await;
+            let outcome = self.step();
+            count += 1;
+            if outcome == StepOutcome::NoOp {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    /// Queue a synthetic input event for the next [`Self::step`].
+    pub fn inject_input(&mut self, ev: InputEvent) {
+        self.tui.runtime.inject_input(ev);
+    }
+
+    /// Queue a synthetic key event for the next [`Self::step`].
+    /// Modifier bits are `KeyModifiers::NONE`.
+    pub fn inject_key(&mut self, code: KeyCode) {
+        self.inject_input(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    /// Queue a synthetic paste event for the next [`Self::step`].
+    pub fn inject_text(&mut self, s: String) {
+        self.inject_input(InputEvent::Paste(s));
+    }
+
+    /// Inject a synthetic harness event for the next [`Self::step`].
+    /// Mirrors the `test_seam::Runtime::inject_harness` extension
+    /// point but is reachable through the public [`TuiSession`]
+    /// surface so external integration tests (in
+    /// `harness-driver/tests/`) do not need to fish through
+    /// `cx.runtime` from inside a panel.
+    pub fn inject_harness(&mut self, ev: Arc<dyn harness_core::Event>) {
+        self.tui.runtime.inject_harness(ev);
+    }
+
+    /// Open a panel on the TUI runtime and return its id.
+    pub fn open_panel(&mut self, panel: Box<dyn Panel>) -> PanelId {
+        self.tui.runtime.open_panel(panel)
+    }
+
+    /// Snapshot the offscreen `TestBackend` buffer and serialize to
+    /// text. Each row is one line, cells are joined with no
+    /// separator, trailing whitespace rows are trimmed.
+    pub fn render(&self) -> String {
+        let buffer = self.tui.terminal.backend().buffer().clone();
+        let area = buffer.area;
+        let mut lines: Vec<String> = Vec::with_capacity(area.height as usize);
+        for y in area.y..area.y + area.height {
+            let mut line = String::with_capacity(area.width as usize);
+            for x in area.x..area.x + area.width {
+                let cell = &buffer[(x, y)];
+                line.push_str(cell.symbol());
+            }
+            lines.push(line);
+        }
+        while lines.last().is_some_and(|s| s.trim().is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    /// Override the cap used by [`Self::step_until_idle`]. Tests
+    /// that exercise the [`StepError::CapExceeded`] branch pass a
+    /// tight cap; production callers leave the default in place.
+    pub fn set_step_cap(&mut self, cap: usize) {
+        self.tui.step_cap = cap;
+    }
+
+    /// Read the current cap used by [`Self::step_until_idle`].
+    pub fn step_cap(&self) -> usize {
+        self.tui.step_cap
+    }
+
+    pub async fn shutdown(mut self) {
+        // Drop the TUI runtime first; the bridge drain inside the
+        // runtime closes when the runtime drops.
+        drop(self.tui);
+        // Closing the stream wakes the consumer task's recv(); the
+        // consumer then exits and joins here.
+        self.stream.close();
+        let consumer = self.consumer.take();
+        if let Some(h) = consumer {
+            let _ = h.await;
+        }
+        let _ = self.harness.shutdown_observers(Duration::from_secs(5)).await;
+    }
+}
+
+/// Driver namespace entry points. The returned [`DriverSessionBuilder`]
+/// produces a [`BuiltSession`] via [`DriverSessionBuilder::try_build`].
+pub struct DriverSession;
+
+impl DriverSession {
+    /// Begin a session builder from a [`HarnessBuilder`].
+    pub fn builder(harness_builder: HarnessBuilder) -> DriverSessionBuilder {
+        DriverSessionBuilder::new(harness_builder)
+    }
+
+    /// Begin a session builder from a pre-built harness.
+    pub fn from_harness(harness: Arc<Harness>) -> DriverSessionBuilder {
+        DriverSessionBuilder::attach(harness)
+    }
+}
+
+#[cfg(doc)]
+#[allow(unused_imports)]
+use crate as _neg_compile_imports;

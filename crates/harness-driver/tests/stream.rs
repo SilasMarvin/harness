@@ -34,15 +34,16 @@ use harness_core::Agent;
 use harness_core::Chat;
 use harness_core::EventStreamOutcome;
 use harness_core::Harness;
+use harness_driver::BuiltSession;
 use harness_driver::DriverSession;
 use harness_driver::EventStream;
 use harness_driver::EventsSinceOutcome;
 use harness_driver::LogDestination;
 use harness_driver::WaitOutcome;
 
-/// Build a `DriverSession` in harness-only mode with a freshly built
+/// Build a `BuiltSession` in harness-only mode with a freshly built
 /// harness.
-fn make_session() -> DriverSession {
+fn make_session() -> BuiltSession {
     DriverSession::builder(Harness::builder())
         .with_event_destination(LogDestination::Capture)
         .try_build()
@@ -51,7 +52,7 @@ fn make_session() -> DriverSession {
 
 /// Run a small scripted agent to completion and return the agent id
 /// plus the session.
-async fn spawn_one_chat_agent() -> (DriverSession, harness_core::AgentId) {
+async fn spawn_one_chat_agent() -> (BuiltSession, harness_core::AgentId) {
     let session = make_session();
     let harness = session.harness().clone();
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
@@ -331,7 +332,7 @@ fn stream_cursor_advances_past_lag_outcomes() {
     });
 }
 
-/// Phase 2.5 acceptance: two `DriverSession`s on the same
+/// Phase 2.5 acceptance: two `BuiltSession`s on the same
 /// `Arc<Harness>` observe the same `ObservedEvent::sequence` for the
 /// same dispatched event. The bus is the single source of sequence
 /// identity and the two sessions' consumer tasks both subscribe to

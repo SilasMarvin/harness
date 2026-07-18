@@ -1,13 +1,17 @@
 //! In-process façade for driving a [`harness_core::Harness`].
 //!
-//! The driver exposes a [`DriverSession`] that owns the harness, an
-//! in-memory event log, an optional tracing capture layer, and an
-//! `EventStream` that drains the harness broadcast into a sequenced
-//! surface. Construction goes through [`DriverSession::builder`],
-//! which accepts a [`harness_core::HarnessBuilder`] and installs the
-//! session's internal observer into the harness before calling
-//! `try_build`. See [`DriverSessionBuilder`] for the configuration
-//! surface.
+//! The driver exposes a [`BuiltSession`] sum type returned from
+//! [`DriverSession::builder`]'s [`try_build`](DriverSessionBuilder::try_build).
+//! Callers project onto a typed view ([`BuiltSession::into_harness`]
+//! or [`BuiltSession::into_tui`]) before calling mode-specific methods;
+//! the shared surface (`stream`, `wait_for_*`, `sink_errors`,
+//! `shutdown`) is reachable on both views and on the [`BuiltSession`]
+//! enum itself. See [`session`] for the full type-state contract.
+//!
+//! Construction goes through [`DriverSession::builder`], which accepts
+//! a [`harness_core::HarnessBuilder`] and installs the session's
+//! internal observer into the harness before calling `try_build`. See
+//! [`DriverSessionBuilder`] for the configuration surface.
 //!
 //! Two env vars are honoured when
 //! [`EnvironmentSource::Enabled`](session::EnvironmentSource::Enabled)
@@ -24,15 +28,17 @@ pub mod sink;
 pub mod stream;
 pub mod tracing_capture;
 
+pub use crate::session::BuiltSession;
 pub use crate::session::ConfigError;
 pub use crate::session::DriverSession;
 pub use crate::session::DriverSessionBuilder;
 pub use crate::session::EnvironmentSource;
 pub use crate::session::EventMode;
+pub use crate::session::HarnessSession;
 pub use crate::session::RetentionPolicy;
+pub use crate::session::TuiSession;
 pub use crate::runtime::StepError;
 pub use crate::runtime::StepOutcome;
-pub use crate::runtime::DriverTui;
 pub use crate::sink::LogDestination;
 pub use crate::sink::SinkError;
 pub use crate::stream::EventStream;

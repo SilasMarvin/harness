@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 use harness_core::Harness;
+use harness_driver::BuiltSession;
 use harness_driver::ConfigError;
 use harness_driver::DriverSession;
 use harness_driver::DriverSessionBuilder;
@@ -65,7 +66,7 @@ async fn harness_only_with_panel_is_rejected_at_build() {
     // incompatible configuration. The builder rejects it with a typed
     // `ConfigError::IncompatibleConfig` from both `build()` and
     // `try_build()`.
-    let res: Result<DriverSession, ConfigError> =
+    let res: Result<BuiltSession, ConfigError> =
         DriverSession::builder(Harness::builder())
             .mode(EventMode::HarnessOnly)
             .with_panel(Box::new(NoopPanel))
@@ -250,7 +251,7 @@ async fn builder_validate_rejects_with_plugin_in_harness_only() {
     // `with_plugin` is also incompatible with `HarnessOnly`. Plugins
     // only fire inside the TUI runtime, so the builder rejects them
     // when no TUI is mounted.
-    let res: Result<DriverSession, ConfigError> =
+    let res: Result<BuiltSession, ConfigError> =
         DriverSession::builder(Harness::builder())
             .mode(EventMode::HarnessOnly)
             .with_plugin(Box::new(NoopPlugin))

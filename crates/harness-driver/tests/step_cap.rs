@@ -1,13 +1,11 @@
-//! Phase 4 acceptance: `DriverTui::step_until_idle` returns
+//! Phase 4.5 acceptance: `TuiSession::step_until_idle` returns
 //! `Err(StepError::CapExceeded { cap })` rather than panicking when
 //! the runtime fails to quiesce within the configured cap.
 //!
-//! The test sets a tight cap and seeds the runtime with at least
-//! one synthetic harness event. `step_until_idle`'s loop calls
-//! `step()` repeatedly until `StepOutcome::NoOp`. With a tight cap,
-//! the loop hits `count >= cap` on the iteration after the first
-//! `Drew` outcome -- returning the typed
-//! `StepError::CapExceeded { cap }` instead of panicking.
+//! Phase 4.5 migrates this from `DriverTui::step_until_idle` (via
+//! `DriverSession::tui_mut()`) onto `TuiSession::step_until_idle`
+//! reached through `BuiltSession::into_tui()`. The test pins the
+//! `Result<StepOutcome, StepError>` contract on the typed view.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -22,13 +20,13 @@ use harness_core::TextDelta;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn step_until_idle_returns_cap_exceeded_for_never_quiescing_runtime() {
-    let mut session = harness_driver::DriverSession::builder(Harness::builder())
+    let built = harness_driver::DriverSession::builder(Harness::builder())
         .mode(harness_driver::EventMode::WithTui { width: 40, height: 5 })
         .try_build()
         .unwrap();
 
     // Spawn an `Interactive` agent so the harness is live.
-    let harness_arc = session.harness().clone();
+    let harness_arc = built.harness().clone();
     let provider = ScriptedProvider::new(vec![]);
     let agent = Agent::new(provider, Arc::new(Interactive));
     let _handle = harness_arc
@@ -38,17 +36,18 @@ async fn step_until_idle_returns_cap_exceeded_for_never_quiescing_runtime() {
         .await
         .expect("spawn");
 
+    // Project onto the typed TUI view so we can configure the cap
+    // and drive `step_until_idle`.
+    let mut tui = built
+        .into_tui()
+        .expect("WithTui session must project onto TuiSession");
+
     // Tighten the cap. The default is `STEP_UNTIL_IDLE_CAP`
     // (100,000); 1 is the smallest non-zero value and guarantees
     // the loop's iteration-2 cap check fires after the first step
     // drains the seeded synthetic event.
     let cap = 1usize;
-    {
-        let tui = session
-            .tui_mut()
-            .expect("WithTui session must have a tui");
-        tui.set_step_cap(cap);
-    }
+    tui.set_step_cap(cap);
 
     // Seed the runtime with a synthetic harness event. The first
     // `step()` drains it (returning `Drew`), the second iteration's
@@ -58,14 +57,8 @@ async fn step_until_idle_returns_cap_exceeded_for_never_quiescing_runtime() {
         agent: harness_core::AgentId::alloc(),
         text: "x".into(),
     });
-    {
-        let tui = session
-            .tui_mut()
-            .expect("WithTui session must have a tui");
-        tui.inject_harness(synthetic.clone());
-    }
+    tui.inject_harness(synthetic.clone());
 
-    let tui = session.tui_mut().expect("WithTui session must have a tui");
     let outcome = tui.step_until_idle().await;
     match outcome {
         Err(harness_driver::StepError::CapExceeded { cap: got }) => {
@@ -82,13 +75,13 @@ async fn step_until_idle_returns_ok_for_quiescent_runtime() {
     // Counterpart: when the runtime is idle, `step_until_idle`
     // returns `Ok(StepOutcome::NoOp)` without panicking. Together
     // with the cap-exceeded test this proves the
-    // `Result<StepOutcome, StepError>` contract.
-    let mut session = harness_driver::DriverSession::builder(Harness::builder())
+    // `Result<StepOutcome, StepError>` contract on the typed view.
+    let built = harness_driver::DriverSession::builder(Harness::builder())
         .mode(harness_driver::EventMode::WithTui { width: 40, height: 5 })
         .try_build()
         .unwrap();
 
-    let harness_arc = session.harness().clone();
+    let harness_arc = built.harness().clone();
     let provider = ScriptedProvider::new(vec![]);
     let agent = Agent::new(provider, Arc::new(Interactive));
     let _handle = harness_arc
@@ -98,7 +91,9 @@ async fn step_until_idle_returns_ok_for_quiescent_runtime() {
         .await
         .expect("spawn");
 
-    let tui = session.tui_mut().expect("WithTui session must have a tui");
+    let mut tui = built
+        .into_tui()
+        .expect("WithTui session must project onto TuiSession");
     let outcome = tui.step_until_idle().await;
     assert!(
         matches!(outcome, Ok(harness_driver::StepOutcome::NoOp)),

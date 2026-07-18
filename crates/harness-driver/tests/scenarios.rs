@@ -1,16 +1,12 @@
 //! End-to-end acceptance scenarios for `harness-driver`.
 //!
-//! Phase 4: each scenario observes events through
-//! `session.wait_for_*` / `session.stream().events_since` rather than
-//! the deleted `session.events()` legacy accessor. The harness-only
-//! assertion `session.render() == ""` is preserved via
-//! `session.tui_mut() -> None` (the harness-only session has no TUI
-//! runtime, so `tui_mut()` returns `None`).
-//!
-//! Each scenario drives a complete run and asserts on at least one
-//! observable event-shape fact. The legacy `wait_for_event` polling
-//! helper from Phase 2.6 is replaced by direct calls on the
-//! session/stream.
+//! Phase 4.5: each scenario observes events through `BuiltSession`'s
+//! shared surface (`session.wait_for_*` / `session.stream().events_since`)
+//! rather than the deleted `session.events()` legacy accessor. TUI-mode
+//! scenarios project onto a typed [`TuiSession`] view via
+//! [`BuiltSession::into_tui`]; the harness-only assertion is replaced
+//! by the type-state contract (the test builds without `mode(WithTui)`,
+//! so `as_tui()` is `None`).
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -47,10 +43,12 @@ use harness_core::agent_as_tool;
 use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
 use harness_core::event_envelope::EventStreamOutcome;
+use harness_driver::BuiltSession;
 use harness_driver::DriverSession;
 use harness_driver::EventMode;
 use harness_driver::EventsSinceOutcome;
 use harness_driver::LogDestination;
+use harness_driver::TuiSession;
 use harness_driver::WaitOutcome;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -74,16 +72,18 @@ fn text_of(m: &MessageAppended) -> Option<String> {
 ///
 /// The stream's `events_since(0)` is the canonical Phase 4 read; no
 /// hidden state mutation happens -- calling it twice yields the
-/// same `Vec` both times until a new event lands.
+/// same `Vec` both times until a new event lands. Accepts any view
+/// that exposes `&EventStream` (the shared surface on both
+/// [`BuiltSession`] and [`TuiSession`]).
 fn observed_events(
-    session: &DriverSession,
+    stream: &harness_driver::EventStream,
 ) -> Vec<Arc<harness_core::event_envelope::ObservedEvent>> {
-    match session.stream().events_since(0) {
+    match stream.events_since(0) {
         EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
         EventsSinceOutcome::CursorExpired { oldest_alive } => {
             // Re-anchor at oldest_alive so we never lose events that
             // scrolled out of the bounded deque.
-            match session.stream().events_since(oldest_alive) {
+            match stream.events_since(oldest_alive) {
                 EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
                 other => panic!("unexpected second-pass outcome: {other:?}"),
             }
@@ -96,18 +96,18 @@ fn event_kinds(observed: &[Arc<harness_core::event_envelope::ObservedEvent>]) ->
 }
 
 async fn wait_until_contains<F, P>(
-    session: &DriverSession,
+    stream: &harness_driver::EventStream,
     mut events_fn: F,
     mut predicate: P,
     timeout_secs: u64,
 ) -> bool
 where
-    F: FnMut(&DriverSession) -> Vec<Arc<dyn Event>>,
+    F: FnMut(&harness_driver::EventStream) -> Vec<Arc<dyn Event>>,
     P: FnMut(&Arc<dyn Event>) -> bool,
 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     while tokio::time::Instant::now() < deadline {
-        let snapshot = events_fn(session);
+        let snapshot = events_fn(stream);
         for ev in &snapshot {
             if predicate(ev) {
                 return true;
@@ -292,7 +292,7 @@ impl Plugin for InlineSubAgentUi {
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_single_turn_assistant_message() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi back")]);
-    let mut session = DriverSession::builder(Harness::builder())
+    let session: BuiltSession = DriverSession::builder(Harness::builder())
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .unwrap();
@@ -303,12 +303,13 @@ async fn scenario_single_turn_assistant_message() {
     let root_id = handle.id;
     let address = handle.address();
 
-    // Harness-only session has no `render` method; `tui_mut()` returns
-    // `None`, which is the new contract-equivalent of the legacy
-    // `""` empty string.
+    // Harness-only session: `as_tui()` returns `None` because the
+    // session was built without `mode(WithTui)`. This is the
+    // Phase 4.5 type-state equivalent of the legacy
+    // `session.render() == ""` empty-string assertion.
     assert!(
-        session.tui_mut().is_none(),
-        "harness-only session has no TUI runtime (render equivalent)"
+        session.as_tui().is_none(),
+        "harness-only session has no TUI runtime"
     );
 
     session
@@ -332,7 +333,7 @@ async fn scenario_single_turn_assistant_message() {
     // After the run, every required event kind must have been
     // observed exactly once through the stream. We re-anchor the
     // cursor at 0 to read everything alive on the bounded deque.
-    let observed = observed_events(&session);
+    let observed = observed_events(session.stream());
     let kinds = event_kinds(&observed);
     for required in
         ["agent_spawned", "turn_started", "message_appended", "turn_completed", "agent_finished"]
@@ -370,7 +371,7 @@ async fn scenario_single_turn_with_tool_use() {
         ScriptStep::tool_call("c1", "echo", json!({ "text": "ping" })),
         ScriptStep::text("done"),
     ]);
-    let session = DriverSession::builder(Harness::builder())
+    let session: BuiltSession = DriverSession::builder(Harness::builder())
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .unwrap();
@@ -386,7 +387,7 @@ async fn scenario_single_turn_with_tool_use() {
         .unwrap();
 
     let done_seen = wait_until_contains(
-        &session,
+        session.stream(),
         |s| {
             observed_events(s)
                 .into_iter()
@@ -410,7 +411,7 @@ async fn scenario_single_turn_with_tool_use() {
     let finished_seen = matches!(finished_outcome, WaitOutcome::Satisfied(_));
     assert!(finished_seen, "expected AgentFinished for root within 5s");
 
-    let observed = observed_events(&session);
+    let observed = observed_events(session.stream());
     let events: Vec<Arc<dyn Event>> = observed.iter().map(|oe| oe.event.clone()).collect();
     let requested = events.iter().any(|e| {
         e.as_any()
@@ -443,38 +444,26 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
         ScriptStep::text("second reply"),
     ]);
 
-    let mut session = DriverSession::builder(Harness::builder())
+    let session: BuiltSession = DriverSession::builder(Harness::builder())
         .mode(EventMode::WithTui { width: 80, height: 24 })
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .unwrap();
-    let harness_arc = session.harness().clone();
+    let mut tui: TuiSession = session
+        .into_tui()
+        .expect("WithTui session must project onto TuiSession");
+    let harness_arc = tui.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
-    let _panel_id = session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .open_panel(Box::new(frontend_tui::builtins::ConversationPanel::new(root_id)));
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .step();
+    let _panel_id = tui.open_panel(Box::new(frontend_tui::builtins::ConversationPanel::new(root_id)));
+    tui.step();
 
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .inject_key(KeyCode::Char('h'));
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .inject_key(KeyCode::Char('i'));
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .inject_key(KeyCode::Enter);
+    tui.inject_key(KeyCode::Char('h'));
+    tui.inject_key(KeyCode::Char('i'));
+    tui.inject_key(KeyCode::Enter);
 
     // Step the runtime repeatedly while polling the stream for a
     // TurnCompleted. The injected key events need the runtime to
@@ -484,10 +473,8 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut first_turn_seen = false;
     while !first_turn_seen && tokio::time::Instant::now() < deadline {
-        if let Some(tui) = session.tui_mut() {
-            tui.step();
-        }
-        let observed = observed_events(&session);
+        tui.step();
+        let observed = observed_events(tui.stream());
         for oe in &observed {
             if common::event_kind(&*oe.event) == "turn_completed" {
                 first_turn_seen = true;
@@ -502,33 +489,18 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     // first turn has been forwarded through the runtime to the
     // `ConversationPanel`.
     for _ in 0..16 {
-        session
-            .tui_mut()
-            .expect("WithTui session must have a tui")
-            .step();
+        tui.step();
     }
 
-    let rendered = session
-        .tui_mut()
-        .map(|t| t.render())
-        .unwrap_or_default();
+    let rendered = tui.render();
     assert!(
         rendered.contains("hi") && rendered.contains("first reply"),
         "rendered framebuffer must contain user 'hi' and assistant 'first reply' after the first turn, got:\n{rendered}"
     );
 
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .inject_key(KeyCode::Char('o'));
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .inject_key(KeyCode::Char('k'));
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .inject_key(KeyCode::Enter);
+    tui.inject_key(KeyCode::Char('o'));
+    tui.inject_key(KeyCode::Char('k'));
+    tui.inject_key(KeyCode::Enter);
 
     // The first TurnCompleted has already been observed, but the
     // second one (after the second panel-driven "ok" round) waits on a
@@ -538,19 +510,17 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     // event currently in the deque. `events_since(c)` returns events
     // with `sequence >= c` (so the cursor event itself is included);
     // the conventional "next-event cursor" is `cursor + 1`.
-    let cursor_after_first = session.stream().cursor().saturating_add(1);
+    let cursor_after_first = tui.stream().cursor().saturating_add(1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut second_turn_seen = false;
     while !second_turn_seen && tokio::time::Instant::now() < deadline {
         // Step the runtime to drain any pending harness events.
-        if let Some(tui) = session.tui_mut() {
-            tui.step();
-        }
+        tui.step();
         // Read the post-cursor portion of the stream and count
         // turn_completed events. `cursor_after_first` is `cursor + 1`,
         // so the first turn's events are excluded and only NEW
         // turn_completed events count.
-        let post = session.stream().events_since(cursor_after_first);
+        let post = tui.stream().events_since(cursor_after_first);
         if let harness_driver::EventsSinceOutcome::Events(events) = post {
             let count = events
                 .iter()
@@ -564,7 +534,7 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     }
     assert!(second_turn_seen, "second TurnCompleted must be observed within 5s");
 
-    let observed = observed_events(&session);
+    let observed = observed_events(tui.stream());
     let turns = event_kinds(&observed)
         .iter()
         .filter(|k| **k == "turn_completed")
@@ -583,14 +553,17 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     ]);
     let child_provider = ScriptedProvider::new(vec![ScriptStep::text("child reply")]);
 
-    let mut session = DriverSession::builder(Harness::builder())
+    let session: BuiltSession = DriverSession::builder(Harness::builder())
         .mode(EventMode::WithTui { width: 80, height: 24 })
         .with_event_destination(LogDestination::Capture)
         .with_plugin(Box::new(InlineSubAgentUi))
         .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
         .try_build()
         .unwrap();
-    let harness_arc = session.harness().clone();
+    let mut tui: TuiSession = session
+        .into_tui()
+        .expect("WithTui session must project onto TuiSession");
+    let harness_arc = tui.harness().clone();
 
     let parent_agent = Agent::new(parent_provider, Arc::new(Interactive))
         .tool(inline_researcher_tool(child_provider));
@@ -598,9 +571,11 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     let root_id = handle.id;
     let address = handle.address();
 
-    session
-        .send(root_id, vec![Box::new(Text { text: "ask researcher".into() }) as Box<dyn Block>])
-        .unwrap();
+    tui.send(
+        root_id,
+        vec![Box::new(Text { text: "ask researcher".into() }) as Box<dyn Block>],
+    )
+    .unwrap();
 
     // Pump the runtime so the plugin sees the harness events that flow
     // through the TUI broadcast, and wait via the stream for the
@@ -610,10 +585,8 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     let mut spawned_seen = false;
     let mut finished_seen = false;
     while !(spawned_seen && finished_seen) && tokio::time::Instant::now() < deadline {
-        if let Some(tui) = session.tui_mut() {
-            tui.step();
-        }
-        let observed = observed_events(&session);
+        tui.step();
+        let observed = observed_events(tui.stream());
         for oe in &observed {
             let kind = common::event_kind(&*oe.event);
             if kind == "agent_spawned" {
@@ -635,13 +608,10 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     // Drive a few extra steps so the modal's draw reflects the child's
     // accumulated transcript.
     for _ in 0..16 {
-        session
-            .tui_mut()
-            .expect("WithTui session must have a tui")
-            .step();
+        tui.step();
     }
 
-    let observed = observed_events(&session);
+    let observed = observed_events(tui.stream());
     let any_child = observed.iter().any(|oe| {
         oe.event
             .as_any()
@@ -650,10 +620,7 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     });
     assert!(any_child, "events must include AgentSpawned with parent=Some(root_id)");
 
-    let rendered = session
-        .tui_mut()
-        .map(|t| t.render())
-        .unwrap_or_default();
+    let rendered = tui.render();
     let has_transcript = rendered.contains("child reply");
     let has_id_stub = child_id
         .map(|id| {
@@ -676,7 +643,7 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
         ScriptStep::tool_call("c1", "boom", json!({})),
         ScriptStep::text("done"),
     ]);
-    let session = DriverSession::builder(Harness::builder())
+    let session: BuiltSession = DriverSession::builder(Harness::builder())
         .with_event_destination(LogDestination::Capture)
         .with_tracing(tracing::Level::WARN)
         .try_build()
@@ -695,7 +662,7 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
     // Prove the panic-survivor path completes by waiting for the
     // assistant's "done" reply through the stream.
     let done_seen = wait_until_contains(
-        &session,
+        session.stream(),
         |s| {
             observed_events(s)
                 .into_iter()
@@ -744,38 +711,34 @@ async fn scenario_no_double_delivery_in_with_tui() {
         ScriptStep::text("and only one more"),
     ]);
 
-    let mut session = DriverSession::builder(Harness::builder())
+    let session: BuiltSession = DriverSession::builder(Harness::builder())
         .mode(EventMode::WithTui { width: 80, height: 24 })
         .with_event_destination(LogDestination::Capture)
         .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
         .try_build()
         .unwrap();
-    let harness_arc = session.harness().clone();
+    let mut tui: TuiSession = session
+        .into_tui()
+        .expect("WithTui session must project onto TuiSession");
+    let harness_arc = tui.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
-    session
-        .send(root_id, vec![Box::new(Text { text: "first".into() }) as Box<dyn Block>])
-        .unwrap();
+    tui.send(
+        root_id,
+        vec![Box::new(Text { text: "first".into() }) as Box<dyn Block>],
+    )
+    .unwrap();
 
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .inject_key(KeyCode::Char('x'));
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .step();
-    session
-        .tui_mut()
-        .expect("WithTui session must have a tui")
-        .step();
+    tui.inject_key(KeyCode::Char('x'));
+    tui.step();
+    tui.step();
 
     let reply_seen = wait_until_contains(
-        &session,
+        tui.stream(),
         |s| {
             observed_events(s)
                 .into_iter()
@@ -796,11 +759,11 @@ async fn scenario_no_double_delivery_in_with_tui() {
 
     address.send(harness_core::Signal::Interrupt).await.unwrap();
 
-    let finished_outcome = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
+    let finished_outcome = tui.wait_for_finished(root_id, Duration::from_secs(5)).await;
     let finished_seen = matches!(finished_outcome, WaitOutcome::Satisfied(_));
     assert!(finished_seen, "expected AgentFinished for root within 5s");
 
-    let observed = observed_events(&session);
+    let observed = observed_events(tui.stream());
     let events: Vec<Arc<dyn Event>> = observed.iter().map(|oe| oe.event.clone()).collect();
     let first_user_msgs: Vec<_> = events
         .iter()
