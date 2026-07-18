@@ -314,6 +314,7 @@ async fn scenario_single_turn_assistant_message() {
 
     session
         .send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>])
+        .await
         .unwrap();
 
     // Wait for the TurnCompleted event via the stream's deadline-aware
@@ -384,6 +385,7 @@ async fn scenario_single_turn_with_tool_use() {
 
     session
         .send(root_id, vec![Box::new(Text { text: "use echo".into() }) as Box<dyn Block>])
+        .await
         .unwrap();
 
     let done_seen = wait_until_contains(
@@ -575,6 +577,7 @@ async fn scenario_sub_agent_viewer_open_and_close() {
         root_id,
         vec![Box::new(Text { text: "ask researcher".into() }) as Box<dyn Block>],
     )
+    .await
     .unwrap();
 
     // Pump the runtime so the plugin sees the harness events that flow
@@ -657,6 +660,7 @@ async fn scenario_tracing_capture_records_runtime_warnings() {
 
     session
         .send(root_id, vec![Box::new(Text { text: "use boom".into() }) as Box<dyn Block>])
+        .await
         .unwrap();
 
     // Prove the panic-survivor path completes by waiting for the
@@ -731,6 +735,7 @@ async fn scenario_no_double_delivery_in_with_tui() {
         root_id,
         vec![Box::new(Text { text: "first".into() }) as Box<dyn Block>],
     )
+    .await
     .unwrap();
 
     tui.inject_key(KeyCode::Char('x'));

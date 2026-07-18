@@ -190,11 +190,13 @@ async fn tui_mode_can_be_combined_with_harness_events() {
         root_id,
         vec![Box::new(Text { text: "go".into() }) as Box<dyn Block>],
     )
+    .await
     .unwrap();
 
-    // The `send` only enqueues a `Deliver` onto the TUI runtime's bridge
-    // task; the agent needs to actually run a turn and broadcast a
-    // TextDelta, and the driver needs to drain that event into the
+    // The `send` enqueues a `Deliver` onto the TUI runtime's bridge
+    // task (returning `DeliveryOutcome::Bridged`); the agent needs to
+    // actually run a turn and broadcast a TextDelta, and the driver
+    // needs to drain that event into the
     // runtime. All of that is async, so poll the recording panel until
     // it sees the event or we hit the deadline.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -273,4 +275,109 @@ async fn tui_mode_step_until_idle_returns_cap_exceeded() {
         }
         other => panic!("expected Err(StepError::CapExceeded {{ cap: {cap} }}), got {other:?}"),
     }
+}
+
+/// Phase 5: TUI-mode awaited `send` returns `DeliveryOutcome::Bridged`
+/// after the synchronous bridge enqueue (per the TUI-bridge fallback
+/// decision recorded in `build-status.md`). This test pins the typed
+/// outcome for callers that want to branch on the mode they got.
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_mode_send_returns_bridged() {
+    let provider = ScriptedProvider::new(vec![ScriptStep::text("ack")]);
+    let built = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 40, height: 5 })
+        .try_build()
+        .unwrap();
+    let mut tui: TuiSession = built
+        .into_tui()
+        .expect("WithTui session must project onto TuiSession");
+    let harness_arc = tui.harness().clone();
+    let agent = Agent::new(provider, Arc::new(Interactive));
+    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let root_id = handle.id;
+    let address = handle.address();
+
+    let outcome = tui
+        .send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>])
+        .await
+        .expect("send must not surface ActionError");
+    assert_eq!(
+        outcome,
+        harness_driver::DeliveryOutcome::Bridged,
+        "TUI-mode send must return DeliveryOutcome::Bridged (Phase 5 fallback decision)",
+    );
+
+    // Drive the TUI a few steps so the bridge's drain delivers the
+    // signal to the agent, then tear down.
+    for _ in 0..4 {
+        let _ = tui.step();
+    }
+    address.send(harness_core::mailbox::Signal::Interrupt).await.ok();
+    let _ = tui.wait_for_finished(root_id, Duration::from_secs(2)).await;
+    drop(handle);
+}
+
+/// Phase 5: TUI-mode `send` to a never-spawned id resolves with
+/// `DeliveryOutcome::UnknownAgent` (same as the harness-only view).
+/// The bridge is never touched for an unknown agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_mode_send_to_unknown_agent_yields_unknown_agent() {
+    let built = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 40, height: 5 })
+        .try_build()
+        .unwrap();
+    let tui: TuiSession = built
+        .into_tui()
+        .expect("WithTui session must project onto TuiSession");
+    let harness_arc = tui.harness().clone();
+
+    let bogus = harness_core::AgentId::alloc();
+    assert!(harness_arc.agent(bogus).is_none(), "precondition: bogus id is not live");
+
+    let outcome = tui
+        .send(bogus, vec![Box::new(Text { text: "no-one".into() }) as Box<dyn Block>])
+        .await
+        .expect("send must not surface ActionError");
+    assert_eq!(
+        outcome,
+        harness_driver::DeliveryOutcome::UnknownAgent,
+        "TUI-mode send to never-spawned id must return DeliveryOutcome::UnknownAgent",
+    );
+}
+
+/// Phase 5: TUI-mode `request_cancel` shares the same typed outcomes
+/// as `HarnessSession::request_cancel`. This test pins
+/// `UnknownAgent` and `Requested`; the `AlreadyFinished` path is
+/// covered by the harness-only suite (the bridge path is identical).
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_mode_request_cancel_unknown_then_requested() {
+    let provider = ScriptedProvider::new(vec![ScriptStep::text("ack")]);
+    let built = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 40, height: 5 })
+        .try_build()
+        .unwrap();
+    let tui: TuiSession = built
+        .into_tui()
+        .expect("WithTui session must project onto TuiSession");
+    let harness_arc = tui.harness().clone();
+    let agent = Agent::new(provider, Arc::new(Interactive));
+    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let root_id = handle.id;
+
+    let bogus = harness_core::AgentId::alloc();
+    assert_eq!(
+        tui.request_cancel(bogus),
+        harness_driver::CancelOutcome::UnknownAgent,
+        "TUI-mode request_cancel on unknown id must return UnknownAgent",
+    );
+    assert_eq!(
+        tui.request_cancel(root_id),
+        harness_driver::CancelOutcome::Requested,
+        "TUI-mode request_cancel on live agent must return Requested",
+    );
+
+    let address = handle.address();
+    address.send(harness_core::mailbox::Signal::Interrupt).await.ok();
+    let _ = tui.wait_for_finished(root_id, Duration::from_secs(2)).await;
+    drop(handle);
 }

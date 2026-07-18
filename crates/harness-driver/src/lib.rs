@@ -21,6 +21,7 @@
 //! as a typed [`session::ConfigError::InvalidValue`] from `build()` —
 //! there is no silent fallback.
 
+pub mod actions;
 pub mod events;
 pub mod runtime;
 pub mod session;
@@ -28,6 +29,9 @@ pub mod sink;
 pub mod stream;
 pub mod tracing_capture;
 
+pub use crate::actions::ActionError;
+pub use crate::actions::CancelOutcome;
+pub use crate::actions::DeliveryOutcome;
 pub use crate::session::BuiltSession;
 pub use crate::session::ConfigError;
 pub use crate::session::DriverSession;

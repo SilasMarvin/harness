@@ -97,6 +97,7 @@ async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
 
     session
         .send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>])
+        .await
         .unwrap();
 
     // Wait for TurnCompleted so the events for this turn have flushed.
@@ -206,7 +207,12 @@ async fn harness_only_mode_captures_tracing_warnings() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn harness_only_send_to_finished_agent_returns_err() {
+async fn harness_only_send_to_finished_agent_yields_unknown_agent() {
+    // Phase 5: awaited `send` on a finished agent resolves with
+    // `DeliveryOutcome::UnknownAgent` (not `Err(_)`) because the
+    // agent is not in the live map. `Address::send` is never called.
+    // The Phase 1/2-era test `harness_only_send_to_finished_agent_returns_err`
+    // is replaced by this typed contract.
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
@@ -222,8 +228,177 @@ async fn harness_only_send_to_finished_agent_returns_err() {
     }
     assert!(harness_arc.agent(id).is_none(), "agent must be removed from live map");
 
-    let result = session.send(id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>]);
-    assert!(result.is_err(), "send to finished agent must return Err");
+    let result = session
+        .send(id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>])
+        .await
+        .expect("send must not surface ActionError");
+    assert_eq!(
+        result,
+        harness_driver::DeliveryOutcome::UnknownAgent,
+        "send to finished agent must return DeliveryOutcome::UnknownAgent",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_only_awaited_send_to_live_agent_yields_accepted_message_appended() {
+    // Phase 5 contract: awaited `send` on a live agent resolves with
+    // `DeliveryOutcome::Accepted` once the mailbox push has returned,
+    // and the harness's broadcast stream records exactly one
+    // `MessageAppended` for the delivered content. This is the
+    // backpressured delivery guarantee that Phase 5 promises for
+    // harness-only mode.
+    let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
+    let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
+    let harness_arc = session.harness().clone();
+    let agent = Agent::new(provider, Arc::new(Interactive));
+    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let root_id = handle.id;
+    let address = handle.address();
+
+    let outcome = session
+        .send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>])
+        .await
+        .expect("send must not surface ActionError");
+    assert_eq!(
+        outcome,
+        harness_driver::DeliveryOutcome::Accepted,
+        "awaited send to a live agent must resolve with DeliveryOutcome::Accepted",
+    );
+
+    // Wait for the turn to complete so the user MessageAppended has
+    // flushed to the broadcast stream. The Interactive policy runs a
+    // turn on the delivered message; `TurnCompleted` marks the end of
+    // that turn's per-message events.
+    let seen = session
+        .wait_for_event_of_kind("turn_completed", Duration::from_secs(5))
+        .await;
+    assert!(
+        matches!(seen, harness_driver::WaitOutcome::Satisfied(_)),
+        "turn_completed must be observed within 5s after the awaited send",
+    );
+
+    // Exactly one user 'ping' MessageAppended must exist (the awaited
+    // send delivers exactly once; no fire-and-forget duplication).
+    let observed_events: Vec<Arc<dyn harness_core::Event>> =
+        match session.stream().events_since(0) {
+            harness_driver::EventsSinceOutcome::Events(events) => {
+                events.into_iter().map(|oe| oe.event).collect()
+            }
+            other => panic!("unexpected stream outcome: {other:?}"),
+        };
+    let user_ping_count = observed_events
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
+        .filter(|m| {
+            m.message.role == harness_core::Role::USER
+                && m.message.content.iter().any(|b| {
+                    b.as_any().downcast_ref::<harness_core::Text>().is_some_and(|t| t.text == "ping")
+                })
+        })
+        .count();
+    assert_eq!(
+        user_ping_count, 1,
+        "exactly one user 'ping' MessageAppended expected after one awaited send",
+    );
+
+    address.send(Signal::Interrupt).await.unwrap();
+    let _ = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
+    drop(handle);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_only_send_to_unknown_agent_yields_unknown_agent_immediately() {
+    // Phase 5 contract: a send to an id that was never spawned
+    // resolves with `DeliveryOutcome::UnknownAgent` *without*
+    // touching the harness mailbox. The harness's broadcast stream
+    // must record zero new `MessageAppended` events for the call.
+    let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
+    let harness_arc = session.harness().clone();
+
+    // Allocate an id but never spawn an agent for it.
+    let bogus_id = harness_core::AgentId::alloc();
+    assert!(harness_arc.agent(bogus_id).is_none(), "precondition: bogus_id is not live");
+
+    let cursor_before = session.stream().cursor();
+    let outcome = session
+        .send(bogus_id, vec![Box::new(Text { text: "no-one".into() }) as Box<dyn Block>])
+        .await
+        .expect("send must not surface ActionError");
+    assert_eq!(
+        outcome,
+        harness_driver::DeliveryOutcome::UnknownAgent,
+        "send to never-spawned agent must return DeliveryOutcome::UnknownAgent",
+    );
+
+    // Give the consumer task a brief window to surface any
+    // (incorrectly) delivered event.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // No new MessageAppended events should have landed.
+    let observed = session.stream().events_since(cursor_before);
+    let new_message_appended = match observed {
+        harness_driver::EventsSinceOutcome::Events(events) => events
+            .iter()
+            .filter(|ev| common::event_kind(&*ev.event) == "message_appended")
+            .count(),
+        harness_driver::EventsSinceOutcome::CursorExpired { .. } => {
+            // Cursor expired means the bounded deque rolled over; for
+            // this test it shouldn't happen because we send zero
+            // events. If it does, the test setup is wrong.
+            panic!("stream cursor unexpectedly expired after a no-op send");
+        }
+    };
+    assert_eq!(
+        new_message_appended, 0,
+        "send to never-spawned agent must not surface a MessageAppended event",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harness_only_request_cancel_returns_requested_then_already_finished() {
+    // Phase 5 contract: synchronous `request_cancel` returns
+    // `CancelOutcome::Requested` while the agent is live, and
+    // `CancelOutcome::AlreadyFinished` after the consumer task has
+    // observed the agent's `AgentFinished` event. `UnknownAgent` is
+    // reserved for ids that were never spawned through this session.
+    let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
+    let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
+    let harness_arc = session.harness().clone();
+    let agent = Agent::new(provider, Arc::new(Chat));
+    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let id = handle.id;
+
+    let first = session.request_cancel(id);
+    assert_eq!(
+        first,
+        harness_driver::CancelOutcome::Requested,
+        "first request_cancel on a live agent must return CancelOutcome::Requested",
+    );
+
+    let _ = handle.join().await;
+    let _ = session.wait_for_finished(id, Duration::from_secs(5)).await;
+
+    // Wait for the live map to drop the agent.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while harness_arc.agent(id).is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let second = session.request_cancel(id);
+    assert_eq!(
+        second,
+        harness_driver::CancelOutcome::AlreadyFinished,
+        "second request_cancel after AgentFinished must return CancelOutcome::AlreadyFinished",
+    );
+
+    // An id that was never spawned returns UnknownAgent.
+    let bogus = harness_core::AgentId::alloc();
+    let third = session.request_cancel(bogus);
+    assert_eq!(
+        third,
+        harness_driver::CancelOutcome::UnknownAgent,
+        "request_cancel on a never-spawned id must return CancelOutcome::UnknownAgent",
+    );
 }
 
 #[test]

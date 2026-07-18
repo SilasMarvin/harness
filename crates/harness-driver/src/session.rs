@@ -41,7 +41,9 @@
 //! struct is private to the harness-driver crate and reachable only
 //! through [`TuiSession`].
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -58,14 +60,14 @@ use harness_core::HarnessBuilder;
 use harness_core::ObservedEvent;
 use harness_core::event_envelope::EventStreamOutcome;
 use harness_core::event_bus::Observer;
-use harness_core::mailbox::Delivery;
-use harness_core::mailbox::Signal;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::Level;
 
+use crate::actions::ActionError;
+use crate::actions::CancelOutcome;
+use crate::actions::DeliveryOutcome;
 use crate::events::EventLog;
 use crate::events::EventLogObserver;
 use crate::runtime::DriverTui;
@@ -358,7 +360,16 @@ impl DriverSessionBuilder {
             RetentionPolicy::Bounded(cap) => EventStream::new(cap),
             RetentionPolicy::Unbounded => EventStream::unbounded(),
         };
-        let consumer = spawn_consumer(rx, stream.clone());
+        // The finished-agent set powers `request_cancel`'s
+        // `AlreadyFinished` distinction. The consumer task appends
+        // every observed `AgentFinished` id; `request_cancel` reads
+        // the set to distinguish "never spawned" from "finished
+        // earlier in this session". Phase 5 introduces the set; Phase
+        // 6 (session-owned shutdown) reuses it to decide whether an
+        // in-flight `send` should resolve with `ShuttingDown`.
+        let finished_agents: Arc<Mutex<HashSet<AgentId>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let consumer = spawn_consumer(rx, stream.clone(), finished_agents.clone());
 
         let tracing_capture = match self.tracing_level {
             Some(level) => {
@@ -371,13 +382,14 @@ impl DriverSessionBuilder {
 
         match self.mode {
             EventMode::HarnessOnly => {
-                let (bridge_tx, drain_handle) = spawn_bridge(harness.clone());
-                // The harness-only consumer task drains the broadcast
-                // into the session's `EventStream`; the harness-only
-                // bridge drains `BridgeCommand`s. We hold the
-                // `event_log` Arc inside the typed view so the
-                // destination-writing observer stays alive across
-                // the session lifetime.
+                // The harness-only view calls `Address::send` directly
+                // from `send` (no bridge channel, no background drain
+                // task). Phase 5 deletes the previous
+                // `mpsc::UnboundedSender<BridgeCommand>` /
+                // `spawn_drain` pair; the `send` future IS the
+                // backpressured delivery. We hold the `event_log` Arc
+                // inside the typed view so the destination-writing
+                // observer stays alive across the session lifetime.
                 let session = HarnessSession {
                     harness,
                     #[allow(dead_code)]
@@ -386,8 +398,7 @@ impl DriverSessionBuilder {
                     tracing_capture,
                     consumer: Some(consumer),
                     stream,
-                    bridge_tx: Some(bridge_tx),
-                    drain_handle: Some(drain_handle),
+                    finished_agents,
                 };
                 Ok(BuiltSession::HarnessOnly(session))
             }
@@ -413,6 +424,7 @@ impl DriverSessionBuilder {
                     consumer: Some(consumer),
                     stream,
                     tui,
+                    finished_agents,
                     mode: EventMode::WithTui { width, height },
                 };
                 Ok(BuiltSession::WithTui(Box::new(session)))
@@ -421,57 +433,10 @@ impl DriverSessionBuilder {
     }
 }
 
-/// Internal command sent over the harness-only bridge channel.
-enum BridgeCommand {
-    Send { agent: AgentId, content: Content },
-    Cancel { agent: AgentId },
-}
-
-fn spawn_bridge(
-    harness: Arc<Harness>,
-) -> (mpsc::UnboundedSender<BridgeCommand>, JoinHandle<()>) {
-    let (tx, rx) = mpsc::unbounded_channel::<BridgeCommand>();
-    let handle = tokio::spawn(async move {
-        let mut rx = rx;
-        while let Some(cmd) = rx.recv().await {
-            match cmd {
-                BridgeCommand::Send { agent, content } => {
-                    let Some(a) = harness.agent(agent) else {
-                        tracing::warn!(
-                            agent = agent.as_u64(),
-                            "session send: unknown or finished agent"
-                        );
-                        continue;
-                    };
-                    let delivery = Delivery {
-                        from: agent,
-                        content,
-                        correlation: None,
-                        reply_to: None,
-                    };
-                    if let Err(e) = a.address().send(Signal::Deliver(delivery)).await {
-                        tracing::warn!(error = %e, agent = agent.as_u64(), "session send failed");
-                    }
-                }
-                BridgeCommand::Cancel { agent } => {
-                    let Some(a) = harness.agent(agent) else {
-                        tracing::warn!(
-                            agent = agent.as_u64(),
-                            "session cancel: unknown or finished agent"
-                        );
-                        continue;
-                    };
-                    a.cancel();
-                }
-            }
-        }
-    });
-    (tx, handle)
-}
-
 fn spawn_consumer(
     mut rx: tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
     stream: EventStream,
+    finished_agents: Arc<Mutex<HashSet<AgentId>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_seq: harness_core::Sequence = 0;
@@ -479,6 +444,16 @@ fn spawn_consumer(
             match rx.recv().await {
                 Ok(observed) => {
                     last_seq = observed.sequence;
+                    if observed
+                        .event
+                        .as_any()
+                        .downcast_ref::<harness_core::event::AgentFinished>()
+                        .is_some()
+                    {
+                        if let Ok(mut set) = finished_agents.lock() {
+                            set.insert(observed.event.agent());
+                        }
+                    }
                     stream.push(observed);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
@@ -669,31 +644,51 @@ impl BuiltSession {
         self.stream().wait_for_event_of_kind(kind, deadline).await
     }
 
-    /// Queue a `Signal::Deliver` to `agent`'s inbox. The delivery
-    /// path differs by mode: in harness-only mode it goes through an
-    /// internal bridge channel; in TUI mode it goes through the TUI
-    /// runtime's own bridge.
-    pub fn send(&self, agent: AgentId, content: Content) -> anyhow::Result<()> {
+    /// Awaited delivery of `content` to `agent`'s inbox. The
+    /// delivery path differs by mode: in harness-only mode `send`
+    /// awaits `Address::send` directly and returns
+    /// [`DeliveryOutcome::Accepted`] once the mailbox has accepted
+    /// the signal; in TUI mode `send` routes through the existing
+    /// fire-and-forget TUI bridge and returns
+    /// [`DeliveryOutcome::Bridged`]. Both views share the same
+    /// `Result<DeliveryOutcome, ActionError>` shape; the user's
+    /// choice of view determines the runtime path.
+    ///
+    /// `UnknownAgent` and `MailboxClosed` outcomes are identical for
+    /// both modes; the harness's live-map and inbox closures are
+    /// observable independently of the bridge path.
+    pub async fn send(
+        &self,
+        agent: AgentId,
+        content: Content,
+    ) -> Result<DeliveryOutcome, ActionError> {
         match self {
-            Self::HarnessOnly(s) => s.send(agent, content),
-            Self::WithTui(s) => s.send(agent, content),
+            Self::HarnessOnly(s) => s.send(agent, content).await,
+            Self::WithTui(s) => s.send(agent, content).await,
         }
     }
 
-    /// Queue a cancel for `agent`. Like [`Self::send`], the cancel
-    /// path differs by mode.
-    pub fn cancel(&self, agent: AgentId) -> anyhow::Result<()> {
+    /// Synchronously cancel `agent`. Returns
+    /// [`CancelOutcome::Requested`] when the agent was live at the
+    /// moment of the call; [`CancelOutcome::AlreadyFinished`] when
+    /// the agent was once live but the session observed an
+    /// `AgentFinished` event for it; [`CancelOutcome::UnknownAgent`]
+    /// otherwise. Both views share the same `CancelOutcome` shape;
+    /// the cancellation itself targets the agent's
+    /// [`CancellationToken`] via the harness's [`AgentRef::cancel`].
+    pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         match self {
-            Self::HarnessOnly(s) => s.cancel(agent),
-            Self::WithTui(s) => s.cancel(agent),
+            Self::HarnessOnly(s) => s.request_cancel(agent),
+            Self::WithTui(s) => s.request_cancel(agent),
         }
     }
 
     /// Consume the session and shut everything down. Drops the TUI
-    /// runtime (if any), closes the bridge channel (if any), joins
-    /// the harness-only drain (if any), closes the event stream,
-    /// joins the consumer task, and cancels + joins the harness's
-    /// observer tasks with a deadline.
+    /// runtime (if any), closes the event stream, joins the consumer
+    /// task, and cancels + joins the harness's observer tasks with a
+    /// deadline. Phase 5 deleted the harness-only bridge channel
+    /// (`BridgeCommand` over an unbounded `mpsc`); there is no
+    /// background drain task to join in harness-only mode.
     pub async fn shutdown(self) {
         match self {
             Self::HarnessOnly(s) => s.shutdown().await,
@@ -741,11 +736,18 @@ impl BuiltSession {
 /// A live driver session in harness-only mode.
 ///
 /// `HarnessSession` exposes the shared session surface (`stream`,
-/// `wait_for_*`, `sink_errors`, `shutdown`, `send`, `cancel`) and
-/// **does not** carry the TUI-loop methods (`step`,
-/// `step_until_idle`, `inject_*`, `render`, `open_panel`). Calling
-/// any of those is a **compile error** — the type-state split makes
-/// the harness-only vs. TUI-mode contract a static fact.
+/// `wait_for_*`, `sink_errors`, `shutdown`, `send`,
+/// `request_cancel`) and **does not** carry the TUI-loop methods
+/// (`step`, `step_until_idle`, `inject_*`, `render`, `open_panel`).
+/// Calling any of those is a **compile error** — the type-state split
+/// makes the harness-only vs. TUI-mode contract a static fact.
+///
+/// Phase 5 reshapes the action surface: `send` is async and awaits
+/// the mailbox push (`DeliveryOutcome::Accepted`); `request_cancel`
+/// is sync and reports whether a live agent was resolved
+/// (`CancelOutcome::{Requested, UnknownAgent, AlreadyFinished}`).
+/// The previous fire-and-forget bridge (`BridgeCommand` over an
+/// unbounded `mpsc`) is deleted.
 pub struct HarnessSession {
     harness: Arc<Harness>,
     /// Retained only to keep the destination-writing observer
@@ -760,8 +762,12 @@ pub struct HarnessSession {
     tracing_capture: Option<TracingCapture>,
     consumer: Option<JoinHandle<()>>,
     stream: EventStream,
-    bridge_tx: Option<mpsc::UnboundedSender<BridgeCommand>>,
-    drain_handle: Option<JoinHandle<()>>,
+    /// IDs the consumer task has observed an `AgentFinished` event
+    /// for. `request_cancel` reads this set to distinguish
+    /// "never spawned" (`UnknownAgent`) from "finished earlier"
+    /// (`AlreadyFinished`). Phase 5 introduces the set; Phase 6
+    /// reuses it to drive `DeliveryOutcome::ShuttingDown`.
+    finished_agents: Arc<Mutex<HashSet<AgentId>>>,
 }
 
 impl HarnessSession {
@@ -813,38 +819,80 @@ impl HarnessSession {
         self.stream.wait_for_event_of_kind(kind, deadline).await
     }
 
-    pub fn send(&self, agent: AgentId, content: Content) -> anyhow::Result<()> {
-        if self.harness.agent(agent).is_none() {
-            return Err(anyhow::anyhow!("unknown or finished agent"));
+    /// Awaited, backpressured delivery of `content` to `agent`'s
+    /// mailbox. The harness's [`AgentRef::address`] resolves to a
+    /// fresh [`Address`], which is `await`ed for the
+    /// `Signal::Deliver` push. The future resolves once the mailbox
+    /// has accepted the signal — no background queue, no
+    /// fire-and-forget.
+    ///
+    /// Outcomes:
+    /// - [`DeliveryOutcome::UnknownAgent`]: the agent is not in the
+    ///   live map. `Address::send` was not called.
+    /// - [`DeliveryOutcome::Accepted`]: the mailbox push resolved
+    ///   with `Ok(())`. Backpressure is honoured.
+    /// - [`DeliveryOutcome::MailboxClosed`]: the inbox returned
+    ///   `Err(Error::Closed)` — the owning `AgentHandle` was dropped
+    ///   between the live-map lookup and the push.
+    /// - [`DeliveryOutcome::ShuttingDown`]: reserved for Phase 6; the
+    ///   variant exists today so the public shape matches the
+    ///   long-term spec.
+    pub async fn send(
+        &self,
+        agent: AgentId,
+        content: Content,
+    ) -> Result<DeliveryOutcome, ActionError> {
+        let Some(a) = self.harness.agent(agent) else {
+            return Ok(DeliveryOutcome::UnknownAgent);
+        };
+        let delivery = harness_core::mailbox::Delivery {
+            from: agent,
+            content,
+            correlation: None,
+            reply_to: None,
+        };
+        match a.address().send(harness_core::mailbox::Signal::Deliver(delivery)).await {
+            Ok(()) => Ok(DeliveryOutcome::Accepted),
+            Err(_) => Ok(DeliveryOutcome::MailboxClosed),
         }
-        let tx = self
-            .bridge_tx
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("session bridge is closed"))?;
-        tx.send(BridgeCommand::Send { agent, content })
-            .map_err(|_| anyhow::anyhow!("session bridge is closed"))
     }
 
-    pub fn cancel(&self, agent: AgentId) -> anyhow::Result<()> {
-        if self.harness.agent(agent).is_none() {
-            return Err(anyhow::anyhow!("unknown or finished agent"));
+    /// Synchronously cancel `agent`. Returns
+    /// [`CancelOutcome::Requested`] when the agent was live at the
+    /// moment of the call; [`CancelOutcome::AlreadyFinished`] when
+    /// the agent was once live but the session observed an
+    /// `AgentFinished` event for it; [`CancelOutcome::UnknownAgent`]
+    /// otherwise.
+    ///
+    /// `request_cancel` is intentionally synchronous: cancelling is
+    /// a signal flag flip on the agent's [`CancellationToken`], and
+    /// the caller does not wait for the agent's policy to actually
+    /// exit (use [`Self::wait_for_finished`] for that).
+    pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
+        if let Some(a) = self.harness.agent(agent) {
+            a.cancel();
+            return CancelOutcome::Requested;
         }
-        let tx = self
-            .bridge_tx
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("session bridge is closed"))?;
-        tx.send(BridgeCommand::Cancel { agent })
-            .map_err(|_| anyhow::anyhow!("session bridge is closed"))
+        let Ok(set) = self.finished_agents.lock() else {
+            // Poisoned: surface as UnknownAgent so the caller does
+            // not have to handle the error path for a no-op cancel.
+            // The error itself is logged for post-mortem.
+            tracing::error!(agent = agent.as_u64(), "request_cancel: finished_agents poisoned");
+            return CancelOutcome::UnknownAgent;
+        };
+        if set.contains(&agent) {
+            CancelOutcome::AlreadyFinished
+        } else {
+            CancelOutcome::UnknownAgent
+        }
     }
 
     pub async fn shutdown(mut self) {
-        let drain = self.drain_handle.take();
-        drop(self.bridge_tx.take());
-        if let Some(h) = drain {
-            let _ = h.await;
-        }
         // Closing the stream wakes the consumer task's recv(); the
-        // consumer then exits and joins here.
+        // consumer then exits and joins here. No bridge drain to
+        // join — Phase 5 deleted the harness-only `BridgeCommand`
+        // background queue; `send` is now synchronous from the
+        // caller's perspective.
         self.stream.close();
         let consumer = self.consumer.take();
         if let Some(h) = consumer {
@@ -859,6 +907,13 @@ impl HarnessSession {
 /// `TuiSession` owns the offscreen TUI runtime and exposes the full
 /// TUI surface (`step`, `step_until_idle`, `inject_*`, `render`,
 /// `open_panel`) in addition to the shared session surface.
+///
+/// Phase 5: `send` is awaited but, per the TUI-bridge fallback
+/// decision recorded in `build-status.md`, TUI mode routes the
+/// delivery through the existing fire-and-forget bridge and returns
+/// [`DeliveryOutcome::Bridged`]. A future phase may upgrade the TUI
+/// bridge to await the mailbox directly, at which point TUI-mode
+/// `send` returns [`DeliveryOutcome::Accepted`] instead.
 pub struct TuiSession {
     harness: Arc<Harness>,
     /// Retained only to keep the destination-writing observer
@@ -870,6 +925,9 @@ pub struct TuiSession {
     consumer: Option<JoinHandle<()>>,
     stream: EventStream,
     tui: DriverTui,
+    /// IDs the consumer task has observed an `AgentFinished` event
+    /// for. Same purpose as on [`HarnessSession`].
+    finished_agents: Arc<Mutex<HashSet<AgentId>>>,
     /// Layout dimensions captured at build time so [`Self::mode`]
     /// can report them without mutably borrowing the terminal.
     mode: EventMode,
@@ -924,20 +982,52 @@ impl TuiSession {
         self.stream.wait_for_event_of_kind(kind, deadline).await
     }
 
-    pub fn send(&self, agent: AgentId, content: Content) -> anyhow::Result<()> {
+    /// Awaited delivery of `content` to `agent`'s inbox.
+    ///
+    /// TUI-bridge fallback (Phase 5, per `build-status.md`): TUI-mode
+    /// `send` returns [`DeliveryOutcome::Bridged`] after the
+    /// synchronous bridge enqueue; it does NOT upgrade the TUI
+    /// bridge to await the mailbox directly. The harness-driver's
+    /// typed `Bridged` outcome documents that the call handed off to
+    /// the bridge and stopped waiting. A future phase may upgrade the
+    /// bridge so this method returns [`DeliveryOutcome::Accepted`]
+    /// instead.
+    ///
+    /// `UnknownAgent` and `MailboxClosed` outcomes are identical to
+    /// the harness-only view; the harness's live-map and inbox
+    /// closures are observable independently of the bridge path.
+    pub async fn send(
+        &self,
+        agent: AgentId,
+        content: Content,
+    ) -> Result<DeliveryOutcome, ActionError> {
         if self.harness.agent(agent).is_none() {
-            return Err(anyhow::anyhow!("unknown or finished agent"));
+            return Ok(DeliveryOutcome::UnknownAgent);
         }
         self.tui.runtime.bridge().send(agent, content);
-        Ok(())
+        Ok(DeliveryOutcome::Bridged)
     }
 
-    pub fn cancel(&self, agent: AgentId) -> anyhow::Result<()> {
-        if self.harness.agent(agent).is_none() {
-            return Err(anyhow::anyhow!("unknown or finished agent"));
+    /// Synchronously cancel `agent`. Same contract as
+    /// [`HarnessSession::request_cancel`]. TUI mode routes the
+    /// cancel through the bridge's `HarnessBridge::cancel` rather
+    /// than the harness's [`AgentRef::cancel`] directly; the typed
+    /// outcome is identical because the bridge drain eventually calls
+    /// `AgentRef::cancel` on the live agent.
+    pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
+        if let Some(a) = self.harness.agent(agent) {
+            a.cancel();
+            return CancelOutcome::Requested;
         }
-        self.tui.runtime.bridge().cancel(agent);
-        Ok(())
+        let Ok(set) = self.finished_agents.lock() else {
+            tracing::error!(agent = agent.as_u64(), "request_cancel: finished_agents poisoned");
+            return CancelOutcome::UnknownAgent;
+        };
+        if set.contains(&agent) {
+            CancelOutcome::AlreadyFinished
+        } else {
+            CancelOutcome::UnknownAgent
+        }
     }
 
     /// Drive the TUI runtime one step. The harness broadcast is
