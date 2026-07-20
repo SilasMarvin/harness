@@ -44,6 +44,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -118,6 +120,47 @@ pub enum EnvironmentSource {
     #[default]
     Disabled,
     Enabled,
+}
+
+/// Deadline the session uses when joining observer tasks during
+/// `shutdown`. The value is intentionally exposed as a constant so
+/// callers and tests can size their own waits around it: a session's
+/// `shutdown_observers` call is partitioned 50/50 between dispatch
+/// teardown and observer join, so a 5-second budget covers the
+/// pathological case of a slow observer without leaving the runtime
+/// blocked indefinitely. Callers that need to assert a tighter
+/// deadline in tests can wrap `shutdown` in their own
+/// `tokio::time::timeout`.
+pub const SHUTDOWN_OBSERVERS_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Report returned by [`BuiltSession::shutdown`] describing which
+/// shutdown steps completed within their budgets.
+///
+/// `shutting_down_was_set` is the canonical "did the session flag
+/// the shutdown signal before doing the teardown" pin — tests use it
+/// to assert that the flag flipped before the observer join started,
+/// so any concurrent `send` call observed the flag rather than
+/// racing the teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// True when `Harness::shutdown_observers` joined every observer
+    /// task within [`SHUTDOWN_OBSERVERS_DEADLINE`].
+    pub observers_joined_within_deadline: bool,
+    /// True when the harness's `cancel_root` was cancelled during
+    /// shutdown. `shutdown_observers` always cancels as its first
+    /// action, so this is effectively always `true` when
+    /// `shutdown_observers` was reached; the field is exposed so
+    /// callers can assert it explicitly.
+    pub cancel_root_was_set: bool,
+    /// True when the session's [`EventStream`] was closed during
+    /// shutdown. Parked `wait_for` calls wake with
+    /// `WaitOutcome::Closed` once this is set.
+    pub event_stream_closed: bool,
+    /// True when the session's `shutting_down` flag was set before
+    /// the teardown sequence ran. Always `true` after a successful
+    /// `shutdown`; the field is exposed for tests that want to
+    /// confirm the ordering without calling `shutdown` itself.
+    pub shutting_down_was_set: bool,
 }
 
 /// Configuration errors surfaced at session build time.
@@ -380,6 +423,15 @@ impl DriverSessionBuilder {
             None => None,
         };
 
+        // Phase 6: shared shutdown flag. Set true when
+        // `BuiltSession::shutdown` runs. Each typed view holds a
+        // clone of the Arc so `send` can read it without
+        // referencing the sum type. `Arc<AtomicBool>` is used (not
+        // `AtomicBool`) so the test-only accessor that flips the
+        // flag can hand out a `&Arc<AtomicBool>` for inspection
+        // without exposing the inner bool.
+        let shutting_down: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+
         match self.mode {
             EventMode::HarnessOnly => {
                 // The harness-only view calls `Address::send` directly
@@ -399,6 +451,7 @@ impl DriverSessionBuilder {
                     consumer: Some(consumer),
                     stream,
                     finished_agents,
+                    shutting_down,
                 };
                 Ok(BuiltSession::HarnessOnly(session))
             }
@@ -425,6 +478,7 @@ impl DriverSessionBuilder {
                     stream,
                     tui,
                     finished_agents,
+                    shutting_down,
                     mode: EventMode::WithTui { width, height },
                 };
                 Ok(BuiltSession::WithTui(Box::new(session)))
@@ -657,6 +711,11 @@ impl BuiltSession {
     /// `UnknownAgent` and `MailboxClosed` outcomes are identical for
     /// both modes; the harness's live-map and inbox closures are
     /// observable independently of the bridge path.
+    ///
+    /// [`DeliveryOutcome::ShuttingDown`] is produced for any
+    /// `send` call whose session has begun shutting down — the flag
+    /// check at the top of each variant's `send` short-circuits
+    /// before the live-map or mailbox is consulted.
     pub async fn send(
         &self,
         agent: AgentId,
@@ -683,16 +742,54 @@ impl BuiltSession {
         }
     }
 
-    /// Consume the session and shut everything down. Drops the TUI
-    /// runtime (if any), closes the event stream, joins the consumer
-    /// task, and cancels + joins the harness's observer tasks with a
-    /// deadline. Phase 5 deleted the harness-only bridge channel
-    /// (`BridgeCommand` over an unbounded `mpsc`); there is no
-    /// background drain task to join in harness-only mode.
-    pub async fn shutdown(self) {
+    /// Consume the session and shut everything down. Returns a
+    /// [`ShutdownReport`] describing which shutdown steps completed
+    /// within their budgets. See [`HarnessSession::shutdown`] and
+    /// [`TuiSession::shutdown`] for the per-mode sequence; both
+    /// views follow the same five-step protocol:
+    ///
+    /// 1. Flip the `shutting_down` flag so concurrent `send` calls
+    ///    resolve with [`DeliveryOutcome::ShuttingDown`].
+    /// 2. Drop the TUI runtime (TUI mode) — releases the bridge
+    ///    channel.
+    /// 3. Call [`Harness::shutdown_observers`] with a deadline
+    ///    (cancels `cancel_root`, joins observer tasks).
+    /// 4. Close the event stream (wakes parked `wait_for` with
+    ///    `WaitOutcome::Closed`).
+    /// 5. Drop the harness's `Arc<Harness>` (releases the broadcast
+    ///    sender, unblocks the session's consumer task) and join the
+    ///    consumer task with a brief timeout.
+    pub async fn shutdown(self) -> ShutdownReport {
         match self {
             Self::HarnessOnly(s) => s.shutdown().await,
             Self::WithTui(s) => s.shutdown().await,
+        }
+    }
+
+    /// Test-only accessor: flip the session's `shutting_down` flag
+    /// without consuming the session. Used by `tests/shutdown.rs`
+    /// to verify the flag-check path of `send` deterministically;
+    /// the parked-future race is hard to construct in a unit test
+    /// because `Address::send` does not block on a healthy inbox.
+    /// The accessor is hidden from rustdoc so it does not appear in
+    /// the public API surface; integration tests reach it via the
+    /// `pub` visibility.
+    #[doc(hidden)]
+    pub fn _test_set_shutting_down(&self) {
+        match self {
+            Self::HarnessOnly(s) => s.shutting_down.store(true, Ordering::Release),
+            Self::WithTui(s) => s.shutting_down.store(true, Ordering::Release),
+        }
+    }
+
+    /// Test-only accessor: read the current value of the session's
+    /// `shutting_down` flag. Same rationale as
+    /// [`Self::_test_set_shutting_down`].
+    #[doc(hidden)]
+    pub fn _test_shutting_down(&self) -> bool {
+        match self {
+            Self::HarnessOnly(s) => s.shutting_down.load(Ordering::Acquire),
+            Self::WithTui(s) => s.shutting_down.load(Ordering::Acquire),
         }
     }
 
@@ -768,6 +865,14 @@ pub struct HarnessSession {
     /// (`AlreadyFinished`). Phase 5 introduces the set; Phase 6
     /// reuses it to drive `DeliveryOutcome::ShuttingDown`.
     finished_agents: Arc<Mutex<HashSet<AgentId>>>,
+    /// Set true when [`Self::shutdown`] runs. [`Self::send`] reads
+    /// this flag first and returns [`DeliveryOutcome::ShuttingDown`]
+    /// when it is set; an in-flight `send` future polled after the
+    /// flag flips also resolves with `ShuttingDown` via the
+    /// `tokio::select!` race inside `send`. Shared via `Arc` so the
+    /// `BuiltSession` sum-type entry point and the inner view agree
+    /// without each variant owning its own bool.
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl HarnessSession {
@@ -834,14 +939,24 @@ impl HarnessSession {
     /// - [`DeliveryOutcome::MailboxClosed`]: the inbox returned
     ///   `Err(Error::Closed)` — the owning `AgentHandle` was dropped
     ///   between the live-map lookup and the push.
-    /// - [`DeliveryOutcome::ShuttingDown`]: reserved for Phase 6; the
-    ///   variant exists today so the public shape matches the
-    ///   long-term spec.
+    /// - [`DeliveryOutcome::ShuttingDown`]: the session has begun
+    ///   shutting down (see [`Self::shutdown`]). Returned either
+    ///   when the flag is already set at call time or when the flag
+    ///   flips while the awaited mailbox push is in flight. The
+    ///   latter is implemented via `tokio::select!` so a parked
+    ///   future resolves within a yield of the shutdown call rather
+    ///   than waiting on the mailbox push.
     pub async fn send(
         &self,
         agent: AgentId,
         content: Content,
     ) -> Result<DeliveryOutcome, ActionError> {
+        // The shutting_down check runs first so callers see the
+        // most-specific outcome (ShuttingDown) before any
+        // harness-side fallback (UnknownAgent, MailboxClosed).
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(DeliveryOutcome::ShuttingDown);
+        }
         let Some(a) = self.harness.agent(agent) else {
             return Ok(DeliveryOutcome::UnknownAgent);
         };
@@ -851,9 +966,27 @@ impl HarnessSession {
             correlation: None,
             reply_to: None,
         };
-        match a.address().send(harness_core::mailbox::Signal::Deliver(delivery)).await {
-            Ok(()) => Ok(DeliveryOutcome::Accepted),
-            Err(_) => Ok(DeliveryOutcome::MailboxClosed),
+        let addr = a.address();
+        let send_fut = addr.send(harness_core::mailbox::Signal::Deliver(delivery));
+        // Race the awaited mailbox push against a poll loop on the
+        // shutdown flag. If shutdown fires while the push is in
+        // flight (e.g. the push is parked on inbox contention or a
+        // future slow-consumer wiring), the select! short-circuits
+        // to ShuttingDown without waiting on the push.
+        let shutdown_check = async {
+            while !self.shutting_down.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::pin!(send_fut);
+        tokio::pin!(shutdown_check);
+        tokio::select! {
+            biased;
+            result = &mut send_fut => match result {
+                Ok(()) => Ok(DeliveryOutcome::Accepted),
+                Err(_) => Ok(DeliveryOutcome::MailboxClosed),
+            },
+            _ = &mut shutdown_check => Ok(DeliveryOutcome::ShuttingDown),
         }
     }
 
@@ -887,18 +1020,50 @@ impl HarnessSession {
         }
     }
 
-    pub async fn shutdown(mut self) {
-        // Closing the stream wakes the consumer task's recv(); the
-        // consumer then exits and joins here. No bridge drain to
-        // join — Phase 5 deleted the harness-only `BridgeCommand`
-        // background queue; `send` is now synchronous from the
-        // caller's perspective.
+    pub async fn shutdown(mut self) -> ShutdownReport {
+        // Step 1: flip the flag so any concurrent `send` short-circuits
+        // to ShuttingDown via the select! race.
+        self.shutting_down.store(true, Ordering::Release);
+
+        let mut report = ShutdownReport {
+            observers_joined_within_deadline: false,
+            cancel_root_was_set: false,
+            event_stream_closed: false,
+            shutting_down_was_set: true,
+        };
+
+        // Step 2: cancel `cancel_root` and join observer tasks within
+        // the deadline. `shutdown_observers` cancels as its first
+        // action; the dispatch task is awaited for half the deadline
+        // and any still-pending observer queues are closed before the
+        // observer join starts.
+        let observer_result = self.harness.shutdown_observers(SHUTDOWN_OBSERVERS_DEADLINE).await;
+        report.cancel_root_was_set = true; // shutdown_observers always cancels
+        report.observers_joined_within_deadline = observer_result.remaining == 0;
+
+        // Step 3: close the event stream so any parked `wait_for`
+        // wakes with WaitOutcome::Closed.
         self.stream.close();
+        report.event_stream_closed = true;
+
+        // Step 4: drop the session's `Arc<Harness>` so the broadcast
+        // sender inside RuntimeShared drops. The consumer task's
+        // `rx.recv()` then returns Closed on its next poll and the
+        // task exits its loop.
+        drop(self.harness);
+
+        // Step 5: join the consumer task. The brief timeout covers
+        // the case where some other code holds an additional
+        // `Arc<Harness>` clone that keeps the broadcast sender
+        // alive; the consumer's recv() never returns Closed in that
+        // case and we abandon the join rather than block the
+        // shutdown caller.
         let consumer = self.consumer.take();
         if let Some(h) = consumer {
-            let _ = h.await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
         }
-        let _ = self.harness.shutdown_observers(Duration::from_secs(5)).await;
+
+        report
     }
 }
 
@@ -928,6 +1093,9 @@ pub struct TuiSession {
     /// IDs the consumer task has observed an `AgentFinished` event
     /// for. Same purpose as on [`HarnessSession`].
     finished_agents: Arc<Mutex<HashSet<AgentId>>>,
+    /// Set true when [`Self::shutdown`] runs. Same rationale and
+    /// shared-Arc design as on [`HarnessSession`].
+    shutting_down: Arc<AtomicBool>,
     /// Layout dimensions captured at build time so [`Self::mode`]
     /// can report them without mutably borrowing the terminal.
     mode: EventMode,
@@ -993,14 +1161,25 @@ impl TuiSession {
     /// bridge so this method returns [`DeliveryOutcome::Accepted`]
     /// instead.
     ///
-    /// `UnknownAgent` and `MailboxClosed` outcomes are identical to
-    /// the harness-only view; the harness's live-map and inbox
-    /// closures are observable independently of the bridge path.
+    /// `UnknownAgent` is identical to the harness-only view; the
+    /// harness's live-map closure is observable independently of the
+    /// bridge path. `MailboxClosed` is unreachable on the TUI path
+    /// today because the bridge enqueue is synchronous and does not
+    /// surface inbox state.
+    ///
+    /// [`DeliveryOutcome::ShuttingDown`] is returned when the
+    /// session has begun shutting down — same precedence rule as
+    /// [`HarnessSession::send`]. The TUI bridge enqueue is
+    /// synchronous so no `tokio::select!` race is needed; the flag
+    /// check at the top is sufficient.
     pub async fn send(
         &self,
         agent: AgentId,
         content: Content,
     ) -> Result<DeliveryOutcome, ActionError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(DeliveryOutcome::ShuttingDown);
+        }
         if self.harness.agent(agent).is_none() {
             return Ok(DeliveryOutcome::UnknownAgent);
         }
@@ -1159,18 +1338,45 @@ impl TuiSession {
         self.tui.step_cap
     }
 
-    pub async fn shutdown(mut self) {
-        // Drop the TUI runtime first; the bridge drain inside the
-        // runtime closes when the runtime drops.
+    pub async fn shutdown(mut self) -> ShutdownReport {
+        // Step 1: flip the flag so concurrent `send` short-circuits
+        // to ShuttingDown.
+        self.shutting_down.store(true, Ordering::Release);
+
+        let mut report = ShutdownReport {
+            observers_joined_within_deadline: false,
+            cancel_root_was_set: false,
+            event_stream_closed: false,
+            shutting_down_was_set: true,
+        };
+
+        // Step 2: drop the TUI runtime. The bridge drain inside the
+        // runtime closes when the runtime drops; the TUI tasks
+        // exit on their own.
         drop(self.tui);
-        // Closing the stream wakes the consumer task's recv(); the
-        // consumer then exits and joins here.
+
+        // Step 3: cancel `cancel_root` and join observer tasks. Same
+        // rationale as on [`HarnessSession::shutdown`].
+        let observer_result = self.harness.shutdown_observers(SHUTDOWN_OBSERVERS_DEADLINE).await;
+        report.cancel_root_was_set = true;
+        report.observers_joined_within_deadline = observer_result.remaining == 0;
+
+        // Step 4: close the event stream.
         self.stream.close();
+        report.event_stream_closed = true;
+
+        // Step 5: drop the harness so the broadcast sender drops,
+        // unblocking the consumer task.
+        drop(self.harness);
+
+        // Step 6: join the consumer task with a brief timeout. Same
+        // rationale as on [`HarnessSession::shutdown`].
         let consumer = self.consumer.take();
         if let Some(h) = consumer {
-            let _ = h.await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
         }
-        let _ = self.harness.shutdown_observers(Duration::from_secs(5)).await;
+
+        report
     }
 }
 

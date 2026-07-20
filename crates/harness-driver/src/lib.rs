@@ -40,6 +40,8 @@ pub use crate::session::EnvironmentSource;
 pub use crate::session::EventMode;
 pub use crate::session::HarnessSession;
 pub use crate::session::RetentionPolicy;
+pub use crate::session::ShutdownReport;
+pub use crate::session::SHUTDOWN_OBSERVERS_DEADLINE;
 pub use crate::session::TuiSession;
 pub use crate::runtime::StepError;
 pub use crate::runtime::StepOutcome;
