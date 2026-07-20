@@ -14,7 +14,10 @@
 //! returned `anyhow::Result<()>` for both, collapsing every failure
 //! mode into a single channel; Phase 5 un-collapses them.
 
+use std::sync::Arc;
 use std::sync::PoisonError;
+
+use harness_core::event_envelope::ObservedEvent;
 
 /// Outcome of an awaited [`crate::BuiltSession::send`] call.
 ///
@@ -114,3 +117,50 @@ impl<T> From<PoisonError<T>> for ActionError {
         Self::StatePoisoned
     }
 }
+
+/// Errors surfaced by [`crate::session::BuiltSession::assert_no_errors_since`]
+/// and the matching per-view helpers
+/// ([`crate::session::HarnessSession::assert_no_errors_since`],
+/// [`crate::session::TuiSession::assert_no_errors_since`]).
+///
+/// The enum currently carries exactly one variant — a typed assertion
+/// failure holding the events that triggered it — but the variant is
+/// addressed explicitly so future diagnostics (e.g. sequence-shape
+/// mismatches, cursor-expired reports) can land in the same error
+/// channel without an API break for `?`-propagating callers.
+#[derive(Debug)]
+pub enum DriverError {
+    /// One or more error-tagged events were observed in the stream
+    /// since the supplied checkpoint sequence number. The vector holds
+    /// every offending [`ObservedEvent`] in sequence order so the
+    /// caller can inspect the events without walking the stream
+    /// themselves.
+    ///
+    /// "Error-tagged" is defined narrowly (mirroring
+    /// `docs/harness-driver-bugs-and-wishlist.md` decision #4):
+    /// - [`harness_core::AgentFinished`] events whose `error` field
+    ///   is `Some(_)`.
+    /// - [`harness_core::ToolCallCompleted`] events whose `is_error`
+    ///   field is `true`.
+    ///
+    /// A `text_delta` event carrying an "Error: ..." payload is
+    /// **not** classified as an error event by this helper; the
+    /// stream's `events_since` + manual `downcast_ref` walk remains
+    /// the canonical way to inspect text payloads.
+    ErrorsObserved {
+        events: Vec<Arc<ObservedEvent>>,
+    },
+}
+
+impl std::fmt::Display for DriverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ErrorsObserved { events } => {
+                let n = events.len();
+                write!(f, "{n} error-tagged event{} observed since checkpoint", if n == 1 { "" } else { "s" })
+            }
+        }
+    }
+}
+
+impl std::error::Error for DriverError {}

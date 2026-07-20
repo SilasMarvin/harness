@@ -4,7 +4,8 @@
 //! [`DriverSession::builder`]'s [`try_build`](DriverSessionBuilder::try_build).
 //! Callers project onto a typed view ([`BuiltSession::into_harness`]
 //! or [`BuiltSession::into_tui`]) before calling mode-specific methods;
-//! the shared surface (`stream`, `wait_for_*`, `sink_errors`,
+//! the shared surface (`stream`, `wait_for_*`, `send`, `send_text`,
+//! `request_cancel`, `assert_no_errors_since`, `sink_errors`,
 //! `shutdown`) is reachable on both views and on the [`BuiltSession`]
 //! enum itself. See [`session`] for the full type-state contract.
 //!
@@ -35,6 +36,7 @@ pub mod stream;
 pub use crate::actions::ActionError;
 pub use crate::actions::CancelOutcome;
 pub use crate::actions::DeliveryOutcome;
+pub use crate::actions::DriverError;
 pub use crate::session::BuiltSession;
 pub use crate::session::ConfigError;
 pub use crate::session::DriverSession;

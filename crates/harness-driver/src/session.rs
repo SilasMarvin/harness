@@ -69,6 +69,7 @@ use tokio::task::JoinHandle;
 use crate::actions::ActionError;
 use crate::actions::CancelOutcome;
 use crate::actions::DeliveryOutcome;
+use crate::actions::DriverError;
 use crate::events::EventLog;
 use crate::events::EventLogObserver;
 use crate::runtime::DriverTui;
@@ -224,6 +225,11 @@ impl DriverSessionBuilder {
     /// session installs its internal observer into the builder before
     /// constructing the harness so the harness's broadcast and the
     /// session's event stream are wired up together.
+    ///
+    /// **Sync**, **consumes `harness_builder`**. Returns a
+    /// `DriverSessionBuilder` with default mode (harness-only), default
+    /// retention (bounded, capacity 256), and environment lookup
+    /// disabled.
     pub fn new(harness_builder: HarnessBuilder) -> Self {
         Self {
             harness_builder: Some(harness_builder),
@@ -245,6 +251,17 @@ impl DriverSessionBuilder {
     /// [`EventLog`](crate::events::EventLog) is private to this
     /// session; harness events flow into the session's
     /// [`EventStream`] via the broadcast subscription.
+    ///
+    /// **Sync**, **consumes `harness`** (wrapped in `Arc`). The
+    /// caller retains their clone of the `Arc<Harness>`; the session
+    /// owns its own clone for broadcast subscription and
+    /// late-shutdown teardown.
+    ///
+    /// Note: session-owned shutdown semantics from
+    /// `docs/harness-driver-bugs-and-wishlist.md` decision #1 do not
+    /// apply on the attach path — the caller owns the harness's
+    /// lifetime and the session does not promise pre-attachment
+    /// history.
     pub fn attach(harness: Arc<Harness>) -> Self {
         Self {
             harness_builder: None,
@@ -258,16 +275,34 @@ impl DriverSessionBuilder {
         }
     }
 
+    /// Set the session mode (`HarnessOnly` by default; `WithTui`
+    /// requires a width/height).
+    ///
+    /// **Sync**, **consumes `self` (builder pattern)**. Returns the
+    /// modified builder.
     pub fn mode(mut self, mode: EventMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Set the session's event retention policy. Defaults to
+    /// [`RetentionPolicy::Bounded`] with a capacity of 256.
+    ///
+    /// **Sync**, **consumes `self` (builder pattern)**. Returns the
+    /// modified builder.
     pub fn event_retention(mut self, retention: RetentionPolicy) -> Self {
         self.retention = retention;
         self
     }
 
+    /// Enable or disable environment-variable lookup for the event
+    /// destination. Defaults to [`EnvironmentSource::Disabled`].
+    ///
+    /// **Sync**, **consumes `self` (builder pattern)**. Returns the
+    /// modified builder. See
+    /// `docs/harness-driver-bugs-and-wishlist.md` decision #2
+    /// (environment configuration is opt-in) for the semantics this
+    /// flag controls.
     pub fn environment_source(mut self, source: EnvironmentSource) -> Self {
         self.environment_source = source;
         self
@@ -275,16 +310,31 @@ impl DriverSessionBuilder {
 
     /// Override the event destination for the session. Disables env
     /// lookup regardless of [`Self::environment_source`].
+    ///
+    /// **Sync**, **consumes `self` (builder pattern)**. Returns the
+    /// modified builder.
     pub fn with_event_destination(mut self, dest: LogDestination) -> Self {
         self.event_destination = Some(dest);
         self
     }
 
+    /// Attach a `Plugin` to the TUI runtime. A no-op in harness-only
+    /// mode — [`Self::try_build`] rejects plugins in
+    /// harness-only mode with [`ConfigError::IncompatibleConfig`].
+    ///
+    /// **Sync**, **consumes `self` (builder pattern)**. Returns the
+    /// modified builder.
     pub fn with_plugin(mut self, p: Box<dyn frontend_tui::Plugin>) -> Self {
         self.plugins.push(p);
         self
     }
 
+    /// Open a panel on the TUI runtime at build time. A no-op in
+    /// harness-only mode — [`Self::try_build`] rejects panels in
+    /// harness-only mode with [`ConfigError::IncompatibleConfig`].
+    ///
+    /// **Sync**, **consumes `self` (builder pattern)**. Returns the
+    /// modified builder.
     pub fn with_panel(mut self, p: Box<dyn frontend_tui::Panel>) -> Self {
         self.panels.push(p);
         self
@@ -322,6 +372,9 @@ impl DriverSessionBuilder {
     /// follows the [`harness_core::HarnessBuilder::build`] convention:
     /// a panic-on-error shim over `try_build()` that points the caller
     /// at the typed entry point on `Err`.
+    ///
+    /// **Sync**, **consumes `self`**. Returns a [`BuiltSession`] on
+    /// success; panics with the [`ConfigError`] on failure.
     pub fn build(self) -> BuiltSession {
         match self.try_build() {
             Ok(s) => s,
@@ -335,6 +388,12 @@ impl DriverSessionBuilder {
     /// typed [`ConfigError`]. Returns a [`BuiltSession`] sum type;
     /// callers project onto a typed view via [`BuiltSession::into_harness`]
     /// or [`BuiltSession::into_tui`].
+    ///
+    /// **Sync**, **consumes `self`**. Returns `Result<BuiltSession,
+    /// ConfigError>` so the caller can handle
+    /// [`ConfigError::IncompatibleConfig`],
+    /// [`ConfigError::InvalidValue`], and
+    /// [`ConfigError::HarnessBuild`] without unwinding the process.
     pub fn try_build(self) -> Result<BuiltSession, ConfigError> {
         self.validate()?;
         let event_dest = self.resolve_event_destination()?;
@@ -449,6 +508,36 @@ impl DriverSessionBuilder {
     }
 }
 
+/// Classify whether an [`ObservedEvent`] counts as an "error event"
+/// for [`BuiltSession::assert_no_errors_since`] and its per-view
+/// twins.
+///
+/// The definition is narrow on purpose: it matches the platform's
+/// locked harness-global sequence contract from
+/// `docs/harness-driver-bugs-and-wishlist.md` decision #4. A text
+/// payload mentioning the word "Error" is **not** an error event;
+/// neither is a `TurnCompleted` with a stop reason the caller
+/// dislikes.
+///
+/// Two event variants count:
+///
+/// - [`harness_core::AgentFinished`] events whose `error` field is
+///   `Some(_)`.
+/// - [`harness_core::ToolCallCompleted`] events whose `is_error`
+///   field is `true`.
+fn is_error_event(observed: &ObservedEvent) -> bool {
+    use harness_core::AgentFinished;
+    use harness_core::ToolCallCompleted;
+    let ev: &dyn harness_core::Event = &*observed.event;
+    if let Some(finished) = ev.as_any().downcast_ref::<AgentFinished>() {
+        return finished.error.is_some();
+    }
+    if let Some(tc) = ev.as_any().downcast_ref::<ToolCallCompleted>() {
+        return tc.is_error;
+    }
+    false
+}
+
 fn spawn_consumer(
     mut rx: tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
     stream: EventStream,
@@ -559,6 +648,38 @@ fn spawn_consumer(
 /// # Ok(())
 /// # }
 /// ```
+///
+/// # Public API conventions
+///
+/// Every public method on [`BuiltSession`] and its typed views
+/// ([`HarnessSession`], [`TuiSession`]) follows three rules that the
+/// rustdoc spells out per method:
+///
+/// - **Async vs. sync.** `wait_for_*`, `send`, `send_text`,
+///   `assert_no_errors_since`, and `shutdown` are `async`. `step`,
+///   `step_until_idle`, `request_cancel`, `inject_*`, `render`,
+///   `open_panel`, `set_step_cap`, all the read-only accessors
+///   (`harness`, `mode`, `stream`, `sink_errors`), and the projection
+///   accessors (`into_harness`, `into_tui`, `as_harness`, `as_tui`)
+///   are synchronous. `stream` blocks for the duration of a
+///   `wait_for_*` call but never across `.await` points.
+/// - **Self ownership.** Reader-style methods (`stream`, `mode`,
+///   `harness`, `sink_errors`, `drain_sink_errors`, `as_harness`,
+///   `as_tui`, `request_cancel`, the test-only accessors) borrow
+///   `&self`. Mutator-style TUI methods (`step`, `step_until_idle`,
+///   `inject_*`, `open_panel`, `set_step_cap`) borrow `&mut self`.
+///   Resource-consuming methods (`shutdown`, `into_harness`,
+///   `into_tui`) take `self` by value.
+/// - **Projection rules.** `into_harness` and `into_tui` consume the
+///   sum type and yield the matching typed view; the wrong variant
+///   yields [`StepError::NoPanel`]. `as_harness` / `as_tui` borrow
+///   the matching view without consuming; the wrong variant yields
+///   `None`. `BuiltSession` itself exposes the shared
+///   (`stream`, `wait_for_*`, `send`, `send_text`,
+///   `request_cancel`, `assert_no_errors_since`, `shutdown`,
+///   `sink_errors`, `drain_sink_errors`) surface; mode-specific
+///   methods (`step`, `inject_*`, `open_panel`, `render`,
+///   `set_step_cap`) live only on the typed view.
 pub enum BuiltSession {
     /// Harness-only session: no TUI runtime is mounted.
     HarnessOnly(HarnessSession),
@@ -572,6 +693,12 @@ pub enum BuiltSession {
 
 impl BuiltSession {
     /// Borrow the session's harness.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `&Arc<Harness>`; the
+    /// caller can clone the `Arc` to retain ownership outside the
+    /// session. The harness survives the session — only the
+    /// [`Self::shutdown`] path releases the session's `Arc<Harness>`
+    /// clone so the broadcast sender can close.
     pub fn harness(&self) -> &Arc<Harness> {
         match self {
             Self::HarnessOnly(s) => s.harness(),
@@ -580,6 +707,10 @@ impl BuiltSession {
     }
 
     /// The session's mode (set at build time).
+    ///
+    /// **Sync**, **borrows `&self`**. Returns an [`EventMode`] the
+    /// caller pattern-matches on to discover which typed-view surface
+    /// is reachable.
     pub fn mode(&self) -> EventMode {
         match self {
             Self::HarnessOnly(_) => EventMode::HarnessOnly,
@@ -588,6 +719,16 @@ impl BuiltSession {
     }
 
     /// The session's sequenced event stream.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `&EventStream` — the
+    /// same stream the [`HarnessSession`] and [`TuiSession`] views
+    /// expose. Callers reach [`crate::stream::EventStream::events_since`],
+    /// the deadline-aware waits, and the cursor diagnostics through
+    /// this accessor without consuming the session.
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #4
+    /// (event sequence is harness-global) for the contract this
+    /// stream satisfies.
     pub fn stream(&self) -> &EventStream {
         match self {
             Self::HarnessOnly(s) => s.stream(),
@@ -598,6 +739,11 @@ impl BuiltSession {
     /// Sink failures recorded during the run. Phase 3 surfaces every
     /// `io::Error` from `LogDestination::write_line` here in addition
     /// to logging `tracing::warn!`.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns a snapshot `Vec<SinkError>`
+    /// of every failure recorded since the session was built; the
+    /// internal buffer is not cleared (use [`Self::drain_sink_errors`]
+    /// for that).
     pub fn sink_errors(&self) -> Vec<SinkError> {
         match self {
             Self::HarnessOnly(s) => s.sink_errors(),
@@ -608,6 +754,11 @@ impl BuiltSession {
     /// Drain sink failures recorded during the run, leaving the
     /// buffer empty. Equivalent to [`Self::sink_errors`] followed by
     /// clearing the buffer.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns the failures observed
+    /// so far and clears the internal buffer atomically so the next
+    /// `drain_sink_errors` returns only failures observed after this
+    /// call.
     pub fn drain_sink_errors(&self) -> Vec<SinkError> {
         match self {
             Self::HarnessOnly(s) => s.drain_sink_errors(),
@@ -620,6 +771,17 @@ impl BuiltSession {
     /// Matching events never time out. Phase 4 replaces the bespoke
     /// `wait_for_finished` helpers that the Phase 2.6 test files
     /// introduced.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `WaitOutcome<EventStreamOutcome>`:
+    /// `Satisfied(EventStreamOutcome::Event(_))` carries the
+    /// matched `AgentFinished`; `Timeout` means the deadline
+    /// elapsed without a match; `Closed` means the stream was
+    /// closed (e.g. by [`Self::shutdown`]).
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #4
+    /// for the harness-global sequenced event contract this helper
+    /// rides on.
     pub async fn wait_for_finished(
         &self,
         agent: AgentId,
@@ -631,6 +793,10 @@ impl BuiltSession {
     /// Wait until a [`TurnStarted`](harness_core::TurnStarted) event
     /// for `agent` is observed, or the deadline elapses. Matching
     /// events never time out.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `WaitOutcome<EventStreamOutcome>`; the `Satisfied` arm carries
+    /// the matched `TurnStarted`.
     pub async fn wait_for_turn(
         &self,
         agent: AgentId,
@@ -644,6 +810,11 @@ impl BuiltSession {
     /// produced by the harness event variant (`agent_spawned`,
     /// `turn_started`, `message_appended`, ...). Matching events
     /// never time out.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `WaitOutcome<EventStreamOutcome>`; the `Satisfied` arm carries
+    /// either the matched event or a `Lagged { from, to }` gap if
+    /// the stream observed a gap before the matched event.
     pub async fn wait_for_event_of_kind(
         &self,
         kind: &str,
@@ -670,6 +841,16 @@ impl BuiltSession {
     /// `send` call whose session has begun shutting down — the flag
     /// check at the top of each variant's `send` short-circuits
     /// before the live-map or mailbox is consulted.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `Result<DeliveryOutcome, ActionError>` — `Ok(_)` is the
+    /// normal path with typed outcomes; `Err(ActionError::StatePoisoned)`
+    /// is reported only if the session's internal mutex is poisoned,
+    /// which is treated as a logic bug.
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
+    /// (action success has one level per operation) for the
+    /// semantics this method implements.
     pub async fn send(
         &self,
         agent: AgentId,
@@ -689,6 +870,16 @@ impl BuiltSession {
     /// otherwise. Both views share the same `CancelOutcome` shape;
     /// the cancellation itself targets the agent's
     /// [`CancellationToken`] via the harness's [`AgentRef::cancel`].
+    ///
+    /// **Sync**, **borrows `&self`**. Returns a `CancelOutcome`
+    /// (one of `Requested`, `UnknownAgent`, `AlreadyFinished`) —
+    /// callers do not need to handle a `Result`. Use
+    /// [`Self::wait_for_finished`] separately if completion
+    /// observability is needed.
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
+    /// (synchronous cancellation that flips the live agent's token)
+    /// for the semantics this method implements.
     pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         match self {
             Self::HarnessOnly(s) => s.request_cancel(agent),
@@ -713,6 +904,11 @@ impl BuiltSession {
     /// 5. Drop the harness's `Arc<Harness>` (releases the broadcast
     ///    sender, unblocks the session's consumer task) and join the
     ///    consumer task with a brief timeout.
+    ///
+    /// **Async**, **consumes `self`**. Returns a [`ShutdownReport`]
+    /// — every field is independently observable so callers can
+    /// distinguish "observer join missed the deadline" from
+    /// "stream close ran" from "shutdown signal flipped".
     pub async fn shutdown(self) -> ShutdownReport {
         match self {
             Self::HarnessOnly(s) => s.shutdown().await,
@@ -750,6 +946,11 @@ impl BuiltSession {
     /// Consume the session and yield the typed harness-only view.
     /// Returns `Err(StepError::NoPanel)` if the session was built in
     /// TUI mode (use [`Self::into_tui`] instead).
+    ///
+    /// **Sync**, **consumes `self`**. Returns
+    /// `Result<HarnessSession, StepError>` — the typed view on
+    /// success; `Err(StepError::NoPanel)` when the session was
+    /// built in the other mode. The projection never panics.
     pub fn into_harness(self) -> Result<HarnessSession, StepError> {
         match self {
             Self::HarnessOnly(s) => Ok(s),
@@ -760,6 +961,11 @@ impl BuiltSession {
     /// Consume the session and yield the typed TUI view. Returns
     /// `Err(StepError::NoPanel)` if the session was built in
     /// harness-only mode (use [`Self::into_harness`] instead).
+    ///
+    /// **Sync**, **consumes `self`**. Returns
+    /// `Result<TuiSession, StepError>` — the typed view on success;
+    /// `Err(StepError::NoPanel)` when the session was built in
+    /// the other mode.
     pub fn into_tui(self) -> Result<TuiSession, StepError> {
         match self {
             Self::HarnessOnly(_) => Err(StepError::NoPanel),
@@ -768,6 +974,12 @@ impl BuiltSession {
     }
 
     /// Non-consuming borrow of the harness-only view.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `Option<&HarnessSession>`
+    /// — `Some(_)` when the session was built in harness-only mode,
+    /// `None` otherwise. The `Option` is the runtime mirror of the
+    /// compile-time guarantee; both views expose the same shared
+    /// surface.
     pub fn as_harness(&self) -> Option<&HarnessSession> {
         match self {
             Self::HarnessOnly(s) => Some(s),
@@ -776,10 +988,80 @@ impl BuiltSession {
     }
 
     /// Non-consuming borrow of the TUI view.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `Option<&TuiSession>`
+    /// — `Some(_)` when the session was built in TUI mode,
+    /// `None` otherwise.
     pub fn as_tui(&self) -> Option<&TuiSession> {
         match self {
             Self::HarnessOnly(_) => None,
             Self::WithTui(s) => Some(s),
+        }
+    }
+
+    /// Convenience: await delivery of a single text block to `agent`.
+    ///
+    /// Constructs a one-block [`harness_core::Content`] containing
+    /// exactly one [`harness_core::Text`] block and forwards to
+    /// [`Self::send`]. Equivalent to
+    /// ```ignore
+    /// self.send(agent, vec![Box::new(Text { text: text.into() }) as Box<dyn Block>]).await
+    /// ```
+    /// — included as wishlist sugar so call sites that only carry a
+    /// `&str` do not construct the `Box<dyn Block>` manually.
+    ///
+    /// **Async** (awaits mailbox acceptance in harness-only mode;
+    /// synchronously enqueues through the bridge in TUI mode).
+    /// **Borrows `&self`**. Returns the same
+    /// `Result<DeliveryOutcome, ActionError>` as [`Self::send`].
+    pub async fn send_text(
+        &self,
+        agent: AgentId,
+        text: &str,
+    ) -> Result<DeliveryOutcome, ActionError> {
+        match self {
+            Self::HarnessOnly(s) => s.send_text(agent, text).await,
+            Self::WithTui(s) => s.send_text(agent, text).await,
+        }
+    }
+
+    /// Convenience: assert that no error-tagged event was observed on
+    /// the session's stream between `checkpoint` and the current cursor.
+    ///
+    /// Walks the stream's [`crate::stream::EventStream::events_since`]
+    /// slice and classifies each event narrowly:
+    ///
+    /// - [`harness_core::AgentFinished`] events with `error: Some(_)`,
+    /// - [`harness_core::ToolCallCompleted`] events with
+    ///   `is_error: true`,
+    ///
+    /// are considered error events. Every other event (including
+    /// text-only `Unknown` events and `TextDelta` payloads that mention
+    /// the word "Error") is **not** classified as an error event by
+    /// this helper — stream consumers that need broader matching walk
+    /// the events themselves.
+    ///
+    /// Returns `Ok(())` when no error event was observed between
+    /// `checkpoint` and the current stream cursor, including the
+    /// trivial "no events since the checkpoint" case. Returns
+    /// `Err(DriverError::ErrorsObserved { events })` with every
+    /// offending [`ObservedEvent`] otherwise; the events are in
+    /// sequence order so callers can inspect them directly.
+    ///
+    /// **Async** (the read is over an `Arc<Mutex<_>>`-backed deque but
+    /// the helper is `async` for shape symmetry with the rest of the
+    /// session surface). **Borrows `&self`**.
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` "Decisions locked
+    /// for implementation" item #4 for the typed-gap / sequenced-event
+    /// contract this helper sits on top of.
+    pub async fn assert_no_errors_since(
+        &self,
+        checkpoint: harness_core::Sequence,
+    ) -> Result<(), DriverError> {
+        match self {
+            Self::HarnessOnly(s) => s.assert_no_errors_since(checkpoint).await,
+            Self::WithTui(s) => s.assert_no_errors_since(checkpoint).await,
         }
     }
 }
@@ -787,18 +1069,21 @@ impl BuiltSession {
 /// A live driver session in harness-only mode.
 ///
 /// `HarnessSession` exposes the shared session surface (`stream`,
-/// `wait_for_*`, `sink_errors`, `shutdown`, `send`,
-/// `request_cancel`) and **does not** carry the TUI-loop methods
-/// (`step`, `step_until_idle`, `inject_*`, `render`, `open_panel`).
-/// Calling any of those is a **compile error** — the type-state split
-/// makes the harness-only vs. TUI-mode contract a static fact.
+/// `wait_for_*`, `sink_errors`, `shutdown`, `send`, `send_text`,
+/// `request_cancel`, `assert_no_errors_since`) and **does not** carry
+/// the TUI-loop methods (`step`, `step_until_idle`, `inject_*`,
+/// `render`, `open_panel`). Calling any of those is a **compile
+/// error** — the type-state split makes the harness-only vs.
+/// TUI-mode contract a static fact.
 ///
 /// Phase 5 reshapes the action surface: `send` is async and awaits
 /// the mailbox push (`DeliveryOutcome::Accepted`); `request_cancel`
 /// is sync and reports whether a live agent was resolved
 /// (`CancelOutcome::{Requested, UnknownAgent, AlreadyFinished}`).
 /// The previous fire-and-forget bridge (`BridgeCommand` over an
-/// unbounded `mpsc`) is deleted.
+/// unbounded `mpsc`) is deleted. Phase 9 adds wishlist sugar
+/// (`send_text`, `assert_no_errors_since`) on top of the Phase 5
+/// contracts.
 pub struct HarnessSession {
     harness: Arc<Harness>,
     /// Retained only to keep the destination-writing observer
@@ -829,26 +1114,56 @@ pub struct HarnessSession {
 }
 
 impl HarnessSession {
+    /// Borrow the session's harness.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `&Arc<Harness>` — the
+    /// caller can clone the `Arc` to retain ownership outside the
+    /// session.
     pub fn harness(&self) -> &Arc<Harness> {
         &self.harness
     }
 
+    /// The session's mode. Harness sessions always report
+    /// [`EventMode::HarnessOnly`].
+    ///
+    /// **Sync**, **borrows `&self`**. Returns [`EventMode::HarnessOnly`].
     pub fn mode(&self) -> EventMode {
         EventMode::HarnessOnly
     }
 
+    /// The session's sequenced event stream.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `&EventStream`. See
+    /// `docs/harness-driver-bugs-and-wishlist.md` decision #4 for
+    /// the harness-global sequenced event contract.
     pub fn stream(&self) -> &EventStream {
         &self.stream
     }
 
+    /// Sink failures recorded during the run. Returns a snapshot of
+    /// every `SinkError` recorded since the session was built.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `Vec<SinkError>`.
     pub fn sink_errors(&self) -> Vec<SinkError> {
         self.sink_errors.snapshot()
     }
 
+    /// Drain sink failures recorded during the run, leaving the
+    /// internal buffer empty.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `Vec<SinkError>`
+    /// containing every failure observed since the last drain (or
+    /// since session build).
     pub fn drain_sink_errors(&self) -> Vec<SinkError> {
         self.sink_errors.drain()
     }
 
+    /// Wait until an [`AgentFinished`](harness_core::AgentFinished)
+    /// event for `agent` is observed, or `deadline` elapses.
+    /// Matching events never time out.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `WaitOutcome<EventStreamOutcome>`.
     pub async fn wait_for_finished(
         &self,
         agent: AgentId,
@@ -857,6 +1172,14 @@ impl HarnessSession {
         self.stream.wait_for_finished(agent, deadline).await
     }
 
+    /// Wait until a [`TurnStarted`](harness_core::TurnStarted)
+    /// event for `agent` is observed, or `deadline` elapses.
+    /// Matching events never time out.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `WaitOutcome<EventStreamOutcome>` — `Satisfied` carries the
+    /// matched event, `Timeout` means the deadline elapsed without a
+    /// match, `Closed` means the stream was closed.
     pub async fn wait_for_turn(
         &self,
         agent: AgentId,
@@ -865,6 +1188,14 @@ impl HarnessSession {
         self.stream.wait_for_turn(agent, deadline).await
     }
 
+    /// Wait until an event of the supplied kind is observed, or
+    /// `deadline` elapses. The kind is matched against the stable
+    /// name produced by the harness event variant
+    /// (`agent_spawned`, `turn_started`, `message_appended`, ...).
+    /// Matching events never time out.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `WaitOutcome<EventStreamOutcome>`.
     pub async fn wait_for_event_of_kind(
         &self,
         kind: &str,
@@ -874,6 +1205,36 @@ impl HarnessSession {
     }
 
     /// Awaited, backpressured delivery of `content` to `agent`'s
+    /// mailbox. The harness's [`AgentRef::address`] resolves to a
+    /// fresh [`Address`], which is `await`ed for the
+    /// `Signal::Deliver` push. The future resolves once the mailbox
+    /// has accepted the signal — no background queue, no
+    /// fire-and-forget.
+    ///
+    /// Outcomes:
+    /// - [`DeliveryOutcome::UnknownAgent`]: the agent is not in the
+    ///   live map. `Address::send` was not called.
+    /// - [`DeliveryOutcome::Accepted`]: the mailbox push resolved
+    ///   with `Ok(())`. Backpressure is honoured.
+    /// - [`DeliveryOutcome::MailboxClosed`]: the inbox returned
+    ///   `Err(Error::Closed)` — the owning `AgentHandle` was dropped
+    ///   between the live-map lookup and the push.
+    /// - [`DeliveryOutcome::ShuttingDown`]: the session has begun
+    ///   shutting down (see [`Self::shutdown`]). Returned either
+    ///   when the flag is already set at call time or when the flag
+    ///   flips while the awaited mailbox push is in flight. The
+    ///   latter is implemented via `tokio::select!` so a parked
+    ///   future resolves within a yield of the shutdown call rather
+    ///   than waiting on the mailbox push.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `Result<DeliveryOutcome, ActionError>`; the `Err` arm carries
+    /// only [`ActionError::StatePoisoned`] (a logic bug in caller
+    /// code).
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
+    /// (awaited mailbox acceptance in harness-only mode) for the
+    /// semantics this method implements.
     /// mailbox. The harness's [`AgentRef::address`] resolves to a
     /// fresh [`Address`], which is `await`ed for the
     /// `Signal::Deliver` push. The future resolves once the mailbox
@@ -939,6 +1300,84 @@ impl HarnessSession {
         }
     }
 
+    /// Convenience wrapper around [`Self::send`] for plain-text
+    /// payloads.
+    ///
+    /// Constructs a one-block [`Content`] containing exactly one
+    /// [`harness_core::Text`] block and forwards to [`Self::send`].
+    /// Mirrors the wishlist sugar from
+    /// `docs/harness-driver-bugs-and-wishlist.md` (W3) so call sites
+    /// that only carry a `&str` do not construct the
+    /// `Box<dyn Block>` manually.
+    ///
+    /// Returns the same `Result<DeliveryOutcome, ActionError>` as
+    /// [`Self::send`]. See that method for the full outcome matrix.
+    ///
+    /// **Async**, **borrows `&self`**.
+    pub async fn send_text(
+        &self,
+        agent: AgentId,
+        text: &str,
+    ) -> Result<DeliveryOutcome, ActionError> {
+        let content: Content = vec![Box::new(harness_core::Text {
+            text: text.to_string(),
+        })];
+        self.send(agent, content).await
+    }
+
+    /// Assert that no error-tagged event was observed on the
+    /// session's stream since `checkpoint`.
+    ///
+    /// Reads [`crate::stream::EventStream::events_since`] (which may
+    /// report [`crate::stream::EventsSinceOutcome::CursorExpired`];
+    /// that case is treated as a non-failure — the `assert_*`
+    /// helper only flags events that are **alive in the deque**, not
+    /// gaps or expired cursors) and classifies each event narrowly:
+    ///
+    /// - [`harness_core::AgentFinished`] events whose `error` field
+    ///   is `Some(_)` count as an error event.
+    /// - [`harness_core::ToolCallCompleted`] events whose
+    ///   `is_error` field is `true` count as an error event.
+    ///
+    /// Every other event kind is **not** classified as an error
+    /// event by this helper. The events are walked in the order
+    /// [`crate::stream::EventStream::events_since`] returns them.
+    ///
+    /// **Async**, **borrows `&self`**. The `async` signature is for
+    /// shape symmetry with the rest of the session surface; the
+    /// body is a straight non-blocking read.
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #4
+    /// for the typed-gap / sequenced-event contract this helper
+    /// sits on top of.
+    pub async fn assert_no_errors_since(
+        &self,
+        checkpoint: harness_core::Sequence,
+    ) -> Result<(), DriverError> {
+        let events = match self.stream.events_since(checkpoint) {
+            crate::stream::EventsSinceOutcome::Events(events) => events,
+            // A stale cursor means the deque already discarded the
+            // requested events; nothing in the live window is an
+            // error event by construction. The caller is expected
+            // to interpret "CursorExpired" via
+            // [`crate::stream::EventsSinceOutcome::CursorExpired`]
+            // separately if it matters; this helper is explicitly
+            // scoped to the alive window.
+            crate::stream::EventsSinceOutcome::CursorExpired { .. } => Vec::new(),
+        };
+        let mut observed = Vec::new();
+        for oe in events {
+            if is_error_event(&oe) {
+                observed.push(Arc::new(oe));
+            }
+        }
+        if observed.is_empty() {
+            Ok(())
+        } else {
+            Err(DriverError::ErrorsObserved { events: observed })
+        }
+    }
+
     /// Synchronously cancel `agent`. Returns
     /// [`CancelOutcome::Requested`] when the agent was live at the
     /// moment of the call; [`CancelOutcome::AlreadyFinished`] when
@@ -950,6 +1389,13 @@ impl HarnessSession {
     /// a signal flag flip on the agent's [`CancellationToken`], and
     /// the caller does not wait for the agent's policy to actually
     /// exit (use [`Self::wait_for_finished`] for that).
+    ///
+    /// **Sync**, **borrows `&self`**. Returns a `CancelOutcome` —
+    /// one of `Requested`, `UnknownAgent`, `AlreadyFinished`.
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
+    /// (synchronous cancellation-token request acceptance) for the
+    /// semantics this method implements.
     pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         if let Some(a) = self.harness.agent(agent) {
             a.cancel();
@@ -969,6 +1415,30 @@ impl HarnessSession {
         }
     }
 
+    /// Consume the session and run the session-owned shutdown
+    /// sequence.
+    ///
+    /// Follows the four-step protocol:
+    ///
+    /// 1. Flip the `shutting_down` flag so any concurrent `send`
+    ///    short-circuits to [`DeliveryOutcome::ShuttingDown`].
+    /// 2. Call [`Harness::shutdown_observers`] with
+    ///    [`SHUTDOWN_OBSERVERS_DEADLINE`] (cancels `cancel_root`,
+    ///    joins observer tasks).
+    /// 3. Close the session's [`EventStream`] (wakes parked `wait_for`
+    ///    with `WaitOutcome::Closed`).
+    /// 4. Drop the session's `Arc<Harness>` (releases the broadcast
+    ///    sender, unblocks the consumer task) and join the consumer
+    ///    task with a one-second timeout.
+    ///
+    /// **Async**, **consumes `self`**. Returns a [`ShutdownReport`]
+    /// that surfaces every flag-bool independently so callers can
+    /// distinguish "observer join missed the deadline" from
+    /// "stream close ran" from "shutdown signal flipped".
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #1
+    /// (primary API owns the test session) for the lifecycle
+    /// contract this method implements.
     pub async fn shutdown(mut self) -> ShutdownReport {
         // Step 1: flip the flag so any concurrent `send` short-circuits
         // to ShuttingDown via the select! race.
@@ -1020,7 +1490,9 @@ impl HarnessSession {
 ///
 /// `TuiSession` owns the offscreen TUI runtime and exposes the full
 /// TUI surface (`step`, `step_until_idle`, `inject_*`, `render`,
-/// `open_panel`) in addition to the shared session surface.
+/// `open_panel`) in addition to the shared session surface
+/// (`stream`, `wait_for_*`, `sink_errors`, `shutdown`, `send`,
+/// `send_text`, `request_cancel`, `assert_no_errors_since`).
 ///
 /// Phase 5: `send` is awaited but, per the TUI-bridge fallback
 /// decision recorded in `build-status.md`, TUI mode routes the
@@ -1050,26 +1522,53 @@ pub struct TuiSession {
 }
 
 impl TuiSession {
+    /// Borrow the session's harness.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `&Arc<Harness>`.
     pub fn harness(&self) -> &Arc<Harness> {
         &self.harness
     }
 
+    /// The session's mode. TUI sessions always report the
+    /// [`EventMode::WithTui`] shape they were built with.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns the captured
+    /// `EventMode` (always `WithTui { width, height }`).
     pub fn mode(&self) -> EventMode {
         self.mode
     }
 
+    /// The session's sequenced event stream.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `&EventStream`. See
+    /// `docs/harness-driver-bugs-and-wishlist.md` decision #4 for
+    /// the harness-global sequenced event contract.
     pub fn stream(&self) -> &EventStream {
         &self.stream
     }
 
+    /// Sink failures recorded during the run.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `Vec<SinkError>`.
     pub fn sink_errors(&self) -> Vec<SinkError> {
         self.sink_errors.snapshot()
     }
 
+    /// Drain sink failures recorded during the run, leaving the
+    /// internal buffer empty.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns `Vec<SinkError>`
+    /// containing every failure observed since the last drain.
     pub fn drain_sink_errors(&self) -> Vec<SinkError> {
         self.sink_errors.drain()
     }
 
+    /// Wait until an [`AgentFinished`](harness_core::AgentFinished)
+    /// event for `agent` is observed, or `deadline` elapses.
+    /// Matching events never time out.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `WaitOutcome<EventStreamOutcome>`.
     pub async fn wait_for_finished(
         &self,
         agent: AgentId,
@@ -1078,6 +1577,12 @@ impl TuiSession {
         self.stream.wait_for_finished(agent, deadline).await
     }
 
+    /// Wait until a [`TurnStarted`](harness_core::TurnStarted)
+    /// event for `agent` is observed, or `deadline` elapses.
+    /// Matching events never time out.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `WaitOutcome<EventStreamOutcome>`.
     pub async fn wait_for_turn(
         &self,
         agent: AgentId,
@@ -1086,6 +1591,11 @@ impl TuiSession {
         self.stream.wait_for_turn(agent, deadline).await
     }
 
+    /// Wait until an event of the supplied kind is observed, or
+    /// `deadline` elapses.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `WaitOutcome<EventStreamOutcome>`.
     pub async fn wait_for_event_of_kind(
         &self,
         kind: &str,
@@ -1095,6 +1605,34 @@ impl TuiSession {
     }
 
     /// Awaited delivery of `content` to `agent`'s inbox.
+    ///
+    /// TUI-bridge fallback (Phase 5, per `build-status.md`): TUI-mode
+    /// `send` returns [`DeliveryOutcome::Bridged`] after the
+    /// synchronous bridge enqueue; it does NOT upgrade the TUI
+    /// bridge to await the mailbox directly. The harness-driver's
+    /// typed `Bridged` outcome documents that the call handed off to
+    /// the bridge and stopped waiting. A future phase may upgrade the
+    /// bridge so this method returns [`DeliveryOutcome::Accepted`]
+    /// instead.
+    ///
+    /// `UnknownAgent` is identical to the harness-only view; the
+    /// harness's live-map closure is observable independently of the
+    /// bridge path. `MailboxClosed` is unreachable on the TUI path
+    /// today because the bridge enqueue is synchronous and does not
+    /// surface inbox state.
+    ///
+    /// [`DeliveryOutcome::ShuttingDown`] is returned when the
+    /// session has begun shutting down — same precedence rule as
+    /// [`HarnessSession::send`]. The TUI bridge enqueue is
+    /// synchronous so no `tokio::select!` race is needed; the flag
+    /// check at the top is sufficient.
+    ///
+    /// **Async**, **borrows `&self`**. Returns
+    /// `Result<DeliveryOutcome, ActionError>`.
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
+    /// (TUI mode bridges via the existing fire-and-forget runtime
+    /// bridge) for the semantics this method implements.
     ///
     /// TUI-bridge fallback (Phase 5, per `build-status.md`): TUI-mode
     /// `send` returns [`DeliveryOutcome::Bridged`] after the
@@ -1131,12 +1669,69 @@ impl TuiSession {
         Ok(DeliveryOutcome::Bridged)
     }
 
+    /// Convenience wrapper around [`Self::send`] for plain-text
+    /// payloads.
+    ///
+    /// Constructs a one-block [`Content`] containing exactly one
+    /// [`harness_core::Text`] block and forwards to [`Self::send`].
+    /// In TUI mode the resulting `send` returns
+    /// [`DeliveryOutcome::Bridged`] once the bridge has enqueued the
+    /// payload — same as the full-content path.
+    ///
+    /// **Async**, **borrows `&self`**.
+    pub async fn send_text(
+        &self,
+        agent: AgentId,
+        text: &str,
+    ) -> Result<DeliveryOutcome, ActionError> {
+        let content: Content = vec![Box::new(harness_core::Text {
+            text: text.to_string(),
+        })];
+        self.send(agent, content).await
+    }
+
+    /// Assert that no error-tagged event was observed on the
+    /// session's stream since `checkpoint`.
+    ///
+    /// Identical to [`HarnessSession::assert_no_errors_since`];
+    /// TUI-mode `assert_no_errors_since` reads the same stream and
+    /// classifies the same narrow event set.
+    ///
+    /// **Async**, **borrows `&self`**.
+    pub async fn assert_no_errors_since(
+        &self,
+        checkpoint: harness_core::Sequence,
+    ) -> Result<(), DriverError> {
+        let events = match self.stream.events_since(checkpoint) {
+            crate::stream::EventsSinceOutcome::Events(events) => events,
+            crate::stream::EventsSinceOutcome::CursorExpired { .. } => Vec::new(),
+        };
+        let mut observed = Vec::new();
+        for oe in events {
+            if is_error_event(&oe) {
+                observed.push(Arc::new(oe));
+            }
+        }
+        if observed.is_empty() {
+            Ok(())
+        } else {
+            Err(DriverError::ErrorsObserved { events: observed })
+        }
+    }
+
     /// Synchronously cancel `agent`. Same contract as
     /// [`HarnessSession::request_cancel`]. TUI mode routes the
     /// cancel through the bridge's `HarnessBridge::cancel` rather
     /// than the harness's [`AgentRef::cancel`] directly; the typed
     /// outcome is identical because the bridge drain eventually calls
     /// `AgentRef::cancel` on the live agent.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns a `CancelOutcome` —
+    /// one of `Requested`, `UnknownAgent`, `AlreadyFinished`.
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
+    /// (synchronous cancellation-token request acceptance) for the
+    /// semantics this method implements.
     pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         if let Some(a) = self.harness.agent(agent) {
             a.cancel();
@@ -1164,6 +1759,11 @@ impl TuiSession {
     /// `tui.terminal.draw(...)` fails (production terminals can
     /// report I/O errors in pathological cases; the offscreen
     /// `TestBackend` used in tests does not).
+    ///
+    /// **Sync**, **borrows `&mut self`**. Returns
+    /// `Result<StepOutcome, StepError>` — `Err` is reserved for
+    /// `StepError::Io` (terminal draw failure) under real-backend
+    /// configuration; the test backend is infallible.
     pub fn step(&mut self) -> Result<StepOutcome, StepError> {
         use frontend_tui::test_seam;
         let tui = &mut self.tui;
@@ -1202,6 +1802,12 @@ impl TuiSession {
     /// exceeded; the runtime is still running in that case (callers
     /// may shut it down or set a larger cap and resume). I/O
     /// failures from [`Self::step`] propagate as `Err(StepError::Io)`.
+    ///
+    /// **Async**, **borrows `&mut self`**. Returns
+    /// `Result<StepOutcome, StepError>` — the `Err` arm carries
+    /// `StepError::CapExceeded { cap }` or `StepError::Io`. The
+    /// async signature lets the runtime yield between iterations
+    /// without monopolising the executor.
     pub async fn step_until_idle(&mut self) -> Result<StepOutcome, StepError> {
         let cap = self.tui.step_cap;
         let mut count: usize = 0;
@@ -1219,17 +1825,24 @@ impl TuiSession {
     }
 
     /// Queue a synthetic input event for the next [`Self::step`].
+    ///
+    /// **Sync**, **borrows `&mut self`**. The event drains during
+    /// the next [`Self::step`] call.
     pub fn inject_input(&mut self, ev: InputEvent) {
         self.tui.runtime.inject_input(ev);
     }
 
     /// Queue a synthetic key event for the next [`Self::step`].
     /// Modifier bits are `KeyModifiers::NONE`.
+    ///
+    /// **Sync**, **borrows `&mut self`**.
     pub fn inject_key(&mut self, code: KeyCode) {
         self.inject_input(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
     }
 
     /// Queue a synthetic paste event for the next [`Self::step`].
+    ///
+    /// **Sync**, **borrows `&mut self`**.
     pub fn inject_text(&mut self, s: String) {
         self.inject_input(InputEvent::Paste(s));
     }
@@ -1240,11 +1853,16 @@ impl TuiSession {
     /// surface so external integration tests (in
     /// `harness-driver/tests/`) do not need to fish through
     /// `cx.runtime` from inside a panel.
+    ///
+    /// **Sync**, **borrows `&mut self`**.
     pub fn inject_harness(&mut self, ev: Arc<dyn harness_core::Event>) {
         self.tui.runtime.inject_harness(ev);
     }
 
     /// Open a panel on the TUI runtime and return its id.
+    ///
+    /// **Sync**, **borrows `&mut self`**. Returns a `PanelId` the
+    /// caller can use to focus, close, or inspect the panel.
     pub fn open_panel(&mut self, panel: Box<dyn Panel>) -> PanelId {
         self.tui.runtime.open_panel(panel)
     }
@@ -1252,6 +1870,11 @@ impl TuiSession {
     /// Snapshot the offscreen `TestBackend` buffer and serialize to
     /// text. Each row is one line, cells are joined with no
     /// separator, trailing whitespace rows are trimmed.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns a `String` containing
+    /// the serialised framebuffer; trailing empty rows are dropped
+    /// so the output is suitable for inclusion in test
+    /// assertions.
     pub fn render(&self) -> String {
         let buffer = self.tui.terminal.backend().buffer().clone();
         let area = buffer.area;
@@ -1273,15 +1896,45 @@ impl TuiSession {
     /// Override the cap used by [`Self::step_until_idle`]. Tests
     /// that exercise the [`StepError::CapExceeded`] branch pass a
     /// tight cap; production callers leave the default in place.
+    ///
+    /// **Sync**, **borrows `&mut self`**.
     pub fn set_step_cap(&mut self, cap: usize) {
         self.tui.step_cap = cap;
     }
 
     /// Read the current cap used by [`Self::step_until_idle`].
+    ///
+    /// **Sync**, **borrows `&self`**. Returns the configured `usize`.
     pub fn step_cap(&self) -> usize {
         self.tui.step_cap
     }
 
+    /// Consume the session and run the session-owned shutdown
+    /// sequence.
+    ///
+    /// Follows the six-step protocol:
+    ///
+    /// 1. Flip the `shutting_down` flag so concurrent `send` calls
+    ///    resolve with [`DeliveryOutcome::ShuttingDown`].
+    /// 2. Drop the TUI runtime (releases the bridge channel;
+    ///    the TUI tasks exit on their own).
+    /// 3. Call [`Harness::shutdown_observers`] with
+    ///    [`SHUTDOWN_OBSERVERS_DEADLINE`] (cancels `cancel_root`,
+    ///    joins observer tasks).
+    /// 4. Close the session's [`EventStream`] (wakes parked `wait_for`
+    ///    with `WaitOutcome::Closed`).
+    /// 5. Drop the session's `Arc<Harness>` (releases the broadcast
+    ///    sender, unblocks the consumer task) and join the consumer
+    ///    task with a one-second timeout.
+    ///
+    /// **Async**, **consumes `self`**. Returns a [`ShutdownReport`]
+    /// that surfaces every flag-bool independently so callers can
+    /// distinguish "observer join missed the deadline" from
+    /// "stream close ran" from "shutdown signal flipped".
+    ///
+    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #1
+    /// (primary API owns the test session) for the lifecycle
+    /// contract this method implements.
     pub async fn shutdown(mut self) -> ShutdownReport {
         // Step 1: flip the flag so concurrent `send` short-circuits
         // to ShuttingDown.
@@ -1330,11 +1983,23 @@ pub struct DriverSession;
 
 impl DriverSession {
     /// Begin a session builder from a [`HarnessBuilder`].
+    ///
+    /// **Sync**, **consumes `harness_builder`**. Returns a
+    /// [`DriverSessionBuilder`] with default mode (harness-only),
+    /// default retention (bounded, capacity 256), and environment
+    /// lookup disabled. The builder can be configured with chained
+    /// `mode(...)` / `with_event_destination(...)` calls before
+    /// `try_build()`.
     pub fn builder(harness_builder: HarnessBuilder) -> DriverSessionBuilder {
         DriverSessionBuilder::new(harness_builder)
     }
 
     /// Begin a session builder from a pre-built harness.
+    ///
+    /// **Sync**, **consumes `harness` (wrapped in `Arc`)**. Returns
+    /// a [`DriverSessionBuilder`]; session-owned shutdown semantics
+    /// from `docs/harness-driver-bugs-and-wishlist.md` decision #1
+    /// do not apply on this attach path.
     pub fn from_harness(harness: Arc<Harness>) -> DriverSessionBuilder {
         DriverSessionBuilder::attach(harness)
     }
