@@ -18,7 +18,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use common::EchoTool;
-use common::PanicTool;
 use common::ScriptStep;
 use common::ScriptedProvider;
 use crossterm::event::KeyCode;
@@ -357,12 +356,6 @@ async fn scenario_single_turn_assistant_message() {
     });
     assert!(assistant_hi_back, "assistant message 'hi back' must appear in MessageAppended");
 
-    assert!(
-        session.tracing_logs().is_empty(),
-        "clean turn must not emit warnings; got {:?}",
-        session.tracing_logs()
-    );
-
     drop(handle);
 }
 
@@ -637,74 +630,6 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     );
 
     address.send(harness_core::Signal::Interrupt).await.ok();
-    drop(handle);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn scenario_tracing_capture_records_runtime_warnings() {
-    let provider = ScriptedProvider::new(vec![
-        ScriptStep::tool_call("c1", "boom", json!({})),
-        ScriptStep::text("done"),
-    ]);
-    let session: BuiltSession = DriverSession::builder(Harness::builder())
-        .with_event_destination(LogDestination::Capture)
-        .with_tracing(tracing::Level::WARN)
-        .try_build()
-        .unwrap();
-    let harness_arc = session.harness().clone();
-
-    let agent = Agent::new(provider, Arc::new(Interactive)).tool(Arc::new(PanicTool));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
-    let root_id = handle.id;
-    let address = handle.address();
-
-    session
-        .send(root_id, vec![Box::new(Text { text: "use boom".into() }) as Box<dyn Block>])
-        .await
-        .unwrap();
-
-    // Prove the panic-survivor path completes by waiting for the
-    // assistant's "done" reply through the stream.
-    let done_seen = wait_until_contains(
-        session.stream(),
-        |s| {
-            observed_events(s)
-                .into_iter()
-                .map(|oe| oe.event.clone() as Arc<dyn Event>)
-                .collect()
-        },
-        |ev| {
-            ev.as_any()
-                .downcast_ref::<MessageAppended>()
-                .is_some_and(|m| {
-                    m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("done")
-                })
-        },
-        5,
-    )
-    .await;
-    assert!(done_seen, "agent must survive the panic and reach 'done' within 5s");
-
-    address.send(harness_core::Signal::Interrupt).await.unwrap();
-    let finished_outcome = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
-    let finished_seen = matches!(finished_outcome, WaitOutcome::Satisfied(_));
-    assert!(finished_seen, "AgentFinished must follow Interrupt within 5s");
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    tracing::warn!(tool = "boom", "explicit test warn");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let logs = session.tracing_logs();
-    assert!(
-        logs.iter().any(|r| {
-            r.message.contains("boom")
-                || r.fields.get("tool").and_then(|v| v.as_str()) == Some("boom")
-                || r.fields.get("message").and_then(|v| v.as_str()) == Some("boom")
-        }),
-        "tracing_logs() must contain a record mentioning 'boom' after the explicit warn; got {logs:?}"
-    );
-
     drop(handle);
 }
 

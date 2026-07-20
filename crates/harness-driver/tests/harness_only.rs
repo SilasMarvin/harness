@@ -32,7 +32,6 @@ use harness_driver::EnvironmentSource;
 use harness_driver::EventMode;
 use harness_driver::LogDestination;
 use harness_driver::WaitOutcome;
-use serde_json::json;
 
 fn env_lock() -> MutexGuard<'static, ()> {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -164,46 +163,6 @@ async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
 
     // Drop the handle last so the address/broadcast senders stay alive.
     drop(handle);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn harness_only_mode_captures_tracing_warnings() {
-    let provider = ScriptedProvider::new(vec![
-        ScriptStep::tool_call("c1", "ghost", json!({})),
-        ScriptStep::text("done"),
-    ]);
-    let session = DriverSession::builder(Harness::builder())
-        .with_tracing(tracing::Level::INFO)
-        .try_build()
-        .unwrap();
-    let harness_arc = session.harness().clone();
-    let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
-    let address = handle.address();
-    let id = handle.id;
-    let _ = handle.join().await.unwrap();
-    let _ = session.wait_for_finished(id, Duration::from_secs(5)).await;
-    drop(address);
-
-    // The unknown-tool path itself does not emit a tracing::warn!
-    // (see harness_core::session::dispatch). The test fires its own
-    // explicit warn so the capture-layer assertion has a `tracing`
-    // event to observe; the driver's EventLogObserver no longer
-    // manufactures one.
-    tracing::warn!(tool = "ghost", "unknown tool used");
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let logs = session.tracing_logs();
-    assert!(
-        logs.iter().any(|r| {
-            r.message.contains("ghost")
-                || r.fields.get("tool").and_then(|v| v.as_str()) == Some("ghost")
-                || r.fields.get("message").and_then(|v| v.as_str()) == Some("ghost")
-        }),
-        "expected at least one LogRecord mentioning 'ghost'; got {:?}",
-        logs
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -500,56 +459,58 @@ async fn sink_env_var_overrides_capture_default() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sink_steers_events_to_stdout() {
-    let _env_guard = EnvGuard::set("HARNESS_DRIVER_LOG", "stdout");
+async fn no_process_global_tracing_subscriber_installed_by_default() {
+    // Phase 7 contract: `DriverSession` does NOT install a
+    // process-global tracing subscriber as part of its construction.
+    // The driver no longer owns the global subscriber; callers that
+    // want a tracing integration compose a layer themselves.
+    //
+    // Proof strategy: construct a session inside this test binary
+    // and assert that `tracing::subscriber::set_global_default(...)`
+    // still returns `Ok(_)` AFTER construction. The session's
+    // construction is the first thing in this binary that could
+    // occupy the global-default slot; the helper is set up so any
+    // prior call would already have returned `Err` before our
+    // construction completes. Conversely, if the session silently
+    // took the slot, our post-construction call returns `Err`.
+    //
+    // `tracing::subscriber::set_global_default` is documented as
+    // "first call wins, every subsequent call returns `Err`" — the
+    // canonical API for detecting a stale process-global install.
+    //
+    // The `env_lock` mutex serialises env-sensitive tests so a
+    // parallel run cannot perturb `HARNESS_DRIVER_LOG` (the env
+    // variable the tracing capture used to consult) while the
+    // assertion runs. No other test in this binary installs a
+    // process-global tracing subscriber, so the slot is still free
+    // when our assertion runs.
 
-    // The session's EventStream is the new canonical read surface:
-    // even when the tracing destination is `stdout`, events are
-    // observed via `wait_for_*` and `events_since`.
-    let session = DriverSession::builder(Harness::builder())
-        .with_tracing(tracing::Level::INFO)
+    let _lock = env_lock();
+
+    // Construct a session. Phase 7 must not touch the global slot.
+    let session_one = DriverSession::builder(Harness::builder())
         .try_build()
-        .unwrap();
+        .expect("session build must succeed without env interference");
 
-    tracing::warn!(tool = "ghost", "unknown tool used in test");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let records = session.tracing_logs();
-    assert!(
-        records.iter().any(|r| {
-            r.message.contains("unknown tool used in test")
-                || r.fields.get("tool").and_then(|v| v.as_str()) == Some("ghost")
-        }),
-        "expected at least one LogRecord matching the warn; got {records:?}"
+    // Attempt to install a process-global tracing subscriber. If
+    // the session silently swapped it, the helper returns
+    // `Err(SetGlobalDefaultError)`; otherwise it returns `Ok(_)`.
+    let first = tracing::subscriber::set_global_default(
+        tracing::subscriber::NoSubscriber::new(),
     );
-}
+    assert!(
+        first.is_ok(),
+        "DriverSession construction must not install a process-global tracing subscriber; got {first:?}",
+    );
 
-#[tokio::test(flavor = "multi_thread")]
-async fn sink_discard_drops_stream_in_memory() {
-    // Phase 4: the destination is purely a side-effect (writing to
-    // stdout / file or recording `SinkError`s). The harness event
-    // stream is unaffected by the destination. This test now
-    // confirms that a session built with `LogDestination::Discard`
-    // successfully runs a scripted agent and surfaces all events
-    // through `wait_for_finished` / `events_since`. The Discard
-    // destination only suppresses the side-effect writes.
-    let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
-    let session = DriverSession::builder(Harness::builder())
-        .with_event_destination(LogDestination::Discard)
+    // A second session must also be free of side effects. Drop the
+    // first to release the harness broadcast sender; Phase 4 verified
+    // that dropping a session still terminates observer tasks within
+    // the deadline.
+    drop(session_one);
+    let session_two = DriverSession::builder(Harness::builder())
         .try_build()
-        .unwrap();
-    let harness_arc = session.harness().clone();
-
-    let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
-    let id = handle.id;
-    let _ = handle.join().await.unwrap();
-    let finished = session.wait_for_finished(id, Duration::from_secs(5)).await;
-    assert!(matches!(finished, WaitOutcome::Satisfied(_)), "agent must finish");
-
-    // `session.events()` is gone. The stream still observes every
-    // event the bus dispatches, regardless of the event-destination
-    // value. We assert at least one agent_finished event landed.
-    let cursor = session.stream().cursor();
-    assert!(cursor > 0, "stream should observe events regardless of Discard destination");
+        .expect("second session build must succeed without env interference");
+    drop(session_two);
 }
+

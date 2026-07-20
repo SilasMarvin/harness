@@ -13,13 +13,17 @@
 //! internal observer into the harness before calling `try_build`. See
 //! [`DriverSessionBuilder`] for the configuration surface.
 //!
-//! Two env vars are honoured when
+//! One env var is honoured when
 //! [`EnvironmentSource::Enabled`](session::EnvironmentSource::Enabled)
-//! is in effect: `HARNESS_DRIVER_EVENTS` and `HARNESS_DRIVER_LOG`.
+//! is in effect: `HARNESS_DRIVER_EVENTS`.
 //! The default is `Disabled` (env vars are ignored). When env lookup
 //! is enabled, an env value that is set but unrecognised is surfaced
 //! as a typed [`session::ConfigError::InvalidValue`] from `build()` —
 //! there is no silent fallback.
+//!
+//! Tracing capture is intentionally not part of the driver surface;
+//! callers that want a tracing integration compose a layer themselves
+//! outside of `harness-driver`.
 
 pub mod actions;
 pub mod events;
@@ -27,7 +31,6 @@ pub mod runtime;
 pub mod session;
 pub mod sink;
 pub mod stream;
-pub mod tracing_capture;
 
 pub use crate::actions::ActionError;
 pub use crate::actions::CancelOutcome;
@@ -50,5 +53,3 @@ pub use crate::sink::SinkError;
 pub use crate::stream::EventStream;
 pub use crate::stream::EventsSinceOutcome;
 pub use crate::stream::WaitOutcome;
-pub use crate::tracing_capture::LogRecord;
-pub use crate::tracing_capture::TracingCapture;

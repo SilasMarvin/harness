@@ -65,7 +65,6 @@ use harness_core::event_bus::Observer;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::task::JoinHandle;
-use tracing::Level;
 
 use crate::actions::ActionError;
 use crate::actions::CancelOutcome;
@@ -80,8 +79,6 @@ use crate::sink::SinkError;
 use crate::sink::SinkErrorSink;
 use crate::stream::EventStream;
 use crate::stream::WaitOutcome;
-use crate::tracing_capture::LogRecord;
-use crate::tracing_capture::TracingCapture;
 
 /// Session mode. `HarnessOnly` runs the harness without a TUI runtime;
 /// `WithTui` mounts an offscreen `ratatui::Terminal` of the supplied
@@ -112,8 +109,8 @@ impl Default for RetentionPolicy {
 /// Source of environment variables for destination lookup.
 ///
 /// `Disabled` (the default) means the builder never consults
-/// `HARNESS_DRIVER_EVENTS` or `HARNESS_DRIVER_LOG`. `Enabled` reads
-/// them; an env-var value that is set but unrecognised is surfaced as
+/// `HARNESS_DRIVER_EVENTS`. `Enabled` reads it; an env-var value
+/// that is set but unrecognised is surfaced as
 /// [`ConfigError::InvalidValue`] from `build()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EnvironmentSource {
@@ -214,8 +211,6 @@ pub struct DriverSessionBuilder {
     retention: RetentionPolicy,
     environment_source: EnvironmentSource,
     event_destination: Option<LogDestination>,
-    tracing_destination: Option<LogDestination>,
-    tracing_level: Option<Level>,
     plugins: Vec<Box<dyn frontend_tui::Plugin>>,
     panels: Vec<Box<dyn frontend_tui::Panel>>,
 }
@@ -233,8 +228,6 @@ impl DriverSessionBuilder {
             retention: RetentionPolicy::default(),
             environment_source: EnvironmentSource::default(),
             event_destination: None,
-            tracing_destination: None,
-            tracing_level: None,
             plugins: Vec::new(),
             panels: Vec::new(),
         }
@@ -256,8 +249,6 @@ impl DriverSessionBuilder {
             retention: RetentionPolicy::default(),
             environment_source: EnvironmentSource::default(),
             event_destination: None,
-            tracing_destination: None,
-            tracing_level: None,
             plugins: Vec::new(),
             panels: Vec::new(),
         }
@@ -282,16 +273,6 @@ impl DriverSessionBuilder {
     /// lookup regardless of [`Self::environment_source`].
     pub fn with_event_destination(mut self, dest: LogDestination) -> Self {
         self.event_destination = Some(dest);
-        self
-    }
-
-    pub fn with_tracing_destination(mut self, dest: LogDestination) -> Self {
-        self.tracing_destination = Some(dest);
-        self
-    }
-
-    pub fn with_tracing(mut self, level: Level) -> Self {
-        self.tracing_level = Some(level);
         self
     }
 
@@ -332,18 +313,6 @@ impl DriverSessionBuilder {
         Ok(LogDestination::Capture)
     }
 
-    fn resolve_tracing_destination(&self) -> Result<LogDestination, ConfigError> {
-        if let Some(d) = &self.tracing_destination {
-            return Ok(d.clone());
-        }
-        if matches!(self.environment_source, EnvironmentSource::Enabled) {
-            if let Some(d) = LogDestination::from_env("HARNESS_DRIVER_LOG")? {
-                return Ok(d);
-            }
-        }
-        Ok(LogDestination::Capture)
-    }
-
     /// Build the session. Panics on configuration error; prefer
     /// [`Self::try_build`] for typed error handling. The signature
     /// follows the [`harness_core::HarnessBuilder::build`] convention:
@@ -365,7 +334,6 @@ impl DriverSessionBuilder {
     pub fn try_build(self) -> Result<BuiltSession, ConfigError> {
         self.validate()?;
         let event_dest = self.resolve_event_destination()?;
-        let tracing_dest = self.resolve_tracing_destination()?;
 
         let sink_errors = SinkErrorSink::new();
         // Keep the EventLog observer alive so destination writing
@@ -414,15 +382,6 @@ impl DriverSessionBuilder {
             Arc::new(Mutex::new(HashSet::new()));
         let consumer = spawn_consumer(rx, stream.clone(), finished_agents.clone());
 
-        let tracing_capture = match self.tracing_level {
-            Some(level) => {
-                let capture = TracingCapture::install(level, tracing_dest)
-                    .map_err(|e| ConfigError::HarnessBuild(e.to_string()))?;
-                Some(capture)
-            }
-            None => None,
-        };
-
         // Phase 6: shared shutdown flag. Set true when
         // `BuiltSession::shutdown` runs. Each typed view holds a
         // clone of the Arc so `send` can read it without
@@ -447,7 +406,6 @@ impl DriverSessionBuilder {
                     #[allow(dead_code)]
                     event_log,
                     sink_errors,
-                    tracing_capture,
                     consumer: Some(consumer),
                     stream,
                     finished_agents,
@@ -473,7 +431,6 @@ impl DriverSessionBuilder {
                     #[allow(dead_code)]
                     event_log,
                     sink_errors,
-                    tracing_capture,
                     consumer: Some(consumer),
                     stream,
                     tui,
@@ -650,14 +607,6 @@ impl BuiltSession {
         match self {
             Self::HarnessOnly(s) => s.drain_sink_errors(),
             Self::WithTui(s) => s.drain_sink_errors(),
-        }
-    }
-
-    /// Snapshot of captured tracing records.
-    pub fn tracing_logs(&self) -> Vec<LogRecord> {
-        match self {
-            Self::HarnessOnly(s) => s.tracing_logs(),
-            Self::WithTui(s) => s.tracing_logs(),
         }
     }
 
@@ -856,7 +805,6 @@ pub struct HarnessSession {
     #[allow(dead_code)]
     event_log: Arc<EventLog>,
     sink_errors: SinkErrorSink,
-    tracing_capture: Option<TracingCapture>,
     consumer: Option<JoinHandle<()>>,
     stream: EventStream,
     /// IDs the consumer task has observed an `AgentFinished` event
@@ -894,10 +842,6 @@ impl HarnessSession {
 
     pub fn drain_sink_errors(&self) -> Vec<SinkError> {
         self.sink_errors.drain()
-    }
-
-    pub fn tracing_logs(&self) -> Vec<LogRecord> {
-        self.tracing_capture.as_ref().map(|c| c.records()).unwrap_or_default()
     }
 
     pub async fn wait_for_finished(
@@ -1086,7 +1030,6 @@ pub struct TuiSession {
     #[allow(dead_code)]
     event_log: Arc<EventLog>,
     sink_errors: SinkErrorSink,
-    tracing_capture: Option<TracingCapture>,
     consumer: Option<JoinHandle<()>>,
     stream: EventStream,
     tui: DriverTui,
@@ -1120,10 +1063,6 @@ impl TuiSession {
 
     pub fn drain_sink_errors(&self) -> Vec<SinkError> {
         self.sink_errors.drain()
-    }
-
-    pub fn tracing_logs(&self) -> Vec<LogRecord> {
-        self.tracing_capture.as_ref().map(|c| c.records()).unwrap_or_default()
     }
 
     pub async fn wait_for_finished(
