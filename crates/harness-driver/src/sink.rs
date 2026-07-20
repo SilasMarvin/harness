@@ -3,8 +3,7 @@
 //! Each destination has two effects on the in-memory capture:
 //!
 //! - [`LogDestination::Capture`] keeps the stream in memory and writes nothing.
-//! - [`LogDestination::Discard`] drops the stream entirely (the deque is not appended to;
-//!   `session.events()` / `session.tracing_logs()` return `[]`).
+//! - [`LogDestination::Discard`] drops the stream entirely (the deque is not appended to).
 //! - [`LogDestination::Stdout`] / [`Stderr`] / [`File`] keep the in-memory copy and additionally
 //!   write a one-line summary to the chosen sink.
 //!

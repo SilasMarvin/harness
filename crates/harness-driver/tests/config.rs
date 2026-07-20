@@ -199,6 +199,7 @@ fn file_scheme_is_case_insensitive_but_path_is_not() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[allow(deprecated)]
 async fn retention_policy_bounded_then_unbounded_construction() {
     // The session builder's `event_retention` accepts Bounded / Unbounded.
     // The values feed through to the session's `EventStream::new(cap)`

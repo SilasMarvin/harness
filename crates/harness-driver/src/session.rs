@@ -97,6 +97,10 @@ pub enum EventMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetentionPolicy {
     Bounded(usize),
+    #[deprecated(
+        since = "0.0.0",
+        note = "Unbounded retention is unbounded-memory; prefer RetentionPolicy::Bounded(cap) with an explicit capacity."
+    )]
     Unbounded,
 }
 
@@ -369,6 +373,7 @@ impl DriverSessionBuilder {
         let rx = harness.subscribe();
         let stream = match self.retention {
             RetentionPolicy::Bounded(cap) => EventStream::new(cap),
+            #[allow(deprecated)]
             RetentionPolicy::Unbounded => EventStream::unbounded(),
         };
         // The finished-agent set powers `request_cancel`'s
