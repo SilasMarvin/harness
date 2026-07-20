@@ -166,16 +166,14 @@ async fn send_on_finished_agent_yields_unknown_agent_without_address_send() {
     );
 }
 
-/// Phase 5: TUI-mode awaited `send` returns
-/// [`DeliveryOutcome::Bridged`] after the synchronous bridge enqueue.
-///
-/// **Note (per `build-status.md` Phase 5 fallback decision):** this
-/// pins the typed `Bridged` outcome. Phase 5 does NOT upgrade
-/// `frontend-tui::HarnessBridge::send` to await the mailbox directly;
-/// a future phase may do so, at which point TUI-mode `send` returns
-/// [`DeliveryOutcome::Accepted`] instead.
+/// Round 2 fix #2: TUI-mode awaited `send` returns
+/// [`DeliveryOutcome::Accepted`] because `frontend-tui::HarnessBridge::send`
+/// has been upgraded to await the mailbox directly. The previous
+/// Phase 5 fallback that returned [`DeliveryOutcome::Bridged`] is
+/// removed; both modes now satisfy the locked mailbox-acceptance
+/// contract.
 #[tokio::test(flavor = "multi_thread")]
-async fn tui_mode_send_returns_bridged_outcome() {
+async fn tui_mode_send_returns_accepted() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("ok")]);
     let built = DriverSession::builder(Harness::builder())
         .mode(EventMode::WithTui { width: 40, height: 5 })
@@ -195,8 +193,8 @@ async fn tui_mode_send_returns_bridged_outcome() {
         .expect("send must not surface ActionError");
     assert_eq!(
         outcome,
-        DeliveryOutcome::Bridged,
-        "TUI-mode send must return DeliveryOutcome::Bridged (Phase 5 fallback)",
+        DeliveryOutcome::Accepted,
+        "TUI-mode send must return DeliveryOutcome::Accepted (Round 2 fix #2 bridge upgrade)",
     );
 
     // TUI mode shares the `UnknownAgent` outcome for unknown ids
@@ -298,8 +296,8 @@ async fn built_session_send_and_request_cancel_share_typed_shape() {
         .expect("send must not surface ActionError");
     assert_eq!(
         outcome,
-        DeliveryOutcome::Bridged,
-        "BuiltSession::send on a TUI session must return DeliveryOutcome::Bridged",
+        DeliveryOutcome::Accepted,
+        "BuiltSession::send on a TUI session must return DeliveryOutcome::Accepted (Round 2 fix #2)",
     );
 
     let cancel = built.request_cancel(root_id);

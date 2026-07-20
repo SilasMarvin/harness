@@ -15,7 +15,7 @@
 //! [`DriverSessionBuilder`] for the configuration surface.
 //!
 //! One env var is honoured when
-//! [`EnvironmentSource::Enabled`](session::EnvironmentSource::Enabled)
+//! [`EnvironmentSource::Enabled`]
 //! is in effect: `HARNESS_DRIVER_EVENTS`.
 //! The default is `Disabled` (env vars are ignored). When env lookup
 //! is enabled, an env value that is set but unrecognised is surfaced

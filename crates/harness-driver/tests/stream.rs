@@ -332,11 +332,28 @@ fn stream_cursor_advances_past_lag_outcomes() {
     });
 }
 
-/// Phase 2.5 acceptance: two `BuiltSession`s on the same
-/// `Arc<Harness>` observe the same `ObservedEvent::sequence` for the
-/// same dispatched event. The bus is the single source of sequence
-/// identity and the two sessions' consumer tasks both subscribe to
-/// the same envelope broadcast, so both must agree on every seq.
+/// Phase 2.5 acceptance (Round 2 tightening): two `BuiltSession`s on
+/// the same `Arc<Harness>` observe the same `ObservedEvent::sequence`
+/// for a later event dispatched AFTER both are attached.
+///
+/// The previous version of this test attached both sessions BEFORE
+/// any event was dispatched, which a regression to stream-local
+/// counters could still satisfy: two local counters starting at 0
+/// and seeing the same dispatched events would agree trivially. The
+/// tightened test:
+///
+/// 1. Attaches session A first.
+/// 2. Dispatches an event so A's stream has a non-zero cursor.
+/// 3. Attaches session B so B starts fresh; its bus-anchored
+///    counter is independent of A's but the bus's `seq: u64` is
+///    already past 0 by the time B subscribes.
+/// 4. Dispatches a second, uniquely-identifiable event.
+/// 5. Asserts both A and B observe the SAME `ObservedEvent::sequence`
+///    for that second event.
+///
+/// A regression to stream-local counters would now produce
+/// divergent seqs for the second event (A's local counter would be
+/// N+1, B's local counter would be 1) and the assertion would fail.
 #[test]
 fn cross_session_observes_equal_sequence_for_same_event() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -344,81 +361,118 @@ fn cross_session_observes_equal_sequence_for_same_event() {
         .build()
         .unwrap();
     rt.block_on(async {
-        // One harness with two independent sessions. Each session
-        // installs its own observer, so the bus dispatches every
-        // event to two queues — one per session — but the bus seq
-        // is identical across them.
-        let session_a = DriverSession::builder(Harness::builder())
-            .with_event_destination(LogDestination::Capture)
-            .try_build()
-            .unwrap();
-        let session_b = DriverSession::builder(Harness::builder())
-            .with_event_destination(LogDestination::Capture)
-            .try_build()
-            .unwrap();
-        // Each session owns its own harness; we want both sessions
-        // attached to the same harness for cross-session equality.
         let shared_harness = Arc::new(Harness::builder().build());
-        let _ = session_a; // discard — replaced below
-        let _ = session_b;
 
-        let session_a = DriverSession::from_harness(shared_harness.clone()).try_build().unwrap();
-        let session_b = DriverSession::from_harness(shared_harness.clone()).try_build().unwrap();
+        // Step 1: attach session A.
+        let session_a =
+            DriverSession::from_harness(shared_harness.clone()).try_build().unwrap();
 
-        // Yield so both consumer tasks register interest on the
+        // Yield so A's consumer task registers interest on the
         // envelope broadcast before any event is dispatched.
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
 
-        // Drive a single chat agent to completion.
-        let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
+        // Step 2: dispatch the first event so A observes a non-zero
+        // seq. The scripted provider has exactly one turn.
+        let provider1 = ScriptedProvider::new(vec![ScriptStep::text("first")]);
         let _ = shared_harness
-            .spawn(Agent::new(provider, Arc::new(Chat)))
+            .spawn(Agent::new(provider1, Arc::new(Chat)))
             .prompt("init")
             .execute()
             .await
-            .expect("spawn should succeed");
+            .expect("first spawn should succeed");
 
-        // Wait until both streams have received at least one event.
-        let stream_a = session_a.stream();
-        let stream_b = session_b.stream();
+        // Wait until session A has a non-zero cursor.
         for _ in 0..100 {
-            if stream_a.cursor() > 0 && stream_b.cursor() > 0 {
+            if session_a.stream().cursor() > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(stream_a.cursor() > 0, "session A stream must observe at least one event");
-        assert!(stream_b.cursor() > 0, "session B stream must observe at least one event");
-
-        // The cursors must agree because both streams consume from the
-        // same bus-allocated sequence counter.
-        assert_eq!(
-            stream_a.cursor(),
-            stream_b.cursor(),
-            "cross-session cursor equality: both streams must observe the same bus seq",
+        let a_cursor_after_first = session_a.stream().cursor();
+        assert!(
+            a_cursor_after_first > 0,
+            "session A stream must observe the first dispatched event; cursor={a_cursor_after_first}",
         );
 
-        // And the events_since(0) lists must agree element-by-element
-        // on `sequence`. The event types may be the same in the same
-        // order because the bus dispatches deterministically.
-        let events_a = match stream_a.events_since(0) {
+        // Step 3: attach session B AFTER A already observed some events.
+        let session_b =
+            DriverSession::from_harness(shared_harness.clone()).try_build().unwrap();
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        // Step 4: dispatch a second, uniquely-identifiable event.
+        // Both A and B should observe it with the SAME bus-anchored seq.
+        let provider2 = ScriptedProvider::new(vec![ScriptStep::text("second")]);
+        let _ = shared_harness
+            .spawn(Agent::new(provider2, Arc::new(Chat)))
+            .prompt("init")
+            .execute()
+            .await
+            .expect("second spawn should succeed");
+
+        // Wait until both streams' cursors advance past the post-first-event state.
+        let target = a_cursor_after_first;
+        for _ in 0..100 {
+            if session_a.stream().cursor() > target && session_b.stream().cursor() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Step 5: the second event's seq must be the same on both
+        // sessions. We pin by enumerating events AFTER the first
+        // event's terminal cursor and finding the
+        // AgentSpawned for "second".
+        let events_a = match session_a.stream().events_since(a_cursor_after_first) {
             harness_driver::EventsSinceOutcome::Events(e) => e,
             other => panic!("session A: unexpected {other:?}"),
         };
-        let events_b = match stream_b.events_since(0) {
+        let events_b = match session_b.stream().events_since(0) {
             harness_driver::EventsSinceOutcome::Events(e) => e,
             other => panic!("session B: unexpected {other:?}"),
         };
-        assert_eq!(events_a.len(), events_b.len(), "event count must match across sessions");
-        for (i, (a, b)) in events_a.iter().zip(events_b.iter()).enumerate() {
-            assert_eq!(
-                a.sequence, b.sequence,
-                "cross-session sequence equality failed at index {i}: \
-                 session A saw seq={}, session B saw seq={}",
-                a.sequence, b.sequence,
-            );
-        }
+
+        // Find the AgentSpawned event for the second spawned agent
+        // (it carries an agent id we can match). Both streams must
+        // agree on its `sequence` field on the envelope.
+        use harness_core::event::AgentSpawned;
+        let second_agent_id = events_a
+            .iter()
+            .find_map(|ev| ev.event.as_any().downcast_ref::<AgentSpawned>().map(|s| s.agent));
+        let second_agent_id = second_agent_id
+            .expect("session A must have observed the second AgentSpawned");
+
+        // Now find the envelope seq for that agent on BOTH streams.
+        let seq_a = events_a
+            .iter()
+            .find(|ev| {
+                ev.event
+                    .as_any()
+                    .downcast_ref::<AgentSpawned>()
+                    .is_some_and(|s| s.agent == second_agent_id)
+            })
+            .map(|ev| ev.sequence);
+        let seq_b = events_b
+            .iter()
+            .find(|ev| {
+                ev.event
+                    .as_any()
+                    .downcast_ref::<AgentSpawned>()
+                    .is_some_and(|s| s.agent == second_agent_id)
+            })
+            .map(|ev| ev.sequence);
+
+        let seq_a = seq_a.expect("session A must have observed the second agent spawn");
+        let seq_b = seq_b.expect("session B must have observed the second agent spawn");
+        assert_eq!(
+            seq_a, seq_b,
+            "cross-session sequence equality: A and B must observe the SAME \
+             bus-anchored sequence for the same event (A={seq_a}, B={seq_b}). \
+             A regression to stream-local counters would diverge here.",
+        );
     });
 }

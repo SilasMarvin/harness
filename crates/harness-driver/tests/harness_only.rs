@@ -513,4 +513,3 @@ async fn no_process_global_tracing_subscriber_installed_by_default() {
         .expect("second session build must succeed without env interference");
     drop(session_two);
 }
-

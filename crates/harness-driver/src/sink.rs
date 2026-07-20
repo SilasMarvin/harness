@@ -4,7 +4,7 @@
 //!
 //! - [`LogDestination::Capture`] keeps the stream in memory and writes nothing.
 //! - [`LogDestination::Discard`] drops the stream entirely (the deque is not appended to).
-//! - [`LogDestination::Stdout`] / [`Stderr`] / [`File`] keep the in-memory copy and additionally
+//! - `LogDestination::Stdout` / `LogDestination::Stderr` / [`LogDestination::File`] keep the in-memory copy and additionally
 //!   write a one-line summary to the chosen sink.
 //!
 //! Env-var precedence is documented at the builder level; see
@@ -153,7 +153,7 @@ impl LogDestination {
     /// `Discard`). Returns `Err(io::Error)` when the write failed;
     /// the caller is responsible for surfacing the failure
     /// structurally (the session appends it to its
-    /// [`crate::session::DriverSession::sink_errors`] buffer and
+    /// [`SinkErrorSink`] buffer and
     /// logs a `tracing::warn!` for backwards compatibility).
     pub fn write_line(&self, line: &str) -> io::Result<()> {
         match self {

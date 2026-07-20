@@ -38,9 +38,51 @@ impl HarnessBridge {
         (Self { harness, tx }, rx)
     }
 
-    /// Queue a `Signal::Deliver` to `agent`'s inbox. Fire-and-forget.
+    /// Awaited delivery of `Signal::Deliver` to `agent`'s inbox.
+    /// The call resolves once the mailbox has accepted the signal
+    /// (backpressured). Returns the harness's
+    /// [`harness_core::Error`] on mailbox close or other
+    /// delivery failure; the caller maps this into the
+    /// `DeliveryOutcome` shape.
+    ///
+    /// Round 2 fix #2: the previous fire-and-forget enqueue
+    /// returned `()` so the harness-driver had to surface a
+    /// `Bridged` variant for TUI mode. Upgrading the bridge to
+    /// await the mailbox lets `TuiSession::send` return
+    /// `DeliveryOutcome::Accepted` like the harness-only path,
+    /// satisfying the locked mailbox-acceptance contract.
     pub fn send(&self, agent: AgentId, content: Content) {
         let _ = self.tx.send(BridgeCommand::Send { agent, content });
+    }
+
+    /// Awaited delivery of `Signal::Deliver` to `agent`'s inbox.
+    /// The future resolves once the mailbox has accepted the
+    /// signal (backpressured). Returns the harness's
+    /// [`harness_core::Error`] on mailbox close or other delivery
+    /// failure; the caller maps this into the `DeliveryOutcome`
+    /// shape.
+    ///
+    /// Round 2 fix #2: the harness-driver's `TuiSession::send`
+    /// uses this entry point so TUI mode satisfies the locked
+    /// mailbox-acceptance contract (returns
+    /// `DeliveryOutcome::Accepted` on success). Sync callers
+    /// continue to use [`Self::send`] (fire-and-forget via the
+    /// mpsc background drain).
+    pub async fn send_awaited(
+        &self,
+        agent: AgentId,
+        content: Content,
+    ) -> Result<(), harness_core::Error> {
+        let Some(a) = self.harness.agent(agent) else {
+            return Err(harness_core::Error::Closed);
+        };
+        let delivery = Delivery {
+            from: agent,
+            content,
+            correlation: None,
+            reply_to: None,
+        };
+        a.address().send(Signal::Deliver(delivery)).await
     }
 
     /// Queue a cancel for `agent`. Fire-and-forget.

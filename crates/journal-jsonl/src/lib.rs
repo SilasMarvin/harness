@@ -94,16 +94,35 @@ impl Journal for JsonlJournal {
     }
 
     fn max_seq(&self) -> Result<Option<u64>, Error> {
-        // The read must not block concurrent appends. `try_lock` lets
-        // the read either grab the lock quickly (when no append is in
-        // flight) or return `Err` without waiting (when an append is
-        // mid-flight). On contention we return `Ok(None)` so the
-        // caller falls back to a fresh `seq: 0` rather than blocking
-        // or panicking. The next restart after the writer settles
-        // will read the persisted value.
-        match self.write_lock.try_lock() {
-            Ok(_guard) => scan_max_seq_sync(&self.path),
-            Err(_) => Ok(None),
+        // Rehydration read is one-shot startup work, so a blocking
+        // lock is acceptable here. We never map lock contention to
+        // `Ok(None)` ("empty journal") because that would silently
+        // reset the bus's sequence counter to `0` and re-allocate
+        // sequence numbers that the on-disk journal already
+        // distributed — exactly the duplicate-seq defect this method
+        // exists to prevent.
+        //
+        // We use `spawn_blocking` when called inside a tokio runtime
+        // so the read runs on a blocking-safe thread; the
+        // `tokio::sync::Mutex::blocking_lock` would otherwise panic
+        // with "Cannot block the current thread from within a
+        // runtime" under the multi-thread test flavor.
+        let path = self.path.clone();
+        let lock = self.write_lock.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let join = handle.spawn_blocking(move || {
+                    let _guard = lock.blocking_lock();
+                    scan_max_seq_sync(&path)
+                });
+                futures::executor::block_on(join).unwrap_or_else(|e| {
+                    Err(Error::Io(std::io::Error::other(format!("join error: {e}"))))
+                })
+            }
+            Err(_) => {
+                let _guard = self.write_lock.blocking_lock();
+                scan_max_seq_sync(&self.path)
+            }
         }
     }
 }
@@ -112,6 +131,11 @@ impl Journal for JsonlJournal {
 /// [`TAIL_SCAN_BYTES`] bytes of the file looking for records; falls
 /// back to a full scan when the tail is empty or when no parseable
 /// record is found in the tail.
+///
+/// The tail read discards any bytes preceding the first `\n` so a
+/// partial first line is never fed to [`scan_lines_for_max_seq`]
+/// (which would otherwise misparse the leftover fragment and
+/// surface a confusing decode error).
 fn scan_max_seq_sync(path: &std::path::Path) -> Result<Option<u64>, Error> {
     let mut file = match File::open(path) {
         Ok(f) => f,
@@ -131,8 +155,22 @@ fn scan_max_seq_sync(path: &std::path::Path) -> Result<Option<u64>, Error> {
     file.seek(SeekFrom::Start(tail_offset))?;
     file.read_exact(&mut tail_buf)?;
 
-    if let Some(seq) = scan_lines_for_max_seq(&tail_buf)? {
-        return Ok(Some(seq));
+    // Drop any leading bytes that precede the first newline: the
+    // tail window may have started mid-line, and feeding a partial
+    // first line to the JSON parser would surface a confusing
+    // "expected ident" error before the full-scan fallback could
+    // rescue the call. If the tail contains no newline at all the
+    // window holds a single partial line; skip the tail pass and
+    // rely on the full-scan fallback.
+    let aligned_tail = match tail_buf.iter().position(|&b| b == b'\n') {
+        Some(idx) => &tail_buf[idx + 1..],
+        None => &[][..],
+    };
+
+    if !aligned_tail.is_empty() {
+        if let Some(seq) = scan_lines_for_max_seq(aligned_tail)? {
+            return Ok(Some(seq));
+        }
     }
 
     // Full-scan fallback: read every line from byte 0. If the tail did

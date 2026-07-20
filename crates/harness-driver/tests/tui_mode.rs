@@ -29,6 +29,7 @@ use frontend_tui::PanelContext;
 use frontend_tui::Placement;
 use harness_core::Agent;
 use harness_core::Block;
+use harness_core::Chat;
 use harness_core::Harness;
 use harness_core::Interactive;
 use harness_core::Text;
@@ -37,6 +38,7 @@ use harness_core::mailbox::Signal;
 use harness_driver::BuiltSession;
 use harness_driver::DriverSession;
 use harness_driver::EventMode;
+use harness_driver::LogDestination;
 use harness_driver::TuiSession;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -303,8 +305,8 @@ async fn tui_mode_send_returns_bridged() {
         .expect("send must not surface ActionError");
     assert_eq!(
         outcome,
-        harness_driver::DeliveryOutcome::Bridged,
-        "TUI-mode send must return DeliveryOutcome::Bridged (Phase 5 fallback decision)",
+        harness_driver::DeliveryOutcome::Accepted,
+        "TUI-mode send must return DeliveryOutcome::Accepted (Round 2 fix #2 bridge upgrade)",
     );
 
     // Drive the TUI a few steps so the bridge's drain delivers the
@@ -380,4 +382,53 @@ async fn tui_mode_request_cancel_unknown_then_requested() {
     address.send(harness_core::mailbox::Signal::Interrupt).await.ok();
     let _ = tui.wait_for_finished(root_id, Duration::from_secs(2)).await;
     drop(handle);
+}
+
+/// Round 2 fix #5: deterministic TUI lag test. Forces the TUI
+/// receiver to overflow before `step()` is called, then asserts
+/// `step()` surfaces the lag via `take_tui_lag_observation()`.
+///
+/// The test creates a TUI session, overflows the harness broadcast
+/// channel by dispatching many events directly to the bus BEFORE
+/// the TUI receiver is polled, then calls `step()` and verifies
+/// the lag was surfaced as a typed `Lagged { from, to }` range.
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_step_surfaces_lag_on_broadcast_overflow() {
+    let mut tui = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 80, height: 24 })
+        .with_event_destination(LogDestination::Capture)
+        .try_build()
+        .unwrap()
+        .into_tui()
+        .unwrap();
+    let harness_arc = tui.harness().clone();
+
+    // Directly flood the bus by spawning many chat agents. Each
+    // chat agent dispatches ~5 events; 300 agents dispatch ~1500
+    // events, exceeding the broadcast capacity (1024). The TUI
+    // receiver is polled only by step(), so it lags.
+    for _ in 0..300 {
+        let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
+        let _ = harness_arc
+            .spawn(Agent::new(provider, Arc::new(Chat)))
+            .prompt("init")
+            .execute()
+            .await;
+    }
+
+    // Give the bus time to dispatch all events; the TUI receiver
+    // has not been polled by step() yet.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Call step() to drain the TUI receiver. This should observe a
+    // Lagged error and surface it via `take_tui_lag_observation`.
+    let _ = tui.step();
+
+    let lag = tui
+        .take_tui_lag_observation()
+        .expect("TUI receiver should have observed a lag after broadcast overflow");
+    let (from, to) = lag;
+    assert!(from <= to, "Lagged.from ({from}) must be <= Lagged.to ({to})");
+    assert!(to > 0, "Lagged.to ({to}) must be > 0; the bus started dispatching at seq 0");
+    drop(tui);
 }

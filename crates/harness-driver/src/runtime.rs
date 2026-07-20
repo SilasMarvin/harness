@@ -2,19 +2,18 @@
 //!
 //! Holds the `frontend_tui::Runtime`, an offscreen `ratatui::Terminal`
 //! over a `TestBackend`, and a `Harness` event receiver so the
-//! [`TuiSession::step`] loop can pump harness broadcasts into the
+//! typed-view `step` loop can pump harness broadcasts into the
 //! runtime's `pending_harness` queue. The `TestBackend` is the
 //! standard ratatui offscreen renderer; the `Buffer::content`
-//! snapshot serializes to the `String` returned by
-//! [`TuiSession::render`].
+//! snapshot serializes to the `String` returned by the typed-view
+//! `render` method.
 //!
 //! Phase 4.5 moves the public TUI-loop entry points (`step`,
 //! `step_until_idle`, `inject_*`, `render`, `open_panel`, `set_step_cap`,
-//! `step_cap`, `inject_harness`) from [`DriverTui`] onto the typed
-//! view [`crate::session::TuiSession`]. [`DriverTui`] is now an
-//! internal struct owned by [`crate::session::TuiSession`]; callers
-//! reach the TUI surface through the typed view returned by
-//! [`crate::session::BuiltSession::into_tui`].
+//! `step_cap`, `inject_harness`) from `DriverTui` onto the typed
+//! view in `session.rs`. `DriverTui` is now an internal struct owned
+//! by the typed view; callers reach the TUI surface through the
+//! typed view returned by `BuiltSession::into_tui`.
 
 use std::sync::Arc;
 
@@ -24,7 +23,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::broadcast::Receiver;
 
-/// Default cap for [`crate::session::TuiSession::step_until_idle`].
+/// Default cap for the typed-view `step_until_idle` method.
 /// The cap protects the driver from never-quiescing runtimes (e.g. a
 /// panel that re-injects every event it receives). Tests that
 /// exercise the `CapExceeded` branch tighten the cap via
@@ -45,8 +44,7 @@ pub enum StepOutcome {
 
 /// Typed error variant for stepping operations.
 ///
-/// Both [`crate::session::TuiSession::step`] and
-/// [`crate::session::TuiSession::step_until_idle`] return
+/// Both the typed-view `step` and `step_until_idle` methods return
 /// `Result<StepOutcome, StepError>` so callers program against a
 /// single shape across both stepping methods.
 #[derive(Debug)]
@@ -108,7 +106,7 @@ impl From<std::io::Error> for StepError {
 
 /// The `Terminal<B>::draw` call on a `TestBackend`-backed terminal
 /// returns `Result<CompletedFrame, Infallible>`. The `?` operator in
-/// [`crate::session::TuiSession::step`] needs a `From<Infallible>`
+/// The typed-view `step` method needs a `From<Infallible>`
 /// impl to bridge that into `StepError`. The impl is unreachable at
 /// runtime because `Infallible` has no inhabitants; it exists purely
 /// to make the type system happy and is documented accordingly. A
@@ -131,12 +129,24 @@ pub struct DriverTui {
     pub runtime: Runtime,
     pub terminal: Terminal<TestBackend>,
     pub harness_rx: Receiver<Arc<ObservedEvent>>,
-    /// Cap used by [`crate::session::TuiSession::step_until_idle`] to
+    /// Cap used by the typed-view `step_until_idle` method to
     /// detect non-quiescing runtimes. Defaults to
-    /// [`STEP_UNTIL_IDLE_CAP`]; overridable via
-    /// [`crate::session::TuiSession::set_step_cap`] for tests that
-    /// need a tight cap.
+    /// [`STEP_UNTIL_IDLE_CAP`]; overridable via the typed-view
+    /// `set_step_cap` method for tests that need a tight cap.
     pub step_cap: usize,
+    /// Round 2 fix #5: anchor for the TUI receiver's lag range.
+    /// `None` until the first envelope is successfully received;
+    /// the first `Lagged(n)` observation reports range `[1, n]`
+    /// rather than the previous incorrect `[1, n]` after a 0
+    /// sentinel would have shifted it.
+    pub tui_rx_last_seq: Option<u64>,
+    /// Round 2 fix #5: the most recent `Lagged { from, to }`
+    /// observation the TUI receiver surfaced during a typed-view
+    /// `step()` call. The next `step()` clears and re-records.
+    /// External callers can read this via the typed-view
+    /// `take_tui_lag_observation` method to observe TUI-side gaps the
+    /// canonical session stream did not see.
+    pub tui_lagged_observation: Option<(u64, u64)>,
 }
 
 impl DriverTui {
@@ -145,6 +155,13 @@ impl DriverTui {
         terminal: Terminal<TestBackend>,
         harness_rx: Receiver<Arc<ObservedEvent>>,
     ) -> Self {
-        Self { runtime, terminal, harness_rx, step_cap: STEP_UNTIL_IDLE_CAP }
+        Self {
+            runtime,
+            terminal,
+            harness_rx,
+            step_cap: STEP_UNTIL_IDLE_CAP,
+            tui_rx_last_seq: None,
+            tui_lagged_observation: None,
+        }
     }
 }

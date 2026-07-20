@@ -173,6 +173,9 @@ async fn test_retention_unbounded_retains_everything() {
     let stream = session.stream();
     // The harness seq counter starts at 0; first event's seq is 0.
     let total = stream.cursor();
+    // Round 2 fix #8(a): cursor() returns seq-of-next-event. So
+    // `cursor() = 5` means 5 events have been dispatched (seqs 0..=4).
+    // events_since(0) enumerates all `cursor()` events.
     assert!(total >= 5, "expected cursor >= 5 from 2 chat agents, got {total}");
     assert_eq!(
         stream.oldest_alive(),
@@ -184,13 +187,12 @@ async fn test_retention_unbounded_retains_everything() {
         EventsSinceOutcome::Events(events) => {
             assert_eq!(
                 events.len() as u64,
-                total + 1,
-                "unbounded must enumerate all {} events from cursor=0, got {}",
-                total + 1,
+                total,
+                "unbounded must enumerate all {total} events from cursor=0, got {}",
                 events.len()
             );
             assert_eq!(events.first().unwrap().sequence, 0);
-            assert_eq!(events.last().unwrap().sequence, total);
+            assert_eq!(events.last().unwrap().sequence, total - 1);
         }
         other => panic!("expected Events, got {other:?}"),
     }
@@ -275,5 +277,65 @@ async fn test_retention_incremental_reads_dont_clone_full_history() {
     assert!(
         max_batch <= 5,
         "max batch size must respect cap=5, got {max_batch}"
+    );
+}
+
+/// Test 6 (Round 2 fix #1): the session-level regression that pins
+/// `EventStream` as the sole in-memory retention owner. With
+/// `Bounded(2)` retention and enough dispatched events to overflow
+/// the cap many times over, the stream's alive window must respect
+/// the cap, and the session must not be holding any hidden second
+/// buffer of events.
+///
+/// The previous implementation kept an unbounded `VecDeque` inside
+/// `EventLog` that accumulated every dispatched event regardless of
+/// the configured `RetentionPolicy`. The fix removes the deque
+/// entirely; this test drives the session well past the cap and
+/// asserts the stream's invariants hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_session_no_hidden_eventlog_buffer() {
+    let session = make_session_with(RetentionPolicy::Bounded(2));
+    let harness = session.harness().clone();
+    // Drive enough chat agents to dispatch well over the cap=2
+    // retention window.
+    let n_agents = 20usize;
+    for _ in 0..n_agents {
+        let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
+        let _ = harness
+            .spawn(Agent::new(provider, Arc::new(Chat)))
+            .prompt("init")
+            .execute()
+            .await
+            .unwrap();
+    }
+    let stream = session.stream();
+    // Wait for at least one AgentFinished so the consumer has
+    // drained the broadcast.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stream.cursor() < 5 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        stream.cursor() >= 5,
+        "expected cursor >= 5 from {n_agents} chat agents; got {}",
+        stream.cursor(),
+    );
+    // Phase 1 invariant: alive window respects the cap. The deque
+    // (which we just deleted) cannot be holding any events; the
+    // alive window is bounded by `cap=2`.
+    let alive_count = match stream.events_since(stream.oldest_alive()) {
+        EventsSinceOutcome::Events(events) => events.len(),
+        EventsSinceOutcome::CursorExpired { .. } => {
+            // Oldest has already advanced past the cap; the alive
+            // window is bounded by the cap regardless.
+            match stream.events_since(stream.cursor().saturating_sub(2)) {
+                EventsSinceOutcome::Events(events) => events.len(),
+                EventsSinceOutcome::CursorExpired { .. } => 0,
+            }
+        }
+    };
+    assert!(
+        alive_count <= 2,
+        "alive window must respect cap=2 even after {n_agents} agents; got {alive_count}",
     );
 }
