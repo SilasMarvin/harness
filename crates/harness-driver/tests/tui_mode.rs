@@ -39,6 +39,7 @@ use harness_driver::BuiltSession;
 use harness_driver::DriverSession;
 use harness_driver::EventMode;
 use harness_driver::LogDestination;
+use harness_driver::StepOutcome;
 use harness_driver::TuiSession;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -368,6 +369,38 @@ async fn tui_mode_request_cancel_unknown_then_requested() {
     address.send(harness_core::mailbox::Signal::Interrupt).await.ok();
     let _ = tui.wait_for_finished(root_id, Duration::from_secs(2)).await;
     drop(handle);
+}
+
+/// `TuiSession::quit_handle` exposes the underlying `frontend_tui`
+/// runtime's cancellation token so a customer driving the TUI
+/// through the driver can programmatically quit it. Calling
+/// `quit()` on the handle is idempotent; the next `step()` returns
+/// [`StepOutcome::Quit`] promptly.
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_quit_handle_stops_step_loop() {
+    let built = DriverSession::builder(Harness::builder())
+        .mode(EventMode::WithTui { width: 40, height: 5 })
+        .try_build()
+        .unwrap();
+    let mut tui: TuiSession =
+        built.into_tui().expect("WithTui session must project onto TuiSession");
+
+    let handle = tui.quit_handle();
+    assert!(!handle.is_quit_requested(), "fresh quit handle must not be signalled",);
+    handle.quit();
+    assert!(handle.is_quit_requested(), "quit handle must be signalled after quit()",);
+
+    let outcome = tui.step().expect("step on offscreen test backend must not Io-fail");
+    assert_eq!(outcome, StepOutcome::Quit, "step() must observe the cancellation and return Quit",);
+
+    // Cloning the handle is independent: each clone sees the same
+    // signalled state, but neither holds a mutable reference. The
+    // contract is symmetric with [`frontend_tui::Tui::quit_handle`].
+    let handle_cloned = tui.quit_handle();
+    assert!(
+        handle_cloned.is_quit_requested(),
+        "a second handle obtained after quit() must also observe the signal",
+    );
 }
 
 /// Round 2 fix #5 + Round 3 fix #2: deterministic TUI lag test.

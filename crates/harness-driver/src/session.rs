@@ -2543,6 +2543,22 @@ impl TuiSession {
         self.tui.step_cap
     }
 
+    /// Return a cloneable handle that can stop the TUI event loop
+    /// from outside the session.
+    ///
+    /// Mirrors [`frontend_tui::Tui::quit_handle`]: the returned
+    /// [`frontend_tui::QuitHandle`] can be passed to another task or
+    /// stored for later shutdown. Calling its
+    /// [`frontend_tui::QuitHandle::quit`] is idempotent; the next
+    /// [`Self::step`] observes the cancellation and returns
+    /// [`StepOutcome::Quit`].
+    ///
+    /// **Sync**, **borrows `&self`**. Returns
+    /// [`frontend_tui::QuitHandle`].
+    pub fn quit_handle(&self) -> QuitHandle {
+        self.tui.runtime.quit_handle()
+    }
+
     /// Take the most recent TUI receiver `Lagged { from, to }`
     /// observation surfaced by [`Self::step`], clearing the field.
     ///
