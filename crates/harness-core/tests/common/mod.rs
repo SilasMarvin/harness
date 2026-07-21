@@ -12,6 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use harness_core::content::Content;
+use harness_core::content::Reasoning;
 use harness_core::content::Text;
 use harness_core::content::ToolUse;
 use harness_core::event::AgentFinished;
@@ -102,6 +103,7 @@ pub async fn drain_bus(
 pub struct ScriptStep {
     pub deltas: Vec<String>,
     pub final_text: Option<String>,
+    pub reasoning_text: Option<String>,
     pub tool_uses: Vec<(String, String, serde_json::Value)>,
     pub stop: StopReason,
     pub input_tokens: u64,
@@ -113,6 +115,7 @@ impl ScriptStep {
         Self {
             deltas: vec![],
             final_text: Some(text.into()),
+            reasoning_text: None,
             tool_uses: Vec::new(),
             stop: StopReason::EndTurn,
             input_tokens: 10,
@@ -126,6 +129,19 @@ impl ScriptStep {
         Self {
             deltas: chars,
             final_text: Some(t),
+            reasoning_text: None,
+            tool_uses: Vec::new(),
+            stop: StopReason::EndTurn,
+            input_tokens: 10,
+            output_tokens: 5,
+        }
+    }
+
+    pub fn reasoning(text: impl Into<String>) -> Self {
+        Self {
+            deltas: vec![],
+            final_text: None,
+            reasoning_text: Some(text.into()),
             tool_uses: Vec::new(),
             stop: StopReason::EndTurn,
             input_tokens: 10,
@@ -137,6 +153,7 @@ impl ScriptStep {
         Self {
             deltas: vec![],
             final_text: None,
+            reasoning_text: None,
             tool_uses: vec![(id.to_string(), name.to_string(), input)],
             stop: StopReason::ToolUse,
             input_tokens: 12,
@@ -151,6 +168,7 @@ impl ScriptStep {
         Self {
             deltas: vec![],
             final_text: None,
+            reasoning_text: None,
             tool_uses: calls.into_iter().collect(),
             stop: StopReason::ToolUse,
             input_tokens: 12,
@@ -185,6 +203,11 @@ impl Provider for ScriptedProvider {
             if let Some(text) = step.final_text {
                 if !text.is_empty() {
                     content.push(Box::new(Text { text }));
+                }
+            }
+            if let Some(reasoning) = step.reasoning_text {
+                if !reasoning.is_empty() {
+                    content.push(Box::new(Reasoning { text: reasoning }));
                 }
             }
             for (id, name, input) in step.tool_uses {
