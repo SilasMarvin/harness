@@ -38,11 +38,7 @@ impl JsonlJournal {
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .await
+        OpenOptions::new().create(true).append(true).open(&self.path).await
     }
 }
 
@@ -229,9 +225,11 @@ fn deserialize_record(line: &str) -> Result<Record, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use harness_core::event::AgentFinished;
     use std::sync::Arc as StdArc;
+
+    use harness_core::event::AgentFinished;
+
+    use super::*;
 
     fn make_record(seq: u64, agent: harness_core::id::AgentId) -> Record {
         Record {

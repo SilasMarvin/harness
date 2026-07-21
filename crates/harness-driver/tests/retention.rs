@@ -2,26 +2,20 @@
 //!
 //! Coverage:
 //!
-//! 1. [`test_retention_bounded_caps_capacity`] — a `Bounded(4)`
-//!    session drives scripted `Chat` agents whose event volume
-//!    exceeds the cap, and the stream's `oldest_alive` advances past
+//! 1. [`test_retention_bounded_caps_capacity`] — a `Bounded(4)` session drives scripted `Chat`
+//!    agents whose event volume exceeds the cap, and the stream's `oldest_alive` advances past
 //!    dropped entries so the alive window never exceeds `cap`.
-//! 2. [`test_retention_bounded_cursor_expired_at_boundary`] — after
-//!    bounded overflow, a stale cursor returns
-//!    `CursorExpired { oldest_alive }` rather than an empty `Vec`.
-//! 3. [`test_retention_unbounded_retains_everything`] — an
-//!    `Unbounded` session retains every observed event, so a
-//!    `events_since(0)` call enumerates the full history.
-//!    `#[allow(deprecated)]` because `RetentionPolicy::Unbounded` is
-//!    the deprecated variant.
-//! 4. [`test_retention_bounded_surfaces_lagged_outcome`] — bounded
-//!    overflow surfaces `Lagged { from, to }` outcomes in the
-//!    stream; `wait_for(|_| false, ...)` drains them.
-//! 5. [`test_retention_incremental_reads_dont_clone_full_history`] —
-//!    incremental reads (`events_since`) only return the events the
-//!    caller has not yet seen. The response length is bounded by the
-//!    number of new events, regardless of how many older entries
-//!    remain in the deque.
+//! 2. [`test_retention_bounded_cursor_expired_at_boundary`] — after bounded overflow, a stale
+//!    cursor returns `CursorExpired { oldest_alive }` rather than an empty `Vec`.
+//! 3. [`test_retention_unbounded_retains_everything`] — an `Unbounded` session retains every
+//!    observed event, so a `events_since(0)` call enumerates the full history.
+//!    `#[allow(deprecated)]` because `RetentionPolicy::Unbounded` is the deprecated variant.
+//! 4. [`test_retention_bounded_surfaces_lagged_outcome`] — bounded overflow surfaces `Lagged {
+//!    from, to }` outcomes in the stream; `wait_for(|_| false, ...)` drains them.
+//! 5. [`test_retention_incremental_reads_dont_clone_full_history`] — incremental reads
+//!    (`events_since`) only return the events the caller has not yet seen. The response length is
+//!    bounded by the number of new events, regardless of how many older entries remain in the
+//!    deque.
 //!
 //! Each test drives a real `DriverSession` through scripted `Chat`
 //! agents so the bus path is exercised end-to-end (bus dispatch ->
@@ -79,10 +73,7 @@ async fn drive_chat_agents(session: &BuiltSession, n: usize) {
     // stream, which means the consumer has drained every event the
     // agents produced.
     if let Some(last_id) = last_ids.last() {
-        let _ = session
-            .stream()
-            .wait_for_finished(*last_id, Duration::from_secs(10))
-            .await;
+        let _ = session.stream().wait_for_finished(*last_id, Duration::from_secs(10)).await;
     }
     // Give the consumer one more yield in case extra events arrive
     // after AgentFinished (none do today, but be defensive).
@@ -116,11 +107,7 @@ async fn test_retention_bounded_caps_capacity() {
     // The alive window must respect the cap.
     match stream.events_since(stream.oldest_alive()) {
         EventsSinceOutcome::Events(events) => {
-            assert!(
-                events.len() <= 4,
-                "alive window must respect cap=4, got len={}",
-                events.len()
-            );
+            assert!(events.len() <= 4, "alive window must respect cap=4, got len={}", events.len());
         }
         other => panic!("expected Events, got {other:?}"),
     }
@@ -213,9 +200,7 @@ async fn test_retention_bounded_surfaces_lagged_outcome() {
     // exact (from, to) range (the bus's lag aggregation may produce
     // multiple ranges); we care that wait_for returns a Lagged
     // outcome rather than Timeout or an Event.
-    let outcome = stream
-        .wait_for(|_| false, Duration::from_millis(50))
-        .await;
+    let outcome = stream.wait_for(|_| false, Duration::from_millis(50)).await;
     match outcome {
         WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
             assert!(from <= to, "Lagged.from <= Lagged.to: ({from}, {to})");
@@ -274,10 +259,7 @@ async fn test_retention_incremental_reads_dont_clone_full_history() {
         total_seen >= 5,
         "expected to drain at least 5 events via incremental reads, got {total_seen}"
     );
-    assert!(
-        max_batch <= 5,
-        "max batch size must respect cap=5, got {max_batch}"
-    );
+    assert!(max_batch <= 5, "max batch size must respect cap=5, got {max_batch}");
 }
 
 /// Test 6 (Round 2 fix #1): the session-level regression that pins

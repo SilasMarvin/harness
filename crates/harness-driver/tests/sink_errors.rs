@@ -48,9 +48,7 @@ fn unwritable_path() -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    path.push(format!(
-        "harness_driver_sink_errors_test_{pid}_{nanos}_no_such_dir"
-    ));
+    path.push(format!("harness_driver_sink_errors_test_{pid}_{nanos}_no_such_dir"));
     path.push("unwritable.jsonl");
     path
 }
@@ -77,9 +75,7 @@ async fn sink_errors_records_failure_on_unwritable_destination() {
         .await
         .expect("spawn");
     let root_id = handle.id;
-    let _ = session
-        .wait_for_finished(root_id, Duration::from_secs(5))
-        .await;
+    let _ = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
     // `wait_for_finished` only waits for the consumer task (which
     // reads the bus's envelope broadcast) to observe an
     // `AgentFinished`. The output-only event observer (which writes
@@ -88,9 +84,7 @@ async fn sink_errors_records_failure_on_unwritable_destination() {
     // either the observer has reported at least one SinkError or
     // the deadline elapses.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while session.sink_errors().is_empty()
-        && std::time::Instant::now() < deadline
-    {
+    while session.sink_errors().is_empty() && std::time::Instant::now() < deadline {
         tokio::task::yield_now().await;
     }
 
@@ -102,9 +96,7 @@ async fn sink_errors_records_failure_on_unwritable_destination() {
         !errors.is_empty(),
         "session with unwritable File destination must record at least one SinkError (got 0 entries for {bad_path:?})",
     );
-    let first = errors
-        .first()
-        .expect("sink_errors must contain at least one entry");
+    let first = errors.first().expect("sink_errors must contain at least one entry");
     assert!(
         !first.error.to_string().is_empty(),
         "SinkError.error string must be non-empty (got {:?})",
@@ -133,9 +125,7 @@ async fn sink_errors_is_empty_on_clean_capture_destination() {
         .await
         .expect("spawn");
     let root_id = handle.id;
-    let _ = session
-        .wait_for_finished(root_id, Duration::from_secs(5))
-        .await;
+    let _ = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
 
     let errors = session.sink_errors();
     assert!(
@@ -165,9 +155,7 @@ async fn sink_errors_is_empty_on_discard_destination() {
         .await
         .expect("spawn");
     let root_id = handle.id;
-    let _ = session
-        .wait_for_finished(root_id, Duration::from_secs(5))
-        .await;
+    let _ = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
 
     let errors = session.sink_errors();
     assert!(
@@ -189,10 +177,7 @@ async fn drain_sink_errors_clears_after_consumption() {
         .expect("harness-only session build must succeed");
 
     let initial = session.drain_sink_errors();
-    assert!(
-        initial.is_empty(),
-        "fresh session's drain must return empty (got {initial:?})",
-    );
+    assert!(initial.is_empty(), "fresh session's drain must return empty (got {initial:?})",);
 
     let after_drain = session.sink_errors();
     assert!(

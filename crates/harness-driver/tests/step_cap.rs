@@ -29,18 +29,11 @@ async fn drain_until_quiescent_returns_cap_exceeded_for_never_quiescing_runtime(
     let harness_arc = built.harness().clone();
     let provider = ScriptedProvider::new(vec![]);
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let _handle = harness_arc
-        .spawn(agent)
-        .prompt("init")
-        .execute()
-        .await
-        .expect("spawn");
+    let _handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
 
     // Project onto the typed TUI view so we can configure the cap
     // and drive `drain_until_quiescent`.
-    let mut tui = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui = built.into_tui().expect("WithTui session must project onto TuiSession");
 
     // Tighten the cap. The default is `DRAIN_UNTIL_QUIESCENT_CAP`
     // (100,000); 1 is the smallest non-zero value and guarantees
@@ -53,10 +46,8 @@ async fn drain_until_quiescent_returns_cap_exceeded_for_never_quiescing_runtime(
     // `step()` drains it (returning `Drew`), the second iteration's
     // `if count >= cap` fires and returns the typed
     // `Err(StepError::CapExceeded)`.
-    let synthetic: Arc<dyn harness_core::Event> = Arc::new(TextDelta {
-        agent: harness_core::AgentId::alloc(),
-        text: "x".into(),
-    });
+    let synthetic: Arc<dyn harness_core::Event> =
+        Arc::new(TextDelta { agent: harness_core::AgentId::alloc(), text: "x".into() });
     tui.inject_harness(synthetic.clone());
 
     let outcome = tui.drain_until_quiescent().await;
@@ -64,9 +55,7 @@ async fn drain_until_quiescent_returns_cap_exceeded_for_never_quiescing_runtime(
         Err(harness_driver::StepError::CapExceeded { cap: got }) => {
             assert_eq!(got, cap, "CapExceeded must report the configured cap");
         }
-        other => panic!(
-            "expected Err(StepError::CapExceeded {{ cap: {cap} }}), got {other:?}"
-        ),
+        other => panic!("expected Err(StepError::CapExceeded {{ cap: {cap} }}), got {other:?}"),
     }
 }
 
@@ -84,16 +73,9 @@ async fn drain_until_quiescent_returns_ok_for_quiescent_runtime() {
     let harness_arc = built.harness().clone();
     let provider = ScriptedProvider::new(vec![]);
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let _handle = harness_arc
-        .spawn(agent)
-        .prompt("init")
-        .execute()
-        .await
-        .expect("spawn");
+    let _handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
 
-    let mut tui = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui = built.into_tui().expect("WithTui session must project onto TuiSession");
     let outcome = tui.drain_until_quiescent().await;
     assert!(
         matches!(outcome, Ok(harness_driver::StepOutcome::NoOp)),

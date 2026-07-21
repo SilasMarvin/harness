@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crossterm::event::KeyCode;
 use harness_core::AgentId;
-use harness_core::HistorySnapshot;
 use harness_core::Event as CoreEvent;
+use harness_core::HistorySnapshot;
 use harness_core::content::Block;
 use harness_core::content::Message;
 use harness_core::content::Reasoning as HReasoning;

@@ -295,11 +295,8 @@ impl EventStream {
         deadline: Duration,
     ) -> WaitOutcome<EventStreamOutcome> {
         let kind = kind.to_string();
-        self.wait_for(
-            |ev| event_kind_name(&*ev.event).as_deref() == Some(kind.as_str()),
-            deadline,
-        )
-        .await
+        self.wait_for(|ev| event_kind_name(&*ev.event).as_deref() == Some(kind.as_str()), deadline)
+            .await
     }
 
     /// Wait until a [`TurnStarted`](harness_core::TurnStarted) event for
@@ -384,10 +381,7 @@ impl EventStream {
         if inner.deque.is_empty() {
             inner.oldest_alive = seq;
         }
-        inner.deque.push_back(ObservedRecord {
-            sequence: seq,
-            event: observed.event.clone(),
-        });
+        inner.deque.push_back(ObservedRecord { sequence: seq, event: observed.event.clone() });
         drop(inner);
         self.notify.notify_waiters();
     }
@@ -397,16 +391,9 @@ impl EventStream {
     /// overlaps the requested checkpoint range. Used by
     /// `assert_no_errors_since` to fail closed on incomplete history
     /// (Round 2 fix #7).
-    pub(crate) fn pending_lag_range(
-        &self,
-        checkpoint: Sequence,
-    ) -> Option<(Sequence, Sequence)> {
+    pub(crate) fn pending_lag_range(&self, checkpoint: Sequence) -> Option<(Sequence, Sequence)> {
         let inner = self.inner.lock();
-        inner
-            .pending_lag
-            .iter()
-            .find(|(from, _to)| *from >= checkpoint)
-            .copied()
+        inner.pending_lag.iter().find(|(from, _to)| *from >= checkpoint).copied()
     }
 
     /// Surface a broadcast-channel lag observed by the consumer task.
@@ -441,10 +428,7 @@ impl EventStream {
 
 /// Drain an outcome from the stream. Mutates the pending-lag queue
 /// when a lag is available.
-fn take_outcome_mut<F>(
-    inner: &mut EventStreamInner,
-    predicate: &F,
-) -> Option<EventStreamOutcome>
+fn take_outcome_mut<F>(inner: &mut EventStreamInner, predicate: &F) -> Option<EventStreamOutcome>
 where
     F: Fn(&ObservedEvent) -> bool,
 {
@@ -525,9 +509,10 @@ impl EventStream {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use harness_core::AgentFinished;
     use harness_core::AgentId;
+
+    use super::*;
 
     fn ev() -> Arc<dyn Event> {
         Arc::new(AgentFinished { agent: AgentId::alloc(), error: None })
@@ -557,7 +542,10 @@ mod tests {
                     for e in events {
                         assert!(e.sequence >= cursor, "sequence must not regress");
                         if let Some(last) = seen.last() {
-                            assert!(e.sequence > *last, "sequence must strictly advance within a single call");
+                            assert!(
+                                e.sequence > *last,
+                                "sequence must strictly advance within a single call"
+                            );
                         }
                         cursor = e.sequence.saturating_add(1);
                         seen.push(e.sequence);
@@ -591,18 +579,14 @@ mod tests {
         }
         // Two separate Lagged ranges pending (seqs 1 and 2 each
         // dropped by their own push call).
-        let first = s
-            .take_one_outcome(|_| true)
-            .expect("expected a pending lag outcome");
+        let first = s.take_one_outcome(|_| true).expect("expected a pending lag outcome");
         match first {
             EventStreamOutcome::Lagged { from, to } => {
                 assert_eq!((from, to), (1, 1));
             }
             other => panic!("expected Lagged(1,1), got {other:?}"),
         }
-        let second = s
-            .take_one_outcome(|_| true)
-            .expect("expected a second lag outcome");
+        let second = s.take_one_outcome(|_| true).expect("expected a second lag outcome");
         match second {
             EventStreamOutcome::Lagged { from, to } => {
                 assert_eq!((from, to), (2, 2));
@@ -730,13 +714,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn wait_for_times_out_cleanly_when_no_match() {
         let s = EventStream::new(16);
-        let outcome = s
-            .wait_for(|_| false, Duration::from_millis(50))
-            .await;
-        assert!(
-            matches!(outcome, WaitOutcome::Timeout),
-            "expected Timeout, got {outcome:?}",
-        );
+        let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
+        assert!(matches!(outcome, WaitOutcome::Timeout), "expected Timeout, got {outcome:?}",);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -770,27 +749,21 @@ mod tests {
             s.push(observed(seq));
         }
         // Two consecutive single-drop Lagged ranges pending.
-        let outcome = s
-            .wait_for(|_| false, Duration::from_millis(50))
-            .await;
+        let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         match outcome {
             WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
                 assert_eq!((from, to), (1, 1));
             }
             other => panic!("expected Lagged(1,1), got {other:?}"),
         }
-        let outcome = s
-            .wait_for(|_| false, Duration::from_millis(50))
-            .await;
+        let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         match outcome {
             WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
                 assert_eq!((from, to), (2, 2));
             }
             other => panic!("expected Lagged(2,2), got {other:?}"),
         }
-        let outcome = s
-            .wait_for(|_| true, Duration::from_millis(50))
-            .await;
+        let outcome = s.wait_for(|_| true, Duration::from_millis(50)).await;
         assert!(matches!(outcome, WaitOutcome::Satisfied(EventStreamOutcome::Event(_))));
     }
 
@@ -808,9 +781,7 @@ mod tests {
         // Branch 1: anchor = None (no envelope received yet).
         // Bus origin seq = 0, missed = 3 → missed range is [0, 2].
         s.report_lagged(None, 3);
-        let outcome = s
-            .wait_for(|_| false, Duration::from_millis(50))
-            .await;
+        let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         match outcome {
             WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
                 assert_eq!((from, to), (0, 2));
@@ -824,9 +795,7 @@ mod tests {
         // received was seq 0". With Option, `Some(0)` is the real
         // "last received was seq 0" case, producing [1, 3].
         s.report_lagged(Some(0), 3);
-        let outcome = s
-            .wait_for(|_| false, Duration::from_millis(50))
-            .await;
+        let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         match outcome {
             WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
                 assert_eq!((from, to), (1, 3));
@@ -837,9 +806,7 @@ mod tests {
         // Branch 3: anchor = Some(seq) with seq > 0.
         // seq = 10, missed = 4 → missed range is [11, 14].
         s.report_lagged(Some(10), 4);
-        let outcome = s
-            .wait_for(|_| false, Duration::from_millis(50))
-            .await;
+        let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         match outcome {
             WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
                 assert_eq!((from, to), (11, 14));
@@ -852,9 +819,7 @@ mod tests {
         // so a subsequent `wait_for` times out (rather than
         // returning a phantom Lagged).
         s.report_lagged(Some(99), 0);
-        let outcome = s
-            .wait_for(|_| false, Duration::from_millis(50))
-            .await;
+        let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         assert!(
             matches!(outcome, WaitOutcome::Timeout),
             "report_lagged with missed=0 must not enqueue; got {outcome:?}",
@@ -913,9 +878,8 @@ mod tests {
     async fn close_wakes_parked_wait_for_with_closed() {
         let s = EventStream::new(8);
         let s2 = s.clone();
-        let waiter = tokio::spawn(async move {
-            s2.wait_for(|_| true, Duration::from_secs(5)).await
-        });
+        let waiter =
+            tokio::spawn(async move { s2.wait_for(|_| true, Duration::from_secs(5)).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         s.close();
         let outcome = tokio::time::timeout(Duration::from_millis(500), waiter)

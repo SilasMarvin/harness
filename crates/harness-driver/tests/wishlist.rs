@@ -76,10 +76,12 @@ fn text_of(m: &MessageAppended) -> Option<String> {
 fn observed_events(stream: &EventStream) -> Vec<Arc<harness_core::event_envelope::ObservedEvent>> {
     match stream.events_since(0) {
         EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
-        EventsSinceOutcome::CursorExpired { oldest_alive } => match stream.events_since(oldest_alive) {
-            EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
-            other => panic!("unexpected second-pass stream outcome: {other:?}"),
-        },
+        EventsSinceOutcome::CursorExpired { oldest_alive } => {
+            match stream.events_since(oldest_alive) {
+                EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
+                other => panic!("unexpected second-pass stream outcome: {other:?}"),
+            }
+        }
     }
 }
 
@@ -120,10 +122,8 @@ async fn scenario_single_turn_assistant() {
     let root_id = handle.id;
 
     // Awaited text delivery through the wishlist sugar.
-    let outcome = session
-        .send_text(root_id, "hi")
-        .await
-        .expect("send_text must not surface ActionError");
+    let outcome =
+        session.send_text(root_id, "hi").await.expect("send_text must not surface ActionError");
     assert_eq!(
         outcome,
         DeliveryOutcome::Accepted,
@@ -134,13 +134,8 @@ async fn scenario_single_turn_assistant() {
     // loops on Deliver signals; we send Interrupt to stop the loop
     // and observe the resulting AgentFinished.
     let address = handle.address();
-    address
-        .send(harness_core::Signal::Interrupt)
-        .await
-        .expect("send Interrupt to root mailbox");
-    let finished = session
-        .wait_for_finished(root_id, Duration::from_secs(5))
-        .await;
+    address.send(harness_core::Signal::Interrupt).await.expect("send Interrupt to root mailbox");
+    let finished = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
     assert!(
         matches!(finished, WaitOutcome::Satisfied(_)),
         "expected AgentFinished for root within 5s; got {finished:?}",
@@ -167,7 +162,11 @@ async fn scenario_single_turn_assistant() {
             m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("hello back")
         })
         .collect();
-    assert_eq!(assistant_msgs.len(), 1, "exactly one assistant 'hello back' MessageAppended expected");
+    assert_eq!(
+        assistant_msgs.len(),
+        1,
+        "exactly one assistant 'hello back' MessageAppended expected"
+    );
 
     drop(handle);
 }
@@ -203,19 +202,15 @@ async fn scenario_multi_turn_conversation_visible() {
 
     // Drive three awaited text deliveries. Each iteration:
     // 1. send_text through the public API.
-    // 2. Wait for a turn_completed event with seq >= checkpoint
-    //    (i.e., a NEW turn completion) by polling events_since
-    //    rather than wait_for_event_of_kind (which would match
-    //    a stale buffered turn_completed from the previous
-    //    iteration).
-    // 3. Walk `events_since(checkpoint)` to enumerate the events
-    //    observed since the previous checkpoint.
+    // 2. Wait for a turn_completed event with seq >= checkpoint (i.e., a NEW turn completion) by
+    //    polling events_since rather than wait_for_event_of_kind (which would match a stale
+    //    buffered turn_completed from the previous iteration).
+    // 3. Walk `events_since(checkpoint)` to enumerate the events observed since the previous
+    //    checkpoint.
     let mut checkpoint: harness_core::Sequence = 0;
     for text in ["first", "second", "third"] {
-        let outcome = session
-            .send_text(root_id, text)
-            .await
-            .expect("send_text must not surface ActionError");
+        let outcome =
+            session.send_text(root_id, text).await.expect("send_text must not surface ActionError");
         assert_eq!(outcome, DeliveryOutcome::Accepted, "send_text({text:?}) must return Accepted");
 
         // Wait for the new turn_completed: poll events_since until
@@ -267,30 +262,30 @@ async fn scenario_multi_turn_conversation_visible() {
             }
         };
         let saw_user = new_events.iter().any(|oe| {
-            oe.event
-                .as_any()
-                .downcast_ref::<MessageAppended>()
-                .is_some_and(|m| m.message.role == Role::USER && text_of(m).as_deref() == Some(text))
+            oe.event.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
+                m.message.role == Role::USER && text_of(m).as_deref() == Some(text)
+            })
         });
         let saw_assistant = new_events.iter().any(|oe| {
-            oe.event
-                .as_any()
-                .downcast_ref::<MessageAppended>()
-                .is_some_and(|m| {
-                    m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some(reply_text.as_str())
-                })
+            oe.event.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
+                m.message.role == Role::ASSISTANT
+                    && text_of(m).as_deref() == Some(reply_text.as_str())
+            })
         });
-        assert!(saw_user, "expected user {text:?} MessageAppended in events_since({checkpoint}) for send_text({text:?})");
-        assert!(saw_assistant, "expected assistant {reply_text:?} MessageAppended in events_since({checkpoint})");
+        assert!(
+            saw_user,
+            "expected user {text:?} MessageAppended in events_since({checkpoint}) for send_text({text:?})"
+        );
+        assert!(
+            saw_assistant,
+            "expected assistant {reply_text:?} MessageAppended in events_since({checkpoint})"
+        );
 
         // Advance the checkpoint past the latest observed seq.
         // Round 2 fix #8(a): events_since(N) is inclusive of N, so
         // the next call's checkpoint must be max(observed seq) + 1
         // to skip the events we just enumerated.
-        checkpoint = new_events
-            .iter()
-            .map(|oe| oe.sequence + 1)
-            .fold(checkpoint, u64::max);
+        checkpoint = new_events.iter().map(|oe| oe.sequence + 1).fold(checkpoint, u64::max);
         if checkpoint == 0 {
             checkpoint = 1;
         }
@@ -372,27 +367,18 @@ async fn scenario_sub_agent_viewer_open_and_close() {
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .expect("TUI session build must succeed");
-    let mut tui = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui = built.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
 
     // Open a viewer panel via the typed view's panel API.
     let drew = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let drew_clone = drew.clone();
-    let _panel_id = tui.open_panel(Box::new(MarkerPanel {
-        label: "active".to_string(),
-        drew: drew_clone,
-    }));
+    let _panel_id =
+        tui.open_panel(Box::new(MarkerPanel { label: "active".to_string(), drew: drew_clone }));
 
-    let parent_agent = Agent::new(parent_provider, Arc::new(Chat))
-        .tool(inline_researcher_tool(child_provider));
-    let handle = harness_arc
-        .spawn(parent_agent)
-        .prompt("init")
-        .execute()
-        .await
-        .expect("spawn");
+    let parent_agent =
+        Agent::new(parent_provider, Arc::new(Chat)).tool(inline_researcher_tool(child_provider));
+    let handle = harness_arc.spawn(parent_agent).prompt("init").execute().await.expect("spawn");
     let root_id = handle.id;
 
     // Drive a turn so the harness dispatches events (including the
@@ -466,10 +452,12 @@ fn session_events(
 ) -> Vec<harness_core::event_envelope::ObservedEvent> {
     match tui.stream().events_since(0) {
         EventsSinceOutcome::Events(events) => events,
-        EventsSinceOutcome::CursorExpired { oldest_alive } => match tui.stream().events_since(oldest_alive) {
-            EventsSinceOutcome::Events(events) => events,
-            EventsSinceOutcome::CursorExpired { .. } => Vec::new(),
-        },
+        EventsSinceOutcome::CursorExpired { oldest_alive } => {
+            match tui.stream().events_since(oldest_alive) {
+                EventsSinceOutcome::Events(events) => events,
+                EventsSinceOutcome::CursorExpired { .. } => Vec::new(),
+            }
+        }
     }
 }
 
@@ -500,9 +488,7 @@ async fn scenario_no_double_delivery() {
 
     // Wait for the assistant reply so the user's MessageAppended has
     // been flushed to the broadcast stream.
-    let reply_seen = session
-        .wait_for_event_of_kind("turn_completed", Duration::from_secs(5))
-        .await;
+    let reply_seen = session.wait_for_event_of_kind("turn_completed", Duration::from_secs(5)).await;
     assert!(
         matches!(reply_seen, WaitOutcome::Satisfied(_)),
         "turn_completed must be observed within 5s after the awaited send",
@@ -553,10 +539,8 @@ async fn wishlist_conveniences_send_text_does_not_block_other_sends() {
 
     let started = std::time::Instant::now();
     for msg in ["a", "b", "c"] {
-        let outcome = session
-            .send_text(root_id, msg)
-            .await
-            .expect("send_text must not surface ActionError");
+        let outcome =
+            session.send_text(root_id, msg).await.expect("send_text must not surface ActionError");
         assert_eq!(outcome, DeliveryOutcome::Accepted);
     }
     let elapsed = started.elapsed();
@@ -614,16 +598,16 @@ async fn assert_no_errors_since_returns_typed_error_for_agent_finished_with_erro
     // Wait for the Chat policy to finish; the empty script makes the
     // provider emit ProviderEvent::Error which becomes
     // AgentFinished { error: Some("script exhausted"), .. }.
-    let finished = session
-        .wait_for_finished(root_id, Duration::from_secs(5))
-        .await;
+    let finished = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
     assert!(
         matches!(finished, WaitOutcome::Satisfied(_)),
         "expected AgentFinished within 5s; got {finished:?}",
     );
 
     let result = session.assert_no_errors_since(0).await;
-    let err = result.expect_err("assert_no_errors_since must return Err when an AgentFinished has error: Some(_)");
+    let err = result.expect_err(
+        "assert_no_errors_since must return Err when an AgentFinished has error: Some(_)",
+    );
     match err {
         DriverError::ErrorsObserved { events } => {
             assert!(
@@ -641,9 +625,7 @@ async fn assert_no_errors_since_returns_typed_error_for_agent_finished_with_erro
                 "ErrorsObserved must carry the offending AgentFinished {{ error: Some(_), .. }} event",
             );
         }
-        other => panic!(
-            "expected DriverError::ErrorsObserved, got {other:?}"
-        ),
+        other => panic!("expected DriverError::ErrorsObserved, got {other:?}"),
     }
     drop(handle);
 }
@@ -697,13 +679,12 @@ async fn assert_no_errors_since_returns_typed_error_for_tool_call_with_is_error(
             tokio::task::yield_now().await;
         }
     }
-    assert!(
-        saw_is_error,
-        "expected ToolCallCompleted {{ is_error: true, .. }} within 5s",
-    );
+    assert!(saw_is_error, "expected ToolCallCompleted {{ is_error: true, .. }} within 5s",);
 
     let result = session.assert_no_errors_since(0).await;
-    let err = result.expect_err("assert_no_errors_since must return Err when ToolCallCompleted has is_error: true");
+    let err = result.expect_err(
+        "assert_no_errors_since must return Err when ToolCallCompleted has is_error: true",
+    );
     match err {
         DriverError::ErrorsObserved { events } => {
             assert!(
@@ -716,9 +697,7 @@ async fn assert_no_errors_since_returns_typed_error_for_tool_call_with_is_error(
                 "ErrorsObserved must carry the offending ToolCallCompleted {{ is_error: true, .. }}",
             );
         }
-        other => panic!(
-            "expected DriverError::ErrorsObserved, got {other:?}"
-        ),
+        other => panic!("expected DriverError::ErrorsObserved, got {other:?}"),
     }
     let _ = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
     drop(handle);
@@ -742,15 +721,11 @@ async fn assert_no_errors_since_ok_when_agent_finished_has_no_error() {
     let agent = Agent::new(provider, Arc::new(Chat));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
     let root_id = handle.id;
-    let outcome = session
-        .send_text(root_id, "ping")
-        .await
-        .expect("send_text must not surface ActionError");
+    let outcome =
+        session.send_text(root_id, "ping").await.expect("send_text must not surface ActionError");
     assert_eq!(outcome, DeliveryOutcome::Accepted);
 
-    let finished = session
-        .wait_for_finished(root_id, Duration::from_secs(5))
-        .await;
+    let finished = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
     assert!(matches!(finished, WaitOutcome::Satisfied(_)));
 
     session
@@ -774,19 +749,15 @@ async fn tui_session_exposes_wishlist_sugar() {
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .expect("TUI session build must succeed");
-    let tui: TuiSession = session
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let tui: TuiSession = session.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Chat));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
     let root_id = handle.id;
 
-    let outcome = tui
-        .send_text(root_id, "ping")
-        .await
-        .expect("send_text must not surface ActionError");
+    let outcome =
+        tui.send_text(root_id, "ping").await.expect("send_text must not surface ActionError");
     assert_eq!(
         outcome,
         DeliveryOutcome::Accepted,
@@ -838,19 +809,14 @@ async fn assert_no_errors_since_returns_cursor_expired_when_bounded_drops_error(
     // out of retention.
     for _ in 0..4 {
         let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
-        let _ = harness_arc
-            .spawn(Agent::new(provider, Arc::new(Chat)))
-            .prompt("init")
-            .execute()
-            .await;
+        let _ =
+            harness_arc.spawn(Agent::new(provider, Arc::new(Chat))).prompt("init").execute().await;
     }
 
     // Wait for the bounded deque to overflow past retention so the
     // cursor (oldest_alive) rises above 0.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while session.stream().oldest_alive() == 0
-        && tokio::time::Instant::now() < deadline
-    {
+    while session.stream().oldest_alive() == 0 && tokio::time::Instant::now() < deadline {
         tokio::task::yield_now().await;
     }
     assert!(
@@ -865,10 +831,8 @@ async fn assert_no_errors_since_returns_cursor_expired_when_bounded_drops_error(
     );
     match err {
         DriverError::IncompleteHistory {
-            reason: harness_driver::IncompleteHistoryReason::CursorExpired {
-                oldest_alive,
-                requested,
-            },
+            reason:
+                harness_driver::IncompleteHistoryReason::CursorExpired { oldest_alive, requested },
         } => {
             assert_eq!(
                 requested, 0,
@@ -920,9 +884,7 @@ async fn assert_no_errors_since_returns_lagged_when_pending_overlaps_checkpoint(
         .await
         .expect("spawn");
     let root_id = handle.id;
-    let _ = session
-        .wait_for_finished(root_id, Duration::from_secs(5))
-        .await;
+    let _ = session.wait_for_finished(root_id, Duration::from_secs(5)).await;
 
     // Inject a Lagged range via the test-only seam. anchor=None
     // reports the bus-origin range [0, missed - 1].
@@ -934,13 +896,10 @@ async fn assert_no_errors_since_returns_lagged_when_pending_overlaps_checkpoint(
     let expected_to: u64 = missed.saturating_sub(1);
 
     let result = session.assert_no_errors_since(0).await;
-    let err = result.expect_err(
-        "assert_no_errors_since must return Err when pending_lag overlaps checkpoint",
-    );
+    let err = result
+        .expect_err("assert_no_errors_since must return Err when pending_lag overlaps checkpoint");
     match err {
-        DriverError::IncompleteHistory {
-            reason: IncompleteHistoryReason::Lagged { from, to },
-        } => {
+        DriverError::IncompleteHistory { reason: IncompleteHistoryReason::Lagged { from, to } } => {
             assert_eq!(
                 from, expected_from,
                 "Lagged.from must round-trip the bus-origin anchor ({expected_from})",

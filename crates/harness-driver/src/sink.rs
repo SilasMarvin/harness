@@ -4,8 +4,8 @@
 //!
 //! - [`LogDestination::Capture`] keeps the stream in memory and writes nothing.
 //! - [`LogDestination::Discard`] drops the stream entirely (the deque is not appended to).
-//! - `LogDestination::Stdout` / `LogDestination::Stderr` / [`LogDestination::File`] keep the in-memory copy and additionally
-//!   write a one-line summary to the chosen sink.
+//! - `LogDestination::Stdout` / `LogDestination::Stderr` / [`LogDestination::File`] keep the
+//!   in-memory copy and additionally write a one-line summary to the chosen sink.
 //!
 //! Env-var precedence is documented at the builder level; see
 //! [`crate::session::DriverSessionBuilder`]. The two env vars are
@@ -22,12 +22,10 @@
 //! caller can name a path with mixed case without losing it. The
 //! function returns:
 //!
-//! - `Ok(None)` when the variable is unset or empty (no value to
-//!   apply).
+//! - `Ok(None)` when the variable is unset or empty (no value to apply).
 //! - `Ok(Some(dest))` for a valid value.
-//! - `Err(ConfigError::InvalidValue { key, value })` for a value
-//!   that is set but unrecognised. Callers must NOT silently fall
-//!   back to a default — they must surface the typed error.
+//! - `Err(ConfigError::InvalidValue { key, value })` for a value that is set but unrecognised.
+//!   Callers must NOT silently fall back to a default — they must surface the typed error.
 
 use std::collections::HashMap;
 use std::fs::File;

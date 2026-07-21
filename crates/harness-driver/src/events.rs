@@ -58,8 +58,10 @@ impl EventLog {
                 serde_json::to_string(&ev).unwrap_or_else(|_| "<unserializable event>".to_string());
             if let Err(e) = self.destination.write_line(&line) {
                 tracing::warn!(error = %e, destination = ?self.destination, "sink write failed");
-                self.sink_errors
-                    .record(crate::sink::SinkError { destination: self.destination.clone(), error: e });
+                self.sink_errors.record(crate::sink::SinkError {
+                    destination: self.destination.clone(),
+                    error: e,
+                });
             }
         }
     }

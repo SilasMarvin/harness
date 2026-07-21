@@ -121,9 +121,9 @@ async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
     {
         let observed = session.stream().events_since(0);
         let found = match observed {
-            harness_driver::EventsSinceOutcome::Events(events) => events
-                .iter()
-                .any(|ev| common::event_kind(&*ev.event) == kind),
+            harness_driver::EventsSinceOutcome::Events(events) => {
+                events.iter().any(|ev| common::event_kind(&*ev.event) == kind)
+            }
             harness_driver::EventsSinceOutcome::CursorExpired { .. } => false,
         };
         assert!(found, "expected event kind {kind} in stream, not found");
@@ -228,9 +228,7 @@ async fn harness_only_awaited_send_to_live_agent_yields_accepted_message_appende
     // flushed to the broadcast stream. The Interactive policy runs a
     // turn on the delivered message; `TurnCompleted` marks the end of
     // that turn's per-message events.
-    let seen = session
-        .wait_for_event_of_kind("turn_completed", Duration::from_secs(5))
-        .await;
+    let seen = session.wait_for_event_of_kind("turn_completed", Duration::from_secs(5)).await;
     assert!(
         matches!(seen, harness_driver::WaitOutcome::Satisfied(_)),
         "turn_completed must be observed within 5s after the awaited send",
@@ -238,20 +236,22 @@ async fn harness_only_awaited_send_to_live_agent_yields_accepted_message_appende
 
     // Exactly one user 'ping' MessageAppended must exist (the awaited
     // send delivers exactly once; no fire-and-forget duplication).
-    let observed_events: Vec<Arc<dyn harness_core::Event>> =
-        match session.stream().events_since(0) {
-            harness_driver::EventsSinceOutcome::Events(events) => {
-                events.into_iter().map(|oe| oe.event).collect()
-            }
-            other => panic!("unexpected stream outcome: {other:?}"),
-        };
+    let observed_events: Vec<Arc<dyn harness_core::Event>> = match session.stream().events_since(0)
+    {
+        harness_driver::EventsSinceOutcome::Events(events) => {
+            events.into_iter().map(|oe| oe.event).collect()
+        }
+        other => panic!("unexpected stream outcome: {other:?}"),
+    };
     let user_ping_count = observed_events
         .iter()
         .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
         .filter(|m| {
             m.message.role == harness_core::Role::USER
                 && m.message.content.iter().any(|b| {
-                    b.as_any().downcast_ref::<harness_core::Text>().is_some_and(|t| t.text == "ping")
+                    b.as_any()
+                        .downcast_ref::<harness_core::Text>()
+                        .is_some_and(|t| t.text == "ping")
                 })
         })
         .count();
@@ -296,10 +296,9 @@ async fn harness_only_send_to_unknown_agent_yields_unknown_agent_immediately() {
     // No new MessageAppended events should have landed.
     let observed = session.stream().events_since(cursor_before);
     let new_message_appended = match observed {
-        harness_driver::EventsSinceOutcome::Events(events) => events
-            .iter()
-            .filter(|ev| common::event_kind(&*ev.event) == "message_appended")
-            .count(),
+        harness_driver::EventsSinceOutcome::Events(events) => {
+            events.iter().filter(|ev| common::event_kind(&*ev.event) == "message_appended").count()
+        }
         harness_driver::EventsSinceOutcome::CursorExpired { .. } => {
             // Cursor expired means the bounded deque rolled over; for
             // this test it shouldn't happen because we send zero
@@ -371,18 +370,12 @@ fn sink_parses_each_env_var_value() {
 
     // Empty string -> Ok(None)
     unsafe { std::env::set_var("HARNESS_DRIVER_TEST_EMPTY", "") };
-    assert!(matches!(
-        LogDestination::from_env("HARNESS_DRIVER_TEST_EMPTY"),
-        Ok(None)
-    ));
+    assert!(matches!(LogDestination::from_env("HARNESS_DRIVER_TEST_EMPTY"), Ok(None)));
     unsafe { std::env::remove_var("HARNESS_DRIVER_TEST_EMPTY") };
 
     // Unset -> Ok(None)
     unsafe { std::env::remove_var("HARNESS_DRIVER_TEST_UNSET") };
-    assert!(matches!(
-        LogDestination::from_env("HARNESS_DRIVER_TEST_UNSET"),
-        Ok(None)
-    ));
+    assert!(matches!(LogDestination::from_env("HARNESS_DRIVER_TEST_UNSET"), Ok(None)));
 
     // capture / stdout / stderr (case-insensitive, whitespace-trimmed)
     for (val, expected) in [
@@ -411,9 +404,7 @@ fn sink_parses_each_env_var_value() {
     let got = LogDestination::from_env("HARNESS_DRIVER_TEST_FILE");
     assert_eq!(
         got,
-        Ok(Some(LogDestination::File(std::path::PathBuf::from(
-            "/tmp/harness-driver-test.log"
-        ))))
+        Ok(Some(LogDestination::File(std::path::PathBuf::from("/tmp/harness-driver-test.log"))))
     );
     unsafe { std::env::remove_var("HARNESS_DRIVER_TEST_FILE") };
 
@@ -495,9 +486,7 @@ async fn no_process_global_tracing_subscriber_installed_by_default() {
     // Attempt to install a process-global tracing subscriber. If
     // the session silently swapped it, the helper returns
     // `Err(SetGlobalDefaultError)`; otherwise it returns `Ok(_)`.
-    let first = tracing::subscriber::set_global_default(
-        tracing::subscriber::NoSubscriber::new(),
-    );
+    let first = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::new());
     assert!(
         first.is_ok(),
         "DriverSession construction must not install a process-global tracing subscriber; got {first:?}",

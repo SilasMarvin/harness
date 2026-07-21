@@ -77,20 +77,16 @@ pub struct ObservedEvent {
 ///
 /// Three cases:
 ///
-/// - [`EventStreamOutcome::Event`]: a real event with its bus-allocated
-///   sequence number. Callers can update their cursor to `event.sequence`
-///   and continue.
-/// - [`EventStreamOutcome::Lagged`]: the stream observed a gap. `from`
-///   is the first bus-allocated [`Sequence`] value the stream missed;
-///   `to` is the last. The next observed event will have sequence
-///   `to + 1` or later. The values are bus-anchored: they are the same
-///   numbers that would have appeared on the dropped envelopes, so a
-///   caller can use them as cursor anchors against the journal.
-///   Callers that need to detect a gap must observe this variant
-///   explicitly; it is never silently converted to a timeout or an
-///   empty queue.
-/// - [`EventStreamOutcome::Closed`]: the stream is closed and will
-///   produce no further events or gaps.
+/// - [`EventStreamOutcome::Event`]: a real event with its bus-allocated sequence number. Callers
+///   can update their cursor to `event.sequence` and continue.
+/// - [`EventStreamOutcome::Lagged`]: the stream observed a gap. `from` is the first bus-allocated
+///   [`Sequence`] value the stream missed; `to` is the last. The next observed event will have
+///   sequence `to + 1` or later. The values are bus-anchored: they are the same numbers that would
+///   have appeared on the dropped envelopes, so a caller can use them as cursor anchors against the
+///   journal. Callers that need to detect a gap must observe this variant explicitly; it is never
+///   silently converted to a timeout or an empty queue.
+/// - [`EventStreamOutcome::Closed`]: the stream is closed and will produce no further events or
+///   gaps.
 #[derive(Debug)]
 pub enum EventStreamOutcome {
     Event(ObservedEvent),
@@ -117,16 +113,16 @@ mod tests {
 
     #[test]
     fn outcome_sequence_extracts_event_or_lagged_to() {
-        let ev = ObservedEvent { sequence: 7, event: Arc::new(crate::event::Unknown {
-            agent: crate::id::AgentId::alloc(),
-            tag: "unknown".into(),
-            data: serde_json::Value::Null,
-        }) };
+        let ev = ObservedEvent {
+            sequence: 7,
+            event: Arc::new(crate::event::Unknown {
+                agent: crate::id::AgentId::alloc(),
+                tag: "unknown".into(),
+                data: serde_json::Value::Null,
+            }),
+        };
         assert_eq!(EventStreamOutcome::Event(ev.clone()).sequence(), Some(7));
-        assert_eq!(
-            EventStreamOutcome::Lagged { from: 3, to: 5 }.sequence(),
-            Some(5),
-        );
+        assert_eq!(EventStreamOutcome::Lagged { from: 3, to: 5 }.sequence(), Some(5),);
         assert_eq!(EventStreamOutcome::Closed.sequence(), None);
     }
 }

@@ -306,10 +306,7 @@ async fn scenario_single_turn_assistant_message() {
     // session was built without `mode(WithTui)`. This is the
     // Phase 4.5 type-state equivalent of the legacy
     // `session.render() == ""` empty-string assertion.
-    assert!(
-        session.as_tui().is_none(),
-        "harness-only session has no TUI runtime"
-    );
+    assert!(session.as_tui().is_none(), "harness-only session has no TUI runtime");
 
     session
         .send(root_id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>])
@@ -318,9 +315,8 @@ async fn scenario_single_turn_assistant_message() {
 
     // Wait for the TurnCompleted event via the stream's deadline-aware
     // wait: matching events never time out.
-    let turn_outcome = session
-        .wait_for_event_of_kind("turn_completed", Duration::from_secs(5))
-        .await;
+    let turn_outcome =
+        session.wait_for_event_of_kind("turn_completed", Duration::from_secs(5)).await;
     let turn_seen = matches!(turn_outcome, WaitOutcome::Satisfied(EventStreamOutcome::Event(_)));
     assert!(turn_seen, "expected TurnCompleted for root within 5s");
 
@@ -383,18 +379,11 @@ async fn scenario_single_turn_with_tool_use() {
 
     let done_seen = wait_until_contains(
         session.stream(),
-        |s| {
-            observed_events(s)
-                .into_iter()
-                .map(|oe| oe.event.clone() as Arc<dyn Event>)
-                .collect()
-        },
+        |s| observed_events(s).into_iter().map(|oe| oe.event.clone() as Arc<dyn Event>).collect(),
         |ev| {
-            ev.as_any()
-                .downcast_ref::<MessageAppended>()
-                .is_some_and(|m| {
-                    m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("done")
-                })
+            ev.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
+                m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("done")
+            })
         },
         5,
     )
@@ -444,16 +433,16 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .unwrap();
-    let mut tui: TuiSession = session
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui: TuiSession =
+        session.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
-    let _panel_id = tui.open_panel(Box::new(frontend_tui::builtins::ConversationPanel::new(root_id)));
+    let _panel_id =
+        tui.open_panel(Box::new(frontend_tui::builtins::ConversationPanel::new(root_id)));
     let _ = tui.step();
 
     tui.inject_key(KeyCode::Char('h'));
@@ -530,10 +519,7 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     assert!(second_turn_seen, "second TurnCompleted must be observed within 5s");
 
     let observed = observed_events(tui.stream());
-    let turns = event_kinds(&observed)
-        .iter()
-        .filter(|k| **k == "turn_completed")
-        .count();
+    let turns = event_kinds(&observed).iter().filter(|k| **k == "turn_completed").count();
     assert!(turns >= 2, "events must include two TurnCompleted events, got {turns}");
 
     address.send(harness_core::Signal::Interrupt).await.ok();
@@ -555,9 +541,8 @@ async fn scenario_sub_agent_viewer_open_and_close() {
         .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
         .try_build()
         .unwrap();
-    let mut tui: TuiSession = session
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui: TuiSession =
+        session.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
 
     let parent_agent = Agent::new(parent_provider, Arc::new(Interactive))
@@ -566,12 +551,9 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     let root_id = handle.id;
     let address = handle.address();
 
-    tui.send(
-        root_id,
-        vec![Box::new(Text { text: "ask researcher".into() }) as Box<dyn Block>],
-    )
-    .await
-    .unwrap();
+    tui.send(root_id, vec![Box::new(Text { text: "ask researcher".into() }) as Box<dyn Block>])
+        .await
+        .unwrap();
 
     // Pump the runtime so the plugin sees the harness events that flow
     // through the TUI broadcast, and wait via the stream for the
@@ -609,10 +591,7 @@ async fn scenario_sub_agent_viewer_open_and_close() {
 
     let observed = observed_events(tui.stream());
     let any_child = observed.iter().any(|oe| {
-        oe.event
-            .as_any()
-            .downcast_ref::<AgentSpawned>()
-            .is_some_and(|s| s.parent == Some(root_id))
+        oe.event.as_any().downcast_ref::<AgentSpawned>().is_some_and(|s| s.parent == Some(root_id))
     });
     assert!(any_child, "events must include AgentSpawned with parent=Some(root_id)");
 
@@ -646,9 +625,8 @@ async fn scenario_no_double_delivery_in_with_tui() {
         .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
         .try_build()
         .unwrap();
-    let mut tui: TuiSession = session
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui: TuiSession =
+        session.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
@@ -656,12 +634,9 @@ async fn scenario_no_double_delivery_in_with_tui() {
     let root_id = handle.id;
     let address = handle.address();
 
-    tui.send(
-        root_id,
-        vec![Box::new(Text { text: "first".into() }) as Box<dyn Block>],
-    )
-    .await
-    .unwrap();
+    tui.send(root_id, vec![Box::new(Text { text: "first".into() }) as Box<dyn Block>])
+        .await
+        .unwrap();
 
     tui.inject_key(KeyCode::Char('x'));
     let _ = tui.step();
@@ -669,18 +644,11 @@ async fn scenario_no_double_delivery_in_with_tui() {
 
     let reply_seen = wait_until_contains(
         tui.stream(),
-        |s| {
-            observed_events(s)
-                .into_iter()
-                .map(|oe| oe.event.clone() as Arc<dyn Event>)
-                .collect()
-        },
+        |s| observed_events(s).into_iter().map(|oe| oe.event.clone() as Arc<dyn Event>).collect(),
         |ev| {
-            ev.as_any()
-                .downcast_ref::<MessageAppended>()
-                .is_some_and(|m| {
-                    m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("only one")
-                })
+            ev.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
+                m.message.role == Role::ASSISTANT && text_of(m).as_deref() == Some("only one")
+            })
         },
         5,
     )

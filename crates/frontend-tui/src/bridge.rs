@@ -76,12 +76,7 @@ impl HarnessBridge {
         let Some(a) = self.harness.agent(agent) else {
             return Err(harness_core::Error::Closed);
         };
-        let delivery = Delivery {
-            from: agent,
-            content,
-            correlation: None,
-            reply_to: None,
-        };
+        let delivery = Delivery { from: agent, content, correlation: None, reply_to: None };
         a.address().send(Signal::Deliver(delivery)).await
     }
 

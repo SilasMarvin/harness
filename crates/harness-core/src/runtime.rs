@@ -61,7 +61,8 @@ pub struct RuntimeShared {
     /// [`crate::event_envelope::ObservedEvent`] envelope — every
     /// consumer subscribes via [`Harness::subscribe`] and dereferences
     /// `ObservedEvent::event` to reach the underlying `Arc<dyn Event>`.
-    pub(crate) envelope_broadcast: tokio::sync::broadcast::Sender<Arc<crate::event_envelope::ObservedEvent>>,
+    pub(crate) envelope_broadcast:
+        tokio::sync::broadcast::Sender<Arc<crate::event_envelope::ObservedEvent>>,
     pub(crate) live_agents: Arc<AtomicUsize>,
     pub(crate) agents: parking_lot::Mutex<HashMap<AgentId, AgentRef>>,
     pub(crate) config: Arc<RuntimeConfig>,
@@ -326,10 +327,7 @@ impl HarnessBuilder {
         // whose `max_seq` returns `Err` propagates the error and the
         // harness is not constructed.
         let start_seq: u64 = match &self.journal {
-            Some(j) => j
-                .max_seq()?
-                .map(|n| n.saturating_add(1))
-                .unwrap_or(0),
+            Some(j) => j.max_seq()?.map(|n| n.saturating_add(1)).unwrap_or(0),
             None => 0,
         };
 
@@ -351,7 +349,10 @@ impl HarnessBuilder {
                     o2.observe_arc(ev).await;
                 }
             });
-            observers.push(ObserverEntry { queue: queue.clone(), task: parking_lot::Mutex::new(Some(task)) });
+            observers.push(ObserverEntry {
+                queue: queue.clone(),
+                task: parking_lot::Mutex::new(Some(task)),
+            });
             bus_queues.push(queue);
         }
 

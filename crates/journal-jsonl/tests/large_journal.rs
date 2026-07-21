@@ -4,15 +4,13 @@
 //! `crates/journal-jsonl/src/lib.rs::scan_max_seq_sync` rehydration
 //! defect on >64 KiB journals:
 //!
-//! - The tail read must advance the start position to the first
-//!   `\n` byte so only fully-written lines are parsed; the previous
-//!   implementation parsed the first partial line as a complete
-//!   record and propagated the resulting parse error before the
-//!   full-scan fallback could rescue the call.
-//! - `write_lock.try_lock()` contention must never be mapped to
-//!   "fresh journal of zero records". The previous implementation
-//!   returned `Ok(None)` on contention, which `HarnessBuilder::try_build`
-//!   interpreted as "start at seq: 0" — the exact opposite of the
+//! - The tail read must advance the start position to the first `\n` byte so only fully-written
+//!   lines are parsed; the previous implementation parsed the first partial line as a complete
+//!   record and propagated the resulting parse error before the full-scan fallback could rescue the
+//!   call.
+//! - `write_lock.try_lock()` contention must never be mapped to "fresh journal of zero records".
+//!   The previous implementation returned `Ok(None)` on contention, which
+//!   `HarnessBuilder::try_build` interpreted as "start at seq: 0" — the exact opposite of the
 //!   canonical restart-stability contract.
 //!
 //! Each test writes enough records to overflow the 64 KiB tail and
@@ -57,19 +55,10 @@ async fn max_seq_succeeds_on_journal_overflowing_64kib_tail() {
         journal.append(&make_record(seq, agent)).await.unwrap();
     }
     let size = std::fs::metadata(&path).unwrap().len();
-    assert!(
-        size > 64 * 1024,
-        "test fixture must overflow the 64 KiB tail; got size={size}",
-    );
+    assert!(size > 64 * 1024, "test fixture must overflow the 64 KiB tail; got size={size}",);
 
-    let max = journal
-        .max_seq()
-        .expect("max_seq must succeed on a healthy >64 KiB journal");
-    assert_eq!(
-        max,
-        Some(999),
-        "max_seq must return the highest seq appended; got {max:?}",
-    );
+    let max = journal.max_seq().expect("max_seq must succeed on a healthy >64 KiB journal");
+    assert_eq!(max, Some(999), "max_seq must return the highest seq appended; got {max:?}",);
 }
 
 /// `max_seq` returns the correct value when the tail window happens
@@ -98,8 +87,7 @@ async fn max_seq_handles_tail_starting_mid_line() {
     let size = std::fs::metadata(&path).unwrap().len();
     assert!(size > 64 * 1024, "fixture must overflow 64 KiB tail; got {size}");
 
-    let max = journal
-        .max_seq()
-        .expect("max_seq must succeed on a journal whose tail starts mid-line");
+    let max =
+        journal.max_seq().expect("max_seq must succeed on a journal whose tail starts mid-line");
     assert_eq!(max, Some(999));
 }

@@ -12,9 +12,9 @@ use common::ScriptedProvider;
 use harness_core::Agent;
 use harness_core::Chat;
 use harness_core::Harness;
-use harness_core::runtime::Observer;
 use harness_core::event::AgentFinished;
 use harness_core::event::AgentSpawned;
+use harness_core::runtime::Observer;
 
 #[derive(Default)]
 struct CountingObserver {
@@ -35,10 +35,7 @@ impl CountingObserver {
 
 #[async_trait::async_trait]
 impl Observer for CountingObserver {
-    async fn observe_arc(
-        &self,
-        event: std::sync::Arc<dyn harness_core::Event>,
-    ) {
+    async fn observe_arc(&self, event: std::sync::Arc<dyn harness_core::Event>) {
         if event.as_any().is::<AgentSpawned>() {
             *self.spawned.lock() += 1;
         }
@@ -72,24 +69,17 @@ async fn shutdown_observers_terminates_within_deadline() {
     }
     assert!(observer.spawned() >= 1, "observer must see AgentSpawned");
 
-    let result = harness
-        .shutdown_observers(Duration::from_millis(100))
-        .await;
+    let result = harness.shutdown_observers(Duration::from_millis(100)).await;
     assert_eq!(
         result.remaining, 0,
         "all observer tasks must resolve within the deadline; remaining={}",
         result.remaining,
     );
-    assert!(
-        result.dispatch_finished,
-        "dispatch must finish within its half-budget",
-    );
+    assert!(result.dispatch_finished, "dispatch must finish within its half-budget",);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn drop_without_shutdown_observers_still_terminates_observer() {
-
-
     let observer = Arc::new(CountingObserver::default());
     let harness = Harness::builder().observer(observer.clone()).build();
     let provider = ScriptedProvider::new(vec![ScriptStep::text("done")]);
@@ -107,22 +97,16 @@ async fn drop_without_shutdown_observers_still_terminates_observer() {
     let tasks = harness.take_observer_tasks();
     drop(harness);
 
-    let result = tokio::time::timeout(
-        Duration::from_millis(200),
-        async {
-            let mut joined = 0usize;
-            for task in tasks {
-                let _ = tokio::time::timeout(Duration::from_millis(150), task).await;
-                joined += 1;
-            }
-            joined
-        },
-    )
+    let result = tokio::time::timeout(Duration::from_millis(200), async {
+        let mut joined = 0usize;
+        for task in tasks {
+            let _ = tokio::time::timeout(Duration::from_millis(150), task).await;
+            joined += 1;
+        }
+        joined
+    })
     .await;
-    assert!(
-        result.is_ok(),
-        "observer tasks must terminate after Harness drop within 200ms",
-    );
+    assert!(result.is_ok(), "observer tasks must terminate after Harness drop within 200ms",);
 }
 
 /// Regression test for the `Harness::Drop` lifecycle bug.
@@ -176,10 +160,7 @@ async fn dropping_a_clone_does_not_cancel_the_runtime() {
         .expect("second agent must complete within 2s")
         .expect("second agent must finish without error");
     let text = outcome.text();
-    assert!(
-        text.contains("second"),
-        "second agent must produce its scripted text; got {text:?}",
-    );
+    assert!(text.contains("second"), "second agent must produce its scripted text; got {text:?}",);
 
     // Now drop the original — the dispatch owner — and confirm the
     // observer tasks terminate. This keeps the original

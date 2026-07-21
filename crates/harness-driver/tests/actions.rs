@@ -2,17 +2,14 @@
 //!
 //! These tests pin the new typed `send` / `request_cancel` contract:
 //!
-//! - `BuiltSession::send` (and therefore `HarnessSession::send` /
-//!   `TuiSession::send` via projection) returns
-//!   `Result<DeliveryOutcome, ActionError>`.
+//! - `BuiltSession::send` (and therefore `HarnessSession::send` / `TuiSession::send` via
+//!   projection) returns `Result<DeliveryOutcome, ActionError>`.
 //! - `BuiltSession::request_cancel` returns `CancelOutcome`.
-//! - The unbounded background command queue (`BridgeCommand` over an
-//!   `mpsc::UnboundedSender`) is deleted from `harness-driver`; the
-//!   new harness-only path is a direct awaited
+//! - The unbounded background command queue (`BridgeCommand` over an `mpsc::UnboundedSender`) is
+//!   deleted from `harness-driver`; the new harness-only path is a direct awaited
 //!   `Address::send(Signal::Deliver)`.
-//! - TUI-mode `send` returns [`DeliveryOutcome::Bridged`] after the
-//!   synchronous bridge enqueue (per the TUI-bridge fallback decision
-//!   recorded in `build-status.md`).
+//! - TUI-mode `send` returns [`DeliveryOutcome::Bridged`] after the synchronous bridge enqueue (per
+//!   the TUI-bridge fallback decision recorded in `build-status.md`).
 //!
 //! The test plan in `plan.md` Phase 5 lists these scenarios; they live
 //! here in `tests/actions.rs` rather than `tests/harness_only.rs` or
@@ -96,9 +93,10 @@ async fn awaited_send_on_live_agent_yields_accepted_and_message_appended() {
         .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
         .filter(|m| {
             m.message.role == Role::USER
-                && m.message.content.iter().any(|b| {
-                    b.as_any().downcast_ref::<Text>().is_some_and(|t| t.text == "hi")
-                })
+                && m.message
+                    .content
+                    .iter()
+                    .any(|b| b.as_any().downcast_ref::<Text>().is_some_and(|t| t.text == "hi"))
         })
         .count();
     assert_eq!(
@@ -152,10 +150,9 @@ async fn send_on_finished_agent_yields_unknown_agent_without_address_send() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let observed = session.stream().events_since(cursor_before);
     let new_message_appended = match observed {
-        harness_driver::EventsSinceOutcome::Events(events) => events
-            .iter()
-            .filter(|ev| common::event_kind(&*ev.event) == "message_appended")
-            .count(),
+        harness_driver::EventsSinceOutcome::Events(events) => {
+            events.iter().filter(|ev| common::event_kind(&*ev.event) == "message_appended").count()
+        }
         harness_driver::EventsSinceOutcome::CursorExpired { .. } => {
             panic!("stream cursor unexpectedly expired after a no-op send");
         }
@@ -179,9 +176,8 @@ async fn tui_mode_send_returns_accepted() {
         .mode(EventMode::WithTui { width: 40, height: 5 })
         .try_build()
         .unwrap();
-    let mut tui: TuiSession = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui: TuiSession =
+        built.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
@@ -273,11 +269,9 @@ async fn request_cancel_yields_requested_then_already_finished() {
 /// Phase 5: the public action surface on `BuiltSession` forwards to
 /// the typed view. This test asserts the shared shape:
 ///
-/// - `BuiltSession::send(...).await` returns
-///   `Result<DeliveryOutcome, ActionError>` regardless of which mode
-///   the session was built in.
-/// - `BuiltSession::request_cancel(...)` returns `CancelOutcome`
-///   regardless of mode.
+/// - `BuiltSession::send(...).await` returns `Result<DeliveryOutcome, ActionError>` regardless of
+///   which mode the session was built in.
+/// - `BuiltSession::request_cancel(...)` returns `CancelOutcome` regardless of mode.
 #[tokio::test(flavor = "multi_thread")]
 async fn built_session_send_and_request_cancel_share_typed_shape() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("ack")]);

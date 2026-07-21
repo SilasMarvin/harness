@@ -4,17 +4,15 @@
 //! These tests cover the four required regression checks from the Phase 2
 //! plan:
 //!
-//! 1. **Cursor advancement without duplicates** — a live cursor never
-//!    observes the same sequence number twice.
-//! 2. **Lag surfacing on broadcast overflow** — when the harness's
-//!    broadcast channel is overrun, `wait_for` returns a typed
-//!    `Lagged { from, to }` outcome rather than a timeout or an empty
+//! 1. **Cursor advancement without duplicates** — a live cursor never observes the same sequence
+//!    number twice.
+//! 2. **Lag surfacing on broadcast overflow** — when the harness's broadcast channel is overrun,
+//!    `wait_for` returns a typed `Lagged { from, to }` outcome rather than a timeout or an empty
 //!    queue.
-//! 3. **Cursor expiry after bounded retention** — once the stream's
-//!    bounded deque drops an event, a stale cursor produces
-//!    `CursorExpired { oldest_alive }` rather than an empty `Vec`.
-//! 4. **Timeout-vs-lagged discrimination** — a deadline that elapses
-//!    without a matching event cleanly returns `WaitOutcome::Timeout`.
+//! 3. **Cursor expiry after bounded retention** — once the stream's bounded deque drops an event, a
+//!    stale cursor produces `CursorExpired { oldest_alive }` rather than an empty `Vec`.
+//! 4. **Timeout-vs-lagged discrimination** — a deadline that elapses without a matching event
+//!    cleanly returns `WaitOutcome::Timeout`.
 //!
 //! The unit tests in `crates/harness-driver/src/stream.rs` cover the
 //! `EventStream` internals directly (capacity, lag accounting, notify
@@ -57,13 +55,7 @@ async fn spawn_one_chat_agent() -> (BuiltSession, harness_core::AgentId) {
     let harness = session.harness().clone();
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let agent = Agent::new(provider, Arc::new(Chat));
-    let id = harness
-        .spawn(agent)
-        .prompt("init")
-        .execute()
-        .await
-        .expect("spawn should succeed")
-        .id;
+    let id = harness.spawn(agent).prompt("init").execute().await.expect("spawn should succeed").id;
     (session, id)
 }
 
@@ -79,10 +71,7 @@ const BROADCAST_CAPACITY: u64 = 1024;
 
 #[test]
 fn stream_cursor_advances_without_duplicates() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let session = rt.block_on(async {
         // Spawn a few chat agents to drive the harness.
         let session = make_session();
@@ -137,50 +126,33 @@ fn stream_cursor_advances_without_duplicates() {
     let mut sorted = seen.clone();
     sorted.sort_unstable();
     sorted.dedup();
-    assert_eq!(
-        sorted.len(),
-        seen.len(),
-        "no duplicate sequences across iterations"
-    );
+    assert_eq!(sorted.len(), seen.len(), "no duplicate sequences across iterations");
     assert!(!seen.is_empty(), "expected at least one event from chat agents");
 }
 
 #[test]
 fn stream_wait_for_times_out_cleanly_when_no_match() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let session = make_session();
         let stream: &EventStream = session.stream();
         // Wait for an event that will never arrive, with a short
         // deadline. The result must be WaitOutcome::Timeout, never
         // Satisfied with a synthetic empty outcome.
-        let outcome = stream
-            .wait_for(|_| false, Duration::from_millis(50))
-            .await;
-        assert!(
-            matches!(outcome, WaitOutcome::Timeout),
-            "expected Timeout, got {outcome:?}"
-        );
+        let outcome = stream.wait_for(|_| false, Duration::from_millis(50)).await;
+        assert!(matches!(outcome, WaitOutcome::Timeout), "expected Timeout, got {outcome:?}");
     });
 }
 
 #[test]
 fn stream_wait_for_event_of_kind_returns_event() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let (session, _id) = spawn_one_chat_agent().await;
         let stream = session.stream();
         // agent_finished is guaranteed after the agent runs to
         // completion.
-        let outcome = stream
-            .wait_for_event_of_kind("agent_finished", Duration::from_secs(5))
-            .await;
+        let outcome = stream.wait_for_event_of_kind("agent_finished", Duration::from_secs(5)).await;
         match outcome {
             WaitOutcome::Satisfied(EventStreamOutcome::Event(observed)) => {
                 assert_eq!(event_kind_of(&observed), "agent_finished");
@@ -200,10 +172,7 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
     // passed whether or not the consumer kept up — has been replaced
     // with a hard requirement that the surfaced outcome is `Lagged`,
     // so a regression that swallowed `Lagged` would now be caught.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let session = make_session();
         let harness = session.harness().clone();
@@ -284,23 +253,16 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
 
 #[test]
 fn stream_wait_for_finished_resolves_for_known_agent() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let (session, id) = spawn_one_chat_agent().await;
         let stream = session.stream();
-        let outcome = stream
-            .wait_for_finished(id, Duration::from_secs(5))
-            .await;
+        let outcome = stream.wait_for_finished(id, Duration::from_secs(5)).await;
         match outcome {
             WaitOutcome::Satisfied(EventStreamOutcome::Event(observed)) => {
-                if let Some(af) = observed
-                    .event
-                    .as_any()
-                    .downcast_ref::<harness_core::AgentFinished>(
-                ) {
+                if let Some(af) =
+                    observed.event.as_any().downcast_ref::<harness_core::AgentFinished>()
+                {
                     assert_eq!(af.agent, id);
                 } else {
                     panic!("expected AgentFinished, got {:?}", observed.event);
@@ -313,17 +275,12 @@ fn stream_wait_for_finished_resolves_for_known_agent() {
 
 #[test]
 fn stream_wait_for_finished_times_out_for_unknown_agent() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let session = make_session();
         let stream = session.stream();
         let unknown = harness_core::AgentId::alloc();
-        let outcome = stream
-            .wait_for_finished(unknown, Duration::from_millis(50))
-            .await;
+        let outcome = stream.wait_for_finished(unknown, Duration::from_millis(50)).await;
         assert!(
             matches!(outcome, WaitOutcome::Timeout),
             "expected Timeout for an unknown agent, got {outcome:?}"
@@ -337,18 +294,13 @@ fn stream_cursor_advances_past_lag_outcomes() {
     // cursor must reflect the gap (i.e., the next event has a sequence
     // number past the Lagged.to). The events_since call with a fresh
     // cursor=0 must never duplicate or regress.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let (session, _id) = spawn_one_chat_agent().await;
         let stream = session.stream();
         // Wait for at least one event to ensure the consumer drained
         // the broadcast.
-        let _ = stream
-            .wait_for(|_| true, Duration::from_secs(5))
-            .await;
+        let _ = stream.wait_for(|_| true, Duration::from_secs(5)).await;
         let cursor_before = stream.cursor();
         // Drain more agents and verify the cursor strictly advances.
         let harness = session.harness().clone();
@@ -388,22 +340,17 @@ fn stream_cursor_advances_past_lag_outcomes() {
 ///
 /// 1. Attaches session A first.
 /// 2. Dispatches an event so A's stream has a non-zero cursor.
-/// 3. Attaches session B so B starts fresh; its bus-anchored
-///    counter is independent of A's but the bus's `seq: u64` is
-///    already past 0 by the time B subscribes.
+/// 3. Attaches session B so B starts fresh; its bus-anchored counter is independent of A's but the
+///    bus's `seq: u64` is already past 0 by the time B subscribes.
 /// 4. Dispatches a second, uniquely-identifiable event.
-/// 5. Asserts both A and B observe the SAME `ObservedEvent::sequence`
-///    for that second event.
+/// 5. Asserts both A and B observe the SAME `ObservedEvent::sequence` for that second event.
 ///
 /// A regression to stream-local counters would now produce
 /// divergent seqs for the second event (A's local counter would be
 /// N+1, B's local counter would be 1) and the assertion would fail.
 #[test]
 fn cross_session_observes_equal_sequence_for_same_event() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let shared_harness = Arc::new(Harness::builder().build());
 

@@ -239,11 +239,12 @@ fn now_millis() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::Error;
     use crate::event::AgentFinished;
     use crate::id::AgentId;
-    use crate::Error;
-    use std::time::Duration;
 
     fn ev() -> Arc<dyn Event> {
         Arc::new(AgentFinished { agent: AgentId::alloc(), error: None })
@@ -277,12 +278,7 @@ mod tests {
             } else {
                 assert_eq!(info.dropped, 1, "exactly one drop per overflow (i={i})");
             }
-            assert!(
-                q.len() <= cap,
-                "queue length {} exceeded cap {} at i={i}",
-                q.len(),
-                cap
-            );
+            assert!(q.len() <= cap, "queue length {} exceeded cap {} at i={i}", q.len(), cap);
         }
         assert_eq!(q.len(), cap);
         let expected_drops = (cap * 10 - cap) as u64;

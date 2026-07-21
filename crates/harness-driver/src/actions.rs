@@ -122,11 +122,10 @@ impl<T> From<PoisonError<T>> for ActionError {
 /// The enum carries the two outcomes a correctness-oriented caller
 /// needs to distinguish:
 ///
-/// - [`DriverError::ErrorsObserved`] — the requested range is
-///   entirely alive and contained error-tagged events.
-/// - [`DriverError::IncompleteHistory`] — the requested range is
-///   NOT entirely alive; the helper cannot certify "no errors" and
-///   surfaces the gap instead.
+/// - [`DriverError::ErrorsObserved`] — the requested range is entirely alive and contained
+///   error-tagged events.
+/// - [`DriverError::IncompleteHistory`] — the requested range is NOT entirely alive; the helper
+///   cannot certify "no errors" and surfaces the gap instead.
 ///
 /// Round 2 fix #7: the previous implementation returned
 /// `Ok(())` on a `CursorExpired` outcome (treating the gapped
@@ -143,18 +142,14 @@ pub enum DriverError {
     ///
     /// "Error-tagged" is defined narrowly (mirroring
     /// `docs/harness-driver-bugs-and-wishlist.md` decision #4):
-    /// - [`harness_core::AgentFinished`] events whose `error` field
-    ///   is `Some(_)`.
-    /// - [`harness_core::ToolCallCompleted`] events whose
-    ///   `is_error` field is `true`.
+    /// - [`harness_core::AgentFinished`] events whose `error` field is `Some(_)`.
+    /// - [`harness_core::ToolCallCompleted`] events whose `is_error` field is `true`.
     ///
     /// A `text_delta` event carrying an "Error: ..." payload is
     /// **not** classified as an error event by this helper; the
     /// stream's `events_since` + manual `downcast_ref` walk remains
     /// the canonical way to inspect text payloads.
-    ErrorsObserved {
-        events: Vec<Arc<ObservedEvent>>,
-    },
+    ErrorsObserved { events: Vec<Arc<ObservedEvent>> },
     /// The requested range is not entirely alive in the stream. The
     /// helper cannot certify "no errors" because error events may
     /// have been dropped from retention (or have not yet been
@@ -205,7 +200,11 @@ impl std::fmt::Display for DriverError {
         match self {
             Self::ErrorsObserved { events } => {
                 let n = events.len();
-                write!(f, "{n} error-tagged event{} observed since checkpoint", if n == 1 { "" } else { "s" })
+                write!(
+                    f,
+                    "{n} error-tagged event{} observed since checkpoint",
+                    if n == 1 { "" } else { "s" }
+                )
             }
             Self::IncompleteHistory { reason } => match reason {
                 IncompleteHistoryReason::CursorExpired { oldest_alive, requested } => {
@@ -215,10 +214,7 @@ impl std::fmt::Display for DriverError {
                     )
                 }
                 IncompleteHistoryReason::Lagged { from, to } => {
-                    write!(
-                        f,
-                        "history is incomplete: pending lag range [{from}, {to}]",
-                    )
+                    write!(f, "history is incomplete: pending lag range [{from}, {to}]",)
                 }
             },
         }

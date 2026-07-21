@@ -131,9 +131,8 @@ async fn tui_mode_injects_key_into_panel() {
         .with_panel(Box::new(RecordingPanel::new(record.clone())))
         .try_build()
         .unwrap();
-    let mut tui: TuiSession = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui: TuiSession =
+        built.into_tui().expect("WithTui session must project onto TuiSession");
     tui.inject_key(KeyCode::Char('x'));
     let _ = tui.step();
 
@@ -151,9 +150,8 @@ async fn tui_mode_render_returns_text_after_panel_writes() {
         .with_panel(Box::new(HelloPanel))
         .try_build()
         .unwrap();
-    let mut tui: TuiSession = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui: TuiSession =
+        built.into_tui().expect("WithTui session must project onto TuiSession");
 
     // First step draws the initial framebuffer; HelloPanel paints "hello".
     let _ = tui.step();
@@ -174,9 +172,8 @@ async fn tui_mode_can_be_combined_with_harness_events() {
         .try_build()
         .unwrap();
     let harness_arc = built.harness().clone();
-    let mut tui: TuiSession = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui: TuiSession =
+        built.into_tui().expect("WithTui session must project onto TuiSession");
 
     // Drive a scripted agent so we get a `TextDelta` broadcast. Using
     // `Interactive` (rather than `Chat`) lets `session.send` deterministically
@@ -188,12 +185,7 @@ async fn tui_mode_can_be_combined_with_harness_events() {
     let root_id = handle.id;
     let address = handle.address();
 
-    tui.send(
-        root_id,
-        vec![Box::new(Text { text: "go".into() }) as Box<dyn Block>],
-    )
-    .await
-    .unwrap();
+    tui.send(root_id, vec![Box::new(Text { text: "go".into() }) as Box<dyn Block>]).await.unwrap();
 
     // The `send` enqueues a `Deliver` onto the TUI runtime's bridge
     // task (returning `DeliveryOutcome::Bridged`); the agent needs to
@@ -244,9 +236,8 @@ async fn tui_mode_drain_until_quiescent_returns_cap_exceeded() {
         .mode(EventMode::WithTui { width: 40, height: 5 })
         .try_build()
         .unwrap();
-    let mut tui: TuiSession = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui: TuiSession =
+        built.into_tui().expect("WithTui session must project onto TuiSession");
 
     // Tighten the cap. `set_step_cap` is the documented override
     // path. With cap=1, the loop's iteration-2 cap check (`count
@@ -290,9 +281,8 @@ async fn tui_mode_send_returns_bridged() {
         .mode(EventMode::WithTui { width: 40, height: 5 })
         .try_build()
         .unwrap();
-    let mut tui: TuiSession = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let mut tui: TuiSession =
+        built.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
@@ -328,9 +318,7 @@ async fn tui_mode_send_to_unknown_agent_yields_unknown_agent() {
         .mode(EventMode::WithTui { width: 40, height: 5 })
         .try_build()
         .unwrap();
-    let tui: TuiSession = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let tui: TuiSession = built.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
 
     let bogus = harness_core::AgentId::alloc();
@@ -358,9 +346,7 @@ async fn tui_mode_request_cancel_unknown_then_requested() {
         .mode(EventMode::WithTui { width: 40, height: 5 })
         .try_build()
         .unwrap();
-    let tui: TuiSession = built
-        .into_tui()
-        .expect("WithTui session must project onto TuiSession");
+    let tui: TuiSession = built.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
@@ -415,11 +401,8 @@ async fn tui_step_surfaces_lag_on_broadcast_overflow() {
     // receiver is polled only by step(), so it lags.
     for _ in 0..400 {
         let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
-        let _ = harness_arc
-            .spawn(Agent::new(provider, Arc::new(Chat)))
-            .prompt("init")
-            .execute()
-            .await;
+        let _ =
+            harness_arc.spawn(Agent::new(provider, Arc::new(Chat))).prompt("init").execute().await;
     }
 
     // Give the bus time to dispatch all events; the TUI receiver

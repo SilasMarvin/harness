@@ -66,11 +66,10 @@ async fn harness_only_with_panel_is_rejected_at_build() {
     // incompatible configuration. The builder rejects it with a typed
     // `ConfigError::IncompatibleConfig` from both `build()` and
     // `try_build()`.
-    let res: Result<BuiltSession, ConfigError> =
-        DriverSession::builder(Harness::builder())
-            .mode(EventMode::HarnessOnly)
-            .with_panel(Box::new(NoopPanel))
-            .try_build();
+    let res: Result<BuiltSession, ConfigError> = DriverSession::builder(Harness::builder())
+        .mode(EventMode::HarnessOnly)
+        .with_panel(Box::new(NoopPanel))
+        .try_build();
     match res {
         Err(ConfigError::IncompatibleConfig { message }) => {
             assert!(
@@ -252,11 +251,10 @@ async fn builder_validate_rejects_with_plugin_in_harness_only() {
     // `with_plugin` is also incompatible with `HarnessOnly`. Plugins
     // only fire inside the TUI runtime, so the builder rejects them
     // when no TUI is mounted.
-    let res: Result<BuiltSession, ConfigError> =
-        DriverSession::builder(Harness::builder())
-            .mode(EventMode::HarnessOnly)
-            .with_plugin(Box::new(NoopPlugin))
-            .try_build();
+    let res: Result<BuiltSession, ConfigError> = DriverSession::builder(Harness::builder())
+        .mode(EventMode::HarnessOnly)
+        .with_plugin(Box::new(NoopPlugin))
+        .try_build();
     match res {
         Err(ConfigError::IncompatibleConfig { message }) => {
             assert!(
@@ -297,12 +295,7 @@ impl frontend_tui::Panel for NoopPanel {
 struct NoopPlugin;
 
 impl frontend_tui::Plugin for NoopPlugin {
-    fn update(
-        &mut self,
-        _event: &frontend_tui::Event,
-        _cx: &mut frontend_tui::PluginContext<'_>,
-    ) {
-    }
+    fn update(&mut self, _event: &frontend_tui::Event, _cx: &mut frontend_tui::PluginContext<'_>) {}
 }
 
 // Pin `DriverSessionBuilder` as used by this file so a future refactor

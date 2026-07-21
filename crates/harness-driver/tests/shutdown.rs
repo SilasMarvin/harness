@@ -2,17 +2,15 @@
 //!
 //! These tests pin the new shutdown contract:
 //!
-//! - [`DriverSession::shutdown`] consumes the session, cancels the
-//!   harness's `cancel_root`, joins observer tasks within
-//!   [`harness_driver::SHUTDOWN_OBSERVERS_DEADLINE`], closes the
+//! - [`DriverSession::shutdown`] consumes the session, cancels the harness's `cancel_root`, joins
+//!   observer tasks within [`harness_driver::SHUTDOWN_OBSERVERS_DEADLINE`], closes the
 //!   [`EventStream`], and returns a [`ShutdownReport`].
-//! - A `send` call made while the session's `shutting_down` flag is
-//!   set returns [`DeliveryOutcome::ShuttingDown`].
-//! - [`EventStream::wait_for_finished`] after shutdown returns
-//!   `WaitOutcome::Closed` (or `Satisfied(Event(AgentFinished))`
-//!   when the matching event is still buffered).
-//! - Dropping a session without calling `shutdown` still terminates
-//!   observer tasks via [`Harness`]'s `Drop` impl (Phase 1).
+//! - A `send` call made while the session's `shutting_down` flag is set returns
+//!   [`DeliveryOutcome::ShuttingDown`].
+//! - [`EventStream::wait_for_finished`] after shutdown returns `WaitOutcome::Closed` (or
+//!   `Satisfied(Event(AgentFinished))` when the matching event is still buffered).
+//! - Dropping a session without calling `shutdown` still terminates observer tasks via
+//!   [`Harness`]'s `Drop` impl (Phase 1).
 //!
 //! The five-step shutdown sequence is exercised end-to-end in
 //! `shutdown_with_live_agent_cancels_and_joins_observer`. The
@@ -138,10 +136,7 @@ async fn shutdown_with_live_agent_cancels_and_joins_observer() {
         .await
         .expect("drain task did not return within 2s after shutdown")
         .expect("drain task panicked");
-    assert!(
-        saw_finished,
-        "broadcast receiver must observe AgentFinished before seeing Closed",
-    );
+    assert!(saw_finished, "broadcast receiver must observe AgentFinished before seeing Closed",);
 }
 
 /// Phase 6: a `send` call on a session whose `shutting_down` flag is
@@ -165,15 +160,9 @@ async fn send_returns_shutting_down_when_session_flag_is_set() {
     let id = handle.id;
 
     // Sanity: send before the flag flips returns Accepted.
-    let pre = built
-        .send(id, content_block("pre"))
-        .await
-        .expect("send must not surface ActionError");
-    assert_eq!(
-        pre,
-        DeliveryOutcome::Accepted,
-        "send before flag-flip must return Accepted",
-    );
+    let pre =
+        built.send(id, content_block("pre")).await.expect("send must not surface ActionError");
+    assert_eq!(pre, DeliveryOutcome::Accepted, "send before flag-flip must return Accepted",);
 
     // Flip the flag via the test-only accessor. The accessor does
     // NOT consume the session, so the next send sees the flag.
@@ -183,10 +172,8 @@ async fn send_returns_shutting_down_when_session_flag_is_set() {
 
     // A new send call after the flag is set returns ShuttingDown
     // immediately, before any live-map or mailbox lookup.
-    let outcome = built
-        .send(id, content_block("post"))
-        .await
-        .expect("send must not surface ActionError");
+    let outcome =
+        built.send(id, content_block("post")).await.expect("send must not surface ActionError");
     assert_eq!(
         outcome,
         DeliveryOutcome::ShuttingDown,
@@ -313,14 +300,12 @@ async fn drop_without_shutdown_still_terminates_observers() {
     // generous bound here is to absorb scheduler jitter in CI.
     let join_deadline = Duration::from_secs(5) + Duration::from_millis(100);
     for (idx, task) in observer_tasks.into_iter().enumerate() {
-        let join_result = tokio::time::timeout(join_deadline, task)
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "observer task #{idx} did not join within \
+        let join_result = tokio::time::timeout(join_deadline, task).await.unwrap_or_else(|_| {
+            panic!(
+                "observer task #{idx} did not join within \
                      {join_deadline:?} after session drop",
-                )
-            });
+            )
+        });
         join_result.unwrap_or_else(|e| {
             panic!("observer task #{idx} panicked during join: {e}");
         });
@@ -352,10 +337,8 @@ async fn shutdown_with_parked_send_returns_shutting_down_within_100ms() {
     let id = handle.id;
 
     // Sanity: a send before any flag-flip returns Accepted.
-    let pre = built
-        .send(id, content_block("pre"))
-        .await
-        .expect("send must not surface ActionError");
+    let pre =
+        built.send(id, content_block("pre")).await.expect("send must not surface ActionError");
     assert_eq!(pre, DeliveryOutcome::Accepted);
 
     // Race a send against shutdown via the harness's address. The
