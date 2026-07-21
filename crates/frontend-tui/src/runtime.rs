@@ -17,6 +17,7 @@ use harness_core::Harness;
 use harness_core::ObservedEvent;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::bridge::HarnessBridge;
@@ -62,8 +63,10 @@ pub struct Runtime {
     pub(super) pending_harness: VecDeque<Arc<dyn HarnessEvent>>,
     pub(super) pending_input: VecDeque<InputEvent>,
     pub(super) pending_tui: VecDeque<TuiEvent>,
-    /// Set by the global `q`/Esc/Ctrl-C binding; surfaces through `step`.
+    /// Set by the global `q`/Esc/Ctrl-C binding or the quit handle;
+    /// surfaces through `step`.
     pub(super) quit_requested: bool,
+    pub(super) quit_token: CancellationToken,
 }
 
 impl Runtime {
@@ -81,6 +84,26 @@ impl Runtime {
             pending_input: VecDeque::new(),
             pending_tui: VecDeque::new(),
             quit_requested: false,
+            quit_token: CancellationToken::new(),
+        }
+    }
+
+    pub fn quit_handle(&self) -> QuitHandle {
+        QuitHandle { token: self.quit_token.clone() }
+    }
+
+    fn request_quit(&mut self) {
+        self.quit_requested = true;
+        self.quit_token.cancel();
+        self.dirty = true;
+    }
+
+    fn observe_quit(&mut self) -> bool {
+        if self.quit_token.is_cancelled() {
+            self.request_quit();
+            true
+        } else {
+            false
         }
     }
 
@@ -163,8 +186,7 @@ impl Runtime {
                 || (matches!(k.code, KeyCode::Char('c'))
                     && k.modifiers.contains(KeyModifiers::CONTROL));
             if quit {
-                self.quit_requested = true;
-                self.dirty = true;
+                self.request_quit();
                 return Handled::Consumed;
             }
             if matches!(k.code, KeyCode::Tab) {
@@ -272,6 +294,28 @@ impl Runtime {
     }
 }
 
+/// A cloneable handle that requests a [`Tui`] to quit.
+///
+/// Calling [`Self::quit`] is idempotent and can be done from any task or
+/// thread. The next runtime step observes the cancellation and returns
+/// [`StepOutcome::Quit`].
+#[derive(Clone)]
+pub struct QuitHandle {
+    token: CancellationToken,
+}
+
+impl QuitHandle {
+    /// Request that the associated TUI stop its event loop.
+    pub fn quit(&self) {
+        self.token.cancel();
+    }
+
+    /// Return whether a quit request has been signalled.
+    pub fn is_quit_requested(&self) -> bool {
+        self.token.is_cancelled()
+    }
+}
+
 /// Outcome of one `Runtime::step` call. Used by both the live loop and tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum StepOutcome {
@@ -295,9 +339,18 @@ impl Tui {
         TuiBuilder::new()
     }
 
+    /// Return a cloneable handle that can stop this TUI from outside its
+    /// event loop.
+    pub fn quit_handle(&self) -> QuitHandle {
+        self.runtime.quit_handle()
+    }
+
     /// Run the TUI. Sets up the terminal, runs the event loop, restores the
     /// terminal on exit (RAII guard).
     pub async fn run(mut self) -> Result<()> {
+        if self.runtime.observe_quit() {
+            return Ok(());
+        }
         let _guard = TerminalGuard::new().context("entering raw mode")?;
 
         let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))
@@ -350,6 +403,10 @@ impl Runtime {
         input: &mut EventStream,
         tick: &mut tokio::time::Interval,
     ) -> StepOutcome {
+        if self.observe_quit() {
+            return StepOutcome::Quit;
+        }
+
         // Test seams first: drain any events the test injected.
         if let Some(ev) = self.pending_harness.pop_front() {
             self.dispatch_broadcast(&Event::Harness(ev));
@@ -374,9 +431,11 @@ impl Runtime {
             Harness(Option<Arc<ObservedEvent>>),
             Input(Option<CtEvent>),
             Tick,
+            Quit,
         }
         let cr = tokio::select! {
             biased;
+            _ = self.quit_token.cancelled() => Source::Quit,
             res = harness_rx.recv() => Source::Harness(res.ok()),
             ce = input.next() => Source::Input(ce.and_then(|r| r.ok())),
             _ = tick.tick() => Source::Tick,
@@ -390,7 +449,14 @@ impl Runtime {
                 self.dispatch_broadcast(&Event::Harness(he.event.clone()));
                 if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp }
             }
-            Source::Harness(None) => StepOutcome::Quit,
+            Source::Harness(None) => {
+                self.request_quit();
+                StepOutcome::Quit
+            }
+            Source::Quit => {
+                self.request_quit();
+                StepOutcome::Quit
+            }
             Source::Input(Some(ct)) => {
                 match ct {
                     CtEvent::Key(k) => {
@@ -552,6 +618,9 @@ pub mod test_seam {
         /// Process one injected event (or return `NoOp` if none pending).
         /// Returns the step outcome. Use [`commit_commands`] afterwards.
         pub fn step_one(&mut self) -> StepOutcome {
+            if self.observe_quit() {
+                return StepOutcome::Quit;
+            }
             if let Some(ev) = self.pending_harness.pop_front() {
                 self.dispatch_broadcast(&Event::Harness(ev));
             } else if let Some(ev) = self.pending_tui.pop_front() {

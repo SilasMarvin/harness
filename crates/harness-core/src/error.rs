@@ -1,9 +1,33 @@
+use serde::Deserialize;
+use serde::Serialize;
 use thiserror::Error;
+
+/// Why a runtime operation was cancelled.
+///
+/// Lets callers distinguish an explicit `request_cancel` from an
+/// upstream shutdown (e.g. the runtime-owning [`crate::Harness`] being
+/// dropped). Agents within a session see the cancellation as
+/// `UserRequested` because they don't have visibility into the source
+/// — the distinction is meaningful at the harness boundary, not inside
+/// the per-agent event loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelReason {
+    /// Cancellation triggered by an explicit `request_cancel` call or
+    /// propagated from upstream cancellation the source of which the
+    /// observing task can't attribute (e.g. an agent receiving its
+    /// parent's cancel signal).
+    UserRequested,
+    /// Cancellation triggered by the runtime-owning [`crate::Harness`]
+    /// being dropped. Only the dispatch-task owner surfaces this
+    /// reason; non-owning clones must not cancel (see `Harness::Drop`).
+    OwnerDropped,
+}
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("cancelled")]
-    Cancelled,
+    #[error("cancelled: {0:?}")]
+    Cancelled(CancelReason),
 
     #[error("budget exceeded: {0}")]
     BudgetExceeded(String),
@@ -34,3 +58,24 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_reason_serializes_to_snake_case() {
+        let user = serde_json::to_string(&CancelReason::UserRequested).unwrap();
+        let owner = serde_json::to_string(&CancelReason::OwnerDropped).unwrap();
+        assert_eq!(user, "\"user_requested\"");
+        assert_eq!(owner, "\"owner_dropped\"");
+    }
+
+    #[test]
+    fn cancelled_error_carries_reason_in_display() {
+        let err = Error::Cancelled(CancelReason::OwnerDropped);
+        assert_eq!(err.to_string(), "cancelled: OwnerDropped");
+        let err = Error::Cancelled(CancelReason::UserRequested);
+        assert_eq!(err.to_string(), "cancelled: UserRequested");
+    }
+}

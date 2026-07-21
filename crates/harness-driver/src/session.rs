@@ -28,7 +28,7 @@
 //! - [`BuiltSession::into_tui`] -> [`TuiSession`] for TUI mode.
 //!
 //! Each typed view exposes only the methods that make sense for its
-//! mode. Calling a TUI-only method (`step`, `step_until_idle`,
+//! mode. Calling a TUI-only method (`step`, `drain_until_quiescent`,
 //! `inject_*`, `render`, `open_panel`) on a [`HarnessSession`] is a
 //! **compile error**, not a runtime panic. The shared surface
 //! (`stream`, `wait_for_finished`, `wait_for_turn`,
@@ -47,6 +47,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use crossterm::event::KeyCode;
@@ -55,10 +56,13 @@ use crossterm::event::KeyModifiers;
 use frontend_tui::InputEvent;
 use frontend_tui::Panel;
 use frontend_tui::PanelId;
+use frontend_tui::QuitHandle;
 use harness_core::AgentId;
+use harness_core::CancelReason;
 use harness_core::Content;
 use harness_core::Harness;
 use harness_core::HarnessBuilder;
+use harness_core::Message;
 use harness_core::ObservedEvent;
 use harness_core::event_envelope::EventStreamOutcome;
 use harness_core::event_bus::Observer;
@@ -164,6 +168,33 @@ pub struct ShutdownReport {
     /// `shutdown`; the field is exposed for tests that want to
     /// confirm the ordering without calling `shutdown` itself.
     pub shutting_down_was_set: bool,
+}
+
+/// Correlated failure view assembled by
+/// [`HarnessSession::diagnose`](crate::session::HarnessSession::diagnose) /
+/// [`TuiSession::diagnose`](crate::session::TuiSession::diagnose).
+///
+/// Bundles everything a customer previously had to assemble by hand to
+/// debug a single failing agent: the `wait_for_finished` outcome, the
+/// agent join result, a per-event-kind summary, sink errors, and the
+/// wall-clock time spent waiting. The report is built from the
+/// session's own state, so callers can construct it without holding
+/// the original `AgentHandle`.
+#[derive(Debug)]
+pub struct DriverDiagnosticReport {
+    /// The `WaitOutcome` the caller passed in.
+    pub wait_for_finished: WaitOutcome<EventStreamOutcome>,
+    /// The join result reconstructed from the session's `AgentFinished`
+    /// observation, so the caller can inspect it without consuming the
+    /// `AgentHandle`.
+    pub agent_join: Result<Arc<Message>, harness_core::Error>,
+    /// Per-event-kind summary over the session's event stream since the
+    /// start of the run. Order matches event arrival.
+    pub event_summary: Vec<String>,
+    /// Errors observed on the session's destination sink.
+    pub sink_errors: Vec<SinkError>,
+    /// Wall-clock elapsed between session start and report construction.
+    pub elapsed: Duration,
 }
 
 /// Configuration errors surfaced at session build time.
@@ -487,6 +518,7 @@ impl DriverSessionBuilder {
                     stream,
                     finished_agents,
                     shutting_down,
+                    started_at: Instant::now(),
                     consumer_cancel,
                     cancel_notify,
                 };
@@ -515,6 +547,7 @@ impl DriverSessionBuilder {
                     tui,
                     finished_agents,
                     shutting_down,
+                    started_at: Instant::now(),
                     consumer_cancel,
                     cancel_notify,
                     mode: EventMode::WithTui { width, height },
@@ -542,6 +575,83 @@ impl DriverSessionBuilder {
 ///   `Some(_)`.
 /// - [`harness_core::ToolCallCompleted`] events whose `is_error`
 ///   field is `true`.
+/// Collect every event in `stream` whose `agent` matches `agent`,
+/// summarised as a `Vec<String>` of stable event-kind names in arrival
+/// order. Used by [`HarnessSession::diagnose`] /
+/// [`TuiSession::diagnose`] to populate the report's `event_summary`.
+fn collect_event_summary(stream: &EventStream, agent: AgentId) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = stream.oldest_alive();
+    loop {
+        let events = match stream.events_since(cursor) {
+            crate::stream::EventsSinceOutcome::Events(events) => events,
+            crate::stream::EventsSinceOutcome::CursorExpired { .. } => break,
+        };
+        if events.is_empty() {
+            break;
+        }
+        let mut next_cursor = cursor;
+        for ev in &events {
+            if ev.event.agent() == agent {
+                if let Some(kind) = crate::stream::event_kind_name_public(ev.event.as_ref()) {
+                    out.push(kind);
+                }
+            }
+            next_cursor = ev.sequence + 1;
+        }
+        cursor = next_cursor;
+    }
+    out
+}
+
+/// Reconstruct the join result from the session's `AgentFinished`
+/// observation for `agent`. Returns `Err` matching the `error` field
+/// when the agent finished unsuccessfully, or
+/// `Err(Error::Join("not finished"))` when no `AgentFinished` has
+/// been observed yet.
+fn reconstruct_join(
+    stream: &EventStream,
+    agent: AgentId,
+) -> Result<Arc<harness_core::Message>, harness_core::Error> {
+    use harness_core::AgentFinished;
+    let mut cursor = stream.oldest_alive();
+    loop {
+        let events = match stream.events_since(cursor) {
+            crate::stream::EventsSinceOutcome::Events(events) => events,
+            crate::stream::EventsSinceOutcome::CursorExpired { .. } => break,
+        };
+        if events.is_empty() {
+            break;
+        }
+        let mut last_finished_err: Option<String> = None;
+        let mut saw_finished = false;
+        let mut next_cursor = cursor;
+        for ev in &events {
+            if ev.event.agent() != agent {
+                next_cursor = ev.sequence + 1;
+                continue;
+            }
+            if let Some(finished) = ev.event.as_ref().as_any().downcast_ref::<AgentFinished>() {
+                saw_finished = true;
+                last_finished_err = finished.error.clone();
+            }
+            next_cursor = ev.sequence + 1;
+        }
+        cursor = next_cursor;
+        if saw_finished {
+            return match last_finished_err {
+                Some(err) => Err(harness_core::Error::Provider(err)),
+                None => Ok(Arc::new(harness_core::Message::assistant(""))),
+            };
+        }
+        if next_cursor == cursor {
+            // No progress — avoid an infinite loop.
+            break;
+        }
+    }
+    Err(harness_core::Error::Join("not finished".into()))
+}
+
 fn is_error_event(observed: &ObservedEvent) -> bool {
     use harness_core::AgentFinished;
     use harness_core::ToolCallCompleted;
@@ -721,7 +831,7 @@ fn spawn_consumer(
 ///
 /// - **Async vs. sync.** `wait_for_*`, `send`, `send_text`,
 ///   `assert_no_errors_since`, and `shutdown` are `async`. `step`,
-///   `step_until_idle`, `request_cancel`, `inject_*`, `render`,
+///   `drain_until_quiescent`, `request_cancel`, `inject_*`, `render`,
 ///   `open_panel`, `set_step_cap`, all the read-only accessors
 ///   (`harness`, `mode`, `stream`, `sink_errors`), and the projection
 ///   accessors (`into_harness`, `into_tui`, `as_harness`, `as_tui`)
@@ -730,7 +840,7 @@ fn spawn_consumer(
 /// - **Self ownership.** Reader-style methods (`stream`, `mode`,
 ///   `harness`, `sink_errors`, `drain_sink_errors`, `as_harness`,
 ///   `as_tui`, `request_cancel`, the test-only accessors) borrow
-///   `&self`. Mutator-style TUI methods (`step`, `step_until_idle`,
+///   `&self`. Mutator-style TUI methods (`step`, `drain_until_quiescent`,
 ///   `inject_*`, `open_panel`, `set_step_cap`) borrow `&mut self`.
 ///   Resource-consuming methods (`shutdown`, `into_harness`,
 ///   `into_tui`) take `self` by value.
@@ -1430,7 +1540,7 @@ impl BuiltSession {
 /// `HarnessSession` exposes the shared session surface (`stream`,
 /// `wait_for_*`, `sink_errors`, `shutdown`, `send`, `send_text`,
 /// `request_cancel`, `assert_no_errors_since`) and **does not** carry
-/// the TUI-loop methods (`step`, `step_until_idle`, `inject_*`,
+/// the TUI-loop methods (`step`, `drain_until_quiescent`, `inject_*`,
 /// `render`, `open_panel`). Calling any of those is a **compile
 /// error** — the type-state split makes the harness-only vs.
 /// TUI-mode contract a static fact.
@@ -1470,6 +1580,9 @@ pub struct HarnessSession {
     /// `BuiltSession` sum-type entry point and the inner view agree
     /// without each variant owning its own bool.
     shutting_down: Arc<AtomicBool>,
+    /// Wall-clock start time captured at session build; used by
+    /// [`Self::diagnose`] to populate the report's `elapsed` field.
+    started_at: Instant,
     /// Round 2 fix #4: session-local consumer cancel flag. Set true
     /// by [`Self::shutdown`]; the consumer task checks this flag at
     /// the top of each loop iteration so it can exit even when an
@@ -1572,6 +1685,32 @@ impl HarnessSession {
         deadline: Duration,
     ) -> WaitOutcome<EventStreamOutcome> {
         self.stream.wait_for_event_of_kind(kind, deadline).await
+    }
+
+    /// Assemble a [`DriverDiagnosticReport`] for `agent`. Bundles
+    /// `wait`, the agent join result reconstructed from the session's
+    /// `AgentFinished` observation, a per-event-kind summary, sink
+    /// errors, and elapsed wall-clock time. Useful for post-mortem
+    /// debugging when a session reports a failure.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns a
+    /// [`DriverDiagnosticReport`] capturing the current session state.
+    pub fn diagnose(
+        &self,
+        agent: AgentId,
+        wait: WaitOutcome<EventStreamOutcome>,
+    ) -> DriverDiagnosticReport {
+        let elapsed = self.started_at.elapsed();
+        let event_summary = collect_event_summary(&self.stream, agent);
+        let agent_join = reconstruct_join(&self.stream, agent);
+        let sink_errors = self.sink_errors.snapshot();
+        DriverDiagnosticReport {
+            wait_for_finished: wait,
+            agent_join,
+            event_summary,
+            sink_errors,
+            elapsed,
+        }
     }
 
     /// Awaited, backpressured delivery of `content` to `agent`'s
@@ -1912,7 +2051,7 @@ impl HarnessSession {
 /// A live driver session in TUI mode.
 ///
 /// `TuiSession` owns the offscreen TUI runtime and exposes the full
-/// TUI surface (`step`, `step_until_idle`, `inject_*`, `render`,
+/// TUI surface (`step`, `drain_until_quiescent`, `inject_*`, `render`,
 /// `open_panel`) in addition to the shared session surface
 /// (`stream`, `wait_for_*`, `sink_errors`, `shutdown`, `send`,
 /// `send_text`, `request_cancel`, `assert_no_errors_since`).
@@ -1937,6 +2076,9 @@ pub struct TuiSession {
     /// Set true when [`Self::shutdown`] runs. Same rationale and
     /// shared-Arc design as on [`HarnessSession`].
     shutting_down: Arc<AtomicBool>,
+    /// Wall-clock start time captured at session build; used by
+    /// [`Self::diagnose`] to populate the report's `elapsed` field.
+    started_at: Instant,
     /// Layout dimensions captured at build time so [`Self::mode`]
     /// can report them without mutably borrowing the terminal.
     mode: EventMode,
@@ -2000,6 +2142,30 @@ impl TuiSession {
         deadline: Duration,
     ) -> WaitOutcome<EventStreamOutcome> {
         self.stream.wait_for_finished(agent, deadline).await
+    }
+
+    /// Assemble a [`DriverDiagnosticReport`] for `agent`. Mirrors
+    /// [`HarnessSession::diagnose`] — see that method's doc for the
+    /// field semantics.
+    ///
+    /// **Sync**, **borrows `&self`**. Returns a
+    /// [`DriverDiagnosticReport`] capturing the current session state.
+    pub fn diagnose(
+        &self,
+        agent: AgentId,
+        wait: WaitOutcome<EventStreamOutcome>,
+    ) -> DriverDiagnosticReport {
+        let elapsed = self.started_at.elapsed();
+        let event_summary = collect_event_summary(&self.stream, agent);
+        let agent_join = reconstruct_join(&self.stream, agent);
+        let sink_errors = self.sink_errors.snapshot();
+        DriverDiagnosticReport {
+            wait_for_finished: wait,
+            agent_join,
+            event_summary,
+            sink_errors,
+            elapsed,
+        }
     }
 
     /// Wait until a [`TurnStarted`](harness_core::TurnStarted)
@@ -2210,7 +2376,7 @@ impl TuiSession {
     /// draw fires when the runtime reports a change.
     ///
     /// Returns `Result<StepOutcome, StepError>` for shape symmetry
-    /// with [`Self::step_until_idle`]. The only failure path is the
+    /// with [`Self::drain_until_quiescent`]. The only failure path is the
     /// terminal draw: a [`StepError::Io`] surfaces when
     /// `tui.terminal.draw(...)` fails (production terminals can
     /// report I/O errors in pathological cases; the offscreen
@@ -2307,7 +2473,7 @@ impl TuiSession {
     /// `StepError::CapExceeded { cap }` or `StepError::Io`. The
     /// async signature lets the runtime yield between iterations
     /// without monopolising the executor.
-    pub async fn step_until_idle(&mut self) -> Result<StepOutcome, StepError> {
+    pub async fn drain_until_quiescent(&mut self) -> Result<StepOutcome, StepError> {
         let cap = self.tui.step_cap;
         let mut count: usize = 0;
         loop {
@@ -2392,7 +2558,7 @@ impl TuiSession {
         lines.join("\n")
     }
 
-    /// Override the cap used by [`Self::step_until_idle`]. Tests
+    /// Override the cap used by [`Self::drain_until_quiescent`]. Tests
     /// that exercise the [`StepError::CapExceeded`] branch pass a
     /// tight cap; production callers leave the default in place.
     ///
@@ -2401,7 +2567,7 @@ impl TuiSession {
         self.tui.step_cap = cap;
     }
 
-    /// Read the current cap used by [`Self::step_until_idle`].
+    /// Read the current cap used by [`Self::drain_until_quiescent`].
     ///
     /// **Sync**, **borrows `&self`**. Returns the configured `usize`.
     pub fn step_cap(&self) -> usize {

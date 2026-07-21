@@ -130,20 +130,15 @@ async fn id_ownership_rule_rejects_orphan_close() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn input_key_q_triggers_quit() {
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
-    use frontend_tui::InputEvent;
-    let mut rt = test_seam::runtime();
-    rt.open_panel(Box::new(RecordingPanel::new()));
-    rt.commit_commands();
-    rt.inject_input(InputEvent::Key(KeyEvent::new(
-        KeyCode::Char('q'),
-        crossterm::event::KeyModifiers::NONE,
-    )));
-    let outcome = rt.step_one();
-    rt.commit_commands();
-    assert_eq!(outcome, frontend_tui::test_seam::StepOutcome::Quit);
+async fn pre_signalled_quit_handle_exits_tui_run() {
+    let harness = harness_core::Harness::builder().build();
+    let tui = frontend_tui::Tui::builder().build(&harness);
+    let handle = tui.quit_handle();
+    handle.quit();
+    tokio::time::timeout(std::time::Duration::from_secs(1), tui.run())
+        .await
+        .expect("pre-signalled quit must not block")
+        .expect("quit should exit without a terminal error");
 }
 
 #[tokio::test(flavor = "multi_thread")]

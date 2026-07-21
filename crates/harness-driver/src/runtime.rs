@@ -9,7 +9,7 @@
 //! `render` method.
 //!
 //! Phase 4.5 moves the public TUI-loop entry points (`step`,
-//! `step_until_idle`, `inject_*`, `render`, `open_panel`, `set_step_cap`,
+//! `drain_until_quiescent`, `inject_*`, `render`, `open_panel`, `set_step_cap`,
 //! `step_cap`, `inject_harness`) from `DriverTui` onto the typed
 //! view in `session.rs`. `DriverTui` is now an internal struct owned
 //! by the typed view; callers reach the TUI surface through the
@@ -23,12 +23,12 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::broadcast::Receiver;
 
-/// Default cap for the typed-view `step_until_idle` method.
+/// Default cap for the typed-view `drain_until_quiescent` method.
 /// The cap protects the driver from never-quiescing runtimes (e.g. a
 /// panel that re-injects every event it receives). Tests that
 /// exercise the `CapExceeded` branch tighten the cap via
 /// [`crate::session::TuiSession::set_step_cap`].
-pub const STEP_UNTIL_IDLE_CAP: usize = 100_000;
+pub const DRAIN_UNTIL_QUIESCENT_CAP: usize = 100_000;
 
 /// Outcome of a single `step()` call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,12 +44,12 @@ pub enum StepOutcome {
 
 /// Typed error variant for stepping operations.
 ///
-/// Both the typed-view `step` and `step_until_idle` methods return
+/// Both the typed-view `step` and `drain_until_quiescent` methods return
 /// `Result<StepOutcome, StepError>` so callers program against a
 /// single shape across both stepping methods.
 #[derive(Debug)]
 pub enum StepError {
-    /// `step_until_idle` exceeded the configured cap before the
+    /// `drain_until_quiescent` exceeded the configured cap before the
     /// runtime quiesced. The runtime is still running; callers may
     /// continue stepping, drain more aggressively, or shut down.
     CapExceeded { cap: usize },
@@ -78,7 +78,7 @@ impl std::fmt::Display for StepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CapExceeded { cap } => {
-                write!(f, "step_until_idle exceeded cap of {cap} iterations")
+                write!(f, "drain_until_quiescent exceeded cap of {cap} iterations")
             }
             Self::NoPanel => write!(f, "no TUI runtime mounted on this session"),
             Self::RuntimeMissing => {
@@ -129,9 +129,9 @@ pub struct DriverTui {
     pub runtime: Runtime,
     pub terminal: Terminal<TestBackend>,
     pub harness_rx: Receiver<Arc<ObservedEvent>>,
-    /// Cap used by the typed-view `step_until_idle` method to
+    /// Cap used by the typed-view `drain_until_quiescent` method to
     /// detect non-quiescing runtimes. Defaults to
-    /// [`STEP_UNTIL_IDLE_CAP`]; overridable via the typed-view
+    /// [`DRAIN_UNTIL_QUIESCENT_CAP`]; overridable via the typed-view
     /// `set_step_cap` method for tests that need a tight cap.
     pub step_cap: usize,
     /// Round 2 fix #5 + Round 3 fix #2: anchor for the TUI
@@ -159,7 +159,7 @@ impl DriverTui {
             runtime,
             terminal,
             harness_rx,
-            step_cap: STEP_UNTIL_IDLE_CAP,
+            step_cap: DRAIN_UNTIL_QUIESCENT_CAP,
             tui_rx_last_seq: None,
             tui_lagged_observation: None,
         }

@@ -1,6 +1,6 @@
 //! Acceptance tests for the TUI mode of `harness-driver`.
 //!
-//! Phase 4.5: the TUI-mode accessors (`step`, `step_until_idle`,
+//! Phase 4.5: the TUI-mode accessors (`step`, `drain_until_quiescent`,
 //! `inject_input`, `inject_key`, `inject_text`, `render`,
 //! `open_panel`) live on [`TuiSession`] and are reached through
 //! [`BuiltSession::into_tui`]. The harness-only session has none
@@ -234,12 +234,12 @@ async fn tui_mode_can_be_combined_with_harness_events() {
     drop(handle);
 }
 
-/// Phase 4.5 acceptance: the TUI's `step_until_idle` returns
+/// Phase 4.5 acceptance: the TUI's `drain_until_quiescent` returns
 /// `Err(StepError::CapExceeded { cap })` rather than panicking when
 /// the runtime fails to quiesce within the configured cap. The typed
 /// view is reached through [`BuiltSession::into_tui`].
 #[tokio::test(flavor = "multi_thread")]
-async fn tui_mode_step_until_idle_returns_cap_exceeded() {
+async fn tui_mode_drain_until_quiescent_returns_cap_exceeded() {
     let built: BuiltSession = DriverSession::builder(Harness::builder())
         .mode(EventMode::WithTui { width: 40, height: 5 })
         .try_build()
@@ -270,7 +270,7 @@ async fn tui_mode_step_until_idle_returns_cap_exceeded() {
     });
     tui.inject_harness(synthetic.clone());
 
-    let outcome = tui.step_until_idle().await;
+    let outcome = tui.drain_until_quiescent().await;
     match outcome {
         Err(harness_driver::StepError::CapExceeded { cap: got }) => {
             assert_eq!(got, cap, "CapExceeded must report the configured cap");

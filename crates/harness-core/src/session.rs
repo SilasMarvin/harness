@@ -12,6 +12,7 @@ use crate::content::Message;
 use crate::content::Role;
 use crate::content::ToolResult;
 use crate::context::Cx;
+use crate::error::CancelReason;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::MessageAppended;
@@ -159,7 +160,7 @@ impl Session {
                 _ = cancel.cancelled() => {
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
-                    return Err(Error::Cancelled);
+                    return Err(Error::Cancelled(CancelReason::UserRequested));
                 }
                 res = semaphore.clone().acquire_owned() => match res {
                     Ok(p) => p,
@@ -225,7 +226,7 @@ impl Session {
                 _ = cancel.cancelled() => {
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
-                    return Err(Error::Cancelled);
+                    return Err(Error::Cancelled(CancelReason::UserRequested));
                 }
                 joined = join_set.join_next() => {
                     let Some(joined) = joined else { break };
@@ -302,7 +303,7 @@ pub(crate) async fn run_provider_stream(
     loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            _ = cancel.cancelled() => return Err(Error::Cancelled(CancelReason::UserRequested)),
             next = stream.next() => {
                 let Some(ev) = next else { break };
                 match ev {

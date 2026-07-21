@@ -31,6 +31,7 @@ pub use content::ToolResult;
 pub use content::ToolUse;
 pub use context::Cx;
 pub use context::Extensions;
+pub use error::CancelReason;
 pub use error::Error;
 pub use error::Result;
 pub use event::AgentFinished;

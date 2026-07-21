@@ -39,6 +39,7 @@ pub use crate::actions::DeliveryOutcome;
 pub use crate::actions::DriverError;
 pub use crate::actions::IncompleteHistoryReason;
 pub use crate::session::BuiltSession;
+pub use crate::session::DriverDiagnosticReport;
 pub use crate::session::ConfigError;
 pub use crate::session::DriverSession;
 pub use crate::session::DriverSessionBuilder;

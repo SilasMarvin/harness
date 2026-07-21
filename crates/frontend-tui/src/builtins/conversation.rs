@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crossterm::event::KeyCode;
 use harness_core::AgentId;
+use harness_core::HistorySnapshot;
 use harness_core::Event as CoreEvent;
 use harness_core::content::Block;
 use harness_core::content::Message;
@@ -54,6 +56,14 @@ impl ConversationPanel {
             history_pos: None,
             finished: false,
         }
+    }
+
+    pub fn with_snapshot(agent: AgentId, snapshot: Arc<HistorySnapshot>) -> Self {
+        let mut panel = Self::new(agent);
+        for message in &snapshot.messages {
+            panel.append_message(message);
+        }
+        panel
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -276,6 +286,23 @@ impl Panel for ConversationPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_populates_prior_user_and_assistant_lines() {
+        let agent = AgentId::alloc();
+        let snapshot = Arc::new(HistorySnapshot {
+            messages: vec![
+                Arc::new(Message::user("prior question")),
+                Arc::new(Message::assistant("prior answer")),
+            ],
+            turn: 1,
+        });
+        let panel = ConversationPanel::with_snapshot(agent, snapshot);
+        assert_eq!(
+            panel.lines(),
+            vec!["user: prior question".to_string(), "assistant: prior answer".to_string()]
+        );
+    }
 
     #[test]
     fn feed_message_appended_renders_user_line() {

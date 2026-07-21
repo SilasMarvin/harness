@@ -460,6 +460,10 @@ where
     None
 }
 
+pub(crate) fn event_kind_name_public(ev: &dyn Event) -> Option<String> {
+    event_kind_name(ev)
+}
+
 fn event_kind_name(ev: &dyn Event) -> Option<String> {
     use harness_core::AgentFinished;
     use harness_core::AgentSpawned;

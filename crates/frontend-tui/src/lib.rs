@@ -26,6 +26,7 @@ pub use panel::Placement;
 pub use panel::Plugin;
 pub use panel::PluginContext;
 pub use panel::Side;
+pub use runtime::QuitHandle;
 pub use runtime::Tui;
 pub use runtime::TuiBuilder;
 #[doc(hidden)]
