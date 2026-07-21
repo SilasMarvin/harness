@@ -114,7 +114,18 @@ impl Drop for Harness {
         // cannot await the join handles from `Drop`; callers that need
         // to observe completion must call [`Harness::shutdown_observers`]
         // or [`Harness::take_observer_tasks`] before dropping.
-        self.shared.cancel_root.cancel();
+        //
+        // Only the original `Harness::build()` instance owns the
+        // dispatch handle; clones produced by [`Harness::clone`] hold
+        // `Mutex::new(None)`. Cancelling on every drop would silently
+        // kill in-flight work when a non-owning clone is dropped (e.g.
+        // the `Arc<Harness>` clone retained by `TuiBuilder::build` when
+        // `tokio::time::timeout(tui.run())` returns `Err(Elapsed)`).
+        // Only cancel when the dropped clone actually owns the dispatch
+        // handle.
+        if self.dispatch.lock().unwrap().is_some() {
+            self.shared.cancel_root.cancel();
+        }
     }
 }
 
