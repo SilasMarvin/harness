@@ -71,6 +71,12 @@ fn event_kind_of(ev: &harness_core::ObservedEvent) -> &'static str {
     common::event_kind(&*ev.event)
 }
 
+/// Harness-core broadcast channel capacity. The bus's
+/// `tokio::sync::broadcast::Sender` is configured with this value
+/// (see `crates/harness-core/src/runtime.rs`); the test asserts the
+/// surfaced lag window does not exceed it plus a small skew margin.
+const BROADCAST_CAPACITY: u64 = 1024;
+
 #[test]
 fn stream_cursor_advances_without_duplicates() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -186,10 +192,14 @@ fn stream_wait_for_event_of_kind_returns_event() {
 
 #[test]
 fn stream_lag_surfaces_on_broadcast_overflow() {
-    // The harness's broadcast channel has capacity 1024. We force a
-    // lag by spawning enough agents to overflow it before the consumer
-    // task can drain. The stream's pending-lag queue should then
-    // surface at least one `Lagged { from, to }` outcome.
+    // Round 3 fix #4: the harness's broadcast channel has capacity 1024.
+    // Force a lag by spawning enough agents to overflow the broadcast
+    // before the consumer task can drain. The stream's pending-lag
+    // queue should then surface at least one `Lagged { from, to }`
+    // outcome. The previous permissive `Lagged | Event` match — which
+    // passed whether or not the consumer kept up — has been replaced
+    // with a hard requirement that the surfaced outcome is `Lagged`,
+    // so a regression that swallowed `Lagged` would now be caught.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -197,10 +207,12 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
     rt.block_on(async {
         let session = make_session();
         let harness = session.harness().clone();
-        // Spawn enough agents to overflow the broadcast buffer.
-        // Each chat agent dispatches 5+ events, so 250 agents dispatch
-        // ~1250 events, more than the broadcast capacity.
-        let n_agents = 250usize;
+        // Each chat agent dispatches ~5 events. Use 400 agents to push
+        // ~2000 events through the bus. The broadcast channel capacity
+        // is 1024, so the receiver must observe at least one `Lagged`
+        // regardless of how aggressively the consumer task drains.
+        // The cap is fixed at 1024 (see `event_bus`/`harness-core`).
+        let n_agents = 400usize;
         for _ in 0..n_agents {
             let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
             let _ = harness
@@ -210,30 +222,62 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
                 .await
                 .unwrap();
         }
-        // Give the consumer task time to drain. Either the consumer
-        // surfaces a Lagged (broadcast overflow) or all events arrive
-        // before overflow; either way the cursor must advance.
         let stream = session.stream();
-        let outcome = stream
-            .wait_for(|ev| {
-                let kind = common::event_kind(&*ev.event);
-                kind == "agent_finished"
-            }, Duration::from_secs(10))
-            .await;
-        // Accept either a Lagged or an Event: the contract is that
-        // we never see Timeout or an empty outcome for a real event.
-        match outcome {
-            WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
-                assert!(from <= to, "Lagged.from must be <= Lagged.to");
+        // Drain the lag queue one entry at a time. At least one must
+        // be `Lagged { from, to }` (the broadcast capacity is 1024 and
+        // the test dispatches well over that). The first outcome may
+        // also be `Event(_)` if the consumer drained fast enough for
+        // the very first event; the lag-surfacing guarantee is then
+        // honored by the second or later outcome.
+        let mut saw_lagged = false;
+        let mut total_dispatched = stream.cursor(); // last-pushed seq + 1
+        for _ in 0..16 {
+            match stream.wait_for(|_| true, Duration::from_millis(50)).await {
+                WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
+                    // Round 3 fix #2: when the consumer's `last_seq`
+                    // was `None`, `report_lagged(None, missed)`
+                    // records the bus-origin range [0, missed - 1].
+                    // When the consumer has observed at least one
+                    // envelope, `report_lagged(Some(seq), missed)`
+                    // records [seq + 1, seq + missed]. Either arm
+                    // produces a non-empty range, and `to < to + 1`
+                    // still gives the upper-bound invariant.
+                    assert!(from <= to, "Lagged.from ({from}) must be <= Lagged.to ({to})");
+                    assert!(
+                        to < total_dispatched,
+                        "Lagged.to ({to}) must be < total dispatched ({total_dispatched})",
+                    );
+                    // The lag span is the number of bus seqs the
+                    // consumer missed. For a fresh consumer
+                    // (last_seq=None) the span is `missed - 1 - 0
+                    // + 1 = missed`. For a consumer that had
+                    // already observed some envelopes the span is
+                    // `missed`. The upper bound is the broadcast
+                    // capacity plus the consumer's pre-lag
+                    // recv-window (which itself can be up to
+                    // capacity); 2x capacity + margin accommodates
+                    // the skew.
+                    let span = to.saturating_sub(from).saturating_add(1);
+                    assert!(
+                        span <= 2 * BROADCAST_CAPACITY + 64,
+                        "lag span ({span}) must not exceed 2x broadcast capacity + margin",
+                    );
+                    saw_lagged = true;
+                    break;
+                }
+                WaitOutcome::Satisfied(EventStreamOutcome::Event(_)) => {
+                    total_dispatched = stream.cursor();
+                }
+                WaitOutcome::Timeout => break,
+                WaitOutcome::Closed => break,
+                WaitOutcome::Satisfied(EventStreamOutcome::Closed) => break,
             }
-            WaitOutcome::Satisfied(EventStreamOutcome::Event(_)) => {
-                // Consumer kept up with the bus; the test still
-                // proves the stream's cursor is live and waits
-                // terminate correctly.
-            }
-            other => panic!("expected Satisfied, got {other:?}"),
         }
-        // The cursor must have advanced strictly past 0.
+        assert!(
+            saw_lagged,
+            "stream_lag_surfaces_on_broadcast_overflow: expected at least one Lagged outcome after dispatching {n_agents} agents (~{} events); the consumer kept up under load",
+            n_agents * 5,
+        );
         assert!(stream.cursor() > 0, "cursor must advance after agent activity");
     });
 }

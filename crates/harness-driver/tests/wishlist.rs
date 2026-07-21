@@ -799,3 +799,161 @@ async fn tui_session_exposes_wishlist_sugar() {
         .expect("clean TUI-mode run must produce no error-tagged events");
     drop(handle);
 }
+
+// ----- fail-closed pin: assert_no_errors_since returns CursorExpired -----
+
+/// Round 3 fix #1: pinned regression test for
+/// `DriverError::IncompleteHistory { reason: CursorExpired { .. } }`.
+///
+/// When bounded retention has dropped events, the strict semantic
+/// of `assert_no_errors_since(0)` ("the entire history since seq=0
+/// is alive") fails closed and returns `Err(IncompleteHistory)`
+/// with the `CursorExpired { oldest_alive, requested: 0 }` reason.
+///
+/// The test drives enough chat agents to overflow a `Bounded(2)`
+/// retention cap (lift oldest_alive above 0), then asserts
+/// `assert_no_errors_since(0)` reports the cursor-expired reason.
+/// The error-event generation is incidental — the contract being
+/// pinned is "fail closed when bounded retention has dropped
+/// events", which is independent of which specific events were
+/// dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn assert_no_errors_since_returns_cursor_expired_when_bounded_drops_error() {
+    use harness_driver::RetentionPolicy;
+
+    // Use Bounded(2) so a single chat agent's events
+    // (~5: agent_spawned, turn_started, message_appended,
+    // turn_completed, agent_finished) push most events out of
+    // retention quickly.
+    let session: BuiltSession = DriverSession::builder(Harness::builder())
+        .event_retention(RetentionPolicy::Bounded(2))
+        .with_event_destination(LogDestination::Capture)
+        .try_build()
+        .expect("harness-only session build must succeed");
+    let harness_arc = session.harness().clone();
+
+    // Drive multiple chat agents so the bounded deque fills past the
+    // cap and oldest_alive rises above 0. Even a single chat agent
+    // dispatches ~5 events, so Bounded(2) forces at least 3 events
+    // out of retention.
+    for _ in 0..4 {
+        let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
+        let _ = harness_arc
+            .spawn(Agent::new(provider, Arc::new(Chat)))
+            .prompt("init")
+            .execute()
+            .await;
+    }
+
+    // Wait for the bounded deque to overflow past retention so the
+    // cursor (oldest_alive) rises above 0.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while session.stream().oldest_alive() == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        session.stream().oldest_alive() > 0,
+        "Bounded(2) retention did not produce oldest_alive > 0 within 5s; cursor={}",
+        session.stream().cursor(),
+    );
+
+    let result = session.assert_no_errors_since(0).await;
+    let err = result.expect_err(
+        "assert_no_errors_since must return Err when the requested range references dropped events",
+    );
+    match err {
+        DriverError::IncompleteHistory {
+            reason: harness_driver::IncompleteHistoryReason::CursorExpired {
+                oldest_alive,
+                requested,
+            },
+        } => {
+            assert_eq!(
+                requested, 0,
+                "CursorExpired.requested must echo the caller's checkpoint (0)",
+            );
+            assert!(
+                oldest_alive > 0,
+                "CursorExpired.oldest_alive must be > 0 when events have been dropped ({oldest_alive})",
+            );
+        }
+        other => panic!(
+            "expected DriverError::IncompleteHistory {{ reason: CursorExpired {{ .. }} }}, got {other:?}"
+        ),
+    }
+}
+
+// ----- fail-closed pin: assert_no_errors_since returns Lagged ----------
+
+/// Round 3 fix #1: pinned regression test for
+/// `DriverError::IncompleteHistory { reason: Lagged { from, to } }`.
+///
+/// When the stream's `pending_lag` queue holds a range that
+/// overlaps the requested checkpoint, the helper must fail closed
+/// by returning `Err(DriverError::IncompleteHistory)` with the
+/// `Lagged { from, to }` reason. The `(from, to)` values are
+/// bus-anchored by `report_lagged` and round-trip through
+/// `pending_lag_range(checkpoint)` without being drained.
+///
+/// The test uses the `_test_report_lagged` seam on `EventStream` to
+/// deterministically queue a Lagged range, then asserts
+/// `assert_no_errors_since(0)` surfaces the typed `Lagged` reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn assert_no_errors_since_returns_lagged_when_pending_overlaps_checkpoint() {
+    use harness_driver::IncompleteHistoryReason;
+
+    let session: BuiltSession = DriverSession::builder(Harness::builder())
+        .with_event_destination(LogDestination::Capture)
+        .try_build()
+        .expect("harness-only session build must succeed");
+    // Drive at least one event through the harness so the consumer
+    // task has populated the stream's deque (verifies the Lagged
+    // path is reached in addition to any error-event walk).
+    let harness_arc = session.harness().clone();
+    let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
+    let handle = harness_arc
+        .spawn(Agent::new(provider, Arc::new(Chat)))
+        .prompt("init")
+        .execute()
+        .await
+        .expect("spawn");
+    let root_id = handle.id;
+    let _ = session
+        .wait_for_finished(root_id, Duration::from_secs(5))
+        .await;
+
+    // Inject a Lagged range via the test-only seam. anchor=None
+    // reports the bus-origin range [0, missed - 1].
+    let stream = session.stream();
+    let anchor: Option<u64> = None;
+    let missed: u64 = 7;
+    stream._test_report_lagged(anchor, missed);
+    let expected_from: u64 = 0;
+    let expected_to: u64 = missed.saturating_sub(1);
+
+    let result = session.assert_no_errors_since(0).await;
+    let err = result.expect_err(
+        "assert_no_errors_since must return Err when pending_lag overlaps checkpoint",
+    );
+    match err {
+        DriverError::IncompleteHistory {
+            reason: IncompleteHistoryReason::Lagged { from, to },
+        } => {
+            assert_eq!(
+                from, expected_from,
+                "Lagged.from must round-trip the bus-origin anchor ({expected_from})",
+            );
+            assert_eq!(
+                to, expected_to,
+                "Lagged.to must equal missed - 1 (bus-anchored upper bound)",
+            );
+            assert!(to >= from, "Lagged.to ({to}) must be >= Lagged.from ({from})");
+        }
+        other => panic!(
+            "expected DriverError::IncompleteHistory {{ reason: Lagged {{ from, to }} }}, got {other:?}"
+        ),
+    }
+    drop(handle);
+}

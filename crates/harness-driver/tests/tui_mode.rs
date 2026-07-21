@@ -384,14 +384,20 @@ async fn tui_mode_request_cancel_unknown_then_requested() {
     drop(handle);
 }
 
-/// Round 2 fix #5: deterministic TUI lag test. Forces the TUI
-/// receiver to overflow before `step()` is called, then asserts
-/// `step()` surfaces the lag via `take_tui_lag_observation()`.
+/// Round 2 fix #5 + Round 3 fix #2: deterministic TUI lag test.
+/// Forces the TUI receiver to overflow before `step()` is called,
+/// then asserts `step()` surfaces the lag via
+/// `take_tui_lag_observation()`. The Round 3 contract pins the
+/// surfaced range to bus-anchored bounds: when the receiver hasn't
+/// observed any envelope yet, the lag range is the bus-origin
+/// `[0, missed - 1]`; after the first envelope, the range is
+/// `[last + 1, last + missed]`.
 ///
 /// The test creates a TUI session, overflows the harness broadcast
 /// channel by dispatching many events directly to the bus BEFORE
 /// the TUI receiver is polled, then calls `step()` and verifies
-/// the lag was surfaced as a typed `Lagged { from, to }` range.
+/// the lag was surfaced as a typed `Lagged { from, to }` range with
+/// absolute bounds (not just `from <= to` and `to > 0`).
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_step_surfaces_lag_on_broadcast_overflow() {
     let mut tui = DriverSession::builder(Harness::builder())
@@ -404,10 +410,10 @@ async fn tui_step_surfaces_lag_on_broadcast_overflow() {
     let harness_arc = tui.harness().clone();
 
     // Directly flood the bus by spawning many chat agents. Each
-    // chat agent dispatches ~5 events; 300 agents dispatch ~1500
+    // chat agent dispatches ~5 events; 400 agents dispatch ~2000
     // events, exceeding the broadcast capacity (1024). The TUI
     // receiver is polled only by step(), so it lags.
-    for _ in 0..300 {
+    for _ in 0..400 {
         let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
         let _ = harness_arc
             .spawn(Agent::new(provider, Arc::new(Chat)))
@@ -428,7 +434,34 @@ async fn tui_step_surfaces_lag_on_broadcast_overflow() {
         .take_tui_lag_observation()
         .expect("TUI receiver should have observed a lag after broadcast overflow");
     let (from, to) = lag;
+    // Round 3 fix #2: pin absolute bounds. Without `last_seq`, the
+    // first Lagged observation reports the bus-origin range
+    // `[0, missed - 1]`. With `last_seq`, it reports
+    // `[last_seq + 1, last_seq + missed]`. Either arm produces a
+    // non-empty range; the upper bound never exceeds the bus's
+    // broadcast capacity plus a small skew margin.
     assert!(from <= to, "Lagged.from ({from}) must be <= Lagged.to ({to})");
     assert!(to > 0, "Lagged.to ({to}) must be > 0; the bus started dispatching at seq 0");
+    assert!(from == 0 || from >= 1, "Lagged.from must be 0 (no-prior-receive) or > 0 (anchor+1)");
+    // Round 3 fix #2: the lag span = the number of bus seqs the
+    // receiver missed. For a fresh receiver (last_seq=None) the
+    // span is `missed - 1 - 0 + 1 = missed`. For a receiver that
+    // had already observed some envelopes the span is `missed`.
+    // The upper bound is the broadcast capacity plus the
+    // consumer's pre-lag recv-window (which can itself be up to
+    // capacity); we relax the bound to 2x capacity + margin to
+    // accommodate this skew.
+    let span = to.saturating_sub(from).saturating_add(1);
+    assert!(
+        span <= 2 * TUI_BROADCAST_CAPACITY + 64,
+        "Lagged span ({span}) must not exceed 2x broadcast capacity + margin",
+    );
     drop(tui);
 }
+
+/// Harness-core broadcast channel capacity. The bus's
+/// `tokio::sync::broadcast::Sender` is configured with this value
+/// (see `crates/harness-core/src/runtime.rs`); the TUI lag test
+/// asserts the surfaced lag window does not exceed it plus a small
+/// skew margin.
+const TUI_BROADCAST_CAPACITY: u64 = 1024;

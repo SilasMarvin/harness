@@ -617,8 +617,15 @@ fn spawn_consumer(
                         last_seq = Some(seq);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                        let anchor = last_seq.unwrap_or(0);
-                        stream.report_lagged(anchor, missed);
+                        // Round 3 fix #2: `last_seq` is `Option<Sequence>` so we
+                        // pass it through to `report_lagged` unchanged. The
+                        // `None` branch in `report_lagged` reports the
+                        // bus-origin range `[0, missed - 1]`; the `Some(seq)`
+                        // branch reports `[seq + 1, seq + missed]`. The
+                        // previous `unwrap_or(0)` conflated "no envelope yet"
+                        // with "last received was seq 0" and produced an
+                        // off-by-one range in the initial-receiver case.
+                        stream.report_lagged(last_seq, missed);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         stream.close();
@@ -950,6 +957,23 @@ impl AttachedSession {
                 });
             }
         };
+        // Round 3 fix #1: see HarnessSession::assert_no_errors_since
+        // for the rationale. `events_since(0)` is the lenient
+        // "from beginning of alive events" sentinel; for the
+        // attached-session path the strict semantic demands
+        // CursorExpired when bounded retention has dropped
+        // everything at and after seq=0.
+        if checkpoint == 0 {
+            let oldest_alive = self.stream.oldest_alive();
+            if oldest_alive > 0 {
+                return Err(DriverError::IncompleteHistory {
+                    reason: IncompleteHistoryReason::CursorExpired {
+                        oldest_alive,
+                        requested: checkpoint,
+                    },
+                });
+            }
+        }
         let mut observed = Vec::new();
         for oe in events {
             if is_error_event(&oe) {
@@ -1722,6 +1746,29 @@ impl HarnessSession {
                 });
             }
         };
+        // Round 3 fix #1: `events_since(0)` uses the lenient
+        // "from beginning of alive events" sentinel (cursor=0 is
+        // a special-cased "give me everything alive"). With
+        // bounded retention, an `assert_no_errors_since(0)` caller
+        // expects the strict semantic: "the entire history since
+        // seq=0 is alive." When bounded retention has dropped
+        // every event at and after seq=0 (oldest_alive > 0), the
+        // strict semantic demands `CursorExpired` even though
+        // `events_since(0)` returned `Events`. Without this special
+        // case the CursorExpired path is unreachable at
+        // checkpoint=0 and the helper fail-closes only on the
+        // Lagged branch.
+        if checkpoint == 0 {
+            let oldest_alive = self.stream.oldest_alive();
+            if oldest_alive > 0 {
+                return Err(DriverError::IncompleteHistory {
+                    reason: IncompleteHistoryReason::CursorExpired {
+                        oldest_alive,
+                        requested: checkpoint,
+                    },
+                });
+            }
+        }
         // Drain any pending Lagged outcomes that overlap the
         // requested range. A lag whose range `[from, to]` is entirely
         // before `checkpoint` does not affect the range the caller
@@ -2095,6 +2142,21 @@ impl TuiSession {
                 });
             }
         };
+        // Round 3 fix #1: see HarnessSession::assert_no_errors_since
+        // for the rationale. The TUI view must match the
+        // harness-only view's fail-closed behavior so callers can
+        // use either projection interchangeably.
+        if checkpoint == 0 {
+            let oldest_alive = self.stream.oldest_alive();
+            if oldest_alive > 0 {
+                return Err(DriverError::IncompleteHistory {
+                    reason: IncompleteHistoryReason::CursorExpired {
+                        oldest_alive,
+                        requested: checkpoint,
+                    },
+                });
+            }
+        }
         let mut observed = Vec::new();
         for oe in events {
             if is_error_event(&oe) {
@@ -2185,16 +2247,20 @@ impl TuiSession {
                     tui.tui_rx_last_seq = Some(seq);
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(missed)) => {
-                    let anchor = tui.tui_rx_last_seq.unwrap_or(0);
-                    let from = anchor.saturating_add(1);
-                    let to = anchor.saturating_add(missed);
+                    // Round 3 fix #2: `tui_rx_last_seq` is
+                    // `Option<Sequence>` so we can distinguish
+                    // "no envelope yet" from "last received was
+                    // seq 0". The `None` branch reports the
+                    // bus-origin range `[0, missed - 1]`; the
+                    // `Some(seq)` branch reports `[seq + 1,
+                    // seq + missed]`. The previous `unwrap_or(0)`
+                    // conflated those cases and was off by one
+                    // in the initial-receiver case.
+                    let (from, to) = match tui.tui_rx_last_seq {
+                        Some(anchor) => (anchor.saturating_add(1), anchor.saturating_add(missed)),
+                        None => (0, missed.saturating_sub(1)),
+                    };
                     lag = Some((from, to));
-                    // Round 2 fix #5: the lag observed here is
-                    // surfaced to the caller via the
-                    // [`tui_lagged_observation`] field. The next
-                    // `try_recv` may return Ok(observed) for events
-                    // that arrived after the lag was reported; we
-                    // continue draining.
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty)
                 | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,

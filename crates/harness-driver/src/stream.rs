@@ -411,12 +411,17 @@ impl EventStream {
 
     /// Surface a broadcast-channel lag observed by the consumer task.
     /// `anchor` is the bus-allocated [`Sequence`] of the last envelope
-    /// this stream successfully received; `missed` is the number of
-    /// events the broadcast channel skipped past the receiver. The
-    /// range `[anchor + 1, anchor + missed]` is queued as a single
-    /// [`EventStreamOutcome::Lagged`] outcome. The stream does not
-    /// advance its own counter — the values are bus-anchored.
-    pub(crate) fn report_lagged(&self, anchor: Sequence, missed: u64) {
+    /// this stream successfully received, or `None` if no envelope
+    /// has been received yet; `missed` is the number of events the
+    /// broadcast channel skipped past the receiver. The range is
+    /// queued as a single [`EventStreamOutcome::Lagged`] outcome.
+    ///
+    /// When `anchor` is `Some(seq)`, the missed range is
+    /// `[seq + 1, seq + missed]`. When `anchor` is `None`, the bus
+    /// started dispatching at `seq = 0` (fresh harness) and the
+    /// missed range is `[0, missed - 1]`. The stream does not
+    /// advance its own counter; the values are bus-anchored.
+    pub(crate) fn report_lagged(&self, anchor: Option<Sequence>, missed: u64) {
         if missed == 0 {
             return;
         }
@@ -424,8 +429,10 @@ impl EventStream {
         if inner.closed {
             return;
         }
-        let from = anchor.saturating_add(1);
-        let to = anchor.saturating_add(missed);
+        let (from, to) = match anchor {
+            Some(a) => (a.saturating_add(1), a.saturating_add(missed)),
+            None => (0, missed.saturating_sub(1)),
+        };
         inner.pending_lag.push_back((from, to));
         drop(inner);
         self.notify.notify_waiters();
@@ -499,6 +506,16 @@ impl EventStream {
     {
         let mut inner = self.inner.lock();
         take_outcome_mut(&mut inner, &predicate)
+    }
+
+    /// Test-only seam to inject a [`EventStreamOutcome::Lagged`]
+    /// range directly, without depending on broadcast-channel
+    /// overflow. Lets integration tests pin
+    /// `assert_no_errors_since`'s `Lagged` path deterministically.
+    /// Hidden from rustdoc; not part of the public API surface.
+    #[doc(hidden)]
+    pub fn _test_report_lagged(&self, anchor: Option<Sequence>, missed: u64) {
+        self.report_lagged(anchor, missed);
     }
 }
 
@@ -775,13 +792,34 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn report_lagged_advances_cursor_and_surfaces_outcome() {
-        // Phase 2.5: report_lagged takes an explicit anchor (the
-        // last-envelope seq this stream successfully received). The
-        // range is `[anchor + 1, anchor + missed]`. The stream does
-        // NOT advance its own counter — the values are bus-anchored.
+        // Round 3 fix #2: `report_lagged` takes an `Option<Sequence>`
+        // anchor. `None` means no envelope has been received yet
+        // and the bus started dispatching at seq=0, so the missed
+        // range is `[0, missed - 1]`. `Some(seq)` means the last
+        // received seq was `seq`, so the missed range is
+        // `[seq + 1, seq + missed]`. The stream does NOT advance
+        // its own counter — the values are bus-anchored.
         let s = EventStream::new(64);
-        // Anchor 0, missed 3: range is [1, 3].
-        s.report_lagged(0, 3);
+
+        // Branch 1: anchor = None (no envelope received yet).
+        // Bus origin seq = 0, missed = 3 → missed range is [0, 2].
+        s.report_lagged(None, 3);
+        let outcome = s
+            .wait_for(|_| false, Duration::from_millis(50))
+            .await;
+        match outcome {
+            WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
+                assert_eq!((from, to), (0, 2));
+            }
+            other => panic!("expected Lagged(0,2), got {other:?}"),
+        }
+
+        // Branch 2: anchor = Some(seq). The previous (Round 2) unit
+        // test asserted `(from, to) == (1, 3)` for anchor=0,
+        // missed=3, conflating "no envelope yet" with "last
+        // received was seq 0". With Option, `Some(0)` is the real
+        // "last received was seq 0" case, producing [1, 3].
+        s.report_lagged(Some(0), 3);
         let outcome = s
             .wait_for(|_| false, Duration::from_millis(50))
             .await;
@@ -791,6 +829,33 @@ mod tests {
             }
             other => panic!("expected Lagged(1,3), got {other:?}"),
         }
+
+        // Branch 3: anchor = Some(seq) with seq > 0.
+        // seq = 10, missed = 4 → missed range is [11, 14].
+        s.report_lagged(Some(10), 4);
+        let outcome = s
+            .wait_for(|_| false, Duration::from_millis(50))
+            .await;
+        match outcome {
+            WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
+                assert_eq!((from, to), (11, 14));
+            }
+            other => panic!("expected Lagged(11,14), got {other:?}"),
+        }
+
+        // Edge case: missed=0 is a no-op. With an empty queue,
+        // calling `report_lagged(_, 0)` must not enqueue anything,
+        // so a subsequent `wait_for` times out (rather than
+        // returning a phantom Lagged).
+        s.report_lagged(Some(99), 0);
+        let outcome = s
+            .wait_for(|_| false, Duration::from_millis(50))
+            .await;
+        assert!(
+            matches!(outcome, WaitOutcome::Timeout),
+            "report_lagged with missed=0 must not enqueue; got {outcome:?}",
+        );
+
         // The stream's cursor is still 0: report_lagged does not
         // advance the stream's own counter. The next pushed event
         // sets the cursor to its own bus-allocated seq+1 (Round 2

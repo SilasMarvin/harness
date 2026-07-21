@@ -134,11 +134,11 @@ pub struct DriverTui {
     /// [`STEP_UNTIL_IDLE_CAP`]; overridable via the typed-view
     /// `set_step_cap` method for tests that need a tight cap.
     pub step_cap: usize,
-    /// Round 2 fix #5: anchor for the TUI receiver's lag range.
-    /// `None` until the first envelope is successfully received;
-    /// the first `Lagged(n)` observation reports range `[1, n]`
-    /// rather than the previous incorrect `[1, n]` after a 0
-    /// sentinel would have shifted it.
+    /// Round 2 fix #5 + Round 3 fix #2: anchor for the TUI
+    /// receiver's lag range. `None` until the first envelope is
+    /// successfully received; the first `Lagged(n)` observation
+    /// reports the bus-origin range `[0, n - 1]`. After the first
+    /// envelope, `Some(seq)` reports `[seq + 1, seq + missed]`.
     pub tui_rx_last_seq: Option<u64>,
     /// Round 2 fix #5: the most recent `Lagged { from, to }`
     /// observation the TUI receiver surfaced during a typed-view
