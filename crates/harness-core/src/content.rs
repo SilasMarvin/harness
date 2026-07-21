@@ -34,6 +34,26 @@ impl Block for Text {
     }
 }
 
+/// Reasoning content produced by models that expose thinking (e.g. OpenAI's
+/// Responses API `reasoning` items, or providers that emit inline `<think>`
+/// markers in their text stream). Distinct from `Text` so downstream
+/// surfaces can render it differently and reasoning is not silently flattened
+/// into assistant prose.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reasoning {
+    pub text: String,
+}
+
+#[typetag::serde(name = "reasoning")]
+impl Block for Reasoning {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn Block> {
+        Box::new(self.clone())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Image {
     pub media_type: String,
@@ -158,6 +178,8 @@ pub fn content_text(content: &[Box<dyn Block>]) -> String {
     for block in content {
         if let Some(t) = block.as_any().downcast_ref::<Text>() {
             out.push_str(&t.text);
+        } else if let Some(r) = block.as_any().downcast_ref::<Reasoning>() {
+            out.push_str(&r.text);
         }
     }
     out
@@ -165,4 +187,46 @@ pub fn content_text(content: &[Box<dyn Block>]) -> String {
 
 pub fn content_tool_uses(content: &[Box<dyn Block>]) -> Vec<&ToolUse> {
     content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolUse>()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_block_serializes_with_reasoning_tag() {
+        let block: Box<dyn Block> = Box::new(Reasoning { text: "let me think".into() });
+        let trait_obj: &dyn Block = block.as_ref();
+        let v = serde_json::to_value(trait_obj).unwrap();
+        assert_eq!(v["type"], "reasoning", "got: {v}");
+        assert_eq!(v["text"], "let me think");
+    }
+
+    #[test]
+    fn reasoning_block_round_trips_through_typetag() {
+        let original: Box<dyn Block> = Box::new(Reasoning { text: "let me think".into() });
+        let trait_obj: &dyn Block = original.as_ref();
+        let s = serde_json::to_string(trait_obj).unwrap();
+        let back: Box<dyn Block> = serde_json::from_str(&s).unwrap();
+        let reasoning = back.as_any().downcast_ref::<Reasoning>().expect("Reasoning block");
+        assert_eq!(reasoning.text, "let me think");
+    }
+
+    #[test]
+    fn reasoning_block_clones_via_clone_box() {
+        let original = Reasoning { text: "trace".into() };
+        let cloned = original.clone_box();
+        let reasoning = cloned.as_any().downcast_ref::<Reasoning>().expect("Reasoning block");
+        assert_eq!(reasoning.text, "trace");
+    }
+
+    #[test]
+    fn content_text_concatenates_text_and_reasoning() {
+        let content: Content = vec![
+            Box::new(Text { text: "hello ".into() }),
+            Box::new(Reasoning { text: "thinking ".into() }),
+            Box::new(Text { text: "world".into() }),
+        ];
+        assert_eq!(content_text(&content), "hello thinking world");
+    }
 }

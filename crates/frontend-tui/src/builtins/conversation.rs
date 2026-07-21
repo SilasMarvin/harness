@@ -5,6 +5,7 @@ use harness_core::AgentId;
 use harness_core::Event as CoreEvent;
 use harness_core::content::Block;
 use harness_core::content::Message;
+use harness_core::content::Reasoning as HReasoning;
 use harness_core::content::Role;
 use harness_core::content::Text as HText;
 use harness_core::content::ToolResult;
@@ -105,6 +106,8 @@ impl ConversationPanel {
                     text.text.as_str()
                 };
                 push_labeled(&mut self.lines, "assistant: ", text);
+            } else if let Some(reasoning) = block.as_any().downcast_ref::<HReasoning>() {
+                push_labeled(&mut self.lines, "reasoning: ", &reasoning.text);
             } else if let Some(tool) = block.as_any().downcast_ref::<ToolUse>() {
                 self.lines.push_back(Line::from(format!(
                     "assistant tool-use: {} {}",
@@ -305,5 +308,59 @@ mod tests {
         panel.input.push('h');
         panel.input.push('i');
         assert_eq!(panel.input(), "hi");
+    }
+
+    #[test]
+    fn reasoning_block_renders_as_distinct_line() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        let message = Message {
+            role: Role::ASSISTANT,
+            content: vec![
+                Box::new(HReasoning { text: "let me think".into() }),
+                Box::new(HText { text: "the answer is 42".into() }),
+            ],
+        };
+        panel.handle_core_event(&MessageAppended { agent, message: std::sync::Arc::new(message) });
+        let lines = panel.lines();
+        let reasoning: Vec<_> = lines.iter().filter(|line| line.contains("reasoning:")).collect();
+        let assistant: Vec<_> = lines.iter().filter(|line| line.contains("assistant:")).collect();
+        assert_eq!(reasoning.len(), 1);
+        assert!(reasoning[0].contains("let me think"));
+        assert_eq!(assistant.len(), 1);
+        assert!(assistant[0].contains("the answer is 42"));
+        // Reasoning must never appear under the "assistant:" prefix.
+        for line in &assistant {
+            assert!(
+                !line.contains("let me think"),
+                "reasoning leaked into assistant prose: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_does_not_leak_into_in_flight_text_delta() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        // Even with no TextDelta events fired, the in-flight bubble must
+        // remain empty once the MessageAppended arrives — the reasoning
+        // block renders on its own line.
+        let message = Message {
+            role: Role::ASSISTANT,
+            content: vec![
+                Box::new(HReasoning { text: "deep thought".into() }),
+                Box::new(HText { text: "answer".into() }),
+            ],
+        };
+        panel.handle_core_event(&MessageAppended { agent, message: std::sync::Arc::new(message) });
+        // In-flight accumulator is drained; only appended lines remain.
+        let assistant: Vec<_> =
+            panel.lines().into_iter().filter(|line| line.contains("assistant:")).collect();
+        let reasoning: Vec<_> =
+            panel.lines().into_iter().filter(|line| line.contains("reasoning:")).collect();
+        assert_eq!(assistant.len(), 1);
+        assert!(assistant[0].contains("answer"));
+        assert_eq!(reasoning.len(), 1);
+        assert!(reasoning[0].contains("deep thought"));
     }
 }

@@ -21,6 +21,7 @@ use harness_core::content::ToolResult;
 use harness_core::content::ToolUse;
 use harness_core::provider::Provider;
 use harness_core::provider::ProviderEvent;
+use harness_core::provider::ReasoningEffort;
 use harness_core::provider::Request;
 use harness_core::provider::ToolChoice;
 use reqwest::Client;
@@ -33,6 +34,7 @@ use crate::wire::Mode;
 use crate::wire::Named;
 use crate::wire::NamedFunction;
 use crate::wire::NamedKind;
+use crate::wire::ReasoningEffort as WireReasoningEffort;
 use crate::wire::ToolCall;
 use crate::wire::ToolCallFunction;
 use crate::wire::ToolCallKind;
@@ -73,6 +75,7 @@ impl OpenAI {
             .collect();
         let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
         let tool_choice = req.params.tool_choice.as_ref().map(wire_tool_choice);
+        let reasoning_effort = req.params.reasoning_effort.map(wire_reasoning_effort);
         wire::Request {
             model,
             messages,
@@ -81,7 +84,16 @@ impl OpenAI {
             temperature: req.params.temperature,
             max_tokens: req.params.max_tokens,
             tool_choice,
+            reasoning_effort,
         }
+    }
+}
+
+fn wire_reasoning_effort(e: ReasoningEffort) -> WireReasoningEffort {
+    match e {
+        ReasoningEffort::Low => WireReasoningEffort::Low,
+        ReasoningEffort::Medium => WireReasoningEffort::Medium,
+        ReasoningEffort::High => WireReasoningEffort::High,
     }
 }
 

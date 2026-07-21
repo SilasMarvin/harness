@@ -150,6 +150,7 @@ fn tool_choice_serializes_both_forms() {
         temperature: None,
         max_tokens: None,
         tool_choice: Some(wire::ToolChoice::Mode(Mode::Required)),
+        reasoning_effort: None,
     };
     let v = serde_json::to_value(&req).unwrap();
     assert_eq!(v["tool_choice"], "required");
@@ -164,6 +165,34 @@ fn tool_choice_serializes_both_forms() {
     let v = serde_json::to_value(&req).unwrap();
     assert_eq!(v["tool_choice"]["type"], "function");
     assert_eq!(v["tool_choice"]["function"]["name"], "search");
+}
+
+#[test]
+fn reasoning_effort_serializes_when_set() {
+    use harness_core::ReasoningEffort;
+
+    let req = Request {
+        messages: vec![],
+        tools: vec![],
+        params: ModelParams {
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..ModelParams::default()
+        },
+    };
+    let wire = provider().build_wire(&req);
+    let v = serde_json::to_value(&wire).unwrap();
+    assert_eq!(v["reasoning_effort"], "high");
+}
+
+#[test]
+fn reasoning_effort_absent_when_none() {
+    let req = Request { messages: vec![], tools: vec![], params: ModelParams::default() };
+    let wire = provider().build_wire(&req);
+    let v = serde_json::to_value(&wire).unwrap();
+    assert!(
+        v.get("reasoning_effort").is_none(),
+        "absent reasoning_effort must not pollute JSON, got: {v}"
+    );
 }
 
 #[test]
@@ -544,4 +573,150 @@ async fn assembler_yields_error_on_malformed_chunk() {
         }
     }
     assert!(got.is_some(), "expected Error for malformed chunk");
+}
+
+// -----------------------------------------------------------------------------
+// Think-tag splitting (providers that emit inline <think>...</think>)
+// -----------------------------------------------------------------------------
+
+use harness_core::content::Reasoning;
+
+fn content_chunk(text: &str) -> eventsource_stream::Event {
+    sse(&format!(
+        r#"{{"id":"x","choices":[{{"index":0,"delta":{{"content":"{}"}},"finish_reason":null}}]}}"#,
+        text.replace('"', "\\\"")
+    ))
+}
+
+fn finish_chunk() -> eventsource_stream::Event {
+    sse(r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#)
+}
+
+async fn drain_events(
+    s: impl futures::Stream<Item = ProviderEvent>,
+) -> (Vec<Delta>, Vec<Box<dyn harness_core::content::Block>>) {
+    use futures::stream::StreamExt;
+    let mut s = std::pin::pin!(s);
+    let mut deltas = Vec::new();
+    let mut content: Vec<Box<dyn harness_core::content::Block>> = Vec::new();
+    while let Some(ev) = s.next().await {
+        match ev {
+            ProviderEvent::Delta(d) => deltas.push(d),
+            ProviderEvent::Done { content: c, .. } => content = c,
+            ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    (deltas, content)
+}
+
+#[tokio::test]
+async fn assembler_splits_think_tag_at_start_of_delta() {
+    let chunks =
+        vec![content_chunk("<think>reasoning only</think>"), finish_chunk(), sse(r#"[DONE]"#)];
+    let (deltas, content) = drain_events(assemble(sse_stream(chunks))).await;
+    assert_eq!(deltas, vec![Delta::Reasoning("reasoning only".into())]);
+    assert_eq!(content.len(), 1);
+    let r = content[0].as_any().downcast_ref::<Reasoning>().unwrap();
+    assert_eq!(r.text, "reasoning only");
+}
+
+#[tokio::test]
+async fn assembler_splits_think_tag_at_end_of_delta() {
+    // Closing tag at the end of a delta. The splitter must transition back
+    // to Text state and emit the content as Reasoning only — the closing
+    // tag itself produces no Delta.
+    let chunks = vec![
+        content_chunk("<think>reasoning"),
+        content_chunk("</think>"),
+        finish_chunk(),
+        sse(r#"[DONE]"#),
+    ];
+    let (deltas, content) = drain_events(assemble(sse_stream(chunks))).await;
+    assert_eq!(deltas, vec![Delta::Reasoning("reasoning".into())]);
+    assert_eq!(content.len(), 1);
+    let r = content[0].as_any().downcast_ref::<Reasoning>().unwrap();
+    assert_eq!(r.text, "reasoning");
+}
+
+#[tokio::test]
+async fn assembler_splits_think_tag_spanning_two_deltas() {
+    // The opening tag is split across two SSE chunks: the first ends with
+    // "<thi" (a prefix of "<think>"), the second begins with the rest.
+    let chunks = vec![
+        content_chunk("hello <thi"),
+        content_chunk("nk>reasoning</think>world"),
+        finish_chunk(),
+        sse(r#"[DONE]"#),
+    ];
+    let (deltas, content) = drain_events(assemble(sse_stream(chunks))).await;
+    assert_eq!(
+        deltas,
+        vec![
+            Delta::Text("hello ".into()),
+            Delta::Reasoning("reasoning".into()),
+            Delta::Text("world".into()),
+        ]
+    );
+    assert_eq!(content.len(), 2);
+    let r = content[0].as_any().downcast_ref::<Reasoning>().unwrap();
+    let t = content[1].as_any().downcast_ref::<Text>().unwrap();
+    assert_eq!(r.text, "reasoning");
+    assert_eq!(t.text, "hello world");
+}
+
+#[tokio::test]
+async fn assembler_text_only_path_is_unchanged() {
+    let chunks =
+        vec![content_chunk("Hello"), content_chunk(", world"), finish_chunk(), sse(r#"[DONE]"#)];
+    let (deltas, content) = drain_events(assemble(sse_stream(chunks))).await;
+    assert_eq!(deltas, vec![Delta::Text("Hello".into()), Delta::Text(", world".into())]);
+    assert_eq!(content.len(), 1);
+    let t = content[0].as_any().downcast_ref::<Text>().unwrap();
+    assert_eq!(t.text, "Hello, world");
+}
+
+#[tokio::test]
+async fn assembler_handles_multiple_think_pairs_in_one_stream() {
+    let chunks = vec![
+        content_chunk("<think>first</think>between<think>second</think>"),
+        finish_chunk(),
+        sse(r#"[DONE]"#),
+    ];
+    let (deltas, content) = drain_events(assemble(sse_stream(chunks))).await;
+    // Streaming deltas are emitted per state segment; the final Done.content
+    // consolidates reasoning text into one block and non-reasoning text into
+    // one block, ordered Reasoning → Text.
+    assert_eq!(
+        deltas,
+        vec![
+            Delta::Reasoning("first".into()),
+            Delta::Text("between".into()),
+            Delta::Reasoning("second".into()),
+        ]
+    );
+    assert_eq!(content.len(), 2);
+    let r = content[0].as_any().downcast_ref::<Reasoning>().unwrap();
+    let t = content[1].as_any().downcast_ref::<Text>().unwrap();
+    assert_eq!(r.text, "firstsecond");
+    assert_eq!(t.text, "between");
+}
+
+#[tokio::test]
+async fn assembler_done_content_orders_reasoning_first_then_text() {
+    // Even though reasoning is emitted after text in the deltas, the final
+    // Done.content must order reasoning blocks first to mirror OpenAI's
+    // Responses API output-item ordering.
+    let chunks = vec![
+        content_chunk("answer "),
+        content_chunk("<think>plan</think>"),
+        content_chunk("more"),
+        finish_chunk(),
+        sse(r#"[DONE]"#),
+    ];
+    let (_deltas, content) = drain_events(assemble(sse_stream(chunks))).await;
+    assert_eq!(content.len(), 2);
+    let r = content[0].as_any().downcast_ref::<Reasoning>().unwrap();
+    let t = content[1].as_any().downcast_ref::<Text>().unwrap();
+    assert_eq!(r.text, "plan");
+    assert_eq!(t.text, "answer more");
 }

@@ -307,6 +307,10 @@ pub(crate) async fn run_provider_stream(
                 let Some(ev) = next else { break };
                 match ev {
                     ProviderEvent::Delta(Delta::Text(t)) => on_text(t),
+                    // Reasoning deltas are surfaced as their own `Reasoning`
+                    // blocks in the final `Content`; they must NOT drive
+                    // `TextDelta` events (reasoning is not assistant prose).
+                    ProviderEvent::Delta(Delta::Reasoning(_)) => {}
                     // Per spec §8.1 step 2: tool-use deltas drive a guardrail
                     // hook. Core does not parse partial JSON; adapters accumulate
                     // and assemble `ToolUse` blocks at `Done` time.
