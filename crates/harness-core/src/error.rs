@@ -6,10 +6,11 @@ use thiserror::Error;
 ///
 /// Lets callers distinguish an explicit `request_cancel` from an
 /// upstream shutdown (e.g. the runtime-owning [`crate::Harness`] being
-/// dropped). Agents within a session see the cancellation as
-/// `UserRequested` because they don't have visibility into the source
-/// — the distinction is meaningful at the harness boundary, not inside
-/// the per-agent event loop.
+/// dropped). The per-agent session reads its [`crate::CancelToken`]'s
+/// reason on every cancellation arm so the value is observed
+/// directly; the distinction is set by whichever trigger fired the
+/// token (`Harness::Drop` stamps `OwnerDropped`; `request_cancel`
+/// stamps `UserRequested`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelReason {

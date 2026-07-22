@@ -442,15 +442,13 @@ async fn owner_drop_propagates_owner_dropped_reason() {
 /// Strict `OwnerDropped` propagation test.
 ///
 /// Same harness as Test 4 above, but asserts the specific reason.
-/// Marked `#[ignore]` because the runtime does not yet distinguish
-/// `request_cancel` from owner-drop; it always emits
-/// `CancelReason::UserRequested`. Once `session.rs:306` (and the
-/// other cancellation surfaces) are updated to thread the
-/// `cancel_root`-vs-`request_cancel` distinction through to
-/// `Error::Cancelled`, remove this `#[ignore]` and the strict
-/// assertion will become the canonical Test 4.
+/// The runtime now threads the `cancel_root`-vs-`request_cancel`
+/// distinction through to `Error::Cancelled` via
+/// [`harness_core::CancelToken`]: `Harness::Drop` stamps
+/// `OwnerDropped` on the shared root before cancelling, and each
+/// session cancellation arm reads its token's reason rather than
+/// hard-coding `UserRequested`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "CancelReason::OwnerDropped is defined but not propagated by the runtime; see harness-core/src/error.rs and the documented gap in Test 4."]
 async fn owner_drop_emits_specific_owner_dropped_reason() {
     let harness = Harness::builder().try_build().expect("harness build");
     let (provider, gate) = GatedScriptedProvider::new("a");

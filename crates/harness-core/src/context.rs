@@ -6,6 +6,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::cancel::CancelToken;
+use crate::error::CancelReason;
 use crate::event::Event;
 use crate::id::AgentId;
 use crate::mailbox::Inbox;
@@ -21,7 +23,7 @@ pub struct Cx {
 pub(crate) struct CxInner {
     pub(crate) agent_id: AgentId,
     pub(crate) depth: usize,
-    pub(crate) cancel: CancellationToken,
+    pub(crate) cancel: CancelToken,
     pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
     pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
@@ -34,7 +36,7 @@ impl Cx {
     pub(crate) fn new(
         agent_id: AgentId,
         depth: usize,
-        cancel: CancellationToken,
+        cancel: CancelToken,
         events: mpsc::UnboundedSender<Arc<dyn Event>>,
         extensions: Extensions,
         rt: Arc<RuntimeShared>,
@@ -62,7 +64,7 @@ impl Cx {
     pub(crate) fn child(
         agent_id: AgentId,
         depth: usize,
-        cancel: CancellationToken,
+        cancel: CancelToken,
         runtime: Arc<RuntimeShared>,
         extras: Extensions,
         inbox: Inbox,
@@ -90,8 +92,20 @@ impl Cx {
         self.inner.turn.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Returns the raw `CancellationToken` for callers that only
+    /// need a future or a "is cancelled" signal. The returned token
+    /// shares the inner cascade with the typed [`CancelToken`], so
+    /// cancelling via either path observes the same signal.
     pub fn cancel_token(&self) -> CancellationToken {
-        self.inner.cancel.clone()
+        self.inner.cancel.as_inner().clone()
+    }
+
+    /// Returns the [`CancelReason`] this token was cancelled for, if
+    /// any. Defaults to [`CancelReason::UserRequested`] when the
+    /// token was cancelled through a path that did not stamp a
+    /// reason (e.g. `Harness::shutdown`).
+    pub fn cancel_reason(&self) -> CancelReason {
+        self.inner.cancel.reason()
     }
 
     pub fn cancel(&self) {

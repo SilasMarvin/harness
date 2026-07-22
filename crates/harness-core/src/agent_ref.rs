@@ -9,29 +9,38 @@
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
+use crate::cancel::CancelToken;
+use crate::error::CancelReason;
 use crate::mailbox::Address;
 use crate::session::HistorySnapshot;
 
 #[derive(Clone)]
 pub struct AgentRef {
-    cancel: CancellationToken,
+    cancel: CancelToken,
     address: Address,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
 }
 
 impl AgentRef {
     pub(crate) fn new(
-        cancel: CancellationToken,
+        cancel: CancelToken,
         address: Address,
         snapshot_rx: watch::Receiver<HistorySnapshot>,
     ) -> Self {
         Self { cancel, address, snapshot_rx }
     }
 
+    /// Cancel the agent with [`CancelReason::UserRequested`].
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    /// Cancel the agent with an explicit reason. Used by the driver's
+    /// `request_cancel` so the session's `Error::Cancelled` carries
+    /// the reason the caller supplied.
+    pub fn cancel_with(&self, reason: CancelReason) {
+        self.cancel.cancel_with(reason);
     }
 
     pub fn address(&self) -> Address {

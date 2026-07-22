@@ -1029,7 +1029,7 @@ impl AttachedSession {
     /// Synchronously cancel `agent`.
     pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         if let Some(a) = self.harness.agent(agent) {
-            a.cancel();
+            a.cancel_with(CancelReason::UserRequested);
             return CancelOutcome::Requested;
         }
         CancelOutcome::UnknownAgent
@@ -1926,7 +1926,7 @@ impl HarnessSession {
     /// semantics this method implements.
     pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         if let Some(a) = self.harness.agent(agent) {
-            a.cancel();
+            a.cancel_with(CancelReason::UserRequested);
             return CancelOutcome::Requested;
         }
         let Ok(set) = self.finished_agents.lock() else {
@@ -2325,7 +2325,7 @@ impl TuiSession {
     /// semantics this method implements.
     pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         if let Some(a) = self.harness.agent(agent) {
-            a.cancel();
+            a.cancel_with(CancelReason::UserRequested);
             return CancelOutcome::Requested;
         }
         let Ok(set) = self.finished_agents.lock() else {

@@ -8,10 +8,11 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 use crate::agent_ref::AgentRef;
+use crate::cancel::CancelToken;
 use crate::config::RuntimeConfig;
+use crate::error::CancelReason;
 use crate::content::Message;
 use crate::context::Cx;
 use crate::context::Extensions;
@@ -66,7 +67,7 @@ pub struct RuntimeShared {
     pub(crate) live_agents: Arc<AtomicUsize>,
     pub(crate) agents: parking_lot::Mutex<HashMap<AgentId, AgentRef>>,
     pub(crate) config: Arc<RuntimeConfig>,
-    pub(crate) cancel_root: CancellationToken,
+    pub(crate) cancel_root: CancelToken,
     pub(crate) journal: Option<Arc<dyn Journal>>,
     /// Observer entries owned by the runtime. Each entry pairs an
     /// observer queue with the [`JoinHandle`] of the task that drains
@@ -125,7 +126,13 @@ impl Drop for Harness {
         // Only cancel when the dropped clone actually owns the dispatch
         // handle.
         if self.dispatch.lock().unwrap().is_some() {
-            self.shared.cancel_root.cancel();
+            // Stamp the shared root_reason before firing so any agent
+            // that observes its token afterwards (or any agent
+            // spawned concurrently and looking up the reason) sees
+            // `OwnerDropped` rather than the default
+            // `UserRequested`.
+            self.shared.cancel_root.stamp_root_reason(CancelReason::OwnerDropped);
+            self.shared.cancel_root.cancel_with(CancelReason::OwnerDropped);
         }
     }
 }
@@ -331,7 +338,7 @@ impl HarnessBuilder {
             None => 0,
         };
 
-        let cancel_root = CancellationToken::new();
+        let cancel_root = CancelToken::new();
         let live_agents = Arc::new(AtomicUsize::new(0));
         let (events_tx, events_rx) = mpsc::unbounded_channel::<Arc<dyn Event>>();
 
@@ -361,7 +368,7 @@ impl HarnessBuilder {
             journal: self.journal.clone(),
             envelope_broadcast: envelope_broadcast.clone(),
             seq: Arc::new(AtomicUsize::new(start_seq as usize)),
-            shutdown: cancel_root.clone(),
+            shutdown: cancel_root.as_inner().clone(),
         };
 
         let dispatch = tokio::spawn(bus.run(events_rx));
@@ -467,7 +474,7 @@ impl Agent {
 
 pub struct AgentHandle {
     pub id: AgentId,
-    cancel: CancellationToken,
+    cancel: CancelToken,
     address: Address,
     inbox: crate::mailbox::Inbox,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
@@ -481,6 +488,13 @@ impl AgentHandle {
 
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    /// Reason the token was cancelled for, if any. Exposed for
+    /// diagnostics; production cancellation paths emit
+    /// `Error::Cancelled(reason)` from the session itself.
+    pub fn cancel_reason(&self) -> CancelReason {
+        self.cancel.reason()
     }
 
     pub fn snapshot(&self) -> Arc<HistorySnapshot> {
@@ -499,7 +513,7 @@ impl AgentHandle {
 pub(crate) fn child_cx(
     agent_id: AgentId,
     depth: usize,
-    cancel: CancellationToken,
+    cancel: CancelToken,
     shared: Arc<RuntimeShared>,
     extras: Extensions,
     inbox: crate::mailbox::Inbox,
@@ -518,11 +532,15 @@ impl BoundaryTerminal<Spawn> for SpawnTerminal {
         let Agent { provider, tools, spawn_mw: _, model_mw, tool_mw, policy, params } = req.agent;
 
         let shared = req.runtime;
-        let parent_cancel = req.parent_cancel;
+        // `req.parent_cancel` is the raw `CancellationToken` for
+        // middleware-surface stability; the typed root lives on the
+        // runtime. The terminal derives the child token from the
+        // typed root so the new agent's `CancelToken` inherits the
+        // shared `root_reason` Arc automatically.
         let tools = Arc::new(ToolSet::new(tools));
 
         let child_id = AgentId::alloc();
-        let cancel = parent_cancel.child_token();
+        let cancel = shared.cancel_root.child_token();
         shared.live_agents.fetch_add(1, Ordering::SeqCst);
 
         let (inbox, addr) = match req.inbox {
@@ -638,7 +656,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
             .get::<Arc<dyn Provider>>()
             .ok_or_else(|| Error::Provider("no provider in Cx extensions".into()))?
             .clone();
-        let cancel = cx.cancel_token();
+        let cancel = cx.inner.cancel.clone();
         let events = cx.inner.events.clone();
         let agent_id = cx.agent_id();
 

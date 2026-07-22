@@ -6,13 +6,13 @@ use futures::StreamExt;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::cancel::CancelToken;
 use crate::config::RuntimeConfig;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
 use crate::content::ToolResult;
 use crate::context::Cx;
-use crate::error::CancelReason;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::MessageAppended;
@@ -160,7 +160,7 @@ impl Session {
                 _ = cancel.cancelled() => {
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
-                    return Err(Error::Cancelled(CancelReason::UserRequested));
+                    return Err(Error::Cancelled(self.cx.inner.cancel.reason()));
                 }
                 res = semaphore.clone().acquire_owned() => match res {
                     Ok(p) => p,
@@ -226,7 +226,7 @@ impl Session {
                 _ = cancel.cancelled() => {
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
-                    return Err(Error::Cancelled(CancelReason::UserRequested));
+                    return Err(Error::Cancelled(self.cx.inner.cancel.reason()));
                 }
                 joined = join_set.join_next() => {
                     let Some(joined) = joined else { break };
@@ -291,7 +291,7 @@ impl Session {
 pub(crate) async fn run_provider_stream(
     provider: Arc<dyn Provider>,
     request: Request,
-    cancel: tokio_util::sync::CancellationToken,
+    cancel: CancelToken,
     mut on_text: impl FnMut(String) + Send,
 ) -> Result<(Content, StopReason, crate::provider::Usage)> {
     let mut stream = provider.complete(request);
@@ -303,7 +303,7 @@ pub(crate) async fn run_provider_stream(
     loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled(CancelReason::UserRequested)),
+            _ = cancel.cancelled() => return Err(Error::Cancelled(cancel.reason())),
             next = stream.next() => {
                 let Some(ev) = next else { break };
                 match ev {

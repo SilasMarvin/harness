@@ -89,7 +89,7 @@ impl Spawner for Harness {
                 parent: None,
                 depth: 1,
                 live_agents,
-                parent_cancel: self.shared.cancel_root.clone(),
+                parent_cancel: self.shared.cancel_root.as_inner().clone(),
                 runtime: self.shared.clone(),
                 inbox,
             };
@@ -128,7 +128,7 @@ impl Spawner for crate::context::Cx {
                 parent: Some(self.agent_id()),
                 depth: self.depth() + 1,
                 live_agents,
-                parent_cancel: self.inner.cancel.clone(),
+                parent_cancel: self.inner.cancel.as_inner().clone(),
                 runtime: self.inner.rt.clone(),
                 inbox,
             };

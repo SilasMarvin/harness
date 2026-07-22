@@ -1,4 +1,5 @@
 pub mod agent_ref;
+pub mod cancel;
 pub mod config;
 pub mod content;
 pub mod context;
@@ -18,6 +19,7 @@ pub mod spawn;
 pub mod tool;
 
 pub use agent_ref::AgentRef;
+pub use cancel::CancelToken;
 pub use config::Limits;
 pub use config::RuntimeConfig;
 pub use content::Block;
