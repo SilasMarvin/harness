@@ -78,6 +78,29 @@ impl Event for TextDelta {
     }
 }
 
+/// Live reasoning delta. Mirrors [`TextDelta`] shape for the reasoning
+/// content kind so UI subscribers (e.g. [`ConversationPanel`]) can show
+/// reasoning as it streams. Reasoning must NEVER be delivered via
+/// [`TextDelta`] — the consumer's `run_provider_stream` routes
+/// `Delta::Reasoning` to a dedicated `on_reasoning` callback that fires
+/// this event, keeping reasoning visually distinct from assistant
+/// prose.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReasoningDelta {
+    pub agent: AgentId,
+    pub text: String,
+}
+
+#[typetag::serde(name = "reasoning_delta")]
+impl Event for ReasoningDelta {
+    fn agent(&self) -> AgentId {
+        self.agent
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MessageAppended {
     pub agent: AgentId,

@@ -15,6 +15,7 @@ use harness_core::content::ToolUse;
 use harness_core::content::content_text;
 use harness_core::event::AgentFinished;
 use harness_core::event::MessageAppended;
+use harness_core::event::ReasoningDelta;
 use harness_core::event::TextDelta;
 use harness_core::event::TurnCompleted;
 use ratatui::Frame;
@@ -37,6 +38,11 @@ pub struct ConversationPanel {
     pub agent: AgentId,
     lines: VecDeque<Line<'static>>,
     in_flight_assistant: Option<String>,
+    /// Live reasoning accumulator. Mirrors [`Self::in_flight_assistant`]
+    /// so reasoning surfaces on its own line in real time without
+    /// driving `TextDelta` events. Flushes into a `reasoning: ...` line
+    /// on `TurnCompleted` (parallel to the assistant-flush path).
+    in_flight_reasoning: Option<String>,
     input: String,
     scroll: usize,
     history: Vec<String>,
@@ -50,6 +56,7 @@ impl ConversationPanel {
             agent,
             lines: VecDeque::new(),
             in_flight_assistant: None,
+            in_flight_reasoning: None,
             input: String::new(),
             scroll: 0,
             history: Vec::new(),
@@ -79,6 +86,9 @@ impl ConversationPanel {
 
     fn display_lines(&self) -> Vec<Line<'static>> {
         let mut lines: Vec<_> = self.lines.iter().cloned().collect();
+        if let Some(text) = &self.in_flight_reasoning {
+            push_labeled(&mut lines, "reasoning: ", text);
+        }
         if let Some(text) = &self.in_flight_assistant {
             push_labeled(&mut lines, "assistant: ", text);
         }
@@ -214,9 +224,19 @@ impl ConversationPanel {
             self.append_message(&event.message);
         } else if let Some(event) = event.as_any().downcast_ref::<TextDelta>() {
             self.in_flight_assistant.get_or_insert_with(String::new).push_str(&event.text);
+        } else if let Some(event) = event.as_any().downcast_ref::<ReasoningDelta>() {
+            // Reasoning lives in its own buffer so live reasoning updates
+            // render on a distinct line; reasoning MUST NOT accumulate
+            // into the assistant bubble (SC-5 / SC-6).
+            self.in_flight_reasoning.get_or_insert_with(String::new).push_str(&event.text);
         } else if let Some(event) = event.as_any().downcast_ref::<AgentFinished>() {
             self.finished = event.error.is_some();
         } else if event.as_any().is::<TurnCompleted>() {
+            // Flush reasoning first so the "reasoning: ..." line precedes
+            // the final "assistant: ..." line in the rendered transcript.
+            if let Some(text) = self.in_flight_reasoning.take() {
+                push_labeled(&mut self.lines, "reasoning: ", &text);
+            }
             if let Some(text) = self.in_flight_assistant.take() {
                 push_labeled(&mut self.lines, "assistant: ", &text);
             }
@@ -389,5 +409,64 @@ mod tests {
         assert!(assistant[0].contains("answer"));
         assert_eq!(reasoning.len(), 1);
         assert!(reasoning[0].contains("deep thought"));
+    }
+
+    #[test]
+    fn reasoning_delta_accumulates_in_flight_reasoning_bubble() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        // Each ReasoningDelta event extends the in-flight reasoning
+        // accumulator. Multiple deltas concatenate in delivery order.
+        panel.handle_core_event(&ReasoningDelta { agent, text: "a".into() });
+        panel.handle_core_event(&ReasoningDelta { agent, text: "b".into() });
+        // Display surface shows the live, unflushed reasoning line.
+        let reasoning_lines: Vec<_> =
+            panel.lines().into_iter().filter(|l| l.starts_with("reasoning: ")).collect();
+        assert_eq!(reasoning_lines.len(), 1);
+        assert!(reasoning_lines[0].contains("ab"));
+    }
+
+    #[test]
+    fn reasoning_delta_flushes_on_turn_completed_into_distinct_line() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        panel.handle_core_event(&ReasoningDelta { agent, text: "thinking".into() });
+        panel.handle_core_event(&harness_core::event::TurnCompleted {
+            agent,
+            turn: 1,
+            stop: "end_turn".into(),
+        });
+        let lines = panel.lines();
+        // Exactly one persisted "reasoning:" line carrying the full
+        // accumulated text. No assistant line is produced because
+        // reasoning MUST NOT leak into assistant prose.
+        let reasoning_lines: Vec<_> =
+            lines.iter().filter(|l| l.starts_with("reasoning: ")).collect();
+        assert_eq!(reasoning_lines.len(), 1);
+        assert!(reasoning_lines[0].contains("thinking"));
+        let assistant_lines: Vec<_> =
+            lines.iter().filter(|l| l.starts_with("assistant: ")).collect();
+        assert_eq!(
+            assistant_lines.len(),
+            0,
+            "reasoning MUST NOT drive an assistant line; got {assistant_lines:?}",
+        );
+    }
+
+    #[test]
+    fn reasoning_delta_is_ignored_for_other_agent() {
+        let agent = AgentId::alloc();
+        let other = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        panel.handle_core_event(&ReasoningDelta { agent: other, text: "not mine".into() });
+        // No reasoning line should appear: the event is for a
+        // different agent, so `handle_core_event` returns
+        // `Handled::Ignored` and nothing is appended.
+        let reasoning_lines: Vec<_> =
+            panel.lines().into_iter().filter(|l| l.starts_with("reasoning: ")).collect();
+        assert!(
+            reasoning_lines.is_empty(),
+            "got reasoning lines for unrelated agent: {reasoning_lines:?}"
+        );
     }
 }

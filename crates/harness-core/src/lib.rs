@@ -41,6 +41,7 @@ pub use event::AgentSpawned;
 pub use event::Custom;
 pub use event::Event;
 pub use event::MessageAppended;
+pub use event::ReasoningDelta;
 pub use event::TextDelta;
 pub use event::ToolCallCompleted;
 pub use event::ToolCallRequested;

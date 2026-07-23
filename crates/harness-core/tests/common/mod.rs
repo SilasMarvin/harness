@@ -104,6 +104,11 @@ pub struct ScriptStep {
     pub deltas: Vec<String>,
     pub final_text: Option<String>,
     pub reasoning_text: Option<String>,
+    /// Reasoning deltas yielded as `Delta::Reasoning(s)` per chunk.
+    /// The `Done.content` is built without a `Block::Reasoning`
+    /// (`reasoning_text` is `None`) so the consumer's accumulator is
+    /// exercised. Set alongside `deltas` or in place of `final_text`.
+    pub reasoning_deltas: Vec<String>,
     pub tool_uses: Vec<(String, String, serde_json::Value)>,
     pub stop: StopReason,
     pub input_tokens: u64,
@@ -116,6 +121,7 @@ impl ScriptStep {
             deltas: vec![],
             final_text: Some(text.into()),
             reasoning_text: None,
+            reasoning_deltas: Vec::new(),
             tool_uses: Vec::new(),
             stop: StopReason::EndTurn,
             input_tokens: 10,
@@ -130,6 +136,7 @@ impl ScriptStep {
             deltas: chars,
             final_text: Some(t),
             reasoning_text: None,
+            reasoning_deltas: Vec::new(),
             tool_uses: Vec::new(),
             stop: StopReason::EndTurn,
             input_tokens: 10,
@@ -142,6 +149,27 @@ impl ScriptStep {
             deltas: vec![],
             final_text: None,
             reasoning_text: Some(text.into()),
+            reasoning_deltas: Vec::new(),
+            tool_uses: Vec::new(),
+            stop: StopReason::EndTurn,
+            input_tokens: 10,
+            output_tokens: 5,
+        }
+    }
+
+    /// Emit `Delta::Reasoning` for each character of `text` with an
+    /// empty `Done.content` (no `Block::Reasoning` pre-seeded) so the
+    /// `run_provider_stream` consumer accumulates the reasoning buffer
+    /// and injects the `Block::Reasoning` itself. Drives both the live
+    /// `ReasoningDelta` event and the final `Block::Reasoning` path.
+    pub fn reasoning_deltas(text: impl Into<String>) -> Self {
+        let t: String = text.into();
+        let chars: Vec<String> = t.chars().map(|c| c.to_string()).collect();
+        Self {
+            deltas: vec![],
+            final_text: None,
+            reasoning_text: None,
+            reasoning_deltas: chars,
             tool_uses: Vec::new(),
             stop: StopReason::EndTurn,
             input_tokens: 10,
@@ -154,6 +182,7 @@ impl ScriptStep {
             deltas: vec![],
             final_text: None,
             reasoning_text: None,
+            reasoning_deltas: Vec::new(),
             tool_uses: vec![(id.to_string(), name.to_string(), input)],
             stop: StopReason::ToolUse,
             input_tokens: 12,
@@ -169,6 +198,7 @@ impl ScriptStep {
             deltas: vec![],
             final_text: None,
             reasoning_text: None,
+            reasoning_deltas: Vec::new(),
             tool_uses: calls.into_iter().collect(),
             stop: StopReason::ToolUse,
             input_tokens: 12,
@@ -198,6 +228,11 @@ impl Provider for ScriptedProvider {
             };
             for d in step.deltas {
                 yield ProviderEvent::Delta(Delta::Text(d));
+            }
+            // Delta::Reasoning stream — exercises the consumer's
+            // accumulator and the live ReasoningDelta event.
+            for chunk in step.reasoning_deltas {
+                yield ProviderEvent::Delta(Delta::Reasoning(chunk));
             }
             let mut content: Content = Vec::new();
             if let Some(text) = step.final_text {

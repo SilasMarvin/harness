@@ -12,16 +12,17 @@ use tokio::task::JoinHandle;
 use crate::agent_ref::AgentRef;
 use crate::cancel::CancelToken;
 use crate::config::RuntimeConfig;
-use crate::error::CancelReason;
 use crate::content::Message;
 use crate::context::Cx;
 use crate::context::Extensions;
+use crate::error::CancelReason;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentFinished;
 use crate::event::AgentSpawned;
 use crate::event::Event;
 use crate::event::MessageAppended;
+use crate::event::ReasoningDelta;
 use crate::event::TextDelta;
 use crate::event_bus::EventBus;
 use crate::event_bus::ObserverEntry;
@@ -660,12 +661,25 @@ impl Terminal<ModelCall> for ModelCallTerminal {
         let events = cx.inner.events.clone();
         let agent_id = cx.agent_id();
 
+        // Clone the event-bus sender so both the `on_text` and
+        // `on_reasoning` closures can fire independently. The clone
+        // keeps the bus alive for the duration of the stream.
+        let events_for_text = events.clone();
         let on_text = move |t: String| {
-            let _ = events.send(Arc::new(TextDelta { agent: agent_id, text: t }) as Arc<dyn Event>);
+            let _ = events_for_text
+                .send(Arc::new(TextDelta { agent: agent_id, text: t }) as Arc<dyn Event>);
+        };
+        // Mirror of `on_text`: each `Delta::Reasoning(s)` the provider
+        // emits fires a `ReasoningDelta` event on the bus so UI
+        // subscribers see reasoning as it streams, in addition to the
+        // final `Block::Reasoning` that lands on `MessageAppended`.
+        let on_reasoning = move |t: String| {
+            let _ = events
+                .send(Arc::new(ReasoningDelta { agent: agent_id, text: t }) as Arc<dyn Event>);
         };
 
         let (content, stop, usage) =
-            run_provider_stream(provider, request, cancel, on_text).await?;
+            run_provider_stream(provider, request, cancel, on_text, on_reasoning).await?;
         let tool_uses = extract_tool_uses(&content);
         let message = Arc::new(Message { role: crate::content::Role::ASSISTANT, content });
         Ok(Outcome { message, stop, tool_uses, usage })

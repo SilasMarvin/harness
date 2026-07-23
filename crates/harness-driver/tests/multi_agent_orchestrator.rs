@@ -521,3 +521,126 @@ async fn tui_session_quit_handle_stops_step_loop() {
     }
     assert!(seen_quit, "step loop must return StepOutcome::Quit after quit_handle().quit()");
 }
+
+/// Test 6 — `scripted_provider_reasoning_deltas_drive_live_event_and_final_block`.
+///
+/// Exercises both halves of the ISS-002 fix in a single integration:
+/// (a) the live `ReasoningDelta` event fires for each
+/// `Delta::Reasoning(s)` the scripted provider emits, and (b) the
+/// consumer accumulates those deltas into a `Block::Reasoning`
+/// (because `Done.content` has no reasoning pre-seeded, the dedup
+/// check passes and the consumer injects one). This is the strict
+/// contract from the original plan: the test must observe the event
+/// on the bus AND the reasoning block in the snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripted_provider_reasoning_deltas_drive_live_event_and_final_block() {
+    const REASONING_TEXT: &str = "deep thought";
+
+    let session =
+        DriverSession::builder(Harness::builder()).try_build().unwrap().into_harness().unwrap();
+
+    // Subscribe BEFORE the agent spawns so every dispatched event is
+    // observable through the broadcast receiver.
+    let mut rx = session.harness().subscribe();
+
+    let provider = ScriptedProvider::new(vec![ScriptStep::reasoning_deltas(REASONING_TEXT)]);
+    let handle = session
+        .harness()
+        .spawn(Agent::new(provider, Arc::new(Chat)))
+        .prompt("reasoning-deltas")
+        .execute()
+        .await
+        .unwrap();
+    let agent = handle.id;
+
+    // Wait until the agent is finished so the snapshot is fully
+    // materialised and the bus has dispatched every delta event.
+    let wait = session.wait_for_finished(agent, Duration::from_secs(5)).await;
+    assert!(matches!(wait, WaitOutcome::Satisfied(_)));
+
+    // Drain the bus and collect all observed ReasoningDelta events.
+    // The scripted provider chunks the text by character, so the
+    // event bus should observe each character as its own event with
+    // text equal to that character.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut reasoning_delta_texts: Vec<String> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(envelope)) => {
+                if let Some(rd) =
+                    envelope.event.as_any().downcast_ref::<harness_core::event::ReasoningDelta>()
+                {
+                    if rd.agent == agent {
+                        reasoning_delta_texts.push(rd.text.clone());
+                    }
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            Err(_) => break,
+        }
+    }
+
+    // Pin the live event path: the event bus observed at least one
+    // ReasoningDelta for the agent. (SC-4 / SC-7.)
+    assert!(
+        !reasoning_delta_texts.is_empty(),
+        "expected at least one ReasoningDelta event for the agent; got {} (consumer did not fire the live event). AgentFinished observed? {}",
+        reasoning_delta_texts.len(),
+        matches!(wait, WaitOutcome::Satisfied(_)),
+    );
+    let concatenated: String = reasoning_delta_texts.iter().cloned().collect();
+    assert_eq!(
+        concatenated, REASONING_TEXT,
+        "ReasoningDelta events must concatenate in delivery order to the full reasoning text. got events={:?} concatenated={:?}",
+        reasoning_delta_texts, concatenated
+    );
+
+    // Pin the consumer accumulation path: the snapshot's assistant
+    // message has exactly one `Block::Reasoning` (the dedup-injected
+    // one because `Done.content` was empty) and that block's text is
+    // the full reasoning string. (SC-1 / SC-2 / SC-7.)
+    let snapshot = handle.snapshot();
+    let assistant = snapshot
+        .messages
+        .iter()
+        .find(|m| m.role == Role::ASSISTANT)
+        .expect("scripted reasoning-deltas agent must produce an assistant message");
+
+    let reasoning_blocks: Vec<&Reasoning> =
+        assistant.content.iter().filter_map(|b| b.as_any().downcast_ref::<Reasoning>()).collect();
+    assert_eq!(
+        reasoning_blocks.len(),
+        1,
+        "expected exactly one Reasoning block in assistant content; got {} (dedup path: consumer injects when Done.content lacks reasoning).",
+        reasoning_blocks.len(),
+    );
+    assert_eq!(
+        reasoning_blocks.first().expect("bound by len==1").text,
+        REASONING_TEXT,
+        "consumer-accumulated Reasoning block text must equal the full reasoning text emitted as deltas",
+    );
+
+    // Pin SC-5: no Text block was produced by the reasoning-deltas
+    // provider because reasoning MUST NOT drive TextDelta events and
+    // the assistant's content does not contain text from reasoning.
+    let text_blocks: Vec<&Text> =
+        assistant.content.iter().filter_map(|b| b.as_any().downcast_ref::<Text>()).collect();
+    assert!(
+        text_blocks.is_empty(),
+        "ScriptStep::reasoning_deltas must not produce any Text blocks (reasoning MUST NOT leak into assistant prose); got {} Text block(s)",
+        text_blocks.len(),
+    );
+
+    // SC-6 (ConversationPanel reasoning rendering) lives in
+    // `crates/frontend-tui/src/builtins/conversation.rs::tests`
+    // where the private `handle_core_event` method is in scope.
+    // This test focuses on (a) the live event and (b) the
+    // consumer accumulation paths through the harness wire.
+
+    let _ = session.shutdown().await;
+}

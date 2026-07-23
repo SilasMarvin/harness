@@ -453,6 +453,7 @@ fn event_kind_name(ev: &dyn Event) -> Option<String> {
     use harness_core::AgentSpawned;
     use harness_core::Custom;
     use harness_core::MessageAppended;
+    use harness_core::ReasoningDelta;
     use harness_core::TextDelta;
     use harness_core::ToolCallCompleted;
     use harness_core::ToolCallRequested;
@@ -465,6 +466,8 @@ fn event_kind_name(ev: &dyn Event) -> Option<String> {
         Some("turn_started".into())
     } else if ev.as_any().is::<TextDelta>() {
         Some("text_delta".into())
+    } else if ev.as_any().is::<ReasoningDelta>() {
+        Some("reasoning_delta".into())
     } else if ev.as_any().is::<MessageAppended>() {
         Some("message_appended".into())
     } else if ev.as_any().is::<ToolCallRequested>() {

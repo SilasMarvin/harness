@@ -11,6 +11,7 @@ use harness_core::content::ToolUse;
 use harness_core::event::AgentFinished;
 use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
+use harness_core::event::ReasoningDelta;
 use harness_core::event::TextDelta;
 use harness_core::event::ToolCallCompleted;
 use harness_core::event::ToolCallRequested;
@@ -61,6 +62,11 @@ fn events_round_trip_with_stable_tags() {
         ("agent_finished", json!({}), Box::new(AgentFinished { agent, error: None })),
         ("turn_started", json!({"turn": 1}), Box::new(TurnStarted { agent, turn: 1 })),
         ("text_delta", json!({"text": "x"}), Box::new(TextDelta { agent, text: "x".into() })),
+        (
+            "reasoning_delta",
+            json!({"text": "y"}),
+            Box::new(ReasoningDelta { agent, text: "y".into() }),
+        ),
         (
             "message_appended",
             json!({}),

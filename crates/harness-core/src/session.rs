@@ -10,6 +10,7 @@ use crate::cancel::CancelToken;
 use crate::config::RuntimeConfig;
 use crate::content::Content;
 use crate::content::Message;
+use crate::content::Reasoning;
 use crate::content::Role;
 use crate::content::ToolResult;
 use crate::context::Cx;
@@ -293,12 +294,14 @@ pub(crate) async fn run_provider_stream(
     request: Request,
     cancel: CancelToken,
     mut on_text: impl FnMut(String) + Send,
+    mut on_reasoning: impl FnMut(String) + Send,
 ) -> Result<(Content, StopReason, crate::provider::Usage)> {
     let mut stream = provider.complete(request);
     let mut final_content: Option<Content> = None;
     let mut final_stop: Option<StopReason> = None;
     let mut final_usage = crate::provider::Usage::default();
     let mut errored: Option<String> = None;
+    let mut reasoning_buf = String::new();
 
     loop {
         tokio::select! {
@@ -308,16 +311,39 @@ pub(crate) async fn run_provider_stream(
                 let Some(ev) = next else { break };
                 match ev {
                     ProviderEvent::Delta(Delta::Text(t)) => on_text(t),
-                    // Reasoning deltas are surfaced as their own `Reasoning`
-                    // blocks in the final `Content`; they must NOT drive
-                    // `TextDelta` events (reasoning is not assistant prose).
-                    ProviderEvent::Delta(Delta::Reasoning(_)) => {}
+                    // Reasoning deltas drive the `on_reasoning` callback
+                    // (which fires the `ReasoningDelta` event on the bus)
+                    // AND accumulate into a local buffer. The buffer is
+                    // folded into the final `Content` on `Done` if the
+                    // adapter hasn't already injected a `Block::Reasoning`
+                    // (the dedup keeps the OpenAI provider's existing
+                    // `assemble`-level workaround byte-for-byte identical).
+                    // Reasoning MUST NOT drive `TextDelta` events — the
+                    // event kind is separate, the rendering is separate.
+                    ProviderEvent::Delta(Delta::Reasoning(t)) => {
+                        on_reasoning(t.clone());
+                        reasoning_buf.push_str(&t);
+                    }
                     // Per spec §8.1 step 2: tool-use deltas drive a guardrail
                     // hook. Core does not parse partial JSON; adapters accumulate
                     // and assemble `ToolUse` blocks at `Done` time.
                     ProviderEvent::Delta(Delta::ToolUseStart { .. }) => {}
                     ProviderEvent::Delta(Delta::ToolUseArgs { .. }) => {}
-                    ProviderEvent::Done { content, stop, usage } => {
+                    ProviderEvent::Done { mut content, stop, usage } => {
+                        // Dedup: if `Done.content` lacks a `Block::Reasoning`
+                        // and we accumulated reasoning deltas locally, push
+                        // one. OpenAI's `assemble` already injects the
+                        // reasoning into `content` itself, so its existing
+                        // behavior is preserved exactly — the consumer
+                        // injection is gated by the absence check.
+                        let already_has_reasoning = content
+                            .iter()
+                            .any(|b| b.as_any().is::<Reasoning>());
+                        if !already_has_reasoning && !reasoning_buf.is_empty() {
+                            content.push(Box::new(Reasoning {
+                                text: std::mem::take(&mut reasoning_buf),
+                            }));
+                        }
                         final_content = Some(content);
                         final_stop = Some(stop);
                         final_usage = usage;
