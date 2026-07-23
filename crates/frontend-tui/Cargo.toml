@@ -21,3 +21,6 @@ anyhow       = { workspace = true }
 [dev-dependencies]
 harness-core = { workspace = true }
 tokio        = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }
+async-stream = "0.3"
+async-trait  = { workspace = true }
+serde_json   = { workspace = true }

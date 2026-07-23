@@ -652,11 +652,14 @@ name = "frontend-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-stream",
+ "async-trait",
  "crossterm",
  "futures",
  "harness-core",
  "parking_lot",
  "ratatui",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",

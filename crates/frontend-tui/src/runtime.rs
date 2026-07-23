@@ -345,6 +345,15 @@ impl Tui {
         self.runtime.quit_handle()
     }
 
+    /// Borrow the [`HarnessBridge`] that this TUI was built against.
+    /// Mirrors [`Self::quit_handle`]: a small accessor for callers that
+    /// hold a `Tui` (e.g. integration tests) and need to drive the
+    /// bridge's `send` / `cancel` / `snapshot` API without re-walking
+    /// the builder plumbing.
+    pub fn bridge(&self) -> &HarnessBridge {
+        &self.runtime.bridge
+    }
+
     /// Run the TUI. Sets up the terminal, runs the event loop, restores the
     /// terminal on exit (RAII guard).
     pub async fn run(mut self) -> Result<()> {
