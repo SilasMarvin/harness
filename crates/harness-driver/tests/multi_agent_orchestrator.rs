@@ -35,9 +35,11 @@ use frontend_tui::builtins::ConversationPanel;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentFinished;
+use harness_core::AgentSpawned;
 use harness_core::Chat;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::MessageAppended;
 use harness_core::Reasoning;
 use harness_core::Role;
 use harness_core::Text;
@@ -53,7 +55,9 @@ use harness_driver::DriverSession;
 use harness_driver::EventMode;
 use harness_driver::StepOutcome;
 use harness_driver::WaitOutcome;
+use serde_json::json;
 use tokio::sync::Notify;
+use tools::task_tool;
 
 /// Latch a deterministic-barrier scripted provider.
 ///
@@ -683,4 +687,201 @@ async fn scripted_provider_reasoning_deltas_drive_live_event_and_final_block() {
     // consumer accumulation paths through the harness wire.
 
     let _ = session.shutdown().await;
+}
+
+/// Test 7 — `multi_agent_router_delegates_to_worker`.
+///
+/// End-to-end coverage for the customer-lens multi-agent pattern:
+/// a router agent uses `task_tool(worker_agent)` to delegate work,
+/// the worker returns a known response, the router's final answer
+/// incorporates that response, and the bus sees both agents'
+/// lifecycle events in the correct order. Existing unit tests in
+/// `crates/tools/src/sub_agent.rs` cover the `task` tool's
+/// mechanics in isolation; this test pins the driver-level
+/// integration that no unit test currently covers.
+///
+/// Test shape:
+/// 1. Build a scripted `worker_provider` that returns a known string
+///    (`"worker-done-42"`).
+/// 2. Wrap the worker as `task_tool(worker)` — the `task` tool
+///    delegates a prompt to the worker and returns its final response.
+/// 3. Build a scripted `router_provider` that yields a `task` tool
+///    call on the first call (forcing the router's `Chat` policy
+///    through the tool-call → result → final-answer path) followed
+///    by a plain text reply that includes the worker's response.
+/// 4. Subscribe to the bus BEFORE spawning the router so every
+///    dispatched event is observable.
+/// 5. Spawn the router via the public `Harness::spawn` API.
+/// 6. Assert the router's final answer contains the worker's
+///    response string.
+/// 7. Drain the bus and assert the lifecycle event ordering:
+///    `AgentSpawned(router)` → `AgentSpawned(worker)` →
+///    `MessageAppended(worker)` → `AgentFinished(worker)` →
+///    `MessageAppended(router)` → `AgentFinished(router)`.
+///
+/// The lifecycle ordering pins the task tool's `await` semantics:
+/// the router's tool call blocks until the worker finishes, so the
+/// worker's `AgentFinished` must precede the router's
+/// `AgentFinished`. The worker's `MessageAppended` precedes its
+/// `AgentFinished` because `session.call` pushes the message to
+/// history and emits `MessageAppended` before the policy returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_agent_router_delegates_to_worker() {
+    // 1. Worker: scripted provider returns a known string.
+    let worker_response = "worker-done-42";
+    let worker_provider = ScriptedProvider::new(vec![ScriptStep::text(worker_response)]);
+    let worker = Agent::new(worker_provider, Arc::new(Chat));
+
+    // 2. Router: scripted provider calls the `task` tool first
+    //    (forcing the Chat policy through the tool-call path),
+    //    then a plain text reply that incorporates the worker's
+    //    response. The tool-call id is unique per call; the
+    //    `ScriptStep::tool_call` constructor requires (id, name,
+    //    input).
+    let router_provider = ScriptedProvider::new(vec![
+        ScriptStep::tool_call("task-call-1", "task", json!({ "prompt": "do the work" })),
+        ScriptStep::text(format!("router received: {worker_response}")),
+    ]);
+    let router = Agent::new(router_provider, Arc::new(Chat)).tool(task_tool(worker));
+
+    // 3. Build the harness; subscribe to the bus BEFORE spawning so
+    //    every dispatched event is observable through the receiver.
+    let harness = Harness::builder().try_build().expect("harness build");
+    let mut rx = harness.subscribe();
+
+    // 4. Spawn the router.
+    let handle = harness
+        .spawn(router)
+        .prompt("delegate to the worker")
+        .execute()
+        .await
+        .expect("router spawn");
+    let router_id = handle.id;
+
+    // 5. Assert the router joined OK and produced the expected text.
+    let result = handle.join().await.expect("router join");
+    let result_text = result.text();
+    assert!(
+        result_text.contains(worker_response),
+        "router's final answer must include worker's response; got {result_text:?}",
+    );
+
+    // 6. Drain the bus and assert lifecycle event ordering. We
+    //    expect both `AgentFinished` events to arrive within a
+    //    small bounded window after `handle.join()` returns.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut observed: Vec<(String, harness_core::AgentId)> = Vec::new();
+    let mut router_finished_seen = false;
+    let mut worker_finished_seen = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if router_finished_seen && worker_finished_seen {
+            break;
+        }
+        if remaining.is_zero() {
+            panic!(
+                "multi_agent_router_delegates_to_worker: bus drain timed out; observed={observed:?}",
+            );
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(envelope)) => {
+                let ev = &envelope.event;
+                let agent = ev.agent();
+                if let Some(spawned) = ev.as_any().downcast_ref::<AgentSpawned>() {
+                    observed.push(("AgentSpawned".to_string(), spawned.agent));
+                } else if let Some(appended) = ev.as_any().downcast_ref::<MessageAppended>() {
+                    observed.push(("MessageAppended".to_string(), appended.agent));
+                } else if let Some(finished) = ev.as_any().downcast_ref::<AgentFinished>() {
+                    observed.push(("AgentFinished".to_string(), finished.agent));
+                    if finished.agent == router_id {
+                        router_finished_seen = true;
+                    } else {
+                        worker_finished_seen = true;
+                    }
+                }
+                let _ = agent; // explicit read for clarity; agent id is captured per-kind above.
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            Err(_) => panic!(
+                "multi_agent_router_delegates_to_worker: bus drain timed out; observed={observed:?}",
+            ),
+        }
+    }
+
+    // 7. Discover worker_id from the second AgentSpawned event.
+    //    The router's AgentSpawned is the first; the worker's is
+    //    the second.
+    let spawn_events: Vec<_> =
+        observed.iter().filter(|(k, _)| k == "AgentSpawned").collect();
+    assert_eq!(
+        spawn_events.len(),
+        2,
+        "expected exactly two AgentSpawned events (router + worker); got {spawn_events:?}",
+    );
+    let discovered_router_id = spawn_events[0].1;
+    let worker_id = spawn_events[1].1;
+    assert_eq!(
+        discovered_router_id, router_id,
+        "first AgentSpawned must be the router; got {discovered_router_id:?}",
+    );
+
+    // 8. Pin the lifecycle ordering on the relative sequence of
+    //    (kind, agent) pairs. This intentionally tolerates
+    //    interleaved events like TurnStarted / ToolCallRequested
+    //    that fall outside the asserted kinds; only the listed
+    //    events' relative order is pinned.
+    fn index_of(
+        observed: &[(String, harness_core::AgentId)],
+        kind: &str,
+        agent: harness_core::AgentId,
+    ) -> Option<usize> {
+        observed.iter().position(|(k, a)| k == kind && *a == agent)
+    }
+    let router_spawn = index_of(&observed, "AgentSpawned", router_id)
+        .expect("router AgentSpawned must be observed");
+    let worker_spawn = index_of(&observed, "AgentSpawned", worker_id)
+        .expect("worker AgentSpawned must be observed");
+    let worker_message = index_of(&observed, "MessageAppended", worker_id)
+        .expect("worker MessageAppended must be observed");
+    let worker_finished = index_of(&observed, "AgentFinished", worker_id)
+        .expect("worker AgentFinished must be observed");
+    // The router emits multiple MessageAppended events: the seed
+    // replay (user prompt), the first call's tool_use assistant
+    // message, the dispatch's tool_results message, and the second
+    // call's final text assistant message. The LAST router
+    // MessageAppended is the final text reply — that's the one that
+    // must arrive AFTER the worker's AgentFinished to satisfy the
+    // task-tool's await semantics.
+    let router_message = observed
+        .iter()
+        .enumerate()
+        .filter(|(_, (k, a))| k == "MessageAppended" && *a == router_id)
+        .last()
+        .map(|(i, _)| i)
+        .expect("at least one router MessageAppended must be observed");
+    let router_finished = index_of(&observed, "AgentFinished", router_id)
+        .expect("router AgentFinished must be observed");
+
+    assert!(
+        router_spawn < worker_spawn,
+        "router AgentSpawned must precede worker AgentSpawned; observed={observed:?}",
+    );
+    assert!(
+        worker_spawn < worker_message,
+        "worker AgentSpawned must precede worker MessageAppended; observed={observed:?}",
+    );
+    assert!(
+        worker_message < worker_finished,
+        "worker MessageAppended must precede worker AgentFinished; observed={observed:?}",
+    );
+    assert!(
+        worker_finished < router_message,
+        "worker AgentFinished must precede the router's final MessageAppended \
+         (router awaits the worker via the task tool); observed={observed:?}",
+    );
+    assert!(
+        router_message < router_finished,
+        "router's final MessageAppended must precede router AgentFinished; observed={observed:?}",
+    );
 }

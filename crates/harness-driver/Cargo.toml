@@ -28,3 +28,4 @@ serde_json          = { workspace = true }
 tempfile            = { workspace = true }
 async-stream        = "0.3"
 crossterm           = { version = "0.29" }
+tools               = { path = "../tools" }
