@@ -480,7 +480,47 @@ async fn owner_drop_emits_specific_owner_dropped_reason() {
     );
 }
 
-/// Test 5 — `tui_session_quit_handle_stops_step_loop`.
+/// Test 5 — bus subscriber observes AgentFinished after owner drop.
+#[tokio::test(flavor = "multi_thread")]
+async fn bus_subscriber_observes_agent_finished_after_drop() {
+    let harness = Harness::builder().try_build().expect("harness build");
+    let (provider, gate) = GatedScriptedProvider::new("a");
+    let mut rx = harness.subscribe();
+    let handle = harness
+        .spawn(Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)))
+        .prompt("drop me")
+        .execute()
+        .await
+        .unwrap();
+    let agent = handle.id;
+    let _ = observe_until_text_delta(
+        rx.resubscribe(),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    )
+    .await;
+    drop(harness);
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(envelope) => {
+                    if let Some(event) = envelope.event.as_any().downcast_ref::<AgentFinished>() {
+                        if event.agent == agent {
+                            break true;
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("bus closed before AgentFinished: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for AgentFinished");
+    assert!(finished, "AgentFinished must be observed for dropped agent");
+    gate.notify_one();
+}
+
+/// Test 6 — `tui_session_quit_handle_stops_step_loop`.
 ///
 /// Programmatic quit through `TuiSession::quit_handle().quit()`. The
 /// next `step()` returns `StepOutcome::Quit`; the loop exits

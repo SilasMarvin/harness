@@ -35,6 +35,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -184,40 +185,46 @@ pub struct EventBus {
     /// from `Journal::max_seq` for restart-stable rehydration, or
     /// from `0` for a fresh journal.
     pub(crate) seq: Arc<AtomicUsize>,
+    /// Fired by `Harness::shutdown_observers` (and by the cancel
+    /// propagation through `cancel_root`). When observed, the
+    /// dispatch task drains the events channel and exits — this is
+    /// the fast-exit path that lets `shutdown_observers` complete
+    /// within its deadline. The drain is bounded by
+    /// `DRAIN_TIMEOUT` so a stuck channel can't hang the dispatch
+    /// forever.
     pub(crate) shutdown: CancellationToken,
 }
+
+/// Maximum time the dispatch task spends draining the events channel
+/// after observing shutdown. The drain normally completes when the
+/// channel closes naturally (cancel propagates, join tasks finish,
+/// senders drop), which happens in milliseconds. The bound is a
+/// defense against the pathological case where a sender outlives
+/// shutdown.
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(20);
 
 impl EventBus {
     pub(crate) async fn run(self, mut rx: mpsc::UnboundedReceiver<Arc<dyn Event>>) {
         loop {
             tokio::select! {
                 biased;
-                _ = self.shutdown.cancelled() => break,
-                ev = rx.recv() => {
-                    let Some(ev): Option<Arc<dyn Event>> = ev else { break };
-                    let agent = ev.agent();
-                    let seq = self.seq.fetch_add(1, Ordering::SeqCst) as u64;
-                    let observed = Arc::new(ObservedEvent {
-                        sequence: seq,
-                        event: ev.clone(),
-                    });
-                    let record = crate::journal::Record {
-                        seq,
-                        ts_millis: now_millis(),
-                        agent,
-                        event: ev.clone(),
-                    };
-                    if let Some(j) = &self.journal {
-                        if let Err(e) = j.append(&record).await {
-                            tracing::error!(error = %e, "journal append failed");
+                _ = self.shutdown.cancelled() => {
+                    // Drain any remaining events before exiting. The
+                    // drain ends when the channel closes (all senders
+                    // dropped) or when DRAIN_TIMEOUT elapses, whichever
+                    // comes first. In the normal case, the channel
+                    // closes within milliseconds of cancel propagation.
+                    let drain = async {
+                        while let Some(ev) = rx.recv().await {
+                            self.process(&ev).await;
                         }
-                    }
-                    // Single bus broadcast: every subscriber sees
-                    // every dispatched event in dispatch order.
-                    let _ = self.envelope_broadcast.send(observed);
-                    for q in &self.observers {
-                        q.push(ev.clone());
-                    }
+                    };
+                    let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
+                    break;
+                }
+                ev = rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    self.process(&ev).await;
                 }
             }
         }
@@ -226,6 +233,29 @@ impl EventBus {
         // recv loop.
         for q in &self.observers {
             q.close();
+        }
+    }
+
+    async fn process(&self, ev: &Arc<dyn Event>) {
+        let agent = ev.agent();
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) as u64;
+        let observed = Arc::new(ObservedEvent { sequence: seq, event: ev.clone() });
+        let record = crate::journal::Record {
+            seq,
+            ts_millis: now_millis(),
+            agent,
+            event: ev.clone(),
+        };
+        if let Some(j) = &self.journal {
+            if let Err(e) = j.append(&record).await {
+                tracing::error!(error = %e, "journal append failed");
+            }
+        }
+        // Single bus broadcast: every subscriber sees
+        // every dispatched event in dispatch order.
+        let _ = self.envelope_broadcast.send(observed);
+        for q in &self.observers {
+            q.push(ev.clone());
         }
     }
 }
