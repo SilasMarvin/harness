@@ -1,15 +1,19 @@
 //! Interactive ratatui chat. Spawns one Interactive-policy agent equipped
 //! with `read_file`, `edit_file`, `bash`, and the optional `task` subagent
-//! tool, then runs the TUI with conversation / agent tree / status bar.
+//! tool, then runs a single-panel TUI with the conversation view.
+//!
+//! The agent starts with empty history: it sits on the mailbox's
+//! `next_signal().await` until the user types their first message. The
+//! conversation panel handles input, scrollback, and pasting through
+//! the bus; it is the only panel — the previous AgentTree / StatusBar
+//! panels added visual noise without a real customer use.
 
 use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
 use frontend_tui::Tui;
-use frontend_tui::builtins::AgentTreePanel;
 use frontend_tui::builtins::ConversationPanel;
-use frontend_tui::builtins::StatusBar;
 use harness_core::Agent;
 use harness_core::Harness;
 use harness_core::Interactive;
@@ -57,12 +61,18 @@ async fn main() -> Result<()> {
         .tool(task_tool(sub));
 
     let harness = Harness::builder().build();
-    let root = harness.spawn(agent).execute().await?;
+    // `.history(Vec::new())` keeps the harness's spawn-builder validation
+    // happy (`spawn` requires one of prompt/history/resume_from) without
+    // forcing a first user message; the Interactive policy blocks on
+    // `next_signal().await` until the user types.
+    let root = harness
+        .spawn(agent)
+        .history(Vec::new())
+        .execute()
+        .await?;
 
     let mut tui = Tui::builder();
-    tui.panel(Box::new(ConversationPanel::new(root.id)))
-        .panel(Box::new(AgentTreePanel::new(root.id)))
-        .panel(Box::new(StatusBar::new()));
+    tui.panel(Box::new(ConversationPanel::new(root.id)));
     tui.build(&harness).run().await?;
 
     harness.shutdown().await;
