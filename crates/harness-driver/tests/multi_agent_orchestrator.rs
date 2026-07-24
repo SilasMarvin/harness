@@ -550,18 +550,21 @@ async fn multi_agent_drop_observers_all_finished_events() {
     }
 
     // Wait for each agent's MessageAppended envelope so we know each
-    // is alive. Set-equality is the contract.
+    // is alive. Set-equality is the contract. The receive itself is
+    // bounded by `timeout_at` so a sender-lifetime regression cannot
+    // stall the test binary indefinitely.
     let deadline_live = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut live: HashSet<AgentId> = HashSet::new();
-    while live.len() < N && tokio::time::Instant::now() < deadline_live {
-        match rx.recv().await {
-            Ok(envelope) => {
+    loop {
+        match tokio::time::timeout_at(deadline_live, rx.recv()).await {
+            Err(_) => break, // deadline reached
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(_)) => break, // bus closed
+            Ok(Ok(envelope)) => {
                 if let Some(ev) = envelope.event.as_any().downcast_ref::<MessageAppended>() {
                     live.insert(ev.agent);
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(e) => panic!("bus closed early: {e}"),
         }
     }
     assert_eq!(live, spawned, "all N agents must be live before drop");
@@ -570,26 +573,32 @@ async fn multi_agent_drop_observers_all_finished_events() {
     drop(harness);
     gate.notify_waiters();
 
-    // Observe AgentFinished for all N within 1 second.
+    // Observe AgentFinished for all N within 1 second. Collection
+    // continues through the deadline (and bus closure) rather than
+    // short-circuiting on `finished.len() == N`, so a spurious
+    // `AgentFinished` arriving after the N expected IDs is also
+    // observed and surfaced by the set-equality assertion.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     let mut finished: HashSet<AgentId> = HashSet::new();
-    while finished.len() < N && tokio::time::Instant::now() < deadline {
-        match rx.recv().await {
-            Ok(envelope) => {
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Err(_) => break, // deadline reached
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(_)) => break, // bus closed
+            Ok(Ok(envelope)) => {
                 if let Some(ev) = envelope.event.as_any().downcast_ref::<AgentFinished>() {
                     finished.insert(ev.agent);
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(_) => break,
         }
     }
 
     assert_eq!(
         finished, spawned,
         "every spawned agent must have its AgentFinished observed within 1s of drop; \
-         missing: {:?}, spawned: {:?}",
+         missing: {:?}, spurious: {:?}, expected: {:?}",
         spawned.difference(&finished).collect::<Vec<_>>(),
+        finished.difference(&spawned).collect::<Vec<_>>(),
         spawned,
     );
 }
