@@ -231,7 +231,7 @@ async fn scripted_provider_text_with_think_tags_stays_as_text_block() {
 /// before issuing `request_cancel`. Avoids races against the
 /// `session.stream()` lag-window arithmetic.
 async fn observe_until_text_delta(
-    mut rx: tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
     deadline: tokio::time::Instant,
 ) -> Vec<Arc<dyn Event>> {
     let mut events: Vec<Arc<dyn Event>> = Vec::new();
@@ -242,7 +242,7 @@ async fn observe_until_text_delta(
                 "observe_until_text_delta: timed out without observing any TextDelta; got {events:?}",
             );
         }
-        match tokio::time::timeout(remaining, rx.recv()).await {
+        match tokio::time::timeout(remaining, (&mut *rx).recv()).await {
             Ok(Ok(envelope)) => {
                 let is_text_delta = envelope
                     .event
@@ -278,7 +278,7 @@ async fn request_cancel_propagates_user_requested_reason() {
     let session =
         DriverSession::builder(Harness::builder()).try_build().unwrap().into_harness().unwrap();
     let (provider, gate) = GatedScriptedProvider::new("a");
-    let rx = session.harness().subscribe();
+    let mut rx = session.harness().subscribe();
     let handle = session
         .harness()
         .spawn(Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)))
@@ -293,7 +293,7 @@ async fn request_cancel_propagates_user_requested_reason() {
     // guaranteed to be blocked inside `complete().next()` awaiting
     // the gate Notify, which is the deterministic in-flight window.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let observed = observe_until_text_delta(rx.resubscribe(), deadline).await;
+    let observed = observe_until_text_delta(&mut rx, deadline).await;
     assert!(
         observed
             .iter()
@@ -391,7 +391,7 @@ async fn owner_drop_propagates_owner_dropped_reason() {
 
     // Subscribe before spawn so the broadcast channel has at least
     // one receiver when the dispatch task fires AgentFinished.
-    let rx = harness.subscribe();
+    let mut rx = harness.subscribe();
     let handle = harness
         .spawn(Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)))
         .prompt("drop me")
@@ -404,7 +404,7 @@ async fn owner_drop_propagates_owner_dropped_reason() {
     // guaranteed to be blocked inside `complete().next()` awaiting
     // the gate Notify, which is the deterministic in-flight window.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let observed = observe_until_text_delta(rx.resubscribe(), deadline).await;
+    let observed = observe_until_text_delta(&mut rx, deadline).await;
     assert!(
         observed
             .iter()
@@ -458,7 +458,7 @@ async fn owner_drop_propagates_owner_dropped_reason() {
 async fn owner_drop_emits_specific_owner_dropped_reason() {
     let harness = Harness::builder().try_build().expect("harness build");
     let (provider, gate) = GatedScriptedProvider::new("a");
-    let rx = harness.subscribe();
+    let mut rx = harness.subscribe();
     let handle = harness
         .spawn(Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)))
         .prompt("drop me")
@@ -467,7 +467,7 @@ async fn owner_drop_emits_specific_owner_dropped_reason() {
         .unwrap();
 
     let _ = observe_until_text_delta(
-        rx.resubscribe(),
+        &mut rx,
         tokio::time::Instant::now() + Duration::from_secs(5),
     )
     .await;
@@ -500,7 +500,7 @@ async fn bus_subscriber_observes_agent_finished_after_drop() {
         .unwrap();
     let agent = handle.id;
     let _ = observe_until_text_delta(
-        rx.resubscribe(),
+        &mut rx,
         tokio::time::Instant::now() + Duration::from_secs(5),
     )
     .await;

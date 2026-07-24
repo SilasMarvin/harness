@@ -94,7 +94,7 @@ impl GatedScriptedProvider {
 /// `Notify`, so the caller has a deterministic in-flight window to
 /// query `bridge.snapshot(agent_id)`.
 async fn observe_until_text_delta(
-    mut rx: tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
     deadline: tokio::time::Instant,
 ) {
     loop {
@@ -102,7 +102,7 @@ async fn observe_until_text_delta(
         if remaining.is_zero() {
             panic!("observe_until_text_delta: deadline reached before any TextDelta");
         }
-        match tokio::time::timeout(remaining, rx.recv()).await {
+        match tokio::time::timeout(remaining, (&mut *rx).recv()).await {
             Ok(Ok(envelope)) => {
                 if envelope.event.as_any().downcast_ref::<TextDelta>().is_some() {
                     return;
@@ -120,13 +120,13 @@ async fn observe_until_text_delta(
 /// Drain the envelope bus until at least `expected` `AgentFinished`
 /// events have been observed, with a 5s deadline.
 async fn await_agent_finished(
-    mut rx: tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<ObservedEvent>>,
     expected: usize,
 ) {
     let res = tokio::time::timeout(Duration::from_secs(5), async {
         let mut seen = 0usize;
         while seen < expected {
-            match rx.recv().await {
+            match (&mut *rx).recv().await {
                 Ok(envelope) => {
                     if envelope.event.as_any().downcast_ref::<AgentFinished>().is_some() {
                         seen += 1;
@@ -154,7 +154,7 @@ async fn bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished() {
 
     // Subscribe before spawn so the broadcast channel has a receiver
     // when `AgentSpawned`, `TextDelta`, and `AgentFinished` fire.
-    let rx = harness.subscribe();
+    let mut rx = harness.subscribe();
 
     let (provider, gate) = GatedScriptedProvider::new(RESPONSE);
     let handle = harness
@@ -171,7 +171,7 @@ async fn bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished() {
     // so `bridge.snapshot(agent_id)` sees the live agent with the
     // user-prompt message already in history.
     observe_until_text_delta(
-        rx.resubscribe(),
+        &mut rx,
         tokio::time::Instant::now() + Duration::from_secs(5),
     )
     .await;
@@ -199,7 +199,7 @@ async fn bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished() {
     // removes the agent from the live map as part of the
     // AgentFinished emission).
     gate.notify_one();
-    await_agent_finished(rx.resubscribe(), 1).await;
+    await_agent_finished(&mut rx, 1).await;
 
     let mut finished_snapshot = bridge.snapshot(agent_id);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -237,7 +237,7 @@ async fn bridge_snapshot_pins_finished_state_for_non_gated_provider() {
     let harness = Harness::builder().try_build().expect("harness build");
     let tui = Tui::builder().build(&harness);
     let bridge = tui.bridge();
-    let rx = harness.subscribe();
+    let mut rx = harness.subscribe();
 
     let provider = ScriptedProvider::new(vec![ScriptStep::text(RESPONSE)]);
     let handle = harness
@@ -248,7 +248,7 @@ async fn bridge_snapshot_pins_finished_state_for_non_gated_provider() {
         .expect("spawn should succeed");
     let agent_id = handle.id;
 
-    await_agent_finished(rx.resubscribe(), 1).await;
+    await_agent_finished(&mut rx, 1).await;
 
     // Once AgentFinished has been observed, the agent is gone from
     // the live map; snapshot must reflect that.
