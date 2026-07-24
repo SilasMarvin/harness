@@ -175,7 +175,22 @@ impl Runtime {
                 return Handled::Consumed;
             }
         }
-        // 2. Focused panel (if not a modal — modals already tried above).
+        // 2. Shell-level key pre-emption. `Char+Ctrl` is never text
+        //    input — it's a shell gesture (Ctrl+C = interrupt, etc.).
+        //    Routing these to the focused panel's input box would
+        //    type the letter into the chat instead of quitting; they
+        //    must reach the global binding first. `q` and `Esc` are
+        //    intentionally NOT pre-empted here so a user typing those
+        //    characters into the chat input still gets the letter.
+        if let Event::Input(InputEvent::Key(k)) = event {
+            if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                && matches!(k.code, crossterm::event::KeyCode::Char('c'))
+            {
+                self.handle_ctrl_char();
+                return Handled::Consumed;
+            }
+        }
+        // 3. Focused panel (if not a modal — modals already tried above).
         if let Some(id) = self.focus {
             if !self.modal_stack.contains(&id) {
                 let mut panels = std::mem::take(&mut self.panels);
@@ -192,31 +207,15 @@ impl Runtime {
                 }
             }
         }
-        // 3. Global bindings.
+        // 4. Global key bindings. `q` and `Esc` quit immediately;
+        //    `Tab` cycles focus. `Ctrl+C` is handled in step 2 above
+        //    (shell-level pre-emption).
         if let Event::Input(InputEvent::Key(k)) = event {
             use crossterm::event::KeyCode;
-            use crossterm::event::KeyModifiers;
-            // `q` and `Esc` quit immediately. `Ctrl+C` requires a
-            // second press within `DOUBLE_PRESS_WINDOW` to quit — a
-            // single press is a no-op (it just re-arms the window) so
-            // accidental Ctrl+C doesn't drop unsaved input.
             if matches!(k.code, KeyCode::Char('q'))
                 || matches!(k.code, KeyCode::Esc)
             {
                 self.request_quit();
-                return Handled::Consumed;
-            }
-            if matches!(k.code, KeyCode::Char('c'))
-                && k.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                let now = Instant::now();
-                let in_window = self
-                    .last_ctrl_c_at
-                    .is_some_and(|prev| now.duration_since(prev) < DOUBLE_PRESS_WINDOW);
-                self.last_ctrl_c_at = Some(now);
-                if in_window {
-                    self.request_quit();
-                }
                 return Handled::Consumed;
             }
             if matches!(k.code, KeyCode::Tab) {
@@ -226,6 +225,20 @@ impl Runtime {
             }
         }
         Handled::Ignored
+    }
+
+    /// Handle a `Ctrl+C` event at the shell layer. Caller has already
+    /// verified that the key is `Ctrl+C`; this only implements the
+    /// double-press quit gesture.
+    fn handle_ctrl_char(&mut self) {
+        let now = Instant::now();
+        let in_window = self
+            .last_ctrl_c_at
+            .is_some_and(|prev| now.duration_since(prev) < DOUBLE_PRESS_WINDOW);
+        self.last_ctrl_c_at = Some(now);
+        if in_window {
+            self.request_quit();
+        }
     }
 
     fn cycle_focus(&mut self) {
@@ -736,10 +749,12 @@ pub mod test_seam {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builtins::ConversationPanel;
     use crate::event::InputEvent;
     use crossterm::event::KeyCode;
     use crossterm::event::KeyEvent;
     use crossterm::event::KeyModifiers;
+    use harness_core::AgentId;
     use std::time::Duration;
 
     fn ctrl_c() -> InputEvent {
@@ -833,5 +848,34 @@ mod tests {
             rt.last_ctrl_c_at.is_none(),
             "non-Ctrl+C keys must not arm the double-press window"
         );
+    }
+
+    /// Regression for the user-reported scenario: when a `ConversationPanel`
+    /// is focused (the production case in `examples/agent-cli`), pressing
+    /// `Ctrl+C` twice in quick succession must reach the runtime's
+    /// global binding and quit — the panel's input box must NOT swallow
+    /// the event as text.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctrl_c_quits_even_with_focused_conversation_panel() {
+        use crate::builtins::ConversationPanel;
+        let mut rt = test_seam::runtime();
+        rt.open_panel(Box::new(ConversationPanel::new(AgentId::alloc())));
+        rt.commit_commands();
+        rt.inject_input(ctrl_c());
+        let first = rt.step_one();
+        assert!(
+            !rt.quit_requested,
+            "first press must arm the window without quitting"
+        );
+        assert_ne!(first, StepOutcome::Quit);
+
+        rt.inject_input(ctrl_c());
+        let second = rt.step_one();
+        assert_eq!(
+            second,
+            StepOutcome::Quit,
+            "second press within DOUBLE_PRESS_WINDOW must quit even with a focused panel"
+        );
+        assert!(rt.quit_requested);
     }
 }
