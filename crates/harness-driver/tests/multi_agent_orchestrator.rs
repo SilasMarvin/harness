@@ -25,6 +25,7 @@
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ use frontend_tui::builtins::ConversationPanel;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentFinished;
+use harness_core::AgentId;
 use harness_core::AgentSpawned;
 use harness_core::Chat;
 use harness_core::Event;
@@ -524,7 +526,75 @@ async fn bus_subscriber_observes_agent_finished_after_drop() {
     gate.notify_one();
 }
 
-/// Test 6 — `tui_session_quit_handle_stops_step_loop`.
+/// Test 6 — multi-agent generalization of Test 5.
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_agent_drop_observers_all_finished_events() {
+    const N: usize = 8;
+
+    let harness = Harness::builder().try_build().expect("harness build");
+    let (provider, gate) = GatedScriptedProvider::new("a");
+    let provider: Arc<dyn Provider> = provider as Arc<dyn Provider>;
+    let mut rx = harness.subscribe();
+
+    // Subscribe before spawn. Spawn N concurrent agents sharing the
+    // same gate so all are pinned at the same deterministic barrier.
+    let mut spawned: HashSet<AgentId> = HashSet::new();
+    for _ in 0..N {
+        let handle = harness
+            .spawn(Agent::new(provider.clone() as Arc<dyn Provider>, Arc::new(Chat)))
+            .prompt("drop me")
+            .execute()
+            .await
+            .expect("agent spawn");
+        spawned.insert(handle.id);
+    }
+
+    // Wait for each agent's MessageAppended envelope so we know each
+    // is alive. Set-equality is the contract.
+    let deadline_live = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut live: HashSet<AgentId> = HashSet::new();
+    while live.len() < N && tokio::time::Instant::now() < deadline_live {
+        match rx.recv().await {
+            Ok(envelope) => {
+                if let Some(ev) = envelope.event.as_any().downcast_ref::<MessageAppended>() {
+                    live.insert(ev.agent);
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(e) => panic!("bus closed early: {e}"),
+        }
+    }
+    assert_eq!(live, spawned, "all N agents must be live before drop");
+
+    // Drop then release the gate so all N join tasks drain in parallel.
+    drop(harness);
+    gate.notify_waiters();
+
+    // Observe AgentFinished for all N within 1 second.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut finished: HashSet<AgentId> = HashSet::new();
+    while finished.len() < N && tokio::time::Instant::now() < deadline {
+        match rx.recv().await {
+            Ok(envelope) => {
+                if let Some(ev) = envelope.event.as_any().downcast_ref::<AgentFinished>() {
+                    finished.insert(ev.agent);
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        }
+    }
+
+    assert_eq!(
+        finished, spawned,
+        "every spawned agent must have its AgentFinished observed within 1s of drop; \
+         missing: {:?}, spawned: {:?}",
+        spawned.difference(&finished).collect::<Vec<_>>(),
+        spawned,
+    );
+}
+
+/// Test 7 — `tui_session_quit_handle_stops_step_loop`.
 ///
 /// Programmatic quit through `TuiSession::quit_handle().quit()`. The
 /// next `step()` returns `StepOutcome::Quit`; the loop exits
@@ -566,7 +636,7 @@ async fn tui_session_quit_handle_stops_step_loop() {
     assert!(seen_quit, "step loop must return StepOutcome::Quit after quit_handle().quit()");
 }
 
-/// Test 6 — `scripted_provider_reasoning_deltas_drive_live_event_and_final_block`.
+/// Test 8 — `scripted_provider_reasoning_deltas_drive_live_event_and_final_block`.
 ///
 /// Exercises both halves of the ISS-002 fix in a single integration:
 /// (a) the live `ReasoningDelta` event fires for each
@@ -689,7 +759,7 @@ async fn scripted_provider_reasoning_deltas_drive_live_event_and_final_block() {
     let _ = session.shutdown().await;
 }
 
-/// Test 7 — `multi_agent_router_delegates_to_worker`.
+/// Test 9 — `multi_agent_router_delegates_to_worker`.
 ///
 /// End-to-end coverage for the customer-lens multi-agent pattern:
 /// a router agent uses `task_tool(worker_agent)` to delegate work,
