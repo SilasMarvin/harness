@@ -2,9 +2,8 @@
 //!
 //! These tests pin the Phase 9 wishlist conveniences — `send_text`,
 //! `assert_no_errors_since`, and the typed `DriverError` — and the
-//! four primary scenarios from
-//! `docs/harness-driver-bugs-and-wishlist.md` (single-turn assistant,
-//! multi-turn conversation, sub-agent viewer, double-delivery check).
+//! four primary scenarios: single-turn assistant, multi-turn
+//! conversation, sub-agent viewer, double-delivery check.
 //!
 //! Every test reaches only the public surface: the typed views via
 //! [`BuiltSession::into_harness`] / [`BuiltSession::into_tui`], the
@@ -18,7 +17,7 @@
 //! scenarios: every scenario runs in harness-only mode unless the
 //! test name explicitly opts into TUI mode. The sub-agent scenario
 //! (`scenario_sub_agent_viewer_open_and_close`) deliberately runs in
-//! harness-only mode — the wishlist's "viewer" wording means "the
+//! harness-only mode — the "viewer" wording means "the
 //! harness-driver's externally-visible surface must observe the
 //! sub-agent's spawn", not "a TUI modal must render". Plugins and
 //! panels are not part of the wishlist scope.

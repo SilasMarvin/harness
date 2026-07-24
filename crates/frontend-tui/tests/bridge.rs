@@ -102,7 +102,7 @@ async fn observe_until_text_delta(
         if remaining.is_zero() {
             panic!("observe_until_text_delta: deadline reached before any TextDelta");
         }
-        match tokio::time::timeout(remaining, (&mut *rx).recv()).await {
+        match tokio::time::timeout(remaining, (*rx).recv()).await {
             Ok(Ok(envelope)) => {
                 if envelope.event.as_any().downcast_ref::<TextDelta>().is_some() {
                     return;
@@ -126,7 +126,7 @@ async fn await_agent_finished(
     let res = tokio::time::timeout(Duration::from_secs(5), async {
         let mut seen = 0usize;
         while seen < expected {
-            match (&mut *rx).recv().await {
+            match (*rx).recv().await {
                 Ok(envelope) => {
                     if envelope.event.as_any().downcast_ref::<AgentFinished>().is_some() {
                         seen += 1;

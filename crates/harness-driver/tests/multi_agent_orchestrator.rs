@@ -8,19 +8,17 @@
 //! 2. Raw `&lt;think&gt;...&lt;/think&gt;` text remains a `Block::Text` — the splitter is
 //!    provider-side (`provider-openai`), not harness-side.
 //! 3. `request_cancel` propagates `CancelReason::UserRequested` through `AgentFinished.error`.
-//! 4. Dropping the dispatch-handle owner of a fresh `Harness` surfaces a `CancelReason` through
-//!    `AgentFinished.error`. (See the `#[ignore]` annotation for the propagation gap.)
+//! 4. Dropping the dispatch-handle owner of a fresh `Harness` surfaces `CancelReason::OwnerDropped`
+//!    through `AgentFinished.error` — distinct from `UserRequested` since `760e20f`.
 //! 5. `TuiSession::quit_handle().quit()` stops the step loop with `StepOutcome::Quit`.
+//! 6. Multi-agent (router→worker) delegation through `task_tool(worker)` propagates the worker's
+//!    response into the router's final answer.
+//! 7. Multi-agent (N>1) drop observes every agent's `AgentFinished` on the bus.
 //!
 //! Coverage uses only the public API: `ScriptedProvider`, a
 //! Notify-gated scripted provider for the determinism-sensitive
 //! cancellation tests, and a custom scripted provider is fine here
 //! because `Provider` is the public trait.
-//!
-//! The dropped-delta consumer path (`session.rs:309` silently drops
-//! `Delta::Reasoning`) is a known follow-up — Test 1 covers only
-//! `Block::Reasoning` arriving through the final `Done.content`
-//! payload, not the delta consumer.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -242,7 +240,7 @@ async fn observe_until_text_delta(
                 "observe_until_text_delta: timed out without observing any TextDelta; got {events:?}",
             );
         }
-        match tokio::time::timeout(remaining, (&mut *rx).recv()).await {
+        match tokio::time::timeout(remaining, (*rx).recv()).await {
             Ok(Ok(envelope)) => {
                 let is_text_delta = envelope
                     .event
@@ -370,17 +368,11 @@ async fn request_cancel_propagates_user_requested_reason() {
 /// `cancel_root` cancels; the agent observes its `cancel` token and
 /// exits through `Error::Cancelled(CancelReason::X)`.
 ///
-/// KNOWN GAP — documented follow-up: the runtime emits
-/// `CancelReason::UserRequested` for both `request_cancel` and
-/// owner-drop paths. `CancelReason::OwnerDropped` is defined in
-/// `harness-core/src/error.rs` and is the documented intent, but the
-/// runtime does not distinguish the two sources today
-/// (see `harness-core/src/session.rs:306`,
-/// `harness-core/src/session.rs:163`,
-/// `harness-core/src/session.rs:229` — all return
-/// `CancelReason::UserRequested`). The strict `OwnerDropped`
-/// assertion is marked `#[ignore]` until the propagation is wired
-/// through.
+/// `OwnerDropped` propagation was wired through `cancel_root` in
+/// `760e20f`: the owning `Harness::drop` stamps the shared root
+/// reason to `OwnerDropped` before cancelling, and each session's
+/// cancellation arm reads its token's reason rather than
+/// hard-coding `UserRequested`.
 #[tokio::test(flavor = "multi_thread")]
 async fn owner_drop_propagates_owner_dropped_reason() {
     // Build a *fresh* Harness so we control the dispatch-handle
@@ -935,8 +927,7 @@ async fn multi_agent_router_delegates_to_worker() {
     let router_message = observed
         .iter()
         .enumerate()
-        .filter(|(_, (k, a))| k == "MessageAppended" && *a == router_id)
-        .last()
+        .rfind(|(_, (k, a))| k == "MessageAppended" && *a == router_id)
         .map(|(i, _)| i)
         .expect("at least one router MessageAppended must be observed");
     let router_finished = index_of(&observed, "AgentFinished", router_id)

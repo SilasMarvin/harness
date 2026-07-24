@@ -140,8 +140,7 @@ pub enum DriverError {
     /// caller can inspect the events without walking the stream
     /// themselves.
     ///
-    /// "Error-tagged" is defined narrowly (mirroring
-    /// `docs/harness-driver-bugs-and-wishlist.md` decision #4):
+    /// "Error-tagged" is defined narrowly:
     /// - [`harness_core::AgentFinished`] events whose `error` field is `Some(_)`.
     /// - [`harness_core::ToolCallCompleted`] events whose `is_error` field is `true`.
     ///

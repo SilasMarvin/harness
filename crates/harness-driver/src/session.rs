@@ -287,13 +287,8 @@ impl DriverSessionBuilder {
     /// The session owns its own clone for broadcast subscription
     /// and late-shutdown teardown of the consumer task; the caller's
     /// harness lifetime is unchanged by [`AttachedSession::close`]
-    /// or [`AttachedSession::shutdown`].
-    ///
-    /// Note: session-owned shutdown semantics from
-    /// `docs/harness-driver-bugs-and-wishlist.md` decision #1 do not
-    /// apply on the attach path — the caller owns the harness's
-    /// lifetime and the session does not promise pre-attachment
-    /// history.
+    /// or [`AttachedSession::shutdown`]. The session does not
+    /// promise to retain pre-attachment history.
     pub fn attach(harness: Arc<Harness>) -> AttachedSessionBuilder {
         AttachedSessionBuilder {
             harness,
@@ -326,10 +321,9 @@ impl DriverSessionBuilder {
     /// destination. Defaults to [`EnvironmentSource::Disabled`].
     ///
     /// **Sync**, **consumes `self` (builder pattern)**. Returns the
-    /// modified builder. See
-    /// `docs/harness-driver-bugs-and-wishlist.md` decision #2
-    /// (environment configuration is opt-in) for the semantics this
-    /// flag controls.
+    /// modified builder. Environment configuration is opt-in — the
+    /// driver picks up no ambient state unless the caller wires one
+    /// in here.
     pub fn environment_source(mut self, source: EnvironmentSource) -> Self {
         self.environment_source = source;
         self
@@ -560,17 +554,15 @@ impl DriverSessionBuilder {
 /// for [`BuiltSession::assert_no_errors_since`] and its per-view
 /// twins.
 ///
-/// The definition is narrow on purpose: it matches the platform's
-/// locked harness-global sequence contract from
-/// `docs/harness-driver-bugs-and-wishlist.md` decision #4. A text
-/// payload mentioning the word "Error" is **not** an error event;
-/// neither is a `TurnCompleted` with a stop reason the caller
-/// dislikes.
+/// A text payload mentioning the word "Error" is **not** an error
+/// event; neither is a `TurnCompleted` with a stop reason the
+/// caller dislikes.
 ///
 /// Two event variants count:
 ///
 /// - [`harness_core::AgentFinished`] events whose `error` field is `Some(_)`.
 /// - [`harness_core::ToolCallCompleted`] events whose `is_error` field is `true`.
+///
 /// Collect every event in `stream` whose `agent` matches `agent`,
 /// summarised as a `Vec<String>` of stable event-kind names in arrival
 /// order. Used by [`HarnessSession::diagnose`] /
@@ -870,9 +862,9 @@ impl AttachedSessionBuilder {
     /// Build the [`AttachedSession`].
     pub fn try_build(self) -> Result<AttachedSession, ConfigError> {
         let sink_errors = SinkErrorSink::new();
-        // Round 2 fix #1: the observer is now output-only (no
-        // in-memory deque). It writes events to the destination
-        // when configured and records `SinkError`s on failure.
+        // The observer is output-only: it writes each event to the
+        // configured destination (or discards it) and records a
+        // `SinkError` on write failure. No in-memory retention.
         let event_log = Arc::new(EventLog::new(
             self.event_destination.clone().unwrap_or(LogDestination::Capture),
             sink_errors.clone(),
@@ -926,11 +918,11 @@ impl AttachedSessionBuilder {
 /// caller's harness outlives any number of attached sessions.
 ///
 /// [`AttachedSession::close`] and [`AttachedSession::shutdown`] cancel
-/// only the consumer task (via the session-local cancel flag and
-/// notify added in Round 2 fix #4) and close the stream; they do
+/// only the consumer task and close the stream; they do
 /// not touch the harness's `cancel_root`.
 pub struct AttachedSession {
     harness: Arc<Harness>,
+    /// See the same field on [`HarnessSession`].
     #[allow(dead_code)]
     event_log: Arc<EventLog>,
     sink_errors: SinkErrorSink,
@@ -1181,9 +1173,10 @@ impl BuiltSession {
     /// the deadline-aware waits, and the cursor diagnostics through
     /// this accessor without consuming the session.
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #4
-    /// (event sequence is harness-global) for the contract this
-    /// stream satisfies.
+    /// The stream's event sequence is harness-global: every event
+    /// for any agent lands in one ordered stream keyed by the
+    /// harness's broadcast sequence number. Per-agent filtering is
+    /// the caller's job.
     pub fn stream(&self) -> &EventStream {
         match self {
             Self::HarnessOnly(s) => s.stream(),
@@ -1233,10 +1226,6 @@ impl BuiltSession {
     /// matched `AgentFinished`; `Timeout` means the deadline
     /// elapsed without a match; `Closed` means the stream was
     /// closed (e.g. by [`Self::shutdown`]).
-    ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #4
-    /// for the harness-global sequenced event contract this helper
-    /// rides on.
     pub async fn wait_for_finished(
         &self,
         agent: AgentId,
@@ -1303,9 +1292,9 @@ impl BuiltSession {
     /// is reported only if the session's internal mutex is poisoned,
     /// which is treated as a logic bug.
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
-    /// (action success has one level per operation) for the
-    /// semantics this method implements.
+    /// Delivery success is one [`DeliveryOutcome`] per call — nested
+    /// outcomes are flattened so callers can pattern-match a single
+    /// shape.
     pub async fn send(
         &self,
         agent: AgentId,
@@ -1332,9 +1321,10 @@ impl BuiltSession {
     /// [`Self::wait_for_finished`] separately if completion
     /// observability is needed.
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
-    /// (synchronous cancellation that flips the live agent's token)
-    /// for the semantics this method implements.
+    /// Synchronous: flips the live agent's `cancel` token and
+    /// returns immediately. The agent observes the cancellation on
+    /// its next `cx.cancel_token()` poll and exits through
+    /// `Error::Cancelled(CancelReason::UserRequested)`.
     pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         match self {
             Self::HarnessOnly(s) => s.request_cancel(agent),
@@ -1503,9 +1493,11 @@ impl BuiltSession {
     /// the helper is `async` for shape symmetry with the rest of the
     /// session surface). **Borrows `&self`**.
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` "Decisions locked
-    /// for implementation" item #4 for the typed-gap / sequenced-event
-    /// contract this helper sits on top of.
+    /// The returned `DriverError::EventsObserved` reflects the
+    /// harness-global sequence: error events at sequence positions
+    /// after the checkpoint are returned in arrival order, with
+    /// each event's own sequence number visible for cross-reference
+    /// with [`Self::stream`].
     pub async fn assert_no_errors_since(
         &self,
         checkpoint: harness_core::Sequence,
@@ -1538,11 +1530,12 @@ impl BuiltSession {
 pub struct HarnessSession {
     harness: Arc<Harness>,
     /// Retained only to keep the destination-writing observer
-    /// installed. Phase 4 removed the `events()` accessor that
-    /// drained the in-memory buffer; the field is preserved so the
-    /// `SinkError` reporting for `with_event_destination(Stdout /
-    /// Stderr | File(...))` continues to function. A follow-up phase
-    /// may remove the in-memory deque from `EventLog` entirely.
+    /// installed — the bus holds the observer, which holds the
+    /// `Arc<EventLog>` for its `destination` and `sink_errors`
+    /// fields. Phase 4 already removed the in-memory buffer from
+    /// `EventLog`; the field is preserved so `with_event_destination`
+    /// (`Stdout` / `Stderr` / `File(...)`) keeps working without
+    /// restarting the observer wiring.
     #[allow(dead_code)]
     event_log: Arc<EventLog>,
     sink_errors: SinkErrorSink,
@@ -1598,9 +1591,11 @@ impl HarnessSession {
 
     /// The session's sequenced event stream.
     ///
-    /// **Sync**, **borrows `&self`**. Returns `&EventStream`. See
-    /// `docs/harness-driver-bugs-and-wishlist.md` decision #4 for
-    /// the harness-global sequenced event contract.
+    /// **Sync**, **borrows `&self`**. Returns `&EventStream`. The
+    /// stream's event sequence is harness-global: every event for
+    /// any agent lands in one ordered stream keyed by the
+    /// harness's broadcast sequence number. Per-agent filtering is
+    /// the caller's job.
     pub fn stream(&self) -> &EventStream {
         &self.stream
     }
@@ -1719,9 +1714,11 @@ impl HarnessSession {
     /// only [`ActionError::StatePoisoned`] (a logic bug in caller
     /// code).
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
-    /// (awaited mailbox acceptance in harness-only mode) for the
-    /// semantics this method implements.
+    /// Awaited mailbox acceptance in harness-only mode: the
+    /// mailbox is enqueued synchronously on each send and the
+    /// future resolves when the mailbox-acceptance token returns.
+    /// A single `DeliveryOutcome` is returned per call — no nested
+    /// outcomes.
     /// mailbox. The harness's `AgentRef::address` resolves to a
     /// fresh [`harness_core::mailbox::Address`], which is `await`ed for the
     /// `Signal::Deliver` push. The future resolves once the mailbox
@@ -1789,10 +1786,9 @@ impl HarnessSession {
     ///
     /// Constructs a one-block [`Content`] containing exactly one
     /// [`harness_core::Text`] block and forwards to [`Self::send`].
-    /// Mirrors the wishlist sugar from
-    /// `docs/harness-driver-bugs-and-wishlist.md` (W3) so call sites
-    /// that only carry a `&str` do not construct the
-    /// `Box<dyn Block>` manually.
+    /// Convenience over [`Self::send`] for call sites that only
+    /// carry a `&str` — the text is wrapped in a
+    /// `Box<dyn Block>` automatically.
     ///
     /// Returns the same `Result<DeliveryOutcome, ActionError>` as
     /// [`Self::send`]. See that method for the full outcome matrix.
@@ -1836,9 +1832,11 @@ impl HarnessSession {
     /// shape symmetry with the rest of the session surface; the
     /// body is a straight non-blocking read.
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #4
-    /// for the typed-gap / sequenced-event contract this helper
-    /// sits on top of.
+    /// The returned `DriverError::EventsObserved` reflects the
+    /// harness-global sequence: error events at sequence positions
+    /// after the checkpoint are returned in arrival order, with
+    /// each event's own sequence number visible for cross-reference
+    /// with [`Self::stream`].
     pub async fn assert_no_errors_since(
         &self,
         checkpoint: harness_core::Sequence,
@@ -1921,9 +1919,11 @@ impl HarnessSession {
     /// **Sync**, **borrows `&self`**. Returns a `CancelOutcome` —
     /// one of `Requested`, `UnknownAgent`, `AlreadyFinished`.
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
-    /// (synchronous cancellation-token request acceptance) for the
-    /// semantics this method implements.
+    /// Synchronous cancellation-token request acceptance: the
+    /// live agent's `cancel` token is flipped and the method
+    /// returns immediately. The agent observes the cancellation
+    /// on its next `cx.cancel_token()` poll and exits through
+    /// `Error::Cancelled(CancelReason::UserRequested)`.
     pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         if let Some(a) = self.harness.agent(agent) {
             a.cancel_with(CancelReason::UserRequested);
@@ -1961,9 +1961,11 @@ impl HarnessSession {
     /// distinguish "observer join missed the deadline" from
     /// "stream close ran" from "shutdown signal flipped".
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #1
-    /// (primary API owns the test session) for the lifecycle
-    /// contract this method implements.
+    /// The session owns its own lifecycle: dropping the session
+    /// cancels in-flight work and tears down the consumer task,
+    /// but does NOT cancel the harness's `cancel_root`. Callers
+    /// wanting a full harness shutdown should use
+    /// `harness.shutdown_observers(...)` directly.
     pub async fn shutdown(mut self) -> ShutdownReport {
         // Step 1: flip the flag so any concurrent `send` short-circuits
         // to ShuttingDown via the select! race.
@@ -2027,14 +2029,12 @@ impl HarnessSession {
 /// (`stream`, `wait_for_*`, `sink_errors`, `shutdown`, `send`,
 /// `send_text`, `request_cancel`, `assert_no_errors_since`).
 ///
-/// Phase 5: `send` is awaited. Round 2 fix #2 upgraded the TUI
-/// bridge to await the mailbox directly, so TUI mode now returns
-/// `DeliveryOutcome::Accepted` (the previous `Bridged` fallback was
-/// removed).
+/// Phase 5: `send` is awaited. The TUI bridge awaits the mailbox
+/// directly, so TUI mode returns `DeliveryOutcome::Accepted`
+/// (the previous `Bridged` fallback was removed in Round 2).
 pub struct TuiSession {
     harness: Arc<Harness>,
-    /// Retained only to keep the destination-writing observer
-    /// installed. Same rationale as on [`HarnessSession`].
+    /// See the same field on [`HarnessSession`].
     #[allow(dead_code)]
     event_log: Arc<EventLog>,
     sink_errors: SinkErrorSink,
@@ -2078,9 +2078,11 @@ impl TuiSession {
 
     /// The session's sequenced event stream.
     ///
-    /// **Sync**, **borrows `&self`**. Returns `&EventStream`. See
-    /// `docs/harness-driver-bugs-and-wishlist.md` decision #4 for
-    /// the harness-global sequenced event contract.
+    /// **Sync**, **borrows `&self`**. Returns `&EventStream`. The
+    /// stream's event sequence is harness-global: every event for
+    /// any agent lands in one ordered stream keyed by the
+    /// harness's broadcast sequence number. Per-agent filtering
+    /// is the caller's job.
     pub fn stream(&self) -> &EventStream {
         &self.stream
     }
@@ -2182,15 +2184,12 @@ impl TuiSession {
     /// **Async**, **borrows `&self`**. Returns
     /// `Result<DeliveryOutcome, ActionError>`.
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
-    /// (awaited mailbox acceptance across both modes) for the
-    /// semantics this method implements.
-    ///
-    /// Round 2 fix #2: TUI mode awaits the mailbox directly via
+    /// Awaited mailbox acceptance across both modes: TUI awaits
+    /// the mailbox directly via
     /// `frontend_tui::HarnessBridge::send_awaited` and returns
-    /// `DeliveryOutcome::Accepted` on success. The previous Phase 5
-    /// `Bridged` fallback has been removed; both modes now satisfy
-    /// the locked mailbox-acceptance contract.
+    /// `DeliveryOutcome::Accepted` on success; the previous
+    /// `Bridged` fallback has been removed. Both modes now satisfy
+    /// the awaited-mailbox-acceptance contract.
     /// typed `Bridged` outcome documents that the call handed off to
     /// the bridge and stopped waiting. A future phase may upgrade the
     /// bridge so this method returns [`DeliveryOutcome::Accepted`]
@@ -2320,9 +2319,11 @@ impl TuiSession {
     /// **Sync**, **borrows `&self`**. Returns a `CancelOutcome` —
     /// one of `Requested`, `UnknownAgent`, `AlreadyFinished`.
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #3
-    /// (synchronous cancellation-token request acceptance) for the
-    /// semantics this method implements.
+    /// Synchronous cancellation-token request acceptance: the
+    /// live agent's `cancel` token is flipped and the method
+    /// returns immediately. The agent observes the cancellation
+    /// on its next `cx.cancel_token()` poll and exits through
+    /// `Error::Cancelled(CancelReason::UserRequested)`.
     pub fn request_cancel(&self, agent: AgentId) -> CancelOutcome {
         if let Some(a) = self.harness.agent(agent) {
             a.cancel_with(CancelReason::UserRequested);
@@ -2598,9 +2599,11 @@ impl TuiSession {
     /// distinguish "observer join missed the deadline" from
     /// "stream close ran" from "shutdown signal flipped".
     ///
-    /// See `docs/harness-driver-bugs-and-wishlist.md` decision #1
-    /// (primary API owns the test session) for the lifecycle
-    /// contract this method implements.
+    /// The session owns its own lifecycle: dropping the session
+    /// cancels in-flight work and tears down the consumer task,
+    /// but does NOT cancel the harness's `cancel_root`. Callers
+    /// wanting a full harness shutdown should use
+    /// `harness.shutdown_observers(...)` directly.
     pub async fn shutdown(mut self) -> ShutdownReport {
         // Step 1: flip the flag so concurrent `send` short-circuits
         // to ShuttingDown.
