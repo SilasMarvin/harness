@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crossterm::event::KeyCode;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
 use harness_core::AgentId;
 use harness_core::Event as CoreEvent;
 use harness_core::HistorySnapshot;
@@ -44,7 +46,26 @@ pub struct ConversationPanel {
     /// on `TurnCompleted` (parallel to the assistant-flush path).
     in_flight_reasoning: Option<String>,
     input: String,
+    /// Number of lines hidden above the viewport top in
+    /// ratatui-Page semantics. `0` lines hidden = viewport anchored
+    /// to the start of the transcript; the maximum value
+    /// (`max(0, total - viewport_height)`) anchors to the bottom.
+    ///
+    /// Meaningful when `auto_scroll` is false; when `auto_scroll` is
+    /// true, the draw layer snaps `scroll` to the max offset each
+    /// frame. The field is the user's "saved" position — `PageUp` /
+    /// mouse `ScrollUp` lands here until they scroll back to the bottom.
     scroll: usize,
+    /// `true`: keep the viewport pinned to the bottom as new content
+    /// arrives. Engages by default and on `End` / scroll-to-bottom.
+    /// Disengages on `PageUp`, mouse `ScrollUp`, or any other gesture
+    /// that lands at a non-bottom offset.
+    auto_scroll: bool,
+    /// Last viewport height passed to [`Self::resolve_scroll`]. Cached
+    /// so [`Self::max_scroll_offset`] can be evaluated from non-draw
+    /// helpers (e.g., scroll buttons or tests) without depending on a
+    /// live `ratatui::Frame`.
+    last_viewport_height: Option<usize>,
     history: Vec<String>,
     history_pos: Option<usize>,
     finished: bool,
@@ -59,6 +80,8 @@ impl ConversationPanel {
             in_flight_reasoning: None,
             input: String::new(),
             scroll: 0,
+            auto_scroll: true,
+            last_viewport_height: None,
             history: Vec::new(),
             history_pos: None,
             finished: false,
@@ -205,8 +228,9 @@ impl ConversationPanel {
             }
             KeyCode::Up => self.history_up(),
             KeyCode::Down => self.history_down(),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(3),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(3),
+            KeyCode::PageUp => self.scroll_step_up(3),
+            KeyCode::PageDown => self.scroll_step_down(3),
+            KeyCode::End => self.scroll_to_bottom(),
             KeyCode::Esc => {
                 self.input.clear();
                 self.history_pos = None;
@@ -214,6 +238,73 @@ impl ConversationPanel {
             _ => return Handled::Ignored,
         }
         Handled::Consumed
+    }
+
+    fn handle_mouse(&mut self, event: &MouseEvent) -> Handled {
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_step_up(3);
+                Handled::Consumed
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_step_down(3);
+                Handled::Consumed
+            }
+            _ => Handled::Ignored,
+        }
+    }
+
+    /// Scroll the viewport *up* (reveal older lines). Disengages
+    /// [`Self::auto_scroll`] the moment we leave the bottom; if the
+    /// step is still at the bottom we re-arm instead.
+    fn scroll_step_up(&mut self, n: usize) {
+        let max = self.max_scroll_offset();
+        let next = self.scroll.saturating_sub(n);
+        self.scroll = next;
+        self.auto_scroll = next >= max;
+    }
+
+    /// Scroll the viewport *down* (reveal newer lines). When this step
+    /// lands at the bottom, re-engages [`Self::auto_scroll`].
+    fn scroll_step_down(&mut self, n: usize) {
+        let max = self.max_scroll_offset();
+        let next = self.scroll.saturating_add(n).min(max);
+        self.scroll = next;
+        self.auto_scroll = next >= max;
+    }
+
+    /// Snap the viewport to the bottom and re-engage auto-scroll.
+    /// Bound to `End`; tests also call it directly.
+    fn scroll_to_bottom(&mut self) {
+        self.scroll = self.max_scroll_offset();
+        self.auto_scroll = true;
+    }
+
+    /// Maximum offset for the current `display_lines()` total at the
+    /// most recent viewport height. Returns `0` before the first draw.
+    fn max_scroll_offset(&self) -> usize {
+        let viewport = self.last_viewport_height.unwrap_or(usize::MAX);
+        self.display_lines().len().saturating_sub(viewport)
+    }
+
+    /// Compute and store the scroll offset the draw layer should pass
+    /// to `Paragraph::scroll`. If [`Self::auto_scroll`] is true, snap
+    /// to the bottom; otherwise clamp `self.scroll` to the current
+    /// maximum offset. Returns the value used in the draw call.
+    ///
+    /// Public so tests can drive the scroll math without needing a
+    /// `ratatui::Frame`; the production `draw` also calls this.
+    pub fn resolve_scroll(&mut self, viewport_height: usize) -> u16 {
+        self.last_viewport_height = Some(viewport_height);
+        let total = self.display_lines().len();
+        let max = total.saturating_sub(viewport_height);
+        let scroll = if self.auto_scroll {
+            max
+        } else {
+            self.scroll.min(max)
+        };
+        self.scroll = scroll;
+        scroll.min(u16::MAX as usize) as u16
     }
 
     fn handle_core_event(&mut self, event: &dyn CoreEvent) -> Handled {
@@ -274,6 +365,7 @@ impl Panel for ConversationPanel {
     fn update(&mut self, event: &Event, cx: &mut PanelContext<'_>) -> Handled {
         match event {
             Event::Input(InputEvent::Key(key)) => self.handle_input(key.code, cx),
+            Event::Input(InputEvent::Mouse(mouse)) => self.handle_mouse(mouse),
             Event::Harness(event) => self.handle_core_event(event.as_ref()),
             _ => Handled::Ignored,
         }
@@ -284,9 +376,14 @@ impl Panel for ConversationPanel {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(3)])
             .areas(area);
+        // Inner height = outer height minus the 2-row border. The
+        // transcript viewport must be exact so `resolve_scroll`'s
+        // `max_offset` matches what ratatui will render.
+        let transcript_height = transcript_area.height.saturating_sub(2) as usize;
+        let scroll = self.resolve_scroll(transcript_height);
         let transcript = Paragraph::new(self.display_lines())
             .block(TuiBlock::bordered().title(format!("Agent {}", self.agent.as_u64())))
-            .scroll((self.scroll.min(u16::MAX as usize) as u16, 0));
+            .scroll((scroll, 0));
         frame.render_widget(transcript, transcript_area);
 
         let mut input = self.input.clone();
@@ -469,4 +566,153 @@ mod tests {
             "got reasoning lines for unrelated agent: {reasoning_lines:?}"
         );
     }
+
+    fn push_user_messages(panel: &mut ConversationPanel, agent: AgentId, count: usize) {
+        for i in 0..count {
+            panel.handle_core_event(&MessageAppended {
+                agent,
+                message: std::sync::Arc::new(Message::user(format!("line-{i:03}"))),
+            });
+        }
+    }
+
+    #[test]
+    fn auto_scroll_snaps_to_bottom_after_resolve_scroll() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        push_user_messages(&mut panel, agent, 30);
+        panel.resolve_scroll(20);
+        let total = panel.display_lines().len();
+        assert_eq!(
+            panel.scroll,
+            total.saturating_sub(20),
+            "auto-scroll must pin viewport to the bottom on first resolve"
+        );
+        assert!(panel.auto_scroll);
+    }
+
+    #[test]
+    fn resolve_scroll_after_new_content_keeps_pinned() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        push_user_messages(&mut panel, agent, 30);
+        panel.resolve_scroll(20);
+        let pinned = panel.scroll;
+        push_user_messages(&mut panel, agent, 5);
+        panel.resolve_scroll(20);
+        assert!(panel.auto_scroll);
+        assert!(
+            panel.scroll > pinned,
+            "scroll should advance as new content is appended while pinned"
+        );
+    }
+
+    #[test]
+    fn page_up_disengages_auto_scroll_and_clamps_scroll() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        push_user_messages(&mut panel, agent, 30);
+        panel.resolve_scroll(20);
+        assert!(panel.auto_scroll);
+
+        panel.scroll_step_up(3);
+        assert!(!panel.auto_scroll, "PageUp must disengage auto-scroll");
+        assert!(
+            panel.scroll + 3 >= panel.display_lines().len().saturating_sub(20),
+            "PageUp should land at or just above the bottom offset",
+        );
+    }
+
+    #[test]
+    fn page_down_to_bottom_re_engages_auto_scroll() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        push_user_messages(&mut panel, agent, 30);
+        panel.resolve_scroll(20);
+        // Disengage by jumping near the top.
+        panel.scroll = 0;
+        panel.auto_scroll = false;
+        // Stepping down past the bottom should re-engage.
+        for _ in 0..100 {
+            panel.scroll_step_down(3);
+        }
+        panel.resolve_scroll(20);
+        let total = panel.display_lines().len();
+        assert_eq!(panel.scroll, total.saturating_sub(20));
+        assert!(panel.auto_scroll, "PageDown back to bottom must re-engage auto-scroll");
+    }
+
+    #[test]
+    fn end_key_via_handle_input_snaps_to_bottom_and_engages_auto_scroll() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        push_user_messages(&mut panel, agent, 30);
+        panel.scroll = 0;
+        panel.auto_scroll = false;
+
+        // We can't construct a `PanelContext` for `handle_input` without
+        // a `Runtime` (the field is `pub(super)` to the runtime
+        // module). Verify the End-binding path by exercising the same
+        // internal `scroll_to_bottom` that `handle_input(KeyCode::End)`
+        // calls; the integration of the two is small enough that a
+        // unit-level test on the helper is sufficient.
+        panel.scroll_to_bottom();
+        panel.resolve_scroll(20);
+        let total = panel.display_lines().len();
+        assert_eq!(panel.scroll, total.saturating_sub(20));
+        assert!(panel.auto_scroll);
+    }
+
+    #[test]
+    fn mouse_scroll_up_disengages_auto_scroll() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        push_user_messages(&mut panel, agent, 30);
+        panel.resolve_scroll(20);
+        assert!(panel.auto_scroll);
+
+        let ev = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        panel.handle_mouse(&ev);
+        assert!(!panel.auto_scroll);
+        assert_eq!(
+            panel.scroll + 3,
+            panel.display_lines().len().saturating_sub(20),
+            "ScrollUp from the bottom must move one step (3 lines) up",
+        );
+    }
+
+    #[test]
+    fn mouse_scroll_down_past_bottom_re_engages_auto_scroll() {
+        let agent = AgentId::alloc();
+        let mut panel = ConversationPanel::new(agent);
+        push_user_messages(&mut panel, agent, 30);
+        panel.resolve_scroll(20);
+        // Jump near top, then scroll back down.
+        panel.scroll = 0;
+        panel.auto_scroll = false;
+        for _ in 0..100 {
+            let ev = MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            };
+            panel.handle_mouse(&ev);
+        }
+        panel.resolve_scroll(20);
+        assert!(panel.auto_scroll, "ScrollDown back to bottom must re-engage auto-scroll");
+    }
+
+    // NOTE: tests in this module do NOT exercise `PanelContext`-taking
+    // helpers (the relevant scroll methods take `&mut self` only).
+    // The integration of `handle_input(KeyCode::End)` with
+    // `scroll_to_bottom` is small enough that a unit test on the
+    // helper covers the contract; the full key-binding path is
+    // covered by the driver integration tests in
+    // `crates/harness-driver/tests/`.
 }

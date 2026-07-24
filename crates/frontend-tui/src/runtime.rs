@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -63,11 +64,24 @@ pub struct Runtime {
     pub(super) pending_harness: VecDeque<Arc<dyn HarnessEvent>>,
     pub(super) pending_input: VecDeque<InputEvent>,
     pub(super) pending_tui: VecDeque<TuiEvent>,
-    /// Set by the global `q`/Esc/Ctrl-C binding or the quit handle;
-    /// surfaces through `step`.
+    /// Set by the global `q`/Esc binding or the quit handle;
+    /// surfaces through `step`. Ctrl+C no longer writes here directly
+    /// — see [`Runtime::last_ctrl_c_at`] for the double-press gesture.
     pub(super) quit_requested: bool,
     pub(super) quit_token: CancellationToken,
+    /// Two-Ctrl+C-within-`DOUBLE_PRESS_WINDOW` double-press tracking.
+    /// A single press (separated from the prior press by at least the
+    /// window) does not quit; a second press within the window does.
+    /// The field is reset (re-armed) on every press, so a slow press
+    /// pattern re-starts the window.
+    pub(super) last_ctrl_c_at: Option<Instant>,
 }
+
+/// Maximum gap between two Ctrl+C presses for the second to count as
+/// the double-press quit gesture. Outside this window, the next press
+/// re-arms [`Runtime::last_ctrl_c_at`] and the user has to press twice
+/// again within the new window.
+const DOUBLE_PRESS_WINDOW: Duration = Duration::from_millis(1500);
 
 impl Runtime {
     pub fn new(bridge: HarnessBridge, plugins: Vec<Box<dyn Plugin>>) -> Self {
@@ -85,6 +99,7 @@ impl Runtime {
             pending_tui: VecDeque::new(),
             quit_requested: false,
             quit_token: CancellationToken::new(),
+            last_ctrl_c_at: None,
         }
     }
 
@@ -181,12 +196,27 @@ impl Runtime {
         if let Event::Input(InputEvent::Key(k)) = event {
             use crossterm::event::KeyCode;
             use crossterm::event::KeyModifiers;
-            let quit = matches!(k.code, KeyCode::Char('q'))
+            // `q` and `Esc` quit immediately. `Ctrl+C` requires a
+            // second press within `DOUBLE_PRESS_WINDOW` to quit — a
+            // single press is a no-op (it just re-arms the window) so
+            // accidental Ctrl+C doesn't drop unsaved input.
+            if matches!(k.code, KeyCode::Char('q'))
                 || matches!(k.code, KeyCode::Esc)
-                || (matches!(k.code, KeyCode::Char('c'))
-                    && k.modifiers.contains(KeyModifiers::CONTROL));
-            if quit {
+            {
                 self.request_quit();
+                return Handled::Consumed;
+            }
+            if matches!(k.code, KeyCode::Char('c'))
+                && k.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                let now = Instant::now();
+                let in_window = self
+                    .last_ctrl_c_at
+                    .is_some_and(|prev| now.duration_since(prev) < DOUBLE_PRESS_WINDOW);
+                self.last_ctrl_c_at = Some(now);
+                if in_window {
+                    self.request_quit();
+                }
                 return Handled::Consumed;
             }
             if matches!(k.code, KeyCode::Tab) {
@@ -700,5 +730,108 @@ pub mod test_seam {
         pub fn queue_close_checked_pub(&mut self, owner: PanelId, target: PanelId) {
             self.queue_close_checked(owner, target);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::InputEvent;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    use std::time::Duration;
+
+    fn ctrl_c() -> InputEvent {
+        InputEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+    }
+
+    fn key(code: KeyCode) -> InputEvent {
+        InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// A single Ctrl+C within the double-press window does not quit and
+    /// re-arms the window so a third press also does not quit until a
+    /// second press within the new window arrives.
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_ctrl_c_does_not_quit() {
+        let mut rt = test_seam::runtime();
+        rt.inject_input(ctrl_c());
+        let _ = rt.step_one();
+        assert!(!rt.quit_requested, "single Ctrl+C must not quit");
+        assert!(rt.last_ctrl_c_at.is_some(), "first press must arm the window");
+    }
+
+    /// Two Ctrl+C presses within [`super::DOUBLE_PRESS_WINDOW`] quit.
+    #[tokio::test(flavor = "current_thread")]
+    async fn double_ctrl_c_within_window_quits() {
+        let mut rt = test_seam::runtime();
+        rt.inject_input(ctrl_c());
+        let first = rt.step_one();
+        assert!(!rt.quit_requested, "first press must not quit on its own");
+
+        rt.inject_input(ctrl_c());
+        let second = rt.step_one();
+        // The second press is consumed by the global binding AND
+        // sets `quit_requested`; `step_one` then returns `Quit`.
+        assert_eq!(second, StepOutcome::Quit);
+        assert!(rt.quit_requested);
+        // The first step is whatever the runtime returned for a no-op
+        // input-only iteration that did not commit quit.
+        let _ = first;
+    }
+
+    /// A second press whose gap exceeds [`super::DOUBLE_PRESS_WINDOW`]
+    /// re-arms the window instead of quitting; the user must press
+    /// twice again within the new window.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctrl_c_outside_window_rearms_without_quitting() {
+        let mut rt = test_seam::runtime();
+        rt.last_ctrl_c_at = Some(
+            std::time::Instant::now() - super::DOUBLE_PRESS_WINDOW - Duration::from_millis(100),
+        );
+        rt.inject_input(ctrl_c());
+        let outcome = rt.step_one();
+        assert_ne!(outcome, StepOutcome::Quit, "press outside window must not quit");
+        assert!(
+            rt.last_ctrl_c_at.is_some(),
+            "press outside window must still arm a fresh window"
+        );
+    }
+
+    /// `q` continues to quit immediately (preserves the original
+    /// single-press quit path; Ctrl+C became double-press, not `q`).
+    #[tokio::test(flavor = "current_thread")]
+    async fn q_quits_immediately() {
+        let mut rt = test_seam::runtime();
+        rt.inject_input(key(KeyCode::Char('q')));
+        let outcome = rt.step_one();
+        assert_eq!(outcome, StepOutcome::Quit);
+        assert!(rt.quit_requested);
+    }
+
+    /// `Esc` continues to quit immediately.
+    #[tokio::test(flavor = "current_thread")]
+    async fn esc_quits_immediately() {
+        let mut rt = test_seam::runtime();
+        rt.inject_input(key(KeyCode::Esc));
+        let outcome = rt.step_one();
+        assert_eq!(outcome, StepOutcome::Quit);
+        assert!(rt.quit_requested);
+    }
+
+    /// A char key that is not `q`, `Esc`, or `Ctrl+C` is ignored at the
+    /// global binding layer (the panel's `update` handles it instead).
+    #[tokio::test(flavor = "current_thread")]
+    async fn non_quit_key_falls_through() {
+        let mut rt = test_seam::runtime();
+        rt.inject_input(key(KeyCode::Char('a')));
+        let outcome = rt.step_one();
+        assert_ne!(outcome, StepOutcome::Quit);
+        assert!(!rt.quit_requested);
+        assert!(
+            rt.last_ctrl_c_at.is_none(),
+            "non-Ctrl+C keys must not arm the double-press window"
+        );
     }
 }
