@@ -27,8 +27,21 @@ log.txt
 # Secrets — never commit API keys even though they're env-only today
 *.pem
 *.key
+*api_key*
 secrets/
 
 # Local build-orchestration state (problem contracts, phased plans,
 # worker reports). Ephemeral working state — not part of the project.
 .pi/
+
+# Issue-tracking handoff notes produced by AI-assisted runs.
+# These document the resolution history of issues tracked in
+# ISSUES.md and rotate as issues close; not part of the project.
+handoff/
+
+# Working scratch files used during issue triage / rebase work.
+# These predate the structured `.pi/work/` runs and are kept
+# locally only.
+/TODO.md
+/ask.md
+/plan.md
