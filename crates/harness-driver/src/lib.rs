@@ -54,6 +54,7 @@ pub use crate::session::ShutdownReport;
 pub use crate::session::TuiSession;
 pub use crate::sink::LogDestination;
 pub use crate::sink::SinkError;
+pub use crate::stream::EventCursor;
 pub use crate::stream::EventStream;
-pub use crate::stream::EventsSinceOutcome;
+pub use crate::stream::EventsAfterOutcome;
 pub use crate::stream::WaitOutcome;

@@ -92,19 +92,18 @@ async fn harness_only_with_panel_is_rejected_at_build() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn discard_destination_with_env_disabled_keeps_in_memory_stream() {
-    // Phase 3 acceptance: `with_event_destination(LogDestination::Discard)`
-    // + `environment_source(Disabled)` (the default) produces a session
-    // whose EventStream is live in memory. Phase 4 removed the
-    // `session.events()` legacy accessor; the equivalent Phase 4
-    // assertion is the stream's cursor == 0 (no events have been
-    // dispatched to this fresh session).
+    // A fresh session's reportable state is the empty checkpoint;
+    // no events have been dispatched to the stream.
     let session = DriverSession::builder(Harness::builder())
         .with_event_destination(LogDestination::Discard)
         .try_build()
         .unwrap();
-    // The session's EventStream is still live and in-memory.
     let stream = session.stream();
-    assert!(stream.cursor() == 0, "fresh stream cursor is 0");
+    assert_eq!(
+        stream.checkpoint(),
+        harness_driver::EventCursor::Start,
+        "fresh stream checkpoint is Start"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -152,16 +151,17 @@ async fn environment_source_enabled_resolves_recognised_value() {
     // A recognised env value applies to the session's destination.
     // The session's stream is unaffected by the destination; we
     // assert the session builds successfully and the stream's
-    // cursor is still 0 (no events dispatched yet).
+    // checkpoint is still `Start` (no events dispatched yet).
     let _guard = EnvGuard::set("HARNESS_DRIVER_EVENTS", "discard");
     let session = DriverSession::builder(Harness::builder())
         .environment_source(EnvironmentSource::Enabled)
         .try_build()
         .unwrap();
-    // The session built successfully; the env-supplied Discard
-    // applied to the legacy event log. The stream's cursor is 0
-    // because no harness events have been dispatched yet.
-    assert!(session.stream().cursor() == 0, "fresh stream cursor is 0");
+    assert_eq!(
+        session.stream().checkpoint(),
+        harness_driver::EventCursor::Start,
+        "fresh stream checkpoint is Start",
+    );
 }
 
 #[test]
@@ -207,12 +207,12 @@ async fn retention_policy_bounded_then_unbounded_construction() {
         .event_retention(RetentionPolicy::Bounded(8))
         .try_build()
         .unwrap();
-    assert_eq!(bounded.stream().cursor(), 0);
+    assert_eq!(bounded.stream().checkpoint(), harness_driver::EventCursor::Start);
     let unbounded = DriverSession::builder(Harness::builder())
         .event_retention(RetentionPolicy::Unbounded)
         .try_build()
         .unwrap();
-    assert_eq!(unbounded.stream().cursor(), 0);
+    assert_eq!(unbounded.stream().checkpoint(), harness_driver::EventCursor::Start);
     let _ = (bounded, unbounded);
 }
 

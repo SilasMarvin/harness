@@ -44,6 +44,7 @@ use harness_driver::BuiltSession;
 use harness_driver::CancelOutcome;
 use harness_driver::DeliveryOutcome;
 use harness_driver::DriverSession;
+use harness_driver::EventCursor;
 use harness_driver::EventMode;
 use harness_driver::TuiSession;
 use harness_driver::WaitOutcome;
@@ -82,8 +83,8 @@ async fn awaited_send_on_live_agent_yields_accepted_and_message_appended() {
         "turn_completed must be observed within 5s after the awaited send",
     );
 
-    let observed: Vec<Arc<dyn Event>> = match session.stream().events_since(0) {
-        harness_driver::EventsSinceOutcome::Events(events) => {
+    let observed: Vec<Arc<dyn Event>> = match session.stream().events_after(EventCursor::Start) {
+        harness_driver::EventsAfterOutcome::Events { events, .. } => {
             events.into_iter().map(|oe| oe.event).collect()
         }
         other => panic!("unexpected stream outcome: {other:?}"),
@@ -135,7 +136,7 @@ async fn send_on_finished_agent_yields_unknown_agent_without_address_send() {
     }
     assert!(harness_arc.agent(id).is_none(), "precondition: agent is no longer live");
 
-    let cursor_before = session.stream().cursor();
+    let checkpoint_before = session.stream().checkpoint();
     let outcome = session
         .send(id, vec![Box::new(Text { text: "ping".into() }) as Box<dyn Block>])
         .await
@@ -148,12 +149,12 @@ async fn send_on_finished_agent_yields_unknown_agent_without_address_send() {
 
     // Verify zero new MessageAppended events landed for the call.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let observed = session.stream().events_since(cursor_before);
+    let observed = session.stream().events_after(checkpoint_before);
     let new_message_appended = match observed {
-        harness_driver::EventsSinceOutcome::Events(events) => {
+        harness_driver::EventsAfterOutcome::Events { events, .. } => {
             events.iter().filter(|ev| common::event_kind(&*ev.event) == "message_appended").count()
         }
-        harness_driver::EventsSinceOutcome::CursorExpired { .. } => {
+        harness_driver::EventsAfterOutcome::CursorExpired { .. } => {
             panic!("stream cursor unexpectedly expired after a no-op send");
         }
     };

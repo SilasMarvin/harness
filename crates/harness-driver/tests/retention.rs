@@ -8,20 +8,20 @@
 //! 2. [`test_retention_bounded_cursor_expired_at_boundary`] — after bounded overflow, a stale
 //!    cursor returns `CursorExpired { oldest_alive }` rather than an empty `Vec`.
 //! 3. [`test_retention_unbounded_retains_everything`] — an `Unbounded` session retains every
-//!    observed event, so a `events_since(0)` call enumerates the full history.
+//!    observed event, so an `events_after(Start)` call enumerates the full history.
 //!    `#[allow(deprecated)]` because `RetentionPolicy::Unbounded` is the deprecated variant.
 //! 4. [`test_retention_bounded_surfaces_lagged_outcome`] — bounded overflow surfaces `Lagged {
 //!    from, to }` outcomes in the stream; `wait_for(|_| false, ...)` drains them.
 //! 5. [`test_retention_incremental_reads_dont_clone_full_history`] — incremental reads
-//!    (`events_since`) only return the events the caller has not yet seen. The response length is
+//!    (`events_after`) only return the events the caller has not yet seen. The response length is
 //!    bounded by the number of new events, regardless of how many older entries remain in the
 //!    deque.
 //!
 //! Each test drives a real `DriverSession` through scripted `Chat`
 //! agents so the bus path is exercised end-to-end (bus dispatch ->
 //! consumer task -> `EventStream::push` -> drop on overflow). The
-//! tests assert on stream-public surfaces (`cursor`, `oldest_alive`,
-//! `events_since`, `wait_for`) which are reachable on
+//! tests assert on stream-public surfaces (`checkpoint`,
+//! `oldest_alive`, `events_after`, `wait_for`) which are reachable on
 //! `DriverSession::stream()`.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
@@ -38,7 +38,7 @@ use harness_core::EventStreamOutcome;
 use harness_core::Harness;
 use harness_driver::BuiltSession;
 use harness_driver::DriverSession;
-use harness_driver::EventsSinceOutcome;
+use harness_driver::EventsAfterOutcome;
 use harness_driver::LogDestination;
 use harness_driver::RetentionPolicy;
 use harness_driver::WaitOutcome;
@@ -91,10 +91,14 @@ async fn test_retention_bounded_caps_capacity() {
     drive_chat_agents(&session, 3).await;
     let stream = session.stream();
     // The harness's seq counter starts at 0 (no journal in tests).
+    let checkpoint = stream.checkpoint();
+    let total = match checkpoint {
+        harness_driver::EventCursor::After(seq) => seq + 1,
+        harness_driver::EventCursor::Start => 0,
+    };
     assert!(
-        stream.cursor() >= 5,
-        "expected cursor >= 5 from 3 chat agents, got {}",
-        stream.cursor()
+        total >= 5,
+        "expected >= 5 events from 3 chat agents, got {total} (checkpoint={checkpoint:?})",
     );
     // After overflow, oldest_alive > 0 -- the first `cap` events are
     // dropped from retention.
@@ -105,48 +109,58 @@ async fn test_retention_bounded_caps_capacity() {
         stream.oldest_alive()
     );
     // The alive window must respect the cap.
-    match stream.events_since(stream.oldest_alive()) {
-        EventsSinceOutcome::Events(events) => {
+    let alive_cursor = stream.retained_start();
+    match stream.events_after(alive_cursor) {
+        EventsAfterOutcome::Events { events, .. } => {
             assert!(events.len() <= 4, "alive window must respect cap=4, got len={}", events.len());
         }
         other => panic!("expected Events, got {other:?}"),
     }
 }
 
-/// Test 2: after bounded overflow, querying with a stale cursor (one
-/// below `oldest_alive`) returns `CursorExpired { oldest_alive }`
-/// rather than an empty `Vec`.
+/// Test 2: after bounded overflow, querying with a stale cursor
+/// (one strictly below the boundary `oldest_alive - 1`) returns
+/// `CursorExpired { oldest_alive }` rather than an empty `Vec`,
+/// while the boundary cursor `After(oldest_alive - 1)` still
+/// returns the alive window.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_retention_bounded_cursor_expired_at_boundary() {
     let session = make_session_with(RetentionPolicy::Bounded(2));
     drive_chat_agents(&session, 2).await;
     let stream = session.stream();
-    assert!(stream.cursor() >= 5, "expected cursor >= 5");
-    assert!(
-        stream.oldest_alive() > 0,
-        "oldest_alive must have advanced after overflow, got {}",
-        stream.oldest_alive()
-    );
-    // Cursor at oldest_alive - 1 (when > 0) is stale: must return
-    // CursorExpired.
-    let stale_cursor = stream.oldest_alive().saturating_sub(1);
-    match stream.events_since(stale_cursor) {
-        EventsSinceOutcome::CursorExpired { oldest_alive } => {
+    // The checkpoint is `After(seq)` for some seq >= 4 (5 events
+    // dispatched from 2 chat agents, bounded retention at 2).
+    match stream.checkpoint() {
+        harness_driver::EventCursor::After(seq) => {
+            assert!(seq >= 4, "expected checkpoint >= 4, got {seq}")
+        }
+        other => panic!("expected After(...) checkpoint, got {other:?}"),
+    }
+    let oldest = stream.oldest_alive();
+    assert!(oldest > 1, "oldest_alive must have advanced past 1 after overflow, got {oldest}",);
+    // A cursor strictly below `oldest_alive - 1` is stale: it
+    // references a sequence that has been dropped, so the read must
+    // fail closed and surface `CursorExpired { oldest_alive }`.
+    let stale_cursor = harness_driver::EventCursor::After(oldest - 2);
+    match stream.events_after(stale_cursor) {
+        EventsAfterOutcome::CursorExpired { oldest_alive } => {
             assert_eq!(
-                oldest_alive,
-                stream.oldest_alive(),
-                "CursorExpired.oldest_alive must equal stream.oldest_alive()"
+                oldest_alive, oldest,
+                "CursorExpired.oldest_alive must equal stream.oldest_alive()",
             );
         }
         other => panic!("expected CursorExpired for stale cursor, got {other:?}"),
     }
-    // Cursor at oldest_alive returns the alive events.
-    match stream.events_since(stream.oldest_alive()) {
-        EventsSinceOutcome::Events(events) => {
+    // The boundary cursor `After(oldest_alive - 1)` is the exclusive
+    // lower bound on the alive window: events with `sequence >
+    // oldest_alive - 1` are exactly the alive events.
+    let alive_cursor = harness_driver::EventCursor::After(oldest - 1);
+    match stream.events_after(alive_cursor) {
+        EventsAfterOutcome::Events { events, .. } => {
             assert!(!events.is_empty(), "alive events must be non-empty");
             assert!(events.len() <= 2, "alive window must respect cap=2");
         }
-        other => panic!("expected Events at oldest_alive, got {other:?}"),
+        other => panic!("expected Events at oldest_alive boundary, got {other:?}"),
     }
 }
 
@@ -159,23 +173,23 @@ async fn test_retention_unbounded_retains_everything() {
     drive_chat_agents(&session, 2).await;
     let stream = session.stream();
     // The harness seq counter starts at 0; first event's seq is 0.
-    let total = stream.cursor();
-    // Round 2 fix #8(a): cursor() returns seq-of-next-event. So
-    // `cursor() = 5` means 5 events have been dispatched (seqs 0..=4).
-    // events_since(0) enumerates all `cursor()` events.
-    assert!(total >= 5, "expected cursor >= 5 from 2 chat agents, got {total}");
+    let total = match stream.checkpoint() {
+        harness_driver::EventCursor::After(seq) => seq + 1,
+        harness_driver::EventCursor::Start => 0,
+    };
+    assert!(total >= 5, "expected >= 5 events from 2 chat agents, got {total}");
     assert_eq!(
         stream.oldest_alive(),
         0,
         "unbounded retention must keep the first event (seq starts at 0)"
     );
-    // events_since(0) returns every event the bus dispatched.
-    match stream.events_since(0) {
-        EventsSinceOutcome::Events(events) => {
+    // events_after(Start) returns every event the bus dispatched.
+    match stream.events_after(harness_driver::EventCursor::Start) {
+        EventsAfterOutcome::Events { events, .. } => {
             assert_eq!(
                 events.len() as u64,
                 total,
-                "unbounded must enumerate all {total} events from cursor=0, got {}",
+                "unbounded must enumerate all {total} events from Start, got {}",
                 events.len()
             );
             assert_eq!(events.first().unwrap().sequence, 0);
@@ -194,21 +208,25 @@ async fn test_retention_bounded_surfaces_lagged_outcome() {
     let session = make_session_with(RetentionPolicy::Bounded(2));
     drive_chat_agents(&session, 3).await;
     let stream = session.stream();
-    assert!(stream.cursor() >= 5, "expected cursor >= 5 from 3 agents");
+    let total = match stream.checkpoint() {
+        harness_driver::EventCursor::After(seq) => seq + 1,
+        harness_driver::EventCursor::Start => 0,
+    };
+    assert!(total >= 5, "expected >= 5 events from 3 agents, got {total}");
     // Drain via wait_for(|_| false). With cap=2 and 15+ events, at
     // least one Lagged must be queued. We don't care about the
     // exact (from, to) range (the bus's lag aggregation may produce
     // multiple ranges); we care that wait_for returns a Lagged
     // outcome rather than Timeout or an Event.
     let outcome = stream.wait_for(|_| false, Duration::from_millis(50)).await;
+    let last_seq = match stream.checkpoint() {
+        harness_driver::EventCursor::After(seq) => seq,
+        harness_driver::EventCursor::Start => 0,
+    };
     match outcome {
         WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
             assert!(from <= to, "Lagged.from <= Lagged.to: ({from}, {to})");
-            assert!(
-                to <= stream.cursor(),
-                "Lagged.to ({to}) must be <= stream.cursor() ({})",
-                stream.cursor()
-            );
+            assert!(to <= last_seq, "Lagged.to ({to}) must be <= last_seq ({last_seq})",);
         }
         WaitOutcome::Satisfied(EventStreamOutcome::Event(_)) => {
             panic!("expected a Lagged outcome, got an Event instead");
@@ -217,25 +235,29 @@ async fn test_retention_bounded_surfaces_lagged_outcome() {
     }
 }
 
-/// Test 5: incremental reads (`events_since`) only return the events
-/// the caller has not yet seen. Repeatedly calling `events_since`
-/// with a moving cursor across many events each returns at most the
-/// alive-window size (cap), proving the stream does not clone the
-/// full retained deque on every read.
+/// Test 5: incremental reads (`events_after`) only return the events
+/// the caller has not yet seen. Repeatedly calling `events_after`
+/// with the cursor returned by the previous batch each returns at
+/// most the alive-window size (cap), proving the stream does not
+/// clone the full retained deque on every read.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_retention_incremental_reads_dont_clone_full_history() {
     let session = make_session_with(RetentionPolicy::Bounded(5));
     drive_chat_agents(&session, 2).await;
     let stream = session.stream();
-    assert!(stream.cursor() >= 5, "expected cursor >= 5");
+    let total = match stream.checkpoint() {
+        harness_driver::EventCursor::After(seq) => seq + 1,
+        harness_driver::EventCursor::Start => 0,
+    };
+    assert!(total >= 5, "expected >= 5 events, got {total} (checkpoint={:?})", stream.checkpoint());
     // Walk the cursor forward; each call must return a bounded number
     // of events (no full-deque bursts).
-    let mut cursor = stream.oldest_alive();
+    let mut cursor = stream.retained_start();
     let mut total_seen = 0usize;
     let mut max_batch = 0usize;
     for _ in 0..200 {
-        match stream.events_since(cursor) {
-            EventsSinceOutcome::Events(events) => {
+        match stream.events_after(cursor) {
+            EventsAfterOutcome::Events { events, next } => {
                 max_batch = max_batch.max(events.len());
                 total_seen += events.len();
                 assert!(
@@ -243,15 +265,13 @@ async fn test_retention_incremental_reads_dont_clone_full_history() {
                     "incremental read returned {} events; cap=5 means no cloned burst",
                     events.len()
                 );
-                for ev in &events {
-                    cursor = ev.sequence + 1;
-                }
+                cursor = next;
             }
-            EventsSinceOutcome::CursorExpired { oldest_alive } => {
-                cursor = oldest_alive;
+            EventsAfterOutcome::CursorExpired { .. } => {
+                cursor = stream.retained_start();
             }
         }
-        if cursor > stream.cursor() {
+        if cursor == stream.checkpoint() {
             break;
         }
     }
@@ -262,18 +282,11 @@ async fn test_retention_incremental_reads_dont_clone_full_history() {
     assert!(max_batch <= 5, "max batch size must respect cap=5, got {max_batch}");
 }
 
-/// Test 6 (Round 2 fix #1): the session-level regression that pins
-/// `EventStream` as the sole in-memory retention owner. With
-/// `Bounded(2)` retention and enough dispatched events to overflow
-/// the cap many times over, the stream's alive window must respect
-/// the cap, and the session must not be holding any hidden second
-/// buffer of events.
-///
-/// The previous implementation kept an unbounded `VecDeque` inside
-/// `EventLog` that accumulated every dispatched event regardless of
-/// the configured `RetentionPolicy`. The fix removes the deque
-/// entirely; this test drives the session well past the cap and
-/// asserts the stream's invariants hold.
+/// Test 6: the session-level invariant that pins `EventStream` as
+/// the sole in-memory retention owner. With `Bounded(2)` retention
+/// and enough dispatched events to overflow the cap many times
+/// over, the stream's alive window must respect the cap, and the
+/// session must not be holding any hidden second buffer of events.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_session_no_hidden_eventlog_buffer() {
     let session = make_session_with(RetentionPolicy::Bounded(2));
@@ -294,27 +307,22 @@ async fn test_session_no_hidden_eventlog_buffer() {
     // Wait for at least one AgentFinished so the consumer has
     // drained the broadcast.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while stream.cursor() < 5 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        stream.cursor() >= 5,
-        "expected cursor >= 5 from {n_agents} chat agents; got {}",
-        stream.cursor(),
-    );
-    // Phase 1 invariant: alive window respects the cap. The deque
-    // (which we just deleted) cannot be holding any events; the
-    // alive window is bounded by `cap=2`.
-    let alive_count = match stream.events_since(stream.oldest_alive()) {
-        EventsSinceOutcome::Events(events) => events.len(),
-        EventsSinceOutcome::CursorExpired { .. } => {
-            // Oldest has already advanced past the cap; the alive
-            // window is bounded by the cap regardless.
-            match stream.events_since(stream.cursor().saturating_sub(2)) {
-                EventsSinceOutcome::Events(events) => events.len(),
-                EventsSinceOutcome::CursorExpired { .. } => 0,
-            }
+    let total = loop {
+        let n = match stream.checkpoint() {
+            harness_driver::EventCursor::After(seq) => seq + 1,
+            harness_driver::EventCursor::Start => 0,
+        };
+        if n >= 5 || std::time::Instant::now() >= deadline {
+            break n;
         }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(total >= 5, "expected >= 5 events from {n_agents} chat agents; got {total}",);
+    // Phase 1 invariant: alive window respects the cap.
+    let alive_cursor = stream.retained_start();
+    let alive_count = match stream.events_after(alive_cursor) {
+        EventsAfterOutcome::Events { events, .. } => events.len(),
+        EventsAfterOutcome::CursorExpired { .. } => 0,
     };
     assert!(
         alive_count <= 2,

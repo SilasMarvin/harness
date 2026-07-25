@@ -19,6 +19,8 @@ use std::sync::PoisonError;
 
 use harness_core::event_envelope::ObservedEvent;
 
+use crate::stream::EventCursor;
+
 /// Outcome of an awaited [`crate::BuiltSession::send`] call.
 ///
 /// Round 2 fix #2: the previous `Bridged` variant documented the
@@ -126,19 +128,12 @@ impl<T> From<PoisonError<T>> for ActionError {
 ///   error-tagged events.
 /// - [`DriverError::IncompleteHistory`] — the requested range is NOT entirely alive; the helper
 ///   cannot certify "no errors" and surfaces the gap instead.
-///
-/// Round 2 fix #7: the previous implementation returned
-/// `Ok(())` on a `CursorExpired` outcome (treating the gapped
-/// range as a non-failure), which is exactly the fail-open defect
-/// a consequence-based assertion must not have. Incomplete-history
-/// outcomes now propagate as a typed `DriverError` variant.
 #[derive(Debug)]
 pub enum DriverError {
     /// One or more error-tagged events were observed in the stream
-    /// since the supplied checkpoint sequence number. The vector holds
-    /// every offending [`ObservedEvent`] in sequence order so the
-    /// caller can inspect the events without walking the stream
-    /// themselves.
+    /// since the supplied checkpoint. The vector holds every
+    /// offending [`ObservedEvent`] in sequence order so the caller
+    /// can inspect the events without walking the stream themselves.
     ///
     /// "Error-tagged" is defined narrowly:
     /// - [`harness_core::AgentFinished`] events whose `error` field is `Some(_)`.
@@ -146,7 +141,7 @@ pub enum DriverError {
     ///
     /// A `text_delta` event carrying an "Error: ..." payload is
     /// **not** classified as an error event by this helper; the
-    /// stream's `events_since` + manual `downcast_ref` walk remains
+    /// stream's `events_after` + manual `downcast_ref` walk remains
     /// the canonical way to inspect text payloads.
     ErrorsObserved { events: Vec<Arc<ObservedEvent>> },
     /// The requested range is not entirely alive in the stream. The
@@ -164,23 +159,21 @@ pub enum DriverError {
 /// Reason an `assert_no_errors_since` request landed on incomplete
 /// history.
 ///
-/// Round 2 fix #7: this enum is the typed counterpart of the
-/// `events_since` outcomes. `CursorExpired` means the requested
-/// range references events that have been dropped from bounded
-/// retention; `Lagged` means a broadcast-channel lag (or bounded
-/// overflow) has been queued on the stream and the helper cannot
-/// observe the dropped events in the gapped range.
+/// `CursorExpired` means the supplied cursor references events
+/// that have been dropped from bounded retention; `Lagged` means a
+/// broadcast-channel lag (or bounded overflow) has been queued on
+/// the stream and the helper cannot observe the dropped events in
+/// the gapped range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncompleteHistoryReason {
-    /// The cursor was below `oldest_alive` — the events the caller
-    /// was asking about have already been dropped from bounded
-    /// retention.
+    /// The cursor referenced events that have been dropped from
+    /// bounded retention.
     CursorExpired {
         /// The smallest sequence still alive on the stream.
         oldest_alive: harness_core::Sequence,
-        /// The cursor the caller passed. The events at and after
+        /// The cursor the caller passed. The events after
         /// `requested` may have been dropped.
-        requested: harness_core::Sequence,
+        requested: EventCursor,
     },
     /// The stream has queued a `Lagged { from, to }` range that
     /// overlaps the requested checkpoint range. Pending lag ranges
@@ -207,9 +200,13 @@ impl std::fmt::Display for DriverError {
             }
             Self::IncompleteHistory { reason } => match reason {
                 IncompleteHistoryReason::CursorExpired { oldest_alive, requested } => {
+                    let requested_desc = match requested {
+                        EventCursor::Start => "Start".to_string(),
+                        EventCursor::After(seq) => format!("After({seq})"),
+                    };
                     write!(
                         f,
-                        "history is incomplete: cursor {requested} is below oldest_alive {oldest_alive}",
+                        "history is incomplete: cursor {requested_desc} is below oldest_alive {oldest_alive}",
                     )
                 }
                 IncompleteHistoryReason::Lagged { from, to } => {

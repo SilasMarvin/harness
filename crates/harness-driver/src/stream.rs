@@ -1,20 +1,36 @@
-//! Sequenced event stream with typed gap and cursor-expired outcomes.
+//! Sequenced event stream with checkpoint cursors and typed gap outcomes.
 //!
-//! `EventStream` is the Phase 2 sequenced-event surface for
-//! `harness-driver`. Consumers iterate it by [`Sequence`] instead of
-//! by polling `driver.events()` and waiting for the buffer to grow.
+//! `EventStream` is the sequenced-event surface for `harness-driver`.
+//! Callers read it through an opaque [`EventCursor`] instead of raw
+//! sequence arithmetic. The cursor distinguishes [`EventCursor::Start`]
+//! (nothing observed yet) from [`EventCursor::After`] (every event at
+//! or before `seq` has been observed), so sequence `0` is never
+//! confused with the empty-from-start sentinel.
+//!
 //! Gaps (broadcast lag, bounded-queue overflow) surface as
-//! [`EventStreamOutcome::Lagged`] outcomes; stale cursors surface as
-//! [`EventsSinceOutcome::CursorExpired`].
+//! [`EventStreamOutcome::Lagged`] outcomes. A cursor that references
+//! events the stream has dropped from retention surfaces as
+//! [`EventsAfterOutcome::CursorExpired`] with the smallest sequence
+//! still alive. Stream-owned retention loss is tracked separately
+//! from `oldest_alive`, so a stream whose first observed global
+//! sequence is greater than `0` is not treated as expired merely
+//! because `oldest_alive > 0`; `EventCursor::Start` expires only when
+//! the stream has actually dropped retained history.
+//!
+//! [`EventStream::checkpoint`] captures the position after all
+//! currently observed events. [`EventStream::events_after`]
+//! performs an exclusive read and returns the advanced cursor with
+//! the batch so callers never add to a sequence themselves. Raw
+//! [`Sequence`] values remain on [`ObservedEvent`] for diagnostics,
+//! journal cross-reference, and inter-component correlation.
 //!
 //! # Wiring
 //!
 //! The stream is fed by a consumer task that reads from the harness's
-//! broadcast channel (see `DriverSessionBuilder::try_build`).
-//! Each delivered event is tagged with a stream-local [`Sequence`] and
+//! broadcast channel (see `DriverSessionBuilder::try_build`). Each
+//! delivered event is tagged with a bus-allocated [`Sequence`] and
 //! appended to the stream's bounded deque. When the broadcast channel
-//! reports `TryRecvError::Lagged(n)`, the consumer advances the stream's
-//! cursor past the missed events and queues a single
+//! reports `TryRecvError::Lagged(n)`, the consumer queues a single
 //! [`EventStreamOutcome::Lagged`] outcome that aggregates the gap.
 //!
 //! # Retention
@@ -22,8 +38,9 @@
 //! The default constructor is bounded with capacity 256. Overflow
 //! drops the oldest event; each dropped event surfaces exactly one
 //! [`EventStreamOutcome::Lagged`] outcome before the next real event
-//! becomes visible. The unbounded constructor [`EventStream::unbounded`]
-//! is reserved for advanced tests that need to retain the full history.
+//! becomes visible. The unbounded constructor
+//! [`EventStream::unbounded`] is reserved for advanced tests that
+//! need to retain the full history.
 //!
 //! # Wait semantics
 //!
@@ -45,6 +62,37 @@ use harness_core::event_envelope::Sequence;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+/// Opaque read position for an [`EventStream`].
+///
+/// The cursor is **not bound to a particular stream**: every
+/// variant is a self-contained value that callers may copy, store,
+/// and pass back to [`EventStream::events_after`]. Harness sequences
+/// are global, so a cursor produced by one stream is meaningful as
+/// a checkpoint against any other stream attached to the same
+/// harness.
+///
+/// Callers must not perform arithmetic on a cursor. The two
+/// variants model distinct positions:
+///
+/// - [`EventCursor::Start`] means "no events have been observed yet" — the empty-from-start
+///   sentinel. `Start` is distinct from `After(0)` because sequence `0` is a valid first event;
+///   `After(0)` requests events strictly after seq 0.
+/// - [`EventCursor::After`] means "every event at or before `seq` has been observed". An exclusive
+///   read at `After(seq)` returns events with sequence strictly greater than `seq`.
+///
+/// The cursor is `Copy`; cloning is cheap and intentional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EventCursor {
+    /// The position before any observed event. When retained history
+    /// is complete, `events_after(Start)` returns every observed event,
+    /// including the valid first sequence `0`.
+    Start,
+    /// The position immediately after the event with sequence
+    /// `seq`. An exclusive read at this cursor returns events with
+    /// sequence strictly greater than `seq`.
+    After(Sequence),
+}
+
 /// Outcome of a deadline-aware read.
 ///
 /// `Satisfied` carries the produced [`EventStreamOutcome`]. `Timeout`
@@ -58,17 +106,27 @@ pub enum WaitOutcome<T> {
     Closed,
 }
 
-/// Outcome of a synchronous `events_since` read.
+/// Outcome of an exclusive `events_after` read.
 ///
-/// `Events` returns the events observed strictly after the supplied
-/// cursor. `CursorExpired` is returned when the cursor references
-/// events that the stream has already dropped from retention; the
-/// caller is told [`oldest_alive`] so they can re-anchor.
-///
-/// [`oldest_alive`]: EventsSinceOutcome::CursorExpired::oldest_alive
+/// `Events` carries the events observed strictly after the supplied
+/// cursor along with the advanced cursor that callers should pass
+/// on the next read. `CursorExpired` is returned when the cursor
+/// references events that the stream has already dropped from
+/// retention; the caller is told [`oldest_alive`](Self::CursorExpired::oldest_alive)
+/// so they can re-anchor.
 #[derive(Debug)]
-pub enum EventsSinceOutcome {
-    Events(Vec<ObservedEvent>),
+pub enum EventsAfterOutcome {
+    /// The requested read succeeded. `events` holds the events
+    /// observed strictly after the caller's cursor, in sequence
+    /// order. `next` is the cursor that callers should pass to the
+    /// next `events_after` call to receive the events that follow
+    /// this batch; passing `next` is the only cursor advance that
+    /// the API exposes.
+    Events { events: Vec<ObservedEvent>, next: EventCursor },
+    /// The cursor references events that have been dropped from
+    /// retention. The caller is told the smallest sequence still
+    /// alive so they can re-anchor with
+    /// [`EventCursor::After`] if appropriate.
     CursorExpired { oldest_alive: Sequence },
 }
 
@@ -83,9 +141,15 @@ struct EventStreamInner {
     /// Bounded retention deque. `None` capacity means unbounded.
     deque: VecDeque<ObservedRecord>,
     capacity: Option<usize>,
-    /// Smallest sequence number still alive in `deque`. `0` when the
-    /// deque is empty (no events have been observed yet).
+    /// Smallest sequence number still alive in `deque`. `0` when
+    /// the deque is empty (no events have been observed yet).
     oldest_alive: Sequence,
+    /// True after the stream has dropped at least one event from
+    /// retention at any point in its lifetime. Reset to false on
+    /// creation. When false, [`EventCursor::Start`] is a valid
+    /// cursor; when true, `Start` expires because the stream no
+    /// longer retains the events that "start" referred to.
+    has_dropped_history: bool,
     /// Pending lag outcomes, drained by readers in FIFO order. Each
     /// entry corresponds to one observed drop or one broadcast lag.
     pending_lag: VecDeque<(Sequence, Sequence)>,
@@ -98,17 +162,36 @@ impl EventStreamInner {
             deque: VecDeque::new(),
             capacity,
             oldest_alive: 0,
+            has_dropped_history: false,
             pending_lag: VecDeque::new(),
             closed: false,
         }
     }
+
+    /// True when an exclusive read at `cursor` is satisfiable. `Start`
+    /// is valid iff the stream has never dropped history. `After(seq)`
+    /// is valid iff the first requested sequence is still retained.
+    fn cursor_valid(&self, cursor: EventCursor) -> bool {
+        match cursor {
+            EventCursor::Start => !self.has_dropped_history,
+            EventCursor::After(seq) => self.oldest_alive == 0 || seq >= self.oldest_alive - 1,
+        }
+    }
+
+    /// The sequence of the most recently pushed event in the deque,
+    /// or `None` when the deque is empty.
+    fn last_seq(&self) -> Option<Sequence> {
+        self.deque.back().map(|r| r.sequence)
+    }
 }
 
-/// Sequenced event stream with cursor and deadline-aware reads.
+/// Sequenced event stream with checkpoint cursors and deadline-aware
+/// reads.
 ///
-/// `EventStream` is the Phase 2 replacement for the polling helpers in
-/// `tests/scenarios.rs` and `tests/harness_only.rs`. It is owned by
-/// the driver and exposed via `BuiltSession::stream`.
+/// `EventStream` is the in-memory retention surface for the
+/// driver. It is owned by the driver and exposed via
+/// `BuiltSession::stream` / `HarnessSession::stream` / `TuiSession::stream`
+/// / `AttachedSession::stream`.
 ///
 /// # Bounded vs. unbounded
 ///
@@ -156,77 +239,79 @@ impl EventStream {
         }
     }
 
-    /// Current cursor: the bus-allocated [`Sequence`] of the most
-    /// recently observed event in the deque, or `0` when the deque is
-    /// empty. Callers pass this value as the `cursor` argument to
-    /// [`Self::events_since`] to receive all events currently alive in
-    /// the deque that they have not yet seen.
+    /// Capture the position after all currently observed events.
     ///
-    /// **Cursor convention.** The cursor is **transparent** (== last
-    /// seq observed, == 0 when empty). `events_since(c)` returns
-    /// events with `seq > c` — strictly after `c` — so passing
-    /// `stream.cursor()` returns all events with a strictly greater
-    /// sequence (i.e. all events observed since the last read).
-    /// `events_since(0)` is the "from the beginning" sentinel and is
-    /// **inclusive** of seq=0 (the first dispatched event); any
-    /// cursor `> 0` is exclusive.
-    pub fn cursor(&self) -> Sequence {
+    /// Returns [`EventCursor::Start`] when the stream has not
+    /// observed any events, and [`EventCursor::After(seq)`] when
+    /// the stream has observed events up to and including `seq`.
+    /// The returned cursor is suitable for [`Self::events_after`]
+    /// and is the canonical replacement for raw `Sequence`
+    /// arithmetic.
+    pub fn checkpoint(&self) -> EventCursor {
         let inner = self.inner.lock();
-        // Round 2 fix #8(a): the cursor is the seq-of-next-event so
-        // passing it directly to `events_since` returns the next
-        // event onwards (the filter is `seq >= cursor`, so the
-        // cursor's seq itself is included if present). For an empty
-        // stream the cursor is 0 (== "from the beginning" sentinel).
-        inner.deque.back().map(|r| r.sequence.saturating_add(1)).unwrap_or(0)
+        match inner.last_seq() {
+            Some(seq) => EventCursor::After(seq),
+            None => EventCursor::Start,
+        }
     }
 
-    /// Lowest sequence number still alive in the deque. `0` when the
-    /// deque is empty. Exposed for diagnostics and for callers that
-    /// want to re-anchor a stale cursor.
+    /// Lowest sequence number still alive in the deque. `0` when
+    /// the deque is empty. Exposed for diagnostics.
     pub fn oldest_alive(&self) -> Sequence {
         self.inner.lock().oldest_alive
     }
 
-    /// Returns the events observed strictly after `cursor`, in
-    /// sequence order. When `cursor` references events that have
-    /// already been dropped from retention, returns
-    /// [`EventsSinceOutcome::CursorExpired`] with the smallest
-    /// sequence still alive so the caller can re-anchor.
+    /// Return the cursor immediately before the oldest retained event.
     ///
-    /// The cursor argument is **exclusive**: passing the seq of an
-    /// event the caller has already seen returns the events after
-    /// it. The natural cursor to pass after a read is therefore the
-    /// seq of the last event returned plus one.
-    /// Returns the events observed at or after `cursor`, in sequence
-    /// order. When `cursor` references events that have already been
-    /// dropped from retention, returns
-    /// [`EventsSinceOutcome::CursorExpired`] with the smallest
-    /// sequence still alive so the caller can re-anchor.
-    ///
-    /// The cursor argument is **inclusive**: passing the seq of an
-    /// event the caller has already seen returns that event again
-    /// (the caller is expected to advance the cursor past the last
-    /// seq returned). The natural cursor to pass after a read is
-    /// therefore the seq of the last event returned plus one.
-    pub fn events_since(&self, cursor: Sequence) -> EventsSinceOutcome {
+    /// This is an explicit best-effort recovery point for diagnostics
+    /// that intentionally accept incomplete history after
+    /// [`EventsAfterOutcome::CursorExpired`]. Normal correctness checks
+    /// should propagate expiration instead of re-anchoring.
+    pub fn retained_start(&self) -> EventCursor {
         let inner = self.inner.lock();
-        // Round 2 fix #8(a): cursor is the seq-of-next-event (see
-        // [`Self::cursor`]) so the filter is inclusive of `cursor`:
-        // passing the cursor returns the cursor's event and all
-        // later events. The cursor is the NEXT seq to fetch, so the
-        // caller passes `cursor() = last_seq + 1` (which is NOT in
-        // the deque) to get all NEW events strictly after the last
-        // read.
-        if cursor > 0 && cursor < inner.oldest_alive {
-            return EventsSinceOutcome::CursorExpired { oldest_alive: inner.oldest_alive };
+        match inner.deque.front().map(|record| record.sequence) {
+            Some(0) | None => EventCursor::Start,
+            Some(sequence) => EventCursor::After(sequence - 1),
         }
-        let events = inner
-            .deque
-            .iter()
-            .filter(|r| r.sequence >= cursor)
-            .map(|r| ObservedEvent { sequence: r.sequence, event: r.event.clone() })
-            .collect();
-        EventsSinceOutcome::Events(events)
+    }
+
+    /// Returns the events observed strictly after `cursor`, in
+    /// sequence order, along with the advanced cursor that callers
+    /// should pass to the next read.
+    ///
+    /// `events_after(Start)` returns every alive event when retention
+    /// has not dropped anything. When `Start` or another cursor refers
+    /// to dropped history, the read fails with `CursorExpired`; callers
+    /// that intentionally want a best-effort retained snapshot can
+    /// re-anchor with [`Self::retained_start`].
+    ///
+    /// When `cursor` references events that the stream has already
+    /// dropped from retention, returns
+    /// [`EventsAfterOutcome::CursorExpired`] with the smallest
+    /// sequence still alive so the caller can re-anchor.
+    pub fn events_after(&self, cursor: EventCursor) -> EventsAfterOutcome {
+        let inner = self.inner.lock();
+        let oldest_alive = inner.oldest_alive;
+        if !inner.cursor_valid(cursor) {
+            return EventsAfterOutcome::CursorExpired { oldest_alive };
+        }
+        let mut events = Vec::new();
+        let mut last_observed = None;
+        for rec in &inner.deque {
+            let include = match cursor {
+                EventCursor::Start => true,
+                EventCursor::After(seq) => rec.sequence > seq,
+            };
+            if include {
+                events.push(ObservedEvent { sequence: rec.sequence, event: rec.event.clone() });
+                last_observed = Some(rec.sequence);
+            }
+        }
+        let next = match last_observed {
+            Some(seq) => EventCursor::After(seq),
+            None => cursor,
+        };
+        EventsAfterOutcome::Events { events, next }
     }
 
     /// Wait until `predicate` matches an event, a gap is observed, or
@@ -338,7 +423,7 @@ impl EventStream {
     /// Close the stream. Subsequent [`Self::wait_for`] calls return
     /// [`WaitOutcome::Closed`] (or `Satisfy` for any pending lag
     /// outcomes). Already-buffered events remain readable through
-    /// [`Self::events_since`].
+    /// [`Self::events_after`].
     pub fn close(&self) {
         let mut inner = self.inner.lock();
         inner.closed = true;
@@ -375,6 +460,7 @@ impl EventStream {
             }
             if let (Some(first), Some(last)) = (first_dropped, last_dropped) {
                 inner.pending_lag.push_back((first, last));
+                inner.has_dropped_history = true;
             }
         }
         let seq = observed.sequence;
@@ -386,14 +472,28 @@ impl EventStream {
         self.notify.notify_waiters();
     }
 
-    /// Return the first pending `Lagged` range whose `from` is at
-    /// or after `checkpoint`, or `None` if no pending range
-    /// overlaps the requested checkpoint range. Used by
-    /// `assert_no_errors_since` to fail closed on incomplete history
-    /// (Round 2 fix #7).
-    pub(crate) fn pending_lag_range(&self, checkpoint: Sequence) -> Option<(Sequence, Sequence)> {
+    /// Return the first pending `Lagged` range that overlaps the
+    /// cursor's request range, or `None` if no pending range
+    /// overlaps.
+    ///
+    /// `Start` requests events with `sequence >= oldest_alive`, so a
+    /// lag `[from, to]` overlaps when `to >= oldest_alive`.
+    /// `After(seq)` requests events with `sequence > seq`, so a lag
+    /// overlaps when `to > seq`. Used by `assert_no_errors_since` to
+    /// fail closed on incomplete history: a cursor that overlaps with
+    /// a pending gap cannot certify "no errors since cursor" because
+    /// the gapped events are missing from retention.
+    pub(crate) fn pending_lag_range(&self, cursor: EventCursor) -> Option<(Sequence, Sequence)> {
         let inner = self.inner.lock();
-        inner.pending_lag.iter().find(|(from, _to)| *from >= checkpoint).copied()
+        match cursor {
+            EventCursor::Start => {
+                let oldest_alive = inner.oldest_alive;
+                inner.pending_lag.iter().find(|(_from, to)| *to >= oldest_alive).copied()
+            }
+            EventCursor::After(seq) => {
+                inner.pending_lag.iter().find(|(_from, to)| *to > seq).copied()
+            }
+        }
     }
 
     /// Surface a broadcast-channel lag observed by the consumer task.
@@ -522,37 +622,82 @@ mod tests {
     }
 
     /// Build an `Arc<ObservedEvent>` with the supplied sequence number.
-    /// Phase 2.5 takes the bus-allocated envelope directly so the
-    /// stream can carry bus-anchored sequence numbers on every event.
     fn observed(seq: Sequence) -> Arc<ObservedEvent> {
         Arc::new(ObservedEvent { sequence: seq, event: ev() })
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn checkpoint_on_empty_stream_is_start() {
+        let s = EventStream::new(64);
+        assert_eq!(s.checkpoint(), EventCursor::Start);
+        assert!(!s.inner.lock().has_dropped_history);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn checkpoint_advances_after_first_event() {
+        let s = EventStream::new(64);
+        s.push(observed(0));
+        assert_eq!(s.checkpoint(), EventCursor::After(0));
+        // The cursor returned by `events_after` must equal the
+        // stream's checkpoint after reading every alive event.
+        match s.events_after(EventCursor::Start) {
+            EventsAfterOutcome::Events { events, next } => {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].sequence, 0);
+                assert_eq!(next, s.checkpoint());
+            }
+            other => panic!("expected Events, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn events_after_is_exclusive_for_first_sequence_zero() {
+        // Sequence 0 is a valid event. The cursor `After(0)` MUST
+        // exclude it; `Start` MUST include it.
+        let s = EventStream::new(64);
+        s.push(observed(0));
+        s.push(observed(1));
+        s.push(observed(2));
+        match s.events_after(EventCursor::After(0)) {
+            EventsAfterOutcome::Events { events, next } => {
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].sequence, 1);
+                assert_eq!(events[1].sequence, 2);
+                assert_eq!(next, EventCursor::After(2));
+            }
+            other => panic!("expected Events at After(0), got {other:?}"),
+        }
+        match s.events_after(EventCursor::Start) {
+            EventsAfterOutcome::Events { events, next } => {
+                assert_eq!(events.len(), 3);
+                assert_eq!(events[0].sequence, 0);
+                assert_eq!(next, EventCursor::After(2));
+            }
+            other => panic!("expected Events at Start, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn cursor_advances_monotonically_no_duplicates() {
         let s = EventStream::new(64);
-        // Bus-anchored seqs: the stream does not mint its own counter,
-        // so the test passes explicit sequence numbers that mimic the
-        // bus's allocation.
         for seq in 1..=10 {
             s.push(observed(seq));
         }
-        let mut cursor = 0u64;
+        let mut cursor = EventCursor::Start;
         let mut seen = Vec::new();
         for _ in 0..5 {
-            match s.events_since(cursor) {
-                EventsSinceOutcome::Events(events) => {
+            match s.events_after(cursor) {
+                EventsAfterOutcome::Events { events, next } => {
                     for e in events {
-                        assert!(e.sequence >= cursor, "sequence must not regress");
                         if let Some(last) = seen.last() {
                             assert!(
                                 e.sequence > *last,
                                 "sequence must strictly advance within a single call"
                             );
                         }
-                        cursor = e.sequence.saturating_add(1);
                         seen.push(e.sequence);
                     }
+                    cursor = next;
                 }
                 other => panic!("unexpected outcome: {other:?}"),
             }
@@ -562,26 +707,59 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), seen.len(), "no duplicate sequences across iterations");
+        assert_eq!(cursor, EventCursor::After(10));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_events_after_keeps_input_cursor() {
+        // When no events are returned, the next cursor equals the
+        // input cursor so callers don't accidentally advance.
+        let s = EventStream::new(64);
+        match s.events_after(EventCursor::Start) {
+            EventsAfterOutcome::Events { events, next } => {
+                assert!(events.is_empty());
+                assert_eq!(next, EventCursor::Start);
+            }
+            other => panic!("expected Events, got {other:?}"),
+        }
+        match s.events_after(EventCursor::After(7)) {
+            EventsAfterOutcome::Events { events, next } => {
+                assert!(events.is_empty());
+                assert_eq!(next, EventCursor::After(7));
+            }
+            other => panic!("expected Events, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_observed_global_sequence_above_zero_keeps_start_valid() {
+        // A stream that was attached after the bus had already
+        // dispatched seq 0..=4 must still accept `Start` as a
+        // cursor; `oldest_alive == 5` is not by itself a sign of
+        // dropped retention.
+        let s = EventStream::new(64);
+        for seq in 5..=9 {
+            s.push(observed(seq));
+        }
+        assert_eq!(s.oldest_alive(), 5);
+        assert!(!s.inner.lock().has_dropped_history);
+        match s.events_after(EventCursor::Start) {
+            EventsAfterOutcome::Events { events, next } => {
+                assert_eq!(events.len(), 5);
+                assert_eq!(events[0].sequence, 5);
+                assert_eq!(next, EventCursor::After(9));
+            }
+            other => panic!("expected Events at Start, got {other:?}"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn bounded_overflow_drops_oldest_and_surfaces_lagged() {
-        // Phase 2.5: bounded overflow drops the oldest event(s) and
-        // surfaces a `Lagged` outcome per push call that observed at
-        // least one drop. With `cap=4` and sequential pushes of one
-        // envelope at a time, each push call drops at most one event;
-        // two pushes cause two drops and produce two separate
-        // `Lagged(from, from)` outcomes — one per drop. The
-        // aggregation logic in `push` collapses multiple drops inside
-        // a single call into one `Lagged(from, to)` range, which we
-        // exercise in the next test below.
         let cap = 4;
         let s = EventStream::new(cap);
         for seq in 1..=6u64 {
             s.push(observed(seq));
         }
-        // Two separate Lagged ranges pending (seqs 1 and 2 each
-        // dropped by their own push call).
         let first = s.take_one_outcome(|_| true).expect("expected a pending lag outcome");
         match first {
             EventStreamOutcome::Lagged { from, to } => {
@@ -596,49 +774,28 @@ mod tests {
             }
             other => panic!("expected Lagged(2,2), got {other:?}"),
         }
-        // Phase 1 invariant: deque length must never exceed cap.
         assert!(s.inner.lock().deque.len() <= cap);
-        // The latest pushed seq is 6. Cursor returns the seq of the
-        // latest item in the deque (or 0 when empty).
-        assert_eq!(s.cursor(), 7);
+        assert_eq!(s.checkpoint(), EventCursor::After(6));
         assert_eq!(s.oldest_alive(), 3);
-        // Round 2 fix #8(a): events_since is inclusive of `cursor`,
-        // and `cursor()` returns the seq-of-next-event. Passing
-        // `oldest_alive` (3) returns events at or after seq=3, i.e.
-        // the cap events with seqs 3..=6 (4 events total).
-        match s.events_since(3) {
-            EventsSinceOutcome::Events(events) => {
+        assert!(s.inner.lock().has_dropped_history);
+        match s.events_after(EventCursor::After(2)) {
+            EventsAfterOutcome::Events { events, next } => {
                 assert_eq!(events.len(), cap);
                 assert_eq!(events[0].sequence, 3);
                 assert_eq!(events[cap - 1].sequence, 6);
+                assert_eq!(next, EventCursor::After(6));
             }
-            other => panic!("unexpected outcome: {other:?}"),
+            other => panic!("expected Events at After(2), got {other:?}"),
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn bounded_overflow_aggregates_consecutive_drops_in_one_push() {
-        // Phase 2.5 aggregation invariant: when a single `push` call
-        // drops multiple events (which can happen if the consumer
-        // task falls behind and the deque fills up between yields),
-        // the consecutive drops must collapse into one
-        // `Lagged(from, to)` range.
-        //
-        // We simulate this by pre-filling the deque past capacity
-        // with synthetic envelopes, then pushing one more envelope.
-        // The pre-filled deque is trimmed to cap-1, then the final
-        // push fills the last slot without dropping — to exercise
-        // multi-drop, we instead push many envelopes into a tiny cap.
         let cap = 2;
         let s = EventStream::new(cap);
-        // Pre-fill to capacity (no drops yet).
         s.push(observed(10));
         s.push(observed(11));
         assert_eq!(s.inner.lock().deque.len(), cap);
-        // Push a third envelope: deque is full, the oldest (seq=10)
-        // is dropped. Push a fourth envelope: deque is full again,
-        // seq=11 is dropped. Two push calls, each drops one event,
-        // so we expect two separate ranges.
         s.push(observed(12));
         s.push(observed(13));
         let first = s.take_one_outcome(|_| true).expect("first lag");
@@ -653,7 +810,7 @@ mod tests {
             }
             other => panic!("expected two Lagged ranges, got {other:?}"),
         }
-        assert_eq!(s.cursor(), 14);
+        assert_eq!(s.checkpoint(), EventCursor::After(13));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -662,55 +819,76 @@ mod tests {
         for seq in 1..=5u64 {
             s.push(observed(seq));
         }
-        // Round 2 fix #8(a): `cursor()` returns the seq-of-next-event
-        // (== 6 after 5 pushes with cap=2). `events_since(N)` returns
-        // events with seq >= N.
         assert_eq!(s.oldest_alive(), 4);
-        assert_eq!(s.cursor(), 6);
-        // events_since(0) returns all alive events (seqs 4, 5).
-        match s.events_since(0) {
-            EventsSinceOutcome::Events(events) => {
+        assert!(s.inner.lock().has_dropped_history);
+        assert_eq!(s.checkpoint(), EventCursor::After(5));
+        match s.events_after(EventCursor::Start) {
+            EventsAfterOutcome::CursorExpired { oldest_alive } => {
+                assert_eq!(oldest_alive, 4);
+            }
+            other => panic!("expected CursorExpired at Start, got {other:?}"),
+        }
+        match s.events_after(EventCursor::After(0)) {
+            EventsAfterOutcome::CursorExpired { oldest_alive } => {
+                assert_eq!(oldest_alive, 4);
+            }
+            other => panic!("expected CursorExpired at After(0), got {other:?}"),
+        }
+        match s.events_after(EventCursor::After(2)) {
+            EventsAfterOutcome::CursorExpired { oldest_alive } => {
+                assert_eq!(oldest_alive, 4);
+            }
+            other => panic!("expected CursorExpired at After(2), got {other:?}"),
+        }
+        match s.events_after(EventCursor::After(3)) {
+            EventsAfterOutcome::Events { events, next } => {
                 assert_eq!(events.len(), 2);
                 assert_eq!(events[0].sequence, 4);
                 assert_eq!(events[1].sequence, 5);
+                assert_eq!(next, EventCursor::After(5));
             }
-            other => panic!("expected Events, got {other:?}"),
+            other => panic!("expected Events at After(3), got {other:?}"),
         }
-        // events_since(4) returns events at or after seq=4 (seqs 4, 5).
-        match s.events_since(4) {
-            EventsSinceOutcome::Events(events) => {
-                assert_eq!(events.len(), 2);
-                assert_eq!(events[0].sequence, 4);
-                assert_eq!(events[1].sequence, 5);
-            }
-            other => panic!("unexpected outcome: {other:?}"),
-        }
-        // events_since(5) returns events at or after seq=5 (seq 5 only).
-        match s.events_since(5) {
-            EventsSinceOutcome::Events(events) => {
+        match s.events_after(EventCursor::After(4)) {
+            EventsAfterOutcome::Events { events, next } => {
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0].sequence, 5);
+                assert_eq!(next, EventCursor::After(5));
             }
-            other => panic!("unexpected outcome: {other:?}"),
+            other => panic!("expected Events at After(4), got {other:?}"),
         }
-        // Cursors below oldest_alive (4) and > 0 are stale.
-        match s.events_since(1) {
-            EventsSinceOutcome::CursorExpired { oldest_alive } => {
-                assert_eq!(oldest_alive, 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_becomes_expired_only_after_actual_drop() {
+        let s = EventStream::new(2);
+        // Before any drop, Start is valid.
+        s.push(observed(0));
+        s.push(observed(1));
+        match s.events_after(EventCursor::Start) {
+            EventsAfterOutcome::Events { events, .. } => {
+                assert_eq!(events.len(), 2);
             }
-            other => panic!("expected CursorExpired at cursor=1, got {other:?}"),
+            other => panic!("Start should be valid before drop, got {other:?}"),
         }
-        match s.events_since(2) {
-            EventsSinceOutcome::CursorExpired { oldest_alive } => {
-                assert_eq!(oldest_alive, 4);
+        // A drop flips `has_dropped_history` and expires Start.
+        s.push(observed(2));
+        assert!(s.inner.lock().has_dropped_history);
+        match s.events_after(EventCursor::Start) {
+            EventsAfterOutcome::CursorExpired { oldest_alive } => {
+                assert_eq!(oldest_alive, 1);
             }
-            other => panic!("expected CursorExpired at cursor=2, got {other:?}"),
+            other => panic!("Start should be expired after drop, got {other:?}"),
         }
-        match s.events_since(3) {
-            EventsSinceOutcome::CursorExpired { oldest_alive } => {
-                assert_eq!(oldest_alive, 4);
+        // The explicit best-effort retained start reads the alive
+        // window after the fail-closed Start cursor expires.
+        match s.events_after(s.retained_start()) {
+            EventsAfterOutcome::Events { events, next } => {
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].sequence, 1);
+                assert_eq!(next, EventCursor::After(2));
             }
-            other => panic!("expected CursorExpired at cursor=3, got {other:?}"),
+            other => panic!("expected Events at After(0), got {other:?}"),
         }
     }
 
@@ -741,17 +919,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn wait_for_drains_lag_before_event() {
-        // Phase 2.5: bounded overflow inside a single push call
-        // aggregates the drops into one Lagged range. Pushing seqs 1..=4
-        // into a capacity-2 stream: the third push (seq=3) drops seq=1;
-        // the fourth push (seq=4) drops seq=2. Aggregation: each push
-        // call drops at most one event because cap=2 and pushes are
-        // sequential, so two Lagged ranges are queued.
         let s = EventStream::new(2);
         for seq in 1..=4u64 {
             s.push(observed(seq));
         }
-        // Two consecutive single-drop Lagged ranges pending.
         let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         match outcome {
             WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
@@ -772,17 +943,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn report_lagged_advances_cursor_and_surfaces_outcome() {
-        // Round 3 fix #2: `report_lagged` takes an `Option<Sequence>`
-        // anchor. `None` means no envelope has been received yet
-        // and the bus started dispatching at seq=0, so the missed
-        // range is `[0, missed - 1]`. `Some(seq)` means the last
-        // received seq was `seq`, so the missed range is
-        // `[seq + 1, seq + missed]`. The stream does NOT advance
-        // its own counter — the values are bus-anchored.
         let s = EventStream::new(64);
 
-        // Branch 1: anchor = None (no envelope received yet).
-        // Bus origin seq = 0, missed = 3 → missed range is [0, 2].
+        // Anchor = None: bus origin seq = 0, missed = 3 -> [0, 2].
         s.report_lagged(None, 3);
         let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         match outcome {
@@ -792,11 +955,7 @@ mod tests {
             other => panic!("expected Lagged(0,2), got {other:?}"),
         }
 
-        // Branch 2: anchor = Some(seq). The previous (Round 2) unit
-        // test asserted `(from, to) == (1, 3)` for anchor=0,
-        // missed=3, conflating "no envelope yet" with "last
-        // received was seq 0". With Option, `Some(0)` is the real
-        // "last received was seq 0" case, producing [1, 3].
+        // Anchor = Some(0): last received was seq 0; missed = 3 -> [1, 3].
         s.report_lagged(Some(0), 3);
         let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         match outcome {
@@ -806,8 +965,7 @@ mod tests {
             other => panic!("expected Lagged(1,3), got {other:?}"),
         }
 
-        // Branch 3: anchor = Some(seq) with seq > 0.
-        // seq = 10, missed = 4 → missed range is [11, 14].
+        // Anchor = Some(10), missed = 4 -> [11, 14].
         s.report_lagged(Some(10), 4);
         let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         match outcome {
@@ -817,10 +975,7 @@ mod tests {
             other => panic!("expected Lagged(11,14), got {other:?}"),
         }
 
-        // Edge case: missed=0 is a no-op. With an empty queue,
-        // calling `report_lagged(_, 0)` must not enqueue anything,
-        // so a subsequent `wait_for` times out (rather than
-        // returning a phantom Lagged).
+        // missed = 0 is a no-op.
         s.report_lagged(Some(99), 0);
         let outcome = s.wait_for(|_| false, Duration::from_millis(50)).await;
         assert!(
@@ -828,28 +983,24 @@ mod tests {
             "report_lagged with missed=0 must not enqueue; got {outcome:?}",
         );
 
-        // The stream's cursor is still 0: report_lagged does not
-        // advance the stream's own counter. The next pushed event
-        // sets the cursor to its own bus-allocated seq+1 (Round 2
-        // fix #8(a): cursor is seq-of-next-event).
-        assert_eq!(s.cursor(), 0);
+        // report_lagged does not advance the stream's own cursor.
+        assert_eq!(s.checkpoint(), EventCursor::Start);
         s.push(observed(4));
-        assert_eq!(s.cursor(), 5);
-        // cursor=4 returns events at or after seq=4 (the pushed event).
-        match s.events_since(4) {
-            EventsSinceOutcome::Events(events) => {
+        assert_eq!(s.checkpoint(), EventCursor::After(4));
+        match s.events_after(EventCursor::After(3)) {
+            EventsAfterOutcome::Events { events, next } => {
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0].sequence, 4);
+                assert_eq!(next, EventCursor::After(4));
             }
-            other => panic!("expected Events at cursor=4, got {other:?}"),
+            other => panic!("expected Events at After(3), got {other:?}"),
         }
-        // cursor=0 returns all alive events.
-        match s.events_since(0) {
-            EventsSinceOutcome::Events(events) => {
+        match s.events_after(EventCursor::Start) {
+            EventsAfterOutcome::Events { events, .. } => {
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0].sequence, 4);
             }
-            other => panic!("unexpected outcome: {other:?}"),
+            other => panic!("expected Events at Start, got {other:?}"),
         }
     }
 
@@ -867,13 +1018,13 @@ mod tests {
         for seq in 1..=50u64 {
             s.push(observed(seq));
         }
-        match s.events_since(0) {
-            EventsSinceOutcome::Events(events) => {
+        match s.events_after(EventCursor::Start) {
+            EventsAfterOutcome::Events { events, .. } => {
                 assert_eq!(events.len(), 50);
                 assert_eq!(events.first().unwrap().sequence, 1);
                 assert_eq!(events.last().unwrap().sequence, 50);
             }
-            other => panic!("unexpected outcome: {other:?}"),
+            other => panic!("expected Events, got {other:?}"),
         }
     }
 

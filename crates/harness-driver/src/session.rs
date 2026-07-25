@@ -80,6 +80,7 @@ use crate::runtime::StepOutcome;
 use crate::sink::LogDestination;
 use crate::sink::SinkError;
 use crate::sink::SinkErrorSink;
+use crate::stream::EventCursor;
 use crate::stream::EventStream;
 use crate::stream::WaitOutcome;
 
@@ -569,25 +570,27 @@ impl DriverSessionBuilder {
 /// [`TuiSession::diagnose`] to populate the report's `event_summary`.
 fn collect_event_summary(stream: &EventStream, agent: AgentId) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cursor = stream.oldest_alive();
+    let mut cursor = EventCursor::Start;
     loop {
-        let events = match stream.events_since(cursor) {
-            crate::stream::EventsSinceOutcome::Events(events) => events,
-            crate::stream::EventsSinceOutcome::CursorExpired { .. } => break,
-        };
-        if events.is_empty() {
-            break;
-        }
-        let mut next_cursor = cursor;
-        for ev in &events {
-            if ev.event.agent() == agent {
-                if let Some(kind) = crate::stream::event_kind_name_public(ev.event.as_ref()) {
-                    out.push(kind);
+        match stream.events_after(cursor) {
+            crate::stream::EventsAfterOutcome::Events { events, next } => {
+                if events.is_empty() {
+                    break;
                 }
+                for ev in &events {
+                    if ev.event.agent() == agent {
+                        if let Some(kind) = crate::stream::event_kind_name_public(ev.event.as_ref())
+                        {
+                            out.push(kind);
+                        }
+                    }
+                }
+                cursor = next;
             }
-            next_cursor = ev.sequence + 1;
+            crate::stream::EventsAfterOutcome::CursorExpired { .. } => {
+                cursor = stream.retained_start();
+            }
         }
-        cursor = next_cursor;
     }
     out
 }
@@ -602,39 +605,37 @@ fn reconstruct_join(
     agent: AgentId,
 ) -> Result<Arc<harness_core::Message>, harness_core::Error> {
     use harness_core::AgentFinished;
-    let mut cursor = stream.oldest_alive();
+    let mut cursor = EventCursor::Start;
     loop {
-        let events = match stream.events_since(cursor) {
-            crate::stream::EventsSinceOutcome::Events(events) => events,
-            crate::stream::EventsSinceOutcome::CursorExpired { .. } => break,
-        };
-        if events.is_empty() {
-            break;
-        }
-        let mut last_finished_err: Option<String> = None;
-        let mut saw_finished = false;
-        let mut next_cursor = cursor;
-        for ev in &events {
-            if ev.event.agent() != agent {
-                next_cursor = ev.sequence + 1;
-                continue;
+        match stream.events_after(cursor) {
+            crate::stream::EventsAfterOutcome::Events { events, next } => {
+                if events.is_empty() {
+                    break;
+                }
+                let mut last_finished_err: Option<String> = None;
+                let mut saw_finished = false;
+                for ev in &events {
+                    if ev.event.agent() != agent {
+                        continue;
+                    }
+                    if let Some(finished) =
+                        ev.event.as_ref().as_any().downcast_ref::<AgentFinished>()
+                    {
+                        saw_finished = true;
+                        last_finished_err = finished.error.clone();
+                    }
+                }
+                if saw_finished {
+                    return match last_finished_err {
+                        Some(err) => Err(harness_core::Error::Provider(err)),
+                        None => Ok(Arc::new(harness_core::Message::assistant(""))),
+                    };
+                }
+                cursor = next;
             }
-            if let Some(finished) = ev.event.as_ref().as_any().downcast_ref::<AgentFinished>() {
-                saw_finished = true;
-                last_finished_err = finished.error.clone();
+            crate::stream::EventsAfterOutcome::CursorExpired { .. } => {
+                cursor = stream.retained_start();
             }
-            next_cursor = ev.sequence + 1;
-        }
-        cursor = next_cursor;
-        if saw_finished {
-            return match last_finished_err {
-                Some(err) => Err(harness_core::Error::Provider(err)),
-                None => Ok(Arc::new(harness_core::Message::assistant(""))),
-            };
-        }
-        if next_cursor == cursor {
-            // No progress — avoid an infinite loop.
-            break;
         }
     }
     Err(harness_core::Error::Join("not finished".into()))
@@ -661,13 +662,13 @@ fn spawn_consumer(
     cancel_notify: Arc<tokio::sync::Notify>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        // Anchor for `report_lagged`. `None` until the first
-        // envelope is successfully received so a lag observed before
-        // the first envelope is reported with range starting at the
-        // first successfully received seq (the next envelope's seq)
-        // rather than at 1. See Round 2 fix #8(b): initializing the
-        // anchor to 0 would shift the lag range by 1 for any lag
-        // that occurs before the first event lands.
+        // Anchor for `report_lagged`. `None` until the first envelope is
+        // successfully received so a lag observed before the first
+        // envelope is reported with range starting at the first
+        // successfully received seq (the next envelope's seq) rather
+        // than at 1. Initialising the anchor to 0 would shift the lag
+        // range by 1 for any lag that occurs before the first event
+        // lands.
         let mut last_seq: Option<harness_core::Sequence> = None;
         loop {
             // Round 2 fix #4: check the session-local cancel flag
@@ -715,14 +716,14 @@ fn spawn_consumer(
                         last_seq = Some(seq);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                        // Round 3 fix #2: `last_seq` is `Option<Sequence>` so we
-                        // pass it through to `report_lagged` unchanged. The
-                        // `None` branch in `report_lagged` reports the
-                        // bus-origin range `[0, missed - 1]`; the `Some(seq)`
-                        // branch reports `[seq + 1, seq + missed]`. The
-                        // previous `unwrap_or(0)` conflated "no envelope yet"
-                        // with "last received was seq 0" and produced an
-                        // off-by-one range in the initial-receiver case.
+                        // `last_seq` is `Option<Sequence>` so the
+                        // bus-anchor reaches `report_lagged` unchanged.
+                        // `None` reports the bus-origin range `[0,
+                        // missed - 1]`; `Some(seq)` reports `[seq + 1,
+                        // seq + missed]`. Conflating "no envelope yet"
+                        // with "last received was seq 0" would produce
+                        // an off-by-one lag range in the
+                        // initial-receiver case.
                         stream.report_lagged(last_seq, missed);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -1030,13 +1031,10 @@ impl AttachedSession {
     /// Assert that no error-tagged event was observed since
     /// `checkpoint`. Same fail-closed semantics as
     /// [`HarnessSession::assert_no_errors_since`].
-    pub async fn assert_no_errors_since(
-        &self,
-        checkpoint: harness_core::Sequence,
-    ) -> Result<(), DriverError> {
-        let events = match self.stream.events_since(checkpoint) {
-            crate::stream::EventsSinceOutcome::Events(events) => events,
-            crate::stream::EventsSinceOutcome::CursorExpired { oldest_alive } => {
+    pub async fn assert_no_errors_since(&self, checkpoint: EventCursor) -> Result<(), DriverError> {
+        let events = match self.stream.events_after(checkpoint) {
+            crate::stream::EventsAfterOutcome::Events { events, .. } => events,
+            crate::stream::EventsAfterOutcome::CursorExpired { oldest_alive } => {
                 return Err(DriverError::IncompleteHistory {
                     reason: IncompleteHistoryReason::CursorExpired {
                         oldest_alive,
@@ -1045,23 +1043,6 @@ impl AttachedSession {
                 });
             }
         };
-        // Round 3 fix #1: see HarnessSession::assert_no_errors_since
-        // for the rationale. `events_since(0)` is the lenient
-        // "from beginning of alive events" sentinel; for the
-        // attached-session path the strict semantic demands
-        // CursorExpired when bounded retention has dropped
-        // everything at and after seq=0.
-        if checkpoint == 0 {
-            let oldest_alive = self.stream.oldest_alive();
-            if oldest_alive > 0 {
-                return Err(DriverError::IncompleteHistory {
-                    reason: IncompleteHistoryReason::CursorExpired {
-                        oldest_alive,
-                        requested: checkpoint,
-                    },
-                });
-            }
-        }
         let mut observed = Vec::new();
         for oe in events {
             if is_error_event(&oe) {
@@ -1169,9 +1150,10 @@ impl BuiltSession {
     ///
     /// **Sync**, **borrows `&self`**. Returns `&EventStream` — the
     /// same stream the [`HarnessSession`] and [`TuiSession`] views
-    /// expose. Callers reach [`crate::stream::EventStream::events_since`],
-    /// the deadline-aware waits, and the cursor diagnostics through
-    /// this accessor without consuming the session.
+    /// expose. Callers reach [`crate::stream::EventStream::events_after`],
+    /// [`crate::stream::EventStream::checkpoint`], the deadline-aware
+    /// waits, and the cursor diagnostics through this accessor without
+    /// consuming the session.
     ///
     /// The stream's event sequence is harness-global: every event
     /// for any agent lands in one ordered stream keyed by the
@@ -1470,7 +1452,7 @@ impl BuiltSession {
     /// Convenience: assert that no error-tagged event was observed on
     /// the session's stream between `checkpoint` and the current cursor.
     ///
-    /// Walks the stream's [`crate::stream::EventStream::events_since`]
+    /// Walks the stream's [`crate::stream::EventStream::events_after`]
     /// slice and classifies each event narrowly:
     ///
     /// - [`harness_core::AgentFinished`] events with `error: Some(_)`,
@@ -1498,10 +1480,7 @@ impl BuiltSession {
     /// after the checkpoint are returned in arrival order, with
     /// each event's own sequence number visible for cross-reference
     /// with [`Self::stream`].
-    pub async fn assert_no_errors_since(
-        &self,
-        checkpoint: harness_core::Sequence,
-    ) -> Result<(), DriverError> {
+    pub async fn assert_no_errors_since(&self, checkpoint: EventCursor) -> Result<(), DriverError> {
         match self {
             Self::HarnessOnly(s) => s.assert_no_errors_since(checkpoint).await,
             Self::WithTui(s) => s.assert_no_errors_since(checkpoint).await,
@@ -1806,7 +1785,7 @@ impl HarnessSession {
     /// Assert that no error-tagged event was observed on the
     /// session's stream since `checkpoint`.
     ///
-    /// Reads [`crate::stream::EventStream::events_since`] and
+    /// Reads [`crate::stream::EventStream::events_after`] and
     /// classifies each event narrowly:
     ///
     /// - [`harness_core::AgentFinished`] events whose `error` field is `Some(_)` count as an error
@@ -1816,12 +1795,11 @@ impl HarnessSession {
     ///
     /// Every other event kind is **not** classified as an error
     /// event by this helper. The events are walked in the order
-    /// [`crate::stream::EventStream::events_since`] returns them.
+    /// [`crate::stream::EventStream::events_after`] returns them.
     ///
-    /// **Fail-closed on incomplete history.** Round 2 fix #7: a
-    /// stale cursor (one that references events that have been
-    /// dropped from bounded retention) returns
-    /// [`DriverError::IncompleteHistory`] with
+    /// **Fail-closed on incomplete history.** A stale cursor (one
+    /// that references events that have been dropped from bounded
+    /// retention) returns [`DriverError::IncompleteHistory`] with
     /// [`IncompleteHistoryReason::CursorExpired`] instead of `Ok(())`,
     /// because the requested range is not entirely alive and the
     /// helper cannot certify "no errors". Pending broadcast lag
@@ -1837,18 +1815,10 @@ impl HarnessSession {
     /// after the checkpoint are returned in arrival order, with
     /// each event's own sequence number visible for cross-reference
     /// with [`Self::stream`].
-    pub async fn assert_no_errors_since(
-        &self,
-        checkpoint: harness_core::Sequence,
-    ) -> Result<(), DriverError> {
-        // Round 2 fix #7: a stale cursor is NOT a non-failure.
-        // Returning Ok(()) on CursorExpired was the fail-open defect;
-        // the helper now propagates IncompleteHistory so callers
-        // cannot accidentally certify "no errors" over a gapped
-        // range.
-        let events = match self.stream.events_since(checkpoint) {
-            crate::stream::EventsSinceOutcome::Events(events) => events,
-            crate::stream::EventsSinceOutcome::CursorExpired { oldest_alive } => {
+    pub async fn assert_no_errors_since(&self, checkpoint: EventCursor) -> Result<(), DriverError> {
+        let events = match self.stream.events_after(checkpoint) {
+            crate::stream::EventsAfterOutcome::Events { events, .. } => events,
+            crate::stream::EventsAfterOutcome::CursorExpired { oldest_alive } => {
                 return Err(DriverError::IncompleteHistory {
                     reason: IncompleteHistoryReason::CursorExpired {
                         oldest_alive,
@@ -1857,35 +1827,6 @@ impl HarnessSession {
                 });
             }
         };
-        // Round 3 fix #1: `events_since(0)` uses the lenient
-        // "from beginning of alive events" sentinel (cursor=0 is
-        // a special-cased "give me everything alive"). With
-        // bounded retention, an `assert_no_errors_since(0)` caller
-        // expects the strict semantic: "the entire history since
-        // seq=0 is alive." When bounded retention has dropped
-        // every event at and after seq=0 (oldest_alive > 0), the
-        // strict semantic demands `CursorExpired` even though
-        // `events_since(0)` returned `Events`. Without this special
-        // case the CursorExpired path is unreachable at
-        // checkpoint=0 and the helper fail-closes only on the
-        // Lagged branch.
-        if checkpoint == 0 {
-            let oldest_alive = self.stream.oldest_alive();
-            if oldest_alive > 0 {
-                return Err(DriverError::IncompleteHistory {
-                    reason: IncompleteHistoryReason::CursorExpired {
-                        oldest_alive,
-                        requested: checkpoint,
-                    },
-                });
-            }
-        }
-        // Drain any pending Lagged outcomes that overlap the
-        // requested range. A lag whose range `[from, to]` is entirely
-        // before `checkpoint` does not affect the range the caller
-        // is asking about; a lag that overlaps or sits after
-        // `checkpoint` produces an IncompleteHistory error because
-        // the gapped events may have been error-tagged.
         let mut observed = Vec::new();
         for oe in events {
             if is_error_event(&oe) {
@@ -2258,16 +2199,13 @@ impl TuiSession {
     /// **Fail-closed on incomplete history.** See
     /// [`HarnessSession::assert_no_errors_since`] for the full
     /// contract; the TUI view shares the same `IncompleteHistory`
-    /// error path under Round 2 fix #7.
+    /// error path.
     ///
     /// **Async**, **borrows `&self`**.
-    pub async fn assert_no_errors_since(
-        &self,
-        checkpoint: harness_core::Sequence,
-    ) -> Result<(), DriverError> {
-        let events = match self.stream.events_since(checkpoint) {
-            crate::stream::EventsSinceOutcome::Events(events) => events,
-            crate::stream::EventsSinceOutcome::CursorExpired { oldest_alive } => {
+    pub async fn assert_no_errors_since(&self, checkpoint: EventCursor) -> Result<(), DriverError> {
+        let events = match self.stream.events_after(checkpoint) {
+            crate::stream::EventsAfterOutcome::Events { events, .. } => events,
+            crate::stream::EventsAfterOutcome::CursorExpired { oldest_alive } => {
                 return Err(DriverError::IncompleteHistory {
                     reason: IncompleteHistoryReason::CursorExpired {
                         oldest_alive,
@@ -2276,21 +2214,6 @@ impl TuiSession {
                 });
             }
         };
-        // Round 3 fix #1: see HarnessSession::assert_no_errors_since
-        // for the rationale. The TUI view must match the
-        // harness-only view's fail-closed behavior so callers can
-        // use either projection interchangeably.
-        if checkpoint == 0 {
-            let oldest_alive = self.stream.oldest_alive();
-            if oldest_alive > 0 {
-                return Err(DriverError::IncompleteHistory {
-                    reason: IncompleteHistoryReason::CursorExpired {
-                        oldest_alive,
-                        requested: checkpoint,
-                    },
-                });
-            }
-        }
         let mut observed = Vec::new();
         for oe in events {
             if is_error_event(&oe) {
@@ -2383,15 +2306,12 @@ impl TuiSession {
                     tui.tui_rx_last_seq = Some(seq);
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(missed)) => {
-                    // Round 3 fix #2: `tui_rx_last_seq` is
-                    // `Option<Sequence>` so we can distinguish
-                    // "no envelope yet" from "last received was
-                    // seq 0". The `None` branch reports the
-                    // bus-origin range `[0, missed - 1]`; the
+                    // `tui_rx_last_seq` is `Option<Sequence>` so we
+                    // distinguish "no envelope yet" from "last
+                    // received was seq 0". The `None` branch reports
+                    // the bus-origin range `[0, missed - 1]`; the
                     // `Some(seq)` branch reports `[seq + 1,
-                    // seq + missed]`. The previous `unwrap_or(0)`
-                    // conflated those cases and was off by one
-                    // in the initial-receiver case.
+                    // seq + missed]`.
                     let (from, to) = match tui.tui_rx_last_seq {
                         Some(anchor) => (anchor.saturating_add(1), anchor.saturating_add(missed)),
                         None => (0, missed.saturating_sub(1)),

@@ -119,25 +119,26 @@ async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
     for kind in
         ["agent_spawned", "turn_started", "message_appended", "turn_completed", "agent_finished"]
     {
-        let observed = session.stream().events_since(0);
+        let observed = session.stream().events_after(harness_driver::EventCursor::Start);
         let found = match observed {
-            harness_driver::EventsSinceOutcome::Events(events) => {
+            harness_driver::EventsAfterOutcome::Events { events, .. } => {
                 events.iter().any(|ev| common::event_kind(&*ev.event) == kind)
             }
-            harness_driver::EventsSinceOutcome::CursorExpired { .. } => false,
+            harness_driver::EventsAfterOutcome::CursorExpired { .. } => false,
         };
         assert!(found, "expected event kind {kind} in stream, not found");
     }
 
     // Verify the user / assistant message texts landed via the
-    // stream. The events_since(0) read here is the **only** peek at
-    // the stream -- no second peek, no hidden cursor state.
-    let observed_events: Vec<Arc<dyn Event>> = match session.stream().events_since(0) {
-        harness_driver::EventsSinceOutcome::Events(events) => {
-            events.into_iter().map(|oe| oe.event).collect()
-        }
-        other => panic!("unexpected stream outcome: {other:?}"),
-    };
+    // stream. The events_after(Start) read here is the **only** peek
+    // at the stream -- no second peek, no hidden cursor state.
+    let observed_events: Vec<Arc<dyn Event>> =
+        match session.stream().events_after(harness_driver::EventCursor::Start) {
+            harness_driver::EventsAfterOutcome::Events { events, .. } => {
+                events.into_iter().map(|oe| oe.event).collect()
+            }
+            other => panic!("unexpected stream outcome: {other:?}"),
+        };
 
     let user_msg = observed_events
         .iter()
@@ -236,13 +237,13 @@ async fn harness_only_awaited_send_to_live_agent_yields_accepted_message_appende
 
     // Exactly one user 'ping' MessageAppended must exist (the awaited
     // send delivers exactly once; no fire-and-forget duplication).
-    let observed_events: Vec<Arc<dyn harness_core::Event>> = match session.stream().events_since(0)
-    {
-        harness_driver::EventsSinceOutcome::Events(events) => {
-            events.into_iter().map(|oe| oe.event).collect()
-        }
-        other => panic!("unexpected stream outcome: {other:?}"),
-    };
+    let observed_events: Vec<Arc<dyn harness_core::Event>> =
+        match session.stream().events_after(harness_driver::EventCursor::Start) {
+            harness_driver::EventsAfterOutcome::Events { events, .. } => {
+                events.into_iter().map(|oe| oe.event).collect()
+            }
+            other => panic!("unexpected stream outcome: {other:?}"),
+        };
     let user_ping_count = observed_events
         .iter()
         .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
@@ -278,7 +279,7 @@ async fn harness_only_send_to_unknown_agent_yields_unknown_agent_immediately() {
     let bogus_id = harness_core::AgentId::alloc();
     assert!(harness_arc.agent(bogus_id).is_none(), "precondition: bogus_id is not live");
 
-    let cursor_before = session.stream().cursor();
+    let cursor_before = session.stream().checkpoint();
     let outcome = session
         .send(bogus_id, vec![Box::new(Text { text: "no-one".into() }) as Box<dyn Block>])
         .await
@@ -294,12 +295,12 @@ async fn harness_only_send_to_unknown_agent_yields_unknown_agent_immediately() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // No new MessageAppended events should have landed.
-    let observed = session.stream().events_since(cursor_before);
+    let observed = session.stream().events_after(cursor_before);
     let new_message_appended = match observed {
-        harness_driver::EventsSinceOutcome::Events(events) => {
+        harness_driver::EventsAfterOutcome::Events { events, .. } => {
             events.iter().filter(|ev| common::event_kind(&*ev.event) == "message_appended").count()
         }
-        harness_driver::EventsSinceOutcome::CursorExpired { .. } => {
+        harness_driver::EventsAfterOutcome::CursorExpired { .. } => {
             // Cursor expired means the bounded deque rolled over; for
             // this test it shouldn't happen because we send zero
             // events. If it does, the test setup is wrong.

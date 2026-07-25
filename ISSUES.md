@@ -1,489 +1,345 @@
-# ISSUES — Known issues in the harness driver and core
+# Issues
 
-Active tracker for the `ui` branch. Updated as issues are opened,
-investigated, and resolved.
+Active cleanup tracker for the `ui` branch. These issues came from the
+thermonuclear review of `main...HEAD` and are reviewed one at a time before
+implementation.
 
 ## Status legend
 
-- **open** — known, unaddressed
-- **in-progress** — actively being worked on
-- **deferred** — acknowledged but explicitly out of scope for the
-  current focus
-- **resolved** — fixed in a specific commit (cross-reference)
+- **proposed** — awaiting a decision
+- **approved** — accepted for implementation
+- **in progress** — being implemented
+- **resolved** — implemented and validated
+- **rejected** — intentionally not being implemented
+- **deferred** — accepted, but postponed
 
-## Active issues
+## Review order
 
-### Product bugs
+1. ISS-016 — Make the `EventStream` cursor contract coherent
+2. ISS-017 — Correct and consolidate send semantics
+3. ISS-018 — Remove implementation-history language from production docs
+4. ISS-019 — Encapsulate the embedded TUI runtime boundary
+5. ISS-020 — Decide whether TUI plugins receive observed-event metadata
+6. ISS-021 — Remove the test-only downcast requirement from `Panel`
+7. ISS-022 — Remove or connect observer lag bookkeeping
+8. ISS-023 — Define focused-panel quit-key behavior
+9. ISS-024 — Remove confirmed dead bindings
 
-#### ISS-001 — `CancelReason::OwnerDropped` is never emitted
+---
+
+## ISS-016 — Make the `EventStream` cursor contract coherent
+
 **Status:** resolved
 **Severity:** high
-**Affects:** customer-lens cancellation semantics
-**Resolved in:** see ISS-012 for the resolution commit.
+**Affects:** `crates/harness-driver/src/stream.rs`
 
-The runtime now propagates the `OwnerDropped` variant through
-`CancelToken` (see ISS-012). The pinning test
-`multi_agent_orchestrator.rs::owner_drop_emits_specific_owner_dropped_reason`
-is un-`#[ignore]`d and passes.
+### Problem
 
-**Historical context (pre-fix):** the runtime constructed
-`Error::Cancelled(CancelReason::UserRequested)` at every
-cancellation site (`crates/harness-core/src/session.rs:163, 229,
-306`) regardless of the cancellation source. The `OwnerDropped`
-variant was defined but never emitted. Callers reading
-`AgentFinished.error` could not tell user-initiated cancellation
-from owner-dropped cancellation.
+The public documentation describes `cursor()` as the last observed sequence
+and `events_since(cursor)` as an exclusive read. The implementation instead
+returns the next sequence from `cursor()` and performs an inclusive
+`sequence >= cursor` read. The `events_since` documentation contains both the
+exclusive and inclusive contracts.
 
----
+The raw `Sequence` API has already caused a real off-by-one misuse in
+`tests/scenarios.rs`, which adds one to a cursor that is already the next
+sequence. Sequence `0` is also both a valid first event and the empty/from-start
+sentinel, forcing duplicated fail-closed special cases in session APIs.
 
-#### ISS-002 — `Delta::Reasoning` deltas are silently dropped by the consumer
-**Status:** resolved
-**Severity:** medium
-**Resolved in:** `d05a579` — `fix(core): emit ReasoningDelta live event; consumer accumulates reasoning into final content`
+### Proposed resolution
 
-The provider stream consumer at `run_provider_stream` now
-processes `Delta::Reasoning` events: it fires a new
-`ReasoningDelta { agent, text }` event on the harness bus per
-delta AND accumulates the text into a local buffer. On `Done`,
-the consumer injects a `Block::Reasoning` into the final
-`Content` if (and only if) `Done.content` doesn't already have
-one (dedup against the OpenAI workaround at
-`provider-openai/src/streaming.rs:200-211`).
+Separate event identity from read position with an opaque cursor:
 
-Side effect: `ConversationPanel` now has a parallel
-`in_flight_reasoning` field and handles `ReasoningDelta` events
-the same way it handles `TextDelta` — reasoning is rendered
-distinctly (`reasoning: ...` line) and updates live as it
-streams.
+- represent a cursor as `Start` or `After(Sequence)` without exposing raw
+  cursor arithmetic;
+- expose `checkpoint()` to capture the position after all currently observed
+  events;
+- expose an exclusive `events_after(cursor)` read;
+- return the advanced cursor with each read batch so callers never add to a
+  sequence themselves;
+- track whether retention actually dropped events so `Start` is not confused
+  with the valid event sequence `0` or with a stream whose first observed
+  global sequence is greater than `0`;
+- keep raw `Sequence` on `ObservedEvent` for diagnostics, journals, and
+  cross-component correlation;
+- provide a separately named retained-history diagnostic if callers need a
+  best-effort snapshot after expiration.
 
-Validation:
-- 7 passed / 0 ignored in `multi_agent_orchestrator` (the
-  existing 6 plus the new
-  `scripted_provider_reasoning_deltas_drive_live_event_and_final_block`
-  test which subscribes to the bus and asserts both the live
-  event and the consumer-accumulated `Block::Reasoning`).
-- OpenAI's 42 `assemble` tests pass without modification
-  (SC-3 — dedup preserves byte-for-byte equivalence).
-- 3 new tests in `ConversationPanel` covering in-flight
-  accumulation, `TurnCompleted` flush, and cross-agent
-  isolation.
+Do not bind cursors to one `EventStream`: harness sequences are global and a
+cross-stream checkpoint can be meaningful. Expiration should be determined by
+observed retention loss, not cursor provenance.
 
----
+### Acceptance criteria
 
-#### ISS-003 — Drop-and-subscribe race: `AgentFinished` can be lost
-**Status:** resolved
-**Severity:** medium
-**Resolved in:** `433971b` — `fix(core): drain dispatch on shutdown; AgentFinished is no longer dropped on drop`
+- Public docs contain one exclusive, last-seen cursor model.
+- Callers cannot perform cursor arithmetic through the normal API.
+- Tests pin empty checkpoints, a real sequence `0`, streams whose first event
+  starts above `0`, incremental reads, exact retention boundaries, expired
+  `Start`, and returned batch cursors.
+- Existing fail-closed APIs use the cursor outcome instead of special-casing
+  raw sequence `0`.
+- `mise check` and `mise test` pass.
 
-The dispatch task at `crates/harness-core/src/event_bus.rs:188-228`
-now drains pending events from the events mpsc with a 20 ms
-timeout when the shutdown token fires, then breaks. The drain
-processes any in-flight `AgentFinished` (and any other event
-queued before the channel closed) before exiting. The 20 ms
-bound keeps the `shutdown_observers_terminates_within_deadline`
-test's 50 ms dispatch half-budget intact.
+### Resolution
 
-The pre-existing flake flagged in ISS-013 is resolved as a
-side effect — that flake was the same race.
-
-Follow-up: a multi-agent generalization test (see ISS-014) is
-not yet covered by the single-agent regression test added in
-`433971b`.
-
----
-
-#### ISS-004 — Driver-side session types don't carry cancellation source
-**Status:** resolved
-**Severity:** medium
-**Affects:** `TuiSession::request_cancel`, future driver cancellation APIs
-**Resolved in:** see ISS-012 for the resolution commit.
-
-The driver's `request_cancel` now calls `agent.cancel_with(CancelReason::UserRequested)`
-on the typed `AgentRef::cancel_with`, so the per-agent
-`CancelToken` carries the reason. The same `OwnerDropped` reason
-flows through for `Harness::Drop` triggers, satisfying the
-customer-lens distinction ISS-001 was missing.
-
----
-
-### Test / QA gaps
-
-#### ISS-005 — Multi-agent router→worker delegation is untested
-**Status:** resolved
-**Severity:** medium
-**Resolved in:** `6ee6a1c` — `test(driver): end-to-end multi-agent router delegates to worker`
-
-Added `crates/harness-driver/tests/multi_agent_orchestrator.rs::
-multi_agent_router_delegates_to_worker`. The test:
-
-- Builds a scripted worker provider that returns a known string
-  (`"worker-done-42"`).
-- Wraps the worker as `task_tool(worker_agent)`.
-- Builds a scripted router provider that yields a `task` tool call
-  (forcing the router's policy through the tool-call path)
-  followed by a plain text reply that includes the worker's
-  response.
-- Spawns the router via `Harness::spawn`.
-- Asserts the router's final answer contains the worker's
-  response string.
-- Asserts the bus lifecycle event ordering matches the
-  task-tool's await semantics: `AgentSpawned(router)` →
-  `AgentSpawned(worker)` → `MessageAppended(worker)` →
-  `AgentFinished(worker)` → `MessageAppended(router)` →
-  `AgentFinished(router)`.
+Implemented `EventCursor::{Start, After}`, `EventStream::checkpoint()`, and
+exclusive `events_after(cursor)` reads that return the advanced cursor. Added
+`retained_start()` as the explicitly best-effort recovery path after expiration.
+Session APIs and all driver callers now use typed checkpoints without normal
+cursor arithmetic. Retention tracks actual dropped history separately from the
+oldest global sequence.
 
 Validation:
-- `cargo test -p harness-driver --test multi_agent_orchestrator`:
-  9 passed, 0 ignored.
-- 5/5 deterministic runs of the new test alone.
-- 5/5 deterministic runs of the full `multi_agent_orchestrator`
-  suite.
-- `tools` package tests continue to pass.
+
+- `cargo test -p harness-driver`: 112 passed, 2 ignored.
+- Formerly timing-sensitive cursor-expiration regression: 5/5 focused runs.
+- `mise check`: passed.
+- `mise test`: passed.
 
 ---
 
-#### ISS-014 — Multi-agent drain test for the dispatch-task shutdown
-**Status:** resolved
-**Severity:** low (test coverage; the single-agent path is verified)
-**Resolved in:** `7e781c1` (round-1 pressure-test fix on top of
-`fc7a568`) — pins the N>1 dispatch-drain contract.
+## ISS-017 — Correct and consolidate send semantics
 
-Added `crates/harness-driver/tests/multi_agent_orchestrator.rs::
-multi_agent_drop_observers_all_finished_events` ("Test 6").
-The test:
+**Status:** proposed
+**Severity:** high
+**Affects:** `crates/frontend-tui/src/bridge.rs`,
+`crates/harness-driver/src/session.rs`
 
-- Spawns N=8 agents concurrently with a single shared
-  `GatedScriptedProvider` whose `gate: Arc<Notify>` is cloned
-  into each agent.
-- Subscribes to the bus BEFORE any agent is spawned.
-- Waits for all N agents to be live (each emits a
-  `MessageAppended` envelope).
-- Drops the harness (owning clone), then calls
-  `gate.notify_waiters()` to release all N join tasks in
-  parallel.
-- Collects `AgentFinished` envelopes through the bounded-receive
-  loop (each `rx.recv()` wrapped in
-  `tokio::time::timeout_at(deadline, rx.recv())`), then asserts
-  the observed set of `AgentId` equals the spawned set —
-  diagnostic distinguishes missing vs spurious IDs.
+### Problem
 
-Validation:
-- 5/5 deterministic runs of the new test alone.
-- 10/10 across 15 consecutive runs of the full
-  `multi_agent_orchestrator` binary (the 15-run stress check
-  occasionally surfaced the pre-existing
-  `request_cancel_propagates_user_requested_reason` and
-  `bus_subscriber_observes_agent_finished_after_drop` flakes
-  in OTHER tests — ISS-015 — not introduced by this commit).
-- 104/2 in `cargo test -p harness-driver` (no regression).
-- `mise check` exits 0.
-- Public API surface unchanged.
-- Doc-comment numbering Test 1-9 sequential, no duplicates
-  (fixes pre-existing inconsistency from
-  `handoff/iss-003-review.md` finding 2.1).
+`HarnessBridge::send` enqueues a fire-and-forget command, but its documentation
+describes awaited mailbox delivery. `HarnessBridge::send_awaited` bypasses the
+queue and performs awaited delivery directly. `TuiSession::send` contains
+stale, duplicated documentation for both the former synchronous bridge
+contract and the current awaited implementation.
 
-Pairs with the existing single-agent regression test from
-`433971b` (the ISS-003 fix) to pin both the N=1 and N>1
-dispatch-drain contracts.
+Plugin authors therefore see two send paths with different guarantees and
+misleading names.
+
+### Proposed resolution
+
+Choose one canonical delivery contract. Prefer awaited mailbox delivery. If a
+fire-and-forget operation remains necessary, expose the distinction directly
+with semantic names such as `deliver` and `enqueue`, then document their
+failure and backpressure behavior. Remove stale `Bridged` and synchronous-path
+language from `TuiSession::send`.
+
+### Acceptance criteria
+
+- Every public send operation has one accurate delivery guarantee.
+- Names distinguish delivery from enqueueing without relying on `_awaited`.
+- TUI and harness-only session behavior is intentionally aligned or explicitly
+  documented as different.
+- Tests cover success, unknown agent, closed mailbox, and enqueue failure.
 
 ---
 
+## ISS-018 — Remove implementation-history language from production docs
 
+**Status:** proposed
+**Severity:** medium
+**Affects:** production source documentation across `harness-core`,
+`harness-driver`, and `frontend-tui`
 
-The fix in `433971b` adds a single-agent regression test
-(`bus_subscriber_observes_agent_finished_after_drop` in
-`multi_agent_orchestrator.rs`) that pins the race fix in the
-N=1 case. The thermonuclear review of that commit
-(`handoff/iss-003-review.md`, finding 2.2) flagged that with
-N agents and N concurrent `AgentFinished` enqueues,
-`RuntimeShared` drops while N senders remain alive in join
-tasks. The drain must wait for all N to flush. With a hostile
-scheduler or slow I/O in `process()` (e.g., journal append),
-this could exceed the 20 ms `DRAIN_TIMEOUT`.
+### Problem
 
-**Why this isn't fixed in the ISS-003 commit:** the single-agent
-case is well under the 20 ms bound; the multi-agent
-generalization is a separate test and a separate investigation
-of how drain time scales with N. Worth a follow-up.
+Production comments and docs contain `Round N`, `Phase N`, previous-design,
+review-fix, and future-plan language. Some of that history already contradicts
+the current implementation, particularly around TUI delivery.
 
-**Reproduction (planned):**
-```rust
-// Pseudo-code; not yet implemented.
-let harness = Harness::builder().try_build()?;
-for _ in 0..16 {
-    let handle = harness.spawn(/* scripted agent */).execute().await?;
-    spawned.push(handle.id);
-}
-let mut rx = harness.subscribe();
-drop(harness);
-// Assert all N AgentFinished envelopes arrive within dispatch budget.
-```
+### Proposed resolution
 
-**Repro signature:** N concurrent agents, single `drop(harness)`,
-all N `AgentFinished` events must reach subscribers within the
-`DRAIN_TIMEOUT` bound.
+Rewrite production comments around the present contract only: guarantees,
+enforcement, failure behavior, and current constraints. Remove review-round,
+phase, deleted-variant, and future-plan narratives. Keep phase labels only
+where they organize the local steps of a test and improve readability.
 
-**Workaround (if it becomes a real prod issue):** raise
-`DRAIN_TIMEOUT` to a larger constant, or make it a `Duration`
-parameter of `HarnessBuilder`. For now, the single-agent case is
-fast enough that the test doesn't flake.
+### Acceptance criteria
+
+- Production docs do not refer to review rounds or implementation phases.
+- Comments do not describe deleted behavior or planned future behavior.
+- Links and API claims resolve to current code.
+- Test-only phase labels are retained only when locally useful.
 
 ---
-**Status:** resolved
+
+## ISS-019 — Encapsulate the embedded TUI runtime boundary
+
+**Status:** proposed
+**Severity:** high
+**Affects:** `crates/frontend-tui/src/runtime.rs`,
+`crates/harness-driver/src/session.rs`
+
+### Problem
+
+The harness driver reconstructs the TUI event and render loop through public
+low-level methods including `inject_harness`, `step_one`, `commit_commands`,
+`dirty`, `panels_mut`, and `clear_dirty`. It also computes layout and iterates
+runtime-owned panel storage. This exposes TUI internals and couples the driver
+to rendering order, storage, dirty-state, and command-flush details.
+
+### Proposed resolution
+
+Define one backend-generic embedded-host boundary that owns event processing,
+command application, layout, drawing, and dirty-state transitions inside
+`frontend-tui`. The driver should provide events and a terminal backend rather
+than manipulate panel storage or reproduce `Tui::run`.
+
+### Acceptance criteria
+
+- The driver does not access mutable panel storage.
+- Live and embedded hosts share one stepping/rendering implementation.
+- Command application and dirty clearing are runtime-owned invariants.
+- The public embedded API is minimal and named around host operations rather
+  than internal state transitions.
+
+---
+
+## ISS-020 — Decide whether TUI plugins receive observed-event metadata
+
+**Status:** proposed
+**Severity:** medium
+**Affects:** `crates/frontend-tui/src/event.rs`,
+`crates/frontend-tui/src/runtime.rs`, `crates/harness-driver/src/session.rs`
+
+### Problem
+
+The harness produces `ObservedEvent` envelopes with sequence numbers, but the
+TUI strips the envelope and sends plugins only `Arc<dyn HarnessEvent>`. The
+driver keeps a second harness subscriber to retain sequence and lag
+information. Plugins cannot establish cursors, detect gaps, or correlate UI
+state with journal positions.
+
+### Proposed resolution
+
+Make an explicit architecture decision. If sequence and lag are part of the
+plugin contract, preserve the observed-event envelope through `Event::Harness`.
+If they are host-only concerns, keep them outside plugin dispatch and document
+that boundary while removing accidental duplicate responsibilities from the
+driver/TUI integration.
+
+### Acceptance criteria
+
+- The ownership of sequence and lag handling is explicit.
+- The driver does not maintain a second event path solely because metadata was
+  discarded unintentionally.
+- Plugin-facing docs state whether delivery can contain gaps and how a plugin
+  can respond.
+
+---
+
+## ISS-021 — Remove the test-only downcast requirement from `Panel`
+
+**Status:** proposed
+**Severity:** medium
+**Affects:** `crates/frontend-tui/src/panel.rs` and all `Panel`
+implementations
+
+### Problem
+
+Every production `Panel` must implement `as_any`, but panel downcasts are used
+only by tests. This adds test-driven boilerplate and a test inspection seam to
+the production plugin contract.
+
+### Proposed resolution
+
+Remove `Panel::as_any`. Prefer tests against observable runtime and rendered
+behavior. If structural inspection remains necessary, provide it through a
+`cfg(test)`/`test-utils` seam rather than requiring every production plugin to
+implement a downcast method.
+
+### Acceptance criteria
+
+- Production `Panel` implementations no longer implement test-only downcasting.
+- Existing behavior remains covered through observable output or a gated test
+  utility.
+- The normal `frontend-tui` build does not expose panel inspection APIs used
+  only by tests.
+
+---
+
+## ISS-022 — Remove or connect observer lag bookkeeping
+
+**Status:** proposed
+**Severity:** medium
+**Affects:** `crates/harness-core/src/event_bus.rs`
+
+### Problem
+
+`ObserverQueue` maintains cumulative lag state behind a mutex and returns
+per-push `LagInfo`, but production code ignores the returned value and reads
+the cumulative state only in tests. Documentation claims the bus uses this
+state for diagnostics even though it does not.
+
+### Proposed resolution
+
+Remove `LagInfo`, the cumulative lag mutex, `lagged()`, and related dead-code
+allowances unless there is an approved production diagnostic consumer. Keep
+the queue's drop-oldest behavior and test it through observable delivery. If
+lag diagnostics are required, connect them to a real public or internal
+consumer instead of preserving test-only state.
+
+### Acceptance criteria
+
+- No unused lag state or dead-code allowance remains in production.
+- Documentation accurately states whether queue overflow is observable.
+- Overflow and drop-oldest behavior remains covered by tests.
+
+---
+
+## ISS-023 — Define focused-panel quit-key behavior
+
+**Status:** proposed
+**Severity:** medium
+**Affects:** `crates/frontend-tui/src/runtime.rs`,
+`crates/frontend-tui/src/builtins/conversation.rs`
+
+### Problem
+
+Runtime documentation says `q` and Escape quit immediately, but focused panels
+receive input first. `ConversationPanel` consumes `q` as text and always
+consumes Escape to clear input, including when the input is already empty.
+The global quit bindings are therefore unreachable in the normal focused-chat
+state. Existing quit tests do not include a focused conversation panel.
+
+### Proposed resolution
+
+Choose and document one input policy. Recommended behavior:
+
+- `q` remains ordinary text while an input panel is focused;
+- Escape clears non-empty input;
+- Escape bubbles to the shell and quits when the input is already empty;
+- double Ctrl+C remains the unconditional shell-level quit gesture.
+
+Describe `q` and Escape as fallback bindings rather than immediate global
+bindings.
+
+### Acceptance criteria
+
+- Focused and unfocused quit behavior is intentional and documented.
+- Tests cover `q`, non-empty Escape, empty Escape, and double Ctrl+C with a
+  focused conversation panel.
+- Runtime comments match dispatch order.
+
+---
+
+## ISS-024 — Remove confirmed dead bindings
+
+**Status:** proposed
 **Severity:** low
-**Resolved in:** `4d70aa4` — `test(frontend-tui): direct test for HarnessBridge::snapshot contract`
+**Affects:** `crates/frontend-tui/src/builtins/status_bar.rs`
 
-Added `crates/frontend-tui/tests/bridge.rs` (271 lines) with two
-`#[tokio::test]` cases that pin the three-state contract through
-the public `TuiBuilder::build` → `Tui::bridge()` path. The
-`Tui::bridge()` accessor was added as a small companion API
-change (mirrors the existing `Tui::quit_handle()` pattern).
+### Problem
 
-Validation:
-- 5/5 deterministic runs of `cargo test -p frontend-tui --test bridge`.
-- `cargo test -p frontend-tui`: 25 passed, 0 failed.
-- `cargo test -p harness-core` and `cargo test -p harness-driver`
-  continue to pass (no regression).
+The `AgentSpawned` branch downcasts to `e`, increments a counter, and then
+silences the unused binding with `let _ = e`.
 
----
+### Proposed resolution
 
----
+Use an `is::<AgentSpawned>()` check, matching the adjacent `AgentFinished`
+branch, and remove the unused binding.
 
-### Process / tooling issues
+### Acceptance criteria
 
-None open. (ISS-007/008/009 were harness-host environment notes
-about the pi-coding-agent subagent runner, not harness-code
-issues, and were removed as out-of-scope for this repo.)
-
-### Pre-existing on the branch
-
-#### ISS-013 — Pre-existing flake in `multi_agent_orchestrator` test
-**Status:** resolved (fully)
-**Severity:** low (test reliability, not a product bug)
-**Fully resolved in:** `14b10fd` (ISS-015 fix). The residual
-flakiness tracked under ISS-013 had the same root cause as
-ISS-015 (the `rx.resubscribe()` history-loss race); ISS-015's
-fix resolves it.
-
-The original `433971b` race (`AgentFinished` dropped on drop)
-was fixed in that commit; the residual race tracked under
-ISS-013 / ISS-015 is now also fixed.
-
----
-
-#### ISS-015 — Workspace-level test flakes under `mise test` parallel load
-**Status:** resolved
-**Severity:** low (CI reliability; tests pass in isolation)
-**Resolved in:** `14b10fd` — `test(driver, frontend-tui): stop using rx.resubscribe() in test helpers`
-
-Two specific tests were flaky under `mise test` (full-workspace
-parallel load):
-
-- `crates/frontend-tui/tests/bridge.rs::bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished`
-- `crates/harness-driver/tests/multi_agent_orchestrator.rs::owner_drop_propagates_owner_dropped_reason`
-
-Both failed ~5-10% of the time under `mise test` and 0% of the
-time when run in isolation. Verified via `git stash` that the
-flakiness reproduces on the baseline (without the most recent
-commits), so the issue was pre-existing.
-
-**Original hypothesis (refuted):** CPU-budget exhaustion under
-full-workspace parallel load. The pattern did match that.
-
-**Actual root cause:** `tokio::sync::broadcast::Receiver::resubscribe()`
-returns a fresh receiver at the **current** broadcast position
-with no history. Three test helpers (`observe_until_text_delta`
-in two files; `await_agent_finished` in one) consume their
-receiver parameter by value, forcing callers to pass
-`rx.resubscribe()`. Between `execute().await` returning and the
-resubscribe call firing, the dispatch task could broadcast the
-agent's `TextDelta` / `AgentFinished` event. The freshly-
-subscribed receiver had no record of it. The helper sat for
-the full 5s deadline and panicked with `got []` (zero events
-observed), which is the diagnostic distinguishing this race
-from any other scheduling issue.
-
-The race won more often under workspace-level parallel load
-(test thread CPU-starved; agent task wins scheduler lottery)
-but was present even in isolation in principle.
-
-**Fix:** change the three helpers to take `&mut Receiver<...>`
-instead of consuming `Receiver<...>`, and update all 7 call
-sites to pass `&mut rx`. The original `rx` was subscribed
-before the agent was spawned in every call site, so its
-position is monotonic in real time; `rx.recv()` returns events
-from that position forward, including any that fired before
-the helper is called. No event loss.
-
-**Validation:**
-- 30/30 consecutive binary runs of `multi_agent_orchestrator`
-  pass at 10/10 each (vs. 1/10 failing at baseline before the
-  fix).
-- 10/10 in-isolation runs of each formerly-flaky test:
-  `owner_drop_propagates_owner_dropped_reason`,
-  `owner_drop_emits_specific_owner_dropped_reason`,
-  `request_cancel_propagates_user_requested_reason`.
-- 10/10 in-isolation runs of the bridge test:
-  `bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished`.
-- All prior fix commits still pass (`4ad8515`, `760e20f`,
-  `d05a579`, `4d70aa4`, `433971b`, `6ee6a1c`, `fc7a568`).
-- `grep -rn "\.resubscribe()" crates/` returns 0 matches
-  (structurally impossible to revert).
-
-**Indirectly resolved (same root cause):** Three additional
-tests shared the buggy pattern and would have flaked
-identically: `request_cancel_propagates_user_requested_reason`
-(Test 3), `owner_drop_emits_specific_owner_dropped_reason`
-(Test 4.5), `bus_subscriber_observes_agent_finished_after_drop`
-(Test 5). Stress runs during ISS-014 had already surfaced
-these flake candidates, all sharing the `got []` panic at
-`multi_agent_orchestrator.rs:261`.
-
-**Reproduction (historical):**
-```bash
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  mise test
-done
-# Expect 0-2 of 10 runs to fail on the tests above.
-```
-tests' `Notify`-gated assertions time out before they can observe
-the events they expect.
-
-**Reproduction:**
-```bash
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  mise test
-done
-# Expect 0-2 of 10 runs to fail on the two tests above.
-```
-
-**Why this isn't fixed:** fixing CPU-budget flakes under parallel
-load usually requires either (a) running the affected binaries
-sequentially (`--test-threads=1` per binary), (b) increasing
-the test's timeout/deadline to be more tolerant of scheduler
-jitter, or (c) reducing parallel work. None of these are
-priority — the tests pass deterministically in isolation, and
-`cargo test` (per-binary) is the typical development loop.
-
-**Workaround (already in use):** `mise check` exits 0
-consistently; per-binary `cargo test -p <crate>` is deterministic.
-The full `mise test` workspace-level flakiness is a CI signal
-issue, not a correctness issue.
-
-**Pinning test:** none. The flakes are intermittent and
-non-deterministic, so a regression test would itself be flaky.
-
----
-and on a fast scripted provider the test can race the
-provider's completion. The flakiness is bounded by the test
-harness's race window, not by the production code. Fixing
-this is a test-only change and was flagged as out of scope for
-ISS-006 (which is `HarnessBridge::snapshot` coverage, not driver
-test reliability).
-
-**Workaround:** run the affected test in isolation:
-```bash
-cargo test -p harness-driver --test multi_agent_orchestrator owner_drop_propagates_owner_dropped_reason
-```
-which passes deterministically.
-
-**Pinning test:** none — the flake is intermittent, not always
-present. A deterministic test would require restructuring
-`observe_until_text_delta` to use a `Notify`-based barrier
-(analogous to the deterministic-barrier pattern from the ISS-002
-work).
-
----
-**Status:** resolved
-**Severity:** low
-**Resolved in:** `a1c2038`
-
-Pre-existing drift that prevented `mise format --check` from passing
-on any subsequent commit. Fixed in a base commit; not introduced by
-today's work.
-
----
-
-#### ISS-011 — Pre-existing unused-import warning at `session.rs:58`
-**Status:** resolved (no current warning)
-**Severity:** trivial
-**Affects:** compiler hygiene
-
-Originally flagged: harmless unused-import warning in
-`crates/harness-driver/src/session.rs:58`. Not introduced today;
-left in place because removing it would touch unrelated code.
-
-**Resolved:** at current HEAD (`7e781c1`), line 58 of that file
-is `use harness_core::CancelReason;` and `CancelReason` is **used**
-at lines 1032, 1929, 2328 (passed into `cancel_with(CancelReason::UserRequested)`).
-There is no current unused-import warning.
-
-Verification:
-- `RUSTFLAGS="--deny warnings" cargo check --tests --workspace --all-targets` → 225 crates compiled, 0 warnings.
-- `cargo check --tests --workspace --all-targets` with default lints → 0 warnings.
-- Across all 5 recent commits (`433971b` through `7e781c1`), line 58 was always the same `CancelReason` import and always used.
-
-Either the original warning was transient (a refactor that briefly removed a caller) or the line number was always approximate. Either way, no current code change is needed. Issue closed.
-
----
-
-### Documentation / messaging
-
-#### ISS-012 — Phase 3 commit message (`f4b6e24`) over-claims `OwnerDropped` propagation
-**Status:** resolved
-**Severity:** low
-**Affects:** git log accuracy
-**Resolved in:** `760e20f` ("fix(harness-core): propagate CancelReason::OwnerDropped via CancelToken")
-
-The `f4b6e24` SHA is preserved; the corrective commit is a follow-up
-`docs:` change that closes the gap the Phase 3 commit message
-over-claimed. The actual `OwnerDropped` propagation lives in
-`760e20f`, which adds `CancelToken`, stamps the shared
-`root_reason` on `Harness::Drop`, and threads the reason through
-the three session cancellation arms. ISS-001, ISS-004, and ISS-012
-are all resolved by `760e20f`.
-
----
-
-## Resolved (for context — came from `thoughts.md`)
-
-These were the original user-facing complaints from the agent's QA
-pass that landed `thoughts.md`. All addressed in the three
-commit batch that landed earlier today.
-
-| Issue | Fixed in | Notes |
-|---|---|---|
-| `Harness::Drop` cancels on every clone drop | `4ad8515` | Gated on `dispatch.is_some()`. |
-| `<think>` reasoning tags leaked into assistant prose | `8faedd8` | provider-openai splitter added. |
-| No programmatic quit for production Tui | `cb185c9` + `d78d31f` | `Tui::quit_handle` then `TuiSession::quit_handle`. |
-| No late-joining snapshot for `ConversationPanel` | `cb185c9` | `with_snapshot` constructor. |
-| Verbose customer API / no runnable example | `cb185c9` | `examples/headless_smoke.rs`, `examples/tui_smoke.rs`. |
-| `step_until_idle` misnamed | `cb185c9` | renamed to `drain_until_quiescent`. |
-| No diagnostic report on failure | `cb185c9` | `DriverDiagnosticReport`. |
-| Cancellation reason enum exists | `cb185c9` | enum defined; ISS-001 is the propagation gap. |
-
----
-
-## Suggested ordering
-
-If tackling these one by one, the highest-leverage cluster is
-**ISS-001 + ISS-003 + ISS-004** — all rooted in the cancellation
-path not carrying source information. ISS-001 and ISS-004 are
-resolved; ISS-003 is partially addressed (the reason is now
-observable in `AgentFinished.error` regardless of the race) but
-the underlying race itself is still open.
-
-Progress so far:
-- ISS-001 ✓ (commit `760e20f`)
-- ISS-002 ✓ (commit `d05a579`)
-- ISS-003 ✓ (commit `433971b`)
-- ISS-004 ✓ (commit `760e20f`)
-- ISS-006 ✓ (commit `4d70aa4`)
-- ISS-012 ✓ (commit `f4a9cad`)
-- ISS-013 ✓ (commit `433971b`)
-
-Remaining work:
-1. ISS-005 — multi-agent router→worker delegation test (deferred).
-2. ISS-014 — multi-agent drain test (just opened; see follow-up below).
-3. ~~ISS-007/008/009~~ — removed as out-of-scope (harness-host env notes).
-4. ISS-011 — trivial cleanup.
+- The unused binding is gone.
+- Status-bar behavior and tests are unchanged.

@@ -46,9 +46,10 @@ use harness_driver::BuiltSession;
 use harness_driver::DeliveryOutcome;
 use harness_driver::DriverError;
 use harness_driver::DriverSession;
+use harness_driver::EventCursor;
 use harness_driver::EventMode;
 use harness_driver::EventStream;
-use harness_driver::EventsSinceOutcome;
+use harness_driver::EventsAfterOutcome;
 use harness_driver::LogDestination;
 use harness_driver::TuiSession;
 use harness_driver::WaitOutcome;
@@ -67,18 +68,26 @@ fn text_of(m: &MessageAppended) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Read every `ObservedEvent` currently alive on the stream's
-/// bounded deque, re-anchoring at `oldest_alive` if the cursor has
-/// expired. Caller-side helper that mirrors `tests/scenarios.rs`'s
-/// `observed_events` without sharing the helper (the wishlist tests
-/// must stand alone).
+/// Read every `ObservedEvent` currently alive in the stream's bounded
+/// retention. This is an explicitly best-effort diagnostic snapshot;
+/// incomplete history is accepted.
 fn observed_events(stream: &EventStream) -> Vec<Arc<harness_core::event_envelope::ObservedEvent>> {
-    match stream.events_since(0) {
-        EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
-        EventsSinceOutcome::CursorExpired { oldest_alive } => {
-            match stream.events_since(oldest_alive) {
-                EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
-                other => panic!("unexpected second-pass stream outcome: {other:?}"),
+    let mut cursor = EventCursor::Start;
+    let mut out: Vec<Arc<harness_core::event_envelope::ObservedEvent>> = Vec::new();
+    loop {
+        match stream.events_after(cursor) {
+            EventsAfterOutcome::Events { events, next } => {
+                if events.is_empty() {
+                    return out;
+                }
+                out.extend(events.into_iter().map(Arc::new));
+                cursor = next;
+                if cursor == stream.checkpoint() {
+                    return out;
+                }
+            }
+            EventsAfterOutcome::CursorExpired { .. } => {
+                cursor = stream.retained_start();
             }
         }
     }
@@ -142,7 +151,7 @@ async fn scenario_single_turn_assistant() {
 
     // Pin Phase 9 wishlist helper: no error events on a clean run.
     session
-        .assert_no_errors_since(0)
+        .assert_no_errors_since(EventCursor::After(0))
         .await
         .expect("clean single-turn run must produce no error-tagged events");
 
@@ -172,16 +181,16 @@ async fn scenario_single_turn_assistant() {
 
 // ----- scenario 2: multi-turn conversation (visible) ---------------------
 
-/// Wishlist scenario 2 (Round 2 fix #9): multi-turn conversation
-/// driven through `send_text` + `wait_for_finished` +
-/// `events_since(checkpoint)` checkpoints, NOT custom polling
-/// loops.
+/// Wishlist scenario 2: multi-turn conversation driven through
+/// `send_text` + `wait_for_finished` + `events_after(cursor)`
+/// checkpoints, NOT custom polling loops.
 ///
-/// The pattern is `send_text(agent, &str)` → `wait_for_finished(agent,
-/// deadline)` → `events_since(previous_checkpoint)` to enumerate the
-/// events that landed since the last checkpoint. Each iteration
-/// uses the public API and the checkpoint advances; no custom
-/// deadline/yield polling loops.
+/// The pattern is `send_text(agent, &str)` →
+/// `wait_for_finished(agent, deadline)` →
+/// `events_after(previous_checkpoint)` to enumerate the events that
+/// landed since the last checkpoint. Each iteration uses the public
+/// API and the cursor advances; no custom deadline/yield polling
+/// loops.
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_multi_turn_conversation_visible() {
     let provider = ScriptedProvider::new(vec![
@@ -201,63 +210,57 @@ async fn scenario_multi_turn_conversation_visible() {
 
     // Drive three awaited text deliveries. Each iteration:
     // 1. send_text through the public API.
-    // 2. Wait for a turn_completed event with seq >= checkpoint (i.e., a NEW turn completion) by
-    //    polling events_since rather than wait_for_event_of_kind (which would match a stale
-    //    buffered turn_completed from the previous iteration).
-    // 3. Walk `events_since(checkpoint)` to enumerate the events observed since the previous
-    //    checkpoint.
-    let mut checkpoint: harness_core::Sequence = 0;
+    // 2. Wait for a NEW turn_completed event by polling `events_after(cursor)` until a
+    //    turn_completed appears past the cursor (the previous turn's `wait_for_event_of_kind` would
+    //    match a stale buffered turn_completed).
+    // 3. Walk `events_after(cursor)` to enumerate the events since the last checkpoint.
+    let mut cursor = EventCursor::Start;
     for text in ["first", "second", "third"] {
         let outcome =
             session.send_text(root_id, text).await.expect("send_text must not surface ActionError");
         assert_eq!(outcome, DeliveryOutcome::Accepted, "send_text({text:?}) must return Accepted");
 
-        // Wait for the new turn_completed: poll events_since until
-        // we see a turn_completed with seq >= checkpoint. This
-        // replaces the Phase 9 custom polling loop with a public
-        // API + checkpoint progression.
+        // Wait for the new turn_completed past the current cursor.
         let reply = format!("{text} reply");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut turn_completed_seq: Option<harness_core::Sequence> = None;
-        while turn_completed_seq.is_none() && tokio::time::Instant::now() < deadline {
-            let observed = session.stream().events_since(checkpoint);
-            let new_events = match observed {
-                EventsSinceOutcome::Events(events) => events,
-                EventsSinceOutcome::CursorExpired { oldest_alive } => {
-                    let _ = oldest_alive;
-                    // Advance checkpoint past oldest_alive and
-                    // continue.
-                    checkpoint = checkpoint.max(oldest_alive);
-                    continue;
+        let mut turn_completed_seen = false;
+        let mut polling_cursor = cursor;
+        while !turn_completed_seen && tokio::time::Instant::now() < deadline {
+            match session.stream().events_after(polling_cursor) {
+                EventsAfterOutcome::Events { events, next } => {
+                    if events.iter().any(|oe| common::event_kind(&*oe.event) == "turn_completed") {
+                        turn_completed_seen = true;
+                    }
+                    polling_cursor = next;
                 }
-            };
-            for oe in &new_events {
-                if common::event_kind(&*oe.event) == "turn_completed" {
-                    turn_completed_seq = Some(oe.sequence);
-                    break;
+                EventsAfterOutcome::CursorExpired { .. } => {
+                    polling_cursor = session.stream().retained_start();
                 }
             }
-            if turn_completed_seq.is_none() {
+            if !turn_completed_seen {
                 tokio::task::yield_now().await;
             }
         }
         assert!(
-            turn_completed_seq.is_some(),
+            turn_completed_seen,
             "expected a new turn_completed within 5s after send_text({text:?})",
         );
 
-        // Walk events_since(checkpoint) — the events_since path
-        // replaces the custom observed_events + filter loop.
+        // Walk events_after(cursor) — the events_after path
+        // replaces the custom observed_events + filter loop. The
+        // returned `next` is the canonical cursor for the next
+        // iteration; callers must not add 1 to the latest sequence
+        // themselves.
         let reply_text = reply.clone();
-        let observed = session.stream().events_since(checkpoint);
+        let observed = session.stream().events_after(cursor);
         let new_events = match observed {
-            EventsSinceOutcome::Events(events) => events,
-            EventsSinceOutcome::CursorExpired { oldest_alive } => {
-                let _ = oldest_alive;
-                match session.stream().events_since(checkpoint) {
-                    EventsSinceOutcome::Events(events) => events,
-                    EventsSinceOutcome::CursorExpired { .. } => Vec::new(),
-                }
+            EventsAfterOutcome::Events { events, next } => {
+                cursor = next;
+                events
+            }
+            EventsAfterOutcome::CursorExpired { .. } => {
+                cursor = session.stream().retained_start();
+                Vec::new()
             }
         };
         let saw_user = new_events.iter().any(|oe| {
@@ -273,26 +276,14 @@ async fn scenario_multi_turn_conversation_visible() {
         });
         assert!(
             saw_user,
-            "expected user {text:?} MessageAppended in events_since({checkpoint}) for send_text({text:?})"
+            "expected user {text:?} MessageAppended past {cursor:?} for send_text({text:?})"
         );
-        assert!(
-            saw_assistant,
-            "expected assistant {reply_text:?} MessageAppended in events_since({checkpoint})"
-        );
-
-        // Advance the checkpoint past the latest observed seq.
-        // Round 2 fix #8(a): events_since(N) is inclusive of N, so
-        // the next call's checkpoint must be max(observed seq) + 1
-        // to skip the events we just enumerated.
-        checkpoint = new_events.iter().map(|oe| oe.sequence + 1).fold(checkpoint, u64::max);
-        if checkpoint == 0 {
-            checkpoint = 1;
-        }
+        assert!(saw_assistant, "expected assistant {reply_text:?} MessageAppended past {cursor:?}");
     }
 
     // Pin Phase 9 wishlist helper: no error events on a clean run.
     session
-        .assert_no_errors_since(0)
+        .assert_no_errors_since(EventCursor::After(0))
         .await
         .expect("clean multi-turn conversation must produce no error-tagged events");
 
@@ -437,7 +428,7 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     assert!(parent_finished, "expected parent AgentFinished within 5s");
 
     // Pin the wishlist helper on the TUI view.
-    tui.assert_no_errors_since(0)
+    tui.assert_no_errors_since(EventCursor::After(0))
         .await
         .expect("clean sub-agent delegation must produce no error-tagged events");
 
@@ -445,19 +436,31 @@ async fn scenario_sub_agent_viewer_open_and_close() {
 }
 
 /// Helper for `scenario_sub_agent_viewer_open_and_close`: read
-/// every alive `ObservedEvent` from the canonical session stream.
+/// every alive `ObservedEvent` from the canonical session stream,
+/// walking `events_after` until the stream is exhausted.
 fn session_events(
     tui: &harness_driver::TuiSession,
 ) -> Vec<harness_core::event_envelope::ObservedEvent> {
-    match tui.stream().events_since(0) {
-        EventsSinceOutcome::Events(events) => events,
-        EventsSinceOutcome::CursorExpired { oldest_alive } => {
-            match tui.stream().events_since(oldest_alive) {
-                EventsSinceOutcome::Events(events) => events,
-                EventsSinceOutcome::CursorExpired { .. } => Vec::new(),
+    let mut cursor = EventCursor::Start;
+    let mut out = Vec::new();
+    loop {
+        match tui.stream().events_after(cursor) {
+            EventsAfterOutcome::Events { events, next } => {
+                if events.is_empty() {
+                    break;
+                }
+                out.extend(events);
+                cursor = next;
+                if cursor == tui.stream().checkpoint() {
+                    break;
+                }
+            }
+            EventsAfterOutcome::CursorExpired { .. } => {
+                cursor = tui.stream().retained_start();
             }
         }
     }
+    out
 }
 
 // ----- scenario 4: no double-delivery -------------------------------------
@@ -603,7 +606,7 @@ async fn assert_no_errors_since_returns_typed_error_for_agent_finished_with_erro
         "expected AgentFinished within 5s; got {finished:?}",
     );
 
-    let result = session.assert_no_errors_since(0).await;
+    let result = session.assert_no_errors_since(EventCursor::After(0)).await;
     let err = result.expect_err(
         "assert_no_errors_since must return Err when an AgentFinished has error: Some(_)",
     );
@@ -680,7 +683,7 @@ async fn assert_no_errors_since_returns_typed_error_for_tool_call_with_is_error(
     }
     assert!(saw_is_error, "expected ToolCallCompleted {{ is_error: true, .. }} within 5s",);
 
-    let result = session.assert_no_errors_since(0).await;
+    let result = session.assert_no_errors_since(EventCursor::After(0)).await;
     let err = result.expect_err(
         "assert_no_errors_since must return Err when ToolCallCompleted has is_error: true",
     );
@@ -728,7 +731,7 @@ async fn assert_no_errors_since_ok_when_agent_finished_has_no_error() {
     assert!(matches!(finished, WaitOutcome::Satisfied(_)));
 
     session
-        .assert_no_errors_since(0)
+        .assert_no_errors_since(EventCursor::After(0))
         .await
         .expect("AgentFinished { error: None, .. } must not be classified as an error event");
     drop(handle);
@@ -764,7 +767,7 @@ async fn tui_session_exposes_wishlist_sugar() {
     );
 
     let _ = tui.wait_for_finished(root_id, Duration::from_secs(5)).await;
-    tui.assert_no_errors_since(0)
+    tui.assert_no_errors_since(EventCursor::After(0))
         .await
         .expect("clean TUI-mode run must produce no error-tagged events");
     drop(handle);
@@ -772,21 +775,22 @@ async fn tui_session_exposes_wishlist_sugar() {
 
 // ----- fail-closed pin: assert_no_errors_since returns CursorExpired -----
 
-/// Round 3 fix #1: pinned regression test for
+/// Pinned regression test for
 /// `DriverError::IncompleteHistory { reason: CursorExpired { .. } }`.
 ///
 /// When bounded retention has dropped events, the strict semantic
-/// of `assert_no_errors_since(0)` ("the entire history since seq=0
-/// is alive") fails closed and returns `Err(IncompleteHistory)`
-/// with the `CursorExpired { oldest_alive, requested: 0 }` reason.
+/// of `assert_no_errors_since(EventCursor::After(0))` ("the entire
+/// history since seq 0 is alive") fails closed and returns
+/// `Err(IncompleteHistory)` with the `CursorExpired { oldest_alive,
+/// requested: After(0) }` reason.
 ///
 /// The test drives enough chat agents to overflow a `Bounded(2)`
 /// retention cap (lift oldest_alive above 0), then asserts
-/// `assert_no_errors_since(0)` reports the cursor-expired reason.
-/// The error-event generation is incidental — the contract being
-/// pinned is "fail closed when bounded retention has dropped
-/// events", which is independent of which specific events were
-/// dropped.
+/// `assert_no_errors_since(EventCursor::After(0))` reports the
+/// cursor-expired reason. The error-event generation is incidental —
+/// the contract being pinned is "fail closed when bounded retention
+/// has dropped events", which is independent of which specific
+/// events were dropped.
 #[tokio::test(flavor = "multi_thread")]
 async fn assert_no_errors_since_returns_cursor_expired_when_bounded_drops_error() {
     use harness_driver::RetentionPolicy;
@@ -812,19 +816,29 @@ async fn assert_no_errors_since_returns_cursor_expired_when_bounded_drops_error(
             harness_arc.spawn(Agent::new(provider, Arc::new(Chat))).prompt("init").execute().await;
     }
 
-    // Wait for the bounded deque to overflow past retention so the
-    // cursor (oldest_alive) rises above 0.
+    // Wait until bounded retention has actually expired the requested
+    // checkpoint. `oldest_alive > 0` alone is insufficient because a
+    // stream may legitimately begin observing at a global sequence
+    // above zero without dropping retained history.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while session.stream().oldest_alive() == 0 && tokio::time::Instant::now() < deadline {
+    while !matches!(
+        session.stream().events_after(EventCursor::After(0)),
+        EventsAfterOutcome::CursorExpired { .. }
+    ) && tokio::time::Instant::now() < deadline
+    {
         tokio::task::yield_now().await;
     }
     assert!(
-        session.stream().oldest_alive() > 0,
-        "Bounded(2) retention did not produce oldest_alive > 0 within 5s; cursor={}",
-        session.stream().cursor(),
+        matches!(
+            session.stream().events_after(EventCursor::After(0)),
+            EventsAfterOutcome::CursorExpired { .. }
+        ),
+        "Bounded(2) retention did not expire After(0) within 5s; oldest_alive={}, checkpoint={:?}",
+        session.stream().oldest_alive(),
+        session.stream().checkpoint(),
     );
 
-    let result = session.assert_no_errors_since(0).await;
+    let result = session.assert_no_errors_since(EventCursor::After(0)).await;
     let err = result.expect_err(
         "assert_no_errors_since must return Err when the requested range references dropped events",
     );
@@ -834,8 +848,9 @@ async fn assert_no_errors_since_returns_cursor_expired_when_bounded_drops_error(
                 harness_driver::IncompleteHistoryReason::CursorExpired { oldest_alive, requested },
         } => {
             assert_eq!(
-                requested, 0,
-                "CursorExpired.requested must echo the caller's checkpoint (0)",
+                requested,
+                EventCursor::After(0),
+                "CursorExpired.requested must echo the caller's checkpoint (After(0))",
             );
             assert!(
                 oldest_alive > 0,
@@ -850,7 +865,7 @@ async fn assert_no_errors_since_returns_cursor_expired_when_bounded_drops_error(
 
 // ----- fail-closed pin: assert_no_errors_since returns Lagged ----------
 
-/// Round 3 fix #1: pinned regression test for
+/// Pinned regression test for
 /// `DriverError::IncompleteHistory { reason: Lagged { from, to } }`.
 ///
 /// When the stream's `pending_lag` queue holds a range that
@@ -862,7 +877,8 @@ async fn assert_no_errors_since_returns_cursor_expired_when_bounded_drops_error(
 ///
 /// The test uses the `_test_report_lagged` seam on `EventStream` to
 /// deterministically queue a Lagged range, then asserts
-/// `assert_no_errors_since(0)` surfaces the typed `Lagged` reason.
+/// `assert_no_errors_since(EventCursor::After(0))` surfaces the
+/// typed `Lagged` reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn assert_no_errors_since_returns_lagged_when_pending_overlaps_checkpoint() {
     use harness_driver::IncompleteHistoryReason;
@@ -894,7 +910,7 @@ async fn assert_no_errors_since_returns_lagged_when_pending_overlaps_checkpoint(
     let expected_from: u64 = 0;
     let expected_to: u64 = missed.saturating_sub(1);
 
-    let result = session.assert_no_errors_since(0).await;
+    let result = session.assert_no_errors_since(EventCursor::After(0)).await;
     let err = result
         .expect_err("assert_no_errors_since must return Err when pending_lag overlaps checkpoint");
     match err {

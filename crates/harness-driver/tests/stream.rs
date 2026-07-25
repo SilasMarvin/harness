@@ -34,8 +34,9 @@ use harness_core::EventStreamOutcome;
 use harness_core::Harness;
 use harness_driver::BuiltSession;
 use harness_driver::DriverSession;
+use harness_driver::EventCursor;
 use harness_driver::EventStream;
-use harness_driver::EventsSinceOutcome;
+use harness_driver::EventsAfterOutcome;
 use harness_driver::LogDestination;
 use harness_driver::WaitOutcome;
 
@@ -92,16 +93,15 @@ fn stream_cursor_advances_without_duplicates() {
         session
     });
 
-    // Iterate events_since with a moving cursor; every sequence must be
-    // strictly greater than the previous.
+    // Iterate events_after with the cursor returned by each batch;
+    // every sequence must be strictly greater than the previous.
     let stream = session.stream();
-    let mut cursor = 0u64;
+    let mut cursor = EventCursor::Start;
     let mut seen: Vec<u64> = Vec::new();
     for _ in 0..10 {
-        match stream.events_since(cursor) {
-            EventsSinceOutcome::Events(events) => {
+        match stream.events_after(cursor) {
+            EventsAfterOutcome::Events { events, next } => {
                 for ev in events {
-                    assert!(ev.sequence >= cursor, "seq must not regress");
                     if let Some(last) = seen.last() {
                         assert!(
                             ev.sequence > *last,
@@ -110,13 +110,12 @@ fn stream_cursor_advances_without_duplicates() {
                             last
                         );
                     }
-                    cursor = ev.sequence + 1;
                     seen.push(ev.sequence);
                 }
+                cursor = next;
             }
-            EventsSinceOutcome::CursorExpired { oldest_alive } => {
-                // Re-anchor to oldest_alive and continue.
-                cursor = oldest_alive;
+            EventsAfterOutcome::CursorExpired { .. } => {
+                cursor = stream.retained_start();
             }
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -164,14 +163,13 @@ fn stream_wait_for_event_of_kind_returns_event() {
 
 #[test]
 fn stream_lag_surfaces_on_broadcast_overflow() {
-    // Round 3 fix #4: the harness's broadcast channel has capacity 1024.
-    // Force a lag by spawning enough agents to overflow the broadcast
-    // before the consumer task can drain. The stream's pending-lag
-    // queue should then surface at least one `Lagged { from, to }`
-    // outcome. The previous permissive `Lagged | Event` match — which
-    // passed whether or not the consumer kept up — has been replaced
-    // with a hard requirement that the surfaced outcome is `Lagged`,
-    // so a regression that swallowed `Lagged` would now be caught.
+    // The harness's broadcast channel has capacity 1024. Force a lag
+    // by spawning enough agents to overflow the broadcast before
+    // the consumer task can drain. The stream's pending-lag queue
+    // must then surface at least one `Lagged { from, to }` outcome,
+    // and the assertion below hard-requires that surfaced outcome to
+    // be `Lagged` (a regression that swallowed `Lagged` would now be
+    // caught).
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let session = make_session();
@@ -199,33 +197,24 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
         // the very first event; the lag-surfacing guarantee is then
         // honored by the second or later outcome.
         let mut saw_lagged = false;
-        let mut total_dispatched = stream.cursor(); // last-pushed seq + 1
+        let mut total_dispatched = match stream.checkpoint() {
+            EventCursor::After(seq) => seq + 1,
+            EventCursor::Start => 0,
+        };
         for _ in 0..16 {
             match stream.wait_for(|_| true, Duration::from_millis(50)).await {
                 WaitOutcome::Satisfied(EventStreamOutcome::Lagged { from, to }) => {
-                    // Round 3 fix #2: when the consumer's `last_seq`
-                    // was `None`, `report_lagged(None, missed)`
-                    // records the bus-origin range [0, missed - 1].
-                    // When the consumer has observed at least one
-                    // envelope, `report_lagged(Some(seq), missed)`
-                    // records [seq + 1, seq + missed]. Either arm
-                    // produces a non-empty range, and `to < to + 1`
-                    // still gives the upper-bound invariant.
                     assert!(from <= to, "Lagged.from ({from}) must be <= Lagged.to ({to})");
                     assert!(
                         to < total_dispatched,
                         "Lagged.to ({to}) must be < total dispatched ({total_dispatched})",
                     );
                     // The lag span is the number of bus seqs the
-                    // consumer missed. For a fresh consumer
-                    // (last_seq=None) the span is `missed - 1 - 0
-                    // + 1 = missed`. For a consumer that had
-                    // already observed some envelopes the span is
-                    // `missed`. The upper bound is the broadcast
-                    // capacity plus the consumer's pre-lag
-                    // recv-window (which itself can be up to
-                    // capacity); 2x capacity + margin accommodates
-                    // the skew.
+                    // consumer missed. The upper bound is the
+                    // broadcast capacity plus the consumer's
+                    // pre-lag recv-window (which itself can be up
+                    // to capacity); 2x capacity + margin
+                    // accommodates the skew.
                     let span = to.saturating_sub(from).saturating_add(1);
                     assert!(
                         span <= 2 * BROADCAST_CAPACITY + 64,
@@ -235,7 +224,10 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
                     break;
                 }
                 WaitOutcome::Satisfied(EventStreamOutcome::Event(_)) => {
-                    total_dispatched = stream.cursor();
+                    total_dispatched = match stream.checkpoint() {
+                        EventCursor::After(seq) => seq + 1,
+                        EventCursor::Start => 0,
+                    };
                 }
                 WaitOutcome::Timeout => break,
                 WaitOutcome::Closed => break,
@@ -247,7 +239,10 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
             "stream_lag_surfaces_on_broadcast_overflow: expected at least one Lagged outcome after dispatching {n_agents} agents (~{} events); the consumer kept up under load",
             n_agents * 5,
         );
-        assert!(stream.cursor() > 0, "cursor must advance after agent activity");
+        assert!(
+            matches!(stream.checkpoint(), EventCursor::After(_)),
+            "checkpoint must advance after agent activity",
+        );
     });
 }
 
@@ -291,18 +286,19 @@ fn stream_wait_for_finished_times_out_for_unknown_agent() {
 #[test]
 fn stream_cursor_advances_past_lag_outcomes() {
     // After the consumer task surfaces a Lagged outcome, the stream's
-    // cursor must reflect the gap (i.e., the next event has a sequence
-    // number past the Lagged.to). The events_since call with a fresh
-    // cursor=0 must never duplicate or regress.
+    // checkpoint must report `After(N)` for a strictly larger N than
+    // before. The events_after call with a fresh cursor must never
+    // duplicate or regress.
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let (session, _id) = spawn_one_chat_agent().await;
         let stream = session.stream();
-        // Wait for at least one event to ensure the consumer drained
-        // the broadcast.
         let _ = stream.wait_for(|_| true, Duration::from_secs(5)).await;
-        let cursor_before = stream.cursor();
-        // Drain more agents and verify the cursor strictly advances.
+        let checkpoint_before = stream.checkpoint();
+        let before_last = match checkpoint_before {
+            EventCursor::After(seq) => seq,
+            EventCursor::Start => 0,
+        };
         let harness = session.harness().clone();
         for _ in 0..3 {
             let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
@@ -313,17 +309,23 @@ fn stream_cursor_advances_past_lag_outcomes() {
                 .await
                 .unwrap();
         }
-        // Give the consumer time.
         for _ in 0..50 {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            if stream.cursor() > cursor_before {
+            let now_last = match stream.checkpoint() {
+                EventCursor::After(seq) => seq,
+                EventCursor::Start => 0,
+            };
+            if now_last > before_last {
                 break;
             }
         }
+        let now_last = match stream.checkpoint() {
+            EventCursor::After(seq) => seq,
+            EventCursor::Start => 0,
+        };
         assert!(
-            stream.cursor() > cursor_before,
-            "cursor must advance past the lag (was {cursor_before}, now {})",
-            stream.cursor()
+            now_last > before_last,
+            "checkpoint must advance past the lag (was {before_last}, now {now_last})",
         );
     });
 }
@@ -374,17 +376,21 @@ fn cross_session_observes_equal_sequence_for_same_event() {
             .await
             .expect("first spawn should succeed");
 
-        // Wait until session A has a non-zero cursor.
+        // Wait until session A's checkpoint has advanced.
         for _ in 0..100 {
-            if session_a.stream().cursor() > 0 {
+            if matches!(session_a.stream().checkpoint(), EventCursor::After(_)) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let a_cursor_after_first = session_a.stream().cursor();
+        let a_cursor_after_first = session_a.stream().checkpoint();
+        let a_first_last = match a_cursor_after_first {
+            EventCursor::After(seq) => seq,
+            EventCursor::Start => 0,
+        };
         assert!(
-            a_cursor_after_first > 0,
-            "session A stream must observe the first dispatched event; cursor={a_cursor_after_first}",
+            a_first_last > 0,
+            "session A stream must observe the first dispatched event; checkpoint={a_cursor_after_first:?}",
         );
 
         // Step 3: attach session B AFTER A already observed some events.
@@ -405,10 +411,14 @@ fn cross_session_observes_equal_sequence_for_same_event() {
             .await
             .expect("second spawn should succeed");
 
-        // Wait until both streams' cursors advance past the post-first-event state.
-        let target = a_cursor_after_first;
+        // Wait until both streams' checkpoints advance past the post-first-event state.
         for _ in 0..100 {
-            if session_a.stream().cursor() > target && session_b.stream().cursor() > 0 {
+            let a_advanced = match session_a.stream().checkpoint() {
+                EventCursor::After(seq) => seq > a_first_last,
+                EventCursor::Start => false,
+            };
+            let b_advanced = matches!(session_b.stream().checkpoint(), EventCursor::After(_));
+            if a_advanced && b_advanced {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -416,14 +426,14 @@ fn cross_session_observes_equal_sequence_for_same_event() {
 
         // Step 5: the second event's seq must be the same on both
         // sessions. We pin by enumerating events AFTER the first
-        // event's terminal cursor and finding the
-        // AgentSpawned for "second".
-        let events_a = match session_a.stream().events_since(a_cursor_after_first) {
-            harness_driver::EventsSinceOutcome::Events(e) => e,
+        // event's terminal cursor and finding the AgentSpawned for
+        // "second".
+        let events_a = match session_a.stream().events_after(a_cursor_after_first) {
+            harness_driver::EventsAfterOutcome::Events { events, .. } => events,
             other => panic!("session A: unexpected {other:?}"),
         };
-        let events_b = match session_b.stream().events_since(0) {
-            harness_driver::EventsSinceOutcome::Events(e) => e,
+        let events_b = match session_b.stream().events_after(EventCursor::Start) {
+            harness_driver::EventsAfterOutcome::Events { events, .. } => events,
             other => panic!("session B: unexpected {other:?}"),
         };
 

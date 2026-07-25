@@ -1,7 +1,7 @@
 //! End-to-end acceptance scenarios for `harness-driver`.
 //!
 //! Phase 4.5: each scenario observes events through `BuiltSession`'s
-//! shared surface (`session.wait_for_*` / `session.stream().events_since`)
+//! shared surface (`session.wait_for_*` / `session.stream().events_after`)
 //! rather than the deleted `session.events()` legacy accessor. TUI-mode
 //! scenarios project onto a typed [`TuiSession`] view via
 //! [`BuiltSession::into_tui`]; the harness-only assertion is replaced
@@ -44,8 +44,9 @@ use harness_core::event::MessageAppended;
 use harness_core::event_envelope::EventStreamOutcome;
 use harness_driver::BuiltSession;
 use harness_driver::DriverSession;
+use harness_driver::EventCursor;
 use harness_driver::EventMode;
-use harness_driver::EventsSinceOutcome;
+use harness_driver::EventsAfterOutcome;
 use harness_driver::LogDestination;
 use harness_driver::TuiSession;
 use harness_driver::WaitOutcome;
@@ -69,25 +70,34 @@ fn text_of(m: &MessageAppended) -> Option<String> {
 
 /// Snapshot every `ObservedEvent` currently alive on the stream.
 ///
-/// The stream's `events_since(0)` is the canonical Phase 4 read; no
-/// hidden state mutation happens -- calling it twice yields the
-/// same `Vec` both times until a new event lands. Accepts any view
-/// that exposes `&EventStream` (the shared surface on both
+/// The stream's `events_after(EventCursor::Start)` is the canonical
+/// read; no hidden state mutation happens -- calling it twice yields
+/// the same `Vec` both times until a new event lands. Accepts any
+/// view that exposes `&EventStream` (the shared surface on both
 /// [`BuiltSession`] and [`TuiSession`]).
 fn observed_events(
     stream: &harness_driver::EventStream,
 ) -> Vec<Arc<harness_core::event_envelope::ObservedEvent>> {
-    match stream.events_since(0) {
-        EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
-        EventsSinceOutcome::CursorExpired { oldest_alive } => {
-            // Re-anchor at oldest_alive so we never lose events that
-            // scrolled out of the bounded deque.
-            match stream.events_since(oldest_alive) {
-                EventsSinceOutcome::Events(events) => events.into_iter().map(Arc::new).collect(),
-                other => panic!("unexpected second-pass outcome: {other:?}"),
+    let mut cursor = EventCursor::Start;
+    let mut out: Vec<Arc<harness_core::event_envelope::ObservedEvent>> = Vec::new();
+    loop {
+        match stream.events_after(cursor) {
+            EventsAfterOutcome::Events { events, next } => {
+                if events.is_empty() {
+                    break;
+                }
+                out.extend(events.into_iter().map(Arc::new));
+                cursor = next;
+                if cursor == stream.checkpoint() {
+                    break;
+                }
+            }
+            EventsAfterOutcome::CursorExpired { .. } => {
+                cursor = stream.retained_start();
             }
         }
     }
+    out
 }
 
 fn event_kinds(observed: &[Arc<harness_core::event_envelope::ObservedEvent>]) -> Vec<&'static str> {
@@ -490,28 +500,34 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     // second one (after the second panel-driven "ok" round) waits on a
     // single fresh turn_completed event with a fresh deadline.
     //
-    // Note: `stream().cursor()` returns the sequence of the latest
-    // event currently in the deque. `events_since(c)` returns events
-    // with `sequence >= c` (so the cursor event itself is included);
-    // the conventional "next-event cursor" is `cursor + 1`.
-    let cursor_after_first = tui.stream().cursor().saturating_add(1);
+    // Note: `stream().checkpoint()` returns the cursor for the
+    // position after all currently observed events; an exclusive
+    // `events_after(checkpoint())` therefore returns only the events
+    // strictly after the first turn, exactly what the previous
+    // `cursor() + 1` shim used to compute.
+    let cursor_after_first = tui.stream().checkpoint();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut second_turn_seen = false;
     while !second_turn_seen && tokio::time::Instant::now() < deadline {
         // Step the runtime to drain any pending harness events.
         let _ = tui.step();
         // Read the post-cursor portion of the stream and count
-        // turn_completed events. `cursor_after_first` is `cursor + 1`,
+        // turn_completed events. `cursor_after_first` is `checkpoint`,
         // so the first turn's events are excluded and only NEW
         // turn_completed events count.
-        let post = tui.stream().events_since(cursor_after_first);
-        if let harness_driver::EventsSinceOutcome::Events(events) = post {
-            let count = events
-                .iter()
-                .filter(|oe| common::event_kind(&*oe.event) == "turn_completed")
-                .count();
-            if count >= 1 {
-                second_turn_seen = true;
+        match tui.stream().events_after(cursor_after_first) {
+            harness_driver::EventsAfterOutcome::Events { events, .. } => {
+                let count = events
+                    .iter()
+                    .filter(|oe| common::event_kind(&*oe.event) == "turn_completed")
+                    .count();
+                if count >= 1 {
+                    second_turn_seen = true;
+                }
+            }
+            harness_driver::EventsAfterOutcome::CursorExpired { .. } => {
+                // first turn's events have scrolled out of retention;
+                // the second turn's events must still be visible.
             }
         }
         tokio::task::yield_now().await;
