@@ -617,9 +617,10 @@ impl TuiBuilder {
 
 /// Production embedding surface for non-terminal TUI hosts.
 ///
-/// Embedders (e.g. the harness-driver's TUI-mode session) drive a
-/// [`Runtime`] directly rather than going through the live
-/// [`Tui`] event loop. Always available.
+/// Always available. Mirrors the runtime setup the live
+/// [`Tui`] event loop uses (`TuiBuilder::build`), but lets a caller
+/// drive [`Runtime`] directly without going through the ratatui
+/// event loop.
 pub mod embedded {
     use std::sync::Arc;
 
@@ -629,15 +630,14 @@ pub mod embedded {
     pub use super::StepOutcome;
     pub use crate::layout::{Placed, compute as compute_layout};
 
-    /// Build a runtime wired to `harness` with `plugins` installed, and
-    /// spawn the bridge drain task so any panel whose `update` calls
-    /// `cx.harness().send(...)` (e.g. `ConversationPanel::send_input` on
-    /// Enter) actually delivers to the agent's inbox. Mirrors what the
-    /// production [`super::TuiBuilder::build`] does. The drain's
-    /// `JoinHandle` is dropped via [`drop`] (rather than `let _ =`) to
-    /// satisfy `clippy::let_underscore_future`; the harness outlives any
-    /// test that holds the runtime, and the channel closes when the
-    /// runtime drops, ending the task.
+    /// Build a runtime wired to `harness` with `plugins` installed,
+    /// and spawn the bridge drain task so any panel whose `update`
+    /// calls `cx.harness().send(...)` actually delivers.
+    ///
+    /// The drain's `JoinHandle` is dropped via [`drop`] (rather than
+    /// `let _ =`) to satisfy `clippy::let_underscore_future`; the
+    /// harness outlives any caller that holds the runtime, and the
+    /// channel closes when the runtime drops, ending the task.
     pub fn with(harness: Arc<Harness>, plugins: Vec<Box<dyn Plugin>>) -> Runtime {
         let (bridge, rx) = HarnessBridge::new(harness.clone());
         drop(spawn_drain(harness, rx));
@@ -645,9 +645,11 @@ pub mod embedded {
     }
 }
 
-/// Always-public methods on [`Runtime`] used by both the live `Tui` loop
-/// and by external embedders (e.g. `harness-driver`'s `TuiSession`).
-/// These are reachable without the `test-utils` feature.
+/// Always-public methods on [`Runtime`].
+///
+/// These are reachable without the `test-utils` feature. Reachable
+/// from both the live [`crate::runtime::Tui`] event loop and any
+/// external embedder that drives [`Runtime`] directly.
 impl Runtime {
     /// Inject a harness event to be processed on the next `step_one`.
     pub fn inject_harness(&mut self, ev: Arc<dyn HarnessEvent>) {
@@ -679,10 +681,13 @@ impl Runtime {
         if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp }
     }
     /// Apply pending commands and dispatch the auto-generated TuiEvents
-    /// (PanelOpened, PanelClosed, FocusChanged) to plugins/panels, draining
-    /// the TuiEvent queue. The production loop dispatches these in the
-    /// next step(); the test helpers collapse that into one call so
-    /// tests don't have to drain lifecycle noise.
+    /// (PanelOpened, PanelClosed, FocusChanged) to plugins/panels,
+    /// draining the TuiEvent queue.
+    ///
+    /// Callers typically invoke this once per
+    /// [`step_one`](Self::step_one) to keep panel state and TuiEvent
+    /// consumers in sync after dispatching any injected events.
+    /// Calling it again without new work is a no-op.
     pub fn commit_commands(&mut self) {
         Runtime::apply_commands(self);
         while let Some(ev) = self.pending_tui.pop_front() {
@@ -970,7 +975,7 @@ mod tests {
             as Arc<dyn HarnessEvent>
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "current_thread")]
     async fn panels_receive_broadcast_harness_events() {
         let mut rt = test_seam::runtime();
         let id = rt.open_panel(Box::new(RecordingPanel::new()));
@@ -1001,7 +1006,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "current_thread")]
     async fn plugin_uses_tui_message_open_variant() {
         struct MyMsg;
         impl Message for MyMsg {
@@ -1017,7 +1022,7 @@ mod tests {
         let _ = rt.step_one();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "current_thread")]
     async fn id_ownership_rule_rejects_orphan_close() {
         let mut rt = test_seam::runtime();
         let a = rt.open_panel(Box::new(RecordingPanel::new()));
@@ -1031,7 +1036,7 @@ mod tests {
         assert!(rt.panels().contains_key(&b), "B must survive A's close attempt");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "current_thread")]
     async fn panel_opens_and_focuses_on_first_main() {
         let mut rt = test_seam::runtime();
         let id = rt.open_panel(Box::new(RecordingPanel::new()));
@@ -1039,7 +1044,7 @@ mod tests {
         assert_eq!(rt.focus(), Some(id));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "current_thread")]
     async fn modal_opens_then_close_restores_focus() {
         let mut rt = test_seam::runtime();
         let main = rt.open_panel(Box::new(RecordingPanel::new()));
@@ -1067,7 +1072,7 @@ mod tests {
         assert!(rt.modal_stack().is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "current_thread")]
     async fn broadcast_tui_event_reaches_every_panel() {
         let mut rt = test_seam::runtime();
         rt.open_panel(Box::new(RecordingPanel::new()));
@@ -1084,7 +1089,7 @@ mod tests {
         assert!(count >= 3, "expected at least 3 tui events, got {count}");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "current_thread")]
     async fn sidebar_placement_does_not_become_focusable_until_cycle() {
         struct SidebarPanel;
         impl Panel for SidebarPanel {
