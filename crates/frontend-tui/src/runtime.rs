@@ -615,89 +615,140 @@ impl TuiBuilder {
     }
 }
 
-/// Test-only API. Lets integration tests construct a runtime, inject events,
-/// and step the dispatch loop without a real terminal or harness.
-#[doc(hidden)]
-pub mod test_seam {
+/// Production embedding surface for non-terminal TUI hosts.
+///
+/// Embedders (e.g. the harness-driver's TUI-mode session) drive a
+/// [`Runtime`] directly rather than going through the live
+/// [`Tui`] event loop. Always available.
+pub mod embedded {
+    use std::sync::Arc;
+
+    use harness_core::Harness;
+
+    use super::{HarnessBridge, Plugin, Runtime, spawn_drain};
     pub use super::StepOutcome;
+    pub use crate::layout::{Placed, compute as compute_layout};
+
+    /// Build a runtime wired to `harness` with `plugins` installed, and
+    /// spawn the bridge drain task so any panel whose `update` calls
+    /// `cx.harness().send(...)` (e.g. `ConversationPanel::send_input` on
+    /// Enter) actually delivers to the agent's inbox. Mirrors what the
+    /// production [`super::TuiBuilder::build`] does. The drain's
+    /// `JoinHandle` is dropped via [`drop`] (rather than `let _ =`) to
+    /// satisfy `clippy::let_underscore_future`; the harness outlives any
+    /// test that holds the runtime, and the channel closes when the
+    /// runtime drops, ending the task.
+    pub fn with(harness: Arc<Harness>, plugins: Vec<Box<dyn Plugin>>) -> Runtime {
+        let (bridge, rx) = HarnessBridge::new(harness.clone());
+        drop(spawn_drain(harness, rx));
+        Runtime::new(bridge, plugins)
+    }
+}
+
+/// Always-public methods on [`Runtime`] used by both the live `Tui` loop
+/// and by external embedders (e.g. `harness-driver`'s `TuiSession`).
+/// These are reachable without the `test-utils` feature.
+impl Runtime {
+    /// Inject a harness event to be processed on the next `step_one`.
+    pub fn inject_harness(&mut self, ev: Arc<dyn HarnessEvent>) {
+        self.pending_harness.push_back(ev);
+    }
+    /// Inject an input event to be processed on the next `step_one`.
+    pub fn inject_input(&mut self, ev: InputEvent) {
+        self.pending_input.push_back(ev);
+    }
+    /// Process one injected event (or return `NoOp` if none pending).
+    /// Returns the step outcome. Use [`commit_commands`] afterwards.
+    pub fn step_one(&mut self) -> StepOutcome {
+        if self.observe_quit() {
+            return StepOutcome::Quit;
+        }
+        if let Some(ev) = self.pending_harness.pop_front() {
+            self.dispatch_broadcast(&Event::Harness(ev));
+        } else if let Some(ev) = self.pending_tui.pop_front() {
+            self.dispatch_broadcast(&Event::Tui(ev));
+        } else if let Some(ev) = self.pending_input.pop_front() {
+            let ev = Event::Input(ev);
+            if self.direct(&ev) == Handled::Consumed && self.quit_requested {
+                Runtime::apply_commands(self);
+                return StepOutcome::Quit;
+            }
+        } else {
+            return StepOutcome::NoOp;
+        }
+        if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp }
+    }
+    /// Apply pending commands and dispatch the auto-generated TuiEvents
+    /// (PanelOpened, PanelClosed, FocusChanged) to plugins/panels, draining
+    /// the TuiEvent queue. The production loop dispatches these in the
+    /// next step(); the test helpers collapse that into one call so
+    /// tests don't have to drain lifecycle noise.
+    pub fn commit_commands(&mut self) {
+        Runtime::apply_commands(self);
+        while let Some(ev) = self.pending_tui.pop_front() {
+            self.dispatch_broadcast(&Event::Tui(ev));
+        }
+    }
+    pub fn open_panel(&mut self, panel: Box<dyn Panel>) -> PanelId {
+        let id = PanelId::alloc();
+        self.pending.push(Command::Open(id, panel));
+        id
+    }
+    pub fn panels_mut(&mut self) -> &mut HashMap<PanelId, PanelEntry> {
+        &mut self.panels
+    }
+    /// Current dirty flag. Set by runtime commands (open/close/focus)
+    /// and by global key bindings; cleared by the caller after a draw.
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+    /// Clear the dirty flag. The driver calls this after a successful
+    /// `Terminal::draw` so the next `step_one` returns `NoOp` when no
+    /// further events are pending.
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+    pub fn bridge(&self) -> &crate::bridge::HarnessBridge {
+        &self.bridge
+    }
+}
+
+/// Test injection API. Lets integration tests construct a runtime,
+/// inject events, and step the dispatch loop without a real terminal
+/// or harness. Gated behind `feature = "test-utils"` (always available
+/// in-crate under `cargo test`).
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_seam {
     use super::*;
     use crate::event::Message;
 
-    /// Build a runtime wired to a fresh empty harness with no plugins. Used
-    /// by the in-crate unit tests; consumers outside the crate should use
-    /// [`with`] to attach their own harness and plugin list.
+    pub use super::StepOutcome;
+    pub use crate::layout::Placed;
+    pub use crate::layout::compute as compute_layout;
+
+    /// Build a runtime wired to a fresh empty harness with no plugins.
+    /// Used by the in-crate unit tests; consumers outside the crate
+    /// should use [`super::embedded::with`] to attach their own harness
+    /// and plugin list.
     pub fn runtime() -> Runtime {
         let harness: Arc<Harness> = Arc::new(Harness::builder().build());
         let (bridge, _rx) = HarnessBridge::new(harness);
         Runtime::new(bridge, Vec::new())
     }
 
-    /// Build a runtime wired to `harness` with `plugins` installed, and
-    /// spawn the bridge drain task so any panel whose `update` calls
-    /// `cx.harness().send(...)` (e.g. `ConversationPanel::send_input` on
-    /// Enter) actually delivers to the agent's inbox. Mirrors what the
-    /// production [`TuiBuilder::build`] does. The drain's `JoinHandle` is
-    /// dropped via [`drop`] (rather than `let _ =`) to satisfy
-    /// `clippy::let_underscore_future`; the harness outlives any test
-    /// that holds the runtime, and the channel closes when the runtime
-    /// drops, ending the task.
-    pub fn with(harness: Arc<Harness>, plugins: Vec<Box<dyn Plugin>>) -> Runtime {
-        let (bridge, rx) = HarnessBridge::new(harness.clone());
-        drop(spawn_drain(harness, rx));
-        Runtime::new(bridge, plugins)
-    }
-
-    pub use crate::layout::Placed;
-    pub use crate::layout::compute as compute_layout;
-
     pub fn alloc_panel() -> PanelId {
         PanelId::alloc()
     }
 
     impl Runtime {
-        /// Inject a harness event to be processed on the next `step_one`.
-        pub fn inject_harness(&mut self, ev: Arc<dyn HarnessEvent>) {
-            self.pending_harness.push_back(ev);
-        }
         /// Inject a tui event to be processed on the next `step_one`.
         pub fn inject_tui(&mut self, ev: TuiEvent) {
             self.pending_tui.push_back(ev);
         }
-        /// Inject an input event to be processed on the next `step_one`.
-        pub fn inject_input(&mut self, ev: InputEvent) {
-            self.pending_input.push_back(ev);
-        }
-        /// Process one injected event (or return `NoOp` if none pending).
-        /// Returns the step outcome. Use [`commit_commands`] afterwards.
-        pub fn step_one(&mut self) -> StepOutcome {
-            if self.observe_quit() {
-                return StepOutcome::Quit;
-            }
-            if let Some(ev) = self.pending_harness.pop_front() {
-                self.dispatch_broadcast(&Event::Harness(ev));
-            } else if let Some(ev) = self.pending_tui.pop_front() {
-                self.dispatch_broadcast(&Event::Tui(ev));
-            } else if let Some(ev) = self.pending_input.pop_front() {
-                let ev = Event::Input(ev);
-                if self.direct(&ev) == Handled::Consumed && self.quit_requested {
-                    Runtime::apply_commands(self);
-                    return StepOutcome::Quit;
-                }
-            } else {
-                return StepOutcome::NoOp;
-            }
-            if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp }
-        }
-        /// Apply pending commands and dispatch the auto-generated TuiEvents
-        /// (PanelOpened, PanelClosed, FocusChanged) to plugins/panels, draining
-        /// the TuiEvent queue. The production loop dispatches these in the
-        /// next step(); the test_seam collapses that into one call so tests
-        /// don't have to drain lifecycle noise.
-        pub fn commit_commands(&mut self) {
-            Runtime::apply_commands(self);
-            while let Some(ev) = self.pending_tui.pop_front() {
-                self.dispatch_broadcast(&Event::Tui(ev));
-            }
+        /// Test-only entry to the id-ownership close check.
+        pub fn queue_close_checked_pub(&mut self, owner: PanelId, target: PanelId) {
+            self.queue_close_checked(owner, target);
         }
         pub fn focus(&self) -> Option<PanelId> {
             self.focus
@@ -705,27 +756,8 @@ pub mod test_seam {
         pub fn panels(&self) -> &HashMap<PanelId, PanelEntry> {
             &self.panels
         }
-        pub fn panels_mut(&mut self) -> &mut HashMap<PanelId, PanelEntry> {
-            &mut self.panels
-        }
         pub fn modal_stack(&self) -> &[PanelId] {
             &self.modal_stack
-        }
-        /// Current dirty flag. Set by runtime commands (open/close/focus)
-        /// and by global key bindings; cleared by the caller after a draw.
-        pub fn dirty(&self) -> bool {
-            self.dirty
-        }
-        /// Clear the dirty flag. The driver calls this after a successful
-        /// `Terminal::draw` so the next `step_one` returns `NoOp` when no
-        /// further events are pending.
-        pub fn clear_dirty(&mut self) {
-            self.dirty = false;
-        }
-        pub fn open_panel(&mut self, panel: Box<dyn Panel>) -> PanelId {
-            let id = PanelId::alloc();
-            self.pending.push(Command::Open(id, panel));
-            id
         }
         pub fn close_panel(&mut self, id: PanelId) {
             self.pending.push(Command::Close(id));
@@ -736,20 +768,12 @@ pub mod test_seam {
         pub fn emit(&mut self, message: Box<dyn Message>) {
             self.pending.push(Command::Emit(message));
         }
-        pub fn bridge(&self) -> &crate::bridge::HarnessBridge {
-            &self.bridge
-        }
-        /// Test-only entry to the id-ownership close check.
-        pub fn queue_close_checked_pub(&mut self, owner: PanelId, target: PanelId) {
-            self.queue_close_checked(owner, target);
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builtins::ConversationPanel;
     use crate::event::InputEvent;
     use crossterm::event::KeyCode;
     use crossterm::event::KeyEvent;
@@ -877,5 +901,210 @@ mod tests {
             "second press within DOUBLE_PRESS_WINDOW must quit even with a focused panel"
         );
         assert!(rt.quit_requested);
+    }
+
+    // ------------------------------------------------------------------
+    // Tests moved from `crates/frontend-tui/tests/runtime.rs` so they
+    // compile under `cfg(any(test, feature = "test-utils"))` instead of
+    // needing an integration-test special case. They share the runtime's
+    // own `test_seam` module and stay co-located with the dispatcher.
+    // ------------------------------------------------------------------
+
+    use std::any::Any;
+
+    use crate::event::Message;
+    use crate::Constraint;
+    use crate::Event;
+    use crate::Handled;
+    use crate::Panel;
+    use crate::PanelContext;
+    use crate::Placement;
+    use crate::Side;
+    use crate::TuiEvent;
+    use harness_core::Event as HarnessEvent;
+    use harness_core::event::AgentSpawned;
+    use harness_core::event::MessageAppended;
+    use ratatui::Frame;
+    use ratatui::layout::Rect;
+
+    #[derive(Default)]
+    struct RecordingPanel {
+        events: Vec<String>,
+    }
+
+    impl RecordingPanel {
+        fn new() -> Self {
+            Self::default()
+        }
+    }
+
+    impl Panel for RecordingPanel {
+        fn placement(&self) -> Placement {
+            Placement::Main
+        }
+
+        fn update(&mut self, event: &Event, _cx: &mut PanelContext<'_>) -> Handled {
+            match event {
+                Event::Harness(_) => self.events.push("harness".into()),
+                Event::Tui(_) => self.events.push("tui".into()),
+                Event::Input(_) => self.events.push("input".into()),
+            }
+            Handled::Ignored
+        }
+
+        fn draw(&mut self, _frame: &mut Frame, _area: Rect, _focused: bool) {}
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn spawn_event(agent: AgentId) -> Arc<dyn HarnessEvent> {
+        Arc::new(AgentSpawned { agent, parent: None, policy: "Chat".into() })
+            as Arc<dyn HarnessEvent>
+    }
+
+    fn appended_event(agent: AgentId) -> Arc<dyn HarnessEvent> {
+        let message = harness_core::Message::user("hi");
+        Arc::new(MessageAppended { agent, message: Arc::new(message) })
+            as Arc<dyn HarnessEvent>
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn panels_receive_broadcast_harness_events() {
+        let mut rt = test_seam::runtime();
+        let id = rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.commit_commands();
+
+        rt.inject_harness(spawn_event(AgentId::alloc()));
+        rt.inject_harness(appended_event(AgentId::alloc()));
+        let _ = rt.step_one();
+        let _ = rt.step_one();
+        rt.commit_commands();
+
+        let panel = rt
+            .panels()
+            .get(&id)
+            .expect("panel still registered")
+            .panel
+            .as_any()
+            .downcast_ref::<RecordingPanel>()
+            .expect("RecordingPanel downcast");
+        let harness_events: Vec<&String> = panel
+            .events
+            .iter()
+            .filter(|e| e.as_str() == "harness")
+            .collect();
+        assert_eq!(
+            harness_events,
+            vec![&"harness".to_string(), &"harness".to_string()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plugin_uses_tui_message_open_variant() {
+        struct MyMsg;
+        impl Message for MyMsg {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let mut rt = test_seam::runtime();
+        rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.commit_commands();
+        rt.emit(Box::new(MyMsg));
+        rt.commit_commands();
+        let _ = rt.step_one();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn id_ownership_rule_rejects_orphan_close() {
+        let mut rt = test_seam::runtime();
+        let a = rt.open_panel(Box::new(RecordingPanel::new()));
+        let b = rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.commit_commands();
+        assert!(rt.panels().contains_key(&a));
+        assert!(rt.panels().contains_key(&b));
+
+        rt.queue_close_checked_pub(a, b);
+        rt.commit_commands();
+        assert!(rt.panels().contains_key(&b), "B must survive A's close attempt");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn panel_opens_and_focuses_on_first_main() {
+        let mut rt = test_seam::runtime();
+        let id = rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.commit_commands();
+        assert_eq!(rt.focus(), Some(id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn modal_opens_then_close_restores_focus() {
+        let mut rt = test_seam::runtime();
+        let main = rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.commit_commands();
+        struct ModalPanel;
+        impl Panel for ModalPanel {
+            fn placement(&self) -> Placement {
+                Placement::Modal
+            }
+            fn update(&mut self, _e: &Event, _cx: &mut PanelContext<'_>) -> Handled {
+                Handled::Ignored
+            }
+            fn draw(&mut self, _f: &mut Frame, _a: Rect, _focused: bool) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let modal = rt.open_panel(Box::new(ModalPanel));
+        rt.commit_commands();
+        assert_eq!(rt.focus(), Some(modal));
+        assert_eq!(rt.modal_stack(), &[modal]);
+        rt.close_panel(modal);
+        rt.commit_commands();
+        assert_eq!(rt.focus(), Some(main));
+        assert!(rt.modal_stack().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn broadcast_tui_event_reaches_every_panel() {
+        let mut rt = test_seam::runtime();
+        rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.commit_commands();
+        rt.inject_tui(TuiEvent::Tick);
+        let _ = rt.step_one();
+        let mut count = 0;
+        for entry in rt.panels().values() {
+            let p = entry.panel.as_any().downcast_ref::<RecordingPanel>().unwrap();
+            count += p.events.iter().filter(|e| e.as_str() == "tui").count();
+        }
+        assert!(count >= 3, "expected at least 3 tui events, got {count}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sidebar_placement_does_not_become_focusable_until_cycle() {
+        struct SidebarPanel;
+        impl Panel for SidebarPanel {
+            fn placement(&self) -> Placement {
+                Placement::Sidebar { side: Side::Left, width: Constraint::Percent(20) }
+            }
+            fn update(&mut self, _event: &Event, _cx: &mut PanelContext<'_>) -> Handled {
+                Handled::Ignored
+            }
+            fn draw(&mut self, _frame: &mut Frame, _area: Rect, _focused: bool) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let mut rt = test_seam::runtime();
+        rt.open_panel(Box::new(SidebarPanel));
+        rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.commit_commands();
+        let focus_id = rt.focus().unwrap();
+        let focused = rt.panels().get(&focus_id).unwrap().panel.as_any();
+        assert!(focused.downcast_ref::<RecordingPanel>().is_some());
     }
 }

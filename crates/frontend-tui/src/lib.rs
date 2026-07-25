@@ -29,5 +29,7 @@ pub use panel::Side;
 pub use runtime::QuitHandle;
 pub use runtime::Tui;
 pub use runtime::TuiBuilder;
+pub use runtime::embedded;
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-utils"))]
 pub use runtime::test_seam;

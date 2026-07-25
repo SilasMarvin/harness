@@ -517,8 +517,8 @@ impl DriverSessionBuilder {
                 Ok(BuiltSession::HarnessOnly(session))
             }
             EventMode::WithTui { width, height } => {
-                use frontend_tui::test_seam;
-                let mut runtime = test_seam::with(harness.clone(), self.plugins);
+                use frontend_tui::embedded;
+                let mut runtime = embedded::with(harness.clone(), self.plugins);
                 for panel in self.panels {
                     let _ = runtime.open_panel(panel);
                 }
@@ -2367,7 +2367,7 @@ impl TuiSession {
     /// `StepError::Io` (terminal draw failure) under real-backend
     /// configuration; the test backend is infallible.
     pub fn step(&mut self) -> Result<StepOutcome, StepError> {
-        use frontend_tui::test_seam;
+        use frontend_tui::embedded;
         let tui = &mut self.tui;
         // Round 2 fix #5: drain the TUI receiver and explicitly
         // match `Lagged(_)` instead of swallowing it via
@@ -2409,9 +2409,9 @@ impl TuiSession {
         let inner = tui.runtime.step_one();
         tui.runtime.commit_commands();
 
-        if inner == test_seam::StepOutcome::Drew || tui.runtime.dirty() {
+        if inner == embedded::StepOutcome::Drew || tui.runtime.dirty() {
             let area = tui.terminal.get_frame().area();
-            let placed = test_seam::compute_layout(&tui.runtime, area);
+            let placed = embedded::compute_layout(&tui.runtime, area);
             let runtime_ref = &mut tui.runtime;
             tui.terminal.draw(|f| {
                 for p in &placed {
@@ -2424,9 +2424,9 @@ impl TuiSession {
         }
 
         Ok(match inner {
-            test_seam::StepOutcome::Quit => StepOutcome::Quit,
-            test_seam::StepOutcome::Drew => StepOutcome::Drew,
-            test_seam::StepOutcome::NoOp => StepOutcome::NoOp,
+            embedded::StepOutcome::Quit => StepOutcome::Quit,
+            embedded::StepOutcome::Drew => StepOutcome::Drew,
+            embedded::StepOutcome::NoOp => StepOutcome::NoOp,
         })
     }
 
@@ -2483,7 +2483,7 @@ impl TuiSession {
     }
 
     /// Inject a synthetic harness event for the next [`Self::step`].
-    /// Mirrors the `test_seam::Runtime::inject_harness` extension
+    /// Mirrors the `Runtime::inject_harness` extension
     /// point but is reachable through the public [`TuiSession`]
     /// surface so external integration tests (in
     /// `harness-driver/tests/`) do not need to fish through

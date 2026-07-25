@@ -18,6 +18,9 @@ parking_lot  = { workspace = true }
 tracing      = { workspace = true }
 anyhow       = { workspace = true }
 
+[features]
+test-utils = []
+
 [dev-dependencies]
 harness-core = { workspace = true }
 tokio        = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }
