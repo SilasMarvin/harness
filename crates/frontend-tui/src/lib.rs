@@ -11,6 +11,7 @@ pub mod layout;
 pub mod panel;
 pub mod runtime;
 
+pub use bridge::BridgeError;
 pub use bridge::HarnessBridge;
 pub use event::Event;
 pub use event::HarnessEvent;

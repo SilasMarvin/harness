@@ -1,18 +1,9 @@
 //! Typed outcomes for driver actions (`send` / `request_cancel`).
 //!
-//! Phase 5 makes the driver action surface honest: `send` is
-//! asynchronous and returns once the mailbox has accepted the delivery
-//! ([`DeliveryOutcome::Accepted`] — harness-only mode) or has been
-//! synchronously enqueued for delivery through the existing
-//! awaiting the mailbox directly (Round 2 fix #2)
-//! mode). `request_cancel` is synchronous and reports whether a live
+//! `send` awaits mailbox acceptance in harness-only mode and the frontend
+//! bridge's completion in TUI mode. Both modes expose the same typed outcome
+//! matrix. `request_cancel` remains synchronous and reports whether a live
 //! agent was resolved.
-//!
-//! The outcomes are typed so callers can distinguish "delivered" from
-//! "agent no longer live" from "mailbox closed mid-flight" without
-//! string-matching error messages. The previous driver surface
-//! returned `anyhow::Result<()>` for both, collapsing every failure
-//! mode into a single channel; Phase 5 un-collapses them.
 
 use std::sync::Arc;
 use std::sync::PoisonError;
@@ -23,20 +14,13 @@ use crate::stream::EventCursor;
 
 /// Outcome of an awaited [`crate::BuiltSession::send`] call.
 ///
-/// Round 2 fix #2: the previous `Bridged` variant documented the
-/// TUI-mode "synchronous enqueue" fallback while
-/// `frontend_tui::HarnessBridge::send` was fire-and-forget. The
-/// bridge has been upgraded to await the mailbox directly; both
-/// modes now return [`DeliveryOutcome::Accepted`] on successful
-/// mailbox acceptance.
+/// `Accepted` means the target inbox accepted one signal. The TUI bridge
+/// waits for its serial drain task to report that same inbox push, so the
+/// outcome has the same meaning in both session modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryOutcome {
-    /// The mailbox accepted the delivery. The
-    /// `Address::send(Signal::Deliver(...))` future resolved with
-    /// `Ok(())` before `send` returned. Backpressure is honoured;
-    /// the caller knows the delivery landed in the agent's inbox.
-    /// Identical semantics for harness-only and TUI modes after
-    /// the Round 2 bridge upgrade.
+    /// The target inbox accepted the signal. The acceptance is an inbox
+    /// queue operation; it does not mean the agent has processed the signal.
     Accepted,
     /// The agent is not in the live map. Either the id was never
     /// spawned through this harness, or the agent has already
@@ -50,10 +34,6 @@ pub enum DeliveryOutcome {
     /// and the mailbox push.
     MailboxClosed,
     /// The session is shutting down; the send was not dispatched.
-    /// Reserved for Phase 6 (session-owned shutdown). The variant
-    /// exists today so the public shape matches the long-term spec;
-    /// `send` will produce it once Phase 6 wires the session shutdown
-    /// signal into the harness's cancellation token.
     ShuttingDown,
 }
 
@@ -83,23 +63,20 @@ pub enum CancelOutcome {
 
 /// Errors that abort a `send` / `request_cancel` call before the
 /// outcome can be determined.
-///
-/// The only current source is a poisoned mutex on the session's
-/// internal tracking state (the finished-agent set). A real I/O
-/// error from a future real-terminal backend would land here too,
-/// but Phase 5 has no such path; the `TestBackend` the harness-driver
-/// configures is infallible at the type level.
 #[derive(Debug)]
 pub enum ActionError {
+    /// The TUI bridge queue or its completion drain is unavailable.
+    BridgeUnavailable,
     /// The session's internal tracking state was poisoned. The caller
-    /// cannot retry; this is a logic bug in the driver or in a
-    /// test that panicked while holding the lock.
+    /// cannot retry; this is a logic bug in the driver or in a test that
+    /// panicked while holding the lock.
     StatePoisoned,
 }
 
 impl std::fmt::Display for ActionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::BridgeUnavailable => write!(f, "frontend bridge unavailable"),
             Self::StatePoisoned => write!(f, "harness-driver internal state was poisoned"),
         }
     }

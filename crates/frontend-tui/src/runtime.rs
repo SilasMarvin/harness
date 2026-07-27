@@ -632,7 +632,7 @@ pub mod embedded {
 
     /// Build a runtime wired to `harness` with `plugins` installed,
     /// and spawn the bridge drain task so any panel whose `update`
-    /// calls `cx.harness().send(...)` actually delivers.
+    /// calls `cx.harness().enqueue_delivery(...)` actually delivers.
     ///
     /// The drain's `JoinHandle` is dropped via [`drop`] (rather than
     /// `let _ =`) to satisfy `clippy::let_underscore_future`; the

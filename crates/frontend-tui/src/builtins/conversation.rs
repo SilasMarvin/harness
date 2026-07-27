@@ -192,7 +192,9 @@ impl ConversationPanel {
         }
         self.history_pos = None;
         let content: harness_core::Content = vec![Box::new(HText { text })];
-        cx.harness().send(self.agent, content);
+        if let Err(error) = cx.harness().enqueue_delivery(self.agent, content) {
+            tracing::warn!(agent = self.agent.as_u64(), %error, "conversation delivery rejected");
+        }
     }
 
     fn history_up(&mut self) {

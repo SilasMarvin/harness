@@ -50,6 +50,7 @@ use anyhow::Context;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
+use frontend_tui::BridgeError;
 use frontend_tui::InputEvent;
 use frontend_tui::Panel;
 use frontend_tui::PanelId;
@@ -494,14 +495,9 @@ impl DriverSessionBuilder {
 
         match self.mode {
             EventMode::HarnessOnly => {
-                // The harness-only view calls `Address::send` directly
-                // from `send` (no bridge channel, no background drain
-                // task). Phase 5 deletes the previous
-                // `mpsc::UnboundedSender<BridgeCommand>` /
-                // `spawn_drain` pair; the `send` future IS the
-                // backpressured delivery. We hold the `event_log` Arc
-                // inside the typed view so the destination-writing
-                // observer stays alive across the session lifetime.
+                // Harness-only sends push directly to the resolved agent inbox.
+                // The view retains `event_log` so its destination-writing
+                // observer remains alive for the session lifetime.
                 let session = HarnessSession {
                     harness,
                     #[allow(dead_code)]
@@ -1669,53 +1665,18 @@ impl HarnessSession {
         }
     }
 
-    /// Awaited, backpressured delivery of `content` to `agent`'s
-    /// mailbox. The harness's `AgentRef::address` resolves to a
-    /// fresh `Address`, which is `await`ed for the `Signal::Deliver`
-    /// push. The future resolves once the mailbox has accepted the
-    /// signal — no background queue, no fire-and-forget.
+    /// Deliver `content` directly to `agent`'s inbox.
     ///
-    /// Outcomes:
-    /// - [`DeliveryOutcome::UnknownAgent`]: the agent is not in the live map. `Address::send` was
-    ///   not called.
-    /// - [`DeliveryOutcome::Accepted`]: the mailbox push resolved with `Ok(())`. Backpressure is
-    ///   honoured.
-    /// - [`DeliveryOutcome::MailboxClosed`]: the inbox returned `Err(Error::Closed)` — the owning
-    ///   `AgentHandle` was dropped between the live-map lookup and the push.
-    /// - [`DeliveryOutcome::ShuttingDown`]: the session has begun shutting down (see
-    ///   [`Self::shutdown`]). Returned either when the flag is already set at call time or when the
-    ///   flag flips while the awaited mailbox push is in flight. The latter is implemented via
-    ///   `tokio::select!` so a parked future resolves within a yield of the shutdown call rather
-    ///   than waiting on the mailbox push.
+    /// The operation first resolves the live agent, then awaits one inbox push.
+    /// Inbox acceptance does not mean the agent has processed the signal.
+    ///
+    /// [`DeliveryOutcome::ShuttingDown`] takes precedence when shutdown has
+    /// started, including when it begins while the inbox push is pending.
+    /// Otherwise the result distinguishes an unknown agent, an accepted signal,
+    /// and a mailbox that closed after agent resolution.
     ///
     /// **Async**, **borrows `&self`**. Returns
-    /// `Result<DeliveryOutcome, ActionError>`; the `Err` arm carries
-    /// only [`ActionError::StatePoisoned`] (a logic bug in caller
-    /// code).
-    ///
-    /// Awaited mailbox acceptance in harness-only mode: the
-    /// mailbox is enqueued synchronously on each send and the
-    /// future resolves when the mailbox-acceptance token returns.
-    /// A single `DeliveryOutcome` is returned per call — no nested
-    /// outcomes.
-    /// mailbox. The harness's `AgentRef::address` resolves to a
-    /// fresh [`harness_core::mailbox::Address`], which is `await`ed for the
-    /// `Signal::Deliver` push. The future resolves once the mailbox
-    /// has accepted the signal — no background queue, no
-    /// fire-and-forget.
-    ///
-    /// Outcomes:
-    /// - [`DeliveryOutcome::UnknownAgent`]: the agent is not in the live map. `Address::send` was
-    ///   not called.
-    /// - [`DeliveryOutcome::Accepted`]: the mailbox push resolved with `Ok(())`. Backpressure is
-    ///   honoured.
-    /// - [`DeliveryOutcome::MailboxClosed`]: the inbox returned `Err(Error::Closed)` — the owning
-    ///   `AgentHandle` was dropped between the live-map lookup and the push.
-    /// - [`DeliveryOutcome::ShuttingDown`]: the session has begun shutting down (see
-    ///   [`Self::shutdown`]). Returned either when the flag is already set at call time or when the
-    ///   flag flips while the awaited mailbox push is in flight. The latter is implemented via
-    ///   `tokio::select!` so a parked future resolves within a yield of the shutdown call rather
-    ///   than waiting on the mailbox push.
+    /// `Result<DeliveryOutcome, ActionError>`.
     pub async fn send(
         &self,
         agent: AgentId,
@@ -1763,14 +1724,8 @@ impl HarnessSession {
     /// Convenience wrapper around [`Self::send`] for plain-text
     /// payloads.
     ///
-    /// Constructs a one-block [`Content`] containing exactly one
-    /// [`harness_core::Text`] block and forwards to [`Self::send`].
-    /// Convenience over [`Self::send`] for call sites that only
-    /// carry a `&str` — the text is wrapped in a
-    /// `Box<dyn Block>` automatically.
-    ///
-    /// Returns the same `Result<DeliveryOutcome, ActionError>` as
-    /// [`Self::send`]. See that method for the full outcome matrix.
+    /// Constructs a one-block [`Content`] and forwards to [`Self::send`].
+    /// The returned outcome therefore has the same inbox-acceptance contract.
     ///
     /// **Async**, **borrows `&self`**.
     pub async fn send_text(
@@ -1970,9 +1925,8 @@ impl HarnessSession {
 /// (`stream`, `wait_for_*`, `sink_errors`, `shutdown`, `send`,
 /// `send_text`, `request_cancel`, `assert_no_errors_since`).
 ///
-/// Phase 5: `send` is awaited. The TUI bridge awaits the mailbox
-/// directly, so TUI mode returns `DeliveryOutcome::Accepted`
-/// (the previous `Bridged` fallback was removed in Round 2).
+/// `send` submits through the same serialized bridge queue used by panels and
+/// returns after the target inbox accepts or rejects the delivery.
 pub struct TuiSession {
     harness: Arc<Harness>,
     /// See the same field on [`HarnessSession`].
@@ -2109,44 +2063,18 @@ impl TuiSession {
         self.stream.wait_for_event_of_kind(kind, deadline).await
     }
 
-    /// Awaited delivery of `content` to `agent`'s inbox.
+    /// Await delivery of `content` to `agent` through the frontend bridge.
     ///
-    /// Round 2 fix #2: TUI mode awaits the mailbox directly via
-    /// `frontend_tui::HarnessBridge::send_awaited` and returns
-    /// `DeliveryOutcome::Accepted` on success. The previous Phase 5
-    /// `Bridged` fallback has been removed; both modes now satisfy
-    /// the locked mailbox-acceptance contract.
+    /// The bridge resolves the live agent before queueing, serializes the
+    /// delivery with panel-originated deliveries, and returns after the target
+    /// inbox accepts or rejects exactly one signal.
     ///
-    /// `UnknownAgent`, `MailboxClosed`, and `ShuttingDown` outcomes
-    /// are identical for both modes; the harness's live-map and
-    /// inbox closures are observable independently of the bridge
-    /// path.
+    /// [`DeliveryOutcome::ShuttingDown`] takes precedence once session
+    /// shutdown begins. Bridge infrastructure failure is returned as
+    /// [`ActionError::BridgeUnavailable`].
     ///
     /// **Async**, **borrows `&self`**. Returns
     /// `Result<DeliveryOutcome, ActionError>`.
-    ///
-    /// Awaited mailbox acceptance across both modes: TUI awaits
-    /// the mailbox directly via
-    /// `frontend_tui::HarnessBridge::send_awaited` and returns
-    /// `DeliveryOutcome::Accepted` on success; the previous
-    /// `Bridged` fallback has been removed. Both modes now satisfy
-    /// the awaited-mailbox-acceptance contract.
-    /// typed `Bridged` outcome documents that the call handed off to
-    /// the bridge and stopped waiting. A future phase may upgrade the
-    /// bridge so this method returns [`DeliveryOutcome::Accepted`]
-    /// instead.
-    ///
-    /// `UnknownAgent` is identical to the harness-only view; the
-    /// harness's live-map closure is observable independently of the
-    /// bridge path. `MailboxClosed` is unreachable on the TUI path
-    /// today because the bridge enqueue is synchronous and does not
-    /// surface inbox state.
-    ///
-    /// [`DeliveryOutcome::ShuttingDown`] is returned when the
-    /// session has begun shutting down — same precedence rule as
-    /// [`HarnessSession::send`]. The TUI bridge enqueue is
-    /// synchronous so no `tokio::select!` race is needed; the flag
-    /// check at the top is sufficient.
     pub async fn send(
         &self,
         agent: AgentId,
@@ -2155,29 +2083,21 @@ impl TuiSession {
         if self.shutting_down.load(Ordering::Acquire) {
             return Ok(DeliveryOutcome::ShuttingDown);
         }
-        if self.harness.agent(agent).is_none() {
-            return Ok(DeliveryOutcome::UnknownAgent);
-        }
-        // Round 2 fix #2: the TUI bridge now awaits the mailbox
-        // directly via [`frontend_tui::HarnessBridge::send_awaited`].
-        // The typed outcome is identical to the harness-only view
-        // (Accepted on mailbox push, MailboxClosed on inbox
-        // closure), so the locked mailbox-acceptance contract is
-        // uniform across both modes.
-        match self.tui.runtime.bridge().send_awaited(agent, content).await {
+        // The bridge resolves the live agent before queueing, preserving
+        // UnknownAgent versus mailbox-closed outcomes at the delivery seam.
+        match self.tui.runtime.bridge().deliver(agent, content).await {
             Ok(()) => Ok(DeliveryOutcome::Accepted),
-            Err(_) => Ok(DeliveryOutcome::MailboxClosed),
+            Err(BridgeError::UnknownAgent) => Ok(DeliveryOutcome::UnknownAgent),
+            Err(BridgeError::MailboxClosed) => Ok(DeliveryOutcome::MailboxClosed),
+            Err(BridgeError::BridgeUnavailable) => Err(ActionError::BridgeUnavailable),
         }
     }
 
     /// Convenience wrapper around [`Self::send`] for plain-text
     /// payloads.
     ///
-    /// Constructs a one-block [`Content`] containing exactly one
-    /// [`harness_core::Text`] block and forwards to [`Self::send`].
-    /// In TUI mode the resulting `send` returns
-    /// `DeliveryOutcome::Accepted` once the awaited mailbox push
-    /// completes (Round 2 fix #2).
+    /// Constructs a one-block [`Content`] and forwards to [`Self::send`].
+    /// The returned outcome therefore has the same inbox-acceptance contract.
     ///
     /// **Async**, **borrows `&self`**.
     pub async fn send_text(

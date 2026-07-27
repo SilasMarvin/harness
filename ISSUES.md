@@ -100,7 +100,7 @@ Validation:
 
 ## ISS-017 — Correct and consolidate send semantics
 
-**Status:** proposed
+**Status:** resolved
 **Severity:** high
 **Affects:** `crates/frontend-tui/src/bridge.rs`,
 `crates/harness-driver/src/session.rs`
@@ -118,19 +118,45 @@ misleading names.
 
 ### Proposed resolution
 
-Choose one canonical delivery contract. Prefer awaited mailbox delivery. If a
-fire-and-forget operation remains necessary, expose the distinction directly
-with semantic names such as `deliver` and `enqueue`, then document their
-failure and backpressure behavior. Remove stale `Bridged` and synchronous-path
-language from `TuiSession::send`.
+Keep two explicit operations because panel updates are synchronous, but route
+both through one serialized bridge queue:
+
+- `enqueue_delivery` returns after queue acceptance;
+- `deliver` carries a one-shot completion and returns after one inbox push;
+- both resolve the live agent before queueing so unknown-agent and
+  mailbox-closed outcomes remain distinct;
+- queue or drain loss returns a typed bridge-unavailable error;
+- dropping an awaited caller after queueing does not cancel delivery.
+
+Document inbox acceptance accurately; the mailbox is an unbounded deque and
+does not provide backpressure.
 
 ### Acceptance criteria
 
-- Every public send operation has one accurate delivery guarantee.
-- Names distinguish delivery from enqueueing without relying on `_awaited`.
-- TUI and harness-only session behavior is intentionally aligned or explicitly
-  documented as different.
-- Tests cover success, unknown agent, closed mailbox, and enqueue failure.
+- Every public delivery operation has one accurate guarantee.
+- Names distinguish queue acceptance from inbox acceptance.
+- Sequential panel and session deliveries share one ordering point.
+- TUI and harness-only session outcomes are intentionally aligned.
+- Tests cover success, unknown agent, closed mailbox, unavailable bridge,
+  ordering, dropped waiters, and exactly-once delivery.
+
+### Resolution
+
+Implemented `HarnessBridge::enqueue_delivery` and `HarnessBridge::deliver` over
+one `BridgeCommand::Deliver` queue. Awaited deliveries use a one-shot
+completion; queue/drain loss maps to `BridgeUnavailable`, and
+`ConversationPanel` reports synchronous enqueue rejection. TUI session sends
+map bridge outcomes to the same accepted/unknown/closed result shape used by
+harness-only sessions. Removed stale `send_awaited`, `Bridged`, review-round,
+and backpressure language from the affected APIs.
+
+Validation:
+
+- `cargo test -p frontend-tui`: 46 passed.
+- `cargo test -p harness-driver`: 112 passed, 2 ignored.
+- `mise check`: passed.
+- `mise test`: passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed.
 
 ---
 
