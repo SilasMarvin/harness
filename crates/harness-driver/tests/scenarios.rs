@@ -10,7 +10,6 @@
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -173,10 +172,6 @@ impl Panel for ScenarioRecordingPanel {
     fn draw(&mut self, frame: &mut Frame, area: Rect, _focused: bool) {
         frame.render_widget(Paragraph::new("."), area);
     }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 // Scenario 4 inline types -- minimal mirror of `crates/plugin-subagent`'s
@@ -273,10 +268,6 @@ impl Panel for InlineSubAgentViewer {
             }
         }
         frame.render_widget(Paragraph::new(out), area);
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 

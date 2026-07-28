@@ -73,13 +73,28 @@ pub trait Plugin {
 
 /// Live, drawable component. Its struct is its model; `update` is the update
 /// step; `draw` is the view step.
-pub trait Panel {
+pub trait Panel: Any {
     fn placement(&self) -> Placement;
     /// Return value matters only for `Event::Input`. Broadcast events ignore it.
     fn update(&mut self, event: &Event, cx: &mut PanelContext<'_>) -> Handled;
     fn draw(&mut self, frame: &mut Frame, area: Rect, focused: bool);
-    /// Downcast hook for tests and tooling. Implementations return `self`.
-    fn as_any(&self) -> &dyn Any;
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils {
+    use std::any::Any;
+
+    use super::Panel;
+
+    pub trait PanelDowncast {
+        fn as_any(&self) -> &dyn Any;
+    }
+
+    impl PanelDowncast for dyn Panel {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
 }
 
 /// Per-call context handed to [`Plugin::update`]. Backed by `&mut Runtime`.

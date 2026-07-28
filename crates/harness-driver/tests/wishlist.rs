@@ -336,9 +336,6 @@ async fn scenario_sub_agent_viewer_open_and_close() {
             f.render_widget(Paragraph::new(text), area);
             self.drew.store(true, std::sync::atomic::Ordering::Release);
         }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
     }
 
     let parent_provider = ScriptedProvider::new(vec![

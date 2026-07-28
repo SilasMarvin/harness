@@ -780,6 +780,7 @@ pub mod test_seam {
 mod tests {
     use super::*;
     use crate::event::InputEvent;
+    use crate::panel::test_utils::PanelDowncast;
     use crossterm::event::KeyCode;
     use crossterm::event::KeyEvent;
     use crossterm::event::KeyModifiers;
@@ -958,10 +959,6 @@ mod tests {
         }
 
         fn draw(&mut self, _frame: &mut Frame, _area: Rect, _focused: bool) {}
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
     }
 
     fn spawn_event(agent: AgentId) -> Arc<dyn HarnessEvent> {
@@ -1058,9 +1055,6 @@ mod tests {
                 Handled::Ignored
             }
             fn draw(&mut self, _f: &mut Frame, _a: Rect, _focused: bool) {}
-            fn as_any(&self) -> &dyn std::any::Any {
-                self
-            }
         }
         let modal = rt.open_panel(Box::new(ModalPanel));
         rt.commit_commands();
@@ -1100,9 +1094,6 @@ mod tests {
                 Handled::Ignored
             }
             fn draw(&mut self, _frame: &mut Frame, _area: Rect, _focused: bool) {}
-            fn as_any(&self) -> &dyn std::any::Any {
-                self
-            }
         }
         let mut rt = test_seam::runtime();
         rt.open_panel(Box::new(SidebarPanel));

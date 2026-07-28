@@ -217,10 +217,6 @@ impl Panel for SubAgentViewer {
             .block(Block::default().borders(Borders::ALL).title("transcript"));
         frame.render_widget(paragraph, inner[1]);
     }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 #[cfg(test)]
@@ -232,6 +228,7 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use frontend_tui::InputEvent;
     use frontend_tui::PanelId;
+    use frontend_tui::panel::test_utils::PanelDowncast;
     use frontend_tui::runtime::Runtime;
     use frontend_tui::test_seam;
     use harness_core::content::Message;

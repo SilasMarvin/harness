@@ -101,10 +101,6 @@ impl Panel for StatusBar {
             .block(Block::default().borders(Borders::ALL).title("status"));
         frame.render_widget(bar, area);
     }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 #[cfg(test)]
@@ -119,6 +115,7 @@ mod tests {
     use harness_core::event::TurnStarted;
 
     use super::*;
+    use crate::panel::test_utils::PanelDowncast;
     use crate::runtime::Runtime;
     use crate::runtime::test_seam;
 

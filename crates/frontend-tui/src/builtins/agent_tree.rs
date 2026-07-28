@@ -130,10 +130,6 @@ impl Panel for AgentTreePanel {
         let list = List::new(items).block(Block::default().borders(Borders::ALL).title("agents"));
         frame.render_widget(list, area);
     }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 #[cfg(test)]
@@ -141,6 +137,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::panel::test_utils::PanelDowncast;
     use crate::runtime::Runtime;
     use crate::runtime::test_seam;
 

@@ -773,7 +773,6 @@ fn spawn_consumer(
 /// #     fn placement(&self) -> frontend_tui::Placement { frontend_tui::Placement::Main }
 /// #     fn update(&mut self, _: &frontend_tui::Event, _: &mut frontend_tui::PanelContext<'_>) -> frontend_tui::Handled { frontend_tui::Handled::Ignored }
 /// #     fn draw(&mut self, _: &mut ratatui::Frame, _: ratatui::layout::Rect, _: bool) {}
-/// #     fn as_any(&self) -> &dyn std::any::Any { self }
 /// # }
 /// ```
 ///

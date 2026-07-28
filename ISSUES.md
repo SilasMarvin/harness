@@ -162,7 +162,7 @@ Validation:
 
 ## ISS-018 — Remove implementation-history language from production docs
 
-**Status:** proposed
+**Status:** resolved
 **Severity:** medium
 **Affects:** production source documentation across `harness-core`,
 `harness-driver`, and `frontend-tui`
@@ -186,6 +186,24 @@ where they organize the local steps of a test and improve readability.
 - Comments do not describe deleted behavior or planned future behavior.
 - Links and API claims resolve to current code.
 - Test-only phase labels are retained only when locally useful.
+
+### Resolution
+
+Rewrote every production-source docblock that referenced `Round N`, `Phase N`, or
+`Spec §N` to describe the present code only. Touched 19 source/test files plus
+the journal-jsonl rehydration regression description; the harness-driver session
+module lost 271 line changes because most of its history lived there. Renamed
+multi-step test `Phase N` markers to `Step N` where they describe test
+organization rather than project history. Two `Spec §N` references in
+`frontend-tui/src/event.rs` and the journal-jsonl header were restated as
+present-tense prose.
+
+Validation:
+
+- `rg -n 'Round [0-9]+|Phase 5|Phase 6|Phase 4.5|previous implementation' crates docs frontend-tui-spec.md`: 0 matches.
+- `mise check`: passed.
+- `mise test`: passed.
+- `git diff --check`: passed.
 
 ---
 
@@ -256,7 +274,7 @@ driver/TUI integration.
 
 ## ISS-021 — Remove the test-only downcast requirement from `Panel`
 
-**Status:** proposed
+**Status:** resolved
 **Severity:** medium
 **Affects:** `crates/frontend-tui/src/panel.rs` and all `Panel`
 implementations
@@ -281,6 +299,27 @@ implement a downcast method.
   utility.
 - The normal `frontend-tui` build does not expose panel inspection APIs used
   only by tests.
+
+### Resolution
+
+Made `Panel` extend `Any` and removed the `as_any` trait method. Added a gated
+`panel::test_utils::PanelDowncast` extension trait that exposes `as_any` only
+under `cfg(any(test, feature = "test-utils"))`. Production impls in
+`ConversationPanel`, `StatusBar`, `AgentTree`, and `SubAgentViewer` no longer
+carry downcast boilerplate. In-crate tests opt in via the extension trait.
+Reused `plugin-subagent`'s existing `test-utils` dev-dependency; no new
+features were added.
+
+Validation:
+
+- `cargo build -p frontend-tui`: passed.
+- `cargo build -p plugin-subagent`: passed.
+- `cargo test -p frontend-tui`: 46 passed.
+- `cargo test -p plugin-subagent`: 4 passed.
+- `cargo test --workspace`: 332 passed, 4 ignored.
+- `mise check`: passed.
+- `mise test`: passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed.
 
 ---
 

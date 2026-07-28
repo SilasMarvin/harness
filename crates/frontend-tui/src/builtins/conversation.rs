@@ -396,10 +396,6 @@ impl Panel for ConversationPanel {
         let input_widget = Paragraph::new(input).block(TuiBlock::bordered().title(title));
         frame.render_widget(input_widget, input_area);
     }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 #[cfg(test)]

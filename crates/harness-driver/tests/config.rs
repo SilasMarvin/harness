@@ -287,9 +287,6 @@ impl frontend_tui::Panel for NoopPanel {
         use ratatui::widgets::Paragraph;
         frame.render_widget(Paragraph::new("."), area);
     }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 struct NoopPlugin;

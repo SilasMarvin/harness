@@ -10,7 +10,6 @@
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
 
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -93,10 +92,6 @@ impl Panel for RecordingPanel {
     fn draw(&mut self, frame: &mut Frame, area: Rect, _focused: bool) {
         frame.render_widget(Paragraph::new("."), area);
     }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// Panel that renders the literal text "hello" into its area. Used to
@@ -114,10 +109,6 @@ impl Panel for HelloPanel {
 
     fn draw(&mut self, frame: &mut Frame, area: Rect, _focused: bool) {
         frame.render_widget(Paragraph::new("hello"), area);
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 
