@@ -1,25 +1,18 @@
-//! Acceptance tests for Phase 5's driver action surface.
+//! Acceptance tests for the driver action surface.
 //!
-//! These tests pin the new typed `send` / `request_cancel` contract:
+//! These tests pin the typed `send` / `request_cancel` contract:
 //!
 //! - `BuiltSession::send` (and therefore `HarnessSession::send` / `TuiSession::send` via
 //!   projection) returns `Result<DeliveryOutcome, ActionError>`.
 //! - `BuiltSession::request_cancel` returns `CancelOutcome`.
-//! - The unbounded background command queue (`BridgeCommand` over an `mpsc::UnboundedSender`) is
-//!   deleted from `harness-driver`; the new harness-only path is a direct awaited
-//!   `Address::send(Signal::Deliver)`.
-//! - TUI-mode `send` returns [`DeliveryOutcome::Bridged`] after the synchronous bridge enqueue (per
-//!   the TUI-bridge fallback decision recorded in `build-status.md`).
+//! - The harness-only path is a direct awaited `Address::send(Signal::Deliver)`.
+//! - TUI-mode `send` returns [`DeliveryOutcome::Accepted`] after the awaited bridge delivery.
 //!
-//! The test plan in `plan.md` Phase 5 lists these scenarios; they live
-//! here in `tests/actions.rs` rather than `tests/harness_only.rs` or
-//! `tests/tui_mode.rs` because the contract is shared across both
-//! modes. The existing `harness_only_send_to_finished_agent_returns_err`
-//! test in `tests/harness_only.rs` was rewritten into
-//! `harness_only_send_to_finished_agent_yields_unknown_agent` (same
-//! file) — keeping the per-mode integration tests near their
-//! harness-only / TUI counterparts, while the cross-mode typed
-//! contract lives here.
+//! These scenarios live here in `tests/actions.rs` rather than
+//! `tests/harness_only.rs` or `tests/tui_mode.rs` because the
+//! contract is shared across both modes; the per-mode integration
+//! tests stay near their harness-only / TUI counterparts while the
+//! cross-mode typed contract lives here.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -49,11 +42,10 @@ use harness_driver::EventMode;
 use harness_driver::TuiSession;
 use harness_driver::WaitOutcome;
 
-/// Phase 5: awaited `send` on a live agent yields
-/// [`DeliveryOutcome::Accepted`]; awaiting the harness's internal
-/// observer confirms one `MessageAppended`. This is the harness-only
-/// path's core contract — the mailbox push completes BEFORE `send`
-/// returns.
+/// Awaited `send` on a live agent yields [`DeliveryOutcome::Accepted`];
+/// awaiting the harness's internal observer confirms one
+/// `MessageAppended`. This is the harness-only path's core contract
+/// — the mailbox push completes BEFORE `send` returns.
 #[tokio::test(flavor = "multi_thread")]
 async fn awaited_send_on_live_agent_yields_accepted_and_message_appended() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hello")]);
@@ -110,10 +102,10 @@ async fn awaited_send_on_live_agent_yields_accepted_and_message_appended() {
     drop(handle);
 }
 
-/// Phase 5: awaited `send` on a never-spawned agent yields
-/// [`DeliveryOutcome::UnknownAgent`] immediately, without ever calling
-/// `Address::send`. The harness's internal observer records zero
-/// `MessageAppended` for the call.
+/// Awaited `send` on a never-spawned agent yields
+/// [`DeliveryOutcome::UnknownAgent`] immediately, without ever
+/// calling `Address::send`. The harness's internal observer records
+/// zero `MessageAppended` for the call.
 #[tokio::test(flavor = "multi_thread")]
 async fn send_on_finished_agent_yields_unknown_agent_without_address_send() {
     // Use a one-turn scripted agent that exits after a single turn.
@@ -164,12 +156,11 @@ async fn send_on_finished_agent_yields_unknown_agent_without_address_send() {
     );
 }
 
-/// Round 2 fix #2: TUI-mode awaited `send` returns
-/// [`DeliveryOutcome::Accepted`] because `frontend-tui::HarnessBridge::send`
-/// has been upgraded to await the mailbox directly. The previous
-/// Phase 5 fallback that returned [`DeliveryOutcome::Bridged`] is
-/// removed; both modes now satisfy the locked mailbox-acceptance
-/// contract.
+/// TUI-mode awaited `send` returns [`DeliveryOutcome::Accepted`]
+/// because `frontend-tui::HarnessBridge::send` awaits the mailbox
+/// directly. Both modes satisfy the locked mailbox-acceptance
+/// contract: the bridge drains the same one-signal delivery into the
+/// target inbox that the harness-only path performs directly.
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_send_returns_accepted() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("ok")]);
@@ -191,7 +182,7 @@ async fn tui_mode_send_returns_accepted() {
     assert_eq!(
         outcome,
         DeliveryOutcome::Accepted,
-        "TUI-mode send must return DeliveryOutcome::Accepted (Round 2 fix #2 bridge upgrade)",
+        "TUI-mode send must return DeliveryOutcome::Accepted (awaited bridge delivery)",
     );
 
     // TUI mode shares the `UnknownAgent` outcome for unknown ids
@@ -216,7 +207,7 @@ async fn tui_mode_send_returns_accepted() {
     drop(handle);
 }
 
-/// Phase 5: synchronous `request_cancel` returns [`CancelOutcome::Requested`]
+/// Synchronous `request_cancel` returns [`CancelOutcome::Requested`]
 /// exactly once on a live agent; a second call AFTER the agent has
 /// finished returns [`CancelOutcome::AlreadyFinished`] (the session
 /// observed an `AgentFinished` event for the id).
@@ -267,8 +258,8 @@ async fn request_cancel_yields_requested_then_already_finished() {
     );
 }
 
-/// Phase 5: the public action surface on `BuiltSession` forwards to
-/// the typed view. This test asserts the shared shape:
+/// The public action surface on `BuiltSession` forwards to the
+/// typed view. This test asserts the shared shape:
 ///
 /// - `BuiltSession::send(...).await` returns `Result<DeliveryOutcome, ActionError>` regardless of
 ///   which mode the session was built in.
@@ -292,7 +283,7 @@ async fn built_session_send_and_request_cancel_share_typed_shape() {
     assert_eq!(
         outcome,
         DeliveryOutcome::Accepted,
-        "BuiltSession::send on a TUI session must return DeliveryOutcome::Accepted (Round 2 fix #2)",
+        "BuiltSession::send on a TUI session must return DeliveryOutcome::Accepted",
     );
 
     let cancel = built.request_cancel(root_id);
@@ -307,10 +298,10 @@ async fn built_session_send_and_request_cancel_share_typed_shape() {
     drop(handle);
 }
 
-/// Phase 5: harness-only `send` returns `Accepted` when the mailbox
-/// accepts the delivery. This test exercises the backpressure
-/// guarantee: we drop the `AgentHandle` BEFORE `send` returns — but
-/// `send` already awaited `Address::send(Signal::Deliver(...))` which
+/// Harness-only `send` returns `Accepted` when the mailbox accepts
+/// the delivery. This test exercises the backpressure guarantee:
+/// we drop the `AgentHandle` BEFORE `send` returns — but `send`
+/// already awaited `Address::send(Signal::Deliver(...))` which
 /// pushed onto the inbox while the handle was still alive (the
 /// handle's `Drop` is what calls `inbox.close()`).
 ///
@@ -340,13 +331,13 @@ async fn harness_only_send_accepted_returns_accepted_after_inbox_push() {
     drop(handle);
 }
 
-/// Phase 5: `MailboxClosed` is the typed outcome when
-/// `Address::send` returns `Err(Error::Closed)` — i.e. the inbox was
-/// closed mid-flight. The harness doesn't expose a clean
-/// mailbox-close trigger to the driver, so this test uses the
-/// underlying `harness_core::Address` directly to construct the
-/// condition: build an `Address`, push a `Deliver` while the inbox
-/// is alive (asserts `Accepted`), then close the inbox and push again
+/// `MailboxClosed` is the typed outcome when `Address::send`
+/// returns `Err(Error::Closed)` — i.e. the inbox was closed
+/// mid-flight. The harness doesn't expose a clean mailbox-close
+/// trigger to the driver, so this test uses the underlying
+/// `harness_core::Address` directly to construct the condition:
+/// build an `Address`, push a `Deliver` while the inbox is alive
+/// (asserts `Accepted`), then close the inbox and push again
 /// (asserts `MailboxClosed`).
 ///
 /// **Test-shape note:** this verifies the `Inbox::push` error mapping

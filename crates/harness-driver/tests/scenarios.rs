@@ -1,12 +1,11 @@
 //! End-to-end acceptance scenarios for `harness-driver`.
 //!
-//! Phase 4.5: each scenario observes events through `BuiltSession`'s
-//! shared surface (`session.wait_for_*` / `session.stream().events_after`)
-//! rather than the deleted `session.events()` legacy accessor. TUI-mode
-//! scenarios project onto a typed [`TuiSession`] view via
-//! [`BuiltSession::into_tui`]; the harness-only assertion is replaced
-//! by the type-state contract (the test builds without `mode(WithTui)`,
-//! so `as_tui()` is `None`).
+//! Each scenario observes events through `BuiltSession`'s shared
+//! surface (`session.wait_for_*` / `session.stream().events_after`).
+//! TUI-mode scenarios project onto a typed [`TuiSession`] view via
+//! [`BuiltSession::into_tui`]; harness-only scenarios exercise the
+//! type-state contract (`as_tui()` is `None` when the session is
+//! built without `mode(WithTui)`).
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -313,9 +312,9 @@ async fn scenario_single_turn_assistant_message() {
     let address = handle.address();
 
     // Harness-only session: `as_tui()` returns `None` because the
-    // session was built without `mode(WithTui)`. This is the
-    // Phase 4.5 type-state equivalent of the legacy
-    // `session.render() == ""` empty-string assertion.
+    // session was built without `mode(WithTui)`. The type-state
+    // contract replaces the legacy "render returns empty string"
+    // negative assertion.
     assert!(session.as_tui().is_none(), "harness-only session has no TUI runtime");
 
     session

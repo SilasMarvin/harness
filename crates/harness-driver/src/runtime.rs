@@ -8,10 +8,10 @@
 //! snapshot serializes to the `String` returned by the typed-view
 //! `render` method.
 //!
-//! Phase 4.5 moves the public TUI-loop entry points (`step`,
-//! `drain_until_quiescent`, `inject_*`, `render`, `open_panel`, `set_step_cap`,
-//! `step_cap`, `inject_harness`) from `DriverTui` onto the typed
-//! view in `session.rs`. `DriverTui` is now an internal struct owned
+//! The public TUI-loop entry points (`step`,
+//! `drain_until_quiescent`, `inject_*`, `render`, `open_panel`,
+//! `set_step_cap`, `step_cap`, `inject_harness`) live on the typed
+//! view in `session.rs`. `DriverTui` is the internal struct owned
 //! by the typed view; callers reach the TUI surface through the
 //! typed view returned by `BuiltSession::into_tui`.
 
@@ -134,18 +134,18 @@ pub struct DriverTui {
     /// [`DRAIN_UNTIL_QUIESCENT_CAP`]; overridable via the typed-view
     /// `set_step_cap` method for tests that need a tight cap.
     pub step_cap: usize,
-    /// Round 2 fix #5 + Round 3 fix #2: anchor for the TUI
-    /// receiver's lag range. `None` until the first envelope is
-    /// successfully received; the first `Lagged(n)` observation
-    /// reports the bus-origin range `[0, n - 1]`. After the first
-    /// envelope, `Some(seq)` reports `[seq + 1, seq + missed]`.
+    /// Anchor for the TUI receiver's lag range. `None` until the
+    /// first envelope is successfully received; the first
+    /// `Lagged(n)` observation reports the bus-origin range `[0,
+    /// n - 1]`. After the first envelope, `Some(seq)` reports
+    /// `[seq + 1, seq + missed]`.
     pub tui_rx_last_seq: Option<u64>,
-    /// Round 2 fix #5: the most recent `Lagged { from, to }`
-    /// observation the TUI receiver surfaced during a typed-view
-    /// `step()` call. The next `step()` clears and re-records.
-    /// External callers can read this via the typed-view
-    /// `take_tui_lag_observation` method to observe TUI-side gaps the
-    /// canonical session stream did not see.
+    /// The most recent `Lagged { from, to }` observation the TUI
+    /// receiver surfaced during a typed-view `step()` call. The
+    /// next `step()` clears and re-records. External callers can
+    /// read this via the typed-view `take_tui_lag_observation`
+    /// method to observe TUI-side gaps the canonical session
+    /// stream did not see.
     pub tui_lagged_observation: Option<(u64, u64)>,
 }
 

@@ -1,7 +1,7 @@
 //! Acceptance tests for the `DriverSessionBuilder` configuration
-//! surface. Phase 3 ships explicit construction: env lookup is opt-in,
-//! destination parsing is fallible, and incompatible configurations
-//! fail loudly at `build()` / `try_build()`.
+//! surface: env lookup is opt-in, destination parsing is
+//! fallible, and incompatible configurations fail loudly at
+//! `build()` / `try_build()`.
 
 #![allow(clippy::needless_raw_string_hashes)]
 
@@ -62,8 +62,8 @@ impl Drop for EnvGuard {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_only_with_panel_is_rejected_at_build() {
-    // Phase 3 acceptance: `mode(HarnessOnly)` + `with_panel(...)` is an
-    // incompatible configuration. The builder rejects it with a typed
+    // `mode(HarnessOnly)` + `with_panel(...)` is an incompatible
+    // configuration. The builder rejects it with a typed
     // `ConfigError::IncompatibleConfig` from both `build()` and
     // `try_build()`.
     let res: Result<BuiltSession, ConfigError> = DriverSession::builder(Harness::builder())
@@ -119,9 +119,9 @@ async fn environment_source_disabled_default_skips_env_lookup() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn environment_source_enabled_with_invalid_value_fails_loudly() {
-    // Phase 3 acceptance: an invalid env value with `Enabled` returns
-    // a typed `ConfigError::InvalidValue` from `build()` /
-    // `try_build()`. There is no silent fallback to the default.
+    // An invalid env value with `Enabled` returns a typed
+    // `ConfigError::InvalidValue` from `build()` / `try_build()`.
+    // There is no silent fallback to the default.
     let _guard = EnvGuard::set("HARNESS_DRIVER_EVENTS", "purple-monkey-dishwasher");
     let res = DriverSession::builder(Harness::builder())
         .environment_source(EnvironmentSource::Enabled)
@@ -166,10 +166,10 @@ async fn environment_source_enabled_resolves_recognised_value() {
 
 #[test]
 fn file_destination_preserves_raw_path_case() {
-    // Phase 3 acceptance: `LogDestination::from_env("HARNESS_DRIVER_EVENTS")`
-    // for `file:/tmp/MixedCase/Log` returns
-    // `File("/tmp/MixedCase/Log")` exactly — the raw bytes after the
-    // `file:` prefix are preserved verbatim, including case.
+    // `LogDestination::from_env("HARNESS_DRIVER_EVENTS")` for
+    // `file:/tmp/MixedCase/Log` returns `File("/tmp/MixedCase/Log")`
+    // exactly — the raw bytes after the `file:` prefix are preserved
+    // verbatim, including case.
     let _guard = EnvGuard::set("HARNESS_DRIVER_EVENTS", "file:/tmp/MixedCase/Log");
     let dest = LogDestination::from_env("HARNESS_DRIVER_EVENTS")
         .expect("file: scheme with mixed-case path must parse");

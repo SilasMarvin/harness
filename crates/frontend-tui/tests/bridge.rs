@@ -165,16 +165,12 @@ async fn bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished() {
         .expect("spawn should succeed");
     let agent_id = handle.id;
 
-    // Phase 1 — live agent: wait until the scripted provider has
+    // Step 1 — live agent: wait until the scripted provider has
     // dispatched its single TextDelta. After this point the agent is
     // parked inside `complete().next()` awaiting the gate Notify,
     // so `bridge.snapshot(agent_id)` sees the live agent with the
     // user-prompt message already in history.
-    observe_until_text_delta(
-        &mut rx,
-        tokio::time::Instant::now() + Duration::from_secs(5),
-    )
-    .await;
+    observe_until_text_delta(&mut rx, tokio::time::Instant::now() + Duration::from_secs(5)).await;
 
     let live =
         bridge.snapshot(agent_id).expect("snapshot of live in-flight agent must return Some");
@@ -186,7 +182,7 @@ async fn bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished() {
         .expect("live snapshot must contain the user message from `.prompt(PROMPT)`");
     assert_eq!(user.text(), PROMPT, "user message text must equal the prompt byte-for-byte",);
 
-    // Phase 2 — unknown id: alloc an id the runtime never knew about
+    // Step 2 — unknown id: alloc an id the runtime never knew about
     // and confirm `snapshot` returns `None`.
     let unknown_id = AgentId::alloc();
     assert!(
@@ -194,7 +190,7 @@ async fn bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished() {
         "snapshot of an unknown agent id must return None",
     );
 
-    // Phase 3 — finished agent: release the gate, await AgentFinished,
+    // Step 3 — finished agent: release the gate, await AgentFinished,
     // then poll `snapshot` until it returns `None` (the runtime
     // removes the agent from the live map as part of the
     // AgentFinished emission).
@@ -212,7 +208,7 @@ async fn bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished() {
         "snapshot of a finished agent must return None after AgentFinished",
     );
 
-    // Phase 4 — sanity: the unknown id remains None after the
+    // Step 4 — sanity: the unknown id remains None after the
     // finished agent drops out of the live map.
     assert!(
         bridge.snapshot(unknown_id).is_none(),

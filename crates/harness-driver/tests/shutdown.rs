@@ -1,6 +1,6 @@
-//! Acceptance tests for Phase 6 (session-owned shutdown).
+//! Acceptance tests for session-owned shutdown.
 //!
-//! These tests pin the new shutdown contract:
+//! These tests pin the shutdown contract:
 //!
 //! - [`DriverSession::shutdown`] consumes the session, cancels the harness's `cancel_root`, joins
 //!   observer tasks within [`harness_driver::SHUTDOWN_OBSERVERS_DEADLINE`], closes the
@@ -10,7 +10,7 @@
 //! - [`EventStream::wait_for_finished`] after shutdown returns `WaitOutcome::Closed` (or
 //!   `Satisfied(Event(AgentFinished))` when the matching event is still buffered).
 //! - Dropping a session without calling `shutdown` still terminates observer tasks via
-//!   [`Harness`]'s `Drop` impl (Phase 1).
+//!   [`Harness`]'s `Drop` impl, which cancels the cancel-root.
 //!
 //! The five-step shutdown sequence is exercised end-to-end in
 //! `shutdown_with_live_agent_cancels_and_joins_observer`. The
@@ -47,8 +47,8 @@ use harness_driver::DriverSession;
 use harness_driver::EventStream;
 use harness_driver::WaitOutcome;
 
-/// Phase 6: `session.shutdown().await` consumes the session, joins
-/// the observer tasks within the documented deadline, and the bus's
+/// `session.shutdown().await` consumes the session, joins the
+/// observer tasks within the documented deadline, and the bus's
 /// broadcast channel records `AgentFinished` before `Closed`.
 ///
 /// The test subscribes to the broadcast channel BEFORE the agent
@@ -139,7 +139,7 @@ async fn shutdown_with_live_agent_cancels_and_joins_observer() {
     assert!(saw_finished, "broadcast receiver must observe AgentFinished before seeing Closed",);
 }
 
-/// Phase 6: a `send` call on a session whose `shutting_down` flag is
+/// A `send` call on a session whose `shutting_down` flag is
 /// already set returns [`DeliveryOutcome::ShuttingDown`] immediately.
 ///
 /// This test exercises the deterministic part of the contract — the
@@ -188,7 +188,7 @@ async fn send_returns_shutting_down_when_session_flag_is_set() {
     drop(handle);
 }
 
-/// Phase 6: `wait_for_finished` on a stream that has been closed by
+/// `wait_for_finished` on a stream that has been closed by
 /// `shutdown()` returns either `WaitOutcome::Closed` immediately (the
 /// common case) or `Satisfied(Event(AgentFinished))` if a matching
 /// `AgentFinished` event is still buffered in the stream's deque
@@ -261,13 +261,13 @@ async fn wait_for_finished_returns_closed_after_shutdown() {
     }
 }
 
-/// Phase 6: dropping a session without calling `shutdown` still
-/// terminates the observer tasks. The mechanism is `Harness::Drop`
-/// (Phase 1) cancelling `cancel_root`; the bus then exits and
-/// closes every observer queue, waking the consumer tasks. The test
-/// captures the observer [`JoinHandle`]s via
-/// `Harness::take_observer_tasks` BEFORE the drop and asserts they
-/// join within `SHUTDOWN_OBSERVERS_DEADLINE + 100ms`.
+/// Dropping a session without calling `shutdown` still terminates
+/// the observer tasks. The mechanism is `Harness::Drop` cancelling
+/// `cancel_root`; the bus then exits and closes every observer
+/// queue, waking the consumer tasks. The test captures the
+/// observer [`JoinHandle`]s via `Harness::take_observer_tasks`
+/// BEFORE the drop and asserts they join within
+/// `SHUTDOWN_OBSERVERS_DEADLINE + 100ms`.
 #[tokio::test(flavor = "multi_thread")]
 async fn drop_without_shutdown_still_terminates_observers() {
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
@@ -312,10 +312,9 @@ async fn drop_without_shutdown_still_terminates_observers() {
     }
 }
 
-/// Phase 6: a `send` call that races with shutdown — i.e. is
-/// initiated while the session is still healthy and resolves after
-/// the shutdown flag flips — returns
-/// [`DeliveryOutcome::ShuttingDown`].
+/// A `send` call that races with shutdown — i.e. is initiated
+/// while the session is still healthy and resolves after the
+/// shutdown flag flips — returns [`DeliveryOutcome::ShuttingDown`].
 ///
 /// The harness-driver's `Address::send` does not block on a healthy
 /// inbox, so the deterministic version of this test uses the

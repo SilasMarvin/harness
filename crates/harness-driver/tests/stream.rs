@@ -1,8 +1,7 @@
-//! Integration tests for `DriverSession::stream()` and the `EventStream`
-//! Phase 2 surface.
+//! Integration tests for `DriverSession::stream()` and the
+//! `EventStream` surface.
 //!
-//! These tests cover the four required regression checks from the Phase 2
-//! plan:
+//! These tests cover four regression checks:
 //!
 //! 1. **Cursor advancement without duplicates** — a live cursor never observes the same sequence
 //!    number twice.
@@ -330,26 +329,18 @@ fn stream_cursor_advances_past_lag_outcomes() {
     });
 }
 
-/// Phase 2.5 acceptance (Round 2 tightening): two `BuiltSession`s on
-/// the same `Arc<Harness>` observe the same `ObservedEvent::sequence`
-/// for a later event dispatched AFTER both are attached.
+/// Two `BuiltSession`s on the same `Arc<Harness>` observe the same
+/// `ObservedEvent::sequence` for a later event dispatched AFTER
+/// both are attached.
 ///
-/// The previous version of this test attached both sessions BEFORE
-/// any event was dispatched, which a regression to stream-local
-/// counters could still satisfy: two local counters starting at 0
-/// and seeing the same dispatched events would agree trivially. The
-/// tightened test:
-///
-/// 1. Attaches session A first.
-/// 2. Dispatches an event so A's stream has a non-zero cursor.
-/// 3. Attaches session B so B starts fresh; its bus-anchored counter is independent of A's but the
-///    bus's `seq: u64` is already past 0 by the time B subscribes.
-/// 4. Dispatches a second, uniquely-identifiable event.
-/// 5. Asserts both A and B observe the SAME `ObservedEvent::sequence` for that second event.
-///
-/// A regression to stream-local counters would now produce
-/// divergent seqs for the second event (A's local counter would be
-/// N+1, B's local counter would be 1) and the assertion would fail.
+/// Attach order matters: the test deliberately attaches session A,
+/// dispatches an event so A's stream has a non-zero cursor, then
+/// attaches session B and dispatches a second uniquely-identifiable
+/// event. Both A and B must observe the SAME
+/// `ObservedEvent::sequence` for that second event. The sequence is
+/// bus-allocated, not stream-local, so a regression to per-stream
+/// counters would produce divergent seqs for the second event
+/// (A's local counter would be N+1, B's local counter would be 1).
 #[test]
 fn cross_session_observes_equal_sequence_for_same_event() {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();

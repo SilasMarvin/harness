@@ -268,8 +268,9 @@ impl Session {
             }
         }
 
-        // Spec §8.2: one `Message { role: TOOL, ... }` per turn, regardless of how
-        // many tool calls ran (valid, invalid schema, unknown tool, panicked).
+        // One `Message { role: TOOL, ... }` per turn collects every
+        // tool result together regardless of how many tool calls ran
+        // (valid, invalid schema, unknown tool, panicked).
         self.push(Message::tool_results(tool_results));
         Ok(())
     }

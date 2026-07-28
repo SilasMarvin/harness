@@ -1,6 +1,6 @@
 //! End-to-end wishlist scenarios using only `harness-driver`'s public API.
 //!
-//! These tests pin the Phase 9 wishlist conveniences — `send_text`,
+//! These tests pin the wishlist conveniences — `send_text`,
 //! `assert_no_errors_since`, and the typed `DriverError` — and the
 //! four primary scenarios: single-turn assistant, multi-turn
 //! conversation, sub-agent viewer, double-delivery check.
@@ -149,7 +149,7 @@ async fn scenario_single_turn_assistant() {
         "expected AgentFinished for root within 5s; got {finished:?}",
     );
 
-    // Pin Phase 9 wishlist helper: no error events on a clean run.
+    // Wishlist helper: no error events on a clean run.
     session
         .assert_no_errors_since(EventCursor::After(0))
         .await
@@ -281,7 +281,7 @@ async fn scenario_multi_turn_conversation_visible() {
         assert!(saw_assistant, "expected assistant {reply_text:?} MessageAppended past {cursor:?}");
     }
 
-    // Pin Phase 9 wishlist helper: no error events on a clean run.
+    // Wishlist helper: no error events on a clean run.
     session
         .assert_no_errors_since(EventCursor::After(0))
         .await
@@ -295,18 +295,15 @@ async fn scenario_multi_turn_conversation_visible() {
 
 // ----- scenario 3: sub-agent viewer (open + close) -----------------------
 
-/// Wishlist scenario 3 (Round 2 fix #9): a real `TuiSession`
-/// opens a viewer panel via the typed view's `open_panel`,
-/// confirms the panel renders a frame (`render_to_string()` after
-/// `step()`), and closes the session. The parent's harness
-/// broadcast stream observes the sub-agent's spawn.
+/// Sub-agent viewer scenario: a real `TuiSession` opens a viewer
+/// panel via the typed view's `open_panel`, confirms the panel
+/// renders a frame (`render_to_string()` after `step()`), and
+/// closes the session. The parent's harness broadcast stream
+/// observes the sub-agent's spawn.
 ///
-/// The previous Phase 9 implementation deliberately ran in
-/// harness-only mode and redefined "viewer" to mean observing the
-/// `AgentSpawned` event. The Round 2 rewrite actually opens a
-/// panel via [`TuiSession::open_panel`], renders a frame, and
-/// confirms the panel is visible in the framebuffer before
-/// closing.
+/// The viewer is observable through the typed view's surface: the
+/// panel is opened via [`TuiSession::open_panel`], renders a
+/// frame, and is visible in the framebuffer before closing.
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_sub_agent_viewer_open_and_close() {
     use frontend_tui::Panel;
@@ -350,8 +347,8 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     ]);
     let child_provider = ScriptedProvider::new(vec![ScriptStep::text("child reply")]);
 
-    // Round 2 fix #9: build a TUI session (not harness-only) so
-    // the typed view exposes `open_panel` and `step()`.
+    // Build a TUI session (not harness-only) so the typed view
+    // exposes `open_panel` and `step()`.
     let built = DriverSession::builder(Harness::builder())
         .mode(EventMode::WithTui { width: 80, height: 24 })
         .with_event_destination(LogDestination::Capture)
@@ -467,8 +464,8 @@ fn session_events(
 
 /// Wishlist scenario 4: a single awaited `send_text` must produce
 /// exactly one `MessageAppended` for the user-supplied text. The
-/// Phase 5 "exactly one delivery per awaited send" guarantee is
-/// pinned through the wishlist sugar.
+/// "exactly one delivery per awaited send" guarantee is pinned
+/// through the wishlist sugar.
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_no_double_delivery() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("only one")]);
@@ -569,8 +566,8 @@ async fn wishlist_conveniences_send_text_does_not_block_other_sends() {
 /// event by feeding an `AgentFinished { error: Some(...) }` into
 /// the public stream. The simplest way to surface an error event
 /// through the public surface is to spawn an agent that exits via
-/// a scripted `ProviderEvent::Error(...)` step (Phase 5 surfaces
-/// such errors as `AgentFinished { error: Some(_), .. }`).
+/// a scripted `ProviderEvent::Error(...)` step; such errors are
+/// surfaced as `AgentFinished { error: Some(_), .. }`.
 #[tokio::test(flavor = "multi_thread")]
 async fn assert_no_errors_since_returns_typed_error_for_agent_finished_with_error() {
     // `ProviderEvent::Error(_)` is surfaced via AgentFinished with
@@ -763,7 +760,7 @@ async fn tui_session_exposes_wishlist_sugar() {
     assert_eq!(
         outcome,
         DeliveryOutcome::Accepted,
-        "TUI-mode send_text must return DeliveryOutcome::Accepted (Round 2 fix #2)",
+        "TUI-mode send_text must return DeliveryOutcome::Accepted",
     );
 
     let _ = tui.wait_for_finished(root_id, Duration::from_secs(5)).await;

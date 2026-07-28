@@ -1,17 +1,17 @@
 //! Event bus: fan-out to per-observer queues with drop-oldest overflow,
 //! journal append, broadcast for late subscribers.
 //!
-//! Spec §9 (revised Phase 1): per-observer queues cap and drop oldest on
-//! overflow. Lag is reported through queue-side state and through the
-//! return value of [`ObserverQueue::push`]; no synthetic lag `Custom`
-//! events are inserted into the deque. The agent never blocks on an
-//! observer; queue overflow is observed, not awaited on.
+//! Per-observer queues cap and drop oldest on overflow. Lag is
+//! reported through queue-side state and through the return value of
+//! [`ObserverQueue::push`]; no synthetic lag `Custom` events are
+//! inserted into the deque. The agent never blocks on an observer;
+//! queue overflow is observed, not awaited on.
 //!
 //! Shutdown closes every [`ObserverQueue`] so consumer tasks parked in
 //! [`ObserverQueue::recv`] wake up and exit. Dropping the harness cancels
 //! the bus, which performs the same close on its way out.
 //!
-//! # Sequence numbering (Phase 2.5)
+//! # Sequence numbering
 //!
 //! Every dispatched event receives a bus-allocated sequence number
 //! from [`EventBus::seq`]. The same value is written to
@@ -240,12 +240,8 @@ impl EventBus {
         let agent = ev.agent();
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) as u64;
         let observed = Arc::new(ObservedEvent { sequence: seq, event: ev.clone() });
-        let record = crate::journal::Record {
-            seq,
-            ts_millis: now_millis(),
-            agent,
-            event: ev.clone(),
-        };
+        let record =
+            crate::journal::Record { seq, ts_millis: now_millis(), agent, event: ev.clone() };
         if let Some(j) = &self.journal {
             if let Err(e) = j.append(&record).await {
                 tracing::error!(error = %e, "journal append failed");
@@ -388,7 +384,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Phase 2.5: envelope broadcast and sequence rehydration tests.
+    // Envelope broadcast and sequence rehydration tests.
     // -----------------------------------------------------------------
 
     /// A `Journal` impl whose `max_seq` is fixed; used to verify the

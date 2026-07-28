@@ -1,9 +1,8 @@
-//! Phase 4.5 acceptance: `TuiSession::drain_until_quiescent` returns
+//! `TuiSession::drain_until_quiescent` returns
 //! `Err(StepError::CapExceeded { cap })` rather than panicking when
 //! the runtime fails to quiesce within the configured cap.
 //!
-//! Phase 4.5 migrates this from `DriverTui::drain_until_quiescent` (via
-//! `DriverSession::tui_mut()`) onto `TuiSession::drain_until_quiescent`
+//! The `drain_until_quiescent` surface lives on the typed view
 //! reached through `BuiltSession::into_tui()`. The test pins the
 //! `Result<StepOutcome, StepError>` contract on the typed view.
 

@@ -16,7 +16,7 @@
 //!   from `build()` / `try_build()` when [`EnvironmentSource::Enabled`] is in effect. There is no
 //!   silent fallback to a default.
 //!
-//! # Phase 4.5 type-state surface
+//! # Type-state surface
 //!
 //! `DriverSessionBuilder::try_build` returns a [`BuiltSession`] sum
 //! type. Callers project onto a typed view:
@@ -32,11 +32,11 @@
 //! `wait_for_event_of_kind`, `sink_errors`, `shutdown`) is available
 //! on both views and on the [`BuiltSession`] enum itself.
 //!
-//! The Phase 4 `tui_mut() -> Option<&mut DriverTui>` accessor is
-//! removed: it was a runtime check for a property that is now a
-//! compile-time fact. The internal [`crate::runtime::DriverTui`]
-//! struct is private to the harness-driver crate and reachable only
-//! through [`TuiSession`].
+//! The `tui_mut() -> Option<&mut DriverTui>` accessor is removed:
+//! it was a runtime check for a property that is now a compile-time
+//! fact. The internal [`crate::runtime::DriverTui`] struct is
+//! private to the harness-driver crate and reachable only through
+//! [`TuiSession`].
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -277,20 +277,16 @@ impl DriverSessionBuilder {
     /// Advanced: attach the session to an already-built harness and
     /// return a non-owning [`AttachedSession`] handle.
     ///
-    /// Round 2 fix #3: the previous `attach(harness)` returned a
-    /// `BuiltSession` whose `shutdown(self)` cancelled the shared
-    /// harness's `cancel_root`, terminating any unrelated owners
-    /// and peer sessions. The fix splits the attached return type
-    /// into a non-owning [`AttachedSession`] whose `close(self)`
-    /// cancels only the consumer + stream, NOT the caller's harness.
-    /// The harness survives across session boundaries.
-    ///
-    /// The caller retains ownership of the `Arc<Harness>` clone.
-    /// The session owns its own clone for broadcast subscription
-    /// and late-shutdown teardown of the consumer task; the caller's
-    /// harness lifetime is unchanged by [`AttachedSession::close`]
-    /// or [`AttachedSession::shutdown`]. The session does not
-    /// promise to retain pre-attachment history.
+    /// The attached session never owns the harness. The caller
+    /// retains the `Arc<Harness>` clone; the session owns its own
+    /// clone only for broadcast subscription and late-shutdown
+    /// teardown of the consumer task. [`AttachedSession::close`] and
+    /// [`AttachedSession::shutdown`] cancel only the consumer task
+    /// and close the stream — they do NOT call the harness's
+    /// `Harness::shutdown_observers` and do not touch the harness's
+    /// `cancel_root`. The caller's harness outlives any number of
+    /// attached sessions, and the session does not promise to retain
+    /// pre-attachment event history.
     pub fn attach(harness: Arc<Harness>) -> AttachedSessionBuilder {
         AttachedSessionBuilder {
             harness,
@@ -422,12 +418,12 @@ impl DriverSessionBuilder {
         let event_dest = self.resolve_event_destination()?;
 
         let sink_errors = SinkErrorSink::new();
-        // Keep the EventLog observer alive so destination writing
-        // (`with_event_destination(Stdout|Stderr|File(...))`) and
-        // the associated `SinkError` recording still work. Phase 4
-        // removed the `events()` accessor that drained the
-        // in-memory buffer; the field is retained here to keep the
-        // observer installed on the harness builder.
+        // The `event_log` field is retained on the view solely to keep
+        // the destination-writing observer installed on the harness
+        // builder. The view does not read events back from the log;
+        // destination writing (`with_event_destination(Stdout|Stderr|File(...))`)
+        // and the associated `SinkError` recording go through the
+        // observer that holds this `Arc`.
         let event_log = Arc::new(EventLog::new(event_dest.clone(), sink_errors.clone()));
 
         // Build the harness. Two paths:
@@ -461,19 +457,21 @@ impl DriverSessionBuilder {
             RetentionPolicy::Unbounded => EventStream::unbounded(),
         };
         // The finished-agent set powers `request_cancel`'s
-        // `AlreadyFinished` distinction. The consumer task appends
-        // every observed `AgentFinished` id; `request_cancel` reads
-        // the set to distinguish "never spawned" from "finished
-        // earlier in this session". Phase 5 introduces the set; Phase
-        // 6 (session-owned shutdown) reuses it to decide whether an
-        // in-flight `send` should resolve with `ShuttingDown`.
+        // `AlreadyFinished` distinction: the consumer task appends
+        // every observed `AgentFinished` id, and `request_cancel`
+        // reads the set to distinguish "never spawned" from "finished
+        // earlier in this session". `send` reads the same flag
+        // surfaced through [`BuiltSession::shutdown`] to resolve an
+        // in-flight call with [`DeliveryOutcome::ShuttingDown`] once
+        // shutdown begins.
         let finished_agents: Arc<Mutex<HashSet<AgentId>>> = Arc::new(Mutex::new(HashSet::new()));
-        // Round 2 fix #4: session-local consumer cancel flag and
-        // notify. The session's `shutdown` sets the flag and
-        // notifies the consumer; the consumer checks the flag and
-        // races the recv against the notify so it exits even when
-        // an external `Arc<Harness>` clone keeps the broadcast
-        // sender alive indefinitely.
+        // Session-local consumer cancel flag and notify. The
+        // session's `shutdown` sets the flag and notifies the
+        // consumer; the consumer checks the flag and races the recv
+        // against the notify so it exits even when an external
+        // `Arc<Harness>` clone keeps the broadcast sender alive
+        // indefinitely (the broadcast sender alone would never
+        // drop on a shared harness).
         let consumer_cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
         let cancel_notify: Arc<tokio::sync::Notify> = Arc::new(tokio::sync::Notify::new());
         let consumer = spawn_consumer(
@@ -484,13 +482,13 @@ impl DriverSessionBuilder {
             cancel_notify.clone(),
         );
 
-        // Phase 6: shared shutdown flag. Set true when
-        // `BuiltSession::shutdown` runs. Each typed view holds a
-        // clone of the Arc so `send` can read it without
+        // Shared shutdown flag. Flipped to `true` when
+        // [`BuiltSession::shutdown`] runs. Each typed view holds a
+        // clone of the `Arc` so `send` can read it without
         // referencing the sum type. `Arc<AtomicBool>` is used (not
-        // `AtomicBool`) so the test-only accessor that flips the
-        // flag can hand out a `&Arc<AtomicBool>` for inspection
-        // without exposing the inner bool.
+        // `AtomicBool`) so test-only accessors that observe the flag
+        // can hand out a shared reference for inspection without
+        // exposing the inner bool.
         let shutting_down: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
         match self.mode {
@@ -667,14 +665,13 @@ fn spawn_consumer(
         // lands.
         let mut last_seq: Option<harness_core::Sequence> = None;
         loop {
-            // Round 2 fix #4: check the session-local cancel flag
-            // BEFORE polling the broadcast receiver. An external
-            // `Arc<Harness>` clone keeps the broadcast sender alive
-            // indefinitely; without the local flag the consumer
-            // would block on `rx.recv()` forever. The local flag is
-            // owned by the session and is set by
-            // `BuiltSession::shutdown`, so the consumer exits
-            // regardless of broadcast-sender lifetime.
+            // Check the session-local cancel flag BEFORE polling the
+            // broadcast receiver. An external `Arc<Harness>` clone
+            // keeps the broadcast sender alive indefinitely; without
+            // the local flag the consumer would block on `rx.recv()`
+            // forever. The local flag is owned by the session and is
+            // flipped by [`BuiltSession::shutdown`], so the consumer
+            // exits regardless of broadcast-sender lifetime.
             if consumer_cancel.load(std::sync::atomic::Ordering::Acquire) {
                 stream.close();
                 break;
@@ -832,10 +829,9 @@ fn spawn_consumer(
 ///   mode-specific methods (`step`, `inject_*`, `open_panel`, `render`, `set_step_cap`) live only
 ///   on the typed view.
 ///
-/// Builder for an `AttachedSession`. This is the non-owning
-/// attach path introduced in Round 2 fix #3.
-///
-/// Construct via `DriverSessionBuilder::attach`.
+/// Builder for an [`AttachedSession`]. Constructed via
+/// [`DriverSessionBuilder::attach`]; produces a non-owning session
+/// whose teardown does not touch the caller's harness.
 pub struct AttachedSessionBuilder {
     harness: Arc<Harness>,
     retention: RetentionPolicy,
@@ -904,19 +900,14 @@ impl AttachedSessionBuilder {
 
 /// A non-owning session attached to a caller-owned `Arc<Harness>`.
 ///
-/// Round 2 fix #3: the previous `attach(harness)` returned a
-/// `BuiltSession` whose `shutdown(self)` cancelled the shared
-/// harness's `cancel_root`, terminating unrelated owners and peer
-/// sessions. [`AttachedSession`] is a distinct type that exposes
-/// [`Self::close`] (cancels only the consumer + stream, NOT the
-/// caller's harness) and [`Self::shutdown`] (which on the attached
-/// path is equivalent to `close`). The harness's
-/// `Harness::shutdown_observers` is NOT called from this type; the
-/// caller's harness outlives any number of attached sessions.
-///
-/// [`AttachedSession::close`] and [`AttachedSession::shutdown`] cancel
-/// only the consumer task and close the stream; they do
-/// not touch the harness's `cancel_root`.
+/// [`AttachedSession`] exposes [`Self::close`] which cancels only
+/// the consumer + stream and does NOT touch the caller's harness.
+/// [`Self::shutdown`] is equivalent to `close` on the attached path:
+/// neither calls [`harness_core::Harness::shutdown_observers`] and
+/// neither touches the harness's `cancel_root`. The harness
+/// outlives any number of attached sessions, so peer sessions
+/// attached to the same `Arc<Harness>` are unaffected by one
+/// attached session's teardown.
 pub struct AttachedSession {
     harness: Arc<Harness>,
     /// See the same field on [`HarnessSession`].
@@ -1162,9 +1153,9 @@ impl BuiltSession {
         }
     }
 
-    /// Sink failures recorded during the run. Phase 3 surfaces every
-    /// `io::Error` from `LogDestination::write_line` here in addition
-    /// to logging `tracing::warn!`.
+    /// Sink failures recorded during the run. Every `io::Error` from
+    /// [`crate::sink::LogDestination::write_line`] is surfaced here
+    /// in addition to logging `tracing::warn!`.
     ///
     /// **Sync**, **borrows `&self`**. Returns a snapshot `Vec<SinkError>`
     /// of every failure recorded since the session was built; the
@@ -1194,9 +1185,7 @@ impl BuiltSession {
 
     /// Wait until an [`AgentFinished`](harness_core::AgentFinished)
     /// event for `agent` is observed, or the deadline elapses.
-    /// Matching events never time out. Phase 4 replaces the bespoke
-    /// `wait_for_finished` helpers that the Phase 2.6 test files
-    /// introduced.
+    /// Matching events never time out.
     ///
     /// **Async**, **borrows `&self`**. Returns
     /// `WaitOutcome<EventStreamOutcome>`:
@@ -1249,11 +1238,11 @@ impl BuiltSession {
     /// delivery path differs by mode: in harness-only mode `send`
     /// awaits `Address::send` directly and returns
     /// `DeliveryOutcome::Accepted` once the mailbox has accepted the
-    /// signal. TUI mode awaits the same `Address::send` (Round 2 fix
-    /// #2: the bridge was upgraded from fire-and-forget to awaited
-    /// delivery) and returns the same `DeliveryOutcome::Accepted`.
-    /// Both views share the same `Result<DeliveryOutcome, ActionError>`
-    /// shape; the user's choice of view determines the runtime path.
+    /// signal. TUI mode awaits the same `Address::send` through the
+    /// bridge's awaited delivery path and returns the same
+    /// `DeliveryOutcome::Accepted`. Both modes share the same
+    /// `Result<DeliveryOutcome, ActionError>` shape; the user's
+    /// choice of view determines the runtime path.
     ///
     /// `UnknownAgent` and `MailboxClosed` outcomes are identical for
     /// both modes; the harness's live-map and inbox closures are
@@ -1494,21 +1483,22 @@ impl BuiltSession {
 /// error** — the type-state split makes the harness-only vs.
 /// TUI-mode contract a static fact.
 ///
-/// Phase 5 reshapes the action surface: `send` is async and awaits
-/// the mailbox push (`DeliveryOutcome::Accepted`); `request_cancel`
-/// is sync and reports whether a live agent was resolved
+/// `send` is async and awaits the mailbox push
+/// (`DeliveryOutcome::Accepted`); `request_cancel` is sync and
+/// reports whether a live agent was resolved
 /// (`CancelOutcome::{Requested, UnknownAgent, AlreadyFinished}`).
-/// The previous fire-and-forget bridge (`BridgeCommand` over an
-/// unbounded `mpsc`) is deleted. Phase 9 adds wishlist sugar
-/// (`send_text`, `assert_no_errors_since`) on top of the Phase 5
-/// contracts.
+/// `send_text` and `assert_no_errors_since` are wishlist sugar on
+/// top of those contracts: `send_text` constructs a one-block
+/// `Content` and forwards to `send`; `assert_no_errors_since`
+/// walks the stream's `events_after` slice with a narrow
+/// error-event classifier.
 pub struct HarnessSession {
     harness: Arc<Harness>,
     /// Retained only to keep the destination-writing observer
     /// installed — the bus holds the observer, which holds the
     /// `Arc<EventLog>` for its `destination` and `sink_errors`
-    /// fields. Phase 4 already removed the in-memory buffer from
-    /// `EventLog`; the field is preserved so `with_event_destination`
+    /// fields. `EventLog` no longer retains events in memory;
+    /// the field is preserved so `with_event_destination`
     /// (`Stdout` / `Stderr` / `File(...)`) keeps working without
     /// restarting the observer wiring.
     #[allow(dead_code)]
@@ -1519,8 +1509,9 @@ pub struct HarnessSession {
     /// IDs the consumer task has observed an `AgentFinished` event
     /// for. `request_cancel` reads this set to distinguish
     /// "never spawned" (`UnknownAgent`) from "finished earlier"
-    /// (`AlreadyFinished`). Phase 5 introduces the set; Phase 6
-    /// reuses it to drive `DeliveryOutcome::ShuttingDown`.
+    /// (`AlreadyFinished`). [`Self::send`] observes the same
+    /// `AgentFinished` events through the broadcast bus; the set is
+    /// not read by `send` itself.
     finished_agents: Arc<Mutex<HashSet<AgentId>>>,
     /// Set true when [`Self::shutdown`] runs. [`Self::send`] reads
     /// this flag first and returns [`DeliveryOutcome::ShuttingDown`]
@@ -1533,16 +1524,17 @@ pub struct HarnessSession {
     /// Wall-clock start time captured at session build; used by
     /// [`Self::diagnose`] to populate the report's `elapsed` field.
     started_at: Instant,
-    /// Round 2 fix #4: session-local consumer cancel flag. Set true
-    /// by [`Self::shutdown`]; the consumer task checks this flag at
+    /// Session-local consumer cancel flag. Flipped to `true` by
+    /// [`Self::shutdown`]; the consumer task checks this flag at
     /// the top of each loop iteration so it can exit even when an
     /// external `Arc<Harness>` clone keeps the broadcast sender
-    /// alive indefinitely.
+    /// alive indefinitely (the broadcast sender alone would never
+    /// drop on a shared harness).
     consumer_cancel: Arc<AtomicBool>,
-    /// Round 2 fix #4: notify paired with `consumer_cancel` so the
-    /// consumer wakes from a parked `rx.recv()` immediately on
-    /// shutdown. The consumer races the recv against this notify in
-    /// a `tokio::select!`.
+    /// Notify paired with `consumer_cancel` so the consumer wakes
+    /// from a parked `rx.recv()` immediately on shutdown. The
+    /// consumer races the recv against this notify in a
+    /// `tokio::select!`.
     cancel_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -1889,8 +1881,8 @@ impl HarnessSession {
         report.event_stream_closed = true;
 
         // Step 4: cancel the session-local consumer flag and notify.
-        // Round 2 fix #4: this guarantees the consumer exits even
-        // when an external `Arc<Harness>` clone keeps the broadcast
+        // Flipping the flag guarantees the consumer exits even when
+        // an external `Arc<Harness>` clone keeps the broadcast
         // sender alive. The flag-check + notify-race inside
         // `spawn_consumer` wakes the consumer from a parked
         // `rx.recv()` so the join below completes promptly.
@@ -1903,11 +1895,11 @@ impl HarnessSession {
         // task exits its loop.
         drop(self.harness);
 
-        // Step 6: join the consumer task. With the Round 2 fix, the
-        // consumer exits via the local flag (no longer via the
-        // broadcast sender's drop), so the join completes within
-        // a few ms even when an external `Arc<Harness>` clone is
-        // still alive.
+        // Step 6: join the consumer task. The consumer exits via the
+        // local cancel flag rather than waiting for the broadcast
+        // sender to drop, so the join completes within a few ms
+        // even when an external `Arc<Harness>` clone is still
+        // alive.
         let consumer = self.consumer.take();
         if let Some(h) = consumer {
             let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
@@ -1948,8 +1940,10 @@ pub struct TuiSession {
     /// Layout dimensions captured at build time so [`Self::mode`]
     /// can report them without mutably borrowing the terminal.
     mode: EventMode,
-    /// Round 2 fix #4: session-local consumer cancel flag and notify.
-    /// See [`HarnessSession`] for the rationale.
+    /// Session-local consumer cancel flag and notify. See
+    /// [`HarnessSession`] for the rationale: the flag guarantees
+    /// the consumer exits even when an external `Arc<Harness>`
+    /// clone keeps the broadcast sender alive indefinitely.
     consumer_cancel: Arc<AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
 }
@@ -2195,15 +2189,14 @@ impl TuiSession {
     /// report I/O errors in pathological cases; the offscreen
     /// `TestBackend` used in tests does not).
     ///
-    /// **TUI broadcast lag (Round 2 fix #5).** The TUI receiver is
-    /// polled only by [`Self::step`], so when it overflows the
-    /// previous implementation dropped the gap with
-    /// `while let Ok(observed) = ...` — silently swallowing the
-    /// `Lagged(_)` error and presenting an inconsistent UI view.
-    /// The fix detects `Lagged(n)` explicitly and surfaces it as a
-    /// `Lagged { from, to }` outcome that callers can observe.
-    /// The session's consumer task on `EventStream` is a separate
-    /// receiver; the TUI receiver's lag is independent of it.
+    /// **TUI broadcast lag.** The TUI receiver is polled only by
+    /// [`Self::step`], so when it overflows the receiver surfaces a
+    /// `TryRecvError::Lagged(n)`. The receiver explicitly matches
+    /// that variant and records the gap as a `Lagged { from, to }`
+    /// observation that callers can fetch via
+    /// [`Self::take_tui_lag_observation`]. The session's consumer
+    /// task on `EventStream` is a separate receiver; the TUI
+    /// receiver's lag is independent of the canonical stream's lag.
     ///
     /// **Sync**, **borrows `&mut self`**. Returns
     /// `Result<StepOutcome, StepError>` — `Err` is reserved for
@@ -2212,11 +2205,11 @@ impl TuiSession {
     pub fn step(&mut self) -> Result<StepOutcome, StepError> {
         use frontend_tui::embedded;
         let tui = &mut self.tui;
-        // Round 2 fix #5: drain the TUI receiver and explicitly
-        // match `Lagged(_)` instead of swallowing it via
-        // `while let Ok(...)`. The anchor for the lag range is
-        // tracked in `tui_rx_last_seq` (initialised to `None` so
-        // the first lag reports the bus's first skipped seq).
+        // Drain the TUI receiver and explicitly match `Lagged(_)`
+        // instead of swallowing it through a `while let Ok(...)`
+        // pattern. The anchor for the lag range is tracked in
+        // `tui_rx_last_seq`, initialised to `None` so the first
+        // lag reports the bus's first skipped seq.
         let mut lag: Option<(harness_core::Sequence, harness_core::Sequence)> = None;
         loop {
             match tui.harness_rx.try_recv() {
@@ -2403,14 +2396,13 @@ impl TuiSession {
     /// Take the most recent TUI receiver `Lagged { from, to }`
     /// observation surfaced by [`Self::step`], clearing the field.
     ///
-    /// Round 2 fix #5: the TUI receiver is polled only by
-    /// [`Self::step`] and is independent of the canonical session
-    /// `EventStream`. When the TUI receiver overflows (the harness's
-    /// broadcast channel has capacity 1024; the TUI receiver lags
-    /// when a burst of harness events fills the gap while
-    /// `step()` is not running), the gap is now surfaced here so
-    /// callers can observe TUI-side losses that the canonical
-    /// stream did not see.
+    /// The TUI receiver is polled only by [`Self::step`] and is
+    /// independent of the canonical session [`EventStream`]. When
+    /// the TUI receiver overflows (the harness's broadcast channel
+    /// has capacity 1024; the TUI receiver lags when a burst of
+    /// harness events fills the gap while `step()` is not running),
+    /// the gap is surfaced here so callers can observe TUI-side
+    /// losses that the canonical stream did not see.
     ///
     /// **Sync**, **borrows `&mut self`**. Returns `Some((from, to))`
     /// if the most recent `step()` observed a lag; `None` otherwise.
@@ -2472,7 +2464,7 @@ impl TuiSession {
         report.event_stream_closed = true;
 
         // Step 5: cancel the session-local consumer flag and notify.
-        // Round 2 fix #4: this guarantees the consumer exits even
+        // Flipping the flag guarantees the consumer exits even
         // when an external `Arc<Harness>` clone keeps the broadcast
         // sender alive.
         self.consumer_cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -2482,11 +2474,11 @@ impl TuiSession {
         // unblocking the consumer task.
         drop(self.harness);
 
-        // Step 7: join the consumer task with a brief timeout. With
-        // the Round 2 fix the consumer exits via the local flag
-        // (no longer via the broadcast sender's drop), so the join
-        // completes within a few ms even when an external
-        // `Arc<Harness>` clone is still alive.
+        // Step 7: join the consumer task with a brief timeout. The
+        // consumer exits via the local flag rather than waiting
+        // for the broadcast sender to drop, so the join completes
+        // within a few ms even when an external `Arc<Harness>`
+        // clone is still alive.
         let consumer = self.consumer.take();
         if let Some(h) = consumer {
             let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
@@ -2515,11 +2507,10 @@ impl DriverSession {
 
     /// Begin a session builder from a pre-built harness.
     ///
-    /// Round 2 fix #3: this now returns an [`AttachedSessionBuilder`]
-    /// (the non-owning attach type) instead of a
-    /// `DriverSessionBuilder`. The returned builder produces an
-    /// [`AttachedSession`] whose `close(self)` cancels only the
-    /// consumer + stream, NOT the shared harness.
+    /// Returns an [`AttachedSessionBuilder`] for the non-owning
+    /// attach path; the produced [`AttachedSession`]'s `close(self)`
+    /// cancels only the consumer + stream and does not touch the
+    /// caller's harness.
     ///
     /// **Sync**, **consumes `harness` (wrapped in `Arc`)**.
     pub fn from_harness(harness: Arc<Harness>) -> AttachedSessionBuilder {

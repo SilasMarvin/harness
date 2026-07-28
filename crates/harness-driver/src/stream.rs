@@ -328,9 +328,9 @@ impl EventStream {
     {
         let deadline_at = Instant::now() + deadline;
         loop {
-            // Phase 1: register interest + check current state in one
-            // critical section so a concurrent push cannot race past
-            // our check without notifying us.
+            // Register interest on the notify and re-check current
+            // state in one critical section so a concurrent push
+            // cannot race past our check without notifying us.
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -345,7 +345,7 @@ impl EventStream {
                 }
             }
 
-            // Phase 2: wait for notification or deadline.
+            // Wait for the next notify or until the deadline elapses.
             tokio::select! {
                 biased;
                 _ = notified => {
@@ -443,7 +443,7 @@ impl EventStream {
     /// are aggregated into a single
     /// [`EventStreamOutcome::Lagged`] range
     /// (`from: first_dropped.sequence, to: last_dropped.sequence`).
-    /// The Phase 1 invariant `len() <= cap` is preserved.
+    /// The deque length invariant `len() <= cap` is preserved.
     pub(crate) fn push(&self, observed: Arc<ObservedEvent>) {
         let mut inner = self.inner.lock();
         if inner.closed {

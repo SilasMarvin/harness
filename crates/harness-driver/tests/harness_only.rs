@@ -1,11 +1,9 @@
 //! Acceptance tests for the harness-only mode of `harness-driver`.
 //!
-//! Phase 4: every test in this file observes events through
-//! `session.wait_for_*` (which delegates to `EventStream`) rather
-//! than the deleted `session.events()` legacy accessor. The local
-//! `wait_for_finished(harness, timeout)` helper from Phase 2.6 is
-//! gone -- `DriverSession::wait_for_finished` is now the canonical
-//! wait for an `AgentFinished` event.
+//! Every test in this file observes events through
+//! `session.wait_for_*` (which delegates to `EventStream`).
+//! `DriverSession::wait_for_finished` is the canonical wait for an
+//! `AgentFinished` event.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -168,11 +166,10 @@ async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_only_send_to_finished_agent_yields_unknown_agent() {
-    // Phase 5: awaited `send` on a finished agent resolves with
+    // Awaited `send` on a finished agent resolves with
     // `DeliveryOutcome::UnknownAgent` (not `Err(_)`) because the
-    // agent is not in the live map. `Address::send` is never called.
-    // The Phase 1/2-era test `harness_only_send_to_finished_agent_returns_err`
-    // is replaced by this typed contract.
+    // agent is not in the live map. `Address::send` is never
+    // called.
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
@@ -201,12 +198,11 @@ async fn harness_only_send_to_finished_agent_yields_unknown_agent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_only_awaited_send_to_live_agent_yields_accepted_message_appended() {
-    // Phase 5 contract: awaited `send` on a live agent resolves with
-    // `DeliveryOutcome::Accepted` once the mailbox push has returned,
-    // and the harness's broadcast stream records exactly one
-    // `MessageAppended` for the delivered content. This is the
-    // backpressured delivery guarantee that Phase 5 promises for
-    // harness-only mode.
+    // Awaited `send` on a live agent resolves with
+    // `DeliveryOutcome::Accepted` once the mailbox push has
+    // returned, and the harness's broadcast stream records exactly
+    // one `MessageAppended` for the delivered content. This is the
+    // backpressured delivery guarantee for harness-only mode.
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
@@ -268,10 +264,10 @@ async fn harness_only_awaited_send_to_live_agent_yields_accepted_message_appende
 
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_only_send_to_unknown_agent_yields_unknown_agent_immediately() {
-    // Phase 5 contract: a send to an id that was never spawned
-    // resolves with `DeliveryOutcome::UnknownAgent` *without*
-    // touching the harness mailbox. The harness's broadcast stream
-    // must record zero new `MessageAppended` events for the call.
+    // A send to an id that was never spawned resolves with
+    // `DeliveryOutcome::UnknownAgent` *without* touching the
+    // harness mailbox. The harness's broadcast stream must record
+    // zero new `MessageAppended` events for the call.
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
 
@@ -315,11 +311,12 @@ async fn harness_only_send_to_unknown_agent_yields_unknown_agent_immediately() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_only_request_cancel_returns_requested_then_already_finished() {
-    // Phase 5 contract: synchronous `request_cancel` returns
+    // Synchronous `request_cancel` returns
     // `CancelOutcome::Requested` while the agent is live, and
     // `CancelOutcome::AlreadyFinished` after the consumer task has
-    // observed the agent's `AgentFinished` event. `UnknownAgent` is
-    // reserved for ids that were never spawned through this session.
+    // observed the agent's `AgentFinished` event. `UnknownAgent`
+    // is reserved for ids that were never spawned through this
+    // session.
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
@@ -362,10 +359,10 @@ async fn harness_only_request_cancel_returns_requested_then_already_finished() {
 
 #[test]
 fn sink_parses_each_env_var_value() {
-    // Phase 3: from_env returns `Result<Option<LogDestination>, ConfigError>`.
-    // Valid values return `Ok(Some(...))`; unrecognised values return
-    // `Err(ConfigError::InvalidValue { .. })` (no silent fallback);
-    // unset/empty values return `Ok(None)`.
+    // from_env returns `Result<Option<LogDestination>, ConfigError>`.
+    // Valid values return `Ok(Some(...))`; unrecognised values
+    // return `Err(ConfigError::InvalidValue { .. })` (no silent
+    // fallback); unset/empty values return `Ok(None)`.
 
     let _lock = env_lock();
 
@@ -452,10 +449,10 @@ async fn sink_env_var_overrides_capture_default() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_process_global_tracing_subscriber_installed_by_default() {
-    // Phase 7 contract: `DriverSession` does NOT install a
-    // process-global tracing subscriber as part of its construction.
-    // The driver no longer owns the global subscriber; callers that
-    // want a tracing integration compose a layer themselves.
+    // `DriverSession` does NOT install a process-global tracing
+    // subscriber as part of its construction. The driver does not
+    // own the global subscriber; callers that want a tracing
+    // integration compose a layer themselves.
     //
     // Proof strategy: construct a session inside this test binary
     // and assert that `tracing::subscriber::set_global_default(...)`
@@ -479,7 +476,8 @@ async fn no_process_global_tracing_subscriber_installed_by_default() {
 
     let _lock = env_lock();
 
-    // Construct a session. Phase 7 must not touch the global slot.
+    // Construct a session; the session must not touch the global
+    // tracing slot.
     let session_one = DriverSession::builder(Harness::builder())
         .try_build()
         .expect("session build must succeed without env interference");
@@ -494,9 +492,9 @@ async fn no_process_global_tracing_subscriber_installed_by_default() {
     );
 
     // A second session must also be free of side effects. Drop the
-    // first to release the harness broadcast sender; Phase 4 verified
-    // that dropping a session still terminates observer tasks within
-    // the deadline.
+    // first to release the harness broadcast sender; dropping a
+    // session still terminates observer tasks within the deadline
+    // (see `tests/shutdown.rs`).
     drop(session_one);
     let session_two = DriverSession::builder(Harness::builder())
         .try_build()

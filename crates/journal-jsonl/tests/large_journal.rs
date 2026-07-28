@@ -1,17 +1,13 @@
 //! Rehydration correctness for journals larger than the 64 KiB tail.
 //!
-//! These tests pin the Round 2 fix for the
-//! `crates/journal-jsonl/src/lib.rs::scan_max_seq_sync` rehydration
-//! defect on >64 KiB journals:
+//! Pins two rehydration contracts for
+//! `crates/journal-jsonl/src/lib.rs::scan_max_seq_sync`:
 //!
-//! - The tail read must advance the start position to the first `\n` byte so only fully-written
-//!   lines are parsed; the previous implementation parsed the first partial line as a complete
-//!   record and propagated the resulting parse error before the full-scan fallback could rescue the
-//!   call.
-//! - `write_lock.try_lock()` contention must never be mapped to "fresh journal of zero records".
-//!   The previous implementation returned `Ok(None)` on contention, which
-//!   `HarnessBuilder::try_build` interpreted as "start at seq: 0" — the exact opposite of the
-//!   canonical restart-stability contract.
+//! - The tail read advances the start position to the first `\n` byte so only fully-written lines
+//!   are parsed; a partial-line prefix must not be passed to the JSONL decoder.
+//! - `write_lock.try_lock()` contention never collapses to a "fresh journal of zero records"
+//!   result. `HarnessBuilder::try_build` must interpret the returned seq so the next allocated
+//!   event number is strictly greater than the journal's high-water mark.
 //!
 //! Each test writes enough records to overflow the 64 KiB tail and
 //! asserts that `max_seq` returns the correct value.
@@ -65,11 +61,10 @@ async fn max_seq_succeeds_on_journal_overflowing_64kib_tail() {
 /// to start mid-line (which is the realistic case for any journal
 /// larger than 64 KiB that was appended to incrementally).
 ///
-/// This is the regression pin for the partial-first-line parse
-/// defect: the previous implementation fed the partial line to
-/// `scan_lines_for_max_seq` and surfaced a confusing "expected
-/// ident" decode error before the full-scan fallback could
-/// rescue the call.
+/// The rehydration contract requires the tail reader to skip past
+/// any partial first line and only decode fully-written records;
+/// otherwise a slow writer that crosses the 64 KiB boundary would
+/// surface a synthetic decode error on the next `try_build`.
 #[tokio::test(flavor = "multi_thread")]
 async fn max_seq_handles_tail_starting_mid_line() {
     let dir = tempdir();

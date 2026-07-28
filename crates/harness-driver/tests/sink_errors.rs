@@ -1,18 +1,18 @@
 //! Integration tests for `BuiltSession::sink_errors` /
-//! `drain_sink_errors` (Round 3 fix #3).
+//! `drain_sink_errors`.
 //!
 //! The session records every `io::Error` returned by
 //! [`LogDestination::write_line`] via its `SinkErrorSink`. The two
 //! public accessors —
-//! [`sink_errors`](harness_driver::BuiltSession::sink_errors) (snapshot)
-//! and
+//! [`sink_errors`](harness_driver::BuiltSession::sink_errors)
+//! (snapshot) and
 //! [`drain_sink_errors`](harness_driver::BuiltSession::drain_sink_errors)
 //! (consume) — let callers inspect the failures after the fact.
 //!
-//! Round 3 closes the Round 1 regression-rigor gap by adding
-//! positive-pins for the failure path (write to a path that cannot
-//! be opened records at least one `SinkError`) and the success path
-//! (a clean `LogDestination::Capture` run records zero errors).
+//! The tests cover the failure path (writing to a path that cannot
+//! be opened records at least one `SinkError`) and the success
+//! path (a clean `LogDestination::Capture` run records zero
+//! errors).
 //!
 //! Cross-platform note: the failure path uses a path under a
 //! non-existent parent directory under `std::env::temp_dir()`. On
@@ -88,9 +88,9 @@ async fn sink_errors_records_failure_on_unwritable_destination() {
         tokio::task::yield_now().await;
     }
 
-    // Round 3 fix #3: the session must record at least one
-    // `SinkError`. We assert non-empty; we do not pin the specific
-    // error kind (platform-dependent).
+    // The session must record at least one `SinkError`. We assert
+    // non-empty; we do not pin the specific error kind
+    // (platform-dependent).
     let errors = session.sink_errors();
     assert!(
         !errors.is_empty(),

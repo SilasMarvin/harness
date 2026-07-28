@@ -1,4 +1,4 @@
-//! Phase 8 retention-policy integration tests.
+//! Retention-policy integration tests for `DriverSession`.
 //!
 //! Coverage:
 //!
@@ -318,7 +318,7 @@ async fn test_session_no_hidden_eventlog_buffer() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(total >= 5, "expected >= 5 events from {n_agents} chat agents; got {total}",);
-    // Phase 1 invariant: alive window respects the cap.
+    // The alive window respects the cap.
     let alive_cursor = stream.retained_start();
     let alive_count = match stream.events_after(alive_cursor) {
         EventsAfterOutcome::Events { events, .. } => events.len(),

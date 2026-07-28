@@ -362,7 +362,7 @@ async fn budget_max_turns() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_event_fallback() {
-    // Spec §12.10: a journal line whose event tag is not registered must load
+    // A journal line whose event tag is not registered must load
     // as `Unknown { tag, data }` rather than erroring.
     let event_data = serde_json::json!({
         "event": "missing_event",
@@ -383,7 +383,7 @@ async fn unknown_event_fallback() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_mid_tool() {
-    // Spec §12.5: cancelling mid-dispatch must yield Err(Cancelled) and abort
+    // Cancelling mid-dispatch must yield Err(Cancelled) and abort
     // the in-flight tool task within a small deadline.
     let provider = ScriptedProvider::new(vec![ScriptStep::tool_call("c1", "slow", json!({}))]);
     let harness = Harness::builder().build();
@@ -466,9 +466,10 @@ async fn service_two_agents_exchange_messages() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_resume_replays_journal_into_history() {
-    // Spec §12.8: a journal-recorded run, projected through `MessageAppended`,
-    // must yield an identical starting history for a fresh agent resumed from
-    // the same id. We use a tiny in-memory journal so the test is self-contained.
+    // A journal-recorded run, projected through `MessageAppended`,
+    // must yield an identical starting history for a fresh agent
+    // resumed from the same id. We use a tiny in-memory journal so
+    // the test is self-contained.
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
 

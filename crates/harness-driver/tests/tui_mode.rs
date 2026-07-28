@@ -1,14 +1,11 @@
 //! Acceptance tests for the TUI mode of `harness-driver`.
 //!
-//! Phase 4.5: the TUI-mode accessors (`step`, `drain_until_quiescent`,
+//! The TUI-mode accessors (`step`, `drain_until_quiescent`,
 //! `inject_input`, `inject_key`, `inject_text`, `render`,
 //! `open_panel`) live on [`TuiSession`] and are reached through
 //! [`BuiltSession::into_tui`]. The harness-only session has none
 //! of these methods at all — calling any of them is a compile
-//! error, enforced by the type-state split. The Phase 2.6
-//! `wait_for_finished` helper is removed; `session.wait_for_finished`
-//! (and the matching `TuiSession::wait_for_finished`) is the new
-//! canonical wait.
+//! error, enforced by the type-state split.
 
 #[path = "../../harness-core/tests/common/mod.rs"]
 mod common;
@@ -227,10 +224,10 @@ async fn tui_mode_can_be_combined_with_harness_events() {
     drop(handle);
 }
 
-/// Phase 4.5 acceptance: the TUI's `drain_until_quiescent` returns
-/// `Err(StepError::CapExceeded { cap })` rather than panicking when
-/// the runtime fails to quiesce within the configured cap. The typed
-/// view is reached through [`BuiltSession::into_tui`].
+/// The TUI's `drain_until_quiescent` returns
+/// `Err(StepError::CapExceeded { cap })` rather than panicking
+/// when the runtime fails to quiesce within the configured cap.
+/// The typed view is reached through [`BuiltSession::into_tui`].
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_drain_until_quiescent_returns_cap_exceeded() {
     let built: BuiltSession = DriverSession::builder(Harness::builder())
@@ -271,10 +268,10 @@ async fn tui_mode_drain_until_quiescent_returns_cap_exceeded() {
     }
 }
 
-/// Phase 5: TUI-mode awaited `send` returns `DeliveryOutcome::Bridged`
-/// after the synchronous bridge enqueue (per the TUI-bridge fallback
-/// decision recorded in `build-status.md`). This test pins the typed
-/// outcome for callers that want to branch on the mode they got.
+/// TUI-mode awaited `send` returns [`DeliveryOutcome::Accepted`]
+/// because the bridge now awaits the mailbox push. This test pins
+/// the typed outcome for callers that want to branch on the mode
+/// they got.
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_send_returns_bridged() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("ack")]);
@@ -297,7 +294,7 @@ async fn tui_mode_send_returns_bridged() {
     assert_eq!(
         outcome,
         harness_driver::DeliveryOutcome::Accepted,
-        "TUI-mode send must return DeliveryOutcome::Accepted (Round 2 fix #2 bridge upgrade)",
+        "TUI-mode send must return DeliveryOutcome::Accepted (awaited bridge delivery)",
     );
 
     // Drive the TUI a few steps so the bridge's drain delivers the
@@ -310,7 +307,7 @@ async fn tui_mode_send_returns_bridged() {
     drop(handle);
 }
 
-/// Phase 5: TUI-mode `send` to a never-spawned id resolves with
+/// TUI-mode `send` to a never-spawned id resolves with
 /// `DeliveryOutcome::UnknownAgent` (same as the harness-only view).
 /// The bridge is never touched for an unknown agent.
 #[tokio::test(flavor = "multi_thread")]
@@ -336,10 +333,11 @@ async fn tui_mode_send_to_unknown_agent_yields_unknown_agent() {
     );
 }
 
-/// Phase 5: TUI-mode `request_cancel` shares the same typed outcomes
-/// as `HarnessSession::request_cancel`. This test pins
+/// TUI-mode `request_cancel` shares the same typed outcomes as
+/// `HarnessSession::request_cancel`. This test pins
 /// `UnknownAgent` and `Requested`; the `AlreadyFinished` path is
-/// covered by the harness-only suite (the bridge path is identical).
+/// covered by the harness-only suite (the bridge path is
+/// identical).
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_request_cancel_unknown_then_requested() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("ack")]);
@@ -403,20 +401,20 @@ async fn tui_quit_handle_stops_step_loop() {
     );
 }
 
-/// Round 2 fix #5 + Round 3 fix #2: deterministic TUI lag test.
-/// Forces the TUI receiver to overflow before `step()` is called,
-/// then asserts `step()` surfaces the lag via
-/// `take_tui_lag_observation()`. The Round 3 contract pins the
-/// surfaced range to bus-anchored bounds: when the receiver hasn't
-/// observed any envelope yet, the lag range is the bus-origin
-/// `[0, missed - 1]`; after the first envelope, the range is
-/// `[last + 1, last + missed]`.
+/// Deterministic TUI lag test. Forces the TUI receiver to
+/// overflow before `step()` is called, then asserts `step()`
+/// surfaces the lag via `take_tui_lag_observation()`. The
+/// surfaced range is pinned to bus-anchored bounds: when the
+/// receiver hasn't observed any envelope yet, the lag range is
+/// the bus-origin `[0, missed - 1]`; after the first envelope,
+/// the range is `[last + 1, last + missed]`.
 ///
-/// The test creates a TUI session, overflows the harness broadcast
-/// channel by dispatching many events directly to the bus BEFORE
-/// the TUI receiver is polled, then calls `step()` and verifies
-/// the lag was surfaced as a typed `Lagged { from, to }` range with
-/// absolute bounds (not just `from <= to` and `to > 0`).
+/// The test creates a TUI session, overflows the harness
+/// broadcast channel by dispatching many events directly to the
+/// bus BEFORE the TUI receiver is polled, then calls `step()`
+/// and verifies the lag was surfaced as a typed
+/// `Lagged { from, to }` range with absolute bounds (not just
+/// `from <= to` and `to > 0`).
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_step_surfaces_lag_on_broadcast_overflow() {
     let mut tui = DriverSession::builder(Harness::builder())
@@ -450,23 +448,23 @@ async fn tui_step_surfaces_lag_on_broadcast_overflow() {
         .take_tui_lag_observation()
         .expect("TUI receiver should have observed a lag after broadcast overflow");
     let (from, to) = lag;
-    // Round 3 fix #2: pin absolute bounds. Without `last_seq`, the
-    // first Lagged observation reports the bus-origin range
-    // `[0, missed - 1]`. With `last_seq`, it reports
-    // `[last_seq + 1, last_seq + missed]`. Either arm produces a
-    // non-empty range; the upper bound never exceeds the bus's
-    // broadcast capacity plus a small skew margin.
+    // Pin absolute bounds. Without `last_seq`, the first Lagged
+    // observation reports the bus-origin range `[0, missed - 1]`.
+    // With `last_seq`, it reports `[last_seq + 1, last_seq +
+    // missed]`. Either arm produces a non-empty range; the upper
+    // bound never exceeds the bus's broadcast capacity plus a
+    // small skew margin.
     assert!(from <= to, "Lagged.from ({from}) must be <= Lagged.to ({to})");
     assert!(to > 0, "Lagged.to ({to}) must be > 0; the bus started dispatching at seq 0");
     assert!(from == 0 || from >= 1, "Lagged.from must be 0 (no-prior-receive) or > 0 (anchor+1)");
-    // Round 3 fix #2: the lag span = the number of bus seqs the
-    // receiver missed. For a fresh receiver (last_seq=None) the
-    // span is `missed - 1 - 0 + 1 = missed`. For a receiver that
-    // had already observed some envelopes the span is `missed`.
-    // The upper bound is the broadcast capacity plus the
-    // consumer's pre-lag recv-window (which can itself be up to
-    // capacity); we relax the bound to 2x capacity + margin to
-    // accommodate this skew.
+    // The lag span = the number of bus seqs the receiver missed.
+    // For a fresh receiver (last_seq=None) the span is
+    // `missed - 1 - 0 + 1 = missed`. For a receiver that had
+    // already observed some envelopes the span is `missed`. The
+    // upper bound is the broadcast capacity plus the consumer's
+    // pre-lag recv-window (which can itself be up to capacity); we
+    // relax the bound to 2x capacity + margin to accommodate this
+    // skew.
     let span = to.saturating_sub(from).saturating_add(1);
     assert!(
         span <= 2 * TUI_BROADCAST_CAPACITY + 64,

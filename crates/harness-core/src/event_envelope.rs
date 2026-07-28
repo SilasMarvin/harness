@@ -1,13 +1,12 @@
 //! Sequenced envelope and typed stream outcomes for harness observers.
 //!
-//! Phase 2.5 promotes the sequence number on [`ObservedEvent`] to the
-//! bus's [`Sequence`] counter: every dispatched event receives exactly
-//! one bus-allocated `Sequence` value, and that value is the canonical
-//! event identity shared by [`crate::journal::Record::seq`] and the
+//! Every dispatched event receives a bus-allocated [`Sequence`]
+//! that is the canonical event identity shared by
+//! [`crate::journal::Record::seq`] and the
 //! [`EventStreamOutcome::Lagged`] range. The envelope pairs that
-//! sequence with the existing [`Event`] trait object so downstream
-//! consumers can iterate history by cursor instead of by polling for a
-//! length that may change between reads.
+//! sequence with the [`Event`] trait object so downstream consumers
+//! can iterate history by cursor instead of by polling for a length
+//! that may change between reads.
 //!
 //! # Sequence numbering
 //!

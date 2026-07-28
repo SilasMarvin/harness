@@ -327,13 +327,12 @@ impl HarnessBuilder {
         let spawn_mw = self.spawn_mw;
         let config = Arc::new(self.config);
 
-        // Phase 2.5: seed the bus's sequence counter from the journal's
+        // Seed the bus's sequence counter from the journal's
         // high-water mark so the first record appended after a process
         // restart is `max(prior seq) + 1`. A journal whose `max_seq`
-        // returns `Ok(None)` (the default impl) falls back to `0`,
-        // preserving the behavior of pre-Phase-2.5 harnesses. A journal
-        // whose `max_seq` returns `Err` propagates the error and the
-        // harness is not constructed.
+        // returns `Ok(None)` (the default impl) falls back to `0`. A
+        // journal whose `max_seq` returns `Err` propagates the error
+        // and the harness is not constructed.
         let start_seq: u64 = match &self.journal {
             Some(j) => j.max_seq()?.map(|n| n.saturating_add(1)).unwrap_or(0),
             None => 0,

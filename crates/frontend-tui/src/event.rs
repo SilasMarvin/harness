@@ -1,6 +1,6 @@
 //! Frontend event enum and its three sources.
 //!
-//! Spec §3: one enum, three sources, two dispatch modes (broadcast vs directed).
+//! One enum, three sources, two dispatch modes (broadcast vs directed).
 //! The harness `Event` trait is re-exported as [`HarnessEvent`] so the frontend
 //! enum can be called `Event` without a name clash.
 

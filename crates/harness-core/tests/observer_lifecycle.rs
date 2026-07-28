@@ -1,5 +1,5 @@
 //! Integration test: after a `Harness` is dropped, the observer task
-//! terminates within a small deadline. Added in Phase 1.
+//! terminates within a small deadline.
 
 #[path = "common/mod.rs"]
 mod common;
