@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+#MISE description="Remove all cargo build artifacts (target/), example build dirs, and other plugin caches"
+set -euo pipefail
+
+REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+cd "${REPO_ROOT}"
+
+# Collect every `target/` directory under the workspace root, prune before
+# descent so removing it does not race the finder.
+mapfile -t TARGET_DIRS < <(
+    find "${REPO_ROOT}" \
+        -path "${REPO_ROOT}/.git" -prune -o \
+        -type d -name target -print
+)
+
+if [ "${#TARGET_DIRS[@]}" -eq 0 ] || [ -z "${TARGET_DIRS[0]:-}" ]; then
+    echo "==> no build artifacts to remove" >&2
+    exit 0
+fi
+
+for dir in "${TARGET_DIRS[@]}"; do
+    echo "==> rm -rf ${dir}" >&2
+    rm -rf "${dir}"
+done
+
+echo "==> removed ${#TARGET_DIRS[@]} build artifact directory(ies)" >&2
