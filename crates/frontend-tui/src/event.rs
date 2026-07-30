@@ -20,6 +20,14 @@ use crate::panel::PanelId;
 /// focused panel, then bubbles to global bindings on `Handled::Ignored`.
 pub enum Event {
     /// Observation from the harness event stream.
+    ///
+    /// The bus-allocated [`harness_core::event_envelope::Sequence`]
+    /// is intentionally stripped before the TUI broadcast reaches
+    /// plugins and panels; callers see only the inner
+    /// `Arc<dyn HarnessEvent>` trait object. Plugin authors who want
+    /// cursor-aware behavior should construct their own
+    /// `harness.subscribe()` and read
+    /// [`harness_core::event_envelope::ObservedEvent`] directly.
     Harness(Arc<dyn HarnessEvent>),
     /// Frontend-internal lifecycle event.
     Tui(TuiEvent),

@@ -484,10 +484,12 @@ impl Runtime {
         };
         match cr {
             Source::Harness(Some(he)) => {
-                // Forward the bus-allocated envelope's inner event to the
-                // dispatch layer; the envelope carries the sequence number
-                // for cursor-aware consumers but the panel surface only
-                // needs the underlying `Arc<dyn Event>`.
+                // The TUI broadcast path is event-only: only the inner
+                // trait object reaches plugins and panels. Bus-allocated
+                // sequences belong to the harness-driver stream
+                // (see `harness-driver::stream::EventStream`), not to
+                // panels. Plugins needing cursor-aware behavior should
+                // construct their own `harness.subscribe()`.
                 self.dispatch_broadcast(&Event::Harness(he.event.clone()));
                 if self.dirty { StepOutcome::Drew } else { StepOutcome::NoOp }
             }

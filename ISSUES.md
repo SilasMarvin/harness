@@ -241,7 +241,7 @@ than manipulate panel storage or reproduce `Tui::run`.
 
 ## ISS-020 — Decide whether TUI plugins receive observed-event metadata
 
-**Status:** proposed
+**Status:** resolved
 **Severity:** medium
 **Affects:** `crates/frontend-tui/src/event.rs`,
 `crates/frontend-tui/src/runtime.rs`, `crates/harness-driver/src/session.rs`
@@ -269,6 +269,18 @@ driver/TUI integration.
   discarded unintentionally.
 - Plugin-facing docs state whether delivery can contain gaps and how a plugin
   can respond.
+
+### Resolution
+
+The TUI broadcast path stays event-only: `Event::Harness(Arc<dyn HarnessEvent>)`
+is the contract; bus-allocated sequences and lag outcomes live in
+`harness-driver::stream::EventStream`. Plugins needing cursor-aware behavior
+construct their own `harness.subscribe()` and read `ObservedEvent` directly.
+The runtime comment at the harness-event branch and the `Event::Harness`
+docblock now describe this contract in present-tense wording.
+
+Validation: doc-only commit; `mise test` and `cargo clippy --workspace
+--all-targets -- -D warnings` passed.
 
 ---
 
