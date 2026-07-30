@@ -2238,21 +2238,16 @@ impl TuiSession {
             tui.tui_lagged_observation = Some((from, to));
         }
 
-        let inner = tui.runtime.step_one();
-        tui.runtime.commit_commands();
-
-        if inner == embedded::StepOutcome::Drew || tui.runtime.dirty() {
-            let area = tui.terminal.get_frame().area();
-            let placed = embedded::compute_layout(&tui.runtime, area);
-            let runtime_ref = &mut tui.runtime;
+        let mut inner = embedded::StepOutcome::NoOp;
+        if inner == embedded::StepOutcome::Drew || tui.runtime.should_redraw() {
             tui.terminal.draw(|f| {
-                for p in &placed {
-                    if let Some(entry) = runtime_ref.panels_mut().get_mut(&p.id) {
-                        entry.panel.draw(f, p.area, p.focused);
-                    }
-                }
+                inner = tui.runtime.step_one();
+                tui.runtime.commit_commands();
+                let _ = tui.runtime.render(f);
             })?;
-            runtime_ref.clear_dirty();
+        } else {
+            inner = tui.runtime.step_one();
+            tui.runtime.commit_commands();
         }
 
         Ok(match inner {

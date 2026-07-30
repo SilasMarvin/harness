@@ -209,7 +209,7 @@ Validation:
 
 ## ISS-019 — Encapsulate the embedded TUI runtime boundary
 
-**Status:** proposed
+**Status:** resolved
 **Severity:** high
 **Affects:** `crates/frontend-tui/src/runtime.rs`,
 `crates/harness-driver/src/session.rs`
@@ -236,6 +236,25 @@ than manipulate panel storage or reproduce `Tui::run`.
 - Command application and dirty clearing are runtime-owned invariants.
 - The public embedded API is minimal and named around host operations rather
   than internal state transitions.
+
+### Resolution
+
+Added `Runtime::render(&mut Frame) -> bool` and `Runtime::step_and_render(&mut Frame) -> StepOutcome`
+to capture the layout/draw/clear-dirty sequence behind one primitive.
+Added `Runtime::should_redraw() -> bool` as the read-only predicate the
+embedded host uses to gate `terminal.draw(...)` (TestBackend clears the
+framebuffer on every draw, so unconditional draws erase content between
+quiescent steps). Public `Runtime::dirty`, `clear_dirty`, `panels_mut`,
+and the `embedded::compute_layout` re-export are all gone. `Tui::run` and
+`TuiSession::step` now share one stepping shape: `step_one`/`commit_commands`
+followed by a conditional `terminal.draw(|f| runtime.render(f))`.
+
+Harness_rx draining and lag tracking stay in the driver. They are
+session-level reactive concerns, not runtime internals.
+
+Validation: `rg 'panels_mut|clear_dirty|compute_layout' crates/harness-driver/src`: 0;
+`mise check`/`mise test`: passed (333 tests in 21 suites); `cargo clippy --workspace
+--all-targets -- -D warnings`: passed.
 
 ---
 

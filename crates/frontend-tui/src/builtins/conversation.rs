@@ -300,11 +300,7 @@ impl ConversationPanel {
         self.last_viewport_height = Some(viewport_height);
         let total = self.display_lines().len();
         let max = total.saturating_sub(viewport_height);
-        let scroll = if self.auto_scroll {
-            max
-        } else {
-            self.scroll.min(max)
-        };
+        let scroll = if self.auto_scroll { max } else { self.scroll.min(max) };
         self.scroll = scroll;
         scroll.min(u16::MAX as usize) as u16
     }

@@ -16,6 +16,7 @@ use futures::StreamExt;
 use harness_core::Event as HarnessEvent;
 use harness_core::Harness;
 use harness_core::ObservedEvent;
+use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio_util::sync::CancellationToken;
@@ -413,22 +414,15 @@ impl Tui {
         loop {
             let outcome = self.runtime.step(&mut harness_rx, &mut input, &mut tick).await;
             self.runtime.apply_commands();
-            let draw = matches!(outcome, StepOutcome::Drew) || self.runtime.dirty;
             if matches!(outcome, StepOutcome::Quit) {
                 break;
             }
-            if draw {
-                let placed = compute_layout(&self.runtime, terminal.get_frame().area());
+            if matches!(outcome, StepOutcome::Drew) {
                 terminal
                     .draw(|f| {
-                        for p in &placed {
-                            if let Some(entry) = self.runtime.panels.get_mut(&p.id) {
-                                entry.panel.draw(f, p.area, p.focused);
-                            }
-                        }
+                        self.runtime.render(f);
                     })
                     .context("drawing frame")?;
-                self.runtime.dirty = false;
             }
         }
 
@@ -624,7 +618,6 @@ pub mod embedded {
     pub use super::StepOutcome;
     use super::spawn_drain;
     pub use crate::layout::Placed;
-    pub use crate::layout::compute as compute_layout;
 
     /// Build a runtime wired to `harness` with `plugins` installed,
     /// and spawn the bridge drain task so any panel whose `update`
@@ -695,19 +688,40 @@ impl Runtime {
         self.pending.push(Command::Open(id, panel));
         id
     }
-    pub fn panels_mut(&mut self) -> &mut HashMap<PanelId, PanelEntry> {
-        &mut self.panels
-    }
-    /// Current dirty flag. Set by runtime commands (open/close/focus)
-    /// and by global key bindings; cleared by the caller after a draw.
-    pub fn dirty(&self) -> bool {
+    /// True when the runtime has dirty state that [`Self::render`] would
+    /// draw. Read-only predicate; embedded hosts use this to decide
+    /// whether to issue a terminal draw call at all (TestBackend
+    /// clears the framebuffer on every draw).
+    pub fn should_redraw(&self) -> bool {
         self.dirty
     }
-    /// Clear the dirty flag. The driver calls this after a successful
-    /// `Terminal::draw` so the next `step_one` returns `NoOp` when no
-    /// further events are pending.
-    pub fn clear_dirty(&mut self) {
+
+    /// Render the current panel set into `f`. Iterates the placed
+    /// panels, calls each panel's `draw`, then clears the dirty flag.
+    /// Returns whether anything was drawn so callers can skip the
+    /// terminal draw entirely when not dirty.
+    pub fn render(&mut self, f: &mut Frame) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        let placed = compute_layout(self, f.area());
+        for p in &placed {
+            if let Some(entry) = self.panels.get_mut(&p.id) {
+                entry.panel.draw(f, p.area, p.focused);
+            }
+        }
         self.dirty = false;
+        true
+    }
+    /// Single-step body fused with a render: `step_one` →
+    /// `commit_commands` → `render(f)`. Returns the [`StepOutcome`]
+    /// from `step_one` so callers can detect `Quit`; render is
+    /// internal to the runtime.
+    pub fn step_and_render(&mut self, f: &mut Frame) -> StepOutcome {
+        let outcome = self.step_one();
+        self.commit_commands();
+        let _ = self.render(f);
+        outcome
     }
     pub fn bridge(&self) -> &crate::bridge::HarnessBridge {
         &self.bridge
@@ -725,7 +739,6 @@ pub mod test_seam {
     use super::*;
     use crate::event::Message;
     pub use crate::layout::Placed;
-    pub use crate::layout::compute as compute_layout;
 
     /// Build a runtime wired to a fresh empty harness with no plugins.
     /// Used by the in-crate unit tests; consumers outside the crate
