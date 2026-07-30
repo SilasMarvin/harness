@@ -48,7 +48,10 @@ async fn main() -> Result<()> {
     let root = plugin_subagent::install(root, &mut tui, provider);
 
     let harness = Harness::builder().build();
-    let root_handle = harness.spawn(root).execute().await?;
+    // `.history(Vec::new())` is required so the spawn builder has a
+    // seed (matches `agent-cli`'s pattern); the Interactive policy
+    // blocks on `next_signal().await` until the user types.
+    let root_handle = harness.spawn(root).history(Vec::new()).execute().await?;
 
     tui.panel(Box::new(ConversationPanel::new(root_handle.id)));
     tui.panel(Box::new(AgentTreePanel::new(root_handle.id)));
