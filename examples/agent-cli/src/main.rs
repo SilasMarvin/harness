@@ -2,11 +2,10 @@
 //! with `read_file`, `edit_file`, `bash`, and the optional `task` subagent
 //! tool, then runs a single-panel TUI with the conversation view.
 //!
-//! The agent starts with empty history: it sits on the mailbox's
-//! `next_signal().await` until the user types their first message. The
-//! conversation panel handles input, scrollback, and pasting through
-//! the bus; it is the only panel — the previous AgentTree / StatusBar
-//! panels added visual noise without a real customer use.
+//! The conversation panel is the only panel registered; it handles input,
+//! scrollback, and pasting through the bus. The agent starts with empty
+//! history and sits on the mailbox's `next_signal().await` until the user
+//! types their first message.
 
 use std::sync::Arc;
 

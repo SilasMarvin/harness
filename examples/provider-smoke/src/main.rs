@@ -48,7 +48,8 @@ mod inner {
                 }
                 harness_core::ProviderEvent::Delta(
                     harness_core::Delta::ToolUseStart { .. }
-                    | harness_core::Delta::ToolUseArgs { .. },
+                    | harness_core::Delta::ToolUseArgs { .. }
+                    | harness_core::Delta::Reasoning(_),
                 ) => {}
                 harness_core::ProviderEvent::Done { content, stop, usage } => {
                     done = Some((content, stop, usage));
@@ -104,7 +105,8 @@ mod inner {
                 }
                 harness_core::ProviderEvent::Delta(
                     harness_core::Delta::ToolUseStart { .. }
-                    | harness_core::Delta::ToolUseArgs { .. },
+                    | harness_core::Delta::ToolUseArgs { .. }
+                    | harness_core::Delta::Reasoning(_),
                 ) => {}
                 harness_core::ProviderEvent::Done { content, stop, usage } => {
                     done = Some((content, stop, usage));
