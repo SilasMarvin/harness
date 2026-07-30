@@ -37,8 +37,8 @@ pub enum StepOutcome {
     Drew,
     /// No state change; the renderer can skip this iteration.
     NoOp,
-    /// The global `q` / Esc / Ctrl-C binding fired; the loop should
-    /// exit.
+    /// A quit was requested via the Ctrl+C double-press gesture, the
+    /// quit handle, or a closed harness stream; the loop should exit.
     Quit,
 }
 

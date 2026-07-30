@@ -1,11 +1,11 @@
 //! Event bus: fan-out to per-observer queues with drop-oldest overflow,
 //! journal append, broadcast for late subscribers.
 //!
-//! Per-observer queues cap and drop oldest on overflow. Lag is
-//! reported through queue-side state and through the return value of
-//! [`ObserverQueue::push`]; no synthetic lag `Custom` events are
-//! inserted into the deque. The agent never blocks on an observer;
-//! queue overflow is observed, not awaited on.
+//! Per-observer queues cap and drop oldest on overflow. No synthetic
+//! lag `Custom` events are inserted into the deque; lag surfaces to
+//! consumers through `EventStreamOutcome::Lagged { from, to }`
+//! outcomes at the stream layer. The agent never blocks on an
+//! observer; queue overflow is observed, not awaited on.
 //!
 //! Shutdown closes every [`ObserverQueue`] so consumer tasks parked in
 //! [`ObserverQueue::recv`] wake up and exit. Dropping the harness cancels
@@ -60,17 +60,6 @@ pub trait Observer: Send + Sync {
     }
 }
 
-/// Lag state for a single [`ObserverQueue`]. The bus observes this after
-/// each push so the lag signal can be surfaced through bus-level
-/// diagnostics without ever inserting a synthetic `Custom` event into the
-/// observer's deque.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct LagInfo {
-    /// Total events dropped because the queue was at capacity when a
-    /// new event arrived. Monotonic for the lifetime of the queue.
-    pub dropped: u64,
-}
-
 pub(crate) struct ObserverEntry {
     pub(crate) queue: Arc<ObserverQueue>,
     pub(crate) task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -83,8 +72,7 @@ pub(crate) struct ObserverEntry {
 ///
 /// Overflow policy: when `push` is called against a full queue, the
 /// oldest event is dropped and the new event is appended. The queue
-/// never grows beyond `cap`. Lag is observable through the returned
-/// [`LagInfo`] and through [`ObserverQueue::lagged`].
+/// never grows beyond `cap`.
 ///
 /// Closing the queue (via [`ObserverQueue::close`]) closes the
 /// semaphore so any [`ObserverQueue::recv`] parked in
@@ -95,7 +83,6 @@ pub(crate) struct ObserverQueue {
     inner: parking_lot::Mutex<VecDeque<Arc<dyn Event>>>,
     permits: tokio::sync::Semaphore,
     cap: usize,
-    lag: parking_lot::Mutex<LagInfo>,
 }
 
 impl ObserverQueue {
@@ -104,42 +91,22 @@ impl ObserverQueue {
             inner: parking_lot::Mutex::new(VecDeque::with_capacity(cap)),
             permits: tokio::sync::Semaphore::new(0),
             cap,
-            lag: parking_lot::Mutex::new(LagInfo::default()),
         }
     }
 
     /// Push an event. If the queue is at capacity, the oldest event is
-    /// dropped, the queue's cumulative `LagInfo::dropped` counter is
-    /// incremented, and the new event is appended. The deque length never
+    /// dropped and the new event is appended. The deque length never
     /// exceeds `cap`.
-    ///
-    /// Returns a [`LagInfo`] describing the events dropped by this call
-    /// only (`dropped == 0` when the queue had room). For the cumulative
-    /// count use [`ObserverQueue::lagged`].
-    pub(crate) fn push(&self, ev: Arc<dyn Event>) -> LagInfo {
+    pub(crate) fn push(&self, ev: Arc<dyn Event>) {
         let mut q = self.inner.lock();
-        let mut lag = self.lag.lock();
-        let dropped_now: u64 = if q.len() >= self.cap {
+        if q.len() >= self.cap {
             q.pop_front();
-            lag.dropped += 1;
-            1
-        } else {
-            0
-        };
+        }
         q.push_back(ev);
-        drop(lag);
         drop(q);
         // Release the permit after the event is visible to consumers so a
         // racing `recv()` cannot pop an empty deque.
         self.permits.add_permits(1);
-        LagInfo { dropped: dropped_now }
-    }
-
-    /// Cumulative lag state for this queue. The bus can read this after
-    /// each `push` to surface lag through bus-level diagnostics.
-    #[allow(dead_code)]
-    pub(crate) fn lagged(&self) -> LagInfo {
-        *self.lag.lock()
     }
 
     /// Current length of the inner deque. For tests/diagnostics.
@@ -283,7 +250,6 @@ mod tests {
             q.push(ev());
         }
         assert_eq!(q.len(), 3);
-        assert_eq!(q.lagged(), LagInfo { dropped: 0 });
         for _ in 0..3 {
             assert!(q.recv().await.unwrap().agent().as_u64() > 0);
         }
@@ -294,25 +260,12 @@ mod tests {
         let cap = 4;
         let q = ObserverQueue::new(cap);
         // Push 10x the capacity without any consumer running. The
-        // inner deque must stay bounded at `cap`, the cumulative lag
-        // counter must record every drop, and `push` must report the
-        // per-call drop count.
-        for i in 0..(cap * 10) {
-            let info = q.push(ev());
-            if i < cap {
-                assert_eq!(info.dropped, 0, "no drops before filling cap (i={i})");
-            } else {
-                assert_eq!(info.dropped, 1, "exactly one drop per overflow (i={i})");
-            }
-            assert!(q.len() <= cap, "queue length {} exceeded cap {} at i={i}", q.len(), cap);
+        // inner deque must stay bounded at `cap` and each overflow
+        // must evict exactly one event (the oldest).
+        for _ in 0..(cap * 10) {
+            q.push(ev());
         }
         assert_eq!(q.len(), cap);
-        let expected_drops = (cap * 10 - cap) as u64;
-        assert_eq!(
-            q.lagged(),
-            LagInfo { dropped: expected_drops },
-            "cumulative lag must report every dropped event",
-        );
         // No synthetic `Custom` markers are inserted: drain the queue
         // and verify each popped event is a real `AgentFinished`, not a
         // lag marker.
@@ -326,6 +279,28 @@ mod tests {
             real += 1;
         }
         assert_eq!(real, cap);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overflow_drops_oldest_event() {
+        // When `push` overflows a full queue, the event at the front
+        // of the deque must be evicted and the remaining events must
+        // be drained in original insertion order.
+        let cap = 4;
+        let q = ObserverQueue::new(cap);
+        let agents: Vec<AgentId> = (0..6).map(|_| AgentId::alloc()).collect();
+        for a in &agents {
+            q.push(Arc::new(AgentFinished { agent: *a, error: None }));
+        }
+        let mut survivors: Vec<AgentId> = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            survivors.push(q.recv().await.unwrap().agent());
+        }
+        assert_eq!(
+            survivors,
+            agents[2..].to_vec(),
+            "oldest two events must be dropped, last four survive in order",
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

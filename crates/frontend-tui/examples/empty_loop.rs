@@ -1,5 +1,6 @@
-//! Manual smoke: empty TUI loop. Opens the terminal, renders a black screen,
-//! exits on `q`/`Esc`/`Ctrl-C`, restores the terminal on exit.
+//! Manual smoke: empty TUI loop. Opens the terminal, renders a black
+//! screen, exits on a Ctrl+C double-press (or via the quit handle),
+//! and restores the terminal on exit.
 //!
 //! Run with `cargo run -p frontend-tui --example empty_loop`.
 

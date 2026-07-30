@@ -327,7 +327,7 @@ Validation:
 
 ## ISS-022 — Remove or connect observer lag bookkeeping
 
-**Status:** proposed
+**Status:** resolved
 **Severity:** medium
 **Affects:** `crates/harness-core/src/event_bus.rs`
 
@@ -352,11 +352,23 @@ consumer instead of preserving test-only state.
 - Documentation accurately states whether queue overflow is observable.
 - Overflow and drop-oldest behavior remains covered by tests.
 
+### Resolution
+
+Dropped `LagInfo`, its cumulative mutex, the per-push return, and the
+`lagged()` accessor. Lag now surfaces only via `EventStreamOutcome::Lagged
+{ from, to }` from the stream layer; the queue's drop-oldest contract is
+verified directly with a focused test (`overflow_drops_oldest_event`) and a
+sibling `bounded_under_repeated_overflow` test.
+
+Validation: `rg 'LagInfo|fn lagged' crates/harness-core/src` = 0;
+`mise test` passed (333 tests); `cargo clippy --workspace --all-targets
+-- -D warnings` passed.
+
 ---
 
 ## ISS-023 — Define focused-panel quit-key behavior
 
-**Status:** proposed
+**Status:** resolved
 **Severity:** medium
 **Affects:** `crates/frontend-tui/src/runtime.rs`,
 `crates/frontend-tui/src/builtins/conversation.rs`
@@ -388,11 +400,29 @@ bindings.
   focused conversation panel.
 - Runtime comments match dispatch order.
 
+### Resolution
+
+User clarifier: `Ctrl+C` double-press is the only global quit gesture; `q`
+and `Esc` are NOT global quits. Removed the `q`/`Esc` `request_quit()`
+branch in `Runtime::direct()` step 4. Step 4 now only matches `Tab` for
+focus cycling; if no panel consumes `q`/`Esc`, the runtime returns
+`Handled::Ignored`. Reframed `Runtime::quit_requested` and `StepOutcome::Quit`
+docblocks to list only the three real quit sources (Ctrl+C double-press,
+quit handle, closed harness stream). Updated `frontend-tui-spec.md` §4 and
+`examples/empty_loop.rs` module docs to drop `q`/`Esc` from the exit
+description. Deleted `q_quits_immediately` and `esc_quits_immediately`
+tests; added `q_does_not_quit` and `esc_does_not_quit` regression tests
+pinning the corrected contract.
+
+Validation: `rg 'KeyCode::Char.*q.*request_quit|KeyCode::Esc.*request_quit'`
+= 0; `mise test` passed (333 tests); `cargo clippy --workspace --all-targets
+-- -D warnings` passed.
+
 ---
 
 ## ISS-024 — Remove confirmed dead bindings
 
-**Status:** proposed
+**Status:** resolved
 **Severity:** low
 **Affects:** `crates/frontend-tui/src/builtins/status_bar.rs`
 
@@ -410,3 +440,11 @@ branch, and remove the unused binding.
 
 - The unused binding is gone.
 - Status-bar behavior and tests are unchanged.
+
+### Resolution
+
+`status_bar.rs` `AgentSpawned` arm now uses `ev.as_any().is::<AgentSpawned>()`
+to mirror the adjacent `AgentFinished` arm. No `let _` discard.
+
+Validation: `rg 'let _ = e' crates/frontend-tui/src/builtins/status_bar.rs` =
+0; behavior unchanged; `mise test` passed (333 tests); clippy passed.

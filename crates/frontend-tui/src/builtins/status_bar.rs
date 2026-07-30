@@ -75,9 +75,8 @@ impl Panel for StatusBar {
     fn update(&mut self, event: &Event, _cx: &mut PanelContext<'_>) -> Handled {
         match event {
             Event::Harness(ev) => {
-                if let Some(e) = ev.as_any().downcast_ref::<AgentSpawned>() {
+                if ev.as_any().is::<AgentSpawned>() {
                     self.live_agents += 1;
-                    let _ = e;
                 } else if ev.as_any().is::<AgentFinished>() {
                     self.live_agents = self.live_agents.saturating_sub(1);
                 } else if let Some(e) = ev.as_any().downcast_ref::<TurnStarted>() {

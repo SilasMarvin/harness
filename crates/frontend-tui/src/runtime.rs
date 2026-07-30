@@ -64,9 +64,9 @@ pub struct Runtime {
     pub(super) pending_harness: VecDeque<Arc<dyn HarnessEvent>>,
     pub(super) pending_input: VecDeque<InputEvent>,
     pub(super) pending_tui: VecDeque<TuiEvent>,
-    /// Set by the global `q`/Esc binding or the quit handle;
-    /// surfaces through `step`. Ctrl+C no longer writes here directly
-    /// — see [`Runtime::last_ctrl_c_at`] for the double-press gesture.
+    /// Set by the Ctrl+C double-press gesture, the
+    /// [`Self::quit_handle`], or a closed harness stream; surfaces
+    /// through `step`. The `q` and `Esc` keys do not set this flag.
     pub(super) quit_requested: bool,
     pub(super) quit_token: CancellationToken,
     /// Two-Ctrl+C-within-`DOUBLE_PRESS_WINDOW` double-press tracking.
@@ -176,10 +176,10 @@ impl Runtime {
             }
         }
         // 2. Shell-level key pre-emption. `Char+Ctrl` is never text input — it's a shell gesture
-        //    (Ctrl+C = interrupt, etc.). Routing these to the focused panel's input box would type
-        //    the letter into the chat instead of quitting; they must reach the global binding
-        //    first. `q` and `Esc` are intentionally NOT pre-empted here so a user typing those
-        //    characters into the chat input still gets the letter.
+        //    (Ctrl+C = interrupt, etc.) and routing it to a focused panel's input box would type
+        //    the letter into the chat instead of triggering the shell gesture. `q` and `Esc` are
+        //    intentionally NOT pre-empted here so a user typing them into a focused input panel
+        //    gets the literal character.
         if let Event::Input(InputEvent::Key(k)) = event {
             if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
                 && matches!(k.code, crossterm::event::KeyCode::Char('c'))
@@ -205,15 +205,10 @@ impl Runtime {
                 }
             }
         }
-        // 4. Global key bindings. `q` and `Esc` quit immediately; `Tab` cycles focus. `Ctrl+C` is
-        //    handled in step 2 above (shell-level pre-emption).
+        // 4. Global key bindings. The runtime does not have global quit-on-q or quit-on-Esc
+        //    bindings; only the Ctrl+C double-press quits (see step 2 above). `Tab` cycles focus.
         if let Event::Input(InputEvent::Key(k)) = event {
-            use crossterm::event::KeyCode;
-            if matches!(k.code, KeyCode::Char('q')) || matches!(k.code, KeyCode::Esc) {
-                self.request_quit();
-                return Handled::Consumed;
-            }
-            if matches!(k.code, KeyCode::Tab) {
+            if matches!(k.code, crossterm::event::KeyCode::Tab) {
                 self.cycle_focus();
                 self.dirty = true;
                 return Handled::Consumed;
@@ -361,7 +356,8 @@ pub enum StepOutcome {
     Drew,
     /// No state change; the renderer can skip this iteration.
     NoOp,
-    /// The global `q`/Esc/Ctrl-C binding fired; the loop should exit.
+    /// A quit was requested via the Ctrl+C double-press gesture, the
+    /// quit handle, or a closed harness stream; the loop should exit.
     Quit,
 }
 
@@ -840,28 +836,31 @@ mod tests {
         assert!(rt.last_ctrl_c_at.is_some(), "press outside window must still arm a fresh window");
     }
 
-    /// `q` continues to quit immediately (preserves the original
-    /// single-press quit path; Ctrl+C became double-press, not `q`).
+    /// `q` is not a global quit binding. When no panel is focused
+    /// and the user types `q`, the runtime returns `Ignored` and
+    /// does not set `quit_requested`.
     #[tokio::test(flavor = "current_thread")]
-    async fn q_quits_immediately() {
+    async fn q_does_not_quit() {
         let mut rt = test_seam::runtime();
         rt.inject_input(key(KeyCode::Char('q')));
         let outcome = rt.step_one();
-        assert_eq!(outcome, StepOutcome::Quit);
-        assert!(rt.quit_requested);
+        assert_ne!(outcome, StepOutcome::Quit);
+        assert!(!rt.quit_requested);
     }
 
-    /// `Esc` continues to quit immediately.
+    /// `Esc` is not a global quit binding. When no panel is focused
+    /// and the user types `Esc`, the runtime returns `Ignored` and
+    /// does not set `quit_requested`.
     #[tokio::test(flavor = "current_thread")]
-    async fn esc_quits_immediately() {
+    async fn esc_does_not_quit() {
         let mut rt = test_seam::runtime();
         rt.inject_input(key(KeyCode::Esc));
         let outcome = rt.step_one();
-        assert_eq!(outcome, StepOutcome::Quit);
-        assert!(rt.quit_requested);
+        assert_ne!(outcome, StepOutcome::Quit);
+        assert!(!rt.quit_requested);
     }
 
-    /// A char key that is not `q`, `Esc`, or `Ctrl+C` is ignored at the
+    /// A char key that is not `Tab` or `Ctrl+C` is ignored at the
     /// global binding layer (the panel's `update` handles it instead).
     #[tokio::test(flavor = "current_thread")]
     async fn non_quit_key_falls_through() {

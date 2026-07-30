@@ -99,8 +99,8 @@ broadcast, `Input` directs.
   registration order. Return value ignored.
 - **Directed** (`Input`): if any `Modal` panel is open, only the **top modal** receives it
   (modals capture input). Otherwise the **focused** panel receives it; if it returns
-  `Handled::Ignored`, the event bubbles to global bindings (Tab = cycle focus, `q` = quit,
-  etc.). Plugins never receive `Input`.
+  `Handled::Ignored`, the event bubbles to global bindings (Tab = cycle focus). Plugins never
+  receive `Input`.
 - **Tab / focus**: Tab cycles focus among focusable, non-modal panels; opening a modal focuses
   it; closing it restores prior focus.
 
