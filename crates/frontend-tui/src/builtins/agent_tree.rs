@@ -136,42 +136,43 @@ impl Panel for AgentTreePanel {
 mod tests {
     use std::sync::Arc;
 
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+
     use super::*;
-    use crate::panel::test_utils::PanelDowncast;
-    use crate::runtime::Runtime;
+    use crate::event::InputEvent;
+    use crate::panel::PanelContext;
+    use crate::panel::PanelId;
     use crate::runtime::test_seam;
 
-    fn panel(rt: &Runtime, id: crate::panel::PanelId) -> &AgentTreePanel {
-        rt.panels()
-            .get(&id)
-            .expect("panel still registered")
-            .panel
-            .as_any()
-            .downcast_ref::<AgentTreePanel>()
-            .expect("AgentTreePanel downcast")
+    fn key(code: KeyCode) -> Event {
+        Event::Input(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)))
     }
 
-    fn step(rt: &mut Runtime) {
-        for _ in 0..16 {
-            if matches!(rt.step_one(), test_seam::StepOutcome::NoOp) {
-                break;
-            }
+    fn harness_event(ev: Arc<dyn harness_core::Event>) -> Event {
+        Event::Harness(ev)
+    }
+
+    /// Drive `panel.update` directly with a runtime-backed `PanelContext`,
+    /// then drop the context so the panel can be inspected field-by-field.
+    fn feed(panel: &mut AgentTreePanel, events: &[Event]) {
+        let mut rt = test_seam::runtime();
+        for ev in events {
+            let mut cx = PanelContext { id: PanelId::alloc(), bound: None, runtime: &mut rt };
+            panel.update(ev, &mut cx);
         }
-        rt.commit_commands();
     }
 
     #[tokio::test]
     async fn spawn_event_adds_row_with_depth_zero() {
-        let mut rt = test_seam::runtime();
-        let root = AgentId::alloc();
-        let id = rt.open_panel(Box::new(AgentTreePanel::new(root)));
-        rt.commit_commands();
-
+        let mut tree = AgentTreePanel::new(AgentId::alloc());
         let agent = AgentId::alloc();
-        rt.inject_harness(Arc::new(AgentSpawned { agent, parent: None, policy: "Chat".into() }));
-        step(&mut rt);
-
-        let rows = panel(&rt, id).rows();
+        feed(
+            &mut tree,
+            &[harness_event(Arc::new(AgentSpawned { agent, parent: None, policy: "Chat".into() }))],
+        );
+        let rows = tree.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, agent);
         assert_eq!(rows[0].1, 0);
@@ -180,26 +181,25 @@ mod tests {
 
     #[tokio::test]
     async fn child_inherits_parent_depth_plus_one() {
-        let mut rt = test_seam::runtime();
-        let root = AgentId::alloc();
-        let id = rt.open_panel(Box::new(AgentTreePanel::new(root)));
-        rt.commit_commands();
-
+        let mut tree = AgentTreePanel::new(AgentId::alloc());
         let root_agent = AgentId::alloc();
         let child = AgentId::alloc();
-        rt.inject_harness(Arc::new(AgentSpawned {
-            agent: root_agent,
-            parent: None,
-            policy: "Root".into(),
-        }));
-        rt.inject_harness(Arc::new(AgentSpawned {
-            agent: child,
-            parent: Some(root_agent),
-            policy: "Worker".into(),
-        }));
-        step(&mut rt);
-
-        let rows = panel(&rt, id).rows();
+        feed(
+            &mut tree,
+            &[
+                harness_event(Arc::new(AgentSpawned {
+                    agent: root_agent,
+                    parent: None,
+                    policy: "Root".into(),
+                })),
+                harness_event(Arc::new(AgentSpawned {
+                    agent: child,
+                    parent: Some(root_agent),
+                    policy: "Worker".into(),
+                })),
+            ],
+        );
+        let rows = tree.rows();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, root_agent);
         assert_eq!(rows[0].1, 0);
@@ -209,18 +209,69 @@ mod tests {
 
     #[tokio::test]
     async fn finished_marks_row_done() {
-        let mut rt = test_seam::runtime();
-        let root = AgentId::alloc();
-        let id = rt.open_panel(Box::new(AgentTreePanel::new(root)));
-        rt.commit_commands();
-
+        let mut tree = AgentTreePanel::new(AgentId::alloc());
         let agent = AgentId::alloc();
-        rt.inject_harness(Arc::new(AgentSpawned { agent, parent: None, policy: "Chat".into() }));
-        rt.inject_harness(Arc::new(AgentFinished { agent, error: None }));
-        step(&mut rt);
-
-        let rows = panel(&rt, id).rows();
+        feed(
+            &mut tree,
+            &[
+                harness_event(Arc::new(AgentSpawned {
+                    agent,
+                    parent: None,
+                    policy: "Chat".into(),
+                })),
+                harness_event(Arc::new(AgentFinished { agent, error: None })),
+            ],
+        );
+        let rows = tree.rows();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].2);
+    }
+
+    #[tokio::test]
+    async fn down_then_up_advances_and_retreats_selection() {
+        let mut tree = AgentTreePanel::new(AgentId::alloc());
+        let a = AgentId::alloc();
+        let b = AgentId::alloc();
+        feed(
+            &mut tree,
+            &[
+                harness_event(Arc::new(AgentSpawned {
+                    agent: a,
+                    parent: None,
+                    policy: "Chat".into(),
+                })),
+                harness_event(Arc::new(AgentSpawned {
+                    agent: b,
+                    parent: None,
+                    policy: "Chat".into(),
+                })),
+            ],
+        );
+        assert_eq!(tree.selected, 0);
+        feed(&mut tree, &[key(KeyCode::Down)]);
+        assert_eq!(tree.selected, 1);
+        feed(&mut tree, &[key(KeyCode::Up)]);
+        assert_eq!(tree.selected, 0);
+    }
+
+    #[tokio::test]
+    async fn error_marks_row_with_error() {
+        let mut tree = AgentTreePanel::new(AgentId::alloc());
+        let agent = AgentId::alloc();
+        feed(
+            &mut tree,
+            &[
+                harness_event(Arc::new(AgentSpawned {
+                    agent,
+                    parent: None,
+                    policy: "Chat".into(),
+                })),
+                harness_event(Arc::new(AgentFinished { agent, error: Some("boom".into()) })),
+            ],
+        );
+        let rows = tree.rows();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].2);
+        assert!(tree.rows[0].has_error);
     }
 }

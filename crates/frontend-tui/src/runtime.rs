@@ -175,12 +175,10 @@ impl Runtime {
                 return Handled::Consumed;
             }
         }
-        // 2. Shell-level key pre-emption. `Char+Ctrl` is never text
-        //    input — it's a shell gesture (Ctrl+C = interrupt, etc.).
-        //    Routing these to the focused panel's input box would
-        //    type the letter into the chat instead of quitting; they
-        //    must reach the global binding first. `q` and `Esc` are
-        //    intentionally NOT pre-empted here so a user typing those
+        // 2. Shell-level key pre-emption. `Char+Ctrl` is never text input — it's a shell gesture
+        //    (Ctrl+C = interrupt, etc.). Routing these to the focused panel's input box would type
+        //    the letter into the chat instead of quitting; they must reach the global binding
+        //    first. `q` and `Esc` are intentionally NOT pre-empted here so a user typing those
         //    characters into the chat input still gets the letter.
         if let Event::Input(InputEvent::Key(k)) = event {
             if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
@@ -207,14 +205,11 @@ impl Runtime {
                 }
             }
         }
-        // 4. Global key bindings. `q` and `Esc` quit immediately;
-        //    `Tab` cycles focus. `Ctrl+C` is handled in step 2 above
-        //    (shell-level pre-emption).
+        // 4. Global key bindings. `q` and `Esc` quit immediately; `Tab` cycles focus. `Ctrl+C` is
+        //    handled in step 2 above (shell-level pre-emption).
         if let Event::Input(InputEvent::Key(k)) = event {
             use crossterm::event::KeyCode;
-            if matches!(k.code, KeyCode::Char('q'))
-                || matches!(k.code, KeyCode::Esc)
-            {
+            if matches!(k.code, KeyCode::Char('q')) || matches!(k.code, KeyCode::Esc) {
                 self.request_quit();
                 return Handled::Consumed;
             }
@@ -232,9 +227,8 @@ impl Runtime {
     /// double-press quit gesture.
     fn handle_ctrl_char(&mut self) {
         let now = Instant::now();
-        let in_window = self
-            .last_ctrl_c_at
-            .is_some_and(|prev| now.duration_since(prev) < DOUBLE_PRESS_WINDOW);
+        let in_window =
+            self.last_ctrl_c_at.is_some_and(|prev| now.duration_since(prev) < DOUBLE_PRESS_WINDOW);
         self.last_ctrl_c_at = Some(now);
         if in_window {
             self.request_quit();
@@ -626,9 +620,13 @@ pub mod embedded {
 
     use harness_core::Harness;
 
-    use super::{HarnessBridge, Plugin, Runtime, spawn_drain};
+    use super::HarnessBridge;
+    use super::Plugin;
+    use super::Runtime;
     pub use super::StepOutcome;
-    pub use crate::layout::{Placed, compute as compute_layout};
+    use super::spawn_drain;
+    pub use crate::layout::Placed;
+    pub use crate::layout::compute as compute_layout;
 
     /// Build a runtime wired to `harness` with `plugins` installed,
     /// and spawn the bridge drain task so any panel whose `update`
@@ -725,10 +723,9 @@ impl Runtime {
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_seam {
+    pub use super::StepOutcome;
     use super::*;
     use crate::event::Message;
-
-    pub use super::StepOutcome;
     pub use crate::layout::Placed;
     pub use crate::layout::compute as compute_layout;
 
@@ -778,14 +775,16 @@ pub mod test_seam {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::event::InputEvent;
-    use crate::panel::test_utils::PanelDowncast;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
     use crossterm::event::KeyCode;
     use crossterm::event::KeyEvent;
     use crossterm::event::KeyModifiers;
     use harness_core::AgentId;
-    use std::time::Duration;
+
+    use super::*;
+    use crate::event::InputEvent;
 
     fn ctrl_c() -> InputEvent {
         InputEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
@@ -838,10 +837,7 @@ mod tests {
         rt.inject_input(ctrl_c());
         let outcome = rt.step_one();
         assert_ne!(outcome, StepOutcome::Quit, "press outside window must not quit");
-        assert!(
-            rt.last_ctrl_c_at.is_some(),
-            "press outside window must still arm a fresh window"
-        );
+        assert!(rt.last_ctrl_c_at.is_some(), "press outside window must still arm a fresh window");
     }
 
     /// `q` continues to quit immediately (preserves the original
@@ -893,10 +889,7 @@ mod tests {
         rt.commit_commands();
         rt.inject_input(ctrl_c());
         let first = rt.step_one();
-        assert!(
-            !rt.quit_requested,
-            "first press must arm the window without quitting"
-        );
+        assert!(!rt.quit_requested, "first press must arm the window without quitting");
         assert_ne!(first, StepOutcome::Quit);
 
         rt.inject_input(ctrl_c());
@@ -918,7 +911,12 @@ mod tests {
 
     use std::any::Any;
 
-    use crate::event::Message;
+    use harness_core::Event as HarnessEvent;
+    use harness_core::event::AgentSpawned;
+    use harness_core::event::MessageAppended;
+    use ratatui::Frame;
+    use ratatui::layout::Rect;
+
     use crate::Constraint;
     use crate::Event;
     use crate::Handled;
@@ -927,20 +925,19 @@ mod tests {
     use crate::Placement;
     use crate::Side;
     use crate::TuiEvent;
-    use harness_core::Event as HarnessEvent;
-    use harness_core::event::AgentSpawned;
-    use harness_core::event::MessageAppended;
-    use ratatui::Frame;
-    use ratatui::layout::Rect;
+    use crate::event::Message;
 
-    #[derive(Default)]
+    #[derive(Clone)]
     struct RecordingPanel {
-        events: Vec<String>,
+        // Tests construct one shared `Arc<Mutex<...>>` per panel so the
+        // panel's recorded events are inspectable from outside without a
+        // panel-downcast seam.
+        events: Arc<Mutex<Vec<String>>>,
     }
 
     impl RecordingPanel {
-        fn new() -> Self {
-            Self::default()
+        fn new(events: Arc<Mutex<Vec<String>>>) -> Self {
+            Self { events }
         }
     }
 
@@ -950,10 +947,11 @@ mod tests {
         }
 
         fn update(&mut self, event: &Event, _cx: &mut PanelContext<'_>) -> Handled {
+            let mut events = self.events.lock().expect("recording lock poisoned");
             match event {
-                Event::Harness(_) => self.events.push("harness".into()),
-                Event::Tui(_) => self.events.push("tui".into()),
-                Event::Input(_) => self.events.push("input".into()),
+                Event::Harness(_) => events.push("harness".into()),
+                Event::Tui(_) => events.push("tui".into()),
+                Event::Input(_) => events.push("input".into()),
             }
             Handled::Ignored
         }
@@ -968,14 +966,14 @@ mod tests {
 
     fn appended_event(agent: AgentId) -> Arc<dyn HarnessEvent> {
         let message = harness_core::Message::user("hi");
-        Arc::new(MessageAppended { agent, message: Arc::new(message) })
-            as Arc<dyn HarnessEvent>
+        Arc::new(MessageAppended { agent, message: Arc::new(message) }) as Arc<dyn HarnessEvent>
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn panels_receive_broadcast_harness_events() {
         let mut rt = test_seam::runtime();
-        let id = rt.open_panel(Box::new(RecordingPanel::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _id = rt.open_panel(Box::new(RecordingPanel::new(Arc::clone(&events))));
         rt.commit_commands();
 
         rt.inject_harness(spawn_event(AgentId::alloc()));
@@ -984,23 +982,10 @@ mod tests {
         let _ = rt.step_one();
         rt.commit_commands();
 
-        let panel = rt
-            .panels()
-            .get(&id)
-            .expect("panel still registered")
-            .panel
-            .as_any()
-            .downcast_ref::<RecordingPanel>()
-            .expect("RecordingPanel downcast");
-        let harness_events: Vec<&String> = panel
-            .events
-            .iter()
-            .filter(|e| e.as_str() == "harness")
-            .collect();
-        assert_eq!(
-            harness_events,
-            vec![&"harness".to_string(), &"harness".to_string()]
-        );
+        let recorded = events.lock().expect("recording lock poisoned");
+        let harness_events: Vec<&String> =
+            recorded.iter().filter(|e| e.as_str() == "harness").collect();
+        assert_eq!(harness_events, vec![&"harness".to_string(), &"harness".to_string()]);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1012,7 +997,7 @@ mod tests {
             }
         }
         let mut rt = test_seam::runtime();
-        rt.open_panel(Box::new(RecordingPanel::new()));
+        rt.open_panel(Box::new(RecordingPanel::new(Arc::new(Mutex::new(Vec::new())))));
         rt.commit_commands();
         rt.emit(Box::new(MyMsg));
         rt.commit_commands();
@@ -1022,8 +1007,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn id_ownership_rule_rejects_orphan_close() {
         let mut rt = test_seam::runtime();
-        let a = rt.open_panel(Box::new(RecordingPanel::new()));
-        let b = rt.open_panel(Box::new(RecordingPanel::new()));
+        let a = rt.open_panel(Box::new(RecordingPanel::new(Arc::new(Mutex::new(Vec::new())))));
+        let b = rt.open_panel(Box::new(RecordingPanel::new(Arc::new(Mutex::new(Vec::new())))));
         rt.commit_commands();
         assert!(rt.panels().contains_key(&a));
         assert!(rt.panels().contains_key(&b));
@@ -1036,7 +1021,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn panel_opens_and_focuses_on_first_main() {
         let mut rt = test_seam::runtime();
-        let id = rt.open_panel(Box::new(RecordingPanel::new()));
+        let id = rt.open_panel(Box::new(RecordingPanel::new(Arc::new(Mutex::new(Vec::new())))));
         rt.commit_commands();
         assert_eq!(rt.focus(), Some(id));
     }
@@ -1044,7 +1029,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn modal_opens_then_close_restores_focus() {
         let mut rt = test_seam::runtime();
-        let main = rt.open_panel(Box::new(RecordingPanel::new()));
+        let main = rt.open_panel(Box::new(RecordingPanel::new(Arc::new(Mutex::new(Vec::new())))));
         rt.commit_commands();
         struct ModalPanel;
         impl Panel for ModalPanel {
@@ -1069,17 +1054,29 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn broadcast_tui_event_reaches_every_panel() {
         let mut rt = test_seam::runtime();
-        rt.open_panel(Box::new(RecordingPanel::new()));
-        rt.open_panel(Box::new(RecordingPanel::new()));
-        rt.open_panel(Box::new(RecordingPanel::new()));
+        let events_a = Arc::new(Mutex::new(Vec::new()));
+        let events_b = Arc::new(Mutex::new(Vec::new()));
+        let events_c = Arc::new(Mutex::new(Vec::new()));
+        rt.open_panel(Box::new(RecordingPanel::new(Arc::clone(&events_a))));
+        rt.open_panel(Box::new(RecordingPanel::new(Arc::clone(&events_b))));
+        rt.open_panel(Box::new(RecordingPanel::new(Arc::clone(&events_c))));
         rt.commit_commands();
         rt.inject_tui(TuiEvent::Tick);
         let _ = rt.step_one();
-        let mut count = 0;
-        for entry in rt.panels().values() {
-            let p = entry.panel.as_any().downcast_ref::<RecordingPanel>().unwrap();
-            count += p.events.iter().filter(|e| e.as_str() == "tui").count();
-        }
+        let count =
+            events_a.lock().expect("lock poisoned").iter().filter(|e| e.as_str() == "tui").count()
+                + events_b
+                    .lock()
+                    .expect("lock poisoned")
+                    .iter()
+                    .filter(|e| e.as_str() == "tui")
+                    .count()
+                + events_c
+                    .lock()
+                    .expect("lock poisoned")
+                    .iter()
+                    .filter(|e| e.as_str() == "tui")
+                    .count();
         assert!(count >= 3, "expected at least 3 tui events, got {count}");
     }
 
@@ -1096,11 +1093,14 @@ mod tests {
             fn draw(&mut self, _frame: &mut Frame, _area: Rect, _focused: bool) {}
         }
         let mut rt = test_seam::runtime();
-        rt.open_panel(Box::new(SidebarPanel));
-        rt.open_panel(Box::new(RecordingPanel::new()));
+        let _sidebar_id = rt.open_panel(Box::new(SidebarPanel));
+        let main_id =
+            rt.open_panel(Box::new(RecordingPanel::new(Arc::new(Mutex::new(Vec::new())))));
         rt.commit_commands();
-        let focus_id = rt.focus().unwrap();
-        let focused = rt.panels().get(&focus_id).unwrap().panel.as_any();
-        assert!(focused.downcast_ref::<RecordingPanel>().is_some());
+        // The focused id must be the main panel opened second; the
+        // sidebar must not steal initial focus. We verify the id
+        // directly (rather than inspecting panel internals).
+        let focused_id = rt.focus().expect("a main panel must receive initial focus");
+        assert_eq!(focused_id, main_id);
     }
 }

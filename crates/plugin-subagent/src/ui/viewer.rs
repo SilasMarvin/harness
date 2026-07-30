@@ -31,6 +31,17 @@ use ratatui::widgets::ListItem;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Wrap;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyOutcome {
+    Consumed,
+    Ignored,
+    /// Caller must close this panel via `PanelContext::close_self`.
+    /// Kept distinct so the public `update` can reach a `PanelContext`
+    /// for this branch alone, while private helpers stay
+    /// `PanelContext`-free and directly testable.
+    CloseSelf,
+}
+
 #[derive(Clone, Debug)]
 pub struct SubAgentState {
     pub agent: AgentId,
@@ -87,7 +98,7 @@ impl SubAgentViewer {
         self.active().map(|s| s.lines.clone()).unwrap_or_default()
     }
 
-    fn handle_key(&mut self, k: &crossterm::event::KeyEvent, cx: &mut PanelContext<'_>) -> Handled {
+    fn handle_key(&mut self, k: &crossterm::event::KeyEvent) -> KeyOutcome {
         use crossterm::event::KeyCode;
         match k.code {
             KeyCode::Tab => {
@@ -95,21 +106,18 @@ impl SubAgentViewer {
                     self.focus = (self.focus + 1) % self.agents.len();
                     self.scroll = 0;
                 }
-                Handled::Consumed
+                KeyOutcome::Consumed
             }
-            KeyCode::Esc | KeyCode::Char('q') => {
-                cx.close_self();
-                Handled::Consumed
-            }
+            KeyCode::Esc | KeyCode::Char('q') => KeyOutcome::CloseSelf,
             KeyCode::PageUp => {
                 self.scroll = self.scroll.saturating_add(5);
-                Handled::Consumed
+                KeyOutcome::Consumed
             }
             KeyCode::PageDown => {
                 self.scroll = self.scroll.saturating_sub(5);
-                Handled::Consumed
+                KeyOutcome::Consumed
             }
-            _ => Handled::Ignored,
+            _ => KeyOutcome::Ignored,
         }
     }
 
@@ -179,7 +187,14 @@ impl Panel for SubAgentViewer {
                 self.handle_harness(he);
                 Handled::Ignored
             }
-            Event::Input(InputEvent::Key(k)) => self.handle_key(k, cx),
+            Event::Input(InputEvent::Key(k)) => match self.handle_key(k) {
+                KeyOutcome::Consumed => Handled::Consumed,
+                KeyOutcome::Ignored => Handled::Ignored,
+                KeyOutcome::CloseSelf => {
+                    cx.close_self();
+                    Handled::Consumed
+                }
+            },
             _ => Handled::Ignored,
         }
     }
@@ -226,61 +241,37 @@ mod tests {
     use crossterm::event::KeyCode;
     use crossterm::event::KeyEvent;
     use crossterm::event::KeyModifiers;
-    use frontend_tui::InputEvent;
-    use frontend_tui::PanelId;
-    use frontend_tui::panel::test_utils::PanelDowncast;
-    use frontend_tui::runtime::Runtime;
-    use frontend_tui::test_seam;
     use harness_core::content::Message;
     use harness_core::event::AgentFinished;
     use harness_core::event::MessageAppended;
     use harness_core::event::TextDelta;
 
+    use super::KeyOutcome;
     use super::SubAgentViewer;
 
-    fn viewer(rt: &Runtime, id: PanelId) -> &SubAgentViewer {
-        rt.panels()
-            .get(&id)
-            .expect("panel registered")
-            .panel
-            .as_any()
-            .downcast_ref::<SubAgentViewer>()
-            .expect("SubAgentViewer downcast")
-    }
-
-    fn step(rt: &mut Runtime) {
-        for _ in 0..16 {
-            if matches!(rt.step_one(), test_seam::StepOutcome::NoOp) {
-                break;
-            }
-        }
-        rt.commit_commands();
-    }
-
-    fn tab() -> InputEvent {
-        InputEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+    fn tab() -> KeyEvent {
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
     }
 
     #[tokio::test]
     async fn text_delta_appends_to_tail_message_appended_commits() {
-        let mut rt = test_seam::runtime();
         let agent = harness_core::AgentId::alloc();
-        let id = rt.open_panel(Box::new(SubAgentViewer::new(agent, "researcher")));
-        rt.commit_commands();
+        let mut v = SubAgentViewer::new(agent, "researcher");
 
-        rt.inject_harness(Arc::new(MessageAppended {
-            agent,
-            message: Arc::new(Message::user("hi")),
-        }));
-        rt.inject_harness(Arc::new(TextDelta { agent, text: "abc".into() }));
-        rt.inject_harness(Arc::new(TextDelta { agent, text: "def".into() }));
-        rt.inject_harness(Arc::new(MessageAppended {
-            agent,
-            message: Arc::new(Message::assistant("abcdef")),
-        }));
-        step(&mut rt);
+        let user = Arc::new(MessageAppended { agent, message: Arc::new(Message::user("hi")) })
+            as Arc<dyn harness_core::Event>;
+        let delta_a =
+            Arc::new(TextDelta { agent, text: "abc".into() }) as Arc<dyn harness_core::Event>;
+        let delta_b =
+            Arc::new(TextDelta { agent, text: "def".into() }) as Arc<dyn harness_core::Event>;
+        let assistant =
+            Arc::new(MessageAppended { agent, message: Arc::new(Message::assistant("abcdef")) })
+                as Arc<dyn harness_core::Event>;
+        v.handle_harness(&user);
+        v.handle_harness(&delta_a);
+        v.handle_harness(&delta_b);
+        v.handle_harness(&assistant);
 
-        let v = viewer(&rt, id);
         let tracked = v.tracked();
         assert_eq!(tracked.len(), 1);
         assert_eq!(tracked[0].0, agent);
@@ -298,37 +289,39 @@ mod tests {
 
     #[tokio::test]
     async fn tab_cycles_focus_when_multiple_agents() {
-        let mut rt = test_seam::runtime();
         let a1 = harness_core::AgentId::alloc();
         let a2 = harness_core::AgentId::alloc();
 
-        let mut seed = SubAgentViewer::new(a1, "Worker");
-        seed.add_agent(a2, "Other");
-        let id = rt.open_panel(Box::new(seed));
-        rt.commit_commands();
+        let mut v = SubAgentViewer::new(a1, "Worker");
+        v.add_agent(a2, "Other");
 
-        assert_eq!(viewer(&rt, id).focus(), 0);
+        assert_eq!(v.focus(), 0);
 
-        rt.inject_input(tab());
-        step(&mut rt);
-        assert_eq!(viewer(&rt, id).focus(), 1);
+        let key = tab();
+        assert_eq!(v.handle_key(&key), KeyOutcome::Consumed);
+        assert_eq!(v.focus(), 1);
 
-        rt.inject_input(tab());
-        step(&mut rt);
-        assert_eq!(viewer(&rt, id).focus(), 0);
+        assert_eq!(v.handle_key(&key), KeyOutcome::Consumed);
+        assert_eq!(v.focus(), 0);
+    }
+
+    #[tokio::test]
+    async fn esc_requests_close_through_key_outcome() {
+        let agent = harness_core::AgentId::alloc();
+        let mut v = SubAgentViewer::new(agent, "researcher");
+        let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(v.handle_key(&key), KeyOutcome::CloseSelf);
     }
 
     #[tokio::test]
     async fn agent_finished_marks_done() {
-        let mut rt = test_seam::runtime();
         let agent = harness_core::AgentId::alloc();
-        let id = rt.open_panel(Box::new(SubAgentViewer::new(agent, "researcher")));
-        rt.commit_commands();
+        let mut v = SubAgentViewer::new(agent, "researcher");
+        let finished =
+            Arc::new(AgentFinished { agent, error: None }) as Arc<dyn harness_core::Event>;
+        v.handle_harness(&finished);
 
-        rt.inject_harness(Arc::new(AgentFinished { agent, error: None }));
-        step(&mut rt);
-
-        let tracked = viewer(&rt, id).tracked();
+        let tracked = v.tracked();
         assert_eq!(tracked.len(), 1);
         assert!(tracked[0].2, "expected done=true after AgentFinished");
     }

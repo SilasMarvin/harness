@@ -302,21 +302,23 @@ implement a downcast method.
 
 ### Resolution
 
-Made `Panel` extend `Any` and removed the `as_any` trait method. Added a gated
-`panel::test_utils::PanelDowncast` extension trait that exposes `as_any` only
-under `cfg(any(test, feature = "test-utils"))`. Production impls in
-`ConversationPanel`, `StatusBar`, `AgentTree`, and `SubAgentViewer` no longer
-carry downcast boilerplate. In-crate tests opt in via the extension trait.
-Reused `plugin-subagent`'s existing `test-utils` dev-dependency; no new
-features were added.
+Removed `Panel: Any` supertrait and the `panel::test_utils::PanelDowncast`
+extension trait entirely. Production `Panel` carries no inspection API.
+Built-in in-crate tests rewrite to drive `panel.update(event, cx)` directly
+with a hand-constructed `PanelContext`, reading private fields via the
+test module. The plugin viewer's `update()` is split into private
+context-free helpers; tests call those helpers without a `PanelContext`.
+No production shape change, no new public test seam, no harness-driver
+test migration.
 
 Validation:
 
+- `rg 'PanelDowncast|Panel: Any' crates/frontend-tui/src crates/plugin-subagent/src`: 0 hits.
 - `cargo build -p frontend-tui`: passed.
 - `cargo build -p plugin-subagent`: passed.
 - `cargo test -p frontend-tui`: 46 passed.
-- `cargo test -p plugin-subagent`: 4 passed.
-- `cargo test --workspace`: 332 passed, 4 ignored.
+- `cargo test -p plugin-subagent`: passed.
+- `cargo test --workspace`: passed.
 - `mise check`: passed.
 - `mise test`: passed.
 - `cargo clippy --workspace --all-targets -- -D warnings`: passed.

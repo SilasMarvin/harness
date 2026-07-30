@@ -115,27 +115,26 @@ mod tests {
     use harness_core::event::TurnStarted;
 
     use super::*;
-    use crate::panel::test_utils::PanelDowncast;
-    use crate::runtime::Runtime;
+    use crate::panel::PanelContext;
+    use crate::panel::PanelId;
     use crate::runtime::test_seam;
 
-    fn panel(rt: &Runtime, id: crate::panel::PanelId) -> &StatusBar {
-        rt.panels()
-            .get(&id)
-            .expect("panel still registered")
-            .panel
-            .as_any()
-            .downcast_ref::<StatusBar>()
-            .expect("StatusBar downcast")
+    /// Drive `panel.update` directly with a runtime-backed `PanelContext`,
+    /// then drop the context so the panel can be inspected field-by-field.
+    fn feed(panel: &mut StatusBar, events: &[Arc<dyn HarnessEvent>]) {
+        let mut rt = test_seam::runtime();
+        for ev in events {
+            let mut cx = PanelContext { id: PanelId::alloc(), bound: None, runtime: &mut rt };
+            let event = Event::Harness(Arc::clone(ev));
+            panel.update(&event, &mut cx);
+        }
     }
 
-    fn step(rt: &mut Runtime) {
-        for _ in 0..16 {
-            if matches!(rt.step_one(), test_seam::StepOutcome::NoOp) {
-                break;
-            }
-        }
-        rt.commit_commands();
+    fn feed_tui(panel: &mut StatusBar, tui: TuiEvent) {
+        let mut rt = test_seam::runtime();
+        let mut cx = PanelContext { id: PanelId::alloc(), bound: None, runtime: &mut rt };
+        let event = Event::Tui(tui);
+        panel.update(&event, &mut cx);
     }
 
     fn spawn(agent: AgentId) -> Arc<dyn HarnessEvent> {
@@ -144,50 +143,47 @@ mod tests {
 
     #[tokio::test]
     async fn agent_spawn_increments_live() {
-        let mut rt = test_seam::runtime();
-        let id = rt.open_panel(Box::new(StatusBar::new()));
-        rt.commit_commands();
-
+        let mut bar = StatusBar::new();
         let agent = AgentId::alloc();
-        rt.inject_harness(spawn(agent));
-        step(&mut rt);
-        assert_eq!(panel(&rt, id).live(), 1);
+        feed(&mut bar, &[spawn(agent)]);
+        assert_eq!(bar.live_agents, 1);
 
-        rt.inject_harness(spawn(agent));
-        step(&mut rt);
-        assert_eq!(panel(&rt, id).live(), 2);
+        feed(&mut bar, &[spawn(agent)]);
+        assert_eq!(bar.live_agents, 2);
     }
 
     #[tokio::test]
     async fn agent_finished_decrements_live() {
-        let mut rt = test_seam::runtime();
-        let id = rt.open_panel(Box::new(StatusBar::new()));
-        rt.commit_commands();
-
+        let mut bar = StatusBar::new();
         let agent = AgentId::alloc();
-        rt.inject_harness(spawn(agent));
-        rt.inject_harness(spawn(agent));
-        step(&mut rt);
-        assert_eq!(panel(&rt, id).live(), 2);
+        feed(&mut bar, &[spawn(agent), spawn(AgentId::alloc())]);
+        assert_eq!(bar.live_agents, 2);
 
-        rt.inject_harness(Arc::new(AgentFinished { agent, error: None }));
-        step(&mut rt);
-        assert_eq!(panel(&rt, id).live(), 1);
+        feed(&mut bar, &[Arc::new(AgentFinished { agent, error: None })]);
+        assert_eq!(bar.live_agents, 1);
     }
 
     #[tokio::test]
     async fn turn_started_and_completed_update_last() {
-        let mut rt = test_seam::runtime();
-        let id = rt.open_panel(Box::new(StatusBar::new()));
-        rt.commit_commands();
-
+        let mut bar = StatusBar::new();
         let agent = AgentId::alloc();
-        rt.inject_harness(Arc::new(TurnStarted { agent, turn: 3 }));
-        rt.inject_harness(Arc::new(TurnCompleted { agent, turn: 3, stop: "end_turn".into() }));
-        step(&mut rt);
+        feed(
+            &mut bar,
+            &[
+                Arc::new(TurnStarted { agent, turn: 3 }),
+                Arc::new(TurnCompleted { agent, turn: 3, stop: "end_turn".into() }),
+            ],
+        );
+        assert_eq!(bar.last_turn.get(&agent).copied(), Some(3));
+        assert_eq!(bar.last_stop.get(&agent).map(String::as_str), Some("end_turn"));
+    }
 
-        let bar = panel(&rt, id);
-        assert_eq!(bar.last_turn_for(agent), Some(3));
-        assert_eq!(bar.last_stop_for(agent), Some("end_turn"));
+    #[tokio::test]
+    async fn tick_increments_tick_count() {
+        let mut bar = StatusBar::new();
+        feed_tui(&mut bar, TuiEvent::Tick);
+        feed_tui(&mut bar, TuiEvent::Tick);
+        feed_tui(&mut bar, TuiEvent::Tick);
+        assert_eq!(bar.tick_count, 3);
     }
 }
