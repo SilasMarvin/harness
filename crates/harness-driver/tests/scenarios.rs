@@ -298,7 +298,11 @@ async fn scenario_single_turn_assistant_message() {
     let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
@@ -368,7 +372,11 @@ async fn scenario_single_turn_with_tool_use() {
     let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive)).tool(Arc::new(EchoTool));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
@@ -437,7 +445,11 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
         session.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
@@ -553,7 +565,11 @@ async fn scenario_sub_agent_viewer_open_and_close() {
 
     let parent_agent = Agent::new(parent_provider, Arc::new(Interactive))
         .tool(inline_researcher_tool(child_provider));
-    let handle = harness_arc.spawn(parent_agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(parent_agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
@@ -636,7 +652,11 @@ async fn scenario_no_double_delivery_in_with_tui() {
     let harness_arc = tui.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
     let address = handle.address();
 

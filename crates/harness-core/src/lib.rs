@@ -96,6 +96,7 @@ pub use runtime::Harness;
 pub use runtime::HarnessBuilder;
 pub use session::HistorySnapshot;
 pub use session::Session;
+pub use spawn::Seed;
 pub use spawn::Spawner;
 pub use tool::Tool;
 pub use tool::ToolSet;

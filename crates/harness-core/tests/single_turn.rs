@@ -12,6 +12,7 @@ use harness_core::Chat;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::ObservedEvent;
+use harness_core::Seed;
 use harness_core::event::AgentFinished;
 
 /// Drain the harness envelope broadcast bus until `expected_finished`
@@ -58,7 +59,7 @@ async fn single_turn_no_tools() {
 
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
+    let handle = harness.spawn(agent, Seed::Prompt("hi".into())).execute().await.unwrap();
     let msg = handle.join().await.unwrap();
 
     let texts: Vec<String> = msg
@@ -78,7 +79,7 @@ async fn chat_emits_expected_event_sequence() {
     let rx = harness.subscribe();
 
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent, Seed::Prompt("go".into())).execute().await.unwrap();
 
     let events = drain_bus_envelope(rx, 1, Duration::from_secs(3)).await;
     let kinds: Vec<&str> = events.iter().map(|e| common::event_kind(&**e)).collect();

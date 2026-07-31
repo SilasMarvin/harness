@@ -12,6 +12,7 @@ use common::ScriptedProvider;
 use harness_core::Agent;
 use harness_core::Chat;
 use harness_core::Harness;
+use harness_core::Seed;
 use harness_core::event::AgentFinished;
 use harness_core::event::AgentSpawned;
 use harness_core::runtime::Observer;
@@ -55,8 +56,7 @@ async fn shutdown_observers_terminates_within_deadline() {
     // event before we shut down.
     let provider = ScriptedProvider::new(vec![ScriptStep::text("done")]);
     let _handle = harness
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt("init")
+        .spawn(Agent::new(provider, Arc::new(Chat)), Seed::Prompt("init".into()))
         .execute()
         .await
         .expect("spawn should succeed");
@@ -84,8 +84,7 @@ async fn drop_without_shutdown_observers_still_terminates_observer() {
     let harness = Harness::builder().observer(observer.clone()).build();
     let provider = ScriptedProvider::new(vec![ScriptStep::text("done")]);
     let _handle = harness
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt("init")
+        .spawn(Agent::new(provider, Arc::new(Chat)), Seed::Prompt("init".into()))
         .execute()
         .await
         .expect("spawn should succeed");
@@ -131,8 +130,7 @@ async fn dropping_a_clone_does_not_cancel_the_runtime() {
     // shared runtime has at least one event of work in flight.
     let provider1 = ScriptedProvider::new(vec![ScriptStep::text("first")]);
     let _handle1 = harness
-        .spawn(Agent::new(provider1, Arc::new(Chat)))
-        .prompt("init")
+        .spawn(Agent::new(provider1, Arc::new(Chat)), Seed::Prompt("init".into()))
         .execute()
         .await
         .expect("first spawn should succeed");
@@ -150,8 +148,7 @@ async fn dropping_a_clone_does_not_cancel_the_runtime() {
     // dispatch task joined) under the old bug.
     let provider2 = ScriptedProvider::new(vec![ScriptStep::text("second")]);
     let handle2 = harness
-        .spawn(Agent::new(provider2, Arc::new(Chat)))
-        .prompt("after-clone-drop")
+        .spawn(Agent::new(provider2, Arc::new(Chat)), Seed::Prompt("after-clone-drop".into()))
         .execute()
         .await
         .expect("second spawn after clone drop must succeed");

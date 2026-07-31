@@ -2,10 +2,9 @@
 //!
 //! The example launches an `Interactive`-policy agent that sits
 //! on its mailbox's `next_signal().await` until the user types
-//! their first message. The harness's spawn builder refuses to
-//! dispatch without one of `prompt()`, `history()`, or
-//! `resume_from()` (see `crates/harness-core/src/spawn.rs:217-222`).
-//! For a mailbox-driven agent, `.history(Vec::new())` is the
+//! their first message. The harness's spawn entry point requires
+//! a `Seed` (see `crates/harness-core/src/spawn.rs`). For a
+//! mailbox-driven agent, `Seed::History(Vec::new())` is the
 //! correct seed — there is no first message; the policy will
 //! receive its first user input via a `Deliver` signal.
 //!
@@ -34,13 +33,13 @@ use harness_core::event::MessageAppended;
 use harness_core::mailbox::Delivery;
 use harness_core::provider::Provider;
 
-/// Spawns an `Interactive`-policy agent with `.history(Vec::new())`,
-/// pushes a single `Deliver` signal through the public `Address`
-/// API, observes the agent's first turn (user message echoed,
-/// scripted assistant reply), and then sends `Interrupt` to
-/// terminate the policy (Interactive never self-finishes — it
-/// loops on `next_signal().await` until interrupted or the
-/// harness shuts down).
+/// Spawns an `Interactive`-policy agent with
+/// `Seed::History(Vec::new())`, pushes a single `Deliver` signal
+/// through the public `Address` API, observes the agent's first
+/// turn (user message echoed, scripted assistant reply), and then
+/// sends `Interrupt` to terminate the policy (Interactive never
+/// self-finishes — it loops on `next_signal().await` until
+/// interrupted or the harness shuts down).
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_cli_spawn_with_empty_history_then_one_turn() {
     let provider: Arc<dyn Provider> = ScriptedProvider::new(vec![ScriptStep::text("reply-42")]);
@@ -50,8 +49,7 @@ async fn agent_cli_spawn_with_empty_history_then_one_turn() {
 
     // Requirement 1: spawns without a first prompt.
     let handle = harness
-        .spawn(agent)
-        .history(Vec::new())
+        .spawn(agent, harness_core::Seed::History(Vec::new()))
         .execute()
         .await
         .expect("Interactive agent must spawn with empty history");
@@ -59,8 +57,7 @@ async fn agent_cli_spawn_with_empty_history_then_one_turn() {
 
     // After spawn, the Interactive policy is parked on
     // `next_signal().await`. Push a Deliver to unblock it.
-    let user_message: Content =
-        vec![Box::new(Text { text: "hello".into() }) as Box<dyn Block>];
+    let user_message: Content = vec![Box::new(Text { text: "hello".into() }) as Box<dyn Block>];
     handle
         .address()
         .send(Signal::Deliver(Delivery {
@@ -82,9 +79,7 @@ async fn agent_cli_spawn_with_empty_history_then_one_turn() {
             match rx.recv().await {
                 Ok(envelope) => {
                     let event = envelope.event.clone();
-                    if let Some(m) =
-                        event.as_any().downcast_ref::<MessageAppended>()
-                    {
+                    if let Some(m) = event.as_any().downcast_ref::<MessageAppended>() {
                         if m.agent != root_id {
                             continue;
                         }
@@ -113,23 +108,14 @@ async fn agent_cli_spawn_with_empty_history_then_one_turn() {
     .await
     .expect("agent should produce one turn within 2s of Deliver signal");
 
-    handle
-        .address()
-        .send(Signal::Interrupt)
-        .await
-        .expect("send Interrupt to terminate the policy");
+    handle.address().send(Signal::Interrupt).await.expect("send Interrupt to terminate the policy");
 
     // Wait briefly for AgentFinished so the harness can drain
     // cleanly. The test doesn't assert on this, but waiting
     // guards against leaks across tests.
     let _ = tokio::time::timeout(Duration::from_millis(500), async {
         while let Ok(envelope) = rx.recv().await {
-            if envelope
-                .event
-                .as_any()
-                .downcast_ref::<AgentFinished>()
-                .is_some()
-            {
+            if envelope.event.as_any().downcast_ref::<AgentFinished>().is_some() {
                 break;
             }
         }
@@ -152,8 +138,7 @@ async fn agent_cli_spawn_with_empty_history_returns_usable_handle() {
     let agent = Agent::new(provider, Arc::new(Interactive));
 
     let handle = harness
-        .spawn(agent)
-        .history(Vec::new())
+        .spawn(agent, harness_core::Seed::History(Vec::new()))
         .execute()
         .await
         .expect("spawn must succeed with empty history");

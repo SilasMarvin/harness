@@ -131,12 +131,14 @@ impl Cx {
         &self.inner.extensions
     }
 
-    /// Begin spawning a sub-agent. Returns a builder that must be
-    /// configured with at least `.prompt(...)` or `.history(...)`
-    /// before `.execute()`. The spawned agent has this `Cx`'s
-    /// agent as its `parent`.
-    pub fn spawn(&self, agent: Agent) -> crate::spawn::Spawn<'_, Self> {
-        crate::spawn::Spawn::new(self, agent)
+    /// Begin spawning a sub-agent with the given [`Seed`](crate::spawn::Seed).
+    /// The seed is required at this entry point; chain
+    /// `.inbox(mailbox)` to supply a caller-built mailbox before
+    /// `.execute()`. The spawned agent has this `Cx`'s agent as
+    /// its `parent`. `Seed::Resume` is not supported here — only
+    /// `Harness::spawn` can replay a journal.
+    pub fn spawn(&self, agent: Agent, seed: crate::spawn::Seed) -> crate::spawn::Spawn<'_, Self> {
+        crate::spawn::Spawn::new(self, agent, seed)
     }
 
     /// Build a `Cx` for testing a `Tool` outside an agent. The

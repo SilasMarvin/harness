@@ -69,8 +69,7 @@ async fn sink_errors_records_failure_on_unwritable_destination() {
     // is invoked.
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let handle = harness_arc
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt("init")
+        .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
         .execute()
         .await
         .expect("spawn");
@@ -119,8 +118,7 @@ async fn sink_errors_is_empty_on_clean_capture_destination() {
 
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let handle = harness_arc
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt("init")
+        .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
         .execute()
         .await
         .expect("spawn");
@@ -149,8 +147,7 @@ async fn sink_errors_is_empty_on_discard_destination() {
 
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let handle = harness_arc
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt("init")
+        .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
         .execute()
         .await
         .expect("spawn");

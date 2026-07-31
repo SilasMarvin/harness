@@ -1,16 +1,14 @@
 //! Spawn builder and [`Spawner`] trait.
 //!
-//! `Harness::spawn(agent)` and `Cx::spawn(agent)` both return a
-//! [`Spawn`] builder. The builder collects the seed (prompt,
-//! history, or resume target) and optional inbox, then dispatches
-//! via the [`Spawner`] trait at `execute()` time. `Harness` and
-//! `Cx` each implement `Spawner`; the implementations differ in
-//! how they fill in the `SpawnReq` (parent, depth, parent cancel
-//! token, runtime) before running the chain.
-//!
-//! Collapses the seven `spawn` / `spawn_with_*` / `resume` methods
-//! that used to live on `Harness` and `Cx` into one builder with
-//! three setters and one execute.
+//! `Harness::spawn(agent, seed)` and `Cx::spawn(agent, seed)` both
+//! return a [`Spawn`] builder. The seed is a [`Seed`] enum selecting
+//! between a single user prompt, an explicit message history, or a
+//! journal resume target; it is required at the entry point. The
+//! only optional chain is [`Spawn::inbox`], for caller-supplied
+//! mailboxes. Dispatch happens at [`Spawn::execute`]. `Harness` and
+//! `Cx` each implement `Spawner`; the implementations differ in how
+//! they fill in the `SpawnReq` (parent, depth, parent cancel token,
+//! runtime) before running the chain.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -60,9 +58,7 @@ impl Spawner for Harness {
     ) -> Pin<Box<dyn Future<Output = Result<AgentHandle>> + Send + '_>> {
         Box::pin(async move {
             // Resume: load the journal, project MessageAppended into
-            // history, and use that as the seed. Replaces the old
-            // `Harness::resume` direct path; the builder is the only
-            // spawn entry point now.
+            // history, and use that as the seed.
             if let Some(id) = resume_from {
                 let journal = self.shared.journal.as_ref().ok_or_else(|| {
                     Error::Journal(
@@ -116,7 +112,7 @@ impl Spawner for crate::context::Cx {
         Box::pin(async move {
             if resume_from.is_some() {
                 return Err(Error::Provider(
-                    "resume_from is only supported on Harness; use Harness::spawn(agent).resume_from(id).execute()"
+                    "Seed::Resume is only supported on Harness::spawn; use Harness::spawn(agent, Seed::Resume(id)).execute()"
                         .into(),
                 ));
             }
@@ -144,12 +140,33 @@ impl Spawner for crate::context::Cx {
     }
 }
 
+/// Source of the seed messages for a spawned agent. The variants are
+/// mutually exclusive by construction: the builder takes the seed at
+/// the entry point (`Harness::spawn` or `Cx::spawn`), so combining
+/// them at one call site is a type error.
+#[non_exhaustive]
+pub enum Seed {
+    /// A single user-role message built from the supplied text. The
+    /// `String` becomes the only entry of the agent's seed history.
+    Prompt(String),
+    /// An explicit seed history. Useful for callers that want to
+    /// inject system or developer messages before the first user
+    /// turn. Pass `Vec::new()` to spawn an agent with no seed
+    /// messages.
+    History(Vec<Arc<Message>>),
+    /// Replay the journal for the given [`AgentId`] and use the
+    /// projected `MessageAppended` events as the seed. Only valid
+    /// on `Harness::spawn`; `Cx::spawn` returns an error for this
+    /// variant. Requires a `Journal` installed via
+    /// `HarnessBuilder::journal(...)`.
+    Resume(AgentId),
+}
+
 /// Builder for a pending spawn. Constructed by
 /// [`Harness::spawn`](crate::runtime::Harness::spawn) or
-/// [`Cx::spawn`](crate::context::Cx::spawn). Configure with
-/// [`prompt`](Self::prompt), [`history`](Self::history),
-/// [`inbox`](Self::inbox), or [`resume_from`](Self::resume_from),
-/// then call [`execute`](Self::execute) to dispatch.
+/// [`Cx::spawn`](crate::context::Cx::spawn). The seed is fixed at
+/// construction; the only optional chain is [`Spawn::inbox`], then
+/// [`Spawn::execute`] dispatches.
 pub struct Spawn<'a, S: Spawner + ?Sized> {
     spawner: &'a S,
     agent: Agent,
@@ -157,38 +174,9 @@ pub struct Spawn<'a, S: Spawner + ?Sized> {
     inbox: Option<Mailbox>,
 }
 
-/// Where the seed for a spawned agent comes from. `Prompt` and
-/// `History` are caller-supplied; `Resume` instructs the `Spawner`
-/// (only `Harness` supports it) to load the journal for the given
-/// id and project the recorded `MessageAppended` events. The
-/// variants are mutually exclusive — calling any of the setters
-/// replaces the previous choice, so combining them is impossible
-/// by construction.
-enum Seed {
-    Empty,
-    Prompt(String),
-    History(Vec<Arc<Message>>),
-    Resume(AgentId),
-}
-
 impl<'a, S: Spawner + ?Sized> Spawn<'a, S> {
-    pub(crate) fn new(spawner: &'a S, agent: Agent) -> Self {
-        Self { spawner, agent, seed: Seed::Empty, inbox: None }
-    }
-
-    /// Set the seed to a single user message built from `prompt`.
-    /// Replaces any previous seed.
-    pub fn prompt(mut self, p: impl Into<String>) -> Self {
-        self.seed = Seed::Prompt(p.into());
-        self
-    }
-
-    /// Set the seed to an explicit message history. Useful for
-    /// callers that want to inject system or developer messages
-    /// before the user prompt. Replaces any previous seed.
-    pub fn history(mut self, h: Vec<Arc<Message>>) -> Self {
-        self.seed = Seed::History(h);
-        self
+    pub(crate) fn new(spawner: &'a S, agent: Agent, seed: Seed) -> Self {
+        Self { spawner, agent, seed, inbox: None }
     }
 
     /// Attach a caller-supplied [`Mailbox`]. The bundled
@@ -201,26 +189,10 @@ impl<'a, S: Spawner + ?Sized> Spawn<'a, S> {
         self
     }
 
-    /// Replay the journal for `id` and use the projected
-    /// `MessageAppended` history as the seed. Only valid on
-    /// `Harness::spawn(agent).resume_from(id)` — `Cx::spawn` does
-    /// not have a journal and returns an error if you try.
-    /// Requires a `Journal` installed via
-    /// `HarnessBuilder::journal(...)`. Replaces any previous seed.
-    pub fn resume_from(mut self, id: AgentId) -> Self {
-        self.seed = Seed::Resume(id);
-        self
-    }
-
     /// Dispatch the spawn. Returns the [`AgentHandle`] for the
     /// new agent.
     pub async fn execute(self) -> Result<AgentHandle> {
         let (seed, resume_from) = match self.seed {
-            Seed::Empty => {
-                return Err(Error::Provider(
-                    "spawn requires prompt(), history(), or resume_from()".into(),
-                ));
-            }
             Seed::Prompt(p) => (vec![Arc::new(Message::user(p))], None),
             Seed::History(h) => (h, None),
             Seed::Resume(id) => (Vec::new(), Some(id)),

@@ -126,7 +126,11 @@ async fn scenario_single_turn_assistant() {
     let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn");
     let root_id = handle.id;
 
     // Awaited text delivery through the wishlist sugar.
@@ -205,7 +209,11 @@ async fn scenario_multi_turn_conversation_visible() {
     let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn");
     let root_id = handle.id;
 
     // Drive three awaited text deliveries. Each iteration:
@@ -362,7 +370,11 @@ async fn scenario_sub_agent_viewer_open_and_close() {
 
     let parent_agent =
         Agent::new(parent_provider, Arc::new(Chat)).tool(inline_researcher_tool(child_provider));
-    let handle = harness_arc.spawn(parent_agent).prompt("init").execute().await.expect("spawn");
+    let handle = harness_arc
+        .spawn(parent_agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn");
     let root_id = handle.id;
 
     // Drive a turn so the harness dispatches events (including the
@@ -473,7 +485,11 @@ async fn scenario_no_double_delivery() {
     let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn");
     let root_id = handle.id;
 
     let outcome = session
@@ -530,7 +546,11 @@ async fn wishlist_conveniences_send_text_does_not_block_other_sends() {
     let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn");
     let root_id = handle.id;
 
     let started = std::time::Instant::now();
@@ -588,7 +608,11 @@ async fn assert_no_errors_since_returns_typed_error_for_agent_finished_with_erro
     let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn");
     let root_id = handle.id;
 
     // Wait for the Chat policy to finish; the empty script makes the
@@ -653,7 +677,11 @@ async fn assert_no_errors_since_returns_typed_error_for_tool_call_with_is_error(
     let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(PanicTool));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn");
     let root_id = handle.id;
 
     // Wait for the harness to dispatch the tool call and surface
@@ -715,7 +743,11 @@ async fn assert_no_errors_since_ok_when_agent_finished_has_no_error() {
     let harness_arc = session.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn");
     let root_id = handle.id;
     let outcome =
         session.send_text(root_id, "ping").await.expect("send_text must not surface ActionError");
@@ -749,7 +781,11 @@ async fn tui_session_exposes_wishlist_sugar() {
     let harness_arc = tui.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.expect("spawn");
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn");
     let root_id = handle.id;
 
     let outcome =
@@ -806,8 +842,10 @@ async fn assert_no_errors_since_returns_cursor_expired_when_bounded_drops_error(
     // out of retention.
     for _ in 0..4 {
         let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
-        let _ =
-            harness_arc.spawn(Agent::new(provider, Arc::new(Chat))).prompt("init").execute().await;
+        let _ = harness_arc
+            .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
+            .execute()
+            .await;
     }
 
     // Wait until bounded retention has actually expired the requested
@@ -887,8 +925,7 @@ async fn assert_no_errors_since_returns_lagged_when_pending_overlaps_checkpoint(
     let harness_arc = session.harness().clone();
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let handle = harness_arc
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt("init")
+        .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
         .execute()
         .await
         .expect("spawn");

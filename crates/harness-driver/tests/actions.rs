@@ -52,7 +52,11 @@ async fn awaited_send_on_live_agent_yields_accepted_and_message_appended() {
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
 
     let outcome = session
@@ -115,7 +119,11 @@ async fn send_on_finished_agent_yields_unknown_agent_without_address_send() {
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let id = handle.id;
     let _ = handle.join().await;
     let _ = session.wait_for_finished(id, Duration::from_secs(5)).await;
@@ -172,7 +180,11 @@ async fn tui_mode_send_returns_accepted() {
         built.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
 
     let outcome = tui
@@ -222,7 +234,11 @@ async fn request_cancel_yields_requested_then_already_finished() {
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let id = handle.id;
 
     let first = session.request_cancel(id);
@@ -273,7 +289,11 @@ async fn built_session_send_and_request_cancel_share_typed_shape() {
         .unwrap();
     let harness_arc = built.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
 
     let outcome = built
@@ -317,7 +337,11 @@ async fn harness_only_send_accepted_returns_accepted_after_inbox_push() {
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let id = handle.id;
 
     let outcome = session

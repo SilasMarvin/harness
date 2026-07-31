@@ -88,7 +88,11 @@ async fn harness_only_mode_drives_a_single_turn_and_collects_events() {
         .unwrap();
     let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
@@ -174,7 +178,11 @@ async fn harness_only_send_to_finished_agent_yields_unknown_agent() {
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let id = handle.id;
     let _ = handle.join().await.unwrap();
     let _ = session.wait_for_finished(id, Duration::from_secs(5)).await;
@@ -207,7 +215,11 @@ async fn harness_only_awaited_send_to_live_agent_yields_accepted_message_appende
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
@@ -321,7 +333,11 @@ async fn harness_only_request_cancel_returns_requested_then_already_finished() {
     let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let harness_arc = session.harness().clone();
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let id = handle.id;
 
     let first = session.request_cancel(id);

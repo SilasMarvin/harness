@@ -66,7 +66,8 @@ impl Tool for TaskTool {
                 ToolError::InvalidArguments { message: "prompt must be non-empty".into() }.into()
             );
         }
-        let handle = cx.spawn(self.agent.clone()).prompt(prompt).execute().await?;
+        let handle =
+            cx.spawn(self.agent.clone(), harness_core::Seed::Prompt(prompt)).execute().await?;
         let message = handle.join().await?;
 
         let mut out: Content = Vec::new();
@@ -277,7 +278,14 @@ mod tests {
         let harness =
             Harness::builder().layer_model(Arc::new(ParentMw(parent_hits.clone()))).build();
 
-        let _ = harness.spawn(parent).prompt("go").execute().await.unwrap().join().await.unwrap();
+        let _ = harness
+            .spawn(parent, harness_core::Seed::Prompt("go".into()))
+            .execute()
+            .await
+            .unwrap()
+            .join()
+            .await
+            .unwrap();
 
         // Parent harness middleware ran for parent's own model calls
         // AND for the sub-agent's model call (sub-agent inherits the
@@ -334,7 +342,14 @@ mod tests {
             Agent::new(parent_provider, Arc::new(Chat)).params(Default::default()).tool(task);
 
         let harness = Harness::builder().build();
-        let _ = harness.spawn(parent).prompt("go").execute().await.unwrap().join().await.unwrap();
+        let _ = harness
+            .spawn(parent, harness_core::Seed::Prompt("go".into()))
+            .execute()
+            .await
+            .unwrap()
+            .join()
+            .await
+            .unwrap();
 
         assert_eq!(
             *sub_hits.lock().unwrap(),
@@ -357,7 +372,7 @@ mod tests {
         let agent = Agent::new(provider, Arc::new(Chat)).layer_spawn(budget);
 
         let harness = Harness::builder().build();
-        let result = harness.spawn(agent).prompt("go").execute().await;
+        let result = harness.spawn(agent, harness_core::Seed::Prompt("go".into())).execute().await;
 
         let err = match result {
             Ok(_) => panic!("per-agent budget with max_depth=0 must reject the root spawn"),

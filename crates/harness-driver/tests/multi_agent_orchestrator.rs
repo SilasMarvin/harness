@@ -108,8 +108,7 @@ async fn scripted_provider_reasoning_block_survives_to_snapshot() {
     let provider = ScriptedProvider::new(vec![ScriptStep::reasoning("deep thought")]);
     let handle = session
         .harness()
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt("reasoning")
+        .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("reasoning".into()))
         .execute()
         .await
         .unwrap();
@@ -182,8 +181,10 @@ async fn scripted_provider_text_with_think_tags_stays_as_text_block() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text(RAW_PAYLOAD)]);
     let handle = session
         .harness()
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt("think-tagged")
+        .spawn(
+            Agent::new(provider, Arc::new(Chat)),
+            harness_core::Seed::Prompt("think-tagged".into()),
+        )
         .execute()
         .await
         .unwrap();
@@ -279,8 +280,10 @@ async fn request_cancel_propagates_user_requested_reason() {
     let mut rx = session.harness().subscribe();
     let handle = session
         .harness()
-        .spawn(Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)))
-        .prompt("cancel me")
+        .spawn(
+            Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)),
+            harness_core::Seed::Prompt("cancel me".into()),
+        )
         .execute()
         .await
         .unwrap();
@@ -385,8 +388,10 @@ async fn owner_drop_propagates_owner_dropped_reason() {
     // one receiver when the dispatch task fires AgentFinished.
     let mut rx = harness.subscribe();
     let handle = harness
-        .spawn(Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)))
-        .prompt("drop me")
+        .spawn(
+            Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)),
+            harness_core::Seed::Prompt("drop me".into()),
+        )
         .execute()
         .await
         .unwrap();
@@ -452,17 +457,16 @@ async fn owner_drop_emits_specific_owner_dropped_reason() {
     let (provider, gate) = GatedScriptedProvider::new("a");
     let mut rx = harness.subscribe();
     let handle = harness
-        .spawn(Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)))
-        .prompt("drop me")
+        .spawn(
+            Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)),
+            harness_core::Seed::Prompt("drop me".into()),
+        )
         .execute()
         .await
         .unwrap();
 
-    let _ = observe_until_text_delta(
-        &mut rx,
-        tokio::time::Instant::now() + Duration::from_secs(5),
-    )
-    .await;
+    let _ = observe_until_text_delta(&mut rx, tokio::time::Instant::now() + Duration::from_secs(5))
+        .await;
     drop(harness);
     let join_result = handle.join().await;
     gate.notify_one();
@@ -485,17 +489,16 @@ async fn bus_subscriber_observes_agent_finished_after_drop() {
     let (provider, gate) = GatedScriptedProvider::new("a");
     let mut rx = harness.subscribe();
     let handle = harness
-        .spawn(Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)))
-        .prompt("drop me")
+        .spawn(
+            Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)),
+            harness_core::Seed::Prompt("drop me".into()),
+        )
         .execute()
         .await
         .unwrap();
     let agent = handle.id;
-    let _ = observe_until_text_delta(
-        &mut rx,
-        tokio::time::Instant::now() + Duration::from_secs(5),
-    )
-    .await;
+    let _ = observe_until_text_delta(&mut rx, tokio::time::Instant::now() + Duration::from_secs(5))
+        .await;
     drop(harness);
     let finished = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -533,8 +536,10 @@ async fn multi_agent_drop_observers_all_finished_events() {
     let mut spawned: HashSet<AgentId> = HashSet::new();
     for _ in 0..N {
         let handle = harness
-            .spawn(Agent::new(provider.clone() as Arc<dyn Provider>, Arc::new(Chat)))
-            .prompt("drop me")
+            .spawn(
+                Agent::new(provider.clone() as Arc<dyn Provider>, Arc::new(Chat)),
+                harness_core::Seed::Prompt("drop me".into()),
+            )
             .execute()
             .await
             .expect("agent spawn");
@@ -586,7 +591,8 @@ async fn multi_agent_drop_observers_all_finished_events() {
     }
 
     assert_eq!(
-        finished, spawned,
+        finished,
+        spawned,
         "every spawned agent must have its AgentFinished observed within 1s of drop; \
          missing: {:?}, spurious: {:?}, expected: {:?}",
         spawned.difference(&finished).collect::<Vec<_>>(),
@@ -661,8 +667,10 @@ async fn scripted_provider_reasoning_deltas_drive_live_event_and_final_block() {
     let provider = ScriptedProvider::new(vec![ScriptStep::reasoning_deltas(REASONING_TEXT)]);
     let handle = session
         .harness()
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt("reasoning-deltas")
+        .spawn(
+            Agent::new(provider, Arc::new(Chat)),
+            harness_core::Seed::Prompt("reasoning-deltas".into()),
+        )
         .execute()
         .await
         .unwrap();
@@ -772,22 +780,17 @@ async fn scripted_provider_reasoning_deltas_drive_live_event_and_final_block() {
 /// integration that no unit test currently covers.
 ///
 /// Test shape:
-/// 1. Build a scripted `worker_provider` that returns a known string
-///    (`"worker-done-42"`).
-/// 2. Wrap the worker as `task_tool(worker)` — the `task` tool
-///    delegates a prompt to the worker and returns its final response.
-/// 3. Build a scripted `router_provider` that yields a `task` tool
-///    call on the first call (forcing the router's `Chat` policy
-///    through the tool-call → result → final-answer path) followed
-///    by a plain text reply that includes the worker's response.
-/// 4. Subscribe to the bus BEFORE spawning the router so every
-///    dispatched event is observable.
+/// 1. Build a scripted `worker_provider` that returns a known string (`"worker-done-42"`).
+/// 2. Wrap the worker as `task_tool(worker)` — the `task` tool delegates a prompt to the worker and
+///    returns its final response.
+/// 3. Build a scripted `router_provider` that yields a `task` tool call on the first call (forcing
+///    the router's `Chat` policy through the tool-call → result → final-answer path) followed by a
+///    plain text reply that includes the worker's response.
+/// 4. Subscribe to the bus BEFORE spawning the router so every dispatched event is observable.
 /// 5. Spawn the router via the public `Harness::spawn` API.
-/// 6. Assert the router's final answer contains the worker's
-///    response string.
-/// 7. Drain the bus and assert the lifecycle event ordering:
-///    `AgentSpawned(router)` → `AgentSpawned(worker)` →
-///    `MessageAppended(worker)` → `AgentFinished(worker)` →
+/// 6. Assert the router's final answer contains the worker's response string.
+/// 7. Drain the bus and assert the lifecycle event ordering: `AgentSpawned(router)` →
+///    `AgentSpawned(worker)` → `MessageAppended(worker)` → `AgentFinished(worker)` →
 ///    `MessageAppended(router)` → `AgentFinished(router)`.
 ///
 /// The lifecycle ordering pins the task tool's `await` semantics:
@@ -803,27 +806,24 @@ async fn multi_agent_router_delegates_to_worker() {
     let worker_provider = ScriptedProvider::new(vec![ScriptStep::text(worker_response)]);
     let worker = Agent::new(worker_provider, Arc::new(Chat));
 
-    // 2. Router: scripted provider calls the `task` tool first
-    //    (forcing the Chat policy through the tool-call path),
-    //    then a plain text reply that incorporates the worker's
-    //    response. The tool-call id is unique per call; the
-    //    `ScriptStep::tool_call` constructor requires (id, name,
-    //    input).
+    // 2. Router: scripted provider calls the `task` tool first (forcing the Chat policy through the
+    //    tool-call path), then a plain text reply that incorporates the worker's response. The
+    //    tool-call id is unique per call; the `ScriptStep::tool_call` constructor requires (id,
+    //    name, input).
     let router_provider = ScriptedProvider::new(vec![
         ScriptStep::tool_call("task-call-1", "task", json!({ "prompt": "do the work" })),
         ScriptStep::text(format!("router received: {worker_response}")),
     ]);
     let router = Agent::new(router_provider, Arc::new(Chat)).tool(task_tool(worker));
 
-    // 3. Build the harness; subscribe to the bus BEFORE spawning so
-    //    every dispatched event is observable through the receiver.
+    // 3. Build the harness; subscribe to the bus BEFORE spawning so every dispatched event is
+    //    observable through the receiver.
     let harness = Harness::builder().try_build().expect("harness build");
     let mut rx = harness.subscribe();
 
     // 4. Spawn the router.
     let handle = harness
-        .spawn(router)
-        .prompt("delegate to the worker")
+        .spawn(router, harness_core::Seed::Prompt("delegate to the worker".into()))
         .execute()
         .await
         .expect("router spawn");
@@ -837,9 +837,8 @@ async fn multi_agent_router_delegates_to_worker() {
         "router's final answer must include worker's response; got {result_text:?}",
     );
 
-    // 6. Drain the bus and assert lifecycle event ordering. We
-    //    expect both `AgentFinished` events to arrive within a
-    //    small bounded window after `handle.join()` returns.
+    // 6. Drain the bus and assert lifecycle event ordering. We expect both `AgentFinished` events
+    //    to arrive within a small bounded window after `handle.join()` returns.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut observed: Vec<(String, harness_core::AgentId)> = Vec::new();
     let mut router_finished_seen = false;
@@ -880,11 +879,9 @@ async fn multi_agent_router_delegates_to_worker() {
         }
     }
 
-    // 7. Discover worker_id from the second AgentSpawned event.
-    //    The router's AgentSpawned is the first; the worker's is
-    //    the second.
-    let spawn_events: Vec<_> =
-        observed.iter().filter(|(k, _)| k == "AgentSpawned").collect();
+    // 7. Discover worker_id from the second AgentSpawned event. The router's AgentSpawned is the
+    //    first; the worker's is the second.
+    let spawn_events: Vec<_> = observed.iter().filter(|(k, _)| k == "AgentSpawned").collect();
     assert_eq!(
         spawn_events.len(),
         2,
@@ -897,11 +894,9 @@ async fn multi_agent_router_delegates_to_worker() {
         "first AgentSpawned must be the router; got {discovered_router_id:?}",
     );
 
-    // 8. Pin the lifecycle ordering on the relative sequence of
-    //    (kind, agent) pairs. This intentionally tolerates
-    //    interleaved events like TurnStarted / ToolCallRequested
-    //    that fall outside the asserted kinds; only the listed
-    //    events' relative order is pinned.
+    // 8. Pin the lifecycle ordering on the relative sequence of (kind, agent) pairs. This
+    //    intentionally tolerates interleaved events like TurnStarted / ToolCallRequested that fall
+    //    outside the asserted kinds; only the listed events' relative order is pinned.
     fn index_of(
         observed: &[(String, harness_core::AgentId)],
         kind: &str,

@@ -116,14 +116,12 @@ impl Tool for ReviewTool {
         let kickoff_msg = Arc::new(Message::user(kickoff));
 
         let h1 = cx
-            .spawn(a1)
-            .history(vec![kickoff_msg.clone()])
+            .spawn(a1, harness_core::Seed::History(vec![kickoff_msg.clone()]))
             .inbox(harness_core::Mailbox::from_parts(m1_inbox, m1_addr))
             .execute()
             .await?;
         let h2 = cx
-            .spawn(a2)
-            .history(vec![kickoff_msg.clone()])
+            .spawn(a2, harness_core::Seed::History(vec![kickoff_msg.clone()]))
             .inbox(harness_core::Mailbox::from_parts(m2_inbox, m2_addr))
             .execute()
             .await?;

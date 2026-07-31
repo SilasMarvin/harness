@@ -45,3 +45,6 @@ handoff/
 /TODO.md
 /ask.md
 /plan.md
+
+# Examples are excluded from the workspace and pin their own deps
+**/examples/**/Cargo.lock

@@ -143,20 +143,20 @@ impl Harness {
         HarnessBuilder::new()
     }
 
-    /// Begin spawning an agent. Returns a builder that must be
-    /// configured with at least one of `.prompt(...)`,
-    /// `.history(...)`, or `.resume_from(...)` before `.execute()`.
-    pub fn spawn(&self, agent: Agent) -> crate::spawn::Spawn<'_, Self> {
-        crate::spawn::Spawn::new(self, agent)
+    /// Begin spawning an agent with the given [`Seed`]. The seed is
+    /// required at this entry point; chain `.inbox(mailbox)` to
+    /// supply a caller-built mailbox before `.execute()`.
+    pub fn spawn(&self, agent: Agent, seed: crate::spawn::Seed) -> crate::spawn::Spawn<'_, Self> {
+        crate::spawn::Spawn::new(self, agent, seed)
     }
 
     /// Replay the journal for `id` and spawn a new agent whose
     /// history is the projected `MessageAppended` events.
-    /// Convenience for `self.spawn(agent).resume_from(id).execute()`.
+    /// Convenience for `self.spawn(agent, Seed::Resume(id)).execute()`.
     /// Requires a `Journal` to be installed via
     /// `HarnessBuilder::journal(...)`.
     pub async fn resume(&self, agent: Agent, id: AgentId) -> Result<AgentHandle> {
-        self.spawn(agent).resume_from(id).execute().await
+        self.spawn(agent, crate::spawn::Seed::Resume(id)).execute().await
     }
 
     /// Subscribe to the bus's [`ObservedEvent`] envelope channel. The

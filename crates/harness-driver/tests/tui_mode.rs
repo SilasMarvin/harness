@@ -170,7 +170,11 @@ async fn tui_mode_can_be_combined_with_harness_events() {
     // bus; `Chat` would race against `execute().await` returning.
     let provider = ScriptedProvider::new(vec![ScriptStep::deltas("hi")]);
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
@@ -239,7 +243,11 @@ async fn tui_mode_drain_until_quiescent_returns_cap_exceeded() {
     let harness_arc = tui.harness().clone();
     let provider = ScriptedProvider::new(vec![]);
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let _handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let _handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
 
     // Seed the runtime with a synthetic harness event. The first
     // `step()` drains it (returning Drew), the second iteration's
@@ -274,7 +282,11 @@ async fn tui_mode_send_returns_bridged() {
         built.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
     let address = handle.address();
 
@@ -339,7 +351,11 @@ async fn tui_mode_request_cancel_unknown_then_requested() {
     let tui: TuiSession = built.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let root_id = handle.id;
 
     let bogus = harness_core::AgentId::alloc();
@@ -423,8 +439,10 @@ async fn tui_step_surfaces_lag_on_broadcast_overflow() {
     // receiver is polled only by step(), so it lags.
     for _ in 0..400 {
         let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
-        let _ =
-            harness_arc.spawn(Agent::new(provider, Arc::new(Chat))).prompt("init").execute().await;
+        let _ = harness_arc
+            .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
+            .execute()
+            .await;
     }
 
     // Give the bus time to dispatch all events; the TUI receiver

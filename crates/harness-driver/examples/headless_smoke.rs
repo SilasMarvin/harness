@@ -55,8 +55,10 @@ async fn main() -> Result<()> {
     let session = built.into_harness()?;
     let handle = session
         .harness()
-        .spawn(Agent::new(ScriptedProvider::new("offline response"), Arc::new(Chat)))
-        .prompt("offline smoke")
+        .spawn(
+            Agent::new(ScriptedProvider::new("offline response"), Arc::new(Chat)),
+            harness_core::Seed::Prompt("offline smoke".into()),
+        )
         .execute()
         .await?;
     let agent = handle.id;

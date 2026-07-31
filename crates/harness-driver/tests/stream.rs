@@ -55,7 +55,12 @@ async fn spawn_one_chat_agent() -> (BuiltSession, harness_core::AgentId) {
     let harness = session.harness().clone();
     let provider = ScriptedProvider::new(vec![ScriptStep::text("hi")]);
     let agent = Agent::new(provider, Arc::new(Chat));
-    let id = harness.spawn(agent).prompt("init").execute().await.expect("spawn should succeed").id;
+    let id = harness
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .expect("spawn should succeed")
+        .id;
     (session, id)
 }
 
@@ -79,8 +84,10 @@ fn stream_cursor_advances_without_duplicates() {
         for _ in 0..3 {
             let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
             let _ = harness
-                .spawn(Agent::new(provider, Arc::new(Chat)))
-                .prompt("init")
+                .spawn(
+                    Agent::new(provider, Arc::new(Chat)),
+                    harness_core::Seed::Prompt("init".into()),
+                )
                 .execute()
                 .await
                 .unwrap();
@@ -182,8 +189,7 @@ fn stream_lag_surfaces_on_broadcast_overflow() {
         for _ in 0..n_agents {
             let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
             let _ = harness
-                .spawn(Agent::new(provider, Arc::new(Chat)))
-                .prompt("init")
+                .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
                 .execute()
                 .await
                 .unwrap();
@@ -302,8 +308,10 @@ fn stream_cursor_advances_past_lag_outcomes() {
         for _ in 0..3 {
             let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
             let _: harness_core::AgentHandle = harness
-                .spawn(Agent::new(provider, Arc::new(Chat)))
-                .prompt("init")
+                .spawn(
+                    Agent::new(provider, Arc::new(Chat)),
+                    harness_core::Seed::Prompt("init".into()),
+                )
                 .execute()
                 .await
                 .unwrap();
@@ -361,8 +369,7 @@ fn cross_session_observes_equal_sequence_for_same_event() {
         // seq. The scripted provider has exactly one turn.
         let provider1 = ScriptedProvider::new(vec![ScriptStep::text("first")]);
         let _ = shared_harness
-            .spawn(Agent::new(provider1, Arc::new(Chat)))
-            .prompt("init")
+            .spawn(Agent::new(provider1, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
             .execute()
             .await
             .expect("first spawn should succeed");
@@ -396,8 +403,7 @@ fn cross_session_observes_equal_sequence_for_same_event() {
         // Both A and B should observe it with the SAME bus-anchored seq.
         let provider2 = ScriptedProvider::new(vec![ScriptStep::text("second")]);
         let _ = shared_harness
-            .spawn(Agent::new(provider2, Arc::new(Chat)))
-            .prompt("init")
+            .spawn(Agent::new(provider2, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
             .execute()
             .await
             .expect("second spawn should succeed");

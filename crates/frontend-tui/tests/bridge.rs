@@ -158,8 +158,10 @@ async fn bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished() {
 
     let (provider, gate) = GatedScriptedProvider::new(RESPONSE);
     let handle = harness
-        .spawn(Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)))
-        .prompt(PROMPT)
+        .spawn(
+            Agent::new(provider as Arc<dyn Provider>, Arc::new(Chat)),
+            harness_core::Seed::Prompt(PROMPT.into()),
+        )
         .execute()
         .await
         .expect("spawn should succeed");
@@ -179,7 +181,7 @@ async fn bridge_snapshot_returns_some_for_live_none_for_unknown_and_finished() {
     let user = live_messages
         .iter()
         .find(|m| m.role == Role::USER)
-        .expect("live snapshot must contain the user message from `.prompt(PROMPT)`");
+        .expect("live snapshot must contain the user message from the Seed::Prompt(PROMPT)");
     assert_eq!(user.text(), PROMPT, "user message text must equal the prompt byte-for-byte",);
 
     // Step 2 — unknown id: alloc an id the runtime never knew about
@@ -237,8 +239,7 @@ async fn bridge_snapshot_pins_finished_state_for_non_gated_provider() {
 
     let provider = ScriptedProvider::new(vec![ScriptStep::text(RESPONSE)]);
     let handle = harness
-        .spawn(Agent::new(provider, Arc::new(Chat)))
-        .prompt(PROMPT)
+        .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt(PROMPT.into()))
         .execute()
         .await
         .expect("spawn should succeed");

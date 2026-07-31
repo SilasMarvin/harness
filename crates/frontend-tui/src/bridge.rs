@@ -198,8 +198,10 @@ mod tests {
         );
 
         let handle = harness
-            .spawn(Agent::new(Arc::new(NoopProvider), Arc::new(Interactive)))
-            .prompt("x")
+            .spawn(
+                Agent::new(Arc::new(NoopProvider), Arc::new(Interactive)),
+                harness_core::Seed::Prompt("x".into()),
+            )
             .execute()
             .await
             .unwrap();
@@ -236,9 +238,11 @@ mod tests {
         let listener = inbox.listener();
         let gate = Arc::new(Notify::new());
         let handle = harness
-            .spawn(Agent::new(Arc::new(NoopProvider), Arc::new(HoldPolicy { gate: gate.clone() })))
+            .spawn(
+                Agent::new(Arc::new(NoopProvider), Arc::new(HoldPolicy { gate: gate.clone() })),
+                harness_core::Seed::Prompt("seed".into()),
+            )
             .inbox(Mailbox::from_parts(inbox, address))
-            .prompt("seed")
             .execute()
             .await
             .unwrap();

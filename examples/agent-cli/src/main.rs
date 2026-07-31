@@ -60,15 +60,10 @@ async fn main() -> Result<()> {
         .tool(task_tool(sub));
 
     let harness = Harness::builder().build();
-    // `.history(Vec::new())` keeps the harness's spawn-builder validation
-    // happy (`spawn` requires one of prompt/history/resume_from) without
-    // forcing a first user message; the Interactive policy blocks on
+    // `Seed::History(Vec::new())` spawns the agent with no first
+    // user message; the Interactive policy blocks on
     // `next_signal().await` until the user types.
-    let root = harness
-        .spawn(agent)
-        .history(Vec::new())
-        .execute()
-        .await?;
+    let root = harness.spawn(agent, harness_core::Seed::History(Vec::new())).execute().await?;
 
     let mut tui = Tui::builder();
     tui.panel(Box::new(ConversationPanel::new(root.id)));

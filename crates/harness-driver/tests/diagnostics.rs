@@ -21,8 +21,10 @@ async fn diagnose_correlates_a_scripted_provider_failure() {
         DriverSession::builder(Harness::builder()).try_build().unwrap().into_harness().unwrap();
     let handle = session
         .harness()
-        .spawn(Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(Chat)))
-        .prompt("diagnostic failure")
+        .spawn(
+            Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(Chat)),
+            harness_core::Seed::Prompt("diagnostic failure".into()),
+        )
         .execute()
         .await
         .unwrap();

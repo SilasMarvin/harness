@@ -104,7 +104,8 @@ impl Tool for AgentTool {
             Value::String(s) => s,
             other => other.to_string(),
         };
-        let handle = cx.spawn(self.agent.clone()).prompt(prompt).execute().await?;
+        let handle =
+            cx.spawn(self.agent.clone(), crate::spawn::Seed::Prompt(prompt)).execute().await?;
         let message = handle.join().await?;
         Ok(message.content.iter().map(|b| b.clone_box()).collect())
     }

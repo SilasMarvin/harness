@@ -62,8 +62,7 @@ async fn drive_chat_agents(session: &BuiltSession, n: usize) {
     for _ in 0..n {
         let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
         let handle = harness
-            .spawn(Agent::new(provider, Arc::new(Chat)))
-            .prompt("init")
+            .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
             .execute()
             .await
             .unwrap();
@@ -297,8 +296,7 @@ async fn test_session_no_hidden_eventlog_buffer() {
     for _ in 0..n_agents {
         let provider = ScriptedProvider::new(vec![ScriptStep::text("x")]);
         let _ = harness
-            .spawn(Agent::new(provider, Arc::new(Chat)))
-            .prompt("init")
+            .spawn(Agent::new(provider, Arc::new(Chat)), harness_core::Seed::Prompt("init".into()))
             .execute()
             .await
             .unwrap();

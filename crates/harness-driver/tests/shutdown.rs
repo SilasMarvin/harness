@@ -76,7 +76,12 @@ async fn shutdown_with_live_agent_cancels_and_joins_observer() {
 
     // Spawn the agent (one-turn Chat policy).
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = built.harness().spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = built
+        .harness()
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let id = handle.id;
 
     // Drain task: observes every broadcast event and records whether
@@ -156,7 +161,11 @@ async fn send_returns_shutting_down_when_session_flag_is_set() {
     let harness_arc = built.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let id = handle.id;
 
     // Sanity: send before the flag flips returns Accepted.
@@ -207,7 +216,11 @@ async fn wait_for_finished_returns_closed_after_shutdown() {
     let stream: EventStream = built.stream().clone();
 
     let agent = Agent::new(provider, Arc::new(Chat));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let id = handle.id;
 
     // Wait for the consumer task to have observed AgentFinished for
@@ -332,7 +345,11 @@ async fn shutdown_with_parked_send_returns_shutting_down_within_100ms() {
     let harness_arc = built.harness().clone();
 
     let agent = Agent::new(provider, Arc::new(Interactive));
-    let handle = harness_arc.spawn(agent).prompt("init").execute().await.unwrap();
+    let handle = harness_arc
+        .spawn(agent, harness_core::Seed::Prompt("init".into()))
+        .execute()
+        .await
+        .unwrap();
     let id = handle.id;
 
     // Sanity: a send before any flag-flip returns Accepted.

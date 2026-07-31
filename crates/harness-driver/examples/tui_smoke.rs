@@ -60,8 +60,10 @@ async fn main() -> Result<()> {
     let mut session = built.into_tui()?;
     let handle = session
         .harness()
-        .spawn(Agent::new(ScriptedProvider::new("offline TUI response"), Arc::new(Chat)))
-        .prompt("offline TUI smoke")
+        .spawn(
+            Agent::new(ScriptedProvider::new("offline TUI response"), Arc::new(Chat)),
+            harness_core::Seed::Prompt("offline TUI smoke".into()),
+        )
         .execute()
         .await?;
     let agent = handle.id;

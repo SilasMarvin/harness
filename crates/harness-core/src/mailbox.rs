@@ -168,8 +168,8 @@ impl Address {
 /// A pre-built inbox paired with the [`Address`] other agents use
 /// to reach it. Construct with [`Mailbox::create`], then split into
 /// parts via [`Mailbox::into_parts`] to hand the [`Inbox`] to
-/// `cx.spawn(agent).history(seed).inbox(mailbox).execute()` and use
-/// the [`Address`] as a peer's delivery target.
+/// `cx.spawn(agent, seed).inbox(mailbox).execute()` and use the
+/// [`Address`] as a peer's delivery target.
 pub struct Mailbox {
     inbox: Inbox,
     addr: Address,
