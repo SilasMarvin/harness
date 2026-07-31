@@ -9,7 +9,6 @@ use anyhow::Result;
 use frontend_tui::Tui;
 use frontend_tui::builtins::AgentTreePanel;
 use frontend_tui::builtins::ConversationPanel;
-use frontend_tui::builtins::StatusBar;
 use harness_core::Agent;
 use harness_core::Harness;
 use harness_core::Interactive;
@@ -48,16 +47,11 @@ async fn main() -> Result<()> {
     let root = plugin_subagent::install(root, &mut tui, provider);
 
     let harness = Harness::builder().build();
-    // `Seed::History(Vec::new())` spawns the agent with no first
-    // user message; the Interactive policy blocks on
-    // `next_signal().await` until the user types (matches
-    // `agent-cli`'s pattern).
     let root_handle =
         harness.spawn(root, harness_core::Seed::History(Vec::new())).execute().await?;
 
     tui.panel(Box::new(ConversationPanel::new(root_handle.id)));
     tui.panel(Box::new(AgentTreePanel::new(root_handle.id)));
-    tui.panel(Box::new(StatusBar::new()));
     tui.build(&harness).run().await?;
 
     harness.shutdown().await;
