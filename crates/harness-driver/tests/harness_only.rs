@@ -27,7 +27,6 @@ use harness_core::Text;
 use harness_core::event::MessageAppended;
 use harness_driver::DriverSession;
 use harness_driver::EnvironmentSource;
-use harness_driver::EventMode;
 use harness_driver::LogDestination;
 use harness_driver::WaitOutcome;
 
@@ -439,10 +438,7 @@ fn sink_parses_each_env_var_value() {
 async fn sink_env_var_overrides_capture_default() {
     // (a) env unset + env-source disabled -> Capture (default)
     let _unset = EnvGuard::unset("HARNESS_DRIVER_EVENTS");
-    let session = DriverSession::builder(Harness::builder())
-        .mode(EventMode::HarnessOnly)
-        .try_build()
-        .unwrap();
+    let session = DriverSession::builder(Harness::builder()).try_build().unwrap();
     let _ = session; // session built without env lookup
 
     // (b) env=stdout + env-source enabled -> Stdout

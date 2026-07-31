@@ -20,7 +20,6 @@ use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::Usage;
 use harness_driver::DriverSession;
-use harness_driver::EventMode;
 use harness_driver::StepOutcome;
 use harness_driver::WaitOutcome;
 
@@ -54,9 +53,7 @@ impl Provider for ScriptedProvider {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
-    let built = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 64, height: 12 })
-        .try_build()?;
+    let built = DriverSession::builder(Harness::builder()).tui(64, 12).try_build()?;
     let mut session = built.into_tui()?;
     let handle = session
         .harness()

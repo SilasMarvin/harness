@@ -52,7 +52,6 @@ use harness_core::provider::Request;
 use harness_core::provider::StopReason;
 use harness_core::provider::Usage;
 use harness_driver::DriverSession;
-use harness_driver::EventMode;
 use harness_driver::StepOutcome;
 use harness_driver::WaitOutcome;
 use serde_json::json;
@@ -609,10 +608,7 @@ async fn multi_agent_drop_observers_all_finished_events() {
 /// fails loudly with a tight bound).
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_session_quit_handle_stops_step_loop() {
-    let built = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 40, height: 5 })
-        .try_build()
-        .unwrap();
+    let built = DriverSession::builder(Harness::builder()).tui(40, 5).try_build().unwrap();
     let mut tui = built.into_tui().expect("WithTui session must project onto TuiSession");
 
     // Plant the cancel before driving the loop so the first

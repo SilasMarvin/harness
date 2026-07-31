@@ -10,12 +10,10 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 use harness_core::Harness;
-use harness_driver::BuiltSession;
 use harness_driver::ConfigError;
 use harness_driver::DriverSession;
 use harness_driver::DriverSessionBuilder;
 use harness_driver::EnvironmentSource;
-use harness_driver::EventMode;
 use harness_driver::LogDestination;
 use harness_driver::RetentionPolicy;
 
@@ -58,36 +56,6 @@ impl Drop for EnvGuard {
             None => unsafe { std::env::remove_var(self.key) },
         }
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn harness_only_with_panel_is_rejected_at_build() {
-    // `mode(HarnessOnly)` + `with_panel(...)` is an incompatible
-    // configuration. The builder rejects it with a typed
-    // `ConfigError::IncompatibleConfig` from both `build()` and
-    // `try_build()`.
-    let res: Result<BuiltSession, ConfigError> = DriverSession::builder(Harness::builder())
-        .mode(EventMode::HarnessOnly)
-        .with_panel(Box::new(NoopPanel))
-        .try_build();
-    match res {
-        Err(ConfigError::IncompatibleConfig { message }) => {
-            assert!(
-                message.contains("with_panel"),
-                "expected message to mention with_panel; got {message}"
-            );
-        }
-        Err(other) => panic!("expected IncompatibleConfig, got {other:?}"),
-        Ok(_) => panic!("expected IncompatibleConfig, got Ok"),
-    }
-    // build() panics with the same error.
-    let res = std::panic::catch_unwind(|| {
-        let _ = DriverSession::builder(Harness::builder())
-            .mode(EventMode::HarnessOnly)
-            .with_panel(Box::new(NoopPanel))
-            .build();
-    });
-    assert!(res.is_err(), "build() must panic on incompatible config");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -221,7 +189,7 @@ async fn builder_with_panel_in_tui_mode_succeeds() {
     // The opposite case: WithTui + with_panel is the canonical TUI
     // configuration. Build must succeed without errors.
     let session = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 40, height: 5 })
+        .tui(40, 5)
         .with_panel(Box::new(NoopPanel))
         .try_build();
     assert!(session.is_ok(), "WithTui + with_panel must build");
@@ -232,9 +200,7 @@ async fn builder_with_tui_required_dimensions() {
     // The builder constructs the TestBackend with the supplied
     // dimensions; we don't read the buffer here, but the build must
     // succeed end-to-end.
-    let session = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 80, height: 24 })
-        .try_build();
+    let session = DriverSession::builder(Harness::builder()).tui(80, 24).try_build();
     assert!(session.is_ok(), "WithTui must build with explicit dimensions");
 }
 
@@ -246,30 +212,14 @@ async fn builder_attach_path_takes_pre_built_harness() {
     assert!(session.is_ok(), "attach path must build");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn builder_validate_rejects_with_plugin_in_harness_only() {
-    // `with_plugin` is also incompatible with `HarnessOnly`. Plugins
-    // only fire inside the TUI runtime, so the builder rejects them
-    // when no TUI is mounted.
-    let res: Result<BuiltSession, ConfigError> = DriverSession::builder(Harness::builder())
-        .mode(EventMode::HarnessOnly)
-        .with_plugin(Box::new(NoopPlugin))
-        .try_build();
-    match res {
-        Err(ConfigError::IncompatibleConfig { message }) => {
-            assert!(
-                message.contains("with_plugin"),
-                "expected with_plugin in message; got {message}"
-            );
-        }
-        Err(other) => panic!("expected IncompatibleConfig, got {other:?}"),
-        Ok(_) => panic!("expected IncompatibleConfig, got Ok"),
-    }
+#[allow(dead_code)]
+fn _pin_builder<M, P>(b: DriverSessionBuilder<M, P>) -> DriverSessionBuilder<M, P> {
+    b
 }
 
-/// A trivial panel used to exercise the builder's panel-related
-/// validations. The panel is never rendered; the tests only need the
-/// builder to compile its plugin/panel set.
+/// Test-only panel stub. The build path exercises the plugin/panel
+/// addition; the runtime never renders this panel because tests call
+/// only `try_build()`, not `run()`.
 struct NoopPanel;
 
 impl frontend_tui::Panel for NoopPanel {
@@ -283,21 +233,5 @@ impl frontend_tui::Panel for NoopPanel {
     ) -> frontend_tui::Handled {
         frontend_tui::Handled::Ignored
     }
-    fn draw(&mut self, frame: &mut ratatui::Frame, area: ratatui::layout::Rect, _focused: bool) {
-        use ratatui::widgets::Paragraph;
-        frame.render_widget(Paragraph::new("."), area);
-    }
-}
-
-struct NoopPlugin;
-
-impl frontend_tui::Plugin for NoopPlugin {
-    fn update(&mut self, _event: &frontend_tui::Event, _cx: &mut frontend_tui::PluginContext<'_>) {}
-}
-
-// Pin `DriverSessionBuilder` as used by this file so a future refactor
-// that drops the builder from the lib doesn't break the imports here.
-#[allow(dead_code)]
-fn _pin_builder(b: DriverSessionBuilder) -> DriverSessionBuilder {
-    b
+    fn draw(&mut self, _frame: &mut ratatui::Frame, _area: ratatui::layout::Rect, _focused: bool) {}
 }

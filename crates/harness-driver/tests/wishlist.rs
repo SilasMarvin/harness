@@ -47,7 +47,6 @@ use harness_driver::DeliveryOutcome;
 use harness_driver::DriverError;
 use harness_driver::DriverSession;
 use harness_driver::EventCursor;
-use harness_driver::EventMode;
 use harness_driver::EventStream;
 use harness_driver::EventsAfterOutcome;
 use harness_driver::LogDestination;
@@ -355,7 +354,7 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     // Build a TUI session (not harness-only) so the typed view
     // exposes `open_panel` and `step()`.
     let built = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 80, height: 24 })
+        .tui(80, 24)
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .expect("TUI session build must succeed");
@@ -773,7 +772,7 @@ async fn assert_no_errors_since_ok_when_agent_finished_has_no_error() {
 async fn tui_session_exposes_wishlist_sugar() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("ok")]);
     let session: BuiltSession = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 80, height: 24 })
+        .tui(80, 24)
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .expect("TUI session build must succeed");

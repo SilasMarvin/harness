@@ -19,10 +19,8 @@ use harness_core::TextDelta;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn drain_until_quiescent_returns_cap_exceeded_for_never_quiescing_runtime() {
-    let built = harness_driver::DriverSession::builder(Harness::builder())
-        .mode(harness_driver::EventMode::WithTui { width: 40, height: 5 })
-        .try_build()
-        .unwrap();
+    let built =
+        harness_driver::DriverSession::builder(Harness::builder()).tui(40, 5).try_build().unwrap();
 
     // Spawn an `Interactive` agent so the harness is live.
     let harness_arc = built.harness().clone();
@@ -68,10 +66,8 @@ async fn drain_until_quiescent_returns_ok_for_quiescent_runtime() {
     // returns `Ok(StepOutcome::NoOp)` without panicking. Together
     // with the cap-exceeded test this proves the
     // `Result<StepOutcome, StepError>` contract on the typed view.
-    let built = harness_driver::DriverSession::builder(Harness::builder())
-        .mode(harness_driver::EventMode::WithTui { width: 40, height: 5 })
-        .try_build()
-        .unwrap();
+    let built =
+        harness_driver::DriverSession::builder(Harness::builder()).tui(40, 5).try_build().unwrap();
 
     let harness_arc = built.harness().clone();
     let provider = ScriptedProvider::new(vec![]);

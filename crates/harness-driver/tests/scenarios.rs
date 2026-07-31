@@ -43,7 +43,6 @@ use harness_core::event_envelope::EventStreamOutcome;
 use harness_driver::BuiltSession;
 use harness_driver::DriverSession;
 use harness_driver::EventCursor;
-use harness_driver::EventMode;
 use harness_driver::EventsAfterOutcome;
 use harness_driver::LogDestination;
 use harness_driver::TuiSession;
@@ -437,7 +436,7 @@ async fn scenario_multi_turn_conversation_visible_in_tui() {
     ]);
 
     let session: BuiltSession = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 80, height: 24 })
+        .tui(80, 24)
         .with_event_destination(LogDestination::Capture)
         .try_build()
         .unwrap();
@@ -553,7 +552,7 @@ async fn scenario_sub_agent_viewer_open_and_close() {
     let child_provider = ScriptedProvider::new(vec![ScriptStep::text("child reply")]);
 
     let session: BuiltSession = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 80, height: 24 })
+        .tui(80, 24)
         .with_event_destination(LogDestination::Capture)
         .with_plugin(Box::new(InlineSubAgentUi))
         .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
@@ -642,7 +641,7 @@ async fn scenario_no_double_delivery_in_with_tui() {
     ]);
 
     let session: BuiltSession = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 80, height: 24 })
+        .tui(80, 24)
         .with_event_destination(LogDestination::Capture)
         .with_panel(Box::new(ScenarioRecordingPanel::new(Arc::new(Mutex::new(Vec::new())))))
         .try_build()

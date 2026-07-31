@@ -233,78 +233,96 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Marker type for the default `HarnessOnly` mode. The driver
+/// starts in this state; calling [`DriverSessionBuilder::tui`] moves
+/// it to [`WithTui`]. There is no path back.
+pub struct HarnessOnly;
+
+/// Marker type emitted by [`DriverSessionBuilder::tui`]. Once the
+/// builder is in this state, [`DriverSessionBuilder::with_panel`]
+/// and [`DriverSessionBuilder::with_plugin`] are available.
+pub struct WithTui;
+
+/// Marker type for the empty panel list. The driver starts here;
+/// the first [`DriverSessionBuilder::with_panel`] or
+/// [`DriverSessionBuilder::with_plugin`] transitions to
+/// [`WithPanels`].
+pub struct NoPanels;
+
+/// Marker type emitted by the first
+/// [`DriverSessionBuilder::with_panel`] or
+/// [`DriverSessionBuilder::with_plugin`] call. Subsequent calls
+/// stay in this state.
+pub struct WithPanels;
+
 /// Builder for [`BuiltSession`].
 ///
 /// Construct via [`DriverSession::builder`] (which forwards to
-/// [`Self::new`]) for the standard `HarnessBuilder`-consuming path,
-/// or via [`Self::attach`] for the advanced "I already have an
-/// `Arc<Harness>`" path. Both paths install the internal observer
-/// pair so the caller cannot mismatch a log and an observer.
-pub struct DriverSessionBuilder {
-    harness_builder: Option<HarnessBuilder>,
-    harness: Option<Arc<Harness>>,
+/// [`Self::new`]) for the standard `HarnessBuilder`-consuming
+/// path. The builder is a typestate: the type parameters `<M, P>`
+/// track which setters are reachable. `HarnessOnly` + `NoPanels` is
+/// the default entry; calling [`Self::tui`] moves `M` to
+/// [`WithTui`]; the first [`Self::with_panel`] or
+/// [`Self::with_plugin`] moves `P` to [`WithPanels`]. Each
+/// transition is its own method, so incompatible uses are compile
+/// errors instead of runtime
+/// `ConfigError::IncompatibleConfig`s.
+///
+/// `attach`-to-existing-`Arc<Harness>` lives on the separate
+/// [`AttachedSessionBuilder`] type.
+pub struct DriverSessionBuilder<M, P> {
+    harness_builder: HarnessBuilder,
     mode: EventMode,
     retention: RetentionPolicy,
     environment_source: EnvironmentSource,
     event_destination: Option<LogDestination>,
     plugins: Vec<Box<dyn frontend_tui::Plugin>>,
     panels: Vec<Box<dyn frontend_tui::Panel>>,
+    _marker: std::marker::PhantomData<(M, P)>,
 }
 
-impl DriverSessionBuilder {
+impl DriverSessionBuilder<HarnessOnly, NoPanels> {
     /// Begin building a session. `harness_builder` is consumed; the
     /// session installs its internal observer into the builder before
     /// constructing the harness so the harness's broadcast and the
     /// session's event stream are wired up together.
     ///
     /// **Sync**, **consumes `harness_builder`**. Returns a
-    /// `DriverSessionBuilder` with default mode (harness-only), default
-    /// retention (bounded, capacity 256), and environment lookup
-    /// disabled.
+    /// `DriverSessionBuilder` in the default state
+    /// (harness-only, empty panel/plugin list), default retention
+    /// (bounded, capacity 256), and environment lookup disabled.
     pub fn new(harness_builder: HarnessBuilder) -> Self {
         Self {
-            harness_builder: Some(harness_builder),
-            harness: None,
+            harness_builder,
             mode: EventMode::HarnessOnly,
             retention: RetentionPolicy::default(),
             environment_source: EnvironmentSource::default(),
             event_destination: None,
             plugins: Vec::new(),
             panels: Vec::new(),
+            _marker: std::marker::PhantomData,
         }
     }
 
-    /// Advanced: attach the session to an already-built harness and
-    /// return a non-owning [`AttachedSession`] handle.
+    /// Transition the builder into [`WithTui`] mode. Required
+    /// before any panel or plugin can be added.
     ///
-    /// The attached session never owns the harness. The caller
-    /// retains the `Arc<Harness>` clone; the session owns its own
-    /// clone only for broadcast subscription and late-shutdown
-    /// teardown of the consumer task. [`AttachedSession::close`] and
-    /// [`AttachedSession::shutdown`] cancel only the consumer task
-    /// and close the stream — they do NOT call the harness's
-    /// `Harness::shutdown_observers` and do not touch the harness's
-    /// `cancel_root`. The caller's harness outlives any number of
-    /// attached sessions, and the session does not promise to retain
-    /// pre-attachment event history.
-    pub fn attach(harness: Arc<Harness>) -> AttachedSessionBuilder {
-        AttachedSessionBuilder {
-            harness,
-            retention: RetentionPolicy::default(),
-            event_destination: None,
+    /// **Sync**, **consumes `self`**. Returns the modified builder.
+    pub fn tui(self, width: u16, height: u16) -> DriverSessionBuilder<WithTui, NoPanels> {
+        DriverSessionBuilder {
+            harness_builder: self.harness_builder,
+            mode: EventMode::WithTui { width, height },
+            retention: self.retention,
+            environment_source: self.environment_source,
+            event_destination: self.event_destination,
+            plugins: self.plugins,
+            panels: self.panels,
+            _marker: std::marker::PhantomData,
         }
     }
+}
 
-    /// Set the session mode (`HarnessOnly` by default; `WithTui`
-    /// requires a width/height).
-    ///
-    /// **Sync**, **consumes `self` (builder pattern)**. Returns the
-    /// modified builder.
-    pub fn mode(mut self, mode: EventMode) -> Self {
-        self.mode = mode;
-        self
-    }
-
+impl<M, P> DriverSessionBuilder<M, P> {
     /// Set the session's event retention policy. Defaults to
     /// [`RetentionPolicy::Bounded`] with a capacity of 256.
     ///
@@ -319,9 +337,9 @@ impl DriverSessionBuilder {
     /// destination. Defaults to [`EnvironmentSource::Disabled`].
     ///
     /// **Sync**, **consumes `self` (builder pattern)**. Returns the
-    /// modified builder. Environment configuration is opt-in — the
-    /// driver picks up no ambient state unless the caller wires one
-    /// in here.
+    /// modified builder. Environment configuration is opt-in —
+    /// the driver picks up no ambient state unless the caller wires
+    /// one in here.
     pub fn environment_source(mut self, source: EnvironmentSource) -> Self {
         self.environment_source = source;
         self
@@ -336,10 +354,56 @@ impl DriverSessionBuilder {
         self.event_destination = Some(dest);
         self
     }
+}
 
-    /// Attach a `Plugin` to the TUI runtime. A no-op in harness-only
-    /// mode — [`Self::try_build`] rejects plugins in
-    /// harness-only mode with [`ConfigError::IncompatibleConfig`].
+impl DriverSessionBuilder<WithTui, NoPanels> {
+    /// Attach the first `Plugin` to the TUI runtime. Transitions
+    /// the builder from `NoPanels` to [`WithPanels`].
+    ///
+    /// **Sync**, **consumes `self` (builder pattern)**. Returns the
+    /// modified builder.
+    pub fn with_plugin(
+        mut self,
+        p: Box<dyn frontend_tui::Plugin>,
+    ) -> DriverSessionBuilder<WithTui, WithPanels> {
+        self.plugins.push(p);
+        DriverSessionBuilder {
+            harness_builder: self.harness_builder,
+            mode: self.mode,
+            retention: self.retention,
+            environment_source: self.environment_source,
+            event_destination: self.event_destination,
+            plugins: self.plugins,
+            panels: self.panels,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    /// Open the first panel on the TUI runtime. Transitions the
+    /// builder from `NoPanels` to [`WithPanels`].
+    ///
+    /// **Sync**, **consumes `self` (builder pattern)**. Returns the
+    /// modified builder.
+    pub fn with_panel(
+        mut self,
+        p: Box<dyn frontend_tui::Panel>,
+    ) -> DriverSessionBuilder<WithTui, WithPanels> {
+        self.panels.push(p);
+        DriverSessionBuilder {
+            harness_builder: self.harness_builder,
+            mode: self.mode,
+            retention: self.retention,
+            environment_source: self.environment_source,
+            event_destination: self.event_destination,
+            plugins: self.plugins,
+            panels: self.panels,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl DriverSessionBuilder<WithTui, WithPanels> {
+    /// Attach another `Plugin` to the TUI runtime.
     ///
     /// **Sync**, **consumes `self` (builder pattern)**. Returns the
     /// modified builder.
@@ -348,9 +412,7 @@ impl DriverSessionBuilder {
         self
     }
 
-    /// Open a panel on the TUI runtime at build time. A no-op in
-    /// harness-only mode — [`Self::try_build`] rejects panels in
-    /// harness-only mode with [`ConfigError::IncompatibleConfig`].
+    /// Open another panel on the TUI runtime.
     ///
     /// **Sync**, **consumes `self` (builder pattern)**. Returns the
     /// modified builder.
@@ -358,22 +420,9 @@ impl DriverSessionBuilder {
         self.panels.push(p);
         self
     }
+}
 
-    /// Validate that `mode` and the panel/plugin set are compatible.
-    fn validate(&self) -> Result<(), ConfigError> {
-        if matches!(self.mode, EventMode::HarnessOnly) && !self.panels.is_empty() {
-            return Err(ConfigError::IncompatibleConfig {
-                message: "with_panel(...) requires mode(WithTui { width, height })".into(),
-            });
-        }
-        if matches!(self.mode, EventMode::HarnessOnly) && !self.plugins.is_empty() {
-            return Err(ConfigError::IncompatibleConfig {
-                message: "with_plugin(...) requires mode(WithTui { width, height })".into(),
-            });
-        }
-        Ok(())
-    }
-
+impl<M, P> DriverSessionBuilder<M, P> {
     fn resolve_event_destination(&self) -> Result<LogDestination, ConfigError> {
         if let Some(d) = &self.event_destination {
             return Ok(d.clone());
@@ -386,11 +435,11 @@ impl DriverSessionBuilder {
         Ok(LogDestination::Capture)
     }
 
-    /// Build the session. Panics on configuration error; prefer
-    /// [`Self::try_build`] for typed error handling. The signature
-    /// follows the [`harness_core::HarnessBuilder::build`] convention:
-    /// a panic-on-error shim over `try_build()` that points the caller
-    /// at the typed entry point on `Err`.
+    /// Build the session. Panics on harness-core or env-var failure;
+    /// prefer [`Self::try_build`] for typed error handling. The
+    /// signature follows the [`harness_core::HarnessBuilder::build`]
+    /// convention: a panic-on-error shim over `try_build()` that points
+    /// the caller at the typed entry point on `Err`.
     ///
     /// **Sync**, **consumes `self`**. Returns a [`BuiltSession`] on
     /// success; panics with the [`ConfigError`] on failure.
@@ -403,18 +452,20 @@ impl DriverSessionBuilder {
         }
     }
 
-    /// Build the session, surfacing any configuration error as a
-    /// typed [`ConfigError`]. Returns a [`BuiltSession`] sum type;
-    /// callers project onto a typed view via [`BuiltSession::into_harness`]
-    /// or [`BuiltSession::into_tui`].
+    /// Build the session, surfacing any harness-core or
+    /// environment-resolution failure as a typed [`ConfigError`].
+    /// Returns a [`BuiltSession`] sum type; callers project onto a
+    /// typed view via [`BuiltSession::into_harness`] or
+    /// [`BuiltSession::into_tui`].
+    ///
+    /// Mode/panel compatibility is enforced at compile time by the
+    /// builder's type parameters — the only `Err` paths that can
+    /// fire here are `HarnessBuilder::try_build` and env-var
+    /// resolution.
     ///
     /// **Sync**, **consumes `self`**. Returns `Result<BuiltSession,
-    /// ConfigError>` so the caller can handle
-    /// [`ConfigError::IncompatibleConfig`],
-    /// [`ConfigError::InvalidValue`], and
-    /// [`ConfigError::HarnessBuild`] without unwinding the process.
+    /// ConfigError>`.
     pub fn try_build(self) -> Result<BuiltSession, ConfigError> {
-        self.validate()?;
         let event_dest = self.resolve_event_destination()?;
 
         let sink_errors = SinkErrorSink::new();
@@ -426,25 +477,17 @@ impl DriverSessionBuilder {
         // observer that holds this `Arc`.
         let event_log = Arc::new(EventLog::new(event_dest.clone(), sink_errors.clone()));
 
-        // Build the harness. Two paths:
-        //
-        // 1. HarnessBuilder was supplied: install our internal observer into the builder so events
-        //    flow into the session's log destination; then call `try_build`.
-        // 2. Pre-built harness via `attach`: caller-owned harness; we do not mutate it. The
-        //    session's stream still subscribes to the broadcast but the session's log is a private
-        //    observer that nothing feeds.
-        let harness = if let Some(hb) = self.harness_builder {
-            let observer: Arc<dyn Observer> = Arc::new(EventLogObserver::new(event_log.clone()));
-            let built = hb
-                .observer(observer)
-                .try_build()
-                .map_err(|e| ConfigError::HarnessBuild(e.to_string()))?;
-            Arc::new(built)
-        } else {
-            self.harness.expect(
-                "DriverSessionBuilder requires either a HarnessBuilder or an attached Arc<Harness>",
-            )
-        };
+        // `DriverSession::builder` is the only constructor on this
+        // type; `attach` lives on `AttachedSessionBuilder` and never
+        // returns a `DriverSessionBuilder`. So `harness_builder` is
+        // always present here.
+        let observer: Arc<dyn Observer> = Arc::new(EventLogObserver::new(event_log.clone()));
+        let built = self
+            .harness_builder
+            .observer(observer)
+            .try_build()
+            .map_err(|e| ConfigError::HarnessBuild(e.to_string()))?;
+        let harness = Arc::new(built);
 
         // Subscribe BEFORE spawning the consumer task. This narrows
         // the window where the bus could dispatch events without a
@@ -2495,7 +2538,7 @@ impl DriverSession {
     /// lookup disabled. The builder can be configured with chained
     /// `mode(...)` / `with_event_destination(...)` calls before
     /// `try_build()`.
-    pub fn builder(harness_builder: HarnessBuilder) -> DriverSessionBuilder {
+    pub fn builder(harness_builder: HarnessBuilder) -> DriverSessionBuilder<HarnessOnly, NoPanels> {
         DriverSessionBuilder::new(harness_builder)
     }
 
@@ -2508,7 +2551,11 @@ impl DriverSession {
     ///
     /// **Sync**, **consumes `harness` (wrapped in `Arc`)**.
     pub fn from_harness(harness: Arc<Harness>) -> AttachedSessionBuilder {
-        DriverSessionBuilder::attach(harness)
+        AttachedSessionBuilder {
+            harness,
+            retention: RetentionPolicy::default(),
+            event_destination: None,
+        }
     }
 }
 

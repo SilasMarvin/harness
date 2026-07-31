@@ -38,7 +38,6 @@ use harness_driver::CancelOutcome;
 use harness_driver::DeliveryOutcome;
 use harness_driver::DriverSession;
 use harness_driver::EventCursor;
-use harness_driver::EventMode;
 use harness_driver::TuiSession;
 use harness_driver::WaitOutcome;
 
@@ -172,10 +171,7 @@ async fn send_on_finished_agent_yields_unknown_agent_without_address_send() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tui_mode_send_returns_accepted() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("ok")]);
-    let built = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 40, height: 5 })
-        .try_build()
-        .unwrap();
+    let built = DriverSession::builder(Harness::builder()).tui(40, 5).try_build().unwrap();
     let mut tui: TuiSession =
         built.into_tui().expect("WithTui session must project onto TuiSession");
     let harness_arc = tui.harness().clone();
@@ -283,10 +279,8 @@ async fn request_cancel_yields_requested_then_already_finished() {
 #[tokio::test(flavor = "multi_thread")]
 async fn built_session_send_and_request_cancel_share_typed_shape() {
     let provider = ScriptedProvider::new(vec![ScriptStep::text("ack")]);
-    let built: BuiltSession = DriverSession::builder(Harness::builder())
-        .mode(EventMode::WithTui { width: 40, height: 5 })
-        .try_build()
-        .unwrap();
+    let built: BuiltSession =
+        DriverSession::builder(Harness::builder()).tui(40, 5).try_build().unwrap();
     let harness_arc = built.harness().clone();
     let agent = Agent::new(provider, Arc::new(Interactive));
     let handle = harness_arc
