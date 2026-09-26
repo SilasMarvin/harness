@@ -471,9 +471,16 @@ fn http_request_complete(read: &[u8]) -> bool {
 /// agent id, so an id is registered at most once across all nodes. A signal for an agent on the
 /// same node is delivered directly; a signal for an agent on another node is serialized to JSON
 /// and deserialized on the receiving side, as a real transport would.
+///
+/// A [`partition`](Network::partition)ed node is cut off: delivery between it and any other node
+/// fails with [`Error::Unreachable`] until it is [`heal`](Network::heal)ed. Delivery within the
+/// node is unaffected.
 #[derive(Default)]
 pub struct Network {
     nodes: Mutex<Vec<Arc<LocalRouter>>>,
+    /// The address of each node's router, by node index, to find a node from its router.
+    routers: Mutex<Vec<usize>>,
+    partitioned: Mutex<HashSet<usize>>,
     owners: Mutex<HashMap<AgentId, usize>>,
     frames: Mutex<Vec<String>>,
 }
@@ -487,13 +494,42 @@ impl Network {
     pub fn node(self: &Arc<Self>) -> Arc<dyn Router> {
         let mut nodes = self.nodes.lock().unwrap();
         nodes.push(Arc::new(LocalRouter::new()));
-        Arc::new(NodeRouter { network: self.clone(), index: nodes.len() - 1 })
+        let router: Arc<dyn Router> =
+            Arc::new(NodeRouter { network: self.clone(), index: nodes.len() - 1 });
+        self.routers.lock().unwrap().push(router_address(&router));
+        router
+    }
+
+    /// Cut `node`, a router from [`node`](Self::node), off from every other node.
+    pub fn partition(&self, node: &Arc<dyn Router>) {
+        let index = self.index_of(node);
+        self.partitioned.lock().unwrap().insert(index);
+    }
+
+    /// Reconnect `node` after a [`partition`](Self::partition).
+    pub fn heal(&self, node: &Arc<dyn Router>) {
+        let index = self.index_of(node);
+        self.partitioned.lock().unwrap().remove(&index);
+    }
+
+    fn index_of(&self, node: &Arc<dyn Router>) -> usize {
+        let address = router_address(node);
+        self.routers
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|a| *a == address)
+            .expect("the router is a node of this network")
     }
 
     /// Every signal that crossed between nodes, as the JSON that crossed.
     pub fn frames(&self) -> Vec<String> {
         self.frames.lock().unwrap().clone()
     }
+}
+
+fn router_address(router: &Arc<dyn Router>) -> usize {
+    Arc::as_ptr(router) as *const () as usize
 }
 
 struct NodeRouter {
@@ -532,6 +568,13 @@ impl Router for NodeRouter {
         let owner = owner.ok_or(Error::UnknownAgent(to))?;
         if owner == self.index {
             return self.local(owner).deliver(to, signal).await;
+        }
+        let cut = {
+            let partitioned = self.network.partitioned.lock().unwrap();
+            partitioned.contains(&self.index) || partitioned.contains(&owner)
+        };
+        if cut {
+            return Err(Error::Unreachable(to));
         }
         let frame = serde_json::to_string(&signal)?;
         self.network.frames.lock().unwrap().push(frame.clone());

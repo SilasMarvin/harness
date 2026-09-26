@@ -56,34 +56,49 @@ A fourth piece became necessary: telling shutdown apart from cancel, durably and
    - The explicit flag is set before the token fires, so a watcher that wakes late still gets the right answer.
    - An agent stopped by shutdown finishes with `Error::ShutDown`, so the journal distinguishes the two.
    - `AgentFinished.cancel_cause` records the cause for every agent whose token was cancelled, whatever its policy returned, and is `None` otherwise.
+6. **Wrapping a policy.** `Agent::map_policy(f)` replaces an agent's policy with `f` applied to it, so spawn middleware can change how an agent runs.
+7. **Unreachable agents.** `Error::Unreachable(id)` is what a router returns when it cannot reach the process holding `id`. Unlike `UnknownAgent` and `Closed`, it does not mean the agent is gone.
 
 ## Reference protocol (`harness-tree`)
 
 - **One tree service per runtime.** Each runtime runs a `TreeNode`, a service agent with a stable id that is supplied by configuration. The protocol messages are serializable content blocks exchanged by request/reply between services. They never reach the inboxes of worker agents.
+- **Service failure.** A service whose journal write fails stops, as core fails an agent whose write fails. Later calls return the failure. It sends no reply to the request it was handling, so the requester retries; `Rejected` is only for requests that are unauthorized or malformed.
 - **Linking (parent side, runtime A).**
-  1. `tree.link_child(&cx)` pre-allocates a child id and records `ChildLinked { parent, child }` in A's service stream.
-  2. It returns a serializable `ChildLink { child, lineage, parent_service }`.
+  1. `tree.link_child(&cx, child_service)` pre-allocates a child id and records `ChildLinked { parent, child, child_service }` in A's service stream.
+  2. It returns a serializable `ChildLink { child, lineage, parent_service, child_service }`. The link names B's service so that a cancel issued before the spawn request arrives still has somewhere to go.
   3. The link is recorded before any request leaves A, so a crash cannot lose it.
 - **Spawning (child side, runtime B).**
   1. The user's code sends the link, together with its own payload, to B's service.
-  2. B reserves the child id and spawns with `child_of(link.lineage).under(scope)`, where `scope` belongs to B's service.
-  3. B records `ChildSpawned` and replies.
+  2. B records `ChildSpawned` before it spawns, and `ChildNotSpawned` if the spawn fails. On restart, a `ChildSpawned` whose child has no `AgentSpawned` is treated as never run.
+  3. B reserves the child id, spawns with `child_of(link.lineage).under(scope)`, where `scope` belongs to B's service, and replies.
   4. A link is single-use: the reserve and journal checks in core reject a second spawn on the same id.
-  5. A cancel that arrives before the spawn leaves a tombstone, and the spawn is then refused with `Cancelled`.
+  5. A cancel that arrives before the spawn leaves a tombstone for its sender. The spawn is then refused with `Cancelled` if the sender owns the link; a tombstone left by another service does not refuse it.
 - **Cancelling.**
   1. A watcher on A waits on the parent's token.
   2. If the parent's cancel cause is `ShutDown`, it does nothing: shutdown is not a cancel.
   3. Otherwise it records `CancelRequested { parent, children }` in A's service stream.
-  4. It then asks each child's service to cancel, and retries with backoff until the child's service acknowledges.
+  4. It then asks each child's service to cancel, and retries with backoff until the child's service acknowledges. A request with no answer in time fails with `Unreachable`.
   5. B only accepts cancels from the service that owns the link. It cancels the scope it holds, and the child's local subtree follows.
-  6. B forwards the cancel to that child's own remote children through B's watcher.
+  6. B forwards the cancel to that child's own remote children: through B's watcher if the child is running, and directly if it has finished or is not running since B restarted.
   7. A cancel that stays undelivered emits `CancelUndelivered`.
 - **Detaching.** When a child finishes, B tells A. A records `ChildDetached`, and the watcher stops tracking that child. The watcher exits once no linked children remain. A parent that finishes normally leaves its children running, which matches local semantics, and a later cancel of an ancestor still reaches them.
+  - If the finished child still has open links of its own, B says so. A records `ChildReturned` instead, wakes waiters with the outcome, and keeps the link, so a later cancel still reaches the child's descendants. B reports again when the last of those links closes, and A then records `ChildDetached`.
 - **Recovery.**
   - On restart, a service resumes its own agent and replays its stream.
   - Cancels that are pending but unacknowledged are sent again.
-  - Links whose parent resumes are watched again through the tree's spawn middleware.
+  - Links whose parent resumes are watched again through the tree's spawn middleware, `TreeLayer`. It is created before the runtime and installed with `layer_spawn`, then bound by `TreeNode::start`. Start fails if the layer is not installed, and resumes fail while it is unbound, so the re-arm cannot be forgotten.
+  - B resumes a child it spawned with `tree.resume_child(child, agent)`, under a scope it holds. The resume is refused if the link's owner cancelled the child while B was down, and if the child finished rather than being stopped by a shutdown or crash.
+  - `TreeNode::start` recovers before it binds the layer, so no parent resumes while recovery decides which parents to cancel. A failed start leaves the layer unbound.
   - A parent whose `AgentFinished` says cancelled (not shut down) triggers fan-out to its linked children that are still live.
+
+## Limitations
+
+- After A restarts, a later cancel of a normally finished parent's ancestors does not reach that parent's children: no run of the parent is left to watch.
+- A cancel that the child's service rejects is reported with `CancelUndelivered` and is not retried.
+- Each service keeps its links, outcomes and tombstones in memory and never prunes them.
+- A service handles requests one at a time, so a slow factory or spawn delays cancels to it.
+- A cancel for a child a service does not host is accepted from any sender and leaves a tombstone for that sender, so other services can grow a service's tombstones without bound.
+- `Delivery::from` and a link's contents (`lineage`, `parent_service`) are only as authentic as the router. B's owner checks and any depth budget applied to a remote child trust the transport.
 
 ## Guarantees after this change
 

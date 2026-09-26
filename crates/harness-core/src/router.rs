@@ -24,7 +24,9 @@ pub trait Router: Send + Sync {
     fn unregister(&self, id: AgentId);
 
     /// Fails with [`Error::UnknownAgent`] when `to` has no route and [`Error::Closed`] when its
-    /// inbox no longer accepts signals.
+    /// inbox no longer accepts signals. A router that has a route but cannot reach the process
+    /// holding `to` fails with [`Error::Unreachable`]: unlike the other two, it does not mean the
+    /// agent is gone.
     async fn deliver(&self, to: AgentId, signal: Signal) -> Result<()>;
 }
 

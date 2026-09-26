@@ -18,6 +18,7 @@ harness-middleware  = { path = "crates/harness-middleware" }
 harness-policies    = { path = "crates/harness-policies" }
 harness-journal-jsonl = { path = "crates/harness-journal-jsonl" }
 harness-tools       = { path = "crates/harness-tools" }
+harness-tree        = { path = "crates/harness-tree" }
 
 tokio         = "1.52"
 tokio-util    = { version = "0.7", features = ["rt"] }

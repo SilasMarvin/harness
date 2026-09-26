@@ -51,7 +51,9 @@ impl CancelScope {
         }
     }
 
-    /// The scope's token. Cancelling it directly records no cause.
+    /// The scope's token. Cancelling it directly records no cause: agents under the scope then
+    /// count as cancelled only if the runtime is not shutting down when their cause is first
+    /// read, and as shut down otherwise. Use [`cancel`](Self::cancel) instead.
     pub fn token(&self) -> CancellationToken {
         self.token.clone()
     }

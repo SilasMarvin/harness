@@ -1,0 +1,141 @@
+//! A tree service's in-memory state, rebuilt on restart by replaying its durable events.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+
+use harness_core::AgentId;
+use harness_core::CancelScope;
+use harness_core::Record;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use crate::events::CancelAcked;
+use crate::events::CancelRequested;
+use crate::events::ChildCancelled;
+use crate::events::ChildDetached;
+use crate::events::ChildLinked;
+use crate::events::ChildNotSpawned;
+use crate::events::ChildReturned;
+use crate::events::ChildSpawned;
+use crate::events::FinishReported;
+use crate::protocol::ChildOutcome;
+
+#[derive(Default)]
+pub(crate) struct State {
+    /// Children this service linked, as the parent's side.
+    pub(crate) links: HashMap<AgentId, Link>,
+    /// The running watcher of each parent with open links, stopped by cancelling its token.
+    pub(crate) watchers: HashMap<AgentId, CancellationToken>,
+    /// Callers waiting for a linked child to detach.
+    pub(crate) waiters: HashMap<AgentId, Vec<oneshot::Sender<ChildOutcome>>>,
+    /// Children this service spawned, as the child's side.
+    pub(crate) hosted: HashMap<AgentId, Hosted>,
+    /// Accepted cancels, as (child, service that sent the cancel).
+    pub(crate) cancelled: HashSet<(AgentId, AgentId)>,
+}
+
+pub(crate) struct Link {
+    pub(crate) parent: AgentId,
+    pub(crate) child_service: AgentId,
+    pub(crate) cancel: CancelProgress,
+    /// Set when detaching begins, so the link is closed at most once.
+    pub(crate) detached: bool,
+    /// How the child ended, once that is recorded. A child that returned with open descendants
+    /// has an outcome but is not detached.
+    pub(crate) outcome: Option<ChildOutcome>,
+}
+
+impl Link {
+    /// Still linked and not yet asked to cancel: what a parent's cancel fans out to.
+    pub(crate) fn watched(&self) -> bool {
+        !self.detached && self.cancel == CancelProgress::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelProgress {
+    None,
+    Requested,
+    Acked,
+}
+
+pub(crate) struct Hosted {
+    pub(crate) parent_service: AgentId,
+    /// The scope the child runs under while it runs in this runtime.
+    pub(crate) scope: Option<CancelScope>,
+    /// How the child ended, once it has finished in this runtime.
+    pub(crate) outcome: Option<ChildOutcome>,
+    /// What the parent's service last acknowledged: `Some(true)` that the child finished with
+    /// open descendants, `Some(false)` that its link can close.
+    pub(crate) reported: Option<bool>,
+    /// A task is reporting the child's finish.
+    pub(crate) reporting: bool,
+}
+
+impl Hosted {
+    pub(crate) fn new(parent_service: AgentId) -> Self {
+        Self { parent_service, scope: None, outcome: None, reported: None, reporting: false }
+    }
+}
+
+impl State {
+    /// The state recorded by the service's own journal records.
+    pub(crate) fn replay(records: &[Record]) -> Self {
+        let mut state = Self::default();
+        for record in records {
+            let event = record.event.as_any();
+            if let Some(e) = event.downcast_ref::<ChildLinked>() {
+                state.links.insert(
+                    e.child,
+                    Link {
+                        parent: e.parent,
+                        child_service: e.child_service,
+                        cancel: CancelProgress::None,
+                        detached: false,
+                        outcome: None,
+                    },
+                );
+            } else if let Some(e) = event.downcast_ref::<CancelRequested>() {
+                for child in &e.children {
+                    if let Some(link) = state.links.get_mut(child) {
+                        link.cancel = CancelProgress::Requested;
+                    }
+                }
+            } else if let Some(e) = event.downcast_ref::<CancelAcked>() {
+                if let Some(link) = state.links.get_mut(&e.child) {
+                    link.cancel = CancelProgress::Acked;
+                }
+            } else if let Some(e) = event.downcast_ref::<ChildReturned>() {
+                if let Some(link) = state.links.get_mut(&e.child) {
+                    link.outcome = Some(e.outcome.clone());
+                }
+            } else if let Some(e) = event.downcast_ref::<ChildDetached>() {
+                if let Some(link) = state.links.get_mut(&e.child) {
+                    link.detached = true;
+                    link.outcome = Some(e.outcome.clone());
+                }
+            } else if let Some(e) = event.downcast_ref::<ChildSpawned>() {
+                state.hosted.insert(e.child, Hosted::new(e.parent_service));
+            } else if let Some(e) = event.downcast_ref::<ChildNotSpawned>() {
+                state.hosted.remove(&e.child);
+            } else if let Some(e) = event.downcast_ref::<ChildCancelled>() {
+                state.cancelled.insert((e.child, e.by));
+            } else if let Some(e) = event.downcast_ref::<FinishReported>() {
+                if let Some(hosted) = state.hosted.get_mut(&e.child) {
+                    hosted.reported = Some(e.descendants_open);
+                }
+            }
+        }
+        state
+    }
+
+    /// Whether the link's owner cancelled the hosted `child`.
+    pub(crate) fn cancelled_by_owner(&self, child: AgentId) -> bool {
+        self.hosted.get(&child).is_some_and(|h| self.cancelled.contains(&(child, h.parent_service)))
+    }
+
+    /// Whether `parent` has a link that is neither detached nor asked to cancel.
+    pub(crate) fn has_watched(&self, parent: AgentId) -> bool {
+        self.links.values().any(|l| l.parent == parent && l.watched())
+    }
+}

@@ -438,6 +438,13 @@ impl Agent {
         self.params = params;
         self
     }
+
+    /// Replace the agent's policy with `f` applied to it, for example to wrap it. Lets spawn
+    /// middleware change how an agent runs through [`SpawnReq::agent`](crate::SpawnReq::agent).
+    pub fn map_policy(mut self, f: impl FnOnce(Arc<dyn Policy>) -> Arc<dyn Policy>) -> Self {
+        self.policy = f(self.policy);
+        self
+    }
 }
 
 /// A spawned agent.

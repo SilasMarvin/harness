@@ -297,7 +297,8 @@ impl Address {
     /// [`Cx::send`](crate::Cx::send) or [`Harness::send`](crate::Harness::send) to send content.
     ///
     /// Both [`Error::Closed`] and [`Error::UnknownAgent`] mean the agent is gone (or, for an
-    /// unspawned [`Mailbox`], was never going to run).
+    /// unspawned [`Mailbox`], was never going to run). [`Error::Unreachable`] means it
+    /// could not be reached and may still be running.
     pub async fn send(&self, signal: Signal) -> Result<()> {
         self.router.deliver(self.id, signal).await
     }

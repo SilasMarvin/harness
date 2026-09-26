@@ -79,8 +79,8 @@ impl Spawner for Harness {
             }
             if lineage.is_some() && under.is_none() {
                 return Err(Error::InvalidSpawn(
-                    "child_of requires under: a child must have a cancel token its parent's side \
-                     controls"
+                    "child_of requires under: choose the scope that cancels the child explicitly, \
+                     even one nothing else holds"
                         .into(),
                 ));
             }
@@ -379,10 +379,10 @@ impl SpawnBuilder<'_, Harness> {
     /// [`Cx::child_lineage`](crate::Cx::child_lineage) handed over from another runtime. Its
     /// depth follows from `lineage`, and spawn middleware sees it in [`SpawnReq::lineage`].
     ///
-    /// Requires [`under`](Self::under): a child that nothing on its parent's side can cancel must
-    /// be spawned as a root instead. Combined with [`resume_from`](Self::resume_from) it fails,
-    /// because a resumed agent keeps the lineage in its journal. Both fail with
-    /// [`Error::InvalidSpawn`].
+    /// Requires [`under`](Self::under), so where the child's cancellation comes from is always an
+    /// explicit choice: a scope that nobody else holds is allowed, but must be written out.
+    /// Combined with [`resume_from`](Self::resume_from) it fails, because a resumed agent keeps
+    /// the lineage in its journal. Both fail with [`Error::InvalidSpawn`].
     pub fn child_of(mut self, lineage: Lineage) -> Self {
         self.lineage = Some(lineage);
         self

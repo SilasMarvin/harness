@@ -106,7 +106,9 @@ impl Cx {
     }
 
     /// This agent's cancellation token. It is cancelled with the agent and its ancestors.
-    /// Cancelling it directly records no cause; use [`cancel`](Self::cancel) instead.
+    /// Cancelling it directly records no cause: the agent then counts as cancelled only if the
+    /// runtime is not shutting down when the cause is first read, and as shut down otherwise. Use
+    /// [`cancel`](Self::cancel) instead.
     pub fn cancel_token(&self) -> CancellationToken {
         self.inner.scope.token()
     }
