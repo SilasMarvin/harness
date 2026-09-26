@@ -5,8 +5,10 @@
 //! - [`MemoryJournal`]: an in-memory journal that can be told to fail.
 //! - [`check_tool_pairing`]: checks that a history is valid provider input with respect to tools.
 //! - [`drain_bus`]: collects broadcast events until a number of agents have finished.
+//! - [`Network`]: routers for simulated processes, serializing every signal that crosses them.
 //! - [`serve_once`]: a one-request HTTP server that captures the request, for exercising providers.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -22,9 +24,11 @@ use harness_core::Block;
 use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Delta;
+use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Journal;
+use harness_core::LocalRouter;
 use harness_core::Message;
 use harness_core::Provider;
 use harness_core::ProviderError;
@@ -32,6 +36,8 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Record;
 use harness_core::Request;
+use harness_core::Router;
+use harness_core::Signal;
 use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::Tool;
@@ -456,6 +462,82 @@ fn http_request_complete(read: &[u8]) -> bool {
         .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok())
         .unwrap_or(0usize);
     read.len() >= header_end + 4 + content_length
+}
+
+/// Simulated processes for exercising distribution in one test binary.
+///
+/// Each [`node`](Network::node) is a [`Router`] for one simulated process: install one per
+/// [`Harness`](harness_core::Harness). The network keeps a directory of which node holds each
+/// agent id, so an id is registered at most once across all nodes. A signal for an agent on the
+/// same node is delivered directly; a signal for an agent on another node is serialized to JSON
+/// and deserialized on the receiving side, as a real transport would.
+#[derive(Default)]
+pub struct Network {
+    nodes: Mutex<Vec<Arc<LocalRouter>>>,
+    owners: Mutex<HashMap<AgentId, usize>>,
+    frames: Mutex<Vec<String>>,
+}
+
+impl Network {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// A router for a new simulated process on this network.
+    pub fn node(self: &Arc<Self>) -> Arc<dyn Router> {
+        let mut nodes = self.nodes.lock().unwrap();
+        nodes.push(Arc::new(LocalRouter::new()));
+        Arc::new(NodeRouter { network: self.clone(), index: nodes.len() - 1 })
+    }
+
+    /// Every signal that crossed between nodes, as the JSON that crossed.
+    pub fn frames(&self) -> Vec<String> {
+        self.frames.lock().unwrap().clone()
+    }
+}
+
+struct NodeRouter {
+    network: Arc<Network>,
+    index: usize,
+}
+
+impl NodeRouter {
+    fn local(&self, index: usize) -> Arc<LocalRouter> {
+        self.network.nodes.lock().unwrap()[index].clone()
+    }
+}
+
+#[async_trait]
+impl Router for NodeRouter {
+    fn register(&self, id: AgentId, endpoint: Endpoint) -> Result<(), Error> {
+        let mut owners = self.network.owners.lock().unwrap();
+        if owners.contains_key(&id) {
+            return Err(Error::DuplicateAgent(id));
+        }
+        self.local(self.index).register(id, endpoint)?;
+        owners.insert(id, self.index);
+        Ok(())
+    }
+
+    fn unregister(&self, id: AgentId) {
+        let mut owners = self.network.owners.lock().unwrap();
+        if owners.get(&id) == Some(&self.index) {
+            owners.remove(&id);
+            self.local(self.index).unregister(id);
+        }
+    }
+
+    async fn deliver(&self, to: AgentId, signal: Signal) -> Result<(), Error> {
+        let owner = self.network.owners.lock().unwrap().get(&to).copied();
+        let owner = owner.ok_or(Error::UnknownAgent(to))?;
+        if owner == self.index {
+            return self.local(owner).deliver(to, signal).await;
+        }
+        let frame = serde_json::to_string(&signal)?;
+        self.network.frames.lock().unwrap().push(frame.clone());
+        let signal: Signal = serde_json::from_str(&frame)?;
+        self.local(owner).deliver(to, signal).await
+    }
 }
 
 #[cfg(test)]
