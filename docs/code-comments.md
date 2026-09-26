@@ -12,6 +12,6 @@ A good comment:
 A bad comment:
 - references plans or non-existent invariants
 - reiterates what the code does verbatim
-- acrues debt by explicitly listing things that change like callsites, etc...
+- accrues debt by explicitly listing things that change like callsites, etc...
 
-A litimus test: "If I have never seen this codebase and this comment is the first thing I read, is it easy to skim and does it make sense?"
+A litmus test: "If I have never seen this codebase and this comment is the first thing I read, is it easy to skim and does it make sense?"

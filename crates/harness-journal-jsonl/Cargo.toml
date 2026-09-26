@@ -1,0 +1,21 @@
+[package]
+name = "harness-journal-jsonl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Durable JSONL journal for harness-core."
+
+[dependencies]
+harness-core  = { workspace = true }
+tokio        = { workspace = true, features = ["fs", "io-util", "rt", "sync"] }
+futures      = { workspace = true }
+async-stream = { workspace = true }
+async-trait  = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+
+[dev-dependencies]
+tokio   = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "time"] }
+tempfile = { workspace = true }

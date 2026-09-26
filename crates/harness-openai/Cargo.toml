@@ -1,0 +1,24 @@
+[package]
+name = "harness-openai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "OpenAI Chat Completions provider for harness-core."
+
+[dependencies]
+harness-core         = { workspace = true }
+futures              = { workspace = true }
+async-stream         = { workspace = true }
+serde                = { workspace = true, features = ["derive"] }
+serde_json           = { workspace = true }
+reqwest              = { workspace = true }
+eventsource-stream   = { workspace = true }
+thiserror            = { workspace = true }
+
+[dev-dependencies]
+harness-testing      = { workspace = true }
+typetag              = { workspace = true }
+serde_json           = { workspace = true, features = ["preserve_order"] }
+tokio                = { workspace = true, features = ["macros", "rt"] }

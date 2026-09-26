@@ -1,0 +1,100 @@
+//! `ModelCall` middleware that answers repeated requests from memory.
+
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use harness_core::Middleware;
+use harness_core::ModelCall;
+use harness_core::ModelCallReq;
+use harness_core::ModelParams;
+use harness_core::Next;
+use harness_core::Outcome;
+use harness_core::Request;
+use harness_core::Result;
+use harness_core::ToolChoice;
+use parking_lot::RwLock;
+use serde_json::Map;
+use serde_json::Value;
+use serde_json::json;
+
+/// Caches each successful model outcome under its request and replays it for any later identical
+/// request, without calling the model.
+///
+/// Two requests are identical when their canonical JSON is: every message serialized through
+/// serde, every tool's name, description, and schema, and every [`ModelParams`] field, with object
+/// keys sorted. The JSON string itself is the key, so distinct requests never share an entry. The
+/// provider is not part of the key; share one `Cache` only among agents whose providers answer
+/// the same request the same way. Entries are never evicted.
+///
+/// A hit replays the earlier outcome verbatim: the same message, stop reason, usage, and tool-use
+/// ids. A request that fails to serialize fails with [`Error::Serde`](harness_core::Error::Serde).
+#[derive(Default)]
+pub struct Cache {
+    entries: RwLock<HashMap<String, Outcome>>,
+}
+
+impl Cache {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn key(req: &Request) -> Result<String> {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| json!({"name": t.name, "description": t.description, "schema": t.schema}))
+            .collect();
+        let key = json!({
+            "messages": serde_json::to_value(&req.messages)?,
+            "tools": tools,
+            "params": params(&req.params),
+        });
+        Ok(canonical(key).to_string())
+    }
+}
+
+fn params(p: &ModelParams) -> Value {
+    let tool_choice = p.tool_choice.as_ref().map(|c| match c {
+        ToolChoice::Auto => json!("auto"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::None => json!("none"),
+        ToolChoice::Named(name) => json!({"named": name}),
+    });
+    json!({
+        "model": p.model,
+        "temperature": p.temperature,
+        "max_tokens": p.max_tokens,
+        "stop": p.stop,
+        "tool_choice": tool_choice,
+        "extra": p.extra,
+    })
+}
+
+/// `value` with every object's keys in sorted order, whatever order `serde_json::Map` keeps.
+fn canonical(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(
+                entries.into_iter().map(|(k, v)| (k, canonical(v))).collect::<Map<_, _>>(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonical).collect()),
+        other => other,
+    }
+}
+
+#[async_trait]
+impl Middleware<ModelCall> for Cache {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        let key = Self::key(&req.request)?;
+        if let Some(hit) = self.entries.read().get(&key) {
+            return Ok(hit.clone());
+        }
+        let out = next.run(req).await?;
+        self.entries.write().insert(key, out.clone());
+        Ok(out)
+    }
+}

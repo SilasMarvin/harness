@@ -1,0 +1,160 @@
+//! SSE chunk → `ProviderEvent` assembly for OpenAI Chat Completions.
+//!
+//! Tracks in-flight tool calls by their `index` (the delta stream doesn't
+//! guarantee `id` is present on every chunk — it arrives with the first one).
+
+use std::collections::HashMap;
+
+use futures::stream::Stream;
+use futures::stream::StreamExt;
+use harness_core::Content;
+use harness_core::Delta;
+use harness_core::ProviderError;
+use harness_core::ProviderEvent;
+use harness_core::StopReason;
+use harness_core::Text;
+use harness_core::ToolUse;
+use serde_json::Value;
+
+use crate::wire::StreamChunk;
+use crate::wire::Usage;
+
+/// `events` carries SSE errors already classified, e.g. by [`crate::sse_error`].
+pub(crate) fn assemble<S>(events: S) -> impl Stream<Item = ProviderEvent>
+where
+    S: Stream<Item = Result<eventsource_stream::Event, ProviderError>>,
+{
+    async_stream::stream! {
+        let mut text = String::new();
+        let mut refusal = String::new();
+        let mut tool_calls: HashMap<usize, (Option<String>, String, String)> = HashMap::new();
+        // OpenAI preserves tool_call order by `index`; we record insertion order
+        // so the final `Done.content` matches what the model emitted.
+        let mut tool_order: Vec<usize> = Vec::new();
+        let mut finish_reason: Option<String> = None;
+        let mut usage = Usage::default();
+
+        let mut stream = Box::pin(events);
+        while let Some(item) = stream.next().await {
+            let event = match item {
+                Ok(ev) => ev,
+                Err(e) => {
+                    yield ProviderEvent::Error(e);
+                    return;
+                }
+            };
+            if event.data.trim() == "[DONE]" {
+                break;
+            }
+            let chunk: StreamChunk = match serde_json::from_str(&event.data) {
+                Ok(c) => c,
+                Err(e) => {
+                    yield ProviderEvent::Error(ProviderError::stream(format!("chunk json: {e}")));
+                    return;
+                }
+            };
+            if let Some(error) = chunk.error {
+                yield ProviderEvent::Error(ProviderError::stream(format!("in-stream error: {error}")));
+                return;
+            }
+            if let Some(u) = chunk.usage {
+                usage = u;
+            }
+            for choice in chunk.choices {
+                if let Some(r) = choice.finish_reason {
+                    finish_reason = Some(r);
+                }
+                let delta = choice.delta;
+                if let Some(content) = delta.content {
+                    text.push_str(&content);
+                    yield ProviderEvent::Delta(Delta::Text(content));
+                }
+                if let Some(r) = delta.refusal {
+                    refusal.push_str(&r);
+                    yield ProviderEvent::Delta(Delta::Text(r));
+                }
+                for tc in delta.tool_calls {
+                    let entry = tool_calls.entry(tc.index).or_insert_with(|| {
+                        tool_order.push(tc.index);
+                        (None, String::new(), String::new())
+                    });
+                    if let Some(id) = tc.id.filter(|id| !id.is_empty()) {
+                        entry.0 = Some(id);
+                    }
+                    if let Some(name) = tc.function.name {
+                        entry.1.push_str(&name);
+                    }
+                    if let Some(args) = tc.function.arguments {
+                        entry.2.push_str(&args);
+                    }
+                }
+            }
+        }
+
+        let mut content: Content = Vec::new();
+        if !text.is_empty() {
+            content.push(Box::new(Text { text }));
+        }
+        let refused = !refusal.is_empty();
+        if refused {
+            content.push(Box::new(Text { text: refusal }));
+        }
+        let stop = match finish_reason {
+            Some(_) if refused => StopReason::Refusal,
+            Some(reason) => stop_reason_of(reason),
+            None => {
+                yield ProviderEvent::Error(ProviderError::stream("stream ended without a finish_reason"));
+                return;
+            }
+        };
+        for idx in tool_order {
+            if let Some((id, name, args)) = tool_calls.remove(&idx) {
+                let Some(id) = id else {
+                    yield ProviderEvent::Error(ProviderError::stream(format!(
+                        "tool call {idx} ({name}) has no id"
+                    )));
+                    return;
+                };
+                content.push(Box::new(ToolUse { id, name, input: tool_input(args) }));
+            }
+        }
+        yield ProviderEvent::Done {
+            content,
+            stop,
+            usage: usage_of(usage),
+        };
+    }
+}
+
+/// Empty arguments mean no arguments. Arguments that are not a JSON object are kept as the raw
+/// string, for the tool call to reject.
+fn tool_input(args: String) -> Value {
+    if args.trim().is_empty() {
+        return Value::Object(Default::default());
+    }
+    match serde_json::from_str::<Value>(&args) {
+        Ok(object @ Value::Object(_)) => object,
+        _ => Value::String(args),
+    }
+}
+
+fn stop_reason_of(s: String) -> StopReason {
+    match s.as_str() {
+        "stop" => StopReason::EndTurn,
+        "tool_calls" => StopReason::ToolUse,
+        "length" => StopReason::MaxTokens,
+        "content_filter" => StopReason::Refusal,
+        _ => StopReason::Other(s),
+    }
+}
+
+/// OpenAI counts cached tokens inside `prompt_tokens`; harness `input_tokens` excludes them.
+fn usage_of(usage: Usage) -> harness_core::Usage {
+    let cached = usage.prompt_tokens_details.map_or(0, |d| d.cached_tokens);
+    harness_core::Usage {
+        input_tokens: usage.prompt_tokens.saturating_sub(cached),
+        output_tokens: usage.completion_tokens,
+        cache_read_input_tokens: cached,
+        cache_creation_input_tokens: 0,
+    }
+}

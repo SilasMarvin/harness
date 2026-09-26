@@ -1,22 +1,22 @@
-//! Acceptance tests for the Chat turn lifecycle (spec §12.1).
+//! Single-turn lifecycle: final content and the emitted event sequence.
 
 mod common;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::ScriptStep;
-use common::ScriptedProvider;
+use common::ToolLoop;
 use harness_core::Agent;
-use harness_core::Chat;
 use harness_core::Harness;
+use harness_testing::ScriptedProvider;
+use harness_testing::Step;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn single_turn_no_tools() {
-    let provider = ScriptedProvider::new(vec![ScriptStep::deltas("hello world")]);
+    let provider = ScriptedProvider::new(vec![Step::text("hello world").streamed()]);
 
     let harness = Harness::builder().build();
-    let agent = Agent::new(provider, Arc::new(Chat));
+    let agent = Agent::new(provider, Arc::new(ToolLoop));
     let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
 
@@ -31,15 +31,15 @@ async fn single_turn_no_tools() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_emits_expected_event_sequence() {
-    let provider = ScriptedProvider::new(vec![ScriptStep::deltas("ok")]);
+    let provider = ScriptedProvider::new(vec![Step::text("ok").streamed()]);
 
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
 
-    let agent = Agent::new(provider, Arc::new(Chat));
+    let agent = Agent::new(provider, Arc::new(ToolLoop));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
-    let events = common::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
     let kinds: Vec<&str> = events.iter().map(|e| common::event_kind(&**e)).collect();
     let _ = handle.join().await.unwrap();
 

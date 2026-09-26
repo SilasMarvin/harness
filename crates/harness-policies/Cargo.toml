@@ -1,0 +1,17 @@
+[package]
+name = "harness-policies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Reference policies (Chat, Service, Collaborative) for harness-core."
+
+[dependencies]
+harness-core  = { workspace = true }
+async-trait   = { workspace = true }
+
+[dev-dependencies]
+harness-testing = { workspace = true }
+tokio         = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+serde_json    = { workspace = true }

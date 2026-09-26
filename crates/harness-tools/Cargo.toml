@@ -1,0 +1,28 @@
+[package]
+name = "harness-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Reference tool implementations (read_file, edit_file, bash, task) for the harness runtime."
+
+[dependencies]
+harness-core  = { workspace = true }
+tokio         = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util    = { workspace = true }
+async-trait   = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+thiserror     = { workspace = true }
+uuid          = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc          = { workspace = true }
+
+[dev-dependencies]
+tokio         = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "test-util", "time"] }
+tempfile      = { workspace = true }
+harness-testing = { workspace = true }
+harness-middleware = { workspace = true }
+harness-policies = { workspace = true }

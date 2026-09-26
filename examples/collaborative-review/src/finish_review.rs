@@ -7,10 +7,10 @@ use harness_core::Role;
 use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolUse;
+use harness_tools::ToolError;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use tools::ToolError;
 
 pub struct FinishReviewTool;
 
@@ -20,9 +20,12 @@ impl Tool for FinishReviewTool {
         "finish_review"
     }
 
+    fn description(&self) -> &str {
+        "End your turn and return your final review summary."
+    }
+
     fn schema(&self) -> Value {
         json!({
-            "description": "End your turn and return your final review summary.",
             "type": "object",
             "properties": {
                 "summary": {
@@ -56,7 +59,7 @@ struct FinishArgs {
 /// that called `finish_review`. Returns None if the agent never
 /// called the tool (or called it with an empty `summary`).
 pub fn extract_summary(last_assistant: &Message) -> Option<String> {
-    if last_assistant.role != Role::ASSISTANT {
+    if last_assistant.role != Role::Assistant {
         return None;
     }
     for block in &last_assistant.content {

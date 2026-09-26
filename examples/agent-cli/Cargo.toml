@@ -1,10 +1,9 @@
-[workspace]
-
 [package]
 name = "agent-cli"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Minimal working agent CLI: takes one prompt, runs an agent equipped with read_file, edit_file, bash, and task tools, prints the final assistant text."
 
@@ -13,9 +12,10 @@ name = "agent-cli"
 path = "src/main.rs"
 
 [dependencies]
-harness-core       = { path = "../../crates/harness-core" }
-provider-anthropic = { path = "../../crates/provider-anthropic" }
-tools              = { path = "../../crates/tools" }
-tokio              = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
-async-trait        = "0.1"
-anyhow             = "1"
+harness-core       = { workspace = true }
+harness-policies   = { workspace = true }
+harness-anthropic  = { workspace = true }
+harness-tools      = { workspace = true }
+tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+async-trait        = { workspace = true }
+anyhow             = { workspace = true }

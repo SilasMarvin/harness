@@ -19,7 +19,7 @@ Config lives in [`mise/config.toml`](./mise/config.toml); per-crate task overrid
 
 ## Docs to read first
 
-- [`docs/development-principles.md`](./docs/development-principles.md) — default decision framework. Optimize for the ideal future state, not existing patterns.
+- [`docs/spec.md`](./docs/spec.md) — what this project is: layering, extension points, guarantees, non-goals, and how to decide where a change belongs.
 - [`docs/code-comments.md`](./docs/code-comments.md) — comments only exist to make code easier to understand. No TODOs, no restating the code, no referring to plans or callsites.
 
 Read these before making non-trivial changes. They override ad-hoc judgement.

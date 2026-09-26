@@ -1,16 +1,20 @@
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::StreamExt;
 use tokio::sync::watch;
+use tokio::task::JoinError;
 use tokio::task::JoinSet;
 
 use crate::config::RuntimeConfig;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
+use crate::content::Text;
 use crate::content::ToolResult;
+use crate::content::ToolUse;
 use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
@@ -21,82 +25,84 @@ use crate::event::TurnCompleted;
 use crate::event::TurnStarted;
 use crate::mailbox::Inbox;
 use crate::mailbox::Signal;
-use crate::middleware::InLoopMiddleware;
 use crate::middleware::ModelCall;
+use crate::middleware::ModelCallReq;
+use crate::middleware::Next;
 use crate::middleware::Outcome;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolInvoke;
-use crate::middleware::ToolUseRef;
 use crate::provider::Delta;
+use crate::provider::ModelParams;
 use crate::provider::Provider;
+use crate::provider::ProviderError;
 use crate::provider::ProviderEvent;
 use crate::provider::Request;
 use crate::provider::StopReason;
 use crate::tool::ToolSet;
 
+/// An agent's running state, owned by its [`Policy`](crate::Policy): its history, model and tool
+/// chains, and inbox.
+///
+/// The history is always valid provider input: [`call`](Self::call) refuses to run while tool
+/// uses are unanswered, and [`push`](Self::push) refuses anything but a tool message then.
 pub struct Session {
     pub(crate) cx: Cx,
+    pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) params: ModelParams,
     pub(crate) tools: Arc<ToolSet>,
-    pub(crate) agent_model_mw: Arc<[Arc<dyn InLoopMiddleware<ModelCall>>]>,
-    pub(crate) agent_tool_mw: Arc<[Arc<dyn InLoopMiddleware<ToolCall>>]>,
+    pub(crate) model_chain: Next<ModelCall>,
+    pub(crate) tool_chain: Next<ToolCall>,
     pub(crate) history: Vec<Arc<Message>>,
-    pub(crate) inbox: Option<Inbox>,
+    pub(crate) inbox: Inbox,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
     pub(crate) config: Arc<RuntimeConfig>,
 }
 
+/// A copy of an agent's history, published by its session after every append.
 #[derive(Clone, Debug)]
 pub struct HistorySnapshot {
+    /// The history.
     pub messages: Vec<Arc<Message>>,
+    /// The agent's turn counter.
     pub turn: u32,
 }
 
 impl Session {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        cx: Cx,
-        _provider: Arc<dyn Provider>,
-        tools: Arc<ToolSet>,
-        agent_model_mw: Arc<[Arc<dyn InLoopMiddleware<ModelCall>>]>,
-        agent_tool_mw: Arc<[Arc<dyn InLoopMiddleware<ToolCall>>]>,
-        history: Vec<Arc<Message>>,
-        inbox: Inbox,
-        snapshot_tx: watch::Sender<HistorySnapshot>,
-        config: Arc<RuntimeConfig>,
-    ) -> Self {
-        // The provider is intentionally not stored on the session. It is
-        // looked up via `cx.get::<Arc<dyn Provider>>()` in the model-call
-        // terminal so the same provider instance is reachable from any
-        // middleware without a back-pointer.
-        Self {
-            cx,
-            tools,
-            agent_model_mw,
-            agent_tool_mw,
-            history,
-            inbox: Some(inbox),
-            snapshot_tx,
-            config,
-        }
-    }
-
+    /// This agent's context.
     pub fn cx(&self) -> &Cx {
         &self.cx
     }
 
+    /// The agent's history.
     pub fn history(&self) -> &[Arc<Message>] {
         &self.history
     }
 
+    /// The latest assistant message.
     pub fn last_assistant(&self) -> Option<Arc<Message>> {
-        self.history.iter().rev().find(|m| m.role == Role::ASSISTANT).cloned()
+        self.history.iter().rev().find(|m| m.role == Role::Assistant).cloned()
     }
 
-    pub fn push(&mut self, message: Message) {
-        let arc = Arc::new(message);
-        self.cx.emit(MessageAppended { agent: self.cx.agent_id(), message: arc.clone() });
-        self.history.push(arc);
+    /// Append `message` to the history. With a journal installed, returns once the message is
+    /// journaled; a failed write is an [`Error::Journal`] and leaves the history unchanged.
+    ///
+    /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses and
+    /// `message` is not a [`Role::Tool`] message.
+    pub async fn push(&mut self, message: Message) -> Result<()> {
+        if message.role != Role::Tool {
+            self.check_answered()?;
+        }
+        self.append(Arc::new(message)).await?;
         self.publish_snapshot();
+        Ok(())
+    }
+
+    async fn append(&mut self, message: Arc<Message>) -> Result<()> {
+        let event =
+            Arc::new(MessageAppended { agent: self.cx.agent_id(), message: message.clone() });
+        self.cx.inner.rt.record(vec![event]).await?;
+        self.history.push(message);
+        Ok(())
     }
 
     fn publish_snapshot(&self) {
@@ -104,186 +110,209 @@ impl Session {
         let _ = self.snapshot_tx.send(snap);
     }
 
+    /// A request for the whole history with the agent's tools and model params.
     pub fn build_request(&self) -> Request {
-        let params = self
-            .cx
-            .get::<Arc<crate::provider::ModelParams>>()
-            .map(|p| (**p).clone())
-            .unwrap_or_default();
-        Request { messages: self.history.clone(), tools: self.tools.specs().to_vec(), params }
+        Request {
+            messages: self.history.clone(),
+            tools: self.tools.specs().to_vec(),
+            params: self.params.clone(),
+        }
     }
 
+    /// Tool uses of the latest assistant message that no later tool result answers.
+    pub fn unanswered_tool_uses(&self) -> Vec<ToolUse> {
+        let Some(last) = self.history.iter().rposition(|m| m.role == Role::Assistant) else {
+            return Vec::new();
+        };
+        let mut pending: Vec<ToolUse> =
+            self.history[last].tool_uses().into_iter().cloned().collect();
+        for message in &self.history[last + 1..] {
+            for block in &message.content {
+                if let Some(result) = block.as_any().downcast_ref::<ToolResult>() {
+                    pending.retain(|tu| tu.id != result.id);
+                }
+            }
+        }
+        pending
+    }
+
+    fn check_answered(&self) -> Result<()> {
+        let pending = self.unanswered_tool_uses();
+        if pending.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::UnansweredToolUses(pending.into_iter().map(|tu| tu.id).collect()))
+        }
+    }
+
+    /// One model call, then [`dispatch`](Self::dispatch) of the reply's tool uses, whatever the
+    /// stop reason.
+    pub async fn step(&mut self, request: Request) -> Result<Outcome> {
+        let outcome = self.call(request).await?;
+        self.dispatch().await?;
+        Ok(outcome)
+    }
+
+    /// One model call through the model chain. The reply is appended to the history, journaled
+    /// first, before this returns. A call that fails or is cancelled appends nothing.
+    ///
+    /// Fails with [`Error::UnansweredToolUses`] before calling the model if the history ends with
+    /// tool uses that [`dispatch`](Self::dispatch) has not answered.
     pub async fn call(&mut self, request: Request) -> Result<Outcome> {
-        let prev = self.cx.turn();
-        self.cx.inner.turn.store(prev + 1, std::sync::atomic::Ordering::SeqCst);
-        let turn = self.cx.turn();
-        self.cx.emit(TurnStarted { agent: self.cx.agent_id(), turn });
+        self.check_answered()?;
+        let turn = self.cx.inner.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let agent = self.cx.agent_id();
+        self.cx.telemetry(TurnStarted { agent, turn });
 
-        let chain = crate::middleware::in_loop::chained::<ModelCall>(
-            self.cx.inner.rt.model_mw.clone(),
-            self.agent_model_mw.clone(),
-            self.cx.inner.rt.model_terminal.clone(),
-        );
-        let outcome = chain.run(request, self.cx.clone()).await?;
+        let req = ModelCallReq { request, provider: self.provider.clone(), cx: self.cx.clone() };
+        let outcome = self.model_chain.clone().run(req).await?;
 
-        self.history.push(outcome.message.clone());
-        self.cx
-            .emit(MessageAppended { agent: self.cx.agent_id(), message: outcome.message.clone() });
-        for tu in &outcome.tool_uses {
-            self.cx.emit(ToolCallRequested {
-                agent: self.cx.agent_id(),
+        self.append(outcome.message.clone()).await?;
+        for tu in outcome.tool_uses() {
+            self.cx.telemetry(ToolCallRequested {
+                agent,
                 id: tu.id.clone(),
                 name: tu.name.clone(),
             });
         }
         self.publish_snapshot();
-        self.cx.emit(TurnCompleted {
-            agent: self.cx.agent_id(),
-            turn,
-            stop: outcome.stop.as_str().to_string(),
-        });
+        self.cx.telemetry(TurnCompleted { agent, turn, stop: outcome.stop.clone() });
         Ok(outcome)
     }
 
-    pub async fn dispatch(&mut self, calls: Vec<ToolUseRef>) -> Result<()> {
+    /// Answer the [unanswered tool uses](Self::unanswered_tool_uses): run them concurrently
+    /// through the tool chain, at most [`RuntimeConfig::max_tool_concurrency`] at a time, and
+    /// append one tool message holding a result for every call, in call order, failed calls
+    /// included. Does nothing when every tool use is answered.
+    ///
+    /// If the agent is cancelled meanwhile, in-flight calls are aborted and each call without a
+    /// result gets an error result reading `cancelled`; the message is still appended, then this
+    /// returns [`Error::Cancelled`].
+    pub async fn dispatch(&mut self) -> Result<()> {
+        let calls = self.unanswered_tool_uses();
         if calls.is_empty() {
             return Ok(());
         }
         let cancel = self.cx.cancel_token();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(self.config.max_tool_concurrency));
-        let mut join_set: JoinSet<(String, Result<Content>)> = JoinSet::new();
+        let semaphore =
+            Arc::new(tokio::sync::Semaphore::new(self.config.max_tool_concurrency.get()));
+        let mut join_set: JoinSet<Result<Content>> = JoinSet::new();
+        let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
+        let mut results: Vec<Option<ToolResult>> = calls.iter().map(|_| None).collect();
+        let mut cancelled = false;
 
-        for call in calls {
+        for (index, call) in calls.iter().enumerate() {
             let permit = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    join_set.abort_all();
-                    while join_set.join_next().await.is_some() {}
-                    return Err(Error::Cancelled);
+                    cancelled = true;
+                    break;
                 }
-                res = semaphore.clone().acquire_owned() => match res {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                },
+                permit = semaphore.clone().acquire_owned() => {
+                    permit.expect("the dispatch semaphore is never closed")
+                }
             };
-            let tool = self.tools.get(&call.name);
-            if tool.is_none() {
-                self.cx.emit(ToolCallCompleted {
-                    agent: self.cx.agent_id(),
-                    id: call.id.clone(),
-                    is_error: true,
-                });
-                join_set.spawn(async move {
-                    let _permit = permit;
-                    (call.id, Err(Error::Tool(format!("unknown tool: {}", call.name))))
-                });
-                continue;
-            }
-            let tool = tool.unwrap();
-            if let Err(e) = self.tools.validate(&call.name, &call.input) {
-                self.cx.emit(ToolCallCompleted {
-                    agent: self.cx.agent_id(),
-                    id: call.id.clone(),
-                    is_error: true,
-                });
-                let id = call.id.clone();
-                join_set.spawn(async move {
-                    let _permit = permit;
-                    (id, Err(e))
-                });
-                continue;
-            }
-
-            let chain = crate::middleware::in_loop::chained::<ToolCall>(
-                self.cx.inner.rt.tool_mw.clone(),
-                self.agent_tool_mw.clone(),
-                self.cx.inner.rt.tool_terminal.clone(),
-            );
+            let chain = self.tool_chain.clone();
             let invoke = ToolInvoke {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 input: call.input.clone(),
-                tool: tool.clone(),
+                tools: self.tools.clone(),
+                cx: self.cx.clone(),
             };
-            let call_id = call.id.clone();
-            let child_cx = self.cx.clone();
-            join_set.spawn(async move {
+            let task = join_set.spawn(async move {
                 let _permit = permit;
-                let result = AssertUnwindSafe(chain.run(invoke, child_cx)).catch_unwind().await;
-                let result = match result {
-                    Ok(r) => r,
+                match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
+                    Ok(result) => result,
                     Err(panic) => Err(Error::Tool(panic_message(&panic))),
-                };
-                (call_id, result)
+                }
             });
+            call_of_task.insert(task.id(), index);
         }
 
-        let mut tool_results: Vec<Box<dyn crate::content::Block>> = Vec::new();
-        loop {
+        while !cancelled {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
-                    join_set.abort_all();
-                    while join_set.join_next().await.is_some() {}
-                    return Err(Error::Cancelled);
-                }
-                joined = join_set.join_next() => {
-                    let Some(joined) = joined else { break };
-                    let (id, result) = match joined {
-                        Ok(pair) => pair,
-                        Err(je) => {
-                            // `catch_unwind` inside the future should have produced an
-                            // Err, but `JoinError` can also surface if the task itself is
-                            // aborted. Preserve any call_id we can extract by falling
-                            // through to the consolidated error-result path.
-                            tracing::warn!(error = %je, "tool task join error");
-                            continue;
-                        }
-                    };
-                    match result {
-                        Ok(content) => {
-                            self.cx.emit(ToolCallCompleted {
-                                agent: self.cx.agent_id(),
-                                id: id.clone(),
-                                is_error: false,
-                            });
-                            tool_results.push(Box::new(ToolResult { id, content, is_error: false }));
-                        }
-                        Err(e) => {
-                            self.cx.emit(ToolCallCompleted {
-                                agent: self.cx.agent_id(),
-                                id: id.clone(),
-                                is_error: true,
-                            });
-                            tool_results.push(Box::new(ToolResult {
-                                id,
-                                content: vec![Box::new(crate::content::Text { text: e.to_string() })],
-                                is_error: true,
-                            }));
-                        }
-                    }
+                _ = cancel.cancelled() => cancelled = true,
+                joined = join_set.join_next_with_id() => match joined {
+                    None => break,
+                    Some(joined) => self.record_result(&calls, &call_of_task, &mut results, joined),
+                },
+            }
+        }
+        if cancelled {
+            join_set.abort_all();
+            while let Some(joined) = join_set.join_next_with_id().await {
+                if !matches!(&joined, Err(e) if e.is_cancelled()) {
+                    self.record_result(&calls, &call_of_task, &mut results, joined);
                 }
             }
         }
 
-        // Spec §8.2: one `Message { role: TOOL, ... }` per turn, regardless of how
-        // many tool calls ran (valid, invalid schema, unknown tool, panicked).
-        self.push(Message::tool_results(tool_results));
-        Ok(())
+        let tool_results: Content = calls
+            .iter()
+            .zip(results)
+            .map(|(call, result)| {
+                let result = result.unwrap_or_else(|| {
+                    self.cx.telemetry(ToolCallCompleted {
+                        agent: self.cx.agent_id(),
+                        id: call.id.clone(),
+                        is_error: true,
+                    });
+                    ToolResult {
+                        id: call.id.clone(),
+                        content: vec![Box::new(Text { text: "cancelled".into() })],
+                        is_error: true,
+                    }
+                });
+                Box::new(result) as Box<dyn crate::content::Block>
+            })
+            .collect();
+        self.push(Message::tool_results(tool_results)).await?;
+        if cancelled { Err(Error::Cancelled) } else { Ok(()) }
     }
 
-    pub async fn next_signal(&mut self) -> Option<Signal> {
-        match self.inbox.as_ref() {
-            Some(i) => i.recv().await,
-            None => None,
+    /// Store the result of a finished tool task in its call's slot. A task that failed to join
+    /// yields an error result for its call.
+    fn record_result(
+        &self,
+        calls: &[ToolUse],
+        call_of_task: &HashMap<tokio::task::Id, usize>,
+        results: &mut [Option<ToolResult>],
+        joined: std::result::Result<(tokio::task::Id, Result<Content>), JoinError>,
+    ) {
+        let (task, result) = match joined {
+            Ok((task, result)) => (task, result),
+            Err(e) => (e.id(), Err(Error::Tool(format!("tool task failed: {e}")))),
+        };
+        let index = call_of_task[&task];
+        let id = calls[index].id.clone();
+        let (content, is_error) = match result {
+            Ok(content) => (content, false),
+            Err(e) => (vec![Box::new(Text { text: e.to_string() }) as Box<_>], true),
+        };
+        self.cx.telemetry(ToolCallCompleted {
+            agent: self.cx.agent_id(),
+            id: id.clone(),
+            is_error,
+        });
+        results[index] = Some(ToolResult { id, content, is_error });
+    }
+
+    /// Next signal from this agent's inbox, waiting for one. Fails with [`Error::Closed`] once
+    /// the inbox is closed and drained, and with [`Error::Cancelled`] if the agent is cancelled
+    /// first.
+    pub async fn next_signal(&mut self) -> Result<Signal> {
+        tokio::select! {
+            biased;
+            _ = self.cx.inner.cancel.cancelled() => Err(Error::Cancelled),
+            signal = self.inbox.recv() => signal.ok_or(Error::Closed),
         }
     }
 
+    /// Next queued signal, without waiting.
     pub fn try_signal(&mut self) -> Option<Signal> {
-        match self.inbox.as_ref() {
-            Some(i) => i.try_recv(),
-            None => None,
-        }
+        self.inbox.try_recv()
     }
 }
 
@@ -297,7 +326,7 @@ pub(crate) async fn run_provider_stream(
     let mut final_content: Option<Content> = None;
     let mut final_stop: Option<StopReason> = None;
     let mut final_usage = crate::provider::Usage::default();
-    let mut errored: Option<String> = None;
+    let mut errored: Option<ProviderError> = None;
 
     loop {
         tokio::select! {
@@ -307,11 +336,6 @@ pub(crate) async fn run_provider_stream(
                 let Some(ev) = next else { break };
                 match ev {
                     ProviderEvent::Delta(Delta::Text(t)) => on_text(t),
-                    // Per spec §8.1 step 2: tool-use deltas drive a guardrail
-                    // hook. Core does not parse partial JSON; adapters accumulate
-                    // and assemble `ToolUse` blocks at `Done` time.
-                    ProviderEvent::Delta(Delta::ToolUseStart { .. }) => {}
-                    ProviderEvent::Delta(Delta::ToolUseArgs { .. }) => {}
                     ProviderEvent::Done { content, stop, usage } => {
                         final_content = Some(content);
                         final_stop = Some(stop);
@@ -327,19 +351,11 @@ pub(crate) async fn run_provider_stream(
         return Err(Error::Provider(err));
     }
     let content = final_content.unwrap_or_default();
-    let stop = final_stop.ok_or_else(|| Error::Provider("stream ended without Done".into()))?;
+    let stop = final_stop.ok_or_else(|| ProviderError::stream("stream ended without Done"))?;
     Ok((content, stop, final_usage))
 }
 
-pub(crate) fn extract_tool_uses(content: &Content) -> Vec<ToolUseRef> {
-    content
-        .iter()
-        .filter_map(|b| b.as_any().downcast_ref::<crate::content::ToolUse>())
-        .map(|t| ToolUseRef { id: t.id.clone(), name: t.name.clone(), input: t.input.clone() })
-        .collect()
-}
-
-fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = panic.downcast_ref::<&'static str>() {
         (*s).to_string()
     } else if let Some(s) = panic.downcast_ref::<String>() {

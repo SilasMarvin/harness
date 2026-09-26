@@ -1,10 +1,9 @@
-[workspace]
-
 [package]
 name = "collaborative-review"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Multi-agent example: a parent agent delegates to an author/reviewer conversation via the review tool."
 
@@ -13,14 +12,15 @@ name = "collaborative-review"
 path = "src/main.rs"
 
 [dependencies]
-harness-core       = { path = "../../crates/harness-core" }
-provider-anthropic = { path = "../../crates/provider-anthropic" }
-tools              = { path = "../../crates/tools" }
-tokio              = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
-async-trait        = "0.1"
-anyhow             = "1"
-async-stream       = "0.3"
-futures            = "0.3"
-serde              = { version = "1", features = ["derive"] }
-serde_json         = "1"
-thiserror          = "1"
+harness-core       = { workspace = true }
+harness-policies   = { workspace = true }
+harness-anthropic  = { workspace = true }
+harness-tools      = { workspace = true }
+tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+async-trait        = { workspace = true }
+anyhow             = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+
+[dev-dependencies]
+harness-testing    = { workspace = true }

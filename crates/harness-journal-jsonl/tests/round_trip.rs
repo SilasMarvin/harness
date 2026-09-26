@@ -1,0 +1,209 @@
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::TryStreamExt;
+use harness_core::AgentFinished;
+use harness_core::AgentId;
+use harness_core::AgentSpawned;
+use harness_core::Error;
+use harness_core::Event;
+use harness_core::Journal;
+use harness_core::Message;
+use harness_core::MessageAppended;
+use harness_core::Record;
+use harness_core::Unknown;
+use harness_core::project;
+use harness_journal_jsonl::JsonlJournal;
+
+fn message(agent: AgentId, text: &str) -> Arc<dyn Event> {
+    Arc::new(MessageAppended { agent, message: Arc::new(Message::user(text)) })
+}
+
+fn finished(agent: AgentId) -> Arc<dyn Event> {
+    Arc::new(AgentFinished { agent, error: None })
+}
+
+async fn load(journal: &JsonlJournal, agent: AgentId) -> Result<Vec<Record>, Error> {
+    journal.load(agent).try_collect().await
+}
+
+fn append_raw(path: &Path, text: &str) {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+#[tokio::test]
+async fn journal_round_trips_known_events_and_falls_back_for_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested/journal.jsonl");
+    let agent = AgentId::new();
+    {
+        let journal = JsonlJournal::open(&path).await.unwrap();
+        journal.append(&[message(agent, "hi"), finished(agent)]).await.unwrap();
+    }
+    append_raw(
+        &path,
+        &format!(
+            "{{\"seq\":2,\"ts_millis\":300,\"event\":{{\"event\":\"custom_plugin_event\",\"agent\":\"{agent}\",\"data\":{{\"x\":42}}}}}}\n"
+        ),
+    );
+
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    let loaded = load(&journal, agent).await.unwrap();
+    assert_eq!(loaded.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert!(loaded[0].event.as_any().downcast_ref::<MessageAppended>().is_some());
+    assert!(loaded[1].event.as_any().downcast_ref::<AgentFinished>().is_some());
+    let unknown = loaded[2].event.as_any().downcast_ref::<Unknown>().unwrap();
+    assert_eq!(unknown.tag(), "custom_plugin_event");
+    assert_eq!(unknown.data()["data"]["x"], 42);
+    let original: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&path).unwrap().lines().nth(2).unwrap())
+            .unwrap();
+
+    // Re-saving the unknown event into another journal writes the same event.
+    let copy_path = dir.path().join("copy.jsonl");
+    {
+        let copy = JsonlJournal::open(&copy_path).await.unwrap();
+        copy.append(std::slice::from_ref(&loaded[2].event)).await.unwrap();
+    }
+    let copied: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&copy_path).unwrap().trim_end()).unwrap();
+    assert_eq!(copied["event"], original["event"]);
+
+    let history = project(loaded);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].role, harness_core::Role::User);
+}
+
+#[tokio::test]
+async fn reopening_continues_sequence_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let agent = AgentId::new();
+    {
+        let journal = JsonlJournal::open(&path).await.unwrap();
+        journal.append(&[message(agent, "a"), message(agent, "b")]).await.unwrap();
+        journal.append(&[message(agent, "c")]).await.unwrap();
+    }
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    journal.append(&[finished(agent)]).await.unwrap();
+
+    let seqs: Vec<u64> = load(&journal, agent).await.unwrap().iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, vec![0, 1, 2, 3]);
+}
+
+#[tokio::test]
+async fn a_torn_final_line_is_truncated_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let agent = AgentId::new();
+    {
+        let journal = JsonlJournal::open(&path).await.unwrap();
+        journal.append(&[message(agent, "kept")]).await.unwrap();
+    }
+    let intact = std::fs::read(&path).unwrap();
+    append_raw(&path, &format!("{{\"seq\":1,\"ts_millis\":1,\"agent\":\"{agent}\",\"eve"));
+
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), intact, "the torn line is removed");
+    journal.append(&[finished(agent)]).await.unwrap();
+
+    let loaded = load(&journal, agent).await.unwrap();
+    assert_eq!(loaded.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 1]);
+    assert_eq!(project(loaded)[0].text(), "kept");
+}
+
+#[tokio::test]
+async fn a_malformed_record_with_a_known_tag_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let agent = AgentId::new();
+    {
+        let journal = JsonlJournal::open(&path).await.unwrap();
+        journal.append(&[message(agent, "fine")]).await.unwrap();
+    }
+    append_raw(
+        &path,
+        &format!(
+            "{{\"seq\":1,\"ts_millis\":1,\"agent\":\"{agent}\",\"event\":{{\"event\":\"message_appended\",\"agent\":\"{agent}\"}}}}\n"
+        ),
+    );
+
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    let err = load(&journal, agent).await.unwrap_err();
+    assert!(matches!(&err, Error::Journal(m) if m.contains("message_appended")), "got: {err:?}");
+}
+
+#[tokio::test]
+async fn a_line_that_is_not_a_record_fails_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    std::fs::write(&path, "not json\n").unwrap();
+    let err = JsonlJournal::open(&path).await.err().unwrap();
+    assert!(matches!(&err, Error::Journal(m) if m.contains("line 1")), "got: {err:?}");
+}
+
+#[tokio::test]
+async fn load_returns_only_that_agents_records_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let (a, b) = (AgentId::new(), AgentId::new());
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    journal
+        .append(&[Arc::new(AgentSpawned {
+            agent: a,
+            parent: None,
+            policy: "p".into(),
+            resumed: false,
+        })])
+        .await
+        .unwrap();
+    journal.append(&[message(b, "b1"), message(a, "a1")]).await.unwrap();
+    journal.append(&[message(b, "b2")]).await.unwrap();
+    journal.append(&[message(a, "a2"), finished(a)]).await.unwrap();
+
+    let records = load(&journal, a).await.unwrap();
+    assert!(records.iter().all(|r| r.event.agent() == Some(a)));
+    assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 2, 4, 5]);
+    let texts: Vec<String> = project(records).iter().map(|m| m.text()).collect();
+    assert_eq!(texts, vec!["a1", "a2"]);
+
+    let texts: Vec<String> =
+        project(load(&journal, b).await.unwrap()).iter().map(|m| m.text()).collect();
+    assert_eq!(texts, vec!["b1", "b2"]);
+    assert!(load(&journal, AgentId::new()).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_appends_midway_leaves_file_and_index_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let agent = AgentId::new();
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    // Larger than tokio's per-write buffer, so each append spans several awaits.
+    let big = "x".repeat(3 << 20);
+    let mut dropped = 0;
+    for i in 0..16 {
+        let events = [message(agent, &big)];
+        if tokio::time::timeout(Duration::from_micros(250 * i), journal.append(&events))
+            .await
+            .is_err()
+        {
+            dropped += 1;
+        }
+    }
+    assert!(dropped > 0, "no append was dropped; the test did not exercise cancellation");
+    journal.append(&[finished(agent)]).await.unwrap();
+
+    let loaded = load(&journal, agent).await.unwrap();
+    assert!(loaded.last().unwrap().event.as_any().downcast_ref::<AgentFinished>().is_some());
+    drop(journal);
+
+    let reopened = JsonlJournal::open(&path).await.unwrap();
+    let reloaded = load(&reopened, agent).await.unwrap();
+    let seqs: Vec<u64> = reloaded.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, loaded.iter().map(|r| r.seq).collect::<Vec<_>>());
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+}

@@ -1,0 +1,25 @@
+//! Reference middleware for harness-core. Nothing here is installed by default: layer what you
+//! want onto an agent or the runtime with `layer_spawn`, `layer_model`, or `layer_tool`.
+//!
+//! Every middleware is constructed by value; wrap it in an `Arc` to layer it, and share that `Arc`
+//! wherever one instance should serve several chains or agents.
+
+pub mod approval;
+pub mod budget;
+pub mod cache;
+pub mod compact;
+pub mod rag;
+pub mod schema;
+pub mod validate_output;
+
+pub use approval::Approval;
+pub use approval::Approver;
+pub use budget::Budget;
+pub use budget::TurnLimit;
+pub use cache::Cache;
+pub use compact::Compact;
+pub use rag::Rag;
+pub use rag::Retriever;
+pub use schema::SchemaValidation;
+pub use validate_output::OutputValidator;
+pub use validate_output::ValidateOutput;

@@ -4,14 +4,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use harness_core::event::AgentFinished;
-use harness_core::event::AgentSpawned;
-use harness_core::event::Event;
-use harness_core::event::MessageAppended;
-use harness_core::event::ToolCallCompleted;
-use harness_core::event::ToolCallRequested;
-use harness_core::event::TurnStarted;
-use harness_core::runtime::Observer;
+use harness_core::AgentFinished;
+use harness_core::AgentSpawned;
+use harness_core::Event;
+use harness_core::MessageAppended;
+use harness_core::Observer;
+use harness_core::Role;
+use harness_core::ToolCallCompleted;
+use harness_core::ToolCallRequested;
+use harness_core::TurnStarted;
 
 const INPUT_MAX: usize = 200;
 const TOOL_INPUT_MAX: usize = 150;
@@ -36,7 +37,7 @@ impl PrintObserver {
     }
 
     fn label_for(&self, id: &harness_core::AgentId) -> String {
-        self.labels.lock().unwrap().get(id).cloned().unwrap_or_else(|| format!("a{}", id.as_u64()))
+        self.labels.lock().unwrap().get(id).cloned().unwrap_or_else(|| short_agent_id(id))
     }
 
     fn remember_label(&self, id: harness_core::AgentId, name: String) {
@@ -56,12 +57,12 @@ impl Observer for PrintObserver {
         // Auto-label the first spawned agent as "main".
         if event.as_any().downcast_ref::<AgentSpawned>().is_some() {
             let mut labels = self.labels.lock().unwrap();
-            if labels.is_empty() {
-                labels.insert(event.agent(), "main".into());
+            if let (true, Some(agent)) = (labels.is_empty(), event.agent()) {
+                labels.insert(agent, "main".into());
             }
         }
         // Sub-agent label registration via Custom event.
-        if let Some(c) = event.as_any().downcast_ref::<harness_core::event::Custom>() {
+        if let Some(c) = event.as_any().downcast_ref::<harness_core::Custom>() {
             if c.kind == "sub_agent_label" {
                 if let Some(name) = c.data.get("label").and_then(|v| v.as_str()) {
                     self.remember_label(c.agent, name.to_string());
@@ -69,7 +70,10 @@ impl Observer for PrintObserver {
                 return;
             }
         }
-        let who = self.label_for(&event.agent());
+        let who = match event.agent() {
+            Some(agent) => self.label_for(&agent),
+            None => "runtime".into(),
+        };
         let line = format_event(event);
         if let Some(line) = line {
             self.emit(&format!("[{who}] {line}"));
@@ -107,18 +111,18 @@ fn format_event(event: &dyn Event) -> Option<String> {
 }
 
 fn format_message(msg: &Arc<harness_core::Message>) -> Option<String> {
-    match msg.role.as_str() {
-        "user" => {
+    match msg.role {
+        Role::User => {
             let t = text_of(&msg.content);
             if t.is_empty() { None } else { Some(format!("user {}", truncate(&t, INPUT_MAX))) }
         }
-        "assistant" => format_assistant(&msg.content),
-        "tool" => format_tool_results(&msg.content),
-        _ => None,
+        Role::Assistant => format_assistant(&msg.content),
+        Role::Tool => format_tool_results(&msg.content),
+        Role::System => None,
     }
 }
 
-fn format_assistant(content: &[Box<dyn harness_core::content::Block>]) -> Option<String> {
+fn format_assistant(content: &[Box<dyn harness_core::Block>]) -> Option<String> {
     let tool_uses: Vec<&harness_core::ToolUse> =
         content.iter().filter_map(|b| b.as_any().downcast_ref::<harness_core::ToolUse>()).collect();
     let text = text_of(content);
@@ -141,7 +145,7 @@ fn format_assistant(content: &[Box<dyn harness_core::content::Block>]) -> Option
     None
 }
 
-fn format_tool_results(content: &[Box<dyn harness_core::content::Block>]) -> Option<String> {
+fn format_tool_results(content: &[Box<dyn harness_core::Block>]) -> Option<String> {
     let results: Vec<&harness_core::ToolResult> = content
         .iter()
         .filter_map(|b| b.as_any().downcast_ref::<harness_core::ToolResult>())
@@ -163,7 +167,7 @@ fn format_tool_results(content: &[Box<dyn harness_core::content::Block>]) -> Opt
     Some(lines.join("\n"))
 }
 
-fn text_of(content: &[Box<dyn harness_core::content::Block>]) -> String {
+fn text_of(content: &[Box<dyn harness_core::Block>]) -> String {
     let mut s = String::new();
     for block in content {
         if let Some(t) = block.as_any().downcast_ref::<harness_core::Text>() {
@@ -180,6 +184,13 @@ fn truncate(s: &str, max: usize) -> String {
         let truncated: String = s.chars().take(max).collect();
         format!("{truncated}…")
     }
+}
+
+/// The UUIDv7's trailing random hex digits; its leading digits are a timestamp shared by agents
+/// spawned close together.
+fn short_agent_id(id: &harness_core::AgentId) -> String {
+    let s = id.to_string();
+    format!("a{}", &s[s.len() - 8..])
 }
 
 fn short_id(id: &str) -> String {

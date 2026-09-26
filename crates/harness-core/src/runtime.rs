@@ -1,15 +1,20 @@
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::config::RuntimeConfig;
+use crate::content::Content;
 use crate::content::Message;
+use crate::content::Role;
 use crate::context::Cx;
 use crate::context::Extensions;
 use crate::error::Error;
@@ -20,36 +25,42 @@ use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::event::TextDelta;
 use crate::event_bus::EventBus;
-use crate::event_bus::ObserverEntry;
+use crate::event_bus::Observer;
 use crate::event_bus::ObserverQueue;
 use crate::id::AgentId;
 use crate::journal::Journal;
+use crate::journal::NoopJournal;
 use crate::mailbox::Address;
-use crate::middleware::BoundaryMiddleware;
-use crate::middleware::BoundaryTerminal;
-use crate::middleware::InLoopMiddleware;
+use crate::mailbox::Delivery;
+use crate::mailbox::InboxShared;
+use crate::mailbox::Mailbox;
+use crate::mailbox::Signal;
+use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
+use crate::middleware::ModelCallReq;
 use crate::middleware::Outcome;
 use crate::middleware::Spawn;
 use crate::middleware::SpawnReq;
 use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolInvoke;
+use crate::middleware::compose;
 use crate::policy::Policy;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
-use crate::provider::Request;
+use crate::router::LocalRouter;
+use crate::router::Router;
 use crate::session::HistorySnapshot;
 use crate::session::Session;
-use crate::session::extract_tool_uses;
+use crate::session::panic_message;
 use crate::session::run_provider_stream;
 use crate::tool::ToolSet;
 
-pub struct RuntimeShared {
-    pub(crate) spawn_mw: Arc<[Arc<dyn BoundaryMiddleware<Spawn>>]>,
-    pub(crate) model_mw: Arc<[Arc<dyn InLoopMiddleware<ModelCall>>]>,
-    pub(crate) tool_mw: Arc<[Arc<dyn InLoopMiddleware<ToolCall>>]>,
-    pub(crate) spawn_terminal: Arc<dyn BoundaryTerminal<Spawn>>,
+pub(crate) struct RuntimeShared {
+    pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
+    pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
+    pub(crate) tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
+    pub(crate) spawn_terminal: Arc<dyn Terminal<Spawn>>,
     pub(crate) model_terminal: Arc<dyn Terminal<ModelCall>>,
     pub(crate) tool_terminal: Arc<dyn Terminal<ToolCall>>,
     pub(crate) extensions: Extensions,
@@ -58,60 +69,130 @@ pub struct RuntimeShared {
     pub(crate) live_agents: Arc<AtomicUsize>,
     pub(crate) config: Arc<RuntimeConfig>,
     pub(crate) cancel_root: CancellationToken,
-    pub(crate) journal: Option<Arc<dyn Journal>>,
+    pub(crate) journal: Arc<dyn Journal>,
+    pub(crate) router: Arc<dyn Router>,
+    /// Every running agent's task, so shutdown can wait for them to finish.
+    pub(crate) tasks: TaskTracker,
 }
 
+impl RuntimeShared {
+    pub(crate) fn mailbox(&self) -> Result<Mailbox> {
+        Mailbox::reserve(self.router.clone())
+    }
+
+    /// Journal durable `events`, then emit them to observers. Any journal failure is an
+    /// [`Error::Journal`].
+    pub(crate) async fn record(&self, events: Vec<Arc<dyn Event>>) -> Result<()> {
+        self.journal.append(&events).await.map_err(|e| match e {
+            Error::Journal(_) => e,
+            other => Error::Journal(other.to_string()),
+        })?;
+        for ev in events {
+            let _ = self.events.send(ev);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn address_of(&self, id: AgentId) -> Address {
+        Address::new(id, self.router.clone())
+    }
+
+    /// Count one more live agent until the returned reservation drops. Returns the count
+    /// including this reservation.
+    pub(crate) fn reserve_live(&self) -> (LiveReservation, usize) {
+        let live = self.live_agents.fetch_add(1, Ordering::SeqCst) + 1;
+        (LiveReservation { live_agents: self.live_agents.clone() }, live)
+    }
+}
+
+/// One slot in the runtime's live-agent count, held from before the spawn chain runs until the
+/// spawn fails or the agent finishes.
+pub(crate) struct LiveReservation {
+    live_agents: Arc<AtomicUsize>,
+}
+
+impl Drop for LiveReservation {
+    fn drop(&mut self) {
+        self.live_agents.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The runtime: spawns agents, routes their messages, journals their durable events, and fans
+/// events out to observers. Build one with [`Harness::builder`].
 pub struct Harness {
     pub(crate) shared: Arc<RuntimeShared>,
-    dispatch: std::sync::Mutex<Option<JoinHandle<()>>>,
+    bus: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    bus_stop: CancellationToken,
 }
 
 impl Harness {
+    /// A builder with no observers, journal, extensions, or middleware.
     pub fn builder() -> HarnessBuilder {
         HarnessBuilder::new()
     }
 
-    /// Begin spawning an agent. Returns a builder that must be
-    /// configured with at least one of `.prompt(...)`,
-    /// `.history(...)`, or `.resume_from(...)` before `.execute()`.
-    pub fn spawn(&self, agent: Agent) -> crate::spawn::Spawn<'_, Self> {
-        crate::spawn::Spawn::new(self, agent)
+    /// Begin spawning a root agent. Configure the returned builder with
+    /// [`prompt`](crate::SpawnBuilder::prompt), [`history`](crate::SpawnBuilder::history), or
+    /// [`resume_from`](crate::SpawnBuilder::resume_from), then
+    /// [`execute`](crate::SpawnBuilder::execute) it.
+    pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
+        crate::spawn::SpawnBuilder::new(self, agent)
     }
 
-    /// Replay the journal for `id` and spawn a new agent whose
-    /// history is the projected `MessageAppended` events.
-    /// Convenience for `self.spawn(agent).resume_from(id).execute()`.
-    /// Requires a `Journal` to be installed via
-    /// `HarnessBuilder::journal(...)`.
-    pub async fn resume(&self, agent: Agent, id: AgentId) -> Result<AgentHandle> {
-        self.spawn(agent).resume_from(id).execute().await
+    /// Reserve an inbox for an agent about to be spawned. See [`Mailbox`].
+    pub fn mailbox(&self) -> Result<Mailbox> {
+        self.shared.mailbox()
     }
 
+    /// The address of agent `id`, routed through this runtime's router.
+    pub fn address_of(&self, id: AgentId) -> Address {
+        self.shared.address_of(id)
+    }
+
+    /// Send `content` to `to` from outside any agent; the delivery's `from` is `None`.
+    pub async fn send(&self, to: &Address, content: Content) -> Result<()> {
+        to.send(Signal::Deliver(Delivery::new(None, content, None, None))).await
+    }
+
+    /// A receiver of every event emitted from now on. A receiver that falls
+    /// [`RuntimeConfig::broadcast_capacity`] events behind lags and skips the oldest.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<dyn Event>> {
         self.shared.broadcast.subscribe()
     }
 
-    /// Cancel all in-flight work and await the dispatch task to finish. Idempotent.
+    /// Cancel every agent and wait for each to finish, so its `AgentFinished` is journaled. Then
+    /// deliver every event already emitted to observers and wait for each observer to process
+    /// its queue. Spawning afterwards fails with [`Error::ShutDown`]. Idempotent.
+    ///
+    /// Waits without a timeout for every agent's policy to return and for every observer to drain
+    /// its queue, so a policy must stop on cancellation and an observer that never returns from
+    /// [`Observer::observe`] blocks shutdown.
     pub async fn shutdown(&self) {
         self.shared.cancel_root.cancel();
-        let handle = self.dispatch.lock().unwrap().take();
-        if let Some(h) = handle {
-            let _ = h.await;
+        self.shared.tasks.close();
+        self.shared.tasks.wait().await;
+        self.bus_stop.cancel();
+        let bus = self.bus.lock().take();
+        if let Some(bus) = bus {
+            let _ = bus.await;
         }
     }
 }
 
+/// Configures a [`Harness`].
 pub struct HarnessBuilder {
     observers: Vec<Arc<dyn Observer>>,
     journal: Option<Arc<dyn Journal>>,
     extensions: Extensions,
-    spawn_mw: Vec<Arc<dyn BoundaryMiddleware<Spawn>>>,
-    model_mw: Vec<Arc<dyn InLoopMiddleware<ModelCall>>>,
-    tool_mw: Vec<Arc<dyn InLoopMiddleware<ToolCall>>>,
+    spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
+    model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
+    tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
     config: RuntimeConfig,
+    router: Option<Arc<dyn Router>>,
 }
 
 impl HarnessBuilder {
+    /// Same as [`Harness::builder`].
     pub fn new() -> Self {
         Self {
             observers: Vec::new(),
@@ -121,44 +202,60 @@ impl HarnessBuilder {
             model_mw: Vec::new(),
             tool_mw: Vec::new(),
             config: RuntimeConfig::default(),
+            router: None,
         }
     }
 
+    /// Add an observer of every event.
     pub fn observer(mut self, o: Arc<dyn Observer>) -> Self {
         self.observers.push(o);
         self
     }
 
+    /// Journal every agent's durable events to `j`. Without one, the runtime uses
+    /// [`NoopJournal`] and nothing can be resumed.
     pub fn journal(mut self, j: Arc<dyn Journal>) -> Self {
         self.journal = Some(j);
         self
     }
 
+    /// Register a value every agent in this runtime can read via [`Cx::get`](crate::Cx::get).
     pub fn extension<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.extensions.insert(value);
         self
     }
 
-    pub fn layer_spawn(mut self, m: Arc<dyn BoundaryMiddleware<Spawn>>) -> Self {
+    /// Wrap every agent's spawn chain in `m`. Earlier layers run outside later ones.
+    pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
         self.spawn_mw.push(m);
         self
     }
 
-    pub fn layer_model(mut self, m: Arc<dyn InLoopMiddleware<ModelCall>>) -> Self {
+    /// Wrap every agent's model-call chain in `m`. Earlier layers run outside later ones.
+    pub fn layer_model(mut self, m: Arc<dyn Middleware<ModelCall>>) -> Self {
         self.model_mw.push(m);
         self
     }
 
-    pub fn layer_tool(mut self, m: Arc<dyn InLoopMiddleware<ToolCall>>) -> Self {
+    /// Wrap every agent's tool-call chain in `m`. Earlier layers run outside later ones.
+    pub fn layer_tool(mut self, m: Arc<dyn Middleware<ToolCall>>) -> Self {
         self.tool_mw.push(m);
         self
     }
 
+    /// Replace the default [`RuntimeConfig`].
     pub fn config(mut self, c: RuntimeConfig) -> Self {
         self.config = c;
         self
     }
 
+    /// Replace the default [`LocalRouter`].
+    pub fn router(mut self, r: Arc<dyn Router>) -> Self {
+        self.router = Some(r);
+        self
+    }
+
+    /// Start the runtime. Must be called within a Tokio runtime.
     pub fn build(self) -> Harness {
         let model_mw = self.model_mw;
         let spawn_mw = self.spawn_mw;
@@ -168,35 +265,33 @@ impl HarnessBuilder {
         let live_agents = Arc::new(AtomicUsize::new(0));
         let (events_tx, events_rx) = mpsc::unbounded_channel::<Arc<dyn Event>>();
 
-        let (broadcast, _) = tokio::sync::broadcast::channel(1024);
+        let (broadcast, _) = tokio::sync::broadcast::channel(config.broadcast_capacity.get());
 
-        let mut observers: Vec<ObserverEntry> = Vec::new();
-        for o in self.observers {
-            let queue = Arc::new(ObserverQueue::new(256));
-            let o2 = o.clone();
-            let q2 = queue.clone();
-            tokio::spawn(async move {
-                while let Some(ev) = q2.recv().await {
-                    o2.observe(&*ev).await;
-                }
-            });
-            observers.push(ObserverEntry { queue });
-        }
+        let observers = self
+            .observers
+            .into_iter()
+            .map(|observer| {
+                let queue = Arc::new(ObserverQueue::new(config.observer_queue_capacity));
+                let task = tokio::spawn({
+                    let queue = queue.clone();
+                    async move {
+                        while let Some(ev) = queue.recv().await {
+                            observer.observe(&*ev).await;
+                        }
+                    }
+                });
+                (queue, task)
+            })
+            .collect();
 
-        let bus = EventBus {
-            observers,
-            journal: self.journal.clone(),
-            broadcast: broadcast.clone(),
-            seq: Arc::new(AtomicUsize::new(0)),
-            shutdown: cancel_root.clone(),
-        };
-
-        let dispatch = tokio::spawn(bus.run(events_rx));
+        let bus_stop = CancellationToken::new();
+        let bus = EventBus { observers, broadcast: broadcast.clone(), stop: bus_stop.clone() };
+        let bus = tokio::spawn(bus.run(events_rx));
 
         let shared = Arc::new(RuntimeShared {
-            spawn_mw: spawn_mw.into(),
-            model_mw: model_mw.into(),
-            tool_mw: self.tool_mw.into(),
+            spawn_mw,
+            model_mw,
+            tool_mw: self.tool_mw,
             spawn_terminal: Arc::new(SpawnTerminal),
             model_terminal: Arc::new(ModelCallTerminal),
             tool_terminal: Arc::new(ToolCallTerminal),
@@ -206,10 +301,12 @@ impl HarnessBuilder {
             live_agents,
             config,
             cancel_root,
-            journal: self.journal,
+            journal: self.journal.unwrap_or_else(|| Arc::new(NoopJournal)),
+            router: self.router.unwrap_or_else(|| Arc::new(LocalRouter::new())),
+            tasks: TaskTracker::new(),
         });
 
-        Harness { shared, dispatch: std::sync::Mutex::new(Some(dispatch)) }
+        Harness { shared, bus: parking_lot::Mutex::new(Some(bus)), bus_stop }
     }
 }
 
@@ -219,18 +316,20 @@ impl Default for HarnessBuilder {
     }
 }
 
+/// What to spawn: a provider, a policy, tools, per-agent middleware, and model params.
 #[derive(Clone)]
 pub struct Agent {
     pub(crate) provider: Arc<dyn Provider>,
     pub(crate) tools: Vec<Arc<dyn crate::tool::Tool>>,
-    pub(crate) spawn_mw: Vec<Arc<dyn BoundaryMiddleware<Spawn>>>,
-    pub(crate) model_mw: Vec<Arc<dyn InLoopMiddleware<ModelCall>>>,
-    pub(crate) tool_mw: Vec<Arc<dyn InLoopMiddleware<ToolCall>>>,
+    pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
+    pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
+    pub(crate) tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
     pub(crate) policy: Arc<dyn Policy>,
     pub(crate) params: ModelParams,
 }
 
 impl Agent {
+    /// An agent with no tools, no middleware, and default params.
     pub fn new(provider: Arc<dyn Provider>, policy: Arc<dyn Policy>) -> Self {
         Self {
             provider,
@@ -243,187 +342,237 @@ impl Agent {
         }
     }
 
+    /// Give the agent `tool`.
     pub fn tool(mut self, tool: Arc<dyn crate::tool::Tool>) -> Self {
         self.tools.push(tool);
         self
     }
 
+    /// The agent's tools.
     pub fn tools(&self) -> &[Arc<dyn crate::tool::Tool>] {
         &self.tools
     }
 
-    pub fn layer_spawn(mut self, m: Arc<dyn BoundaryMiddleware<Spawn>>) -> Self {
+    /// Wrap this agent's spawn chain in `m`, inside the runtime's layers.
+    pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
         self.spawn_mw.push(m);
         self
     }
 
-    pub fn layer_model(mut self, m: Arc<dyn InLoopMiddleware<ModelCall>>) -> Self {
+    /// Wrap this agent's model-call chain in `m`, inside the runtime's layers.
+    pub fn layer_model(mut self, m: Arc<dyn Middleware<ModelCall>>) -> Self {
         self.model_mw.push(m);
         self
     }
 
-    pub fn layer_tool(mut self, m: Arc<dyn InLoopMiddleware<ToolCall>>) -> Self {
+    /// Wrap this agent's tool-call chain in `m`, inside the runtime's layers.
+    pub fn layer_tool(mut self, m: Arc<dyn Middleware<ToolCall>>) -> Self {
         self.tool_mw.push(m);
         self
     }
 
+    /// Replace the agent's model params.
     pub fn params(mut self, params: ModelParams) -> Self {
         self.params = params;
         self
     }
 }
 
+/// A spawned agent.
+///
+/// Dropping the handle, or calling [`close`](Self::close), closes the agent's inbox: the agent
+/// still receives the signals already queued, then [`Session::next_signal`] fails with
+/// [`Error::Closed`], so a policy that waits on its inbox exits. Further sends fail with
+/// [`Error::Closed`]; replies to the agent's in-flight [`Cx::request`]s still arrive. Use
+/// [`detach`](Self::detach) to let the agent keep running and receiving signals without a handle.
 pub struct AgentHandle {
-    pub id: AgentId,
+    id: AgentId,
     cancel: CancellationToken,
     address: Address,
-    inbox: crate::mailbox::Inbox,
+    inbox: Option<InboxCloser>,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
-    join: parking_lot::Mutex<Option<JoinHandle<Result<Arc<Message>>>>>,
+    join: JoinHandle<Result<Arc<Message>>>,
 }
 
 impl AgentHandle {
+    /// The agent's id.
+    pub fn id(&self) -> AgentId {
+        self.id
+    }
+
+    /// The agent's address.
     pub fn address(&self) -> Address {
         self.address.clone()
     }
 
+    /// Cancel the agent and its descendants.
     pub fn cancel(&self) {
         self.cancel.cancel();
     }
 
+    /// The agent's latest history.
     pub fn snapshot(&self) -> Arc<HistorySnapshot> {
         Arc::new(self.snapshot_rx.borrow().clone())
     }
 
-    pub async fn join(self) -> Result<Arc<Message>> {
-        let join = self.join.lock().take();
-        match join {
-            Some(j) => j.await.map_err(|e| Error::Join(e.to_string()))?,
-            None => Err(Error::Join("handle already joined".into())),
+    /// Close the agent's inbox, as dropping the handle does.
+    pub fn close(&self) {
+        if let Some(inbox) = &self.inbox {
+            inbox.0.close();
         }
     }
-}
 
-pub(crate) fn child_cx(
-    agent_id: AgentId,
-    depth: usize,
-    cancel: CancellationToken,
-    shared: Arc<RuntimeShared>,
-    extras: Extensions,
-    inbox: crate::mailbox::Inbox,
-) -> Cx {
-    Cx::child(agent_id, depth, cancel, shared, extras, inbox)
-}
+    /// Wait for the agent to finish and return its policy's result.
+    ///
+    /// Joining leaves the inbox open, so agents can keep messaging each other while they are
+    /// joined. An agent whose policy runs until its inbox closes, such as one serving deliveries,
+    /// finishes only after [`close`](Self::close), an interrupt, or cancellation.
+    pub async fn join(mut self) -> Result<Arc<Message>> {
+        (&mut self.join).await.map_err(|e| Error::Join(e.to_string()))?
+    }
 
-struct SpawnTerminal;
-
-#[async_trait]
-impl BoundaryTerminal<Spawn> for SpawnTerminal {
-    async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
-        // `spawn_mw` is intentionally not threaded into the terminal — it
-        // already ran in the chain built by the `Spawner::dispatch` impl.
-        // The terminal reads everything it needs from `SpawnReq`.
-        let Agent { provider, tools, spawn_mw: _, model_mw, tool_mw, policy, params } = req.agent;
-
-        let shared = req.runtime;
-        let parent_cancel = req.parent_cancel;
-        let tools = Arc::new(ToolSet::new(tools));
-
-        let child_id = AgentId::alloc();
-        let cancel = parent_cancel.child_token();
-        shared.live_agents.fetch_add(1, Ordering::SeqCst);
-
-        let (inbox, addr) = match req.inbox {
-            Some(m) => {
-                // Caller supplied a Mailbox. The Inbox goes to the
-                // session; the Address is held by external senders.
-                // The handle's `inbox_tx` field (now an Address) is
-                // a fresh clone of the bundled Address so that
-                // `handle.address()` and the caller's pre-built
-                // Address refer to the same target.
-                m.into_parts()
-            }
-            None => {
-                // No caller-supplied Mailbox — build a fresh inbox
-                // and matching address.
-                let m = crate::mailbox::Mailbox::create();
-                m.into_parts()
-            }
-        };
-        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
-
-        let mut extras = Extensions::new();
-        extras.insert(provider.clone());
-        extras.insert(Arc::new(policy.clone()));
-        extras.insert(tools.clone());
-        extras.insert(Arc::new(model_mw.clone()));
-        extras.insert(Arc::new(tool_mw.clone()));
-        extras.insert(Arc::new(params.clone()));
-
-        let child_cx =
-            child_cx(child_id, req.depth, cancel.clone(), shared.clone(), extras, inbox.clone());
-
-        let policy_label = std::any::type_name_of_val(&*policy).to_string();
-        let _ = shared.events.send(Arc::new(AgentSpawned {
-            agent: child_id,
-            parent: req.parent,
-            policy: policy_label,
-        }) as Arc<dyn Event>);
-
-        let history: Vec<Arc<Message>> = req.seed.to_vec();
-        for m in &history {
-            let _ = shared
-                .events
-                .send(Arc::new(MessageAppended { agent: child_id, message: m.clone() })
-                    as Arc<dyn Event>);
-        }
-        let _ = snap_tx.send(HistorySnapshot { messages: history.clone(), turn: 0 });
-
-        let session = Session::new(
-            child_cx,
-            provider,
-            tools,
-            model_mw.into(),
-            tool_mw.into(),
-            history,
-            inbox.clone(),
-            snap_tx,
-            shared.config.clone(),
-        );
-
-        let live = shared.live_agents.clone();
-        let events = shared.events.clone();
-
-        let join = tokio::spawn(async move {
-            let result = policy.run(session).await;
-            live.fetch_sub(1, Ordering::SeqCst);
-            let err_str = result.as_ref().err().map(|e| e.to_string());
-            let _ =
-                events
-                    .send(Arc::new(AgentFinished { agent: child_id, error: err_str })
-                        as Arc<dyn Event>);
-            result
-        });
-
-        Ok(AgentHandle {
-            id: child_id,
-            cancel,
-            address: addr,
-            inbox,
-            snapshot_rx: snap_rx,
-            join: parking_lot::Mutex::new(Some(join)),
-        })
+    /// Release the handle without closing the agent's inbox. The agent runs until its policy
+    /// returns; reach it through its address.
+    pub fn detach(mut self) {
+        self.inbox = None;
     }
 }
 
 impl Drop for AgentHandle {
     fn drop(&mut self) {
-        // Close the inbox so pending recv() calls return None and
-        // the agent's policy can exit. Without this, dropping the
-        // handle leaves the inbox open forever (held by the
-        // spawned task), and Service-style policies that block on
-        // recv() would hang.
-        self.inbox.close();
+        if let Some(inbox) = self.inbox.take() {
+            inbox.0.close();
+        }
+    }
+}
+
+/// Close-only access to an agent's inbox.
+struct InboxCloser(Arc<InboxShared>);
+
+/// Takes a running agent off the network when dropped: removes its route, then closes its
+/// inbox, so a send after the agent finishes consistently fails with [`Error::UnknownAgent`].
+struct Running {
+    id: AgentId,
+    inbox: Arc<InboxShared>,
+    router: Arc<dyn Router>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.router.unregister(self.id);
+        self.inbox.finish();
+    }
+}
+
+struct SpawnTerminal;
+
+#[async_trait]
+impl Terminal<Spawn> for SpawnTerminal {
+    async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
+        let Agent { provider, tools, spawn_mw: _, model_mw, tool_mw, policy, params } = req.agent;
+
+        let shared = req.runtime;
+        if shared.tasks.is_closed() {
+            return Err(Error::ShutDown);
+        }
+        let parent_cancel = req.parent_cancel;
+        let tools = Arc::new(ToolSet::new(tools));
+
+        let cancel = parent_cancel.child_token();
+        let mailbox = match req.inbox {
+            Some(mailbox) => mailbox,
+            None => shared.mailbox()?,
+        };
+        let address = mailbox.address();
+        let (child_id, inbox, router) = mailbox.into_parts();
+        let running = Running { id: child_id, inbox: inbox.shared().clone(), router };
+        let live = req.reservation;
+        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
+
+        let is_resumed = req.resumed.is_some();
+        let resumed = req.resumed.unwrap_or_default();
+        let turn = resumed.iter().filter(|m| m.role == Role::Assistant).count() as u32;
+        let child_cx = Cx::for_agent(
+            child_id,
+            req.depth,
+            turn,
+            cancel.clone(),
+            shared.clone(),
+            inbox.shared().clone(),
+        );
+        let closer = InboxCloser(inbox.shared().clone());
+
+        let spawned: Arc<dyn Event> = Arc::new(AgentSpawned {
+            agent: child_id,
+            parent: req.parent,
+            policy: std::any::type_name_of_val(&*policy).to_string(),
+            resumed: is_resumed,
+        });
+        let appended: Vec<Arc<Message>> = req.repair.into_iter().chain(req.seed).collect();
+        let appended_events = appended.iter().map(|m| {
+            Arc::new(MessageAppended { agent: child_id, message: m.clone() }) as Arc<dyn Event>
+        });
+        shared.record(std::iter::once(spawned).chain(appended_events).collect()).await?;
+
+        let mut history = resumed;
+        history.extend(appended);
+        let _ = snap_tx.send(HistorySnapshot { messages: history.clone(), turn });
+
+        let session = Session {
+            cx: child_cx,
+            provider,
+            params,
+            tools,
+            model_chain: compose(&shared.model_mw, &model_mw, shared.model_terminal.clone()),
+            tool_chain: compose(&shared.tool_mw, &tool_mw, shared.tool_terminal.clone()),
+            history,
+            inbox,
+            snapshot_tx: snap_tx,
+            config: shared.config.clone(),
+        };
+
+        let join = shared.tasks.spawn({
+            let shared = shared.clone();
+            async move {
+                let result = AssertUnwindSafe(policy.run(session))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|panic| {
+                        Err(Error::Join(format!("policy panicked: {}", panic_message(&panic))))
+                    });
+                drop(running);
+                let result = finish(&shared, child_id, result).await;
+                drop(live);
+                result
+            }
+        });
+
+        Ok(AgentHandle {
+            id: child_id,
+            cancel,
+            address,
+            inbox: Some(closer),
+            snapshot_rx: snap_rx,
+            join,
+        })
+    }
+}
+
+/// Journal the agent's `AgentFinished`. A failed write replaces the agent's result.
+async fn finish(
+    shared: &RuntimeShared,
+    agent: AgentId,
+    result: Result<Arc<Message>>,
+) -> Result<Arc<Message>> {
+    let error = result.as_ref().err().map(|e| e.to_string());
+    let finished = Arc::new(AgentFinished { agent, error: error.clone() });
+    match shared.record(vec![finished]).await {
+        Ok(()) => result,
+        Err(Error::Journal(e)) => Err(Error::Journal(match error {
+            Some(agent_error) => format!("{e} (the agent had failed: {agent_error})"),
+            None => e,
+        })),
+        Err(e) => Err(e),
     }
 }
 
@@ -431,24 +580,18 @@ struct ModelCallTerminal;
 
 #[async_trait]
 impl Terminal<ModelCall> for ModelCallTerminal {
-    async fn run(&self, request: Request, cx: Cx) -> Result<Outcome> {
-        let provider = cx
-            .get::<Arc<dyn Provider>>()
-            .ok_or_else(|| Error::Provider("no provider in Cx extensions".into()))?
-            .clone();
-        let cancel = cx.cancel_token();
+    async fn run(&self, req: ModelCallReq) -> Result<Outcome> {
+        let ModelCallReq { request, provider, cx } = req;
         let events = cx.inner.events.clone();
         let agent_id = cx.agent_id();
-
         let on_text = move |t: String| {
             let _ = events.send(Arc::new(TextDelta { agent: agent_id, text: t }) as Arc<dyn Event>);
         };
 
         let (content, stop, usage) =
-            run_provider_stream(provider, request, cancel, on_text).await?;
-        let tool_uses = extract_tool_uses(&content);
-        let message = Arc::new(Message { role: crate::content::Role::ASSISTANT, content });
-        Ok(Outcome { message, stop, tool_uses, usage })
+            run_provider_stream(provider, request, cx.cancel_token(), on_text).await?;
+        let message = Arc::new(Message { role: Role::Assistant, content });
+        Ok(Outcome { message, stop, usage })
     }
 }
 
@@ -456,9 +599,30 @@ struct ToolCallTerminal;
 
 #[async_trait]
 impl Terminal<ToolCall> for ToolCallTerminal {
-    async fn run(&self, invoke: ToolInvoke, cx: Cx) -> Result<crate::content::Content> {
-        invoke.tool.call(invoke.input, cx).await
+    async fn run(&self, invoke: ToolInvoke) -> Result<crate::content::Content> {
+        if !invoke.input.is_object() {
+            return Err(Error::Tool(format!(
+                "invalid tool arguments: expected a JSON object, got: {}",
+                truncated_raw(&invoke.input)
+            )));
+        }
+        let tool = invoke
+            .tools
+            .get(&invoke.name)
+            .ok_or_else(|| Error::Tool(format!("unknown tool: {}", invoke.name)))?;
+        tool.call(invoke.input, invoke.cx).await
     }
 }
 
-pub use crate::event_bus::Observer;
+/// Raw text of a tool input for an error message, cut to a bounded length.
+fn truncated_raw(input: &serde_json::Value) -> String {
+    const MAX_CHARS: usize = 200;
+    let raw = match input {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match raw.char_indices().nth(MAX_CHARS) {
+        Some((cut, _)) => format!("{}...", &raw[..cut]),
+        None => raw,
+    }
+}

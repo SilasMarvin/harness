@@ -1,25 +1,13 @@
 #!/usr/bin/env bash
-#MISE description="Format the harness workspace and all examples with nightly rustfmt (unstable options in rustfmt.toml)"
+#MISE description="Format the harness workspace with nightly rustfmt (unstable options in rustfmt.toml)"
 set -euo pipefail
 
 REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "${REPO_ROOT}"
 
-# rustfmt.toml uses nightly-only options (imports_granularity, group_imports,
-# wrap_comments, format_code_in_doc_comments, normalize_doc_attributes), so
-# format with `+nightly` regardless of the project's default toolchain. The
-# project's dev toolchain stays stable.
-
-echo "==> cargo +nightly fmt --all (workspace)" >&2
+# rustfmt.toml uses nightly-only options, so format with `+nightly` even
+# though the project's dev toolchain is stable.
+echo "==> cargo +nightly fmt --all" >&2
 cargo +nightly fmt --all
-
-HELPER="${REPO_ROOT}/scripts/find-examples.sh"
-if [ -x "${HELPER}" ]; then
-    while IFS= read -r example; do
-        [ -z "${example}" ] && continue
-        echo "==> cargo +nightly fmt (example) ${example}" >&2
-        (cd "${example}" && cargo +nightly fmt)
-    done < <("${HELPER}")
-fi
 
 echo "==> formatted" >&2

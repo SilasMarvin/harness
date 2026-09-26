@@ -1,0 +1,415 @@
+//! Anthropic Messages API provider, and any Anthropic-compatible API (e.g. MiniMax).
+//!
+//! ```no_run
+//! # fn main() -> Result<(), harness_anthropic::BuildError> {
+//! use std::sync::Arc;
+//!
+//! use harness_anthropic::AnthropicBuilder;
+//!
+//! // Reads ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, and ANTHROPIC_BASE_URL.
+//! let provider = Arc::new(AnthropicBuilder::from_env()?.default_model("your-model-id").build()?);
+//! # Ok(())
+//! # }
+//! ```
+
+mod streaming;
+mod wire;
+
+use std::sync::Arc;
+
+use futures::stream::BoxStream;
+use futures::stream::StreamExt;
+use harness_core::Block;
+use harness_core::Image;
+use harness_core::Message;
+use harness_core::Provider;
+use harness_core::ProviderError;
+use harness_core::ProviderErrorKind;
+use harness_core::ProviderEvent;
+use harness_core::RedactedThinking;
+use harness_core::Request;
+use harness_core::Role;
+use harness_core::Text;
+use harness_core::Thinking;
+use harness_core::ToolChoice;
+use harness_core::ToolResult;
+use harness_core::ToolUse;
+use harness_core::block_type;
+use reqwest::Client;
+use serde_json::Map;
+use serde_json::Value;
+use serde_json::json;
+
+use crate::streaming::assemble;
+use crate::wire::ContentBlock;
+use crate::wire::ImageSource;
+use crate::wire::ToolChoice as WireToolChoice;
+
+const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+const DEFAULT_MAX_TOKENS: u32 = 4096;
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// A [`Provider`] for the Anthropic Messages API. Build one with [`Anthropic::builder`] or
+/// [`AnthropicBuilder::from_env`].
+///
+/// Every [`ModelParams`](harness_core::ModelParams) field is sent: `stop` as `stop_sequences`, and
+/// each `extra` entry as a top-level request field. An `extra` key naming a field the provider
+/// already sets fails the call as unsupported.
+#[derive(Clone, Debug)]
+pub struct Anthropic {
+    client: Client,
+    base_url: String,
+    credential: Credential,
+    default_model: String,
+    default_max_tokens: u32,
+}
+
+#[derive(Clone)]
+enum Credential {
+    /// Sent as `x-api-key`.
+    ApiKey(String),
+    /// Sent as `Authorization: Bearer`.
+    AuthToken(String),
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Credential::ApiKey(_) => f.write_str("ApiKey(<redacted>)"),
+            Credential::AuthToken(_) => f.write_str("AuthToken(<redacted>)"),
+        }
+    }
+}
+
+impl Anthropic {
+    /// A builder with nothing set.
+    pub fn builder() -> AnthropicBuilder {
+        AnthropicBuilder::default()
+    }
+
+    pub(crate) fn build_wire(&self, req: &Request) -> Result<wire::Request, ProviderError> {
+        let (system, messages) = split_messages(&req.messages)?;
+        let tools = req
+            .tools
+            .iter()
+            .map(|t| wire::Tool {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.schema.clone(),
+            })
+            .collect();
+        let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
+        let max_tokens = req.params.max_tokens.unwrap_or(self.default_max_tokens);
+        let tool_choice = req.params.tool_choice.as_ref().map(wire_tool_choice);
+
+        Ok(wire::Request {
+            model,
+            max_tokens,
+            system,
+            messages,
+            tools,
+            temperature: req.params.temperature,
+            stream: true,
+            tool_choice,
+            stop_sequences: req.params.stop.clone(),
+            extra: extra_fields(&req.params.extra)?,
+        })
+    }
+}
+
+fn extra_fields(extra: &Map<String, Value>) -> Result<Map<String, Value>, ProviderError> {
+    if let Some(key) = extra.keys().find(|k| wire::Request::FIELDS.contains(&k.as_str())) {
+        return Err(ProviderError::unsupported(format!(
+            "ModelParams::extra key `{key}` names a field the Anthropic provider sets itself"
+        )));
+    }
+    Ok(extra.clone())
+}
+
+/// Why an [`AnthropicBuilder`] could not build a provider.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    /// Neither an API key nor an auth token was set.
+    #[error(
+        "no credential: call `api_key` or `auth_token`, or set ANTHROPIC_API_KEY or \
+         ANTHROPIC_AUTH_TOKEN"
+    )]
+    MissingCredential,
+    /// `from_env` found both credential variables set.
+    #[error("both ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN are set; set only one")]
+    ConflictingCredentials,
+    /// No default model was set.
+    #[error("no model: call `default_model`")]
+    MissingModel,
+    /// An environment variable read by `from_env` is not valid unicode.
+    #[error("environment variable {0} is not valid unicode")]
+    InvalidEnv(&'static str),
+    /// The default HTTP client could not be built.
+    #[error("building the HTTP client failed: {0}")]
+    HttpClient(#[source] reqwest::Error),
+}
+
+/// Configures an [`Anthropic`] provider. A credential and a default model are required.
+#[derive(Default)]
+pub struct AnthropicBuilder {
+    credential: Option<Credential>,
+    base_url: Option<String>,
+    default_model: Option<String>,
+    default_max_tokens: Option<u32>,
+    http_client: Option<Client>,
+}
+
+impl AnthropicBuilder {
+    /// A builder configured from the environment:
+    ///
+    /// - `ANTHROPIC_API_KEY`: sent as `x-api-key`.
+    /// - `ANTHROPIC_AUTH_TOKEN`: sent as a bearer token, for gateways and compatible APIs that
+    ///   expect one. Setting both is an error.
+    /// - `ANTHROPIC_BASE_URL`: replaces the default `https://api.anthropic.com`.
+    ///
+    /// Unset or empty variables are left unconfigured. The model is never read from the
+    /// environment; set it with [`default_model`](Self::default_model).
+    pub fn from_env() -> Result<Self, BuildError> {
+        Self::from_vars(|name| match std::env::var(name) {
+            Ok(v) => Ok(Some(v)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(BuildError::InvalidEnv(name)),
+        })
+    }
+
+    fn from_vars(
+        var: impl Fn(&'static str) -> Result<Option<String>, BuildError>,
+    ) -> Result<Self, BuildError> {
+        let var = |name| var(name).map(|v| v.filter(|v| !v.is_empty()));
+        let credential = match (var("ANTHROPIC_API_KEY")?, var("ANTHROPIC_AUTH_TOKEN")?) {
+            (Some(_), Some(_)) => return Err(BuildError::ConflictingCredentials),
+            (Some(key), None) => Some(Credential::ApiKey(key)),
+            (None, Some(token)) => Some(Credential::AuthToken(token)),
+            (None, None) => None,
+        };
+        Ok(Self { credential, base_url: var("ANTHROPIC_BASE_URL")?, ..Self::default() })
+    }
+
+    /// Authenticate with an API key, sent as `x-api-key`. Replaces any earlier credential.
+    pub fn api_key(mut self, key: impl Into<String>) -> Self {
+        self.credential = Some(Credential::ApiKey(key.into()));
+        self
+    }
+
+    /// Authenticate with a bearer token, sent as `Authorization: Bearer`. Replaces any earlier
+    /// credential.
+    pub fn auth_token(mut self, token: impl Into<String>) -> Self {
+        self.credential = Some(Credential::AuthToken(token.into()));
+        self
+    }
+
+    /// The API root; `/v1/messages` is appended. Defaults to `https://api.anthropic.com`.
+    pub fn base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    /// The model for requests whose `ModelParams::model` is unset. Required.
+    pub fn default_model(mut self, model: impl Into<String>) -> Self {
+        self.default_model = Some(model.into());
+        self
+    }
+
+    /// `max_tokens` for requests whose `ModelParams::max_tokens` is unset. Defaults to 4096.
+    pub fn default_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.default_max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Send requests with `client` instead of a default one.
+    pub fn http_client(mut self, client: Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    /// The configured provider. Fails without a credential or a default model, or if the default
+    /// HTTP client cannot be built.
+    pub fn build(self) -> Result<Anthropic, BuildError> {
+        let credential = self.credential.ok_or(BuildError::MissingCredential)?;
+        let default_model = self.default_model.ok_or(BuildError::MissingModel)?;
+        let client = match self.http_client {
+            Some(client) => client,
+            None => Client::builder().build().map_err(BuildError::HttpClient)?,
+        };
+        Ok(Anthropic {
+            client,
+            base_url: self.base_url.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+            credential,
+            default_model,
+            default_max_tokens: self.default_max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        })
+    }
+}
+
+/// Hoists `Role::System` messages into the top-level `system` string (joined with blank lines) and
+/// converts every other message into a wire `Message`. Tool results travel in user messages, since
+/// the API has no tool role. Consecutive same-role messages are sent as they are; the API merges
+/// them into one turn. Assistant messages with no blocks are omitted, since the API rejects empty
+/// content.
+fn split_messages(
+    messages: &[Arc<Message>],
+) -> Result<(Option<String>, Vec<wire::Message>), ProviderError> {
+    let mut system_chunks: Vec<String> = Vec::new();
+    let mut wire_messages: Vec<wire::Message> = Vec::with_capacity(messages.len());
+    for m in messages {
+        let role = match m.role {
+            Role::System => {
+                for b in &m.content {
+                    let Some(t) = b.as_any().downcast_ref::<Text>() else {
+                        return Err(unsupported(b.as_ref(), "system message"));
+                    };
+                    system_chunks.push(t.text.clone());
+                }
+                continue;
+            }
+            Role::User | Role::Tool => wire::Role::User,
+            Role::Assistant if m.content.is_empty() => continue,
+            Role::Assistant => wire::Role::Assistant,
+        };
+        let content =
+            m.content.iter().map(|b| block_to_wire(b.as_ref())).collect::<Result<_, _>>()?;
+        wire_messages.push(wire::Message { role, content });
+    }
+    let system = if system_chunks.is_empty() { None } else { Some(system_chunks.join("\n\n")) };
+    Ok((system, wire_messages))
+}
+
+fn block_to_wire(b: &dyn Block) -> Result<ContentBlock, ProviderError> {
+    if let Some(block) = media_to_wire(b) {
+        return Ok(block);
+    }
+    let any = b.as_any();
+    if let Some(tr) = any.downcast_ref::<ToolResult>() {
+        let content = tr
+            .content
+            .iter()
+            .map(|b| {
+                media_to_wire(b.as_ref()).ok_or_else(|| unsupported(b.as_ref(), "tool result"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ContentBlock::ToolResult { tool_use_id: tr.id.clone(), is_error: tr.is_error, content })
+    } else if let Some(tu) = any.downcast_ref::<ToolUse>() {
+        Ok(ContentBlock::ToolUse {
+            id: tu.id.clone(),
+            name: tu.name.clone(),
+            input: tool_input_to_wire(&tu.input),
+        })
+    } else if let Some(th) = any.downcast_ref::<Thinking>() {
+        Ok(ContentBlock::Thinking { thinking: th.text.clone(), signature: th.signature.clone() })
+    } else if let Some(rt) = any.downcast_ref::<RedactedThinking>() {
+        Ok(ContentBlock::RedactedThinking { data: rt.data.clone() })
+    } else {
+        Err(unsupported(b, "message"))
+    }
+}
+
+/// The API requires `input` to be an object, so a non-object input (raw, unparseable arguments)
+/// is sent wrapped as `{"raw_arguments": "<raw>"}`.
+fn tool_input_to_wire(input: &Value) -> Value {
+    match input {
+        Value::Object(_) => input.clone(),
+        Value::String(raw) => json!({ "raw_arguments": raw }),
+        other => json!({ "raw_arguments": other.to_string() }),
+    }
+}
+
+/// Text and image: the only blocks a `tool_result` may contain.
+fn media_to_wire(b: &dyn Block) -> Option<ContentBlock> {
+    let any = b.as_any();
+    if let Some(t) = any.downcast_ref::<Text>() {
+        Some(ContentBlock::Text { text: t.text.clone() })
+    } else {
+        any.downcast_ref::<Image>().map(|img| ContentBlock::Image {
+            source: ImageSource::Base64 {
+                media_type: img.media_type.clone(),
+                data: img.data.clone(),
+            },
+        })
+    }
+}
+
+fn unsupported(b: &dyn Block, place: &str) -> ProviderError {
+    ProviderError::unsupported(format!(
+        "Anthropic cannot represent a `{}` block in a {place}",
+        block_type(b)
+    ))
+}
+
+fn wire_tool_choice(c: &ToolChoice) -> WireToolChoice {
+    match c {
+        ToolChoice::Auto => WireToolChoice::Auto,
+        ToolChoice::Required => WireToolChoice::Any,
+        ToolChoice::None => WireToolChoice::None,
+        ToolChoice::Named(name) => WireToolChoice::Tool { name: name.clone() },
+    }
+}
+
+impl Provider for Anthropic {
+    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
+        let wire = match self.build_wire(&request) {
+            Ok(w) => w,
+            Err(e) => return futures::stream::once(async { ProviderEvent::Error(e) }).boxed(),
+        };
+        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        let req_builder =
+            self.client.post(&url).header("anthropic-version", ANTHROPIC_VERSION).json(&wire);
+        let req_builder = match &self.credential {
+            Credential::ApiKey(key) => req_builder.header("x-api-key", key),
+            Credential::AuthToken(token) => req_builder.bearer_auth(token),
+        };
+        let send_fut = req_builder.send();
+        Box::pin(async_stream::stream! {
+            let response = match send_fut.await {
+                Ok(r) => r,
+                Err(e) => {
+                    yield ProviderEvent::Error(ProviderError::transport(format!("{url}: {e}")));
+                    return;
+                }
+            };
+            if !response.status().is_success() {
+                let status = response.status().as_u16();
+                let body = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
+                yield ProviderEvent::Error(http_error(status, &body));
+                return;
+            }
+            let parser = eventsource_stream::EventStream::new(response.bytes_stream());
+            let mut events = Box::pin(assemble(parser.map(|r| r.map_err(sse_error))));
+            while let Some(ev) = events.next().await {
+                yield ev;
+            }
+        })
+    }
+}
+
+/// A failure of the byte stream under the SSE parser is `Transport`; malformed SSE is `Stream`.
+fn sse_error<E: std::fmt::Display>(e: eventsource_stream::EventStreamError<E>) -> ProviderError {
+    match e {
+        eventsource_stream::EventStreamError::Transport(e) => {
+            ProviderError::transport(format!("sse transport: {e}"))
+        }
+        e => ProviderError::stream(format!("sse: {e}")),
+    }
+}
+
+/// Classifies by status, except that an `overloaded_error` body is `Overloaded` whatever the
+/// status.
+fn http_error(status: u16, body: &str) -> ProviderError {
+    let err = ProviderError::http(status, body);
+    let error_type =
+        serde_json::from_str::<wire::ErrorResponse>(body).ok().and_then(|r| r.error.kind);
+    match error_type.as_deref() {
+        Some("overloaded_error") => err.with_kind(ProviderErrorKind::Overloaded),
+        _ => err,
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,127 +1,139 @@
-//! Event bus: fan-out to per-observer queues with drop-oldest + lag
-//! markers, journal append, broadcast for late subscribers.
+//! Event bus: fans every event out to per-observer queues and a broadcast channel for
+//! subscribers. It never journals; the runtime journals durable events before emitting them.
 //!
-//! Spec §9: per-observer queues cap and drop oldest on overflow,
-//! inserting a `Custom { kind: "observer_lagged" }` marker so the
-//! observer can detect the gap. The agent never blocks on an
-//! observer; queue overflow is observed, not awaited on.
+//! Per-observer queues are bounded and drop the oldest event on overflow. The observer then
+//! receives an [`ObserverLagged`] counting the dropped events before the events that survived.
+//! Agents never block on an observer.
 
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::event::Custom;
 use crate::event::Event;
-use crate::journal::Journal;
+use crate::event::ObserverLagged;
 
+/// Receives every event in the runtime, in each agent's order, on its own task. A slow observer
+/// never blocks agents: when its queue overflows it misses the oldest events and receives an
+/// [`ObserverLagged`] saying how many.
 #[async_trait::async_trait]
 pub trait Observer: Send + Sync {
+    /// Handle one event.
     async fn observe(&self, event: &dyn Event);
 }
 
-pub(crate) struct ObserverEntry {
-    pub(crate) queue: Arc<ObserverQueue>,
-}
-
-/// Bounded FIFO per-observer queue. The bus calls `push`; the
-/// observer task calls `recv().await`. The `permits` semaphore
-/// counts the number of items waiting and provides race-free
-/// wakeup.
+/// Bounded FIFO queue feeding one observer task.
 pub(crate) struct ObserverQueue {
-    inner: parking_lot::Mutex<VecDeque<Arc<dyn Event>>>,
-    permits: tokio::sync::Semaphore,
+    state: parking_lot::Mutex<QueueState>,
+    notify: Notify,
     cap: usize,
 }
 
+struct QueueState {
+    events: VecDeque<Arc<dyn Event>>,
+    /// Events dropped since the observer last received a lag marker.
+    dropped: u64,
+    closed: bool,
+}
+
 impl ObserverQueue {
-    pub(crate) fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: NonZeroUsize) -> Self {
         Self {
-            inner: parking_lot::Mutex::new(VecDeque::with_capacity(cap)),
-            permits: tokio::sync::Semaphore::new(0),
-            cap,
+            state: parking_lot::Mutex::new(QueueState {
+                events: VecDeque::with_capacity(cap.get()),
+                dropped: 0,
+                closed: false,
+            }),
+            notify: Notify::new(),
+            cap: cap.get(),
         }
     }
 
-    /// Push an event. If the queue is at capacity, drop the oldest event and
-    /// append a `Custom { kind: "observer_lagged" }` marker immediately after
-    /// the new event so the observer can detect the gap on its next recv.
-    pub(crate) fn push(&self, ev: Arc<dyn Event>) -> usize {
-        let mut q = self.inner.lock();
-        let dropped = if q.len() >= self.cap {
-            q.pop_front();
-            1
-        } else {
-            0
-        };
-        let agent = ev.agent();
-        q.push_back(ev);
-        if dropped > 0 {
-            let marker = Arc::new(Custom {
-                agent,
-                kind: "observer_lagged".into(),
-                data: serde_json::json!({ "dropped": dropped }),
-            }) as Arc<dyn Event>;
-            q.push_back(marker);
+    /// Returns whether an older event was dropped to make room.
+    pub(crate) fn push(&self, ev: Arc<dyn Event>) -> bool {
+        let mut state = self.state.lock();
+        let overflow = state.events.len() >= self.cap;
+        if overflow {
+            state.events.pop_front();
+            state.dropped += 1;
         }
-        self.permits.add_permits(1);
-        dropped
+        state.events.push_back(ev);
+        drop(state);
+        self.notify.notify_one();
+        overflow
     }
 
+    /// Stops accepting events; the observer still receives the ones already queued.
+    pub(crate) fn close(&self) {
+        self.state.lock().closed = true;
+        self.notify.notify_one();
+    }
+
+    /// The next event, or `None` once the queue is closed and drained.
     pub(crate) async fn recv(&self) -> Option<Arc<dyn Event>> {
-        let permit = self.permits.acquire().await.ok()?;
-        permit.forget();
-        self.inner.lock().pop_front()
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut state = self.state.lock();
+                if state.dropped > 0 {
+                    let dropped = std::mem::take(&mut state.dropped);
+                    return Some(Arc::new(ObserverLagged { dropped }));
+                }
+                if let Some(ev) = state.events.pop_front() {
+                    return Some(ev);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
     }
 }
 
-pub struct EventBus {
-    pub(crate) observers: Vec<ObserverEntry>,
-    pub(crate) journal: Option<Arc<dyn Journal>>,
+pub(crate) struct EventBus {
+    pub(crate) observers: Vec<(Arc<ObserverQueue>, JoinHandle<()>)>,
     pub(crate) broadcast: tokio::sync::broadcast::Sender<Arc<dyn Event>>,
-    pub(crate) seq: Arc<AtomicUsize>,
-    pub(crate) shutdown: CancellationToken,
+    /// Cancelled once no more events will be emitted.
+    pub(crate) stop: CancellationToken,
 }
 
 impl EventBus {
+    /// Delivers events until `stop` fires or every sender is gone, then delivers what is still
+    /// queued and waits for each observer to drain its queue.
     pub(crate) async fn run(self, mut rx: mpsc::UnboundedReceiver<Arc<dyn Event>>) {
         loop {
             tokio::select! {
-                biased;
-                _ = self.shutdown.cancelled() => break,
-                ev = rx.recv() => {
-                    let Some(ev): Option<Arc<dyn Event>> = ev else { break };
-                    let agent = ev.agent();
-                    let seq = self.seq.fetch_add(1, Ordering::SeqCst) as u64;
-                    let record = crate::journal::Record {
-                        seq,
-                        ts_millis: now_millis(),
-                        agent,
-                        event: ev.clone(),
-                    };
-                    if let Some(j) = &self.journal {
-                        if let Err(e) = j.append(&record).await {
-                            tracing::error!(error = %e, "journal append failed");
-                        }
+                ev = rx.recv() => match ev {
+                    Some(ev) => self.deliver(ev),
+                    None => break,
+                },
+                _ = self.stop.cancelled() => {
+                    while let Ok(ev) = rx.try_recv() {
+                        self.deliver(ev);
                     }
-                    let _ = self.broadcast.send(ev.clone());
-                    for entry in &self.observers {
-                        entry.queue.push(ev.clone());
-                    }
+                    break;
                 }
             }
         }
+        for (queue, _) in &self.observers {
+            queue.close();
+        }
+        for (_, task) in self.observers {
+            let _ = task.await;
+        }
     }
-}
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    fn deliver(&self, ev: Arc<dyn Event>) {
+        let _ = self.broadcast.send(ev.clone());
+        for (queue, _) in &self.observers {
+            queue.push(ev.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -131,56 +143,72 @@ mod tests {
     use crate::id::AgentId;
 
     fn ev() -> Arc<dyn Event> {
-        Arc::new(AgentFinished { agent: AgentId::alloc(), error: None })
+        Arc::new(AgentFinished { agent: AgentId::new(), error: None })
+    }
+
+    fn lag_count(ev: &Arc<dyn Event>) -> Option<u64> {
+        let lagged = ev.as_any().downcast_ref::<ObserverLagged>()?;
+        assert_eq!(ev.agent(), None);
+        Some(lagged.dropped)
+    }
+
+    fn cap(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn push_within_cap_preserves_order_no_markers() {
-        let q = ObserverQueue::new(4);
-        for _ in 0..3 {
+        let q = ObserverQueue::new(cap(4));
+        let pushed: Vec<_> = (0..3).map(|_| ev()).collect();
+        for e in &pushed {
+            assert!(!q.push(e.clone()));
+        }
+        for e in &pushed {
+            assert!(Arc::ptr_eq(&q.recv().await.unwrap(), e));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overflow_drops_oldest_and_reports_the_gap_first() {
+        let q = ObserverQueue::new(cap(2));
+        let pushed: Vec<_> = (0..3).map(|_| ev()).collect();
+        assert!(!q.push(pushed[0].clone()));
+        assert!(!q.push(pushed[1].clone()));
+        assert!(q.push(pushed[2].clone()), "the third push overflows");
+        assert_eq!(lag_count(&q.recv().await.unwrap()), Some(1));
+        assert!(Arc::ptr_eq(&q.recv().await.unwrap(), &pushed[1]));
+        assert!(Arc::ptr_eq(&q.recv().await.unwrap(), &pushed[2]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sustained_overflow_stays_bounded_with_one_marker() {
+        let q = ObserverQueue::new(cap(2));
+        for _ in 0..100 {
             q.push(ev());
         }
-        for _ in 0..3 {
-            assert!(q.recv().await.unwrap().agent().as_u64() > 0);
-        }
+        assert_eq!(q.state.lock().events.len(), 2);
+        assert_eq!(lag_count(&q.recv().await.unwrap()), Some(98));
+        assert!(lag_count(&q.recv().await.unwrap()).is_none());
+        assert!(lag_count(&q.recv().await.unwrap()).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn overflow_drops_oldest_and_appends_lag_marker() {
-        let q = ObserverQueue::new(2);
+    async fn close_drains_then_ends() {
+        let q = Arc::new(ObserverQueue::new(cap(4)));
         q.push(ev());
-        q.push(ev());
-        let dropped = q.push(ev());
-        assert_eq!(dropped, 1, "one event dropped on overflow");
-        assert!(q.recv().await.is_some());
-        assert!(q.recv().await.is_some());
-        let marker: Arc<dyn Event> = q.recv().await.unwrap();
-        let lag = marker
-            .as_any()
-            .downcast_ref::<Custom>()
-            .expect("last item after overflow must be a Lagged marker");
-        assert_eq!(lag.kind, "observer_lagged");
-        assert_eq!(lag.data["dropped"], 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn multiple_overflows_each_emit_a_marker() {
-        let q = ObserverQueue::new(2);
-        q.push(ev());
-        q.push(ev());
-        q.push(ev());
-        q.push(ev());
-        let mut real = 0;
-        let mut markers = 0;
-        for _ in 0..4 {
-            let ev = q.recv().await.unwrap();
-            if ev.as_any().downcast_ref::<Custom>().is_some() {
-                markers += 1;
-            } else {
-                real += 1;
+        let waiter = tokio::spawn({
+            let q = q.clone();
+            async move {
+                let mut n = 0;
+                while q.recv().await.is_some() {
+                    n += 1;
+                }
+                n
             }
-        }
-        assert_eq!(markers, 2);
-        assert_eq!(real, 2);
+        });
+        tokio::task::yield_now().await;
+        q.push(ev());
+        q.close();
+        assert_eq!(waiter.await.unwrap(), 2);
     }
 }

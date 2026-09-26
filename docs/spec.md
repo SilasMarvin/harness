@@ -1,0 +1,56 @@
+# Harness Spec
+
+Harness is a general-purpose Rust library for building LLM agents. It is for anyone: us and external users. It supplies the building blocks. Users decide how agents behave.
+
+## Layers
+
+| Layer | Crates | Contains |
+|---|---|---|
+| Core | `harness-core` | Mechanism: primitives, traits, runtime, guarantees. No opinions. |
+| Reference | `harness-middleware`, `harness-policies`, `harness-tools`, `harness-anthropic`, `harness-openai`, `harness-journal-*` | Opinionated implementations of core traits that many users will want. Optional. |
+| Test support | `harness-testing` | Scripted providers, in-memory journal, and helpers for testing code built on core. |
+| Examples | `examples/*` | Consumers of the library. Nothing in core or reference depends on them. |
+
+Core never holds or installs a concrete middleware, policy, tool, provider, journal, or limit. A reference crate uses only core's public API; if it needs anything more, core is missing an extension point.
+
+## Extension points
+
+Users can supply their own implementation of every one of these without forking core:
+
+- providers, tools, policies, middleware (spawn, model call, tool call), observers, journals, routers
+- content block types and event types
+- transports: agents may run in one process or across many
+
+Core does not assume a single process: agent ids are globally unique and stable across restarts, addresses do not assume in-process delivery, and all content and events are serializable.
+
+## Guarantees
+
+Core enforces these. Nothing else, core included, may weaken them.
+
+- **Durability.** With a journal installed, every message appended to an agent's history is durably journaled before the agent takes its next step. A failed journal write fails the agent; it is never logged and ignored. Spawn, message, and finish events are durable. Everything else (for example text deltas) is telemetry: best-effort and not journaled.
+- **Ordering.** Each agent's events have a total order, and the journal and every observer see them in that order. Sequence numbers increase monotonically within a journal. There is no ordering across agents.
+- **Observers never block agents.** A slow observer drops events and is told explicitly that it missed them.
+- **Cancellation.** Cancelling an agent cancels its descendants. In-flight model streams and tool calls get the cancel signal. After a cancel, the history (in memory and in the journal) is still valid provider input: every tool use has a tool result.
+- **Loud failure.** Anything unsupported is an error. A provider that cannot represent a block type returns an error; it never drops the block or changes it silently.
+
+## Non-goals
+
+- Sandboxing, permissions, and path confinement. Tools run with the caller's authority. Constraining them is the user's job; reference tools must document that they are unconfined.
+- Prompt design, model choice, and UI.
+- A stable API before 1.0. Break it whenever that serves this spec.
+
+## Deciding where something goes
+
+Work through these in order:
+
+1. **Could a reasonable user want a different behavior?** Then it is not core. Put it in a reference crate. If needed, core adds a trait or hook it plugs into.
+2. **Is there a feature users need to build themselves?** Core provides the mechanism (the data, the hook, the atomic primitive), not the feature. Example: core exposes an atomic live-agent reservation; `harness_middleware::Budget` enforces the limits.
+3. **Does it assume one process?** Redesign it.
+4. **Does it weaken a guarantee?** Not allowed. If existing code violates a guarantee, fix that first.
+5. **Does a user need to fork core to do it?** Then core is missing an extension point. Add one.
+6. **Would it fail silently?** Make it an error.
+
+## Design principles
+
+- Optimize for the ideal future design, not existing patterns. Pay down design debt when you find it instead of encoding it into interfaces.
+- Keep APIs explicit and consistent: one name and one path per concept, and the same conventions across core and reference crates.

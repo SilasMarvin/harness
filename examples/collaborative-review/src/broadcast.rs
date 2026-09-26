@@ -3,14 +3,12 @@ use harness_core::Address;
 use harness_core::Block;
 use harness_core::Content;
 use harness_core::Cx;
-use harness_core::Delivery;
-use harness_core::Signal;
 use harness_core::Text;
 use harness_core::Tool;
+use harness_tools::ToolError;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use tools::ToolError;
 
 pub struct BroadcastTool {
     peers: Vec<Address>,
@@ -36,9 +34,12 @@ impl Tool for BroadcastTool {
         "broadcast_message"
     }
 
+    fn description(&self) -> &str {
+        "Send a message to every peer. With wait_for_response, blocks until at least one peer replies."
+    }
+
     fn schema(&self) -> Value {
         json!({
-            "description": "Send a message to every peer. With wait_for_response, blocks until at least one peer replies.",
             "type": "object",
             "properties": {
                 "content": {
@@ -64,27 +65,22 @@ impl Tool for BroadcastTool {
             }
             .into());
         }
-        let sent_summary = self.broadcast(&content).await;
+        let sent_summary = self.broadcast(&cx, &content).await;
         if !wait_for_response {
             return Ok(vec![Box::new(Text { text: sent_summary }) as Box<dyn Block>]);
         }
-        let wait_summary = self.maybe_wait(&cx).await;
+        let wait_summary = wait(&cx).await?;
         Ok(vec![Box::new(Text { text: format!("{sent_summary}{wait_summary}") }) as Box<dyn Block>])
     }
 }
 
 impl BroadcastTool {
-    async fn broadcast(&self, content: &str) -> String {
+    async fn broadcast(&self, cx: &Cx, content: &str) -> String {
         let mut sent = 0usize;
         let mut closed = 0usize;
-        let delivery = Delivery {
-            from: harness_core::AgentId::alloc(),
-            content: vec![Box::new(Text { text: content.to_string() }) as Box<dyn Block>],
-            correlation: None,
-            reply_to: None,
-        };
         for peer in &self.peers {
-            match peer.send(Signal::Deliver(delivery.clone())).await {
+            let content = vec![Box::new(Text { text: content.to_string() }) as Box<dyn Block>];
+            match cx.send(peer, content).await {
                 Ok(()) => sent += 1,
                 Err(_) => closed += 1,
             }
@@ -98,17 +94,14 @@ impl BroadcastTool {
             )
         }
     }
+}
 
-    async fn maybe_wait(&self, cx: &Cx) -> String {
-        if cx.inbox().try_recv_async().await.is_some_and(|s| matches!(s, Signal::Deliver(_))) {
-            return "; awaited reply.".into();
-        }
-        // Block until a `Deliver` arrives. Non-consuming: the
-        // `Deliver` stays in the inbox for the policy to pick up
-        // on its next iteration.
-        match cx.inbox().wait_for(|s| matches!(s, Signal::Deliver(_))).await {
-            Some(_) => "; awaited reply".into(),
-            None => "; inbox closed, not waiting".into(),
-        }
+/// Block until a peer's message or an interrupt is queued. Non-consuming: the signal stays in the
+/// inbox for the policy to handle on its next iteration.
+async fn wait(cx: &Cx) -> Result<String, harness_core::Error> {
+    match cx.wait_for_signal().await {
+        Ok(()) => Ok("; a peer message or interrupt arrived".into()),
+        Err(harness_core::Error::Closed) => Ok("; inbox closed, not waiting".into()),
+        Err(e) => Err(e),
     }
 }

@@ -1,10 +1,9 @@
-[workspace]
-
 [package]
 name = "single-agent"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Minimal example: one provider, one prompt, one turn, exits when no tool call."
 
@@ -13,8 +12,9 @@ name = "single-agent"
 path = "src/main.rs"
 
 [dependencies]
-harness-core        = { path = "../../crates/harness-core" }
-middleware          = { path = "../../crates/middleware" }
-provider-anthropic  = { path = "../../crates/provider-anthropic" }
-tokio               = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
-anyhow              = "1"
+harness-core        = { workspace = true }
+harness-middleware  = { workspace = true }
+harness-policies    = { workspace = true }
+harness-anthropic   = { workspace = true }
+tokio               = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+anyhow              = { workspace = true }

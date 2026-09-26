@@ -8,4 +8,8 @@ cd "${REPO_ROOT}"
 echo "==> cargo test --workspace --all-targets" >&2
 cargo test --workspace --all-targets
 
+# `--all-targets` skips doctests.
+echo "==> cargo test --workspace --doc" >&2
+cargo test --workspace --doc
+
 echo "==> all tests passed" >&2

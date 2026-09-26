@@ -7,18 +7,19 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::AgentFinished;
+use harness_core::AgentSpawned;
 use harness_core::Block;
 use harness_core::Content;
+use harness_core::Event;
 use harness_core::Message;
+use harness_core::MessageAppended;
+use harness_core::Observer;
+use harness_core::Role;
 use harness_core::Text;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
-use harness_core::event::AgentFinished;
-use harness_core::event::AgentSpawned;
-use harness_core::event::Event;
-use harness_core::event::MessageAppended;
-use harness_core::event::TurnStarted;
-use harness_core::runtime::Observer;
+use harness_core::TurnStarted;
 
 const INPUT_MAX: usize = 200;
 const TOOL_INPUT_MAX: usize = 150;
@@ -73,15 +74,15 @@ fn format_event(event: &dyn Event) -> Option<String> {
 }
 
 fn format_message(msg: &Arc<Message>) -> Option<String> {
-    match msg.role.as_str() {
-        "user" => {
+    match msg.role {
+        Role::User => {
             let t = text_of(&msg.content);
             if t.is_empty() { None } else { Some(format!("[user] {}", truncate(&t, INPUT_MAX))) }
         }
-        "assistant" => format_assistant(&msg.content),
-        "tool" => format_tool_results(&msg.content),
-        // SYSTEM / DEVELOPER messages are noise for this view.
-        _ => None,
+        Role::Assistant => format_assistant(&msg.content),
+        Role::Tool => format_tool_results(&msg.content),
+        // System messages are noise for this view.
+        Role::System => None,
     }
 }
 

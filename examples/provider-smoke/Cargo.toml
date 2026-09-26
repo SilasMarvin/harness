@@ -1,28 +1,20 @@
-[workspace]
-
 [package]
 name = "provider-smoke"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 publish = false
-description = "End-to-end smoke test exercising provider_anthropic / provider_openai against a real API endpoint."
-
-[features]
-default = ["anthropic"]
-anthropic = ["dep:provider-anthropic"]
-openai    = ["dep:provider-openai"]
+description = "End-to-end smoke test exercising harness_anthropic / harness_openai against a real API endpoint."
 
 [[bin]]
 name = "provider-smoke"
 path = "src/main.rs"
-required-features = []
 
 [dependencies]
-harness-core        = { path = "../../crates/harness-core" }
-provider-anthropic  = { path = "../../crates/provider-anthropic", optional = true }
-provider-openai     = { path = "../../crates/provider-openai",    optional = true }
-tokio               = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
-futures             = "0.3"
-anyhow              = "1"
-serde_json          = "1"
+harness-core        = { workspace = true }
+harness-anthropic   = { workspace = true }
+harness-openai      = { workspace = true }
+tokio               = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+futures             = { workspace = true }
+anyhow              = { workspace = true }

@@ -1,0 +1,225 @@
+//! Middleware for the three intercepted operations: [`Spawn`], [`ModelCall`], and [`ToolCall`].
+//!
+//! Each operation declares its input and output types via [`Operation`]. A chain is a shared slice
+//! of [`Middleware`] ending in a core-owned [`Terminal`]; [`Next`] walks it by index. Everything a
+//! middleware needs (including the calling agent's [`Cx`] for in-loop operations) travels inside
+//! the operation's input, so a middleware can rewrite any of it before calling `next`, answer
+//! without calling `next`, or call `next` more than once.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::task_tracker::TaskTrackerToken;
+
+use crate::content::Content;
+use crate::content::Message;
+use crate::content::ToolUse;
+use crate::context::Cx;
+use crate::error::Result;
+use crate::id::AgentId;
+use crate::mailbox::Mailbox;
+use crate::provider::Provider;
+use crate::provider::Request;
+use crate::provider::StopReason;
+use crate::provider::Usage;
+use crate::runtime::Agent;
+use crate::runtime::AgentHandle;
+use crate::runtime::LiveReservation;
+use crate::runtime::RuntimeShared;
+use crate::tool::ToolSet;
+
+/// An intercepted operation, naming its input and output.
+pub trait Operation: Send + Sync + 'static {
+    /// What a middleware receives.
+    type In: Send + 'static;
+    /// What the operation produces.
+    type Out: Send + 'static;
+}
+
+/// A layer around an [`Operation`]. Layer it on a [`Harness`](crate::HarnessBuilder) to wrap
+/// every agent's chain, or on an [`Agent`] to wrap only that agent's; runtime layers run outside
+/// agent layers.
+#[async_trait]
+pub trait Middleware<Op: Operation>: Send + Sync {
+    /// Handle `input`, usually by calling `next` with it, possibly rewritten.
+    async fn handle(&self, input: Op::In, next: Next<Op>) -> Result<Op::Out>;
+}
+
+/// The innermost step of a chain: the operation itself.
+#[async_trait]
+pub trait Terminal<Op: Operation>: Send + Sync {
+    /// Perform the operation.
+    async fn run(&self, input: Op::In) -> Result<Op::Out>;
+}
+
+/// The remainder of a middleware chain. Cheap to clone, so a middleware can retry by running a
+/// clone more than once.
+pub struct Next<Op: Operation> {
+    chain: Arc<[Arc<dyn Middleware<Op>>]>,
+    index: usize,
+    terminal: Arc<dyn Terminal<Op>>,
+}
+
+impl<Op: Operation> Clone for Next<Op> {
+    fn clone(&self) -> Self {
+        Self { chain: self.chain.clone(), index: self.index, terminal: self.terminal.clone() }
+    }
+}
+
+impl<Op: Operation> Next<Op> {
+    /// A chain that runs `chain` outermost-first, then `terminal`.
+    pub fn new(chain: Arc<[Arc<dyn Middleware<Op>>]>, terminal: Arc<dyn Terminal<Op>>) -> Self {
+        Self { chain, index: 0, terminal }
+    }
+
+    /// Run the rest of the chain on `input`.
+    pub async fn run(self, input: Op::In) -> Result<Op::Out> {
+        match self.chain.get(self.index).cloned() {
+            Some(head) => {
+                let next = Next { index: self.index + 1, ..self };
+                head.handle(input, next).await
+            }
+            None => self.terminal.run(input).await,
+        }
+    }
+}
+
+/// Runtime-level middleware wraps per-agent middleware.
+pub(crate) fn compose<Op: Operation>(
+    runtime: &[Arc<dyn Middleware<Op>>],
+    agent: &[Arc<dyn Middleware<Op>>],
+    terminal: Arc<dyn Terminal<Op>>,
+) -> Next<Op> {
+    Next::new(runtime.iter().chain(agent).cloned().collect(), terminal)
+}
+
+/// Spawning an agent.
+pub struct Spawn;
+impl Operation for Spawn {
+    type In = SpawnReq;
+    type Out = AgentHandle;
+}
+
+/// A spawn. Middleware may rewrite `agent` and `seed`; the other facts are read-only, because the
+/// runtime relies on them matching the journal and the agent tree.
+pub struct SpawnReq {
+    /// The agent to spawn.
+    pub agent: Agent,
+    /// Messages that start the agent's history, journaled with its `AgentSpawned`. For a resumed
+    /// agent they follow the resumed history.
+    pub seed: Vec<Arc<Message>>,
+    pub(crate) resumed: Option<Vec<Arc<Message>>>,
+    pub(crate) repair: Option<Arc<Message>>,
+    pub(crate) parent: Option<AgentId>,
+    pub(crate) depth: usize,
+    pub(crate) live_agents: usize,
+    pub(crate) inbox: Option<Mailbox>,
+    pub(crate) parent_cancel: CancellationToken,
+    pub(crate) runtime: Arc<RuntimeShared>,
+    pub(crate) reservation: LiveReservation,
+    pub(crate) _running: TaskTrackerToken,
+}
+
+impl SpawnReq {
+    /// For a resumed agent, the history recovered from its journal, which is not journaled again.
+    /// `None` for a new agent.
+    pub fn resumed(&self) -> Option<&[Arc<Message>]> {
+        self.resumed.as_deref()
+    }
+
+    /// The spawning agent; `None` for a root agent. Reported as `AgentSpawned::parent`.
+    pub fn parent(&self) -> Option<AgentId> {
+        self.parent
+    }
+
+    /// 1 for a root agent, parent depth + 1 for a sub-agent.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Live agents in this runtime, counting the one being spawned. Its slot is reserved before
+    /// the spawn chain runs and released if the spawn fails, so concurrent spawns see distinct
+    /// counts.
+    pub fn live_agents(&self) -> usize {
+        self.live_agents
+    }
+
+    /// The mailbox the agent adopts, taking its id: one reserved with
+    /// [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox), or the resumed agent's own. `None`
+    /// when the agent gets a fresh id.
+    pub fn inbox(&self) -> Option<&Mailbox> {
+        self.inbox.as_ref()
+    }
+}
+
+/// Calling the model.
+pub struct ModelCall;
+impl Operation for ModelCall {
+    type In = ModelCallReq;
+    type Out = Outcome;
+}
+
+/// A model call. The terminal streams `request` through `provider`; middleware may replace
+/// either.
+#[derive(Clone)]
+pub struct ModelCallReq {
+    /// What to send.
+    pub request: Request,
+    /// Where to send it.
+    pub provider: Arc<dyn Provider>,
+    /// The calling agent's context.
+    pub cx: Cx,
+}
+
+/// The result of a model call.
+#[derive(Clone)]
+pub struct Outcome {
+    /// The assistant reply, appended to the agent's history. Its tool uses are the ones
+    /// [`Session::step`](crate::Session::step) dispatches.
+    pub message: Arc<Message>,
+    /// Why the model stopped.
+    pub stop: StopReason,
+    /// Tokens the call used.
+    pub usage: Usage,
+}
+
+impl Outcome {
+    /// The reply's tool uses, in order.
+    pub fn tool_uses(&self) -> Vec<&ToolUse> {
+        self.message.tool_uses()
+    }
+}
+
+/// Calling a tool.
+pub struct ToolCall;
+impl Operation for ToolCall {
+    type In = ToolInvoke;
+    type Out = Content;
+}
+
+/// A tool call. The terminal looks `name` up in `tools` and calls it with `input`; an unknown
+/// name is an error. Middleware sees every call, including ones naming no known tool.
+///
+/// Middleware may rewrite every public field. The call id is read-only: the result is always paired
+/// with the tool use the model issued.
+#[derive(Clone)]
+pub struct ToolInvoke {
+    pub(crate) id: String,
+    /// The tool to call.
+    pub name: String,
+    /// The tool's arguments.
+    pub input: Value,
+    /// The tools `name` is looked up in.
+    pub tools: Arc<ToolSet>,
+    /// The calling agent's context.
+    pub cx: Cx,
+}
+
+impl ToolInvoke {
+    /// Id of the model's tool use this call answers.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
