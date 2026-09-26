@@ -310,27 +310,36 @@ impl std::fmt::Debug for Address {
 }
 
 /// An inbox reserved ahead of a spawn, so peers can be given its [`Address`] before the agent
-/// exists. Reserve with [`Harness::mailbox`](crate::Harness::mailbox) or
-/// [`Cx::mailbox`](crate::Cx::mailbox); the id is registered with the router immediately, so
-/// signals sent before the spawn are queued. Pass it to
+/// exists. Reserve one under a fresh id with [`Harness::mailbox`](crate::Harness::mailbox) or
+/// [`Cx::mailbox`](crate::Cx::mailbox), or under a chosen id with
+/// [`Harness::reserve`](crate::Harness::reserve); the id is registered with the router
+/// immediately, so signals sent before the spawn are queued. Pass it to
 /// [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and the spawned agent takes this id.
 /// Dropping an unspawned mailbox closes it and unregisters the id.
 pub struct Mailbox {
     id: AgentId,
     inbox: Option<Inbox>,
     router: Arc<dyn Router>,
+    /// The id was chosen by the caller rather than generated, so it may already have a journal.
+    adopted: bool,
 }
 
 impl Mailbox {
     pub(crate) fn reserve(router: Arc<dyn Router>) -> Result<Self> {
-        Self::adopt(router, AgentId::new())
+        let mut mailbox = Self::adopt(router, AgentId::new())?;
+        mailbox.adopted = false;
+        Ok(mailbox)
     }
 
     /// Reserve an inbox under an existing id. Fails if `id` is already registered.
     pub(crate) fn adopt(router: Arc<dyn Router>, id: AgentId) -> Result<Self> {
         let inbox = Inbox::new();
         router.register(id, Endpoint { shared: inbox.shared.clone() })?;
-        Ok(Self { id, inbox: Some(inbox), router })
+        Ok(Self { id, inbox: Some(inbox), router, adopted: true })
+    }
+
+    pub(crate) fn is_adopted(&self) -> bool {
+        self.adopted
     }
 
     /// The id the spawned agent will take.

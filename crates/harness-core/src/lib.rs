@@ -12,6 +12,7 @@
 
 #![warn(missing_docs)]
 
+mod cancel;
 mod config;
 mod content;
 mod context;
@@ -20,6 +21,7 @@ mod event;
 mod event_bus;
 mod id;
 mod journal;
+mod lineage;
 mod mailbox;
 mod middleware;
 mod policy;
@@ -30,6 +32,8 @@ mod session;
 mod spawn;
 mod tool;
 
+pub use cancel::CancelCause;
+pub use cancel::CancelScope;
 pub use config::RuntimeConfig;
 pub use content::Block;
 pub use content::Content;
@@ -66,6 +70,7 @@ pub use journal::NoopJournal;
 pub use journal::Record;
 pub use journal::now_millis;
 pub use journal::project;
+pub use lineage::Lineage;
 pub use mailbox::Address;
 pub use mailbox::Delivery;
 pub use mailbox::Endpoint;

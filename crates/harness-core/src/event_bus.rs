@@ -143,7 +143,7 @@ mod tests {
     use crate::id::AgentId;
 
     fn ev() -> Arc<dyn Event> {
-        Arc::new(AgentFinished { agent: AgentId::new(), error: None })
+        Arc::new(AgentFinished { agent: AgentId::new(), error: None, cancel_cause: None })
     }
 
     fn lag_count(ev: &Arc<dyn Event>) -> Option<u64> {

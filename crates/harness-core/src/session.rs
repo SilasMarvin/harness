@@ -100,7 +100,7 @@ impl Session {
     async fn append(&mut self, message: Arc<Message>) -> Result<()> {
         let event =
             Arc::new(MessageAppended { agent: self.cx.agent_id(), message: message.clone() });
-        self.cx.inner.rt.record(vec![event]).await?;
+        self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await?;
         self.history.push(message);
         Ok(())
     }
@@ -305,7 +305,7 @@ impl Session {
     pub async fn next_signal(&mut self) -> Result<Signal> {
         tokio::select! {
             biased;
-            _ = self.cx.inner.cancel.cancelled() => Err(Error::Cancelled),
+            _ = self.cx.inner.scope.token.cancelled() => Err(Error::Cancelled),
             signal = self.inbox.recv() => signal.ok_or(Error::Closed),
         }
     }

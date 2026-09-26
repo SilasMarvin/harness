@@ -27,7 +27,8 @@ pub enum Error {
     #[error("invalid spawn: {0}")]
     InvalidSpawn(String),
 
-    /// The harness has been shut down and accepts no new agents.
+    /// The harness has been shut down: it accepts no new agents, and an agent it stopped
+    /// finishes with this error.
     #[error("the harness is shut down")]
     ShutDown,
 
@@ -36,7 +37,8 @@ pub enum Error {
     #[error("tool uses {0:?} have no results; dispatch them first")]
     UnansweredToolUses(Vec<String>),
 
-    /// [`Cx::emit`](crate::Cx::emit) was given a durable event or one belonging to another agent.
+    /// [`Cx::emit`](crate::Cx::emit) or [`Cx::record`](crate::Cx::record) was given an event it
+    /// does not accept.
     #[error("invalid event: {0}")]
     InvalidEvent(String),
 
@@ -48,7 +50,8 @@ pub enum Error {
     #[error("agent task failed: {0}")]
     Join(String),
 
-    /// The inbox no longer accepts signals, or it closed while waiting for one.
+    /// The inbox no longer accepts signals, or it closed while waiting for one; or the agent has
+    /// finished and records no more events.
     #[error("mailbox closed")]
     Closed,
 

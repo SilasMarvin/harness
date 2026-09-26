@@ -10,15 +10,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
+use crate::cancel::CancelScope;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::ToolUse;
 use crate::context::Cx;
 use crate::error::Result;
 use crate::id::AgentId;
+use crate::lineage::Lineage;
 use crate::mailbox::Mailbox;
 use crate::provider::Provider;
 use crate::provider::Request;
@@ -112,11 +113,12 @@ pub struct SpawnReq {
     pub seed: Vec<Arc<Message>>,
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
     pub(crate) repair: Option<Arc<Message>>,
-    pub(crate) parent: Option<AgentId>,
-    pub(crate) depth: usize,
+    pub(crate) lineage: Lineage,
     pub(crate) live_agents: usize,
     pub(crate) inbox: Option<Mailbox>,
-    pub(crate) parent_cancel: CancellationToken,
+    pub(crate) parent_scope: CancelScope,
+    /// `parent_scope` may not descend from the runtime's root scope.
+    pub(crate) outside_root: bool,
     pub(crate) runtime: Arc<RuntimeShared>,
     pub(crate) reservation: LiveReservation,
     pub(crate) _running: TaskTrackerToken,
@@ -129,14 +131,19 @@ impl SpawnReq {
         self.resumed.as_deref()
     }
 
-    /// The spawning agent; `None` for a root agent. Reported as `AgentSpawned::parent`.
-    pub fn parent(&self) -> Option<AgentId> {
-        self.parent
+    /// The new agent's ancestors, nearest first. Reported as `AgentSpawned::lineage`.
+    pub fn lineage(&self) -> &Lineage {
+        &self.lineage
     }
 
-    /// 1 for a root agent, parent depth + 1 for a sub-agent.
+    /// The new agent's parent; `None` for a root agent.
+    pub fn parent(&self) -> Option<AgentId> {
+        self.lineage.parent()
+    }
+
+    /// 1 for a root agent, parent depth + 1 for any other.
     pub fn depth(&self) -> usize {
-        self.depth
+        self.lineage.depth()
     }
 
     /// Live agents in this runtime, counting the one being spawned. Its slot is reserved before

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use harness_core::AgentFinished;
 use harness_core::AgentSpawned;
+use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::RedactedThinking;
@@ -57,9 +58,18 @@ fn events_round_trip_with_stable_tags() {
         (
             "agent_spawned",
             json!({}),
-            Box::new(AgentSpawned { agent, parent: None, policy: "Chat".into(), resumed: false }),
+            Box::new(AgentSpawned {
+                agent,
+                lineage: Lineage::root(),
+                policy: "Chat".into(),
+                resumed: false,
+            }),
         ),
-        ("agent_finished", json!({}), Box::new(AgentFinished { agent, error: None })),
+        (
+            "agent_finished",
+            json!({}),
+            Box::new(AgentFinished { agent, error: None, cancel_cause: None }),
+        ),
         ("turn_started", json!({"turn": 1}), Box::new(TurnStarted { agent, turn: 1 })),
         ("text_delta", json!({"text": "x"}), Box::new(TextDelta { agent, text: "x".into() })),
         (
@@ -168,4 +178,47 @@ fn usage_total_input_counts_cached_tokens() {
         cache_creation_input_tokens: 1000,
     };
     assert_eq!(usage.total_input(), 1011);
+}
+
+#[test]
+fn agent_spawned_written_with_a_parent_fails_to_load() {
+    let (agent, parent) = (harness_core::AgentId::new(), harness_core::AgentId::new());
+    let old = json!({"event": "agent_spawned", "agent": agent, "parent": parent, "policy": "p"});
+    let err = serde_json::from_value::<Box<dyn harness_core::Event>>(old).err().unwrap();
+    assert!(err.to_string().contains("lineage"), "got: {err}");
+}
+
+#[test]
+fn agent_spawned_round_trips_its_lineage() {
+    let (agent, parent) = (harness_core::AgentId::new(), harness_core::AgentId::new());
+    let lineage = Lineage::root().child(parent);
+    let event: Box<dyn harness_core::Event> = Box::new(AgentSpawned {
+        agent,
+        lineage: lineage.clone(),
+        policy: "p".into(),
+        resumed: true,
+    });
+    let json = serde_json::to_value(&*event).unwrap();
+    assert_eq!(json["lineage"], json!({"ancestors": [parent]}));
+    let back: Box<dyn harness_core::Event> = serde_json::from_value(json).unwrap();
+    assert_eq!(back.as_any().downcast_ref::<AgentSpawned>().unwrap().lineage, lineage);
+}
+
+#[test]
+fn agent_finished_requires_its_cancel_cause() {
+    let agent = harness_core::AgentId::new();
+    let old = json!({"event": "agent_finished", "agent": agent, "error": null});
+    let err = serde_json::from_value::<Box<dyn harness_core::Event>>(old).err().unwrap();
+    assert!(err.to_string().contains("cancel_cause"), "got: {err}");
+
+    let finished: Box<dyn harness_core::Event> = Box::new(AgentFinished {
+        agent,
+        error: Some("the harness is shut down".into()),
+        cancel_cause: Some(harness_core::CancelCause::ShutDown),
+    });
+    let json = serde_json::to_value(&*finished).unwrap();
+    assert_eq!(json["cancel_cause"], "shut_down");
+    let back: Box<dyn harness_core::Event> = serde_json::from_value(json).unwrap();
+    let back = back.as_any().downcast_ref::<AgentFinished>().unwrap();
+    assert_eq!(back.cancel_cause, Some(harness_core::CancelCause::ShutDown));
 }

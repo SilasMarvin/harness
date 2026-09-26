@@ -9,24 +9,27 @@ use serde::Serialize;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::cancel::CancelCause;
 use crate::content::Message;
 use crate::id::AgentId;
+use crate::lineage::Lineage;
 use crate::provider::StopReason;
 
-/// Something that happened in the runtime. [`AgentSpawned`], [`MessageAppended`], and
-/// [`AgentFinished`] are durable: the runtime journals them before the agent proceeds. Every other
-/// event is telemetry, delivered to observers and subscribers best-effort and never journaled.
+/// Something that happened in the runtime. A [durable](Event::durable) event is journaled before
+/// the agent proceeds: the runtime records [`AgentSpawned`], [`MessageAppended`], and
+/// [`AgentFinished`], and an agent records its own custom durable events. Every other event is
+/// telemetry, delivered to observers and subscribers best-effort and never journaled.
 ///
-/// Implement it with `#[typetag::serde]` to define a custom event, and emit it with
-/// [`Cx::emit`](crate::Cx::emit).
+/// Implement it with `#[typetag::serde]` to define a custom event. Emit a telemetry event with
+/// [`Cx::emit`](crate::Cx::emit) and record a durable one with [`Cx::record`](crate::Cx::record).
 #[typetag::serde(tag = "event")]
 pub trait Event: std::fmt::Debug + Send + Sync + 'static {
     /// The agent the event belongs to; `None` for an event about the runtime as a whole, such as
     /// [`ObserverLagged`].
     fn agent(&self) -> Option<AgentId>;
 
-    /// Whether the runtime journals this event. Only the runtime records durable events, so
-    /// [`Cx::emit`](crate::Cx::emit) rejects them.
+    /// Whether the runtime journals this event. [`Cx::emit`](crate::Cx::emit) rejects durable
+    /// events; [`Cx::record`](crate::Cx::record) accepts only durable ones.
     fn durable(&self) -> bool {
         false
     }
@@ -40,8 +43,8 @@ pub trait Event: std::fmt::Debug + Send + Sync + 'static {
 pub struct AgentSpawned {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The spawning agent; `None` for an agent spawned from the [`Harness`](crate::Harness).
-    pub parent: Option<AgentId>,
+    /// The agent's ancestors. A resumed agent keeps the lineage it was first spawned with.
+    pub lineage: Lineage,
     /// Type name of the agent's [`Policy`](crate::Policy).
     pub policy: String,
     /// The agent continues a journaled history rather than starting fresh.
@@ -69,6 +72,19 @@ pub struct AgentFinished {
     pub agent: AgentId,
     /// The agent's error, or `None` if it succeeded.
     pub error: Option<String>,
+    /// Why the agent was cancelled, whatever its policy returned; `None` if it was not.
+    #[serde(deserialize_with = "required")]
+    pub cancel_cause: Option<CancelCause>,
+}
+
+/// Deserializes an `Option` field that must be present, where serde would otherwise read a missing
+/// one as `None`.
+fn required<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(de)
 }
 
 #[typetag::serde(name = "agent_finished")]

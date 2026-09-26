@@ -574,7 +574,9 @@ async fn harness_resume_replays_journal_into_history() {
     let spawned = journal
         .events_of(id)
         .into_iter()
-        .find_map(|e| e.as_any().downcast_ref::<harness_core::AgentSpawned>().map(|s| s.parent))
+        .find_map(|e| {
+            e.as_any().downcast_ref::<harness_core::AgentSpawned>().map(|s| s.lineage.parent())
+        })
         .expect("AgentSpawned is journaled");
     assert!(spawned.is_none(), "a root spawn has no parent");
 

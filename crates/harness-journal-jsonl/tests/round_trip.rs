@@ -10,6 +10,7 @@ use harness_core::AgentSpawned;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Journal;
+use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::Record;
@@ -22,7 +23,7 @@ fn message(agent: AgentId, text: &str) -> Arc<dyn Event> {
 }
 
 fn finished(agent: AgentId) -> Arc<dyn Event> {
-    Arc::new(AgentFinished { agent, error: None })
+    Arc::new(AgentFinished { agent, error: None, cancel_cause: None })
 }
 
 async fn load(journal: &JsonlJournal, agent: AgentId) -> Result<Vec<Record>, Error> {
@@ -154,7 +155,7 @@ async fn load_returns_only_that_agents_records_in_order() {
     journal
         .append(&[Arc::new(AgentSpawned {
             agent: a,
-            parent: None,
+            lineage: Lineage::root(),
             policy: "p".into(),
             resumed: false,
         })])

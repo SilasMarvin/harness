@@ -66,7 +66,8 @@ fn is_unregistered_tag(err: &serde_json::Error, tag: &str) -> bool {
     err.to_string().starts_with(&format!("unknown variant `{tag}`"))
 }
 
-/// Durable storage for agents' spawn, message, and finish events.
+/// Durable storage for agents' durable events: spawn, message, and finish events, and custom events
+/// recorded with [`Cx::record`](crate::Cx::record).
 ///
 /// The runtime appends each durable event when it happens and waits for `append` to return before
 /// the agent takes its next step, so an implementation must not return until the events are
@@ -82,7 +83,7 @@ pub trait Journal: Send + Sync {
 }
 
 /// Rebuild an agent's history from its journal records: the messages of its
-/// `MessageAppended` events, in order.
+/// `MessageAppended` events, in order. Every other event is ignored.
 pub fn project(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>> {
     let mut out = Vec::new();
     for r in records {
@@ -184,7 +185,11 @@ mod tests {
         let record = Record {
             seq: 7,
             ts_millis: 9,
-            event: Arc::new(AgentFinished { agent, error: Some("boom".into()) }),
+            event: Arc::new(AgentFinished {
+                agent,
+                error: Some("boom".into()),
+                cancel_cause: None,
+            }),
         };
         let back: Record = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
         let finished = back.event.as_any().downcast_ref::<AgentFinished>().unwrap();

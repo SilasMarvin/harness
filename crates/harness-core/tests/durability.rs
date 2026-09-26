@@ -23,6 +23,7 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
+use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::Observer;
@@ -264,9 +265,9 @@ async fn shutdown_delivers_queued_events_and_ends_observer_tasks() {
         let journaled = journal.events_of(*id);
         assert!(journaled.last().unwrap().as_any().downcast_ref::<AgentFinished>().is_some());
     }
-    let cancelled = journal.events_of(waiter.id()).last().unwrap().clone();
-    let cancelled = cancelled.as_any().downcast_ref::<AgentFinished>().unwrap();
-    assert_eq!(cancelled.error.as_deref(), Some("cancelled"));
+    let stopped = journal.events_of(waiter.id()).last().unwrap().clone();
+    let stopped = stopped.as_any().downcast_ref::<AgentFinished>().unwrap();
+    assert_eq!(stopped.error.as_deref(), Some(Error::ShutDown.to_string().as_str()));
     assert_eq!(Arc::strong_count(&log), 1, "the observer task has exited and dropped its observer");
 }
 
@@ -524,8 +525,12 @@ fn answered(ids: &[&str]) -> Message {
 async fn crashed_run(journal: &MemoryJournal, messages: Vec<Message>) -> AgentId {
     use harness_core::Journal;
     let agent = AgentId::new();
-    let mut events: Vec<Arc<dyn Event>> =
-        vec![Arc::new(AgentSpawned { agent, parent: None, policy: "p".into(), resumed: false })];
+    let mut events: Vec<Arc<dyn Event>> = vec![Arc::new(AgentSpawned {
+        agent,
+        lineage: Lineage::root(),
+        policy: "p".into(),
+        resumed: false,
+    })];
     events.extend(
         messages
             .into_iter()

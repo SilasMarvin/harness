@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Agent;
+use harness_core::CancelScope;
 use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Error;
@@ -19,6 +20,7 @@ use harness_middleware::TurnLimit;
 use harness_policies::Chat;
 use harness_policies::Service;
 use harness_testing::MemoryJournal;
+use harness_testing::Network;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::text_of;
@@ -232,6 +234,34 @@ async fn max_depth_rejects_a_sub_agent_below_the_limit() {
         }
         harness.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn max_depth_applies_to_a_child_spawned_in_another_runtime() {
+    let network = Network::new();
+    let parent_node = Harness::builder().router(network.node()).build();
+    let parent = Cx::for_test(&parent_node);
+    let grandchild_lineage = parent.child_lineage().child(harness_core::AgentId::new());
+    for (max_depth, allowed) in [(2, false), (3, true)] {
+        let node = Harness::builder()
+            .router(network.node())
+            .layer_spawn(Arc::new(Budget::new().max_depth(max_depth)))
+            .build();
+        let agent = Agent::new(ScriptedProvider::builder().text("ok").build(), Arc::new(Chat));
+        let result = node
+            .spawn(agent)
+            .prompt("go")
+            .child_of(grandchild_lineage.clone())
+            .under(&CancelScope::new())
+            .execute()
+            .await;
+        match allowed {
+            true => assert!(result.unwrap().join().await.is_ok(), "max_depth {max_depth}"),
+            false => assert!(is_exceeded(&result, "depth"), "max_depth {max_depth}"),
+        }
+        node.shutdown().await;
+    }
+    parent_node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

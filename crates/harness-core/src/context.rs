@@ -2,15 +2,23 @@ use std::any::Any;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::cancel::CancelCause;
+use crate::cancel::CancelScope;
 use crate::content::Content;
 use crate::error::Error;
 use crate::error::Result;
+use crate::event::AgentFinished;
+use crate::event::AgentSpawned;
 use crate::event::Event;
+use crate::event::MessageAppended;
+use crate::event::Unknown;
 use crate::id::AgentId;
+use crate::lineage::Lineage;
 use crate::mailbox::Address;
 use crate::mailbox::Delivery;
 use crate::mailbox::InboxShared;
@@ -18,6 +26,7 @@ use crate::mailbox::Mailbox;
 use crate::mailbox::Signal;
 use crate::runtime::Agent;
 use crate::runtime::RuntimeShared;
+use crate::runtime::Writer;
 
 /// An agent's view of the runtime, shared by its policy, middleware, and tools: its identity,
 /// cancellation, messaging, events, extensions, and sub-agent spawning. Cheap to clone.
@@ -28,54 +37,44 @@ pub struct Cx {
 
 pub(crate) struct CxInner {
     pub(crate) agent_id: AgentId,
-    pub(crate) depth: usize,
-    pub(crate) cancel: CancellationToken,
+    pub(crate) lineage: Lineage,
+    pub(crate) scope: CancelScope,
+    /// Fixed the first time it is read after the agent is cancelled.
+    pub(crate) cause: OnceLock<CancelCause>,
     pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
     pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
     pub(crate) turn: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) inbox: Arc<InboxShared>,
+    pub(crate) writer: Arc<Writer>,
 }
 
 impl Cx {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        agent_id: AgentId,
-        depth: usize,
-        cancel: CancellationToken,
-        events: mpsc::UnboundedSender<Arc<dyn Event>>,
-        extensions: Extensions,
-        rt: Arc<RuntimeShared>,
-        turn: Arc<std::sync::atomic::AtomicU32>,
-        inbox: Arc<InboxShared>,
-    ) -> Self {
-        Self {
-            inner: Arc::new(CxInner {
-                agent_id,
-                depth,
-                cancel,
-                events,
-                extensions,
-                rt,
-                turn,
-                inbox,
-            }),
-        }
-    }
-
     /// A `Cx` for a new agent whose turn counter starts at `turn`. Every agent sees the runtime's
     /// extensions.
     pub(crate) fn for_agent(
         agent_id: AgentId,
-        depth: usize,
+        lineage: Lineage,
         turn: u32,
-        cancel: CancellationToken,
+        scope: CancelScope,
         runtime: Arc<RuntimeShared>,
         inbox: Arc<InboxShared>,
+        writer: Arc<Writer>,
     ) -> Self {
-        let extensions = runtime.extensions.clone();
-        let turn = Arc::new(std::sync::atomic::AtomicU32::new(turn));
-        Self::new(agent_id, depth, cancel, runtime.events.clone(), extensions, runtime, turn, inbox)
+        Self {
+            inner: Arc::new(CxInner {
+                agent_id,
+                lineage,
+                scope,
+                cause: OnceLock::new(),
+                events: runtime.events.clone(),
+                extensions: runtime.extensions.clone(),
+                turn: Arc::new(std::sync::atomic::AtomicU32::new(turn)),
+                rt: runtime,
+                inbox,
+                writer,
+            }),
+        }
     }
 
     /// This agent's id.
@@ -83,9 +82,21 @@ impl Cx {
         self.inner.agent_id
     }
 
-    /// 1 for a root agent, parent depth + 1 for a sub-agent.
+    /// This agent's ancestors, nearest first.
+    pub fn lineage(&self) -> &Lineage {
+        &self.inner.lineage
+    }
+
+    /// The lineage of a child of this agent. Sub-agents spawned with [`Cx::spawn`] get it; pass it
+    /// to [`SpawnBuilder::child_of`](crate::SpawnBuilder::child_of) to make an agent spawned
+    /// elsewhere a child of this one.
+    pub fn child_lineage(&self) -> Lineage {
+        self.inner.lineage.child(self.inner.agent_id)
+    }
+
+    /// 1 for a root agent, parent depth + 1 for any other. Derived from [`lineage`](Self::lineage).
     pub fn depth(&self) -> usize {
-        self.inner.depth
+        self.inner.lineage.depth()
     }
 
     /// Model calls this agent has started, counting those before a resume. During a call, that
@@ -95,13 +106,33 @@ impl Cx {
     }
 
     /// This agent's cancellation token. It is cancelled with the agent and its ancestors.
+    /// Cancelling it directly records no cause; use [`cancel`](Self::cancel) instead.
     pub fn cancel_token(&self) -> CancellationToken {
-        self.inner.cancel.clone()
+        self.inner.scope.token()
     }
 
     /// Cancel this agent and its descendants.
     pub fn cancel(&self) {
-        self.inner.cancel.cancel();
+        self.inner.scope.cancel();
+    }
+
+    /// Why this agent was cancelled; `None` while it is not. The cause is
+    /// [`CancelCause::Cancelled`] if this agent, an ancestor whose token its own descends from, or
+    /// a [`CancelScope`] it was spawned under was cancelled on purpose, and
+    /// [`CancelCause::ShutDown`] if only the runtime's shutdown cancelled it. A token cancelled
+    /// directly counts as a cancel unless the runtime is shutting down. The cause is fixed the
+    /// first time it is read after the cancel.
+    pub fn cancel_cause(&self) -> Option<CancelCause> {
+        if !self.inner.scope.is_cancelled() {
+            return None;
+        }
+        Some(*self.inner.cause.get_or_init(|| {
+            if self.inner.scope.cancelled_on_purpose() || !self.inner.rt.is_shutting_down() {
+                CancelCause::Cancelled
+            } else {
+                CancelCause::ShutDown
+            }
+        }))
     }
 
     /// Reserve an inbox for an agent this agent will spawn. See [`Mailbox`].
@@ -132,7 +163,7 @@ impl Cx {
             .await?;
         tokio::select! {
             biased;
-            _ = self.inner.cancel.cancelled() => Err(Error::Cancelled),
+            _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
             reply = pending.wait() => reply,
         }
     }
@@ -151,31 +182,62 @@ impl Cx {
     pub async fn wait_for_signal(&self) -> Result<()> {
         tokio::select! {
             biased;
-            _ = self.inner.cancel.cancelled() => Err(Error::Cancelled),
+            _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
             ready = self.inner.inbox.wait_for_signal() => ready,
         }
     }
 
     /// Send a telemetry event to observers and subscribers. Fails with [`Error::InvalidEvent`]
-    /// for a [durable](Event::durable) event, which only the runtime records, and for an event
-    /// that does not belong to this agent.
+    /// for a [durable](Event::durable) event, which [`record`](Self::record) takes, and for an
+    /// event that does not belong to this agent.
     pub fn emit<E: Event>(&self, event: E) -> Result<()> {
         if event.durable() {
             return Err(Error::InvalidEvent(format!(
-                "`{}` is durable; only the runtime records durable events",
+                "`{}` is durable; record it with Cx::record",
                 event.typetag_name()
             )));
         }
-        if event.agent() != Some(self.agent_id()) {
-            return Err(Error::InvalidEvent(format!(
-                "`{}` belongs to {:?}, not to the emitting agent {}",
-                event.typetag_name(),
-                event.agent(),
-                self.agent_id()
-            )));
-        }
+        self.check_owner(&event)?;
         self.telemetry(event);
         Ok(())
+    }
+
+    /// Journal a custom durable event of this agent, then send it to observers and subscribers.
+    /// It takes its place in the agent's order: the journal and every observer see it in the same
+    /// position relative to the agent's other durable events. Returns once it is journaled; a
+    /// failed write is an [`Error::Journal`].
+    ///
+    /// Fails with [`Error::InvalidEvent`] for a telemetry event, an event that does not belong to
+    /// this agent, and the runtime's own durable events ([`AgentSpawned`], [`MessageAppended`],
+    /// [`AgentFinished`], [`Unknown`](crate::Unknown)). Fails with [`Error::Closed`] once the
+    /// agent's `AgentFinished` is recorded.
+    pub async fn record<E: Event>(&self, event: E) -> Result<()> {
+        if !event.durable() {
+            return Err(Error::InvalidEvent(format!(
+                "`{}` is telemetry; send it with Cx::emit",
+                event.typetag_name()
+            )));
+        }
+        if is_core_event::<E>() {
+            return Err(Error::InvalidEvent(format!(
+                "`{}` is recorded only by the runtime",
+                event.typetag_name()
+            )));
+        }
+        self.check_owner(&event)?;
+        self.inner.writer.record(&self.inner.rt, vec![Arc::new(event)]).await
+    }
+
+    fn check_owner(&self, event: &dyn Event) -> Result<()> {
+        if event.agent() == Some(self.agent_id()) {
+            return Ok(());
+        }
+        Err(Error::InvalidEvent(format!(
+            "`{}` belongs to {:?}, not to agent {}",
+            event.typetag_name(),
+            event.agent(),
+            self.agent_id()
+        )))
     }
 
     /// Send an event the runtime built for this agent.
@@ -194,7 +256,9 @@ impl Cx {
         &self.inner.extensions
     }
 
-    /// Begin spawning a sub-agent of this agent. Configure the returned builder with
+    /// Begin spawning a sub-agent of this agent, with this agent's
+    /// [`child_lineage`](Self::child_lineage) and a cancel token that is a child of this agent's.
+    /// Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt) or [`history`](crate::SpawnBuilder::history), then
     /// [`execute`](crate::SpawnBuilder::execute) it.
     pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
@@ -203,19 +267,31 @@ impl Cx {
 
     /// Build a `Cx` for testing a `Tool` outside an agent. The returned `Cx` belongs to a "test
     /// agent" that never runs: it has a registered `AgentId`, an open inbox that nothing drains, a
-    /// real cancel token, and the runtime's extensions, but no session or policy. Requests made
-    /// through it receive their replies.
+    /// cancel token of its own that shutdown also cancels, and the runtime's extensions, but no
+    /// session or policy. Requests made through it receive their replies.
     ///
-    /// Sub-agents spawned from this `Cx` have the test agent's `AgentId` as their `parent`. The
-    /// test agent itself does not appear in the event log unless a tool emits events on its
-    /// behalf.
+    /// The test agent is a root agent. Sub-agents spawned from this `Cx` have it as their parent.
+    /// It does not appear in the event log unless a tool emits or records events on its behalf.
     pub fn for_test(harness: &crate::runtime::Harness) -> Self {
         let shared = harness.shared.clone();
         let (id, inbox, _) =
             shared.mailbox().expect("the router registers a fresh agent id").into_parts();
         let inbox = inbox.shared().clone();
-        Self::for_agent(id, 0, 0, shared.cancel_root.clone(), shared, inbox)
+        let scope = shared.root.child();
+        Self::for_agent(id, Lineage::root(), 0, scope, shared, inbox, Writer::new())
     }
+}
+
+/// Whether `E` is one of the durable events only the runtime records.
+fn is_core_event<E: Event>() -> bool {
+    let id = TypeId::of::<E>();
+    [
+        TypeId::of::<AgentSpawned>(),
+        TypeId::of::<MessageAppended>(),
+        TypeId::of::<AgentFinished>(),
+        TypeId::of::<Unknown>(),
+    ]
+    .contains(&id)
 }
 
 /// A type map of shared values, one per type.
@@ -252,7 +328,7 @@ impl std::fmt::Debug for Cx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cx")
             .field("agent_id", &self.inner.agent_id)
-            .field("depth", &self.inner.depth)
+            .field("lineage", &self.inner.lineage)
             .field("turn", &self.turn())
             .finish()
     }

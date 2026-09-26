@@ -27,10 +27,10 @@ Core does not assume a single process: agent ids are globally unique and stable 
 
 Core enforces these. Nothing else, core included, may weaken them.
 
-- **Durability.** With a journal installed, every message appended to an agent's history is durably journaled before the agent takes its next step. A failed journal write fails the agent; it is never logged and ignored. Spawn, message, and finish events are durable. Everything else (for example text deltas) is telemetry: best-effort and not journaled.
+- **Durability.** With a journal installed, every message appended to an agent's history is durably journaled before the agent takes its next step. A failed journal write fails the agent; it is never logged and ignored. Spawn, message, and finish events are durable, as are custom durable events an agent records with `Cx::record`; each agent's durable events are journaled in that agent's order. Everything else (for example text deltas) is telemetry: best-effort and not journaled.
 - **Ordering.** Each agent's events have a total order, and the journal and every observer see them in that order. Sequence numbers increase monotonically within a journal. There is no ordering across agents.
 - **Observers never block agents.** A slow observer drops events and is told explicitly that it missed them.
-- **Cancellation.** Cancelling an agent cancels its descendants. In-flight model streams and tool calls get the cancel signal. After a cancel, the history (in memory and in the journal) is still valid provider input: every tool use has a tool result.
+- **Cancellation.** Cancelling an agent synchronously cancels every descendant whose token descends from its token, including agents spawned `under` a scope it controls. Shutdown is not a cancel: an agent reports which of the two stopped it, and one stopped by shutdown finishes with `ShutDown` rather than `Cancelled`, in the journal and to its joiner. Propagation across runtimes is built on lineage and `under` (for example by `harness-tree`); core promises nothing across a partition. In-flight model streams and tool calls get the cancel signal. After a cancel, the history (in memory and in the journal) is still valid provider input: every tool use has a tool result.
 - **Loud failure.** Anything unsupported is an error. A provider that cannot represent a block type returns an error; it never drops the block or changes it silently.
 
 ## Non-goals
