@@ -554,6 +554,7 @@ dependencies = [
  "async-trait",
  "futures",
  "harness-testing",
+ "hegeltest",
  "parking_lot",
  "serde",
  "serde_json",
