@@ -6,7 +6,7 @@
 //! this process. The router hands each signal to the recipient's [`Endpoint`], the push side of
 //! its inbox.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -101,8 +101,9 @@ pub(crate) struct InboxShared {
 
 struct InboxState {
     queue: VecDeque<Signal>,
-    /// Requests awaiting a reply, keyed by correlation.
-    pending: HashMap<Uuid, oneshot::Sender<Delivery>>,
+    /// Requests awaiting a reply, keyed by correlation. Correlations are UUIDv7s, so the map is
+    /// in request order and `finish` fails pending requests in the order they were made.
+    pending: BTreeMap<Uuid, oneshot::Sender<Delivery>>,
     /// No more signals are queued. Replies to pending requests are still handed over.
     closed: bool,
     /// The agent has stopped: nothing is accepted, and no request can await a reply.
@@ -114,7 +115,7 @@ impl InboxShared {
         Arc::new(Self {
             state: Mutex::new(InboxState {
                 queue: VecDeque::new(),
-                pending: HashMap::new(),
+                pending: BTreeMap::new(),
                 closed: false,
                 finished: false,
             }),

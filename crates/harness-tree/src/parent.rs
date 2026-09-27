@@ -7,6 +7,7 @@ use harness_core::AgentId;
 use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Result;
+use indexmap::IndexSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::child::Answer;
@@ -266,10 +267,8 @@ impl Shared {
                 .filter(|(_, l)| !l.detached && l.cancel == CancelProgress::Requested)
                 .map(|(child, _)| *child)
                 .collect();
-            let mut parents: Vec<AgentId> =
+            let parents: IndexSet<AgentId> =
                 state.links.values().filter(|l| l.watched()).map(|l| l.parent).collect();
-            parents.sort();
-            parents.dedup();
             (pending, parents)
         };
         for child in pending {

@@ -23,6 +23,7 @@ harness-tree        = { path = "crates/harness-tree" }
 tokio         = "1.52"
 tokio-util    = { version = "0.7", features = ["rt"] }
 futures       = "0.3"
+indexmap      = "2"
 async-trait   = "0.1"
 async-stream  = "0.3"
 anyhow        = "1"

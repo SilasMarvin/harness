@@ -629,6 +629,7 @@ dependencies = [
  "harness-core",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -659,6 +660,7 @@ dependencies = [
  "harness-core",
  "harness-policies",
  "harness-testing",
+ "indexmap",
  "parking_lot",
  "serde",
  "serde_json",

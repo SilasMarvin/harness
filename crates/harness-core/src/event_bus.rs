@@ -108,16 +108,17 @@ impl EventBus {
     pub(crate) async fn run(self, mut rx: mpsc::UnboundedReceiver<Arc<dyn Event>>) {
         loop {
             tokio::select! {
-                ev = rx.recv() => match ev {
-                    Some(ev) => self.deliver(ev),
-                    None => break,
-                },
+                biased;
                 _ = self.stop.cancelled() => {
                     while let Ok(ev) = rx.try_recv() {
                         self.deliver(ev);
                     }
                     break;
                 }
+                ev = rx.recv() => match ev {
+                    Some(ev) => self.deliver(ev),
+                    None => break,
+                },
             }
         }
         for (queue, _) in &self.observers {

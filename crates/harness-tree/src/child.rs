@@ -330,7 +330,7 @@ impl Shared {
             let records = self.load(child).await?;
             if !records.iter().any(|r| r.event.as_any().is::<AgentSpawned>()) {
                 self.record(ChildNotSpawned { agent: self.service, child }).await?;
-                self.state.lock().hosted.remove(&child);
+                self.state.lock().hosted.shift_remove(&child);
                 continue;
             }
             let Some(finish) = last_finish(&records) else { continue };

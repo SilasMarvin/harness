@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use harness_core::AgentId;
 use harness_core::CancelScope;
 use harness_core::Record;
+use indexmap::IndexMap;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -20,16 +21,18 @@ use crate::events::ChildSpawned;
 use crate::events::FinishReported;
 use crate::protocol::ChildOutcome;
 
+/// `links` and `hosted` iterate in the order their entries were recorded, so the work a service
+/// starts from them (cancel fan-out, recovery) happens in the same order on every run.
 #[derive(Default)]
 pub(crate) struct State {
     /// Children this service linked, as the parent's side.
-    pub(crate) links: HashMap<AgentId, Link>,
+    pub(crate) links: IndexMap<AgentId, Link>,
     /// The running watcher of each parent with open links, stopped by cancelling its token.
     pub(crate) watchers: HashMap<AgentId, CancellationToken>,
     /// Callers waiting for a linked child to detach.
     pub(crate) waiters: HashMap<AgentId, Vec<oneshot::Sender<ChildOutcome>>>,
     /// Children this service spawned, as the child's side.
-    pub(crate) hosted: HashMap<AgentId, Hosted>,
+    pub(crate) hosted: IndexMap<AgentId, Hosted>,
     /// Accepted cancels, as (child, service that sent the cancel).
     pub(crate) cancelled: HashSet<(AgentId, AgentId)>,
 }
@@ -117,7 +120,7 @@ impl State {
             } else if let Some(e) = event.downcast_ref::<ChildSpawned>() {
                 state.hosted.insert(e.child, Hosted::new(e.parent_service));
             } else if let Some(e) = event.downcast_ref::<ChildNotSpawned>() {
-                state.hosted.remove(&e.child);
+                state.hosted.shift_remove(&e.child);
             } else if let Some(e) = event.downcast_ref::<ChildCancelled>() {
                 state.cancelled.insert((e.child, e.by));
             } else if let Some(e) = event.downcast_ref::<FinishReported>() {
