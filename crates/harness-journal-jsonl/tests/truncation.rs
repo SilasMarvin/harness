@@ -1,0 +1,136 @@
+//! Opening a journal cut short at every byte offset recovers exactly its complete lines.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use futures::StreamExt;
+use futures::TryStreamExt;
+use harness_core::AgentFinished;
+use harness_core::AgentId;
+use harness_core::AgentSpawned;
+use harness_core::Custom;
+use harness_core::Event;
+use harness_core::Journal;
+use harness_core::Lineage;
+use harness_core::Message;
+use harness_core::MessageAppended;
+use harness_core::Record;
+use harness_core::Role;
+use harness_core::ToolResult;
+use harness_core::ToolUse;
+use harness_journal_jsonl::JsonlJournal;
+use harness_testing::MemoryJournal;
+use serde_json::Value;
+use serde_json::json;
+
+fn spawned(agent: AgentId, lineage: Lineage) -> Arc<dyn Event> {
+    Arc::new(AgentSpawned { agent, lineage, policy: "p".into(), resumed: false })
+}
+
+fn appended(agent: AgentId, message: Message) -> Arc<dyn Event> {
+    Arc::new(MessageAppended { agent, message: Arc::new(message) })
+}
+
+fn finished(agent: AgentId, error: Option<&str>) -> Arc<dyn Event> {
+    Arc::new(AgentFinished { agent, error: error.map(Into::into), cancel_cause: None })
+}
+
+/// Batches of events for three agents, appended one batch per `append` call.
+fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<dyn Event>>> {
+    let tool_use = ToolUse { id: "t1".into(), name: "read".into(), input: json!({"path": "ä"}) };
+    let tool_result = ToolResult { id: "t1".into(), content: Vec::new(), is_error: false };
+    vec![
+        vec![spawned(a, Lineage::root())],
+        vec![spawned(b, Lineage::new(vec![a])), appended(a, Message::user("héllo — 日本語 🦀"))],
+        vec![
+            appended(b, Message { role: Role::Assistant, content: vec![Box::new(tool_use)] }),
+            appended(b, Message::tool_results(vec![Box::new(tool_result)])),
+        ],
+        vec![Arc::new(Custom { agent: c, kind: "note".into(), data: json!({"ok": "✓"}) })],
+        vec![finished(b, Some("boom"))],
+        vec![appended(a, Message::assistant("done ✅")), finished(a, None)],
+    ]
+}
+
+/// A record's sequence number and event as JSON, leaving out the timestamp, which differs between
+/// journals.
+fn comparable(records: Vec<Record>) -> Vec<(u64, Value)> {
+    records.into_iter().map(|r| (r.seq, serde_json::to_value(&r.event).unwrap())).collect()
+}
+
+async fn load(journal: &dyn Journal, agent: AgentId) -> Vec<(u64, Value)> {
+    comparable(journal.load(agent).try_collect().await.unwrap())
+}
+
+/// A complete journal file and the events it holds, one per line.
+struct Written {
+    agents: [AgentId; 3],
+    events: Vec<Arc<dyn Event>>,
+    bytes: Vec<u8>,
+    /// Offset just past each line's newline.
+    line_ends: Vec<usize>,
+}
+
+/// Writes the first `cut` bytes of `written` to `path`, opens it, and checks that the journal holds
+/// exactly the complete lines and that a further append is numbered after them and survives a
+/// reopen.
+async fn check_prefix(written: &Written, path: &Path, cut: usize) {
+    let Written { agents, events, bytes, line_ends } = written;
+    std::fs::write(path, &bytes[..cut]).unwrap();
+    let complete = line_ends.iter().take_while(|end| **end <= cut).count();
+    let complete_len = if complete == 0 { 0 } else { line_ends[complete - 1] };
+
+    let journal = JsonlJournal::open(path).await.unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+    assert_eq!(std::fs::metadata(path).unwrap().len(), complete_len as u64, "cut {cut}");
+
+    let reference = MemoryJournal::new();
+    reference.append(&events[..complete]).await.unwrap();
+    for &agent in agents {
+        let expected = load(reference.as_ref(), agent).await;
+        let expected_seqs: Vec<u64> = (0..complete as u64)
+            .filter(|seq| events[*seq as usize].agent() == Some(agent))
+            .collect();
+        assert_eq!(expected.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), expected_seqs);
+        assert_eq!(load(&journal, agent).await, expected, "cut {cut}: agent {agent}");
+    }
+
+    let probe = finished(agents[2], Some("probe"));
+    journal.append(std::slice::from_ref(&probe)).await.unwrap();
+    drop(journal);
+    let reopened = JsonlJournal::open(path).await.unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+    reference.append(&[probe]).await.unwrap();
+    let loaded = load(&reopened, agents[2]).await;
+    assert_eq!(loaded.last().map(|(seq, _)| *seq), Some(complete as u64), "cut {cut}");
+    assert_eq!(loaded, load(reference.as_ref(), agents[2]).await, "cut {cut}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_every_prefix_recovers_exactly_its_complete_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let agents = [AgentId::new(), AgentId::new(), AgentId::new()];
+    let batches = batches(agents);
+
+    let full_path = dir.path().join("full.jsonl");
+    {
+        let journal = JsonlJournal::open(&full_path).await.unwrap();
+        for batch in &batches {
+            journal.append(batch).await.unwrap();
+        }
+    }
+    let bytes = std::fs::read(&full_path).unwrap();
+    let line_ends: Vec<usize> =
+        bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i + 1).collect();
+    let events: Vec<_> = batches.into_iter().flatten().collect();
+    assert_eq!(line_ends.len(), events.len());
+    assert_eq!(line_ends.last(), Some(&bytes.len()));
+    let written = Written { agents, events, bytes, line_ends };
+
+    // Each check waits on `fsync`, so checks run concurrently, each on its own file.
+    futures::stream::iter(0..=written.bytes.len())
+        .for_each_concurrent(32, |cut| {
+            let path = dir.path().join(format!("{cut}.jsonl"));
+            let written = &written;
+            async move { check_prefix(written, &path, cut).await }
+        })
+        .await;
+}

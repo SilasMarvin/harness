@@ -15,6 +15,7 @@ parking_lot   = { workspace = true }
 jsonschema    = { workspace = true }
 
 [dev-dependencies]
+hegel         = { workspace = true }
 harness-testing = { workspace = true }
 harness-policies = { workspace = true }
 tokio         = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

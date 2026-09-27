@@ -28,3 +28,5 @@ log.txt
 *.pem
 *.key
 secrets/
+# Hegel property-test example database
+.hegel/
