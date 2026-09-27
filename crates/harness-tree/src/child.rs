@@ -37,7 +37,9 @@ pub(crate) type Answer<T> = Result<std::result::Result<T, Rejected>>;
 
 impl Shared {
     /// Spawn the child of `request.link` under a scope this service holds, unless the link's
-    /// owner cancelled it first or the link was used before.
+    /// owner cancelled it first or the link was used before. A second request for a link this
+    /// service already spawned is answered `Spawned` without spawning again, so the owner can
+    /// retry a request whose reply was lost.
     pub(crate) async fn on_spawn(self: &Arc<Self>, request: SpawnChild) -> Answer<SpawnReply> {
         let SpawnChild { link, payload } = request;
         if link.child_service != self.service {
@@ -56,8 +58,13 @@ impl Shared {
             if state.cancelled.contains(&(child, link.parent_service)) {
                 return refused(SpawnOutcome::Cancelled);
             }
-            if state.hosted.contains_key(&child) {
-                return refused(SpawnOutcome::Duplicate);
+            match state.hosted.get(&child) {
+                // The owner retrying a spawn whose reply it never received.
+                Some(hosted) if hosted.parent_service == link.parent_service => {
+                    return refused(SpawnOutcome::Spawned);
+                }
+                Some(_) => return refused(SpawnOutcome::Duplicate),
+                None => {}
             }
         }
         let Some(factory) = self.factory.clone() else {

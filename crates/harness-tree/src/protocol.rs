@@ -83,7 +83,7 @@ pub struct SpawnReply {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnOutcome {
-    /// The child is running.
+    /// The child was spawned, by this request or by an earlier one for the same link.
     Spawned,
     /// The link's owner cancelled the child before the request arrived; nothing was spawned.
     Cancelled,

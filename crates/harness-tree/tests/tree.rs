@@ -365,7 +365,7 @@ async fn a_cancel_before_the_spawn_refuses_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_link_spawns_at_most_one_child() {
+async fn a_link_spawns_at_most_one_child_and_a_retry_returns_it() {
     let network = Network::new();
     let (a, b) =
         (Node::start(&network, AgentId::new()).await, Node::start(&network, AgentId::new()).await);
@@ -373,14 +373,16 @@ async fn a_link_spawns_at_most_one_child() {
     let link = a.tree.link_child(&parent, b.service()).await.unwrap();
     let child = a.tree.spawn(&link, await_cancel()).await.unwrap();
 
-    let err = a.tree.spawn(&link, await_cancel()).await.unwrap_err();
-    assert!(matches!(err, Error::DuplicateAgent(id) if id == link.child), "got: {err:?}");
+    let retried = a.tree.spawn(&link, await_cancel()).await.unwrap();
+    assert_eq!(retried.id(), link.child, "a retry answers with the child already spawned");
     let sender = Cx::for_test(&a.harness);
-    let request = SpawnChild { link: link.clone(), payload: await_cancel() };
+    let foreign = ChildLink { parent_service: AgentId::new(), ..link.clone() };
+    let request = SpawnChild { link: foreign, payload: await_cancel() };
     let reply = sender.request(&sender.address_of(b.service()), vec![Box::new(request)]).await;
     let reply = reply.unwrap();
     let reply = reply.content()[0].as_any().downcast_ref::<SpawnReply>().unwrap();
-    assert_eq!(reply.outcome, SpawnOutcome::Duplicate);
+    assert_eq!(reply.outcome, SpawnOutcome::Duplicate, "another owner cannot claim the child");
+    assert_eq!(b.count::<AgentSpawned>(link.child), 1);
 
     parent.cancel();
     tokio::time::timeout(BOUND, child.wait()).await.unwrap().unwrap();

@@ -264,11 +264,16 @@ impl TreeNode {
 
     /// Ask the link's child service to spawn its child with `payload`.
     ///
+    /// Spawning is idempotent while the link is open: a repeat returns the same child without
+    /// spawning another, so a request that got no answer can be retried. A request that gets no
+    /// answer fails with that error and leaves the link open, since the child may be running: a
+    /// cancel of the parent still reaches it. Once the link has closed, [`TreeNode::wait`] on
+    /// `link.child` reports how the child ended.
+    ///
     /// Fails with [`Error::Cancelled`] if the parent was cancelled first (the child's service
-    /// refuses it too) and with [`Error::DuplicateAgent`] if the link was already used. A refusal
-    /// for any other reason closes the link and fails with [`Error::InvalidSpawn`]. A request that
-    /// gets no answer fails with that error and leaves the link open, since the child may be
-    /// running: a cancel of the parent still reaches it.
+    /// refuses it too) and with [`Error::DuplicateAgent`] if the child's id is taken by an agent
+    /// this link did not spawn. A refusal for any other reason closes the link and fails with
+    /// [`Error::InvalidSpawn`].
     pub async fn spawn(&self, link: &ChildLink, payload: Value) -> Result<RemoteChild> {
         let shared = &self.shared;
         shared.check_running()?;
