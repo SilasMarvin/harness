@@ -11,6 +11,7 @@ description = "Agent trees across runtimes for harness-core: remote children, ca
 harness-core  = { workspace = true }
 async-trait   = { workspace = true }
 futures       = { workspace = true }
+indexmap      = { workspace = true }
 parking_lot   = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }
@@ -21,4 +22,4 @@ typetag       = { workspace = true }
 [dev-dependencies]
 harness-policies = { workspace = true }
 harness-testing  = { workspace = true }
-tokio            = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio            = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }

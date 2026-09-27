@@ -347,13 +347,15 @@ impl TreeNode {
             state.waiters.entry(child).or_default().push(tx);
             rx
         };
+        // An outcome that has arrived is returned even if the service has stopped since.
         tokio::select! {
+            biased;
             outcome = rx => outcome.map_err(|_| shared.stopped_error()),
             _ = shared.stopped.cancelled() => Err(shared.stopped_error()),
         }
     }
 
-    /// The children of `parent` whose links are open.
+    /// The children of `parent` whose links are open, in the order they were linked.
     pub fn open_children(&self, parent: AgentId) -> Vec<AgentId> {
         let state = self.shared.state.lock();
         state
@@ -452,8 +454,9 @@ impl Shared {
         let wait = *delay;
         *delay = (*delay * 2).min(self.retry.max_backoff);
         tokio::select! {
-            _ = tokio::time::sleep(wait) => true,
+            biased;
             _ = self.stopped.cancelled() => false,
+            _ = tokio::time::sleep(wait) => true,
         }
     }
 

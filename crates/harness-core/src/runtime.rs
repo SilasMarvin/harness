@@ -647,7 +647,9 @@ impl Terminal<Spawn> for SpawnTerminal {
 fn cancel_on_shutdown(shared: &RuntimeShared, cancel: CancellationToken, done: CancellationToken) {
     let root = shared.root.token();
     tokio::spawn(async move {
+        // A shutdown that has begun is never missed, even if the agent finished meanwhile.
         tokio::select! {
+            biased;
             _ = root.cancelled() => cancel.cancel(),
             _ = cancel.cancelled() => {}
             _ = done.cancelled() => {}
