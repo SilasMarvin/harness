@@ -257,3 +257,75 @@ async fn resume_ignores_custom_and_unknown_durable_events() {
     assert_eq!(roles.len(), 4, "user, tool use, tool result, reply: {roles:?}");
     harness.shutdown().await;
 }
+
+/// A [`MemoryJournal`] that, once armed, stores each append and then waits forever before
+/// returning, as a journal does when a cancel lands while it waits for its write to be flushed.
+struct StoresThenStalls {
+    inner: Arc<MemoryJournal>,
+    armed: std::sync::atomic::AtomicBool,
+    stored: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Journal for StoresThenStalls {
+    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+        self.inner.append(events).await?;
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.stored.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
+    fn load(&self, agent: AgentId) -> futures::stream::BoxStream<'static, Result<Record>> {
+        self.inner.load(agent)
+    }
+}
+
+/// Arms its journal, then records one checkpoint.
+struct ArmThenRecord(Arc<StoresThenStalls>);
+
+#[async_trait]
+impl Tool for ArmThenRecord {
+    fn name(&self) -> &str {
+        "checkpoint"
+    }
+    fn description(&self) -> &str {
+        "Record a checkpoint."
+    }
+    fn schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+        self.0.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        cx.record(Checkpoint { agent: cx.agent_id(), label: "a".into() }).await?;
+        Ok(vec![Box::new(Text { text: "ok".into() })])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "bug: a cancel that aborts a tool inside Cx::record after its journal append has \
+            stored the event leaves it journaled but never delivered to observers"]
+async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_observers() {
+    let journal = Arc::new(StoresThenStalls {
+        inner: MemoryJournal::new(),
+        armed: false.into(),
+        stored: tokio::sync::Notify::new(),
+    });
+    let observer = Arc::new(Durable::default());
+    let harness = Harness::builder().journal(journal.clone()).observer(observer.clone()).build();
+    let steps = vec![Step::tool_call("c1", "checkpoint", json!({})), Step::text("done")];
+    let agent = Agent::new(ScriptedProvider::new(steps), Arc::new(ToolLoop))
+        .tool(Arc::new(ArmThenRecord(journal.clone())));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let id = handle.id();
+    journal.stored.notified().await;
+    handle.cancel();
+    let result = handle.join().await;
+    assert!(matches!(result, Err(Error::Cancelled)), "got: {:?}", result.map(|m| m.text()));
+    harness.shutdown().await;
+
+    let journaled = journaled(&journal.inner, id);
+    assert!(journaled.contains(&"checkpoint:a".to_string()), "{journaled:?}");
+    assert_eq!(observer.of(id), journaled, "observers see every journaled event");
+}
