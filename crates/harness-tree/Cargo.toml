@@ -22,4 +22,5 @@ typetag       = { workspace = true }
 [dev-dependencies]
 harness-policies = { workspace = true }
 harness-testing  = { workspace = true }
+hegel            = { workspace = true }
 tokio            = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }

@@ -366,6 +366,20 @@ impl TreeNode {
             .collect()
     }
 
+    /// The service's state that replaying its journal stream rebuilds, as text. For tests that
+    /// compare a running service with [`replayed_state`](Self::replayed_state).
+    #[doc(hidden)]
+    pub fn durable_state(&self) -> String {
+        self.shared.state.lock().durable()
+    }
+
+    /// [`durable_state`](Self::durable_state) of a service rebuilt from its journal as it is now.
+    #[doc(hidden)]
+    pub async fn replayed_state(&self) -> Result<String> {
+        let records = self.shared.load(self.shared.service).await?;
+        Ok(State::replay(&records).durable())
+    }
+
     /// Resume `child`, which this service spawned before, from the journal, under a scope the
     /// service controls so its parent's cancels reach it again. Like any resume, it goes through
     /// the [`TreeLayer`], so the child's own open links are watched again.
