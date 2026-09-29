@@ -406,15 +406,20 @@ impl Shared {
     }
 
     /// Send `block` to the service `to` and wait for its reply, at most
-    /// [`Retry::request_timeout`]. No reply in time is [`Error::Unreachable`]; a request cut short
-    /// because this service stopped fails with [`Error::ShutDown`] or the service's failure.
+    /// [`Retry::request_timeout`]. No reply in time, or a service `to` that is not running, is
+    /// [`Error::Unreachable`]: services keep their ids across restarts, so it may answer later. A
+    /// request cut short because this service stopped fails with [`Error::ShutDown`] or the
+    /// service's failure.
     pub(crate) async fn request(&self, to: AgentId, block: impl Block) -> Result<Delivery> {
         let cx = self.cx();
         let address = cx.address_of(to);
         let request = cx.request(&address, vec![Box::new(block)]);
         match tokio::time::timeout(self.retry.request_timeout, request).await {
             // The service agent was stopped, not the caller.
-            Ok(Err(Error::Cancelled | Error::Closed)) => Err(self.stopped_error()),
+            Ok(Err(Error::Cancelled)) => Err(self.stopped_error()),
+            Ok(Err(Error::Closed)) if self.stopped.is_cancelled() => Err(self.stopped_error()),
+            Ok(Err(Error::UnknownAgent(id))) if id == to => Err(Error::Unreachable(to)),
+            Ok(Err(Error::Closed)) => Err(Error::Unreachable(to)),
             Ok(reply) => reply,
             Err(_) => Err(Error::Unreachable(to)),
         }

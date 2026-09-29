@@ -10,6 +10,7 @@ use harness_core::CancelCause;
 use harness_core::CancelScope;
 use harness_core::Error;
 use harness_core::Message;
+use harness_core::Record;
 use harness_core::Result;
 
 use crate::events::ChildCancelled;
@@ -150,14 +151,28 @@ impl Shared {
             match state.hosted.get(&child) {
                 Some(Hosted { scope: Some(scope), .. }) => {
                     scope.cancel();
-                    (CancelOutcome::Cancelled, false)
+                    (Some(CancelOutcome::Cancelled), false)
                 }
                 Some(Hosted { outcome: Some(outcome), .. }) => {
-                    (CancelOutcome::Finished { outcome: outcome.clone() }, true)
+                    (Some(CancelOutcome::Finished { outcome: outcome.clone() }), true)
                 }
-                Some(_) => (CancelOutcome::Tombstoned, true),
-                None => (CancelOutcome::Tombstoned, false),
+                Some(_) => (None, true),
+                None => (Some(CancelOutcome::Tombstoned), false),
             }
+        };
+        // A hosted child that is not running, and whose finish this service has not loaded yet
+        // (as while it recovers), may have finished: its journal says.
+        let outcome = match outcome {
+            Some(outcome) => outcome,
+            None => match finished_outcome(&self.load(child).await?) {
+                Some(outcome) => {
+                    if let Some(hosted) = self.state.lock().hosted.get_mut(&child) {
+                        hosted.outcome.get_or_insert_with(|| outcome.clone());
+                    }
+                    CancelOutcome::Finished { outcome }
+                }
+                None => CancelOutcome::Tombstoned,
+            },
         };
         // A running child's own watcher cancels its links; a child that is not running has none.
         if not_running {
@@ -332,15 +347,7 @@ impl Shared {
                 self.state.lock().hosted.shift_remove(&child);
                 continue;
             }
-            let Some(finish) = last_finish(&records) else { continue };
-            if stopped_by_shutdown(finish.cancel_cause, finish.error.as_deref()) {
-                continue;
-            }
-            let outcome = ChildOutcome {
-                message: finish.message.as_deref().cloned(),
-                error: finish.error.clone(),
-                cancel_cause: finish.cancel_cause,
-            };
+            let Some(outcome) = finished_outcome(&records) else { continue };
             if let Some(hosted) = self.state.lock().hosted.get_mut(&child) {
                 hosted.outcome = Some(outcome);
             }
@@ -348,6 +355,20 @@ impl Shared {
         }
         Ok(())
     }
+}
+
+/// How a child ended, from its journal: `None` if it is running, never ran, or was stopped by a
+/// shutdown or crash and so may be resumed.
+fn finished_outcome(records: &[Record]) -> Option<ChildOutcome> {
+    let finish = last_finish(records)?;
+    if stopped_by_shutdown(finish.cancel_cause, finish.error.as_deref()) {
+        return None;
+    }
+    Some(ChildOutcome {
+        message: finish.message.as_deref().cloned(),
+        error: finish.error.clone(),
+        cancel_cause: finish.cancel_cause,
+    })
 }
 
 /// Whether a child that finished with `cancel_cause` and `error` was stopped by its runtime's

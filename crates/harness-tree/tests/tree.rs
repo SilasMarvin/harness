@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentFinished;
 use harness_core::AgentId;
@@ -17,6 +19,7 @@ use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Message;
 use harness_core::Policy;
+use harness_core::Record;
 use harness_core::Result;
 use harness_core::Router;
 use harness_core::Session;
@@ -50,6 +53,7 @@ use harness_tree::protocol::SpawnReply;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 const BOUND: Duration = Duration::from_secs(5);
 
@@ -74,6 +78,16 @@ impl Node {
         service: AgentId,
         journal: Arc<MemoryJournal>,
     ) -> Self {
+        Self::restart_through(network, service, journal.clone(), journal).await
+    }
+
+    /// [`restart`](Self::restart), reading and writing `memory` through `journal`.
+    async fn restart_through(
+        network: &Arc<Network>,
+        service: AgentId,
+        memory: Arc<MemoryJournal>,
+        journal: Arc<dyn Journal>,
+    ) -> Self {
         let router = network.node();
         let layer = TreeLayer::new();
         let harness = Harness::builder()
@@ -82,10 +96,9 @@ impl Node {
             .layer_spawn(layer.clone())
             .build();
         let harness = Arc::new(harness);
-        let config =
-            TreeConfig::new(service, journal.clone(), layer).factory(factory).retry(fast());
+        let config = TreeConfig::new(service, journal, layer).factory(factory).retry(fast());
         let tree = TreeNode::start(&harness, config).await.unwrap();
-        Self { harness, router, journal, tree }
+        Self { harness, router, journal: memory, tree }
     }
 
     fn service(&self) -> AgentId {
@@ -656,6 +669,119 @@ async fn a_failed_journal_write_stops_the_service_loudly() {
     assert_eq!(b.finish_cause(child.id()), None);
     a.harness.shutdown().await;
     b.harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_linked_to_its_parents_own_runtime_spawns_and_is_cancelled() {
+    let network = Network::new();
+    let a = Node::start(&network, AgentId::new()).await;
+    let parent = Cx::for_test(&a.harness);
+    let child = a.tree.spawn_remote(&parent, a.service(), await_cancel()).await.unwrap();
+
+    parent.cancel();
+    let outcome = tokio::time::timeout(BOUND, child.wait()).await.unwrap().unwrap();
+    assert_eq!(outcome.cancel_cause, Some(CancelCause::Cancelled));
+    a.harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_to_a_stopped_service_is_unreachable_until_it_restarts() {
+    let network = Network::new();
+    let a = Node::start(&network, AgentId::new()).await;
+    let b = Node::start(&network, AgentId::new()).await;
+    let parent = Cx::for_test(&a.harness);
+    let link = a.tree.link_child(&parent, b.service()).await.unwrap();
+
+    b.journal.fail_after(0);
+    let err = a.tree.spawn(&link, await_cancel()).await.unwrap_err();
+    assert!(matches!(err, Error::Unreachable(id) if id == b.service()), "no reply: {err:?}");
+    let err = a.tree.spawn(&link, await_cancel()).await.unwrap_err();
+    assert!(matches!(err, Error::Unreachable(id) if id == b.service()), "stopped: {err:?}");
+
+    b.harness.shutdown().await;
+    b.journal.fail_after(usize::MAX);
+    let b = Node::restart(&network, b.service(), b.journal.clone()).await;
+    let child = a.tree.spawn(&link, await_cancel()).await.unwrap();
+    parent.cancel();
+    let outcome = tokio::time::timeout(BOUND, child.wait()).await.unwrap().unwrap();
+    assert_eq!(outcome.cancel_cause, Some(CancelCause::Cancelled));
+    a.harness.shutdown().await;
+    b.harness.shutdown().await;
+}
+
+/// A [`MemoryJournal`] whose loads of one agent wait until `open` is cancelled.
+struct HeldLoads {
+    inner: Arc<MemoryJournal>,
+    held: AgentId,
+    reached: Arc<tokio::sync::Notify>,
+    open: CancellationToken,
+}
+
+#[async_trait]
+impl Journal for HeldLoads {
+    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+        self.inner.append(events).await
+    }
+
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
+        if agent != self.held {
+            return self.inner.load(agent);
+        }
+        let (inner, reached, open) = (self.inner.clone(), self.reached.clone(), self.open.clone());
+        let wait = async move {
+            reached.notify_one();
+            open.cancelled().await;
+        };
+        Box::pin(futures::stream::once(wait).flat_map(move |()| inner.load(agent)))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_recovery_does_not_mistake_a_finished_child_for_a_cancelled_one() {
+    let network = Network::new();
+    let a = Node::start(&network, AgentId::new()).await;
+    let service = AgentId::new();
+    let b = Node::start(&network, service).await;
+    let parent = Cx::for_test(&a.harness);
+    let await_signal = json!({"kind": "await_signal"});
+    let child = a.tree.spawn_remote(&parent, service, await_signal).await.unwrap();
+
+    // The child finishes while its report cannot reach A, then B stops before reporting it.
+    network.partition(&a.router);
+    b.harness.address_of(child.id()).send(Signal::Interrupt).await.unwrap();
+    while b.finish_cause(child.id()).is_none() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    parent.cancel();
+    b.harness.shutdown().await;
+
+    // B recovers while A's cancel arrives, before it has loaded how the child ended.
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let open = CancellationToken::new();
+    let held = HeldLoads {
+        inner: b.journal.clone(),
+        held: child.id(),
+        reached: reached.clone(),
+        open: open.clone(),
+    };
+    let memory = b.journal.clone();
+    let restart = tokio::spawn({
+        let network = network.clone();
+        async move { Node::restart_through(&network, service, memory, Arc::new(held)).await }
+    });
+    tokio::time::timeout(BOUND, reached.notified()).await.unwrap();
+    network.heal(&a.router);
+    while b.count::<ChildCancelled>(service) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    open.cancel();
+    let restarted = restart.await.unwrap();
+
+    let outcome = tokio::time::timeout(BOUND, child.wait()).await.unwrap().unwrap();
+    assert_eq!(outcome.cancel_cause, None, "reported as it ended: {outcome:?}");
+    assert_eq!(outcome.message.map(|m| m.text()).as_deref(), Some("interrupted"));
+    a.harness.shutdown().await;
+    restarted.harness.shutdown().await;
 }
 
 fn link_and_return(to: AgentId, child: Value) -> Value {
