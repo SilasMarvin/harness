@@ -11,7 +11,6 @@ use harness_core::CancelScope;
 use harness_core::Error;
 use harness_core::Message;
 use harness_core::Result;
-use harness_core::Role;
 
 use crate::events::ChildCancelled;
 use crate::events::ChildNotSpawned;
@@ -337,13 +336,11 @@ impl Shared {
             if stopped_by_shutdown(finish.cancel_cause, finish.error.as_deref()) {
                 continue;
             }
-            let (error, cancel_cause) = (finish.error.clone(), finish.cancel_cause);
-            let message = harness_core::project(records)
-                .into_iter()
-                .rev()
-                .find(|m| m.role == Role::Assistant)
-                .map(|m| Message::clone(&m));
-            let outcome = ChildOutcome { message, error, cancel_cause };
+            let outcome = ChildOutcome {
+                message: finish.message.as_deref().cloned(),
+                error: finish.error.clone(),
+                cancel_cause: finish.cancel_cause,
+            };
             if let Some(hosted) = self.state.lock().hosted.get_mut(&child) {
                 hosted.outcome = Some(outcome);
             }

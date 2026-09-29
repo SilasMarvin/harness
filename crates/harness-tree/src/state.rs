@@ -110,12 +110,13 @@ impl State {
                 }
             } else if let Some(e) = event.downcast_ref::<ChildReturned>() {
                 if let Some(link) = state.links.get_mut(&e.child) {
-                    link.outcome = Some(e.outcome.clone());
+                    link.outcome.get_or_insert_with(|| e.outcome.clone());
                 }
             } else if let Some(e) = event.downcast_ref::<ChildDetached>() {
+                // The first outcome recorded is the one waiters were given.
                 if let Some(link) = state.links.get_mut(&e.child) {
                     link.detached = true;
-                    link.outcome = Some(e.outcome.clone());
+                    link.outcome.get_or_insert_with(|| e.outcome.clone());
                 }
             } else if let Some(e) = event.downcast_ref::<ChildSpawned>() {
                 state.hosted.insert(e.child, Hosted::new(e.parent_service));

@@ -187,6 +187,7 @@ mod tests {
             ts_millis: 9,
             event: Arc::new(AgentFinished {
                 agent,
+                message: None,
                 error: Some("boom".into()),
                 cancel_cause: None,
             }),

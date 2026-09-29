@@ -898,7 +898,6 @@ async fn a_failed_start_leaves_the_layer_free_for_a_retry() {
 /// restarts before the parent's service acknowledges the finish, and the report sent after the
 /// restart must still carry the message the policy returned.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a finish reported after the child's runtime restarts loses the policy's returned message"]
 async fn a_finish_reported_after_the_childs_runtime_restarts_keeps_its_message() {
     let network = Network::new();
     let service = AgentId::new();

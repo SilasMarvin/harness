@@ -68,7 +68,7 @@ fn events_round_trip_with_stable_tags() {
         (
             "agent_finished",
             json!({}),
-            Box::new(AgentFinished { agent, error: None, cancel_cause: None }),
+            Box::new(AgentFinished { agent, message: None, error: None, cancel_cause: None }),
         ),
         ("turn_started", json!({"turn": 1}), Box::new(TurnStarted { agent, turn: 1 })),
         ("text_delta", json!({"text": "x"}), Box::new(TextDelta { agent, text: "x".into() })),
@@ -205,14 +205,19 @@ fn agent_spawned_round_trips_its_lineage() {
 }
 
 #[test]
-fn agent_finished_requires_its_cancel_cause() {
+fn agent_finished_requires_its_message_and_cancel_cause() {
     let agent = harness_core::AgentId::new();
-    let old = json!({"event": "agent_finished", "agent": agent, "error": null});
+    let old = json!({"event": "agent_finished", "agent": agent, "message": null, "error": null});
     let err = serde_json::from_value::<Box<dyn harness_core::Event>>(old).err().unwrap();
     assert!(err.to_string().contains("cancel_cause"), "got: {err}");
+    let old =
+        json!({"event": "agent_finished", "agent": agent, "error": null, "cancel_cause": null});
+    let err = serde_json::from_value::<Box<dyn harness_core::Event>>(old).err().unwrap();
+    assert!(err.to_string().contains("message"), "got: {err}");
 
     let finished: Box<dyn harness_core::Event> = Box::new(AgentFinished {
         agent,
+        message: None,
         error: Some("the harness is shut down".into()),
         cancel_cause: Some(harness_core::CancelCause::ShutDown),
     });

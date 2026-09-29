@@ -23,7 +23,7 @@ fn message(agent: AgentId, text: &str) -> Arc<dyn Event> {
 }
 
 fn finished(agent: AgentId) -> Arc<dyn Event> {
-    Arc::new(AgentFinished { agent, error: None, cancel_cause: None })
+    Arc::new(AgentFinished { agent, message: None, error: None, cancel_cause: None })
 }
 
 async fn load(journal: &JsonlJournal, agent: AgentId) -> Result<Vec<Record>, Error> {

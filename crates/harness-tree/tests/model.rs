@@ -167,7 +167,7 @@ impl Drop for Registered {
 
 #[async_trait]
 impl Policy for Worker {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         let (tx, mut commands) = mpsc::unbounded_channel();
         self.env.workers.lock().unwrap().insert(cx.agent_id(), tx.clone());
@@ -180,13 +180,8 @@ impl Policy for Worker {
                 command = commands.recv() => command,
             };
             match command {
-                // The message is appended before it is returned: a finish reported after a
-                // restart is rebuilt from the history (see the ignored test
-                // a_finish_reported_after_the_childs_runtime_restarts_keeps_its_message).
-                Some(Command::Finish) => {
-                    session.push(Message::assistant("finished")).await?;
-                    return Ok(session.last_assistant().expect("just appended"));
-                }
+                // Returned without being appended, so outcomes rely on AgentFinished alone.
+                Some(Command::Finish) => return Ok(Arc::new(Message::assistant("finished"))),
                 Some(Command::Cancel) => cx.cancel(),
                 Some(Command::Spawn { to, linked }) => self.spawn_child(&cx, to, linked),
                 None => {}

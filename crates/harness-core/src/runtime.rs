@@ -673,8 +673,9 @@ async fn finish(
     cancel_cause: Option<CancelCause>,
     result: Result<Arc<Message>>,
 ) -> Result<Arc<Message>> {
+    let message = result.as_ref().ok().cloned();
     let error = result.as_ref().err().map(|e| e.to_string());
-    let finished = AgentFinished { agent, error: error.clone(), cancel_cause };
+    let finished = AgentFinished { agent, message, error: error.clone(), cancel_cause };
     match writer.finish(shared, finished).await {
         Ok(()) => result,
         Err(Error::Journal(e)) => Err(Error::Journal(match error {

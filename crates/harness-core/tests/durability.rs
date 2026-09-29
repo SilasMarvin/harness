@@ -190,6 +190,32 @@ async fn a_failed_finish_write_surfaces_through_join() {
     harness.shutdown().await;
 }
 
+/// Returns a message it never appends to its history.
+struct ReturnsUnappended;
+
+#[async_trait]
+impl Policy for ReturnsUnappended {
+    async fn run(&self, _session: Session) -> Result<Arc<Message>> {
+        Ok(Arc::new(Message::assistant("not in the history")))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_finished_records_the_returned_message() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ReturnsUnappended));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let id = handle.id();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+
+    let events = journal.events_of(id);
+    let finished = events.iter().find_map(|e| e.as_any().downcast_ref::<AgentFinished>()).unwrap();
+    let message = finished.message.as_ref().expect("the returned message is journaled");
+    assert_eq!(message.text(), "not in the history");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn observers_see_each_agents_events_in_order() {
     let journal = MemoryJournal::new();

@@ -198,7 +198,7 @@ async fn record_refuses_events_that_are_not_the_agents_own_custom_durable_events
             resumed: false,
         })
         .await,
-        cx.record(AgentFinished { agent, error: None, cancel_cause: None }).await,
+        cx.record(AgentFinished { agent, message: None, error: None, cancel_cause: None }).await,
     ];
     for result in refused {
         assert!(matches!(result, Err(Error::InvalidEvent(_))), "got: {result:?}");

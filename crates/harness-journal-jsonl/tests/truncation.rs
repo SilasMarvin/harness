@@ -32,7 +32,12 @@ fn appended(agent: AgentId, message: Message) -> Arc<dyn Event> {
 }
 
 fn finished(agent: AgentId, error: Option<&str>) -> Arc<dyn Event> {
-    Arc::new(AgentFinished { agent, error: error.map(Into::into), cancel_cause: None })
+    Arc::new(AgentFinished {
+        agent,
+        message: None,
+        error: error.map(Into::into),
+        cancel_cause: None,
+    })
 }
 
 /// Batches of events for three agents, appended one batch per `append` call.

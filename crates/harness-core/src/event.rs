@@ -70,6 +70,9 @@ impl Event for AgentSpawned {
 pub struct AgentFinished {
     /// The agent the event belongs to.
     pub agent: AgentId,
+    /// The message the agent's policy returned, or `None` if it failed.
+    #[serde(deserialize_with = "required")]
+    pub message: Option<Arc<Message>>,
     /// The agent's error, or `None` if it succeeded.
     pub error: Option<String>,
     /// Why the agent was cancelled, whatever its policy returned; `None` if it was not.
