@@ -269,6 +269,8 @@ struct Member {
     parent: Option<usize>,
     /// The node that runs it (or would have, for a child never spawned).
     node: usize,
+    /// The step at which it was linked, for a child.
+    linked_at: u64,
     /// The step at which the test cancelled it.
     cancelled_at: Option<u64>,
     /// The step at which the test told it to finish.
@@ -383,6 +385,7 @@ impl World {
             id,
             parent: None,
             node,
+            linked_at: self.step,
             cancelled_at: None,
             finish_at: None,
             refused: false,
@@ -402,6 +405,7 @@ impl World {
                     id,
                     parent: Some(parent),
                     node,
+                    linked_at: self.step,
                     cancelled_at: None,
                     finish_at: None,
                     refused: false,
@@ -655,12 +659,23 @@ impl World {
                     "L1: {} was cancelled with an ancestor but ended {finish:?}",
                     self.label(i)
                 );
-            } else if !self.may_cancel(i) && a.finish_at.is_none() && spawned {
+            } else if !self.may_cancel(i) && a.finish_at.is_none() {
+                // The worker's spawn loop runs in its parent's runtime and dies with it.
+                let spawner_lost = a.parent.is_some_and(|p| {
+                    self.restarted_at[self.agents[p].node].iter().any(|&r| r > a.linked_at)
+                });
                 assert!(
-                    self.env.live(a.id) && finish.is_none(),
-                    "L2: {} is no longer running: {finish:?}",
+                    spawned || spawner_lost,
+                    "L2: {} was linked, never cancelled, and never spawned",
                     self.label(i)
                 );
+                if spawned {
+                    assert!(
+                        self.env.live(a.id) && finish.is_none(),
+                        "L2: {} is no longer running: {finish:?}",
+                        self.label(i)
+                    );
+                }
             }
         }
 
@@ -752,7 +767,11 @@ fn outcome_matches(
             Err("claims a run the child never had".into())
         }
         Some(f) if !stopped_by_shutdown(f) => {
-            if f.error == outcome.error && f.cancel_cause == outcome.cancel_cause {
+            let json = |m: Option<&Message>| serde_json::to_value(m).unwrap();
+            if f.error == outcome.error
+                && f.cancel_cause == outcome.cancel_cause
+                && json(f.message.as_deref()) == json(outcome.message.as_ref())
+            {
                 return Ok(());
             }
             Err(format!("differs from its journal's {f:?}"))
