@@ -132,6 +132,32 @@ impl State {
         state
     }
 
+    /// What replay rebuilds, as text in a fixed order: every link, every hosted child's owner and
+    /// last acknowledged report, and every accepted cancel. Scopes, watchers, waiters, reports in
+    /// progress and hosted children's outcomes are left out, because they come from running agents
+    /// and tasks rather than from the service's stream.
+    pub(crate) fn durable(&self) -> String {
+        let mut lines = Vec::new();
+        for (child, l) in &self.links {
+            let outcome = l.outcome.as_ref().map(|o| serde_json::to_string(o).unwrap_or_default());
+            lines.push(format!(
+                "link {child} parent={} service={} cancel={:?} detached={} outcome={outcome:?}",
+                l.parent, l.child_service, l.cancel, l.detached
+            ));
+        }
+        for (child, h) in &self.hosted {
+            lines.push(format!(
+                "hosted {child} owner={} reported={:?}",
+                h.parent_service, h.reported
+            ));
+        }
+        for (child, by) in &self.cancelled {
+            lines.push(format!("cancelled {child} by={by}"));
+        }
+        lines.sort();
+        lines.join("\n")
+    }
+
     /// Whether the link's owner cancelled the hosted `child`.
     pub(crate) fn cancelled_by_owner(&self, child: AgentId) -> bool {
         self.hosted.get(&child).is_some_and(|h| self.cancelled.contains(&(child, h.parent_service)))

@@ -893,3 +893,32 @@ async fn a_failed_start_leaves_the_layer_free_for_a_retry() {
     assert_eq!(tree.service(), service);
     with_layer.shutdown().await;
 }
+
+/// A child whose policy returns a message it never appended to its history finishes; its runtime
+/// restarts before the parent's service acknowledges the finish, and the report sent after the
+/// restart must still carry the message the policy returned.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a finish reported after the child's runtime restarts loses the policy's returned message"]
+async fn a_finish_reported_after_the_childs_runtime_restarts_keeps_its_message() {
+    let network = Network::new();
+    let service = AgentId::new();
+    let a = Node::start(&network, AgentId::new()).await;
+    let b = Node::start(&network, service).await;
+    let mut b_events = b.harness.subscribe();
+    let parent = Cx::for_test(&a.harness);
+    let payload = json!({"kind": "await_signal"});
+    let child = a.tree.spawn_remote(&parent, service, payload).await.unwrap();
+
+    network.partition(&a.router);
+    b.harness.address_of(child.id()).send(Signal::Interrupt).await.unwrap();
+    assert_eq!(finished(&mut b_events, child.id()).await, None);
+    b.harness.shutdown().await;
+    let restarted = Node::restart(&network, service, b.journal.clone()).await;
+    network.heal(&a.router);
+
+    let outcome = tokio::time::timeout(BOUND, child.wait()).await.unwrap().unwrap();
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.message.map(|m| m.text()).as_deref(), Some("interrupted"));
+    a.harness.shutdown().await;
+    restarted.harness.shutdown().await;
+}

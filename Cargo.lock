@@ -662,6 +662,7 @@ dependencies = [
  "harness-core",
  "harness-policies",
  "harness-testing",
+ "hegeltest",
  "indexmap",
  "parking_lot",
  "serde",
