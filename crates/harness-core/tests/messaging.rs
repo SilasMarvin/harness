@@ -141,6 +141,36 @@ async fn request_is_answered_by_reply_without_entering_the_inbox() {
     harness.shutdown().await;
 }
 
+/// Requests `ping` from itself on another task, answers it from its inbox, and returns the reply.
+struct SelfRequester;
+
+#[async_trait]
+impl Policy for SelfRequester {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let cx = session.cx().clone();
+        let me = cx.address_of(cx.agent_id());
+        let request = tokio::spawn(async move { cx.request(&me, text("ping")).await });
+        let Signal::Deliver(d) = session.next_signal().await? else {
+            return Err(Error::Tool("expected the request".into()));
+        };
+        session.cx().reply(&d, text(&format!("re: {}", text_of(d.content())))).await?;
+        let reply = request.await.expect("the request task")?;
+        Ok(Arc::new(Message::assistant(text_of(reply.content()))))
+    }
+}
+
+#[tokio::test]
+async fn a_request_an_agent_sends_itself_is_not_taken_for_its_reply() {
+    let harness = Harness::builder().build();
+    let handle = harness.spawn(agent(SelfRequester)).prompt("").execute().await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(3), handle.join())
+        .await
+        .expect("request must complete")
+        .unwrap();
+    assert_eq!(out.text(), "re: ping");
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn cancelling_the_requester_ends_the_wait() {
     let harness = Harness::builder().build();

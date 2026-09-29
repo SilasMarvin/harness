@@ -123,11 +123,13 @@ impl InboxShared {
         })
     }
 
-    /// A delivery whose correlation matches a pending request completes that request, even after
-    /// [`close`](Self::close); everything else is queued.
+    /// A reply whose correlation matches a pending request completes that request, even after
+    /// [`close`](Self::close); everything else is queued. A request is never taken for a reply,
+    /// even one an agent sent to itself, which shares its pending request's correlation.
     fn push(&self, signal: Signal) -> Result<()> {
         let mut state = self.state.lock();
         let signal = match signal {
+            Signal::Deliver(d) if d.reply_to.is_some() => Signal::Deliver(d),
             Signal::Deliver(d) => match d.correlation.and_then(|c| state.pending.remove(&c)) {
                 Some(waiter) => match waiter.send(d) {
                     Ok(()) => return Ok(()),
