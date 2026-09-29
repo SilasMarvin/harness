@@ -107,12 +107,12 @@ impl RuntimeShared {
 /// agent's events in the same order even when its tools record concurrently.
 pub(crate) struct Writer {
     /// The agent's `AgentFinished` has been written; nothing more is.
-    finished: tokio::sync::Mutex<bool>,
+    finished: Arc<tokio::sync::Mutex<bool>>,
 }
 
 impl Writer {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { finished: tokio::sync::Mutex::new(false) })
+        Arc::new(Self { finished: Arc::new(tokio::sync::Mutex::new(false)) })
     }
 
     /// Journal durable `events`, then emit them to observers. Fails with [`Error::Closed`] once
@@ -137,19 +137,27 @@ impl Writer {
         events: Vec<Arc<dyn Event>>,
         last: bool,
     ) -> Result<()> {
-        let mut finished = self.finished.lock().await;
+        let mut finished = self.finished.clone().lock_owned().await;
         if *finished {
             return Err(Error::Closed);
         }
         *finished = last;
-        rt.journal.append(&events).await.map_err(|e| match e {
-            Error::Journal(_) => e,
-            other => Error::Journal(other.to_string()),
-        })?;
-        for ev in events {
-            let _ = rt.events.send(ev);
-        }
-        Ok(())
+        let journal = rt.journal.clone();
+        let observers = rt.events.clone();
+        // Runs to completion even if the caller is dropped, so an event that reaches the journal
+        // always reaches observers too, and the lock is held until it has.
+        let write = tokio::spawn(async move {
+            let _finished = finished;
+            journal.append(&events).await.map_err(|e| match e {
+                Error::Journal(_) => e,
+                other => Error::Journal(other.to_string()),
+            })?;
+            for ev in events {
+                let _ = observers.send(ev);
+            }
+            Ok(())
+        });
+        write.await.map_err(|e| Error::Journal(format!("journal write panicked: {e}")))?
     }
 }
 

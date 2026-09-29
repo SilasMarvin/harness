@@ -7,6 +7,7 @@ mod common;
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use common::ToolLoop;
@@ -258,12 +259,14 @@ async fn resume_ignores_custom_and_unknown_durable_events() {
     harness.shutdown().await;
 }
 
-/// A [`MemoryJournal`] that, once armed, stores each append and then waits forever before
-/// returning, as a journal does when a cancel lands while it waits for its write to be flushed.
+/// A [`MemoryJournal`] that, once armed, stores the next append and then waits for `release`
+/// before returning, as a journal does when a cancel lands while it waits for its write to be
+/// flushed.
 struct StoresThenStalls {
     inner: Arc<MemoryJournal>,
     armed: std::sync::atomic::AtomicBool,
     stored: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -272,7 +275,7 @@ impl Journal for StoresThenStalls {
         self.inner.append(events).await?;
         if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.stored.notify_one();
-            std::future::pending::<()>().await;
+            self.release.notified().await;
         }
         Ok(())
     }
@@ -304,13 +307,12 @@ impl Tool for ArmThenRecord {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "bug: a cancel that aborts a tool inside Cx::record after its journal append has \
-            stored the event leaves it journaled but never delivered to observers"]
 async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_observers() {
     let journal = Arc::new(StoresThenStalls {
         inner: MemoryJournal::new(),
         armed: false.into(),
         stored: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
     });
     let observer = Arc::new(Durable::default());
     let harness = Harness::builder().journal(journal.clone()).observer(observer.clone()).build();
@@ -321,6 +323,9 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_observers() {
     let id = handle.id();
     journal.stored.notified().await;
     handle.cancel();
+    // Let the cancel abort the tool before the write returns, so the write is still in flight.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    journal.release.notify_one();
     let result = handle.join().await;
     assert!(matches!(result, Err(Error::Cancelled)), "got: {:?}", result.map(|m| m.text()));
     harness.shutdown().await;

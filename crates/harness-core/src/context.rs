@@ -207,7 +207,8 @@ impl Cx {
     /// Journal a custom durable event of this agent, then send it to observers and subscribers.
     /// It takes its place in the agent's order: the journal and every observer see it in the same
     /// position relative to the agent's other durable events. Returns once it is journaled; a
-    /// failed write is an [`Error::Journal`].
+    /// failed write is an [`Error::Journal`]. A write that has started completes even if this
+    /// future is dropped, as when a cancel aborts the calling tool.
     ///
     /// Fails with [`Error::InvalidEvent`] for a telemetry event, an event that does not belong to
     /// this agent, and the runtime's own durable events ([`AgentSpawned`], [`MessageAppended`],
