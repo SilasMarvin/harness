@@ -150,6 +150,8 @@ pub(crate) struct Shared {
     pub(crate) stopped: CancellationToken,
     /// Cancelled when recording an event fails; the service agent then fails with `failure`.
     pub(crate) failed: CancellationToken,
+    /// Cancelled once recovery has finished; the service answers no request before then.
+    pub(crate) recovered: CancellationToken,
     pub(crate) failure: Mutex<Option<Error>>,
     /// What `failure` said, for every call made after it.
     pub(crate) failure_message: OnceLock<String>,
@@ -192,6 +194,7 @@ impl TreeNode {
             cx: OnceLock::new(),
             stopped: CancellationToken::new(),
             failed: CancellationToken::new(),
+            recovered: CancellationToken::new(),
             failure: Mutex::new(None),
             failure_message: OnceLock::new(),
             state: Mutex::new(State::replay(&records)),
@@ -223,6 +226,7 @@ impl TreeNode {
             let _ = handle.join().await;
             return Err(e);
         }
+        shared.recovered.cancel();
         handle.detach();
         layer.bind(&shared);
         Ok(Self { shared })

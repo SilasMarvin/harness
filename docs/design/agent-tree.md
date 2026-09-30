@@ -84,7 +84,7 @@ A fourth piece became necessary: telling shutdown apart from cancel, durably and
 - **Detaching.** When a child finishes, B tells A. A records `ChildDetached`, and the watcher stops tracking that child. The watcher exits once no linked children remain. A parent that finishes normally leaves its children running, which matches local semantics, and a later cancel of an ancestor still reaches them.
   - If the finished child still has open links of its own, B says so. A records `ChildReturned` instead, wakes waiters with the outcome, and keeps the link, so a later cancel still reaches the child's descendants. B reports again when the last of those links closes, and A then records `ChildDetached`.
 - **Recovery.**
-  - On restart, a service resumes its own agent and replays its stream.
+  - On restart, a service resumes its own agent and replays its stream. It answers no request until recovery has finished; requests that arrive meanwhile wait in its inbox.
   - Cancels that are pending but unacknowledged are sent again.
   - Links whose parent resumes are watched again through the tree's spawn middleware, `TreeLayer`. It is created before the runtime and installed with `layer_spawn`, then bound by `TreeNode::start`. Start fails if the layer is not installed, and resumes fail while it is unbound, so the re-arm cannot be forgotten.
   - B resumes a child it spawned with `tree.resume_child(child, agent)`, under a scope it holds. The resume is refused if the link's owner cancelled the child while B was down, and if the child finished rather than being stopped by a shutdown or crash.

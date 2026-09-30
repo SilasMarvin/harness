@@ -770,8 +770,9 @@ async fn a_cancel_during_recovery_does_not_mistake_a_finished_child_for_a_cancel
         async move { Node::restart_through(&network, service, memory, Arc::new(held)).await }
     });
     tokio::time::timeout(BOUND, reached.notified()).await.unwrap();
+    let sent = crossed(&network, "harness_tree_cancel_child");
     network.heal(&a.router);
-    while b.count::<ChildCancelled>(service) == 0 {
+    while crossed(&network, "harness_tree_cancel_child") == sent {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     open.cancel();

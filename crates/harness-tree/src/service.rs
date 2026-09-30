@@ -7,6 +7,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use harness_core::Block;
 use harness_core::Delivery;
+use harness_core::Error;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Provider;
@@ -25,8 +26,9 @@ use crate::protocol::ChildFinished;
 use crate::protocol::Rejected;
 use crate::protocol::SpawnChild;
 
-/// Serves protocol requests one at a time until the runtime shuts down or recording an event
-/// fails. Interrupts are ignored.
+/// Serves protocol requests one at a time, once the service has recovered, until the runtime shuts
+/// down or recording an event fails. Requests that arrive while it recovers wait in its inbox, so
+/// no handler sees a partly recovered state. Interrupts are ignored.
 pub(crate) struct TreeService {
     pub(crate) shared: Arc<Shared>,
     /// Told once the service's context is available.
@@ -42,6 +44,16 @@ impl Policy for TreeService {
             let _ = ready.send(());
         }
         let failed = self.shared.failed.clone();
+        let cancelled = session.cx().cancel_token();
+        tokio::select! {
+            biased;
+            _ = failed.cancelled() => {
+                let failure = self.shared.failure.lock().take();
+                return Err(failure.unwrap_or_else(|| self.shared.stopped_error()));
+            }
+            _ = cancelled.cancelled() => return Err(Error::Cancelled),
+            _ = self.shared.recovered.cancelled() => {}
+        }
         loop {
             let signal = tokio::select! {
                 biased;
