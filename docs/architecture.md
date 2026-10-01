@@ -1,0 +1,269 @@
+# How Harness works
+
+A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is the authority on what the library promises; this page shows how the pieces fit. The diagrams are Mermaid and render on GitHub.
+
+## Vocabulary
+
+| Term | What it is |
+|---|---|
+| `Harness` | The runtime. Spawns agents and owns the journal, observers, message routing, and runtime-wide middleware. Everything runs in one process. |
+| `Agent` | A recipe for an agent: a provider, a policy, tools, per-agent middleware, and model params. Spawning it starts a running agent with an id. |
+| `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for messages, and when it is done. |
+| `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
+| `Cx` | The agent's context, handed to its tools and to model and tool middleware: its id, lineage, cancel token, messaging, custom durable events, and spawning of sub-agents. |
+| `Provider` | A model API (Anthropic, OpenAI, or a scripted test provider). |
+| `Tool` | Something the model can call. |
+| Middleware | A layer around one of three operations: spawning an agent, calling the model, or calling a tool. |
+| `Journal` | Durable storage of each agent's durable events: its spawn, every message in its history, custom events, and its finish. Agents are resumed from it. |
+| `Observer` | Receives every event (for logging, UIs, metrics). Can never slow an agent down. |
+
+## The big picture
+
+Core (`harness-core`) is mechanism only: it installs no provider, tool, policy, middleware, or journal. Your program picks those, from the reference crates or its own code, and plugs them in.
+
+```mermaid
+flowchart LR
+    user["Your program"]
+
+    subgraph harness["Harness (the runtime, harness-core)"]
+        direction TB
+        spawn["Spawn chain<br/>(middleware)"]
+        agents["Running agents<br/>(each: a Policy driving a Session)"]
+        chains["Model and tool chains<br/>(middleware)"]
+        writer["Per-agent writer"]
+        bus["Event bus"]
+        spawn -- "starts" --> agents
+        agents --> chains
+        agents -- "durable events" --> writer
+        writer -- "2. emit" --> bus
+        agents -. "telemetry" .-> bus
+        agents -- "messages, by agent id" --> agents
+    end
+
+    provider["Model APIs<br/>harness-anthropic, harness-openai"]
+    tools["Tools<br/>harness-tools or your own"]
+    journal[("Journal<br/>harness-journal-jsonl or your own")]
+    observers["Observers<br/>logs, UI, metrics"]
+
+    user -- "spawn(agent)" --> spawn
+    user -- "send, join, cancel" --> agents
+    chains -- "model calls" --> provider
+    chains -- "tool calls" --> tools
+    writer -- "1. journal, wait<br/>until durable" --> journal
+    journal -. "history, when you<br/>spawn with resume_from(id)" .-> spawn
+    bus -- "never blocks agents" --> observers
+```
+
+What each connection promises:
+
+- **Journal.** Each durable event is journaled before it is emitted, and a message is journaled before the agent takes its next step. A failed write fails the agent. Resuming is explicit: after a crash or shutdown, your program spawns the agent again with `resume_from(id)`, and the runtime rebuilds its history from the journal.
+- **Observers.** Each observer has a bounded queue. A slow one misses the oldest events and is told how many it missed; the agent never waits for it. `Harness::subscribe()` is the other way to watch events: a broadcast receiver that skips ahead when it lags.
+- **Messages.** Agents reach each other by id, in memory. Harness runs in a single process; agents in other processes are out of scope.
+
+## Crates
+
+```mermaid
+flowchart LR
+    examples["examples/*"]
+
+    subgraph reference["Reference crates (optional; use only core's public API)"]
+        direction TB
+        providers["harness-anthropic, harness-openai<br/>Providers"]
+        policies["harness-policies<br/>Chat, Service, Collaborative"]
+        tools["harness-tools<br/>read_file, edit_file, bash, task"]
+        mw["harness-middleware<br/>Budget, TurnLimit, Compact, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
+        jsonl["harness-journal-jsonl<br/>Journal"]
+    end
+
+    testing["harness-testing<br/>scripted provider, memory journal,<br/>test tools and helpers"]
+    core["harness-core<br/>runtime, traits, guarantees"]
+
+    examples --> reference
+    reference --> core
+    testing --> core
+```
+
+## Inside one agent
+
+A running agent is a task that runs its policy. The policy owns a `Session` and drives it: `call` goes to the model, `dispatch` runs the tools the model asked for, `push` appends a message, and `next_signal` reads the inbox. Tools and policies reach the rest of the system through `Cx`.
+
+```mermaid
+flowchart LR
+    subgraph agent["A running agent (one task)"]
+        direction TB
+        policy["Policy"]
+        session["Session<br/>(history)"]
+        cx["Cx<br/>(used by the policy and tools)"]
+        writer["Writer<br/>(one per agent)"]
+        inbox["Inbox<br/>(messages from other agents)"]
+        policy -- "drives" --> session
+        inbox -- "next_signal()" --> session
+        session -- "every appended message:<br/>replies, tool results, push()" --> writer
+        cx -- "record()" --> writer
+    end
+
+    subgraph chains["Middleware chains"]
+        direction TB
+        subgraph modelchain["Model call"]
+            direction LR
+            m1["runtime<br/>layers"] --> m2["agent<br/>layers"] --> mt["terminal"]
+        end
+        subgraph toolchain["Tool call (one per tool use, concurrent)"]
+            direction LR
+            t1["runtime<br/>layers"] --> t2["agent<br/>layers"] --> tt["terminal"]
+        end
+        subgraph spawnchain["Spawn (of the new sub-agent)"]
+            direction LR
+            s1["runtime<br/>layers"] --> s2["sub-agent's<br/>layers"] --> st["terminal"]
+        end
+    end
+
+    provider["Provider"]
+    tool["Tool"]
+    journal[("Journal")]
+    bus["Event bus → observers"]
+    peers["Other agents' inboxes"]
+
+    session -- "call()" --> m1
+    mt --> provider
+    session -- "dispatch()" --> t1
+    tt --> tool
+    cx -- "cx.spawn()" --> s1
+    writer -- "1. append, wait<br/>until durable" --> journal
+    writer -- "2. emit" --> bus
+    session -. "telemetry: turn and<br/>tool-call markers" .-> bus
+    mt -. "telemetry: text deltas" .-> bus
+    cx -- "cx.send(), request(), reply()" --> peers
+```
+
+- **Middleware chains.** Every model call, tool call, and spawn goes through its chain.
+- **Writer.** Every durable event goes through the agent's single writer, one at a time: spawn, every appended message, custom events from `Cx::record`, and finish. That is why the journal and every observer see an agent's events in the same order.
+- **Messages and telemetry.** Messages go straight to the recipient's inbox. Telemetry goes straight to the event bus, best-effort and never journaled.
+
+## One turn, step by step
+
+This is the `Chat` policy handling one prompt where the model uses one tool and then answers.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Your program
+    participant SC as Spawn chain
+    participant P as Agent task (Policy: Chat)
+    participant S as Session
+    participant MC as Model chain
+    participant TC as Tool chain
+    participant J as Journal
+    participant O as Observers
+
+    U->>SC: harness.spawn(agent).prompt("...").execute()
+    Note over SC: spawn middleware, then the terminal,<br/>which does the next three steps
+    SC->>J: AgentSpawned + prompt message
+    SC-->>O: same events
+    SC->>P: start run(session) on its own task
+    SC-->>U: AgentHandle
+
+    P->>S: step()
+    S->>MC: call(request)
+    MC-->>S: assistant reply with a tool use
+    S->>J: MessageAppended(reply)
+    S->>TC: dispatch(tool use)
+    TC-->>S: tool result
+    S->>J: MessageAppended(tool results)
+
+    P->>S: step()
+    S->>MC: call(request with the tool result)
+    MC-->>S: final assistant reply (end turn)
+    S->>J: MessageAppended(reply)
+    Note over P: the policy returns the reply
+    P->>J: AgentFinished(reply)
+    U->>P: handle.join()
+    P-->>U: reply
+```
+
+Every journal write here finishes before the agent moves on, and each is emitted to observers right after it is journaled; the diagram shows that only for the first. Because the spawn terminal journals and starts the agent, code in a spawn middleware that runs after `next` sees an agent that is already live.
+
+## Where middleware is applied
+
+There are three chains. Each is built from runtime-wide layers (`HarnessBuilder::layer_*`) followed by the agent's own layers (`Agent::layer_*`), ending in a terminal that core owns. Earlier layers run outside later ones, and runtime layers run outside agent layers.
+
+```mermaid
+flowchart LR
+    caller(["caller"]) --> r1["runtime layer 1"] --> r2["runtime layer 2"] --> a1["agent layer 1"] --> a2["agent layer 2"] --> term["terminal<br/>(core)"]
+    term -. "result flows back out<br/>through each layer" .-> caller
+```
+
+A middleware receives the operation's input and a `Next`. It can rewrite the input and call `next`, answer without calling `next` (a cache hit, a denied approval), or rewrite the result on the way out. Model and tool middleware can also call `next` more than once, to retry.
+
+| Chain | Runs when | Input | Terminal does | Reference middleware |
+|---|---|---|---|---|
+| Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, seed messages, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
+| Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Compact`, `Cache`, `Rag` |
+| Tool call | `Session::dispatch`, once per tool use | `ToolInvoke`: tool name, input, tool set, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation`, `ValidateOutput` |
+
+Middleware sits in front of the journal, not behind it:
+
+- **Results are journaled.** The session journals what the chain returns. A model middleware that rewrites the reply changes what is persisted, and the tool results journaled are the ones the tool chain returned.
+- **Requests are not.** A rewritten request, such as one `Compact` trimmed or `Rag` extended, is sent to the model but never journaled; the agent's history is unchanged.
+
+The spawn chain belongs to the agent being spawned: it is the runtime's spawn layers followed by that new agent's own spawn layers. An agent's spawn layers do not wrap the sub-agents it spawns.
+
+Wiring it up:
+
+```rust
+let budget = Arc::new(Budget::new().max_depth(3).max_tokens(500_000));
+
+let harness = Harness::builder()
+    .journal(journal)                       // durable history
+    .observer(logger)                       // sees every event
+    .layer_spawn(budget.clone())            // every spawn in this runtime
+    .layer_model(budget)                    // every model call in this runtime
+    .build();
+
+let agent = Agent::new(provider, Arc::new(Chat))
+    .tool(Arc::new(ReadFileTool))
+    .layer_model(Arc::new(TurnLimit::new(16)))              // only this agent's model calls
+    .layer_tool(Arc::new(Approval::new(approver)));         // only this agent's tool calls
+
+let reply = harness.spawn(agent).prompt("...").execute().await?.join().await?;
+```
+
+## Agents spawning agents
+
+A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `task` tool does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
+
+```mermaid
+flowchart LR
+    cancel(["handle.cancel()"])
+    root["root agent<br/>depth 1"]
+    sub["sub-agent<br/>depth 2<br/>lineage = [root]"]
+    subsub["sub-sub-agent<br/>depth 3<br/>lineage = [sub, root]"]
+
+    cancel -. "cancels root, and<br/>through the tokens,<br/>everything below" .-> root
+    root -- "task tool: cx.spawn(agent)<br/>child of root's token" --> sub
+    sub -- "cx.spawn(agent)<br/>child of sub's token" --> subsub
+```
+
+After a cancel, the history is still valid model input: any tool use that was running gets a `cancelled` result. Shutdown also stops agents but is not a cancel: an agent stopped by `Harness::shutdown` finishes with `ShutDown` instead of `Cancelled`, and that difference is journaled.
+
+## Talking between agents
+
+Agents address each other by id.
+
+- **`send`** is fire-and-forget. The message lands in the recipient's inbox.
+- **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Replying is up to the recipient's policy or tools, and the reference policies never reply. `request` has no timeout: it waits until the reply arrives or the requester is cancelled or finishes, even if the recipient finishes without replying.
+
+What an agent does with inbox messages is its policy's choice. `Service` runs a turn on each one; `Collaborative` folds them into its history as it works.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent A (policy or tool)
+    participant R as Runtime
+    participant B as Agent B (your policy or tool)
+
+    A->>R: cx.request(B, content)
+    R->>B: into B's inbox
+    B->>B: next_signal(), handle it
+    B->>R: cx.reply(delivery, answer)
+    R-->>A: answer returned from request()
+```
