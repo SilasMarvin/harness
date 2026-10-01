@@ -4,8 +4,7 @@ use serde::Serialize;
 use crate::id::AgentId;
 
 /// Where an agent sits in the agent tree: the ids of its ancestors, nearest first. A root agent has
-/// none. Serializable, so a parent in one runtime can hand it to a child spawned in another with
-/// [`SpawnBuilder::child_of`](crate::SpawnBuilder::child_of).
+/// none. Recorded in [`AgentSpawned`](crate::AgentSpawned), so a resumed agent keeps its place.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Lineage {
     ancestors: Vec<AgentId>,

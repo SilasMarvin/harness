@@ -10,6 +10,7 @@ use std::any::Any;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -23,7 +24,6 @@ use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::AgentSpawned;
 use harness_core::CancelCause;
-use harness_core::CancelScope;
 use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Error;
@@ -232,8 +232,8 @@ struct Probe {
     stop: Mutex<Option<(StopKind, StopAt)>>,
     /// The stop fired, before the agent's `AgentFinished` was journaled.
     fired: AtomicBool,
-    /// The scope the agent is spawned under; cancelling it cancels the agent from outside.
-    under: CancelScope,
+    /// The agent's parent; cancelling it cancels the agent from outside.
+    parent: OnceLock<Cx>,
     /// Stops the driver performs: interrupt and shutdown.
     to_driver: mpsc::UnboundedSender<StopKind>,
     /// The driver has sent its interrupt.
@@ -253,7 +253,7 @@ impl Probe {
         let probe = Arc::new(Self {
             stop: Mutex::new(stop),
             fired: AtomicBool::new(false),
-            under: CancelScope::new(),
+            parent: OnceLock::new(),
             to_driver,
             released: Notify::new(),
             agent_token: Mutex::new(None),
@@ -393,7 +393,7 @@ impl Journal for StopJournal {
             return Ok(());
         }
         match self.probe.due(|at| *at == StopAt::AfterAppend(n)) {
-            Some(StopKind::Cancel) => self.probe.under.cancel(),
+            Some(StopKind::Cancel) => self.probe.parent.get().expect("the parent is set").cancel(),
             Some(kind) => {
                 let token = self.probe.agent_token.lock().unwrap().clone();
                 self.probe.hand_to_driver(kind, token).await;
@@ -559,7 +559,6 @@ fn same(a: &Message, b: &Message) -> bool {
 }
 
 async fn run_case(plan: Plan) {
-    let lineage = Lineage::new(vec![AgentId::new(), AgentId::new()]);
     let memory = MemoryJournal::new();
     let trigger = match &plan.stop {
         Stop::At(kind, at) => Some((*kind, at.clone())),
@@ -582,13 +581,9 @@ async fn run_case(plan: Plan) {
     let harness = Harness::builder().journal(journal.clone()).config(config).build();
     let provider = ScriptedProvider::new(script(&plan.steps, 0));
 
-    let spawned = harness
-        .spawn(agent(provider.clone(), &probe))
-        .under(&probe.under)
-        .child_of(lineage.clone())
-        .prompt("go")
-        .execute()
-        .await;
+    let parent = probe.parent.get_or_init(|| Cx::for_test(&harness));
+    let lineage = parent.lineage().child(parent.agent_id());
+    let spawned = parent.spawn(agent(provider.clone(), &probe)).prompt("go").execute().await;
     if fail_after == Some(0) {
         assert!(matches!(spawned, Err(Error::Journal(_))), "spawn: {:?}", spawned.err());
         assert!(memory.records().is_empty());
@@ -694,7 +689,7 @@ async fn run_case(plan: Plan) {
         as_json(&expected_first),
         "the resumed agent's first request is its journaled history, repaired"
     );
-    assert_eq!(*resumed_probe.lineage.lock().unwrap(), Some((lineage.clone(), 3)));
+    assert_eq!(*resumed_probe.lineage.lock().unwrap(), Some((lineage.clone(), 2)));
 
     let events = memory.events_of(id);
     let spawns: Vec<(Lineage, bool)> = events

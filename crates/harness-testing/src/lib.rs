@@ -5,12 +5,8 @@
 //! - [`MemoryJournal`]: an in-memory journal that can be told to fail.
 //! - [`check_tool_pairing`]: checks that a history is valid provider input with respect to tools.
 //! - [`drain_bus`]: collects broadcast events until a number of agents have finished.
-//! - [`Network`]: routers for simulated processes, serializing every signal that crosses them, and
-//!   optionally holding each one in flight until the test releases it.
-//! - [`settle`] and [`advance`]: drive a current-thread runtime with a paused clock step by step.
 //! - [`serve_once`]: a one-request HTTP server that captures the request, for exercising providers.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -26,11 +22,9 @@ use harness_core::Block;
 use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Delta;
-use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Journal;
-use harness_core::LocalRouter;
 use harness_core::Message;
 use harness_core::Provider;
 use harness_core::ProviderError;
@@ -38,8 +32,6 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Record;
 use harness_core::Request;
-use harness_core::Router;
-use harness_core::Signal;
 use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::Tool;
@@ -49,7 +41,6 @@ use harness_core::Usage;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::broadcast;
-use uuid::Uuid;
 
 /// One scripted model response.
 ///
@@ -465,325 +456,6 @@ fn http_request_complete(read: &[u8]) -> bool {
         .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok())
         .unwrap_or(0usize);
     read.len() >= header_end + 4 + content_length
-}
-
-/// Simulated processes for exercising distribution in one test binary.
-///
-/// Each [`node`](Network::node) is a [`Router`] for one simulated process: install one per
-/// [`Harness`](harness_core::Harness). The network keeps a directory of which node holds each
-/// agent id, so an id is registered at most once across all nodes. A signal for an agent on the
-/// same node is delivered directly; a signal for an agent on another node is serialized to JSON
-/// and deserialized on the receiving side, as a real transport would.
-///
-/// A [`partition`](Network::partition)ed node is cut off: delivery between it and any other node
-/// fails with [`Error::Unreachable`] until it is [`heal`](Network::heal)ed. Delivery within the
-/// node is unaffected.
-///
-/// A network made with [`new`](Network::new) delivers each frame between nodes as it is sent. One
-/// made with [`queued`](Network::queued) holds every such frame in flight until the test
-/// [`release`](Network::release)s or [drops](Network::drop_frame) it, so a test can delay, reorder
-/// and lose messages.
-#[derive(Default)]
-pub struct Network {
-    nodes: Mutex<Vec<Arc<LocalRouter>>>,
-    /// The address of each node's router, by node index, to find a node from its router.
-    routers: Mutex<Vec<usize>>,
-    partitioned: Mutex<HashSet<usize>>,
-    owners: Mutex<HashMap<AgentId, usize>>,
-    frames: Mutex<Vec<String>>,
-    /// Frames sent between nodes and not yet released or dropped, in the order they were sent.
-    /// `None` when frames are delivered as they are sent.
-    in_flight: Option<Mutex<Vec<InFlight>>>,
-}
-
-/// A frame held by a [`Network::queued`] network.
-struct InFlight {
-    info: FrameInfo,
-    frame: String,
-}
-
-/// A frame in flight on a [`Network::queued`] network, as [`Network::in_flight`] lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrameInfo {
-    /// Its position among the frames in flight: what [`Network::release`] and
-    /// [`Network::drop_frame`] take.
-    pub index: usize,
-    /// How many frames were sent between nodes before this one. Unlike `index`, it does not
-    /// change while the frame is in flight.
-    pub id: usize,
-    /// The sending node, by the order nodes were made with [`Network::node`].
-    pub from: usize,
-    /// The node that held the recipient when the frame was sent.
-    pub to: usize,
-    /// The recipient.
-    pub agent: AgentId,
-    /// What the frame carries.
-    pub kind: FrameKind,
-    /// The serialized type tag of the delivery's first content block; `None` for an interrupt or
-    /// empty content.
-    pub block: Option<&'static str>,
-    /// The correlation that pairs a request with its reply.
-    pub correlation: Option<Uuid>,
-}
-
-/// What a frame carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FrameKind {
-    /// A delivery that asks for a reply, from [`Cx::request`](harness_core::Cx::request).
-    Request,
-    /// The answer to a request, from [`Cx::reply`](harness_core::Cx::reply).
-    Reply,
-    /// A delivery that is neither.
-    Plain,
-    /// [`Signal::Interrupt`].
-    Interrupt,
-}
-
-impl Network {
-    /// A network that delivers each frame between nodes as it is sent.
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// A network that holds every frame between nodes in flight until the test releases or drops
-    /// it, for tests that control message order and loss.
-    ///
-    /// A send between nodes serializes the signal, appends it to the network-wide list of frames
-    /// in flight and succeeds; nothing reaches the recipient until [`release`](Self::release). A
-    /// send from or to a partitioned node still fails at once with [`Error::Unreachable`], and a
-    /// send within a node is still delivered at once. Frames already in flight when a node is
-    /// partitioned stay in flight; releasing one while its sender's or recipient's node is
-    /// partitioned drops it.
-    pub fn queued() -> Arc<Self> {
-        Arc::new(Self { in_flight: Some(Mutex::new(Vec::new())), ..Self::default() })
-    }
-
-    /// A router for a new simulated process on this network.
-    pub fn node(self: &Arc<Self>) -> Arc<dyn Router> {
-        let mut nodes = self.nodes.lock().unwrap();
-        nodes.push(Arc::new(LocalRouter::new()));
-        let router: Arc<dyn Router> =
-            Arc::new(NodeRouter { network: self.clone(), index: nodes.len() - 1 });
-        self.routers.lock().unwrap().push(router_address(&router));
-        router
-    }
-
-    /// The index of `node`, a router from [`node`](Self::node): the number of nodes made before
-    /// it. [`FrameInfo`] names nodes by index.
-    pub fn index_of(&self, node: &Arc<dyn Router>) -> usize {
-        let address = router_address(node);
-        self.routers
-            .lock()
-            .unwrap()
-            .iter()
-            .position(|a| *a == address)
-            .expect("the router is a node of this network")
-    }
-
-    /// Cut `node`, a router from [`node`](Self::node), off from every other node.
-    pub fn partition(&self, node: &Arc<dyn Router>) {
-        let index = self.index_of(node);
-        self.partitioned.lock().unwrap().insert(index);
-    }
-
-    /// Reconnect `node` after a [`partition`](Self::partition).
-    pub fn heal(&self, node: &Arc<dyn Router>) {
-        let index = self.index_of(node);
-        self.partitioned.lock().unwrap().remove(&index);
-    }
-
-    /// Every signal sent between nodes, as the JSON that crossed, including frames still in
-    /// flight or dropped.
-    pub fn frames(&self) -> Vec<String> {
-        self.frames.lock().unwrap().clone()
-    }
-
-    /// The frames in flight, oldest first. Always empty on a network that is not
-    /// [`queued`](Self::queued).
-    pub fn in_flight(&self) -> Vec<FrameInfo> {
-        let Some(in_flight) = &self.in_flight else { return Vec::new() };
-        in_flight.lock().unwrap().iter().map(|f| f.info.clone()).collect()
-    }
-
-    /// Deliver the frame at `index` in [`in_flight`](Self::in_flight) to whichever node holds its
-    /// recipient now. The frame is dropped instead, as a real network drops a frame its sender
-    /// was already told was sent, if its sender's or recipient's node is partitioned
-    /// ([`Error::Unreachable`]), the recipient is gone ([`Error::UnknownAgent`]), or the
-    /// recipient's inbox refuses it ([`Error::Closed`]).
-    ///
-    /// Panics if `index` is out of range or the network is not [`queued`](Self::queued).
-    pub async fn release(&self, index: usize) -> Result<(), Error> {
-        let InFlight { info, frame } = self.take(index);
-        let owner = self.owners.lock().unwrap().get(&info.agent).copied();
-        let owner = owner.ok_or(Error::UnknownAgent(info.agent))?;
-        let cut = {
-            let partitioned = self.partitioned.lock().unwrap();
-            partitioned.contains(&info.from) || partitioned.contains(&owner)
-        };
-        if cut {
-            return Err(Error::Unreachable(info.agent));
-        }
-        let signal: Signal = serde_json::from_str(&frame)?;
-        let local = self.nodes.lock().unwrap()[owner].clone();
-        local.deliver(info.agent, signal).await
-    }
-
-    /// Release every frame in flight, oldest first, and return each release's result in that
-    /// order.
-    pub async fn release_all(&self) -> Vec<Result<(), Error>> {
-        let mut results = Vec::new();
-        for _ in 0..self.in_flight().len() {
-            results.push(self.release(0).await);
-        }
-        results
-    }
-
-    /// Drop the frame at `index` in [`in_flight`](Self::in_flight) without delivering it, and
-    /// return it.
-    ///
-    /// Panics if `index` is out of range or the network is not [`queued`](Self::queued).
-    pub fn drop_frame(&self, index: usize) -> FrameInfo {
-        self.take(index).info
-    }
-
-    fn take(&self, index: usize) -> InFlight {
-        let in_flight = self.in_flight.as_ref().expect("the network is queued");
-        let mut in_flight = in_flight.lock().unwrap();
-        let taken = in_flight.remove(index);
-        for (i, frame) in in_flight.iter_mut().enumerate().skip(index) {
-            frame.info.index = i;
-        }
-        taken
-    }
-}
-
-fn router_address(router: &Arc<dyn Router>) -> usize {
-    Arc::as_ptr(router) as *const () as usize
-}
-
-struct NodeRouter {
-    network: Arc<Network>,
-    index: usize,
-}
-
-impl NodeRouter {
-    fn local(&self, index: usize) -> Arc<LocalRouter> {
-        self.network.nodes.lock().unwrap()[index].clone()
-    }
-
-    fn hold(
-        &self,
-        in_flight: &Mutex<Vec<InFlight>>,
-        id: usize,
-        to: (usize, AgentId),
-        signal: &Signal,
-        frame: String,
-    ) {
-        let (kind, block, correlation) = match signal {
-            Signal::Interrupt => (FrameKind::Interrupt, None, None),
-            Signal::Deliver(d) => {
-                let kind = match (d.reply_to(), d.correlation()) {
-                    (Some(_), _) => FrameKind::Request,
-                    (None, Some(_)) => FrameKind::Reply,
-                    (None, None) => FrameKind::Plain,
-                };
-                let block = d.content().first().map(|b| harness_core::block_type(&**b));
-                (kind, block, d.correlation())
-            }
-        };
-        let mut in_flight = in_flight.lock().unwrap();
-        let info = FrameInfo {
-            index: in_flight.len(),
-            id,
-            from: self.index,
-            to: to.0,
-            agent: to.1,
-            kind,
-            block,
-            correlation,
-        };
-        in_flight.push(InFlight { info, frame });
-    }
-}
-
-#[async_trait]
-impl Router for NodeRouter {
-    fn register(&self, id: AgentId, endpoint: Endpoint) -> Result<(), Error> {
-        let mut owners = self.network.owners.lock().unwrap();
-        if owners.contains_key(&id) {
-            return Err(Error::DuplicateAgent(id));
-        }
-        self.local(self.index).register(id, endpoint)?;
-        owners.insert(id, self.index);
-        Ok(())
-    }
-
-    fn unregister(&self, id: AgentId) {
-        let mut owners = self.network.owners.lock().unwrap();
-        if owners.get(&id) == Some(&self.index) {
-            owners.remove(&id);
-            self.local(self.index).unregister(id);
-        }
-    }
-
-    async fn deliver(&self, to: AgentId, signal: Signal) -> Result<(), Error> {
-        let network = &self.network;
-        let owner = network.owners.lock().unwrap().get(&to).copied();
-        let owner = owner.ok_or(Error::UnknownAgent(to))?;
-        if owner == self.index {
-            return self.local(owner).deliver(to, signal).await;
-        }
-        let cut = {
-            let partitioned = network.partitioned.lock().unwrap();
-            partitioned.contains(&self.index) || partitioned.contains(&owner)
-        };
-        if cut {
-            return Err(Error::Unreachable(to));
-        }
-        let frame = serde_json::to_string(&signal)?;
-        let id = {
-            let mut frames = network.frames.lock().unwrap();
-            frames.push(frame.clone());
-            frames.len() - 1
-        };
-        if let Some(in_flight) = &network.in_flight {
-            self.hold(in_flight, id, (owner, to), &signal, frame);
-            return Ok(());
-        }
-        let signal: Signal = serde_json::from_str(&frame)?;
-        self.local(owner).deliver(to, signal).await
-    }
-}
-
-/// How many times [`settle`] yields.
-const SETTLE_YIELDS: usize = 256;
-
-/// Let every task that can run do so, without moving virtual time.
-///
-/// For a test on a current-thread runtime with a paused clock (`#[tokio::test(start_paused =
-/// true)]`, or a runtime built with `start_paused(true)`). Each yield lets the scheduler run every
-/// ready task, and the tasks those wake, before the test's own task runs again. Work waiting on a
-/// timer stays pending until [`advance`].
-///
-/// With a paused clock, virtual time moves only when the test's task awaits something other than
-/// a yield while no task can run: the runtime then jumps the clock to the next timer. A test that
-/// holds frames on a [`Network::queued`] network must therefore never await a future that needs
-/// those frames, such as a request or a remote spawn, or the clock jumps to that request's
-/// timeout. Spawn such a future as a task instead, drive the world with `settle`,
-/// [`Network::release`] and [`advance`], and await the task's `JoinHandle` once it
-/// `is_finished`.
-pub async fn settle() {
-    for _ in 0..SETTLE_YIELDS {
-        tokio::task::yield_now().await;
-    }
-}
-
-/// Move virtual time forward by `duration`, then [`settle`]. Each timer due meanwhile fires at its
-/// own instant, and the tasks it wakes run before time moves on. For the same runtimes as
-/// [`settle`].
-pub async fn advance(duration: Duration) {
-    tokio::time::sleep(duration).await;
-    settle().await;
 }
 
 #[cfg(test)]

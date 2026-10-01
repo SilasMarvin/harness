@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use uuid::Uuid;
 
-/// Globally unique agent identity. A UUIDv7, so ids from independent processes never collide and
+/// Unique agent identity, stable across restarts. A UUIDv7, so ids never collide and
 /// sort by creation time. Serializes as the hyphenated UUID string.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(transparent)]

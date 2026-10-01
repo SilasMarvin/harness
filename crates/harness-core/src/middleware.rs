@@ -117,8 +117,6 @@ pub struct SpawnReq {
     pub(crate) live_agents: usize,
     pub(crate) inbox: Option<Mailbox>,
     pub(crate) parent_scope: CancelScope,
-    /// `parent_scope` may not descend from the runtime's root scope.
-    pub(crate) outside_root: bool,
     pub(crate) runtime: Arc<RuntimeShared>,
     pub(crate) reservation: LiveReservation,
     pub(crate) _running: TaskTrackerToken,

@@ -20,3 +20,6 @@ serde_json   = { workspace = true }
 tokio   = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "time"] }
 tempfile = { workspace = true }
 harness-testing = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+typetag = { workspace = true }

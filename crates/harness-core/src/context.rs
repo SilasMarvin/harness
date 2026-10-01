@@ -87,10 +87,8 @@ impl Cx {
         &self.inner.lineage
     }
 
-    /// The lineage of a child of this agent. Sub-agents spawned with [`Cx::spawn`] get it; pass it
-    /// to [`SpawnBuilder::child_of`](crate::SpawnBuilder::child_of) to make an agent spawned
-    /// elsewhere a child of this one.
-    pub fn child_lineage(&self) -> Lineage {
+    /// The lineage of a child of this agent, which sub-agents spawned with [`Cx::spawn`] get.
+    pub(crate) fn child_lineage(&self) -> Lineage {
         self.inner.lineage.child(self.inner.agent_id)
     }
 
@@ -119,8 +117,7 @@ impl Cx {
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is
-    /// [`CancelCause::Cancelled`] if this agent, an ancestor whose token its own descends from, or
-    /// a [`CancelScope`] it was spawned under was cancelled on purpose, and
+    /// [`CancelCause::Cancelled`] if this agent or an ancestor was cancelled on purpose, and
     /// [`CancelCause::ShutDown`] if only the runtime's shutdown cancelled it. A token cancelled
     /// directly counts as a cancel unless the runtime is shutting down. The cause is fixed the
     /// first time it is read after the cancel.
@@ -142,7 +139,7 @@ impl Cx {
         self.inner.rt.mailbox()
     }
 
-    /// The address of agent `id`, routed through this runtime's router.
+    /// The address of agent `id`.
     pub fn address_of(&self, id: AgentId) -> Address {
         self.inner.rt.address_of(id)
     }
@@ -259,8 +256,9 @@ impl Cx {
         &self.inner.extensions
     }
 
-    /// Begin spawning a sub-agent of this agent, with this agent's
-    /// [`child_lineage`](Self::child_lineage) and a cancel token that is a child of this agent's.
+    /// Begin spawning a sub-agent of this agent: its lineage is this agent's
+    /// [`lineage`](Self::lineage) with this agent prepended, and its cancel token is a child of
+    /// this agent's.
     /// Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt) or [`history`](crate::SpawnBuilder::history), then
     /// [`execute`](crate::SpawnBuilder::execute) it.

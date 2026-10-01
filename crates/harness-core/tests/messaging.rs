@@ -10,14 +10,11 @@ use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Content;
 use harness_core::Cx;
-use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::Harness;
-use harness_core::LocalRouter;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
-use harness_core::Router;
 use harness_core::Session;
 use harness_core::Signal;
 use harness_core::Text;
@@ -268,47 +265,6 @@ async fn dropping_the_handle_closes_the_inbox_and_detach_does_not() {
     harness.send(&detached_address, text("hi")).await.unwrap();
     detached_address.send(Signal::Interrupt).await.unwrap();
     harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
-    harness.shutdown().await;
-}
-
-/// Delegates to a [`LocalRouter`] and logs every call.
-#[derive(Default)]
-struct LoggingRouter {
-    local: LocalRouter,
-    log: Mutex<Vec<(&'static str, AgentId)>>,
-}
-
-#[async_trait]
-impl Router for LoggingRouter {
-    fn register(&self, id: AgentId, endpoint: Endpoint) -> Result<()> {
-        self.log.lock().unwrap().push(("register", id));
-        self.local.register(id, endpoint)
-    }
-
-    fn unregister(&self, id: AgentId) {
-        self.log.lock().unwrap().push(("unregister", id));
-        self.local.unregister(id);
-    }
-
-    async fn deliver(&self, to: AgentId, signal: Signal) -> Result<()> {
-        self.log.lock().unwrap().push(("deliver", to));
-        self.local.deliver(to, signal).await
-    }
-}
-
-#[tokio::test]
-async fn a_custom_router_carries_registration_and_delivery() {
-    let router = Arc::new(LoggingRouter::default());
-    let harness = Harness::builder().router(router.clone()).build();
-    let handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
-    let id = handle.id();
-    let address = handle.address();
-    harness.send(&address, text("hi")).await.unwrap();
-    address.send(Signal::Interrupt).await.unwrap();
-    handle.join().await.unwrap();
-
-    let log = router.log.lock().unwrap().clone();
-    assert_eq!(log, vec![("register", id), ("deliver", id), ("deliver", id), ("unregister", id)],);
     harness.shutdown().await;
 }
 

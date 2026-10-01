@@ -1,5 +1,5 @@
-//! The agent tree: lineage and depth for local, remote, and resumed agents; placing a `Harness`
-//! spawn under a caller's token and lineage; adopting an id; and telling shutdown from cancel.
+//! The agent tree: lineage and depth for sub-agents and resumed agents, and telling shutdown
+//! from cancel.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -12,7 +12,6 @@ use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::AgentSpawned;
 use harness_core::CancelCause;
-use harness_core::CancelScope;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Harness;
@@ -26,7 +25,6 @@ use harness_core::Session;
 use harness_core::Spawn;
 use harness_core::SpawnReq;
 use harness_testing::MemoryJournal;
-use harness_testing::Network;
 use harness_testing::ScriptedProvider;
 
 type Seen = Arc<Mutex<Vec<(AgentId, Lineage, usize)>>>;
@@ -147,63 +145,21 @@ async fn local_children_and_grandchildren_carry_their_lineage() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn child_of_places_an_agent_under_a_parent_in_another_runtime() {
-    let network = Network::new();
-    let journal = MemoryJournal::new();
-    let a = Harness::builder().router(network.node()).build();
+async fn spawn_middleware_sees_each_sub_agents_depth_and_can_reject_it() {
     let depths = Depths::default();
-    let b = Harness::builder()
-        .router(network.node())
-        .journal(journal.clone())
-        .layer_spawn(Arc::new(MaxDepth { max: 3, seen: depths.clone() }))
-        .build();
-    let parent = Cx::for_test(&a);
-    let scope = CancelScope::new();
-
+    let harness =
+        Harness::builder().layer_spawn(Arc::new(MaxDepth { max: 3, seen: depths.clone() })).build();
     let seen = Seen::default();
-    let policy = Nest { seen: seen.clone(), levels: 3 };
-    let handle = b
-        .spawn(agent(policy))
-        .prompt("")
-        .child_of(parent.child_lineage())
-        .under(&scope)
-        .execute()
-        .await
-        .unwrap();
-    let child = handle.id();
+    let policy = Nest { seen: seen.clone(), levels: 4 };
+    let handle = harness.spawn(agent(policy)).prompt("").execute().await.unwrap();
     let err = handle.join().await.unwrap_err();
     assert!(matches!(err, Error::BudgetExceeded(ref what) if what == "depth"), "got: {err:?}");
 
     let seen = seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 2, "the depth-4 grandchild is rejected: {seen:?}");
-    assert_eq!(seen[0], (child, Lineage::new(vec![parent.agent_id()]), 2));
-    assert_eq!(seen[1].1.ancestors(), &[child, parent.agent_id()]);
-    assert_eq!(seen[1].2, 3);
-    assert_eq!(
-        *depths.lock().unwrap(),
-        vec![(Some(parent.agent_id()), 2), (Some(child), 3), (Some(seen[1].0), 4)]
-    );
-    assert_eq!(spawned_lineages(&journal, child), vec![(parent.child_lineage(), false)]);
-    a.shutdown().await;
-    b.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn spawn_middleware_rejects_a_child_of_spawn_by_its_depth() {
-    let seen = Depths::default();
-    let harness =
-        Harness::builder().layer_spawn(Arc::new(MaxDepth { max: 2, seen: seen.clone() })).build();
-    let deep = Lineage::root().child(AgentId::new()).child(AgentId::new());
-    let policy = Nest { seen: Seen::default(), levels: 1 };
-    let result = harness
-        .spawn(agent(policy))
-        .prompt("")
-        .child_of(deep)
-        .under(&CancelScope::new())
-        .execute()
-        .await;
-    assert!(matches!(result, Err(Error::BudgetExceeded(_))), "got: {:?}", result.err());
-    assert_eq!(seen.lock().unwrap()[0].1, 3);
+    assert_eq!(seen.len(), 3, "the depth-4 agent is rejected: {seen:?}");
+    let expected: Vec<_> =
+        [(None, 1), (Some(seen[0].0), 2), (Some(seen[1].0), 3), (Some(seen[2].0), 4)].into();
+    assert_eq!(*depths.lock().unwrap(), expected);
     harness.shutdown().await;
 }
 
@@ -218,100 +174,19 @@ async fn resume_restores_the_lineage_of_a_sub_agent() {
     assert_eq!(depth, 2);
 
     let resumed_seen = Seen::default();
-    let policy = Nest { seen: resumed_seen.clone(), levels: 1 };
+    let policy = Nest { seen: resumed_seen.clone(), levels: 2 };
     let resumed = harness.spawn(agent(policy)).resume_from(child).execute().await.unwrap();
     resumed.join().await.unwrap();
 
-    assert_eq!(*resumed_seen.lock().unwrap(), vec![(child, child_lineage.clone(), 2)]);
+    let resumed_seen = resumed_seen.lock().unwrap().clone();
+    assert_eq!(resumed_seen[0], (child, child_lineage.clone(), 2));
+    assert_eq!(resumed_seen[1].1, child_lineage.child(child), "its own sub-agent is at depth 3");
+    assert_eq!(resumed_seen[1].2, 3);
     assert_eq!(
         spawned_lineages(&journal, child),
         vec![(child_lineage.clone(), false), (child_lineage, true)]
     );
     harness.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_restores_the_lineage_of_a_child_of_spawn() {
-    let journal = MemoryJournal::new();
-    let harness = Harness::builder().journal(journal.clone()).build();
-    let lineage = Lineage::new(vec![AgentId::new(), AgentId::new()]);
-    let policy = Nest { seen: Seen::default(), levels: 1 };
-    let first = harness
-        .spawn(agent(policy))
-        .prompt("")
-        .child_of(lineage.clone())
-        .under(&CancelScope::new())
-        .execute()
-        .await
-        .unwrap();
-    let id = first.id();
-    first.join().await.unwrap();
-
-    let seen = Seen::default();
-    let policy = Nest { seen: seen.clone(), levels: 2 };
-    harness.spawn(agent(policy)).resume_from(id).execute().await.unwrap().join().await.unwrap();
-    let seen = seen.lock().unwrap().clone();
-    assert_eq!(seen[0], (id, lineage.clone(), 3));
-    assert_eq!(seen[1].1, lineage.child(id));
-    assert_eq!(seen[1].2, 4);
-    harness.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn cancelling_a_scope_cancels_the_agent_under_it_and_its_local_children() {
-    let journal = MemoryJournal::new();
-    let harness = Harness::builder().journal(journal.clone()).build();
-    let scope = CancelScope::new();
-    let causes = Causes::default();
-    let policy = AwaitCancel { child: true, causes: causes.clone() };
-    let handle = harness.spawn(agent(policy)).prompt("").under(&scope).execute().await.unwrap();
-    let id = handle.id();
-    scope.cancel();
-
-    let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
-    assert!(matches!(result, Err(Error::Cancelled)), "got: {result:?}");
-    let causes = causes.lock().unwrap().clone();
-    assert_eq!(causes.len(), 2, "the local child was cancelled too: {causes:?}");
-    assert!(causes.iter().all(|(_, cause)| *cause == Some(CancelCause::Cancelled)), "{causes:?}");
-    harness.shutdown().await;
-    assert_eq!(finish_error(&journal, id).as_deref(), Some("cancelled"));
-    assert_eq!(finish_error(&journal, causes[0].0).as_deref(), Some("cancelled"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_resume_under_a_scope_is_cancelled_with_it() {
-    let journal = MemoryJournal::new();
-    let harness = Harness::builder().journal(journal).build();
-    let policy = Nest { seen: Seen::default(), levels: 1 };
-    let first = harness.spawn(agent(policy)).prompt("").execute().await.unwrap();
-    let id = first.id();
-    first.join().await.unwrap();
-
-    let scope = CancelScope::new();
-    let policy = AwaitCancel { child: false, causes: Causes::default() };
-    let resumed =
-        harness.spawn(agent(policy)).resume_from(id).under(&scope).execute().await.unwrap();
-    scope.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(3), resumed.join()).await.unwrap();
-    assert!(matches!(result, Err(Error::Cancelled)), "got: {result:?}");
-    harness.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn shutdown_stops_an_agent_under_an_unrelated_scope() {
-    let harness = Harness::builder().build();
-    let causes = Causes::default();
-    let policy = AwaitCancel { child: false, causes: causes.clone() };
-    let scope = CancelScope::new();
-    let handle = harness.spawn(agent(policy)).prompt("").under(&scope).execute().await.unwrap();
-    let id = handle.id();
-
-    tokio::time::timeout(Duration::from_secs(3), harness.shutdown())
-        .await
-        .expect("shutdown must stop the agent and return");
-    assert_eq!(*causes.lock().unwrap(), vec![(id, Some(CancelCause::ShutDown))]);
-    assert!(matches!(handle.join().await, Err(Error::ShutDown)));
-    assert!(!scope.is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -378,71 +253,6 @@ async fn cancelling_a_test_cx_cancels_only_it_and_its_sub_agents() {
     assert!(matches!(bystander.join().await, Err(Error::ShutDown)));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn child_of_requires_under_and_excludes_resume() {
-    let harness = Harness::builder().journal(MemoryJournal::new()).build();
-    let lineage = Lineage::root().child(AgentId::new());
-    let nest = || agent(Nest { seen: Seen::default(), levels: 1 });
-
-    let result = harness.spawn(nest()).prompt("").child_of(lineage.clone()).execute().await;
-    assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
-
-    let first = harness.spawn(nest()).prompt("").execute().await.unwrap();
-    let id = first.id();
-    first.join().await.unwrap();
-    let result = harness
-        .spawn(nest())
-        .resume_from(id)
-        .child_of(lineage)
-        .under(&CancelScope::new())
-        .execute()
-        .await;
-    assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
-    harness.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn reserve_fails_for_a_routed_id() {
-    let network = Network::new();
-    let a = Harness::builder().router(network.node()).build();
-    let b = Harness::builder().router(network.node()).build();
-    let id = AgentId::new();
-    let mailbox = a.reserve(id).unwrap();
-    assert_eq!(mailbox.id(), id);
-
-    let err = b.reserve(id).unwrap_err();
-    assert!(matches!(err, Error::DuplicateAgent(got) if got == id), "got: {err:?}");
-    let err = a.reserve(id).unwrap_err();
-    assert!(matches!(err, Error::DuplicateAgent(got) if got == id), "got: {err:?}");
-    drop(mailbox);
-    assert!(b.reserve(id).is_ok(), "a dropped reservation frees the id");
-    a.shutdown().await;
-    b.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_fresh_spawn_on_a_reserved_id_with_history_fails() {
-    let journal = MemoryJournal::new();
-    let harness = Harness::builder().journal(journal.clone()).build();
-    let nest = || agent(Nest { seen: Seen::default(), levels: 1 });
-    let first = harness.spawn(nest()).prompt("").execute().await.unwrap();
-    let used = first.id();
-    first.join().await.unwrap();
-    let records = journal.records().len();
-
-    let mailbox = harness.reserve(used).unwrap();
-    let result = harness.spawn(nest()).prompt("").inbox(mailbox).execute().await;
-    assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
-    assert_eq!(journal.records().len(), records, "nothing is journaled for the refused spawn");
-
-    let fresh = AgentId::new();
-    let mailbox = harness.reserve(fresh).unwrap();
-    let handle = harness.spawn(nest()).prompt("").inbox(mailbox).execute().await.unwrap();
-    assert_eq!(handle.id(), fresh);
-    handle.join().await.unwrap();
-    harness.shutdown().await;
-}
-
 /// Waits for its token, then swallows the cancel and succeeds.
 struct SwallowCancel;
 
@@ -487,4 +297,38 @@ async fn agent_finished_records_the_cancel_cause_whatever_the_policy_returned() 
     assert_eq!(finish_cause(&journal, swallowed_id), Some(CancelCause::Cancelled));
     assert_eq!(finish_cause(&journal, stopped_id), Some(CancelCause::ShutDown));
     assert_eq!(finish_error(&journal, swallowed_id), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
+    let journal = MemoryJournal::new();
+    let first = Harness::builder().journal(journal.clone()).build();
+    let causes = Causes::default();
+    let policy = AwaitCancel { child: true, causes: causes.clone() };
+    let parent = first.spawn(agent(policy)).prompt("").execute().await.unwrap();
+    let parent_id = parent.id();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while journal.records().iter().filter(|r| r.event.as_any().is::<AgentSpawned>()).count() < 2
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the parent spawns its child");
+    first.shutdown().await;
+    let child_id = causes.lock().unwrap().iter().map(|(id, _)| *id).find(|id| *id != parent_id);
+    let child_id = child_id.expect("the child stopped");
+
+    let restarted = Harness::builder().journal(journal.clone()).build();
+    let causes = Causes::default();
+    let waiting = || agent(AwaitCancel { child: false, causes: causes.clone() });
+    let parent = restarted.spawn(waiting()).resume_from(parent_id).execute().await.unwrap();
+    let child = restarted.spawn(waiting()).resume_from(child_id).execute().await.unwrap();
+    assert_eq!(spawned_lineages(&journal, child_id)[1].0.parent(), Some(parent_id));
+
+    parent.cancel();
+    assert!(matches!(parent.join().await, Err(Error::Cancelled)));
+    assert_eq!(causes.lock().unwrap().len(), 1, "the resumed child is still running");
+    restarted.shutdown().await;
+    assert!(matches!(child.join().await, Err(Error::ShutDown)));
 }

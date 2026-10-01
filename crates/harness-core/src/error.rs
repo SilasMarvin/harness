@@ -55,16 +55,11 @@ pub enum Error {
     #[error("mailbox closed")]
     Closed,
 
-    /// The router has no route to this agent.
+    /// No running agent or reserved mailbox has this id.
     #[error("no route to agent {0}")]
     UnknownAgent(AgentId),
 
-    /// The router cannot reach the process holding this agent, for example across a network
-    /// partition, or a request to it got no answer in time. The agent may still be running.
-    #[error("agent {0} is unreachable")]
-    Unreachable(AgentId),
-
-    /// The router already has a route for this agent id.
+    /// An agent with this id is already running, or a mailbox reserves it.
     #[error("agent {0} is already registered")]
     DuplicateAgent(AgentId),
 

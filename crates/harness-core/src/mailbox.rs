@@ -1,18 +1,14 @@
 //! Agent messaging: the [`Signal`]s agents exchange, the inbox each agent drains, and the handles
 //! used to reach it.
 //!
-//! Every agent has an inbox registered with the runtime's [`Router`] under its [`AgentId`]. Senders
-//! hold an [`Address`] (an id plus the router), so delivery never assumes the recipient lives in
-//! this process. The router hands each signal to the recipient's [`Endpoint`], the push side of
-//! its inbox.
+//! Every agent has an inbox registered with the runtime under its [`AgentId`]. Senders hold an
+//! [`Address`], and the runtime hands each signal to the recipient's inbox.
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use serde::Deserialize;
-use serde::Serialize;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -24,12 +20,11 @@ use crate::error::Result;
 use crate::id::AgentId;
 use crate::router::Router;
 
-/// A message for an agent. Deliveries built in this process by [`Cx::send`](crate::Cx::send),
-/// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), and
-/// [`Harness::send`](crate::Harness::send) carry the sending agent as `from` (`None` from outside
-/// any agent). A deserialized delivery carries whatever `from` its sender wrote: authenticating
-/// senders across processes is the job of the [`Router`] or transport that delivers it.
-#[derive(Debug, Serialize, Deserialize)]
+/// A message for an agent, built by [`Cx::send`](crate::Cx::send),
+/// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), or
+/// [`Harness::send`](crate::Harness::send). It carries the sending agent as `from` (`None` from
+/// outside any agent).
+#[derive(Debug)]
 pub struct Delivery {
     from: Option<AgentId>,
     content: Content,
@@ -85,8 +80,7 @@ impl Clone for Delivery {
 }
 
 /// What an agent's inbox receives.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "signal", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum Signal {
     /// A message.
     Deliver(Delivery),
@@ -256,10 +250,9 @@ impl Inbox {
     }
 }
 
-/// The push side of a local inbox. A [`Router`] holds one per registered agent and hands it
-/// every signal addressed to that agent.
+/// The push side of an inbox. The router holds one per registered agent.
 #[derive(Clone)]
-pub struct Endpoint {
+pub(crate) struct Endpoint {
     shared: Arc<InboxShared>,
 }
 
@@ -267,7 +260,7 @@ impl Endpoint {
     /// Hand `signal` to the inbox. Fails with [`Error::Closed`] once the agent has finished or
     /// its inbox was closed, unless `signal` is the reply to one of the agent's pending
     /// [`Cx::request`](crate::Cx::request)s.
-    pub fn push(&self, signal: Signal) -> Result<()> {
+    pub(crate) fn push(&self, signal: Signal) -> Result<()> {
         self.shared.push(signal)
     }
 }
@@ -278,15 +271,15 @@ impl std::fmt::Debug for Endpoint {
     }
 }
 
-/// How to reach an agent: its id and the router that delivers to it.
+/// How to reach an agent.
 #[derive(Clone)]
 pub struct Address {
     id: AgentId,
-    router: Arc<dyn Router>,
+    router: Arc<Router>,
 }
 
 impl Address {
-    pub(crate) fn new(id: AgentId, router: Arc<dyn Router>) -> Self {
+    pub(crate) fn new(id: AgentId, router: Arc<Router>) -> Self {
         Self { id, router }
     }
 
@@ -299,11 +292,10 @@ impl Address {
     /// [`Signal::Interrupt`] or forwards an existing delivery unchanged. Use
     /// [`Cx::send`](crate::Cx::send) or [`Harness::send`](crate::Harness::send) to send content.
     ///
-    /// Both [`Error::Closed`] and [`Error::UnknownAgent`] mean the agent is gone (or, for an
-    /// unspawned [`Mailbox`], was never going to run). [`Error::Unreachable`] means it
-    /// could not be reached and may still be running.
+    /// Fails with [`Error::Closed`] or [`Error::UnknownAgent`] when the agent is gone (or, for an
+    /// unspawned [`Mailbox`], was never going to run).
     pub async fn send(&self, signal: Signal) -> Result<()> {
-        self.router.deliver(self.id, signal).await
+        self.router.deliver(self.id, signal)
     }
 }
 
@@ -315,35 +307,26 @@ impl std::fmt::Debug for Address {
 
 /// An inbox reserved ahead of a spawn, so peers can be given its [`Address`] before the agent
 /// exists. Reserve one under a fresh id with [`Harness::mailbox`](crate::Harness::mailbox) or
-/// [`Cx::mailbox`](crate::Cx::mailbox), or under a chosen id with
-/// [`Harness::reserve`](crate::Harness::reserve); the id is registered with the router
-/// immediately, so signals sent before the spawn are queued. Pass it to
+/// [`Cx::mailbox`](crate::Cx::mailbox); the id is registered immediately, so signals sent before
+/// the spawn are queued. Pass it to
 /// [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and the spawned agent takes this id.
 /// Dropping an unspawned mailbox closes it and unregisters the id.
 pub struct Mailbox {
     id: AgentId,
     inbox: Option<Inbox>,
-    router: Arc<dyn Router>,
-    /// The id was chosen by the caller rather than generated, so it may already have a journal.
-    adopted: bool,
+    router: Arc<Router>,
 }
 
 impl Mailbox {
-    pub(crate) fn reserve(router: Arc<dyn Router>) -> Result<Self> {
-        let mut mailbox = Self::adopt(router, AgentId::new())?;
-        mailbox.adopted = false;
-        Ok(mailbox)
+    pub(crate) fn reserve(router: Arc<Router>) -> Result<Self> {
+        Self::adopt(router, AgentId::new())
     }
 
     /// Reserve an inbox under an existing id. Fails if `id` is already registered.
-    pub(crate) fn adopt(router: Arc<dyn Router>, id: AgentId) -> Result<Self> {
+    pub(crate) fn adopt(router: Arc<Router>, id: AgentId) -> Result<Self> {
         let inbox = Inbox::new();
         router.register(id, Endpoint { shared: inbox.shared.clone() })?;
-        Ok(Self { id, inbox: Some(inbox), router, adopted: true })
-    }
-
-    pub(crate) fn is_adopted(&self) -> bool {
-        self.adopted
+        Ok(Self { id, inbox: Some(inbox), router })
     }
 
     /// The id the spawned agent will take.
@@ -356,7 +339,7 @@ impl Mailbox {
         Address::new(self.id, self.router.clone())
     }
 
-    pub(crate) fn into_parts(mut self) -> (AgentId, Inbox, Arc<dyn Router>) {
+    pub(crate) fn into_parts(mut self) -> (AgentId, Inbox, Arc<Router>) {
         let inbox = self.inbox.take().expect("a mailbox owns its inbox until split");
         (self.id, inbox, self.router.clone())
     }
@@ -382,14 +365,13 @@ mod tests {
     use super::*;
     use crate::content::Block;
     use crate::content::Text;
-    use crate::router::LocalRouter;
 
     fn text(t: &str) -> Content {
         vec![Box::new(Text { text: t.into() }) as Box<dyn Block>]
     }
 
-    fn reserve() -> (Arc<dyn Router>, Mailbox) {
-        let router: Arc<dyn Router> = Arc::new(LocalRouter::new());
+    fn reserve() -> (Arc<Router>, Mailbox) {
+        let router = Arc::new(Router::default());
         let mailbox = Mailbox::reserve(router.clone()).unwrap();
         (router, mailbox)
     }
@@ -411,7 +393,7 @@ mod tests {
         let (router, mailbox) = reserve();
         let id = mailbox.id();
         drop(mailbox);
-        let err = router.deliver(id, Signal::Interrupt).await.unwrap_err();
+        let err = router.deliver(id, Signal::Interrupt).unwrap_err();
         assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
     }
 
@@ -479,22 +461,5 @@ mod tests {
             .push(Signal::Deliver(Delivery::new(None, text("late"), Some(correlation), None)))
             .unwrap();
         assert!(matches!(inbox.try_recv(), Some(Signal::Deliver(_))));
-    }
-
-    #[test]
-    fn signal_round_trips_through_json() {
-        let from = AgentId::new();
-        let delivery = Delivery::new(Some(from), text("hi"), Some(Uuid::now_v7()), Some(from));
-        let json = serde_json::to_string(&Signal::Deliver(delivery.clone())).unwrap();
-        let Signal::Deliver(back) = serde_json::from_str(&json).unwrap() else {
-            panic!("expected Deliver, got: {json}");
-        };
-        assert_eq!(back.from(), Some(from));
-        assert_eq!(back.reply_to(), Some(from));
-        assert_eq!(back.correlation(), delivery.correlation());
-        assert_eq!(back.content().len(), 1);
-
-        let json = serde_json::to_string(&Signal::Interrupt).unwrap();
-        assert!(matches!(serde_json::from_str(&json).unwrap(), Signal::Interrupt));
     }
 }

@@ -51,7 +51,6 @@ use crate::middleware::compose;
 use crate::policy::Policy;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
-use crate::router::LocalRouter;
 use crate::router::Router;
 use crate::session::HistorySnapshot;
 use crate::session::Session;
@@ -71,11 +70,10 @@ pub(crate) struct RuntimeShared {
     pub(crate) broadcast: tokio::sync::broadcast::Sender<Arc<dyn Event>>,
     pub(crate) live_agents: Arc<AtomicUsize>,
     pub(crate) config: Arc<RuntimeConfig>,
-    /// Every agent's scope descends from it, except those spawned under a caller's scope, which
-    /// are linked to it by `cancel_on_shutdown`. Shutdown cancels its token without marking it.
+    /// Every agent's scope descends from it. Shutdown cancels its token without marking it.
     pub(crate) root: CancelScope,
     pub(crate) journal: Arc<dyn Journal>,
-    pub(crate) router: Arc<dyn Router>,
+    pub(crate) router: Arc<Router>,
     /// Every running agent's task, so shutdown can wait for them to finish.
     pub(crate) tasks: TaskTracker,
     pub(crate) shutting_down: AtomicBool,
@@ -200,16 +198,7 @@ impl Harness {
         self.shared.mailbox()
     }
 
-    /// Reserve an inbox under `id`, chosen by the caller, for an agent about to be spawned. Fails
-    /// with [`Error::DuplicateAgent`] if `id` is already routed.
-    ///
-    /// A fresh spawn into this mailbox fails with [`Error::InvalidSpawn`] if the journal already
-    /// holds records for `id`, so an id is never reused for a second agent.
-    pub fn reserve(&self, id: AgentId) -> Result<Mailbox> {
-        Mailbox::adopt(self.shared.router.clone(), id)
-    }
-
-    /// The address of agent `id`, routed through this runtime's router.
+    /// The address of agent `id`.
     pub fn address_of(&self, id: AgentId) -> Address {
         self.shared.address_of(id)
     }
@@ -258,7 +247,6 @@ pub struct HarnessBuilder {
     model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
     tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
     config: RuntimeConfig,
-    router: Option<Arc<dyn Router>>,
 }
 
 impl HarnessBuilder {
@@ -272,7 +260,6 @@ impl HarnessBuilder {
             model_mw: Vec::new(),
             tool_mw: Vec::new(),
             config: RuntimeConfig::default(),
-            router: None,
         }
     }
 
@@ -316,12 +303,6 @@ impl HarnessBuilder {
     /// Replace the default [`RuntimeConfig`].
     pub fn config(mut self, c: RuntimeConfig) -> Self {
         self.config = c;
-        self
-    }
-
-    /// Replace the default [`LocalRouter`].
-    pub fn router(mut self, r: Arc<dyn Router>) -> Self {
-        self.router = Some(r);
         self
     }
 
@@ -371,7 +352,7 @@ impl HarnessBuilder {
             config,
             root: CancelScope::new(),
             journal: self.journal.unwrap_or_else(|| Arc::new(NoopJournal)),
-            router: self.router.unwrap_or_else(|| Arc::new(LocalRouter::new())),
+            router: Arc::new(Router::default()),
             tasks: TaskTracker::new(),
             shutting_down: AtomicBool::new(false),
         });
@@ -444,13 +425,6 @@ impl Agent {
     /// Replace the agent's model params.
     pub fn params(mut self, params: ModelParams) -> Self {
         self.params = params;
-        self
-    }
-
-    /// Replace the agent's policy with `f` applied to it, for example to wrap it. Lets spawn
-    /// middleware change how an agent runs through [`SpawnReq::agent`](crate::SpawnReq::agent).
-    pub fn map_policy(mut self, f: impl FnOnce(Arc<dyn Policy>) -> Arc<dyn Policy>) -> Self {
-        self.policy = f(self.policy);
         self
     }
 }
@@ -526,12 +500,12 @@ impl Drop for AgentHandle {
 /// Close-only access to an agent's inbox.
 struct InboxCloser(Arc<InboxShared>);
 
-/// Takes a running agent off the network when dropped: removes its route, then closes its
+/// Takes a running agent out of the router when dropped: removes its route, then closes its
 /// inbox, so a send after the agent finishes consistently fails with [`Error::UnknownAgent`].
 struct Running {
     id: AgentId,
     inbox: Arc<InboxShared>,
-    router: Arc<dyn Router>,
+    router: Arc<Router>,
 }
 
 impl Drop for Running {
@@ -555,11 +529,6 @@ impl Terminal<Spawn> for SpawnTerminal {
         let tools = Arc::new(ToolSet::new(tools));
 
         let scope = req.parent_scope.child();
-        let done = CancellationToken::new();
-        let running_guard = done.clone().drop_guard();
-        if req.outside_root {
-            cancel_on_shutdown(&shared, scope.token(), done);
-        }
         let mailbox = match req.inbox {
             Some(mailbox) => mailbox,
             None => shared.mailbox()?,
@@ -618,7 +587,6 @@ impl Terminal<Spawn> for SpawnTerminal {
         let join = shared.tasks.spawn({
             let shared = shared.clone();
             async move {
-                let _running_guard = running_guard;
                 let result = AssertUnwindSafe(policy.run(session))
                     .catch_unwind()
                     .await
@@ -648,21 +616,6 @@ impl Terminal<Spawn> for SpawnTerminal {
             join,
         })
     }
-}
-
-/// Cancel `cancel` when the runtime shuts down, for an agent whose token may not descend from the
-/// runtime's root. Stops watching once the agent is cancelled or `done` fires.
-fn cancel_on_shutdown(shared: &RuntimeShared, cancel: CancellationToken, done: CancellationToken) {
-    let root = shared.root.token();
-    tokio::spawn(async move {
-        // A shutdown that has begun is never missed, even if the agent finished meanwhile.
-        tokio::select! {
-            biased;
-            _ = root.cancelled() => cancel.cancel(),
-            _ = cancel.cancelled() => {}
-            _ = done.cancelled() => {}
-        }
-    });
 }
 
 /// Journal the agent's `AgentFinished`. A failed write replaces the agent's result.

@@ -4,9 +4,9 @@
 //! [`Tool`]s, and per-agent [`Middleware`]) and hands the policy a [`Session`], through which it
 //! calls the model, dispatches tool calls, and reads its inbox. Middleware wraps the spawn, model
 //! call, and tool call operations. The [`Journal`] durably records each agent's spawn, messages,
-//! and finish so it can be resumed; the [`Router`] delivers [`Signal`]s between agents by id,
-//! in one process or across many; every [`Observer`] receives every [`Event`] without ever
-//! blocking an agent. Core holds no opinions: reference implementations live in other crates.
+//! and finish so it can be resumed; agents exchange [`Signal`]s by id through their inboxes; every
+//! [`Observer`] receives every [`Event`] without ever blocking an agent. Core holds no opinions:
+//! reference implementations live in other crates.
 //!
 //! See `docs/spec.md` in the repository for the layering, extension points, and guarantees.
 
@@ -33,7 +33,6 @@ mod spawn;
 mod tool;
 
 pub use cancel::CancelCause;
-pub use cancel::CancelScope;
 pub use config::RuntimeConfig;
 pub use content::Block;
 pub use content::Content;
@@ -73,7 +72,6 @@ pub use journal::project;
 pub use lineage::Lineage;
 pub use mailbox::Address;
 pub use mailbox::Delivery;
-pub use mailbox::Endpoint;
 pub use mailbox::Mailbox;
 pub use mailbox::Signal;
 pub use middleware::Middleware;
@@ -99,8 +97,6 @@ pub use provider::StopReason;
 pub use provider::ToolChoice;
 pub use provider::ToolSpec;
 pub use provider::Usage;
-pub use router::LocalRouter;
-pub use router::Router;
 pub use runtime::Agent;
 pub use runtime::AgentHandle;
 pub use runtime::Harness;

@@ -578,6 +578,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "typetag",
 ]
 
 [[package]]
@@ -632,7 +633,6 @@ dependencies = [
  "harness-core",
  "serde_json",
  "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -652,25 +652,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
-]
-
-[[package]]
-name = "harness-tree"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "harness-core",
- "harness-policies",
- "harness-testing",
- "hegeltest",
- "indexmap",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "typetag",
 ]
 
 [[package]]
