@@ -1,0 +1,488 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::TryStreamExt;
+use futures::stream::BoxStream;
+use harness_core::AgentFinished;
+use harness_core::AgentId;
+use harness_core::ConsumerCursors;
+use harness_core::Error;
+use harness_core::Event;
+use harness_core::Journal;
+use harness_core::JournalRead;
+use harness_core::Record;
+use harness_journal_sqlite::SqliteJournal;
+use tokio_util::sync::CancellationToken;
+
+fn event(agent: AgentId) -> Arc<dyn Event> {
+    Arc::new(AgentFinished { agent, message: None, error: None, cancel_cause: None })
+}
+async fn open(path: &std::path::Path) -> SqliteJournal {
+    SqliteJournal::open(path, Duration::from_millis(10)).await.unwrap()
+}
+async fn next(tail: &mut BoxStream<'_, Result<Record, Error>>) -> Record {
+    tokio::time::timeout(Duration::from_secs(3), tail.next()).await.unwrap().unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn scan_is_inclusive_committed_finite_and_compatible_with_agent_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    assert_eq!(db.head().borrow().as_ref().unwrap(), &None);
+    let a = AgentId::new();
+    let b = AgentId::new();
+    db.append(&[event(a), event(b), event(a)]).await.unwrap();
+    assert_eq!(db.head().borrow().as_ref().unwrap(), &Some(3));
+    let mut scan = db.scan(2);
+    assert_eq!(scan.next().await.unwrap().unwrap().seq, 2);
+    db.append(&[event(a)]).await.unwrap();
+    assert_eq!(scan.next().await.unwrap().unwrap().seq, 3);
+    assert!(scan.next().await.is_none(), "finite snapshot does not chase new appends");
+    let records: Vec<_> = db.load(a).try_collect().await.unwrap();
+    assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 3, 4]);
+    assert_eq!(db.agents().try_collect::<Vec<_>>().await.unwrap(), [a, b]);
+}
+
+struct CommitAtReplayEnd {
+    db: SqliteJournal,
+    injected: std::sync::atomic::AtomicBool,
+}
+#[async_trait]
+impl Journal for CommitAtReplayEnd {
+    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<(), Error> {
+        self.db.append(events).await
+    }
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
+        self.db.load(agent)
+    }
+    fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>> {
+        self.db.agents()
+    }
+}
+impl JournalRead for CommitAtReplayEnd {
+    fn scan(&self, from: u64) -> BoxStream<'static, Result<Record, Error>> {
+        let mut scan = self.db.scan(from);
+        let inject = !self.injected.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let db = self.db.clone();
+        Box::pin(async_stream::try_stream! {
+            while let Some(record) = scan.next().await { yield record?; }
+            if inject { db.append(&[event(AgentId::new())]).await?; }
+        })
+    }
+    fn head(&self) -> tokio::sync::watch::Receiver<Result<Option<u64>, Error>> {
+        self.db.head()
+    }
+}
+
+#[tokio::test]
+async fn no_gap_when_commit_lands_between_replay_and_wait_including_empty_first_poll() {
+    for seeded in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("journal.db")).await;
+        if seeded {
+            db.append(&[event(AgentId::new())]).await.unwrap();
+        }
+        let reader = CommitAtReplayEnd { db, injected: std::sync::atomic::AtomicBool::new(false) };
+        let cancel = CancellationToken::new();
+        let mut tail = reader.tail(0, cancel.clone());
+        if seeded {
+            assert_eq!(next(&mut tail).await.seq, 1);
+        }
+        assert_eq!(next(&mut tail).await.seq, if seeded { 2 } else { 1 });
+        cancel.cancel();
+        assert!(matches!(tail.next().await, Some(Err(Error::Cancelled))));
+        assert!(tail.next().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn slow_consumer_recovers_coalesced_commits_across_pages_without_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let writer = open(&dir.path().join("journal.db")).await;
+    let mut tail = db.tail(0, CancellationToken::new());
+    writer.append(&[event(AgentId::new())]).await.unwrap();
+    assert_eq!(next(&mut tail).await.seq, 1);
+    for _ in 0..4 {
+        writer.append(&(0..40).map(|_| event(AgentId::new())).collect::<Vec<_>>()).await.unwrap();
+    }
+    for seq in 2..=161 {
+        assert_eq!(next(&mut tail).await.seq, seq);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_or_dropped_follow_releases_wait_and_receiver() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let cancel = CancellationToken::new();
+    let mut tail = db.tail(0, cancel.clone());
+    assert!(tokio::time::timeout(Duration::from_millis(20), tail.next()).await.is_err());
+    cancel.cancel();
+    assert!(matches!(tail.next().await, Some(Err(Error::Cancelled))));
+    drop(tail);
+    let mut head = db.head();
+    drop(db);
+    tokio::time::timeout(Duration::from_secs(2), async { while head.changed().await.is_ok() {} })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_writers_and_cursor_advances_are_atomic_and_monotonic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let a = open(&path).await;
+    let b = open(&path).await;
+    let id_a = AgentId::new();
+    let id_b = AgentId::new();
+    let (x, y) = tokio::join!(
+        async {
+            for _ in 0..20 {
+                a.append(&[event(id_a), event(id_a)]).await?;
+            }
+            Ok::<_, Error>(())
+        },
+        async {
+            for _ in 0..20 {
+                b.append(&[event(id_b), event(id_b)]).await?;
+            }
+            Ok::<_, Error>(())
+        }
+    );
+    x.unwrap();
+    y.unwrap();
+    let rows = a.scan(0).try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), (1..=80).collect::<Vec<_>>());
+    for pair in rows.chunks(2) {
+        assert_eq!(pair[0].event.agent(), pair[1].event.agent());
+    }
+    let (x, y) = tokio::join!(a.advance_cursor("index", 70), b.advance_cursor("index", 50));
+    x.unwrap();
+    y.unwrap();
+    assert_eq!(a.cursor("index").await.unwrap(), Some(70));
+    assert_eq!(b.advance_cursor("index", 4).await.unwrap(), 70);
+    assert_eq!(b.advance_cursor("export", 2).await.unwrap(), 2);
+    assert_eq!(a.cursor("index").await.unwrap(), Some(70));
+    assert!(a.advance_cursor("index", 82).await.is_err());
+    drop(a);
+    drop(b);
+    let reopened = open(&path).await;
+    assert_eq!(reopened.cursor("index").await.unwrap(), Some(70));
+    reopened.append(&[event(id_a)]).await.unwrap();
+    assert_eq!(reopened.scan(81).try_collect::<Vec<_>>().await.unwrap()[0].seq, 81);
+}
+
+#[tokio::test]
+async fn failed_batch_rolls_back_and_uncommitted_rows_are_invisible() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let id = AgentId::new();
+    db.append(&[event(id)]).await.unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("CREATE TRIGGER fail_third BEFORE INSERT ON harness_records WHEN (SELECT COUNT(*) FROM harness_records)>=2 BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    assert!(db.append(&[event(id), event(id)]).await.is_err());
+    assert_eq!(db.scan(0).try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    assert_eq!(db.head().borrow().as_ref().unwrap(), &Some(1));
+    raw.execute_batch("DROP TRIGGER fail_third; BEGIN IMMEDIATE; INSERT INTO harness_records(agent,ts_millis,event) SELECT agent,ts_millis,event FROM harness_records LIMIT 1;").unwrap();
+    assert_eq!(db.scan(0).try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(db.head().borrow().as_ref().unwrap(), &Some(1));
+    raw.execute_batch("ROLLBACK").unwrap();
+    db.append(&[event(id)]).await.unwrap();
+    assert_eq!(db.scan(0).try_collect::<Vec<_>>().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn consumer_commits_before_ack_and_replays_idempotently_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    assert_eq!(db.cursor("memory").await.unwrap(), None);
+    assert_eq!(db.advance_cursor("empty", 0).await.unwrap(), 0);
+    assert!(db.advance_cursor("empty", 1).await.is_err());
+    db.append(&[event(AgentId::new()), event(AgentId::new())]).await.unwrap();
+    let row =
+        db.scan(db.cursor("memory").await.unwrap().unwrap_or(0)).next().await.unwrap().unwrap();
+    let failed_processing: Result<(), &str> = Err("downstream unavailable");
+    assert!(failed_processing.is_err());
+    assert_eq!(db.cursor("memory").await.unwrap(), None, "reading/failed processing does not ack");
+    let output_path = dir.path().join("derived.db");
+    {
+        let derived = rusqlite::Connection::open(&output_path).unwrap();
+        derived.execute_batch("CREATE TABLE derived(seq INTEGER PRIMARY KEY)").unwrap();
+        derived.execute("INSERT OR IGNORE INTO derived VALUES (?1)", [row.seq]).unwrap();
+    }
+    // Crash boundary: downstream committed but its cursor was never advanced.
+    drop(db);
+    let db = open(&path).await;
+    let row =
+        db.scan(db.cursor("memory").await.unwrap().unwrap_or(0)).next().await.unwrap().unwrap();
+    assert_eq!(row.seq, 1);
+    let derived = rusqlite::Connection::open(output_path).unwrap();
+    derived.execute("INSERT OR IGNORE INTO derived VALUES (?1)", [row.seq]).unwrap();
+    assert_eq!(
+        derived.query_row("SELECT COUNT(*) FROM derived", [], |r| r.get::<_, u64>(0)).unwrap(),
+        1
+    );
+    db.advance_cursor("memory", row.seq + 1).await.unwrap();
+    drop(db);
+    let db = open(&path).await;
+    assert_eq!(
+        db.scan(db.cursor("memory").await.unwrap().unwrap()).next().await.unwrap().unwrap().seq,
+        2
+    );
+}
+
+#[tokio::test]
+async fn child_process_writer() {
+    let Some(path) = std::env::var_os("HARNESS_SQLITE_CHILD_DB") else { return };
+    let db = open(std::path::Path::new(&path)).await;
+    db.append(&[event(AgentId::new())]).await.unwrap();
+    db.advance_cursor("child", 2).await.unwrap();
+    // Exit without destructors after acknowledged durable writes.
+    std::process::exit(0);
+}
+
+#[tokio::test]
+async fn external_process_commit_is_followed_and_its_cursor_survives_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let mut tail = db.tail(0, CancellationToken::new());
+    assert!(tokio::time::timeout(Duration::from_millis(20), tail.next()).await.is_err());
+    let exe = std::env::current_exe().unwrap();
+    let childpath = path.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args(["--exact", "child_process_writer", "--nocapture"])
+            .env("HARNESS_SQLITE_CHILD_DB", childpath)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status.success());
+    assert_eq!(next(&mut tail).await.seq, 1);
+    assert_eq!(db.cursor("child").await.unwrap(), Some(2));
+}
+
+#[tokio::test]
+async fn following_reports_backend_failure_instead_of_waiting_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let mut tail = db.tail(0, CancellationToken::new());
+    assert!(tokio::time::timeout(Duration::from_millis(20), tail.next()).await.is_err());
+    rusqlite::Connection::open(path).unwrap().execute_batch("DROP TABLE harness_records").unwrap();
+    let failure = tokio::time::timeout(Duration::from_secs(2), tail.next()).await.unwrap();
+    assert!(matches!(failure, Some(Err(Error::Journal(_)))));
+    assert!(tail.next().await.is_none());
+}
+
+struct Answer;
+#[async_trait]
+impl harness_core::Policy for Answer {
+    async fn run(
+        &self,
+        mut session: harness_core::Session,
+    ) -> Result<Arc<harness_core::Message>, Error> {
+        if let Some(answer) = session.last_assistant() {
+            return Ok(answer);
+        }
+        Ok(session.step(session.build_request()).await?.message)
+    }
+}
+
+#[tokio::test]
+async fn runtime_resume_and_trait_objects_work_with_sqlite() {
+    use harness_core::Agent;
+    use harness_core::Harness;
+    use harness_testing::ScriptedProvider;
+    use harness_testing::Step;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let id = {
+        let journal: Arc<dyn Journal> = Arc::new(open(&path).await);
+        let harness = Harness::builder().journal(journal).build();
+        let agent = Agent::new(ScriptedProvider::new(vec![Step::text("answer")]), Arc::new(Answer));
+        let mut handle = harness.spawn(agent).prompt("question").execute().await.unwrap();
+        assert_eq!(handle.join().await.unwrap().text(), "answer");
+        let id = handle.id();
+        harness.shutdown().await;
+        id
+    };
+    let db = Arc::new(open(&path).await);
+    let reader: Arc<dyn JournalRead> = db.clone();
+    let cursors: Arc<dyn ConsumerCursors> = db.clone();
+    assert!(!reader.scan(0).try_collect::<Vec<_>>().await.unwrap().is_empty());
+    assert_eq!(cursors.advance_cursor("reader", 0).await.unwrap(), 0);
+    let harness = Harness::builder().journal(db).build();
+    let provider = ScriptedProvider::new(vec![]);
+    let mut resumed = harness
+        .spawn(Agent::new(provider.clone(), Arc::new(Answer)))
+        .resume_from(id)
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(resumed.join().await.unwrap().text(), "answer");
+    assert_eq!(provider.calls(), 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn sequence_gaps_and_invalid_cursor_updates_preserve_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    db.append(&[event(AgentId::new())]).await.unwrap();
+    // Simulate a database that has reserved sequence positions without corresponding records.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE sqlite_sequence SET seq=10 WHERE name='harness_records'", [])
+        .unwrap();
+    db.append(&[event(AgentId::new())]).await.unwrap();
+    let reader: &dyn JournalRead = &db;
+    let mut tail = reader.tail(2, CancellationToken::new());
+    assert_eq!(next(&mut tail).await.seq, 11);
+    assert_eq!(db.advance_cursor("index", 12).await.unwrap(), 12);
+    assert_eq!(db.advance_cursor("index", 12).await.unwrap(), 12);
+    assert!(db.advance_cursor("index", 13).await.is_err());
+    assert_eq!(db.cursor("index").await.unwrap(), Some(12));
+    assert!(db.cursor("").await.is_err());
+}
+
+#[tokio::test]
+async fn unknown_custom_durable_events_round_trip_without_losing_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let event_json = serde_json::json!({"event":"external_custom_durable_v1","agent":AgentId::new(),"payload":{"version":1,"items":["a","b"]}});
+    let record: Record =
+        serde_json::from_value(serde_json::json!({"seq":0,"ts_millis":0,"event":event_json}))
+            .unwrap();
+    db.append(&[record.event]).await.unwrap();
+    drop(db);
+    let reopened = open(&path).await;
+    let saved = reopened.scan(0).next().await.unwrap().unwrap();
+    assert_eq!(serde_json::to_value(saved.event.as_ref()).unwrap(), event_json);
+    assert!(saved.event.as_any().is::<harness_core::Unknown>());
+}
+
+struct CheckpointContext;
+#[async_trait]
+impl harness_core::Policy for CheckpointContext {
+    async fn run(
+        &self,
+        mut session: harness_core::Session,
+    ) -> Result<Arc<harness_core::Message>, Error> {
+        use harness_core::Message;
+        assert_eq!(session.cx().turn(), 2);
+        let context = vec![
+            session.history()[0].clone(),
+            Arc::new(Message::user("summary")),
+            session.history()[session.history().len() - 2].clone(),
+            session.history().last().unwrap().clone(),
+        ];
+        session.checkpoint_context(context).await?;
+        Ok(session.last_assistant().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
+    use harness_core::Agent;
+    use harness_core::ContextCheckpoint;
+    use harness_core::Harness;
+    use harness_core::Message;
+    use harness_testing::ScriptedProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checkpoint.db");
+    let db = Arc::new(open(&path).await);
+    let harness = Harness::builder().journal(db.clone()).build();
+    let seed = vec![
+        Message::user("old"),
+        Message::assistant("old answer"),
+        Message::user("current"),
+        Message::assistant("current answer"),
+    ];
+    let mut handle = harness
+        .spawn(
+            Agent::new(ScriptedProvider::new(vec![]), Arc::new(CheckpointContext))
+                .instructions("trusted"),
+        )
+        .history(seed.into_iter().map(Arc::new).collect())
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    let id = handle.id();
+    let expected = serde_json::to_value(&handle.snapshot().messages).unwrap();
+    harness.shutdown().await;
+    drop(db);
+    for _ in 0..2 {
+        let db = Arc::new(open(&path).await);
+        let full = db.load(id).try_collect::<Vec<_>>().await.unwrap();
+        let resume = db.load_resume(id).try_collect::<Vec<_>>().await.unwrap();
+        assert!(resume[0].event.as_any().is::<ContextCheckpoint>());
+        assert!(full.len() > resume.len());
+        assert!(harness_core::project(full).iter().any(|m| m.text() == "old"));
+        let harness = Harness::builder().journal(db.clone()).build();
+        let mut handle = harness
+            .spawn(Agent::new(ScriptedProvider::new(vec![]), Arc::new(Answer)))
+            .resume_from(id)
+            .execute()
+            .await
+            .unwrap();
+        handle.join().await.unwrap();
+        assert_eq!(handle.snapshot().turn, 2);
+        assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
+        harness.shutdown().await;
+    }
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let plan: String = connection
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT MAX(seq) FROM harness_records
+        WHERE agent = ?1 AND json_extract(event, '$.event') = 'context_checkpoint'",
+            [id.to_string()],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("harness_context_checkpoints"), "{plan}");
+}
+
+#[tokio::test]
+async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsupported() {
+    use harness_core::ContextCheckpoint;
+    use harness_core::Lineage;
+    use harness_core::Message;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("checkpoint.db")).await;
+    let agent = AgentId::new();
+    db.append(&[event(agent)]).await.unwrap();
+    assert_eq!(db.load_resume(agent).try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    let checkpoint = |version| {
+        Arc::new(ContextCheckpoint {
+            agent,
+            version,
+            lineage: Lineage::root(),
+            messages: vec![Arc::new(Message::user("current"))],
+            turn: 0,
+            last_stop: None,
+        }) as Arc<dyn Event>
+    };
+    db.append(&[checkpoint(1), event(agent)]).await.unwrap();
+    let mut stream = db.load_resume(agent);
+    assert_eq!(stream.next().await.unwrap().unwrap().seq, 2);
+    db.append(&[checkpoint(999), event(agent)]).await.unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().seq, 3);
+    assert!(stream.next().await.is_none());
+    let latest = db.load_resume(agent).try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(latest[0].seq, 4);
+    assert_eq!(latest[0].event.as_any().downcast_ref::<ContextCheckpoint>().unwrap().version, 999);
+    assert_eq!(db.load(agent).try_collect::<Vec<_>>().await.unwrap().len(), 5);
+}

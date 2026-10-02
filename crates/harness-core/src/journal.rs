@@ -75,8 +75,105 @@ pub trait Journal: Send + Sync {
     /// Every record of `agent`, in sequence order.
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>>;
 
+    /// Core context replay: the newest context checkpoint and every later record, or the full
+    /// agent stream when no checkpoint exists. Select the newest regardless of version; core
+    /// rejects unsupported or malformed checkpoints rather than silently using older context.
+    /// Selection and replay must share a committed upper bound. Policy state must use `load`.
+    /// The default reads the full stream; indexed backends may override it.
+    fn load_resume(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
+        let mut records = self.load(agent);
+        Box::pin(async_stream::try_stream! {
+            use futures::StreamExt;
+            let mut retained = Vec::new();
+            while let Some(record) = records.next().await {
+                let record = record?;
+                if record.event.as_any().is::<crate::ContextCheckpoint>() {
+                    retained.clear();
+                }
+                retained.push(record);
+            }
+            for record in retained { yield record; }
+        })
+    }
+
     /// Every agent with records, in the order of its first record.
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>>;
+}
+
+/// Optional ordered reads across every agent. Existing [`Journal`] implementations need not
+/// implement this extension. Records are append-only; removal requires a separate contract.
+pub trait JournalRead: Journal {
+    /// A finite, ascending scan including records with `seq >= from_seq`, bounded by a committed
+    /// high-water mark captured when the stream starts. No uncommitted record may be returned.
+    /// Implementations must fetch incrementally rather than buffer the complete journal.
+    fn scan(&self, from_seq: u64) -> BoxStream<'static, Result<Record, Error>>;
+
+    /// The latest committed sequence, or `None` for an empty journal. Updates may coalesce;
+    /// readers recover every record through [`scan`](Self::scan), not through watch messages.
+    /// Errors must be reported here if following the head fails. Cross-process backends may
+    /// publish external commits after a documented polling delay. Values never regress.
+    fn head(&self) -> tokio::sync::watch::Receiver<Result<Option<u64>, Error>>;
+
+    /// Replay from `from_seq` (inclusive), then follow committed records without a replay/live
+    /// gap. This is pull-based: a slow consumer resumes scanning its next sequence without
+    /// losing records. Dropping the stream stops following; cancellation yields `Cancelled`
+    /// once and ends the stream. Other errors also terminate it.
+    fn tail(
+        &self,
+        from_seq: u64,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> BoxStream<'_, Result<Record, Error>> {
+        // Subscribe before scanning, so a commit during replay cannot be missed.
+        let mut head = self.head();
+        Box::pin(async_stream::try_stream! {
+            let mut next = from_seq;
+            loop {
+                let observed = head.borrow_and_update().clone();
+                observed?;
+                let mut scan = self.scan(next);
+                loop {
+                    let record = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(Error::Cancelled),
+                        record = futures::StreamExt::next(&mut scan) => Ok(record),
+                    };
+                    let Some(record) = record? else { break };
+                    let record = record?;
+                    if record.seq < next {
+                        Err(Error::Journal("scan returned records out of order".into()))?;
+                    }
+                    let following = record.seq.checked_add(1);
+                    yield record;
+                    next = following.ok_or_else(|| Error::Journal("journal sequence exhausted".into()))?;
+                }
+                loop {
+                    let committed = head.borrow_and_update().clone();
+                    let committed = committed?;
+                    if committed.is_some_and(|seq| seq >= next) { break; }
+                    let changed = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(Error::Cancelled),
+                        changed = head.changed() => changed.map_err(|_| Error::Closed),
+                    };
+                    changed?;
+                }
+            }
+        })
+    }
+}
+
+/// Durable, independent consumer progress. A cursor is the next sequence to process, not an
+/// agent snapshot/checkpoint. Consumers commit their own idempotent writes before advancing it.
+#[async_trait]
+pub trait ConsumerCursors: Send + Sync {
+    /// `None` for a name never stored; start its scan/tail at zero. Names are journal-wide.
+    async fn cursor(&self, name: &str) -> Result<Option<u64>, Error>;
+
+    /// Atomically retain the larger of the stored cursor and `next_seq`, returning the stored
+    /// value. Equal/stale updates cannot rewind progress. Reject values beyond committed head
+    /// plus one (zero is valid for an empty journal). This does not commit consumer-side writes
+    /// or provide a lease: concurrently sharing a name requires coordination by the consumer.
+    async fn advance_cursor(&self, name: &str, next_seq: u64) -> Result<u64, Error>;
 }
 
 /// Rebuild an agent's history from its journal records: the messages of its

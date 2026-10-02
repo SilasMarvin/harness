@@ -13,6 +13,7 @@
 #![warn(missing_docs)]
 
 mod cancel;
+mod checkpoint;
 mod config;
 mod content;
 mod context;
@@ -57,6 +58,7 @@ pub use error::Limit;
 pub use error::Result;
 pub use event::AgentFinished;
 pub use event::AgentSpawned;
+pub use event::ContextCheckpoint;
 pub use event::Custom;
 pub use event::Event;
 pub use event::MessageAppended;
@@ -74,7 +76,9 @@ pub use event::Unknown;
 pub use event::event_type;
 pub use event_bus::Observer;
 pub use id::AgentId;
+pub use journal::ConsumerCursors;
 pub use journal::Journal;
+pub use journal::JournalRead;
 pub use journal::NoopJournal;
 pub use journal::Record;
 pub use journal::now_millis;
@@ -85,6 +89,8 @@ pub use mailbox::Delivery;
 pub use mailbox::Endpoint;
 pub use mailbox::Mailbox;
 pub use mailbox::Signal;
+pub use middleware::ContextUpdate;
+pub use middleware::ContextUpdateReq;
 pub use middleware::Middleware;
 pub use middleware::ModelCall;
 pub use middleware::ModelCallReq;

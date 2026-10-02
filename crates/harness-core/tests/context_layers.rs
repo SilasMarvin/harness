@@ -1,0 +1,226 @@
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use harness_core::*;
+use harness_testing::MemoryJournal;
+use harness_testing::ScriptedProvider;
+use harness_testing::Step;
+
+struct Layer {
+    name: &'static str,
+    log: Arc<Mutex<Vec<String>>>,
+    change: bool,
+    retry: bool,
+}
+#[async_trait]
+impl Middleware<ContextUpdate> for Layer {
+    async fn handle(
+        &self,
+        mut input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        self.log.lock().unwrap().push(format!("{} in", self.name));
+        if self.change {
+            input.messages[1] = Arc::new(Message::user("summary"));
+        }
+        if self.retry {
+            next.clone().run(input.clone()).await?;
+        }
+        let out = next.run(input).await?;
+        self.log.lock().unwrap().push(format!("{} out", self.name));
+        Ok(out)
+    }
+}
+struct Prepare(Arc<MemoryJournal>);
+#[async_trait]
+impl Policy for Prepare {
+    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        let before = s.cx().turn();
+        let req = s.prepare_request().await?;
+        assert_eq!(req.messages[1].text(), "summary");
+        assert_eq!(s.cx().turn(), before);
+        assert_eq!(
+            self.0.records().iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count(),
+            1
+        );
+        // Rebuilt equal messages do not create a second checkpoint.
+        s.prepare_request().await?;
+        assert_eq!(
+            self.0.records().iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count(),
+            1
+        );
+        Ok(s.call(req).await?.message)
+    }
+}
+#[tokio::test]
+async fn runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write() {
+    let log = Arc::new(Mutex::new(vec![]));
+    let journal = MemoryJournal::new();
+    let h = Harness::builder()
+        .journal(journal.clone())
+        .layer_context(Arc::new(Layer {
+            name: "runtime",
+            log: log.clone(),
+            change: false,
+            retry: true,
+        }))
+        .build();
+    let provider = ScriptedProvider::new([Step::text("done")]);
+    let mut handle = h
+        .spawn(
+            Agent::new(provider, Arc::new(Prepare(journal))).instructions("system").layer_context(
+                Arc::new(Layer { name: "agent", log: log.clone(), change: true, retry: false }),
+            ),
+        )
+        .history(vec![
+            Arc::new(Message::user("old")),
+            Arc::new(Message::assistant("answer")),
+            Arc::new(Message::user("latest")),
+        ])
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    let entries = log.lock().unwrap().clone();
+    assert_eq!(
+        &entries[..6],
+        ["runtime in", "agent in", "agent out", "agent in", "agent out", "runtime out"]
+    );
+    assert_eq!(entries.len(), 12);
+    h.shutdown().await;
+}
+struct Boundaries(Arc<Mutex<Vec<String>>>);
+#[async_trait]
+impl Policy for Boundaries {
+    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        let out = s.sample(s.build_request()).await?;
+        assert!(self.0.lock().unwrap().is_empty());
+        s.commit(&out).await?;
+        assert!(matches!(s.prepare_request().await, Err(Error::UnansweredToolUses(_))));
+        assert!(self.0.lock().unwrap().is_empty());
+        s.dispatch().await?;
+        s.prepare_request().await?;
+        assert_eq!(self.0.lock().unwrap().len(), 2);
+        Ok(out.message)
+    }
+}
+#[tokio::test]
+async fn sampling_is_pure_and_hooks_require_completed_tool_cycle() {
+    let log = Arc::new(Mutex::new(vec![]));
+    let journal = MemoryJournal::new();
+    let h = Harness::builder().journal(journal.clone()).build();
+    let p = ScriptedProvider::new([Step::tool_calls([
+        ("a", "missing", serde_json::json!({})),
+        ("b", "missing", serde_json::json!({})),
+    ])]);
+    let mut handle = h
+        .spawn(Agent::new(p, Arc::new(Boundaries(log.clone()))).layer_context(Arc::new(Layer {
+            name: "hook",
+            log,
+            change: false,
+            retry: false,
+        })))
+        .prompt("latest")
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ContextCheckpoint>()));
+    h.shutdown().await;
+}
+struct Invalid(std::sync::atomic::AtomicUsize);
+#[async_trait]
+impl Middleware<ContextUpdate> for Invalid {
+    async fn handle(
+        &self,
+        mut input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => return Err(Error::Policy("hook failed".into())),
+            1 => input.messages[0] = Arc::new(Message::system("changed")),
+            _ => {}
+        }
+        next.run(input).await
+    }
+}
+struct Recover;
+#[async_trait]
+impl Policy for Recover {
+    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        let before = serde_json::to_value(s.history()).unwrap();
+        assert!(s.prepare_request().await.is_err());
+        assert!(s.prepare_request().await.is_err());
+        assert_eq!(serde_json::to_value(s.history()).unwrap(), before);
+        let req = s.prepare_request().await?;
+        Ok(s.call(req).await?.message)
+    }
+}
+#[tokio::test]
+async fn hook_and_validation_errors_leave_original_session_usable() {
+    let h = Harness::builder().build();
+    let mut handle = h
+        .spawn(
+            Agent::new(ScriptedProvider::new([Step::text("done")]), Arc::new(Recover))
+                .instructions("trusted")
+                .layer_context(Arc::new(Invalid(std::sync::atomic::AtomicUsize::new(0)))),
+        )
+        .prompt("latest")
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    h.shutdown().await;
+}
+
+struct Rewrite(usize);
+#[async_trait]
+impl Middleware<ContextUpdate> for Rewrite {
+    async fn handle(
+        &self,
+        mut input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        input.messages[self.0] = Arc::new(if self.0 == 0 {
+            Message::system("forged")
+        } else {
+            Message::user("rewritten latest")
+        });
+        next.run(input).await
+    }
+}
+struct RejectFinal;
+#[async_trait]
+impl Policy for RejectFinal {
+    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        let original = serde_json::to_value(s.history()).unwrap();
+        assert!(matches!(s.prepare_request().await, Err(Error::Policy(_))));
+        assert_eq!(serde_json::to_value(s.history()).unwrap(), original);
+        s.push(Message::user("still usable")).await?;
+        Ok(Arc::new(Message::assistant("checked")))
+    }
+}
+#[tokio::test]
+async fn multiple_layer_output_is_validated_against_original_system_and_latest_unit() {
+    for index in [0, 1] {
+        let journal = MemoryJournal::new();
+        let h = Harness::builder()
+            .journal(journal.clone())
+            .layer_context(Arc::new(Rewrite(index)))
+            .build();
+        let mut handle = h
+            .spawn(
+                Agent::new(ScriptedProvider::new([]), Arc::new(RejectFinal))
+                    .instructions("trusted")
+                    .layer_context(Arc::new(Rewrite(index))),
+            )
+            .prompt("latest")
+            .execute()
+            .await
+            .unwrap();
+        handle.join().await.unwrap();
+        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ContextCheckpoint>()));
+        h.shutdown().await;
+    }
+}

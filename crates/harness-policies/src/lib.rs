@@ -140,7 +140,8 @@ impl Service {
                 return Err(Error::BudgetExceeded { limit: Limit::Turns, max, spent });
             }
             turns += 1;
-            let outcome = session.step(session.build_request()).await?;
+            let request = session.prepare_request().await?;
+            let outcome = session.step(request).await?;
             if let Action::Finish = next_action(&outcome)? {
                 return Ok(outcome.message);
             }
@@ -215,7 +216,8 @@ impl Policy for Collaborative {
                 continue;
             }
 
-            let outcome = session.step(session.build_request().force_tool_call()).await?;
+            let request = session.prepare_request().await?.force_tool_call();
+            let outcome = session.step(request).await?;
             let exit = self
                 .exit_on_tool
                 .as_deref()
@@ -248,12 +250,13 @@ fn succeeded(session: &Session, outcome: &Outcome, name: &str) -> bool {
 }
 
 /// Step the session with `request(session)` until [`next_action`] says the turn is over, and
-/// return the final reply.
+/// return the final reply. Context middleware settles before `request` reads the session.
 pub async fn run_until_end_turn(
     session: &mut Session,
     request: impl Fn(&Session) -> Request + Send,
 ) -> Result<Arc<Message>> {
     loop {
+        session.prepare_request().await?;
         let outcome = session.step(request(session)).await?;
         if let Action::Finish = next_action(&outcome)? {
             return Ok(outcome.message);

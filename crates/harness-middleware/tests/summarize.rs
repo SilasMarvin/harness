@@ -1,0 +1,430 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use harness_core::*;
+use harness_middleware::Summarize;
+use harness_testing::MemoryJournal;
+use harness_testing::ScriptedProvider;
+use harness_testing::Step;
+
+fn history() -> Vec<Arc<Message>> {
+    vec![
+        Message::user("SOURCE_ONLY: request A pending"),
+        Message::assistant("A acknowledged, not done"),
+        Message::user("current B"),
+    ]
+    .into_iter()
+    .map(Arc::new)
+    .collect()
+}
+struct Clock(Arc<AtomicUsize>);
+#[async_trait]
+impl Middleware<ModelCall> for Clock {
+    async fn handle(&self, mut input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        let time = self.0.fetch_add(1, Ordering::SeqCst);
+        input
+            .request
+            .messages
+            .insert(0, Arc::new(Message::system(format!("Current time: {time}"))));
+        next.run(input).await
+    }
+}
+struct Rolling;
+#[async_trait]
+impl Policy for Rolling {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        session.prepare_request().await?;
+        let saved = serde_json::to_value(session.history()).unwrap();
+        session.prepare_request().await?;
+        assert_eq!(serde_json::to_value(session.history()).unwrap(), saved);
+        assert!(session.history()[1].text().contains("A pending"));
+        session.push(Message::assistant("B fulfilled; A still pending")).await?;
+        session.push(Message::user("A cancelled. New request C")).await?;
+        session.prepare_request().await?;
+        assert!(session.history()[1].text().contains("B fulfilled"));
+        session.push(Message::assistant("A cancellation acknowledged")).await?;
+        session.push(Message::user("current D")).await?;
+        session.prepare_request().await?;
+        assert!(session.history()[1].text().contains("A cancelled"));
+        assert_eq!(session.history()[0].role, Role::System);
+        assert_eq!(session.history()[1].role, Role::User);
+        assert!(session.history()[1].text().contains("possibly incomplete"));
+        Ok(Arc::new(Message::assistant("done")))
+    }
+}
+struct InspectResume;
+#[async_trait]
+impl Policy for InspectResume {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let before = serde_json::to_value(session.history()).unwrap();
+        session.prepare_request().await?;
+        assert_eq!(serde_json::to_value(session.history()).unwrap(), before);
+        Ok(Arc::new(Message::assistant("resumed")))
+    }
+}
+#[tokio::test]
+async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_only_projection() {
+    let provider = ScriptedProvider::new([
+        Step::text("A pending"),
+        Step::text("A pending; B fulfilled"),
+        Step::text("A cancelled; B fulfilled; C pending"),
+    ]);
+    let journal = MemoryJournal::new();
+    let count = Arc::new(AtomicUsize::new(0));
+    let h = Harness::builder()
+        .journal(journal.clone())
+        .layer_model(Arc::new(Clock(count.clone())))
+        .layer_context(Arc::new(Summarize::new(provider.clone(), 1)))
+        .build();
+    let mut parent = h
+        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Rolling)).instructions("trusted"))
+        .history(history())
+        .execute()
+        .await
+        .unwrap();
+    parent.join().await.unwrap();
+    let id = parent.id();
+    let expected = serde_json::to_value(&parent.snapshot().messages).unwrap();
+    let mut resumed = h
+        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(InspectResume)))
+        .resume_from(id)
+        .execute()
+        .await
+        .unwrap();
+    resumed.join().await.unwrap();
+    assert_eq!(serde_json::to_value(&resumed.snapshot().messages).unwrap(), expected);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(provider.calls(), 3, "runtime context layer must not recurse or churn");
+    let requests = provider.requests();
+    for (i, request) in requests.iter().enumerate() {
+        assert!(request.tools.is_empty());
+        assert!(matches!(request.params.tool_choice, Some(ToolChoice::None)));
+        assert_eq!(request.messages[0].text(), format!("Current time: {i}"));
+    }
+    assert!(requests[1].messages.last().unwrap().text().contains("A pending"));
+    assert!(requests[1].messages.last().unwrap().text().contains("B fulfilled"));
+    assert!(requests[2].messages.last().unwrap().text().contains("A cancelled"));
+    let records = journal.records();
+    let children: Vec<_> = records
+        .iter()
+        .filter_map(|r| r.event.as_any().downcast_ref::<AgentSpawned>())
+        .filter(|s| s.agent != id)
+        .collect();
+    assert_eq!(children.len(), 3);
+    for child in children {
+        assert_eq!(child.lineage.parent(), Some(id));
+        let projection =
+            project(journal.records().into_iter().filter(|r| r.event.agent() == Some(child.agent)));
+        assert!(!projection.iter().any(|m| m.text().contains("SOURCE_ONLY")));
+    }
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.event.agent() == Some(id) && r.event.as_any().is::<ContextCheckpoint>())
+            .count(),
+        3
+    );
+    h.shutdown().await;
+}
+struct Failure;
+#[async_trait]
+impl Policy for Failure {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let original = serde_json::to_value(session.history()).unwrap();
+        assert!(session.prepare_request().await.is_err());
+        assert_eq!(serde_json::to_value(session.history()).unwrap(), original);
+        session.push(Message::user("still usable")).await?;
+        Ok(Arc::new(Message::assistant("safe")))
+    }
+}
+#[tokio::test]
+async fn failures_leave_context_unchanged_without_trim_fallback() {
+    for step in [
+        Step::error("offline failure"),
+        Step::text(""),
+        Step::text("too long".repeat(100)),
+        Step::text("partial").stop(StopReason::MaxTokens),
+        Step::tool_call("x", "must never execute", serde_json::json!({})),
+    ] {
+        let journal = MemoryJournal::new();
+        let h = Harness::builder().journal(journal.clone()).build();
+        let mut handle = h
+            .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(
+                Arc::new(Summarize::new(ScriptedProvider::new([step]), 1).max_summary_bytes(100)),
+            ))
+            .history(history())
+            .execute()
+            .await
+            .unwrap();
+        handle.join().await.unwrap();
+        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ContextCheckpoint>()));
+        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ToolCallRequested>()));
+        h.shutdown().await;
+    }
+}
+#[tokio::test]
+async fn oversized_source_fails_before_model_call() {
+    let provider = ScriptedProvider::new([]);
+    let h = Harness::builder().build();
+    let mut handle = h
+        .spawn(
+            Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
+                .layer_context(Arc::new(Summarize::new(provider.clone(), 1).max_input_bytes(10))),
+        )
+        .history(history())
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(provider.calls(), 0);
+    h.shutdown().await;
+}
+struct Blocking {
+    started: Arc<tokio::sync::Notify>,
+    dropped: Arc<AtomicUsize>,
+}
+struct Dropped(Arc<AtomicUsize>);
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+#[async_trait]
+impl Middleware<ModelCall> for Blocking {
+    async fn handle(&self, _input: ModelCallReq, _next: Next<ModelCall>) -> Result<Outcome> {
+        let _guard = Dropped(self.dropped.clone());
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+struct DropPreparation {
+    started: Arc<tokio::sync::Notify>,
+    abandoned: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+#[async_trait]
+impl Policy for DropPreparation {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let mut pending = Box::pin(session.prepare_request());
+        tokio::select! { r = &mut pending => panic!("unexpected finish: {}", r.is_ok()), _ = self.started.notified() => {} }
+        drop(pending);
+        session.push(Message::user("still usable")).await?;
+        self.abandoned.notify_one();
+        self.release.notified().await;
+        Ok(Arc::new(Message::assistant("dropped")))
+    }
+}
+#[tokio::test]
+async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent() {
+    for drop_preparation in [false, true] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let abandoned = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let layer = Summarize::new(ScriptedProvider::new([]), 1)
+            .timeout(if drop_preparation {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_millis(10)
+            })
+            .layer_model(Arc::new(Blocking { started: started.clone(), dropped: dropped.clone() }));
+        let policy: Arc<dyn Policy> = if drop_preparation {
+            Arc::new(DropPreparation {
+                started,
+                abandoned: abandoned.clone(),
+                release: release.clone(),
+            })
+        } else {
+            Arc::new(Failure)
+        };
+        let h = Harness::builder().build();
+        let mut handle = h
+            .spawn(Agent::new(ScriptedProvider::new([]), policy).layer_context(Arc::new(layer)))
+            .history(history())
+            .execute()
+            .await
+            .unwrap();
+        if drop_preparation {
+            tokio::time::timeout(Duration::from_secs(1), abandoned.notified()).await.unwrap();
+            // The parent is still parked, the runtime is live, and the sample timeout is 60s.
+            // Only the preparation's cancel-on-drop guard can stop the child within this bound.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while dropped.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("abandoning preparation must stop the child while its parent stays alive");
+            release.notify_one();
+        }
+        handle.join().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), h.shutdown()).await.unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+}
+
+struct RetainSuffix;
+#[async_trait]
+impl Policy for RetainSuffix {
+    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        let before = s.history().to_vec();
+        let request = s.prepare_request().await?;
+        assert!(
+            request.messages[request.messages.len() - 4..]
+                .iter()
+                .zip(&before[before.len() - 4..])
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        assert_eq!(
+            request
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::System)
+                .map(|m| m.text())
+                .collect::<Vec<_>>(),
+            ["trusted", "later system"]
+        );
+        harness_testing::check_tool_pairing(&request.messages).unwrap();
+        Ok(Arc::new(Message::assistant("retained")))
+    }
+}
+#[tokio::test]
+async fn recent_suffix_extends_over_parallel_tool_results_and_preserves_all_systems() {
+    let h = Harness::builder().build();
+    let mut seed = history();
+    seed.insert(2, Arc::new(Message::system("later system")));
+    seed.extend([
+        Arc::new(Message::new(
+            Role::Assistant,
+            vec![
+                Box::new(ToolUse {
+                    id: "a".into(),
+                    name: "tool".into(),
+                    input: serde_json::json!({}),
+                }),
+                Box::new(ToolUse {
+                    id: "b".into(),
+                    name: "tool".into(),
+                    input: serde_json::json!({}),
+                }),
+            ],
+        )),
+        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+            id: "a".into(),
+            content: text_content("one"),
+            is_error: false,
+        })])),
+        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+            id: "b".into(),
+            content: text_content("two"),
+            is_error: false,
+        })])),
+    ]);
+    let mut handle = h
+        .spawn(
+            Agent::new(ScriptedProvider::new([]), Arc::new(RetainSuffix))
+                .instructions("trusted")
+                .layer_context(Arc::new(Summarize::new(
+                    ScriptedProvider::new([Step::text("older summary")]),
+                    1,
+                ))),
+        )
+        .history(seed)
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    h.shutdown().await;
+}
+struct Enrich;
+#[async_trait]
+impl Middleware<ModelCall> for Enrich {
+    async fn handle(&self, mut input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        input
+            .request
+            .messages
+            .insert(0, Arc::new(Message::system("large enrichment".repeat(1000))));
+        next.run(input).await
+    }
+}
+#[tokio::test]
+async fn bound_is_checked_after_runtime_request_enrichment() {
+    let provider = ScriptedProvider::new([]);
+    let h = Harness::builder().layer_model(Arc::new(Enrich)).build();
+    let mut handle = h
+        .spawn(
+            Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
+                .layer_context(Arc::new(Summarize::new(provider.clone(), 1).max_input_bytes(5000))),
+        )
+        .history(history())
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(provider.calls(), 0);
+    h.shutdown().await;
+}
+#[tokio::test]
+async fn attached_summary_is_cancelled_by_parent_cancel_or_runtime_shutdown() {
+    for shutdown in [false, true] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let layer = Summarize::new(ScriptedProvider::new([]), 1)
+            .layer_model(Arc::new(Blocking { started: started.clone(), dropped: dropped.clone() }));
+        let h = Harness::builder().build();
+        let mut handle = h
+            .spawn(
+                Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
+                    .layer_context(Arc::new(layer)),
+            )
+            .history(history())
+            .execute()
+            .await
+            .unwrap();
+        started.notified().await;
+        if shutdown {
+            tokio::time::timeout(Duration::from_secs(1), h.shutdown()).await.unwrap();
+        } else {
+            handle.cancel();
+        }
+        handle.join().await.unwrap();
+        if !shutdown {
+            h.shutdown().await;
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_single_aged_out_original_message_is_summarized() {
+    struct PrepareOnce;
+    #[async_trait]
+    impl Policy for PrepareOnce {
+        async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+            s.prepare_request().await?;
+            s.prepare_request().await?;
+            Ok(Arc::new(Message::assistant("ready")))
+        }
+    }
+    let provider = ScriptedProvider::new([Step::text("older request remains pending")]);
+    let h = Harness::builder().build();
+    let mut handle = h
+        .spawn(
+            Agent::new(ScriptedProvider::new([]), Arc::new(PrepareOnce))
+                .layer_context(Arc::new(Summarize::new(provider.clone(), 1))),
+        )
+        .history(vec![
+            Arc::new(Message::user("older request")),
+            Arc::new(Message::user("current request")),
+        ])
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    assert!(handle.snapshot().messages[0].text().contains("Model-generated working summary"));
+    assert_eq!(provider.calls(), 1);
+    h.shutdown().await;
+}

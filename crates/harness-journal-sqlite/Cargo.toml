@@ -1,0 +1,24 @@
+[package]
+name = "harness-journal-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "SQLite journal with durable follow and consumer cursors for harness-core."
+
+[dependencies]
+harness-core.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+async-trait.workspace = true
+async-stream.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio-util.workspace = true
+tempfile.workspace = true
+harness-testing.workspace = true

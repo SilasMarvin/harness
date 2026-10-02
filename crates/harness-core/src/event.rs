@@ -75,6 +75,40 @@ impl Event for AgentSpawned {
     }
 }
 
+/// A durable replacement for an agent's model context, recorded only by
+/// [`Session::checkpoint_context`](crate::Session::checkpoint_context). Its record sequence is
+/// the boundary for replaying later messages; it does not cover custom policy state or authorize
+/// journal deletion.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ContextCheckpoint {
+    /// The owning agent.
+    pub agent: AgentId,
+    /// Serialization version. Currently one; unsupported versions fail resume.
+    pub version: u32,
+    /// The agent's lineage, unchanged by compaction.
+    pub lineage: Lineage,
+    /// Replacement model context. Original message records remain in the journal.
+    pub messages: Vec<Arc<Message>>,
+    /// Lifetime assistant-message count, not the count in the retained context.
+    pub turn: u32,
+    /// The last retained message's model stop state, captured by the session.
+    #[serde(deserialize_with = "required")]
+    pub last_stop: Option<StopReason>,
+}
+
+#[typetag::serde(name = "context_checkpoint")]
+impl Event for ContextCheckpoint {
+    fn agent(&self) -> Option<AgentId> {
+        Some(self.agent)
+    }
+    fn durable(&self) -> bool {
+        true
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Durable: an agent's policy returned and the agent stopped running.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AgentFinished {

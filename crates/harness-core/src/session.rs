@@ -28,6 +28,8 @@ use crate::event::ToolCallCompleted;
 use crate::event::ToolCallRequested;
 use crate::mailbox::Inbox;
 use crate::mailbox::Signal;
+use crate::middleware::ContextUpdate;
+use crate::middleware::ContextUpdateReq;
 use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
@@ -50,16 +52,19 @@ use crate::tool::ToolSet;
 /// The history is always valid provider input: [`call`](Self::call) refuses to run while tool
 /// uses are unanswered, and [`push`](Self::push) refuses anything but a tool message then.
 ///
-/// The methods that append (`push`, `call`, `commit`, `step`, `dispatch`) are not cancel-safe
-/// while they journal: a write that has started completes even if the future is dropped, as under
-/// a timeout, but the history is not updated. Every later append then fails with
+/// The methods that append (`push`, `call`, `commit`, `step`, `dispatch`, `prepare_request`,
+/// `checkpoint_context`) are
+/// not cancel-safe while they journal: a write that has started completes even if the future is
+/// dropped, as under a timeout, but the history is not updated. Every later append then fails with
 /// [`Error::Journal`], rather than let the history and the journal diverge; resume the agent to
-/// continue from its journal.
+/// continue from its journal. Returned journal errors also poison the session, because a failed
+/// write may have committed. Sampling and dispatch are refused until the agent is resumed.
 pub struct Session {
     pub(crate) cx: Cx,
     pub(crate) provider: Arc<dyn Provider>,
     pub(crate) params: ModelParams,
     pub(crate) tools: Arc<ToolSet>,
+    pub(crate) context_chain: Next<ContextUpdate>,
     pub(crate) model_chain: Next<ModelCall>,
     pub(crate) tool_chain: Next<ToolCall>,
     pub(crate) history: Vec<Arc<Message>>,
@@ -69,7 +74,7 @@ pub struct Session {
     /// Why the model stopped producing the last message, if it is a reply.
     pub(crate) last_stop: Option<StopReason>,
     /// An append is being journaled. Still set when a session method is called, it means an
-    /// earlier call was dropped mid-append, so the journal may hold a message the history lacks.
+    /// earlier call was dropped or failed, so persisted context may differ from memory.
     pub(crate) appending: bool,
 }
 
@@ -113,14 +118,59 @@ impl Session {
         Ok(())
     }
 
-    /// Journal and append `message`. An assistant message advances the turn counter, so the
-    /// counter always equals the number of assistant messages in the history.
+    /// Durably replace model context at a completed tool-cycle boundary. All system messages
+    /// must remain unchanged and ordered, with the leading system prefix still at the front.
+    /// Retain the final conversation unit verbatim: the most recent user message and everything
+    /// after it, or, without a user message, the last message with its complete tool group.
+    ///
+    /// This does not generate a summary or reset lifetime turns. A configured journal commits
+    /// the checkpoint before it is adopted; NoopJournal retains its non-resumable semantics.
+    /// A dropped write future or any returned journal error poisons this session because the
+    /// write may have committed. Resume from the journal before continuing.
+    pub async fn checkpoint_context(&mut self, replacement: Vec<Arc<Message>>) -> Result<()> {
+        self.check_consistent()?;
+        self.check_answered()?;
+        crate::checkpoint::validate(&self.history, &replacement)?;
+        if replacement.iter().filter(|m| m.role == Role::Assistant).count()
+            > self.cx.turn() as usize
+        {
+            return Err(Error::Policy(
+                "checkpoint contains more assistant messages than lifetime turns".into(),
+            ));
+        }
+        let event = crate::ContextCheckpoint {
+            agent: self.cx.agent_id(),
+            version: 1,
+            lineage: self.cx.lineage().clone(),
+            messages: replacement.clone(),
+            turn: self.cx.turn(),
+            last_stop: self.last_stop.clone(),
+        };
+        self.appending = true;
+        self.cx.inner.writer.record(&self.cx.inner.rt, vec![Arc::new(event)]).await?;
+        self.history = replacement;
+        self.appending = false;
+        self.publish_snapshot();
+        Ok(())
+    }
+
+    /// Journal and append `message`. An assistant message advances the lifetime turn counter.
     async fn append(
         &mut self,
         message: Arc<Message>,
         reply: Option<(Usage, StopReason)>,
     ) -> Result<()> {
         self.check_consistent()?;
+        let next_turn = if message.role == Role::Assistant {
+            Some(
+                self.cx
+                    .turn()
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?,
+            )
+        } else {
+            None
+        };
         let agent = self.cx.agent_id();
         let (usage, stop) = reply.unzip();
         let event = Arc::new(MessageAppended {
@@ -131,11 +181,11 @@ impl Session {
         });
         self.appending = true;
         let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await;
-        self.appending = false;
         recorded?;
+        self.appending = false;
         self.last_stop = stop;
-        if message.role == Role::Assistant {
-            self.cx.inner.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(turn) = next_turn {
+            self.cx.inner.turn.store(turn, std::sync::atomic::Ordering::SeqCst);
         }
         self.history.push(message);
         Ok(())
@@ -144,6 +194,34 @@ impl Session {
     fn publish_snapshot(&self) {
         let snap = HistorySnapshot { messages: self.history.clone(), turn: self.cx.turn() };
         let _ = self.snapshot_tx.send(snap);
+    }
+
+    /// Run context middleware at a complete tool-cycle boundary, durably checkpoint any
+    /// changed proposal, then build a request. With no layers this leaves history unchanged.
+    /// Runtime layers wrap agent layers, in registration order; only the final output is saved.
+    ///
+    /// Await this outside sample timeouts or withdrawal races. Agent cancellation does not
+    /// interrupt preparation: middleware can check `Cx::cancel_token`, but a checkpoint already
+    /// writing must settle. Dropping this future during that write poisons the session just as
+    /// dropping `checkpoint_context` does. Hook errors leave context unchanged; validation
+    /// errors do not poison it. This is never invoked by `sample` or `build_request`.
+    pub async fn prepare_request(&mut self) -> Result<Request> {
+        self.check_consistent()?;
+        self.check_answered()?;
+        let input = ContextUpdateReq { messages: self.history.clone(), cx: self.cx.clone() };
+        let replacement = self.context_chain.clone().run(input).await?;
+        if replacement.len() != self.history.len()
+            || !replacement.iter().zip(&self.history).all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            let proposed = serde_json::to_value(&replacement)
+                .map_err(|e| Error::Policy(format!("invalid context proposal: {e}")))?;
+            let current = serde_json::to_value(&self.history)
+                .map_err(|e| Error::Policy(format!("invalid current context: {e}")))?;
+            if proposed != current {
+                self.checkpoint_context(replacement).await?;
+            }
+        }
+        Ok(self.build_request())
     }
 
     /// A request for the whole history with the agent's tools and model params.
@@ -181,11 +259,12 @@ impl Session {
         self.last_stop.as_ref()
     }
 
-    /// Fails with [`Error::Journal`] if an earlier append was dropped before it finished.
+    /// Fails with [`Error::Journal`] if an earlier context write failed or was dropped before it
+    /// finished.
     fn check_consistent(&self) -> Result<()> {
         if self.appending {
             return Err(Error::Journal(
-                "an earlier append was dropped before it finished, so the journal may hold a \
+                "an earlier context write failed or was dropped, so the journal may hold a \
                  message the history lacks; resume the agent from its journal"
                     .into(),
             ));
@@ -219,7 +298,12 @@ impl Session {
     pub async fn call(&mut self, request: Request) -> Result<Outcome> {
         self.check_consistent()?;
         self.check_answered()?;
-        let turn = Some(self.cx.turn() + 1);
+        let turn = Some(
+            self.cx
+                .turn()
+                .checked_add(1)
+                .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?,
+        );
         let (cx, call) = self.cx.for_call();
         self.started(call, turn);
         let result = match self.run_model_chain(request, cx).await {
@@ -265,6 +349,7 @@ impl Session {
     /// Unlike `call`, it does not require every tool use in `request` to be answered: the
     /// request need not be the history.
     pub async fn sample(&self, request: Request) -> Result<Outcome> {
+        self.check_consistent()?;
         let (cx, call) = self.cx.for_call();
         self.started(call, None);
         let result = self.run_model_chain(request, cx).await;
@@ -310,6 +395,7 @@ impl Session {
     /// result gets an error result reading `cancelled`, or `interrupted` when the runtime is
     /// shutting down; the message is still appended, then this returns [`Error::Cancelled`].
     pub async fn dispatch(&mut self) -> Result<()> {
+        self.check_consistent()?;
         let calls = self.unanswered_tool_uses();
         if calls.is_empty() {
             return Ok(());

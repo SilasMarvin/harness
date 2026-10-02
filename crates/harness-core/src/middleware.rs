@@ -1,4 +1,5 @@
-//! Middleware for the three intercepted operations: [`Spawn`], [`ModelCall`], and [`ToolCall`].
+//! Middleware for intercepted operations: [`Spawn`], [`ModelCall`], [`ToolCall`], and
+//! [`ContextUpdate`].
 //!
 //! Each operation declares its input and output types via [`Operation`]. A chain is a shared slice
 //! of [`Middleware`] ending in a core-owned [`Terminal`]; [`Next`] walks it by index. Everything a
@@ -114,6 +115,7 @@ pub struct SpawnReq {
     pub seed: Vec<Arc<Message>>,
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
     pub(crate) repair: Option<Arc<Message>>,
+    pub(crate) resumed_turn: Option<u32>,
     pub(crate) last_stop: Option<crate::provider::StopReason>,
     pub(crate) lineage: Lineage,
     pub(crate) tool_use: Option<String>,
@@ -237,5 +239,32 @@ impl ToolInvoke {
     /// Id of the model's tool use this call answers.
     pub fn id(&self) -> &str {
         &self.id
+    }
+}
+
+/// Preparing durable context before building a model request.
+/// The identity terminal returns the proposed messages. The session validates and commits the
+/// final result once, after every layer returns; calling `next` never writes a checkpoint.
+pub struct ContextUpdate;
+impl Operation for ContextUpdate {
+    type In = ContextUpdateReq;
+    type Out = Vec<Arc<Message>>;
+}
+
+/// An owned proposal, isolated from live session history. Preserve system instructions and the
+/// latest complete conversation unit; invalid final proposals fail before any checkpoint write.
+#[derive(Clone)]
+pub struct ContextUpdateReq {
+    /// Context to retain or replace. Returning the original message Arcs avoids a checkpoint.
+    pub messages: Vec<Arc<Message>>,
+    /// The preparing agent's context. No model call has started yet.
+    pub cx: Cx,
+}
+
+pub(crate) struct ContextUpdateTerminal;
+#[async_trait]
+impl Terminal<ContextUpdate> for ContextUpdateTerminal {
+    async fn run(&self, input: ContextUpdateReq) -> Result<Vec<Arc<Message>>> {
+        Ok(input.messages)
     }
 }

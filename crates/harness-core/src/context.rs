@@ -157,7 +157,8 @@ impl Cx {
         self.inner.lineage.depth()
     }
 
-    /// Turns this agent has completed: the assistant messages in its history, counting those
+    /// Lifetime turns this agent has completed: assistant messages appended, including those
+    /// removed from model context by a checkpoint and those
     /// before a resume. A model call in progress attempts turn `turn() + 1`; one that fails
     /// counts nothing.
     pub fn turn(&self) -> u32 {
@@ -287,7 +288,8 @@ impl Cx {
     ///
     /// Fails with [`Error::InvalidEvent`] for a telemetry event, an event that does not belong to
     /// this agent, and the runtime's own durable events ([`AgentSpawned`], [`MessageAppended`],
-    /// [`AgentFinished`], [`Unknown`](crate::Unknown)). Fails with [`Error::Closed`] once the
+    /// [`AgentFinished`], [`ContextCheckpoint`](crate::ContextCheckpoint),
+    /// [`Unknown`](crate::Unknown)). Fails with [`Error::Closed`] once the
     /// agent's `AgentFinished` is recorded.
     pub async fn record<E: Event>(&self, event: E) -> Result<()> {
         if !event.durable() {
@@ -369,6 +371,7 @@ fn is_core_event<E: Event>() -> bool {
     let id = TypeId::of::<E>();
     [
         TypeId::of::<AgentSpawned>(),
+        TypeId::of::<crate::ContextCheckpoint>(),
         TypeId::of::<MessageAppended>(),
         TypeId::of::<AgentFinished>(),
         TypeId::of::<Unknown>(),

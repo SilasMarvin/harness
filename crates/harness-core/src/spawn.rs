@@ -25,7 +25,6 @@ use crate::event::AgentSpawned;
 use crate::event::MessageAppended;
 use crate::id::AgentId;
 use crate::journal::Record;
-use crate::journal::project;
 use crate::lineage::Lineage;
 use crate::mailbox::Mailbox;
 use crate::middleware::SpawnReq;
@@ -87,10 +86,9 @@ impl Spawner for Harness {
                         return Err(Error::Journal(format!("no journal records for agent {id}")));
                     }
                     let lineage = first_lineage(&records);
-                    let last_stop = last_stop(&records);
-                    let history = project(records);
+                    let (history, last_stop, turn) = resume_context(&records, id, &lineage)?;
                     let repair = interrupted_results(id, &history)?.map(Arc::new);
-                    (Some(Resume { history, repair, last_stop }), Some(mailbox), lineage)
+                    (Some(Resume { history, repair, last_stop, turn }), Some(mailbox), lineage)
                 }
             };
             let parent = Parent { lineage, scope: self.shared.root.clone(), tool_use: None };
@@ -115,9 +113,9 @@ impl Spawner for crate::context::Cx {
     }
 }
 
-/// Every journal record of agent `id`.
+/// The latest context checkpoint and its suffix, or the complete agent stream.
 async fn load_records(runtime: &RuntimeShared, id: AgentId) -> Result<Vec<Record>> {
-    runtime.journal().load(id).try_collect().await.map_err(journal_error)
+    runtime.journal().load_resume(id).try_collect().await.map_err(journal_error)
 }
 
 fn journal_error(e: Error) -> Error {
@@ -127,22 +125,68 @@ fn journal_error(e: Error) -> Error {
     }
 }
 
-/// The lineage in the agent's first `AgentSpawned`, which every resume records again.
+/// Checkpoints carry the original lineage even when earlier spawn records are skipped.
 fn first_lineage(records: &[Record]) -> Lineage {
     records
         .iter()
-        .find_map(|r| r.event.as_any().downcast_ref::<AgentSpawned>())
-        .map(|spawned| spawned.lineage.clone())
+        .find_map(|r| {
+            if let Some(checkpoint) = r.event.as_any().downcast_ref::<crate::ContextCheckpoint>() {
+                Some(checkpoint.lineage.clone())
+            } else {
+                r.event.as_any().downcast_ref::<AgentSpawned>().map(|s| s.lineage.clone())
+            }
+        })
         .unwrap_or_default()
 }
 
-/// The stop reason journaled with the last appended message, if it was a reply.
-fn last_stop(records: &[Record]) -> Option<crate::provider::StopReason> {
-    records
-        .iter()
-        .rev()
-        .find_map(|r| r.event.as_any().downcast_ref::<MessageAppended>())
-        .and_then(|appended| appended.stop.clone())
+/// Rebuild only model context; custom policy events remain available through Journal::load.
+fn resume_context(
+    records: &[Record],
+    agent: AgentId,
+    lineage: &Lineage,
+) -> Result<(Vec<Arc<Message>>, Option<crate::StopReason>, u32)> {
+    let mut history = Vec::new();
+    let mut stop = None;
+    let mut turn = 0_u32;
+    for record in records {
+        if let Some(appended) = record.event.as_any().downcast_ref::<MessageAppended>() {
+            if appended.agent != agent {
+                return Err(Error::Journal("foreign message in agent journal".into()));
+            }
+            if appended.message.role == Role::Assistant {
+                turn = turn
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Journal("turn counter exhausted".into()))?;
+            }
+            history.push(appended.message.clone());
+            stop = appended.stop.clone();
+        } else if let Some(checkpoint) =
+            record.event.as_any().downcast_ref::<crate::ContextCheckpoint>()
+        {
+            if checkpoint.version != 1 {
+                return Err(Error::Journal(format!(
+                    "unsupported context checkpoint version {}",
+                    checkpoint.version
+                )));
+            }
+            let retained_turns =
+                checkpoint.messages.iter().filter(|m| m.role == Role::Assistant).count();
+            if checkpoint.agent != agent
+                || &checkpoint.lineage != lineage
+                || (checkpoint.turn as usize) < retained_turns
+                || (checkpoint.last_stop.is_some()
+                    && checkpoint.messages.last().is_none_or(|m| m.role != Role::Assistant))
+            {
+                return Err(Error::Journal("invalid context checkpoint metadata".into()));
+            }
+            crate::checkpoint::validate(&checkpoint.messages, &checkpoint.messages)
+                .map_err(journal_error)?;
+            turn = checkpoint.turn;
+            stop = checkpoint.last_stop.clone();
+            history = checkpoint.messages.clone();
+        }
+    }
+    Ok((history, stop, turn))
 }
 
 /// A tool message answering, with an `interrupted` error result, each tool use at the end of
@@ -186,6 +230,7 @@ struct Resume {
     history: Vec<Arc<Message>>,
     repair: Option<Arc<Message>>,
     last_stop: Option<crate::provider::StopReason>,
+    turn: u32,
 }
 
 /// Where a new agent sits in the agent tree: its lineage, the scope its own is a child of, and the
@@ -214,9 +259,11 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, repair, last_stop) = match resume {
-        Some(Resume { history, repair, last_stop }) => (Some(history), repair, last_stop),
-        None => (None, None, None),
+    let (resumed, repair, last_stop, resumed_turn) = match resume {
+        Some(Resume { history, repair, last_stop, turn }) => {
+            (Some(history), repair, last_stop, Some(turn))
+        }
+        None => (None, None, None, None),
     };
     let req = SpawnReq {
         agent,
@@ -224,6 +271,7 @@ async fn run_spawn(
         resumed,
         repair,
         last_stop,
+        resumed_turn,
         lineage: parent.lineage,
         tool_use: parent.tool_use,
         live_agents,
@@ -289,8 +337,9 @@ impl<'a> SpawnBuilder<'a, Harness> {
     /// answering each with an `interrupted` error result is appended and journaled. The seed, if
     /// any, follows, so a resumed agent can be given new input. The agent's
     /// [`instructions`](crate::Agent::instructions) are not applied again: it keeps the ones
-    /// journaled when it was first spawned. Its turn counter continues from the number of
-    /// assistant messages in its history.
+    /// journaled when it was first spawned. Its lifetime turn counter is restored independently
+    /// of the number of messages retained in checkpoint context. Uses `Journal::load_resume`;
+    /// indexed backends can skip records covered by a checkpoint. Policy state uses full `load`.
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered (the agent is still running
     /// or its mailbox is reserved) and with [`Error::Journal`] when the journal holds nothing for

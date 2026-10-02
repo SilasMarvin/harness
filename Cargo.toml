@@ -1,12 +1,13 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "examples/*"]
+exclude = ["examples/playground"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/example/harness"
+repository = "https://github.com/SilasMarvin/harness"
 rust-version = "1.89"
 
 [workspace.dependencies]
@@ -17,6 +18,7 @@ harness-openai      = { path = "crates/harness-openai" }
 harness-middleware  = { path = "crates/harness-middleware" }
 harness-policies    = { path = "crates/harness-policies" }
 harness-journal-jsonl = { path = "crates/harness-journal-jsonl" }
+harness-journal-sqlite = { path = "crates/harness-journal-sqlite" }
 harness-tools       = { path = "crates/harness-tools" }
 
 tokio         = "1.52"

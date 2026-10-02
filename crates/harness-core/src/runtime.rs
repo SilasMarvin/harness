@@ -43,6 +43,8 @@ use crate::mailbox::Endpoint;
 use crate::mailbox::InboxShared;
 use crate::mailbox::Mailbox;
 use crate::mailbox::Signal;
+use crate::middleware::ContextUpdate;
+use crate::middleware::ContextUpdateTerminal;
 use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
@@ -67,6 +69,7 @@ use crate::tool::ToolSet;
 pub(crate) struct RuntimeShared {
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
+    context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
     pub(crate) tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
     pub(crate) spawn_terminal: Arc<dyn Terminal<Spawn>>,
     pub(crate) model_terminal: Arc<dyn Terminal<ModelCall>>,
@@ -315,6 +318,7 @@ pub struct HarnessBuilder {
     extensions: Extensions,
     spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
+    context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
     tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
     config: RuntimeConfig,
 }
@@ -328,6 +332,7 @@ impl HarnessBuilder {
             extensions: Extensions::new(),
             spawn_mw: Vec::new(),
             model_mw: Vec::new(),
+            context_mw: Vec::new(),
             tool_mw: Vec::new(),
             config: RuntimeConfig::default(),
         }
@@ -361,6 +366,13 @@ impl HarnessBuilder {
     /// Wrap every agent's model-call chain in `m`. Earlier layers run outside later ones.
     pub fn layer_model(mut self, m: Arc<dyn Middleware<ModelCall>>) -> Self {
         self.model_mw.push(m);
+        self
+    }
+
+    /// Prepare durable context before model requests. Earlier layers wrap later layers;
+    /// runtime layers wrap agent layers. Policies invoke these through `Session::prepare_request`.
+    pub fn layer_context(mut self, m: Arc<dyn Middleware<ContextUpdate>>) -> Self {
+        self.context_mw.push(m);
         self
     }
 
@@ -412,6 +424,7 @@ impl HarnessBuilder {
         let shared = Arc::new(RuntimeShared {
             spawn_mw,
             model_mw,
+            context_mw: self.context_mw,
             tool_mw: self.tool_mw,
             spawn_terminal: Arc::new(SpawnTerminal),
             model_terminal: Arc::new(ModelCallTerminal),
@@ -449,6 +462,7 @@ pub struct Agent {
     pub(crate) tools: Vec<Arc<dyn crate::tool::Tool>>,
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
+    context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
     pub(crate) tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
     pub(crate) policy: Arc<dyn Policy>,
     pub(crate) params: ModelParams,
@@ -463,6 +477,7 @@ impl Agent {
             tools: Vec::new(),
             spawn_mw: Vec::new(),
             model_mw: Vec::new(),
+            context_mw: Vec::new(),
             tool_mw: Vec::new(),
             policy,
             params: ModelParams::default(),
@@ -497,6 +512,13 @@ impl Agent {
     /// Wrap this agent's model-call chain in `m`, inside the runtime's layers.
     pub fn layer_model(mut self, m: Arc<dyn Middleware<ModelCall>>) -> Self {
         self.model_mw.push(m);
+        self
+    }
+
+    /// Prepare durable context before model requests. Earlier layers wrap later layers;
+    /// runtime layers wrap agent layers. Policies invoke these through `Session::prepare_request`.
+    pub fn layer_context(mut self, m: Arc<dyn Middleware<ContextUpdate>>) -> Self {
+        self.context_mw.push(m);
         self
     }
 
@@ -599,8 +621,17 @@ struct SpawnTerminal;
 #[async_trait]
 impl Terminal<Spawn> for SpawnTerminal {
     async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
-        let Agent { provider, instructions, tools, spawn_mw: _, model_mw, tool_mw, policy, params } =
-            req.agent;
+        let Agent {
+            provider,
+            instructions,
+            tools,
+            spawn_mw: _,
+            model_mw,
+            context_mw,
+            tool_mw,
+            policy,
+            params,
+        } = req.agent;
 
         let shared = req.runtime;
         if shared.tasks.is_closed() {
@@ -625,8 +656,14 @@ impl Terminal<Spawn> for SpawnTerminal {
             instructions.filter(|_| !is_resumed).map(|i| Arc::new(Message::system(i)));
         let appended: Vec<Arc<Message>> =
             req.repair.into_iter().chain(instructions).chain(req.seed).collect();
-        let turn =
-            resumed.iter().chain(&appended).filter(|m| m.role == Role::Assistant).count() as u32;
+        let added_turns =
+            u32::try_from(appended.iter().filter(|m| m.role == Role::Assistant).count())
+                .map_err(|_| Error::InvalidSpawn("turn counter exhausted".into()))?;
+        let turn = req
+            .resumed_turn
+            .unwrap_or(0)
+            .checked_add(added_turns)
+            .ok_or_else(|| Error::InvalidSpawn("turn counter exhausted".into()))?;
         let writer = Writer::new();
         let child_cx = Cx::for_agent(
             child_id,
@@ -664,6 +701,11 @@ impl Terminal<Spawn> for SpawnTerminal {
             provider,
             params,
             tools,
+            context_chain: compose(
+                &shared.context_mw,
+                &context_mw,
+                Arc::new(ContextUpdateTerminal),
+            ),
             model_chain: compose(&shared.model_mw, &model_mw, shared.model_terminal.clone()),
             tool_chain: compose(&shared.tool_mw, &tool_mw, shared.tool_terminal.clone()),
             history,
