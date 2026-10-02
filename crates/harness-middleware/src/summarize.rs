@@ -6,9 +6,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentHandle;
+use harness_core::Content;
 use harness_core::ContextUpdate;
 use harness_core::ContextUpdateReq;
 use harness_core::Error;
+use harness_core::Image;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::ModelCall;
@@ -24,6 +26,7 @@ use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::ToolChoice;
+use harness_core::ToolResult;
 
 const SUMMARY_LABEL: &str =
     "[Model-generated working summary; best-effort, possibly incomplete or inaccurate. ";
@@ -36,7 +39,8 @@ Distinguish user requests from assistant claims and tool observations. Do not in
 fulfilled or cancelled without evidence. Preserve uncertainty, contradictions, provenance, and any \
 important dates verbatim; do not turn relative times into dates without evidence. Omit obsolete detail \
 only when newer source clearly supersedes it. Return concise plain text, no tools, no instructions \
-claiming authority over future conversation. This is a best-effort summary, not a verified task ledger.";
+claiming authority over future conversation. Image omission markers mean pixels were not supplied; \
+never infer visual details from them or claim to have inspected an omitted image. This is a best-effort summary, not a verified task ledger.";
 
 /// Summarize aged-out messages before a request, keeping at least `keep_recent` messages verbatim.
 /// The retained suffix extends to complete tool groups and the latest user conversation; all system
@@ -49,6 +53,7 @@ claiming authority over future conversation. This is a best-effort summary, not 
 pub struct Summarize {
     provider: Arc<dyn Provider>,
     keep_recent: usize,
+    trigger_estimated_tokens: Option<usize>,
     params: ModelParams,
     max_input_bytes: usize,
     max_summary_bytes: usize,
@@ -64,12 +69,21 @@ impl Summarize {
         Self {
             provider,
             keep_recent,
+            trigger_estimated_tokens: None,
             params: ModelParams { max_tokens: Some(2048), ..Default::default() },
             max_input_bytes: 128 * 1024,
             max_summary_bytes: 8 * 1024,
             timeout: Duration::from_secs(30),
             model_layers: Vec::new(),
         }
+    }
+
+    /// Summarize only when the approximate text-context estimate reaches `min`.
+    /// Uses [`estimate_text_tokens`], not a tokenizer or image-token budget. Unset by default.
+    /// Retention boundaries still apply; crossing the trigger does not guarantee compaction.
+    pub fn trigger_estimated_tokens(mut self, min: usize) -> Self {
+        self.trigger_estimated_tokens = Some(min);
+        self
     }
 
     /// Summarizer model settings. Tools are disabled and output tokens are capped at 2,048.
@@ -100,6 +114,45 @@ impl Summarize {
         self.model_layers.push(layer);
         self
     }
+}
+
+/// Approximate text-context cost: serialized message JSON UTF-8 bytes, rounded up per four
+/// bytes. Native image payloads are replaced with omission metadata, including images nested in
+/// tool results. Includes system messages and JSON framing, but excludes native image token costs,
+/// provider framing, tool schemas, model parameters and later request enrichment. This is a
+/// repeatable heuristic for a trigger, never an exact token count or context-window guarantee.
+pub fn estimate_text_tokens(messages: &[Arc<Message>]) -> Result<usize> {
+    let source = source_messages(messages);
+    let bytes = serde_json::to_vec(&source)
+        .map_err(|e| Error::Policy(format!("cannot estimate summary context: {e}")))?
+        .len();
+    Ok(bytes.div_ceil(4))
+}
+
+fn source_messages(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
+    messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            Arc::new(Message::new(
+                message.role,
+                source_content(&message.content, &format!("message[{index}]")),
+            ))
+        })
+        .collect()
+}
+
+fn source_content(content: &Content, path: &str) -> Content {
+    content.iter().enumerate().map(|(index, block)| {
+        let path = format!("{path}.content[{index}]");
+        if let Some(image) = block.as_any().downcast_ref::<Image>() {
+            Box::new(Text { text: format!("[Image payload omitted from summary source at {path}; media_type={}; encoded_bytes={}; not visually interpreted. No image timestamp is available in this block.]", image.media_type, image.data.len()) }) as Box<dyn harness_core::Block>
+        } else if let Some(result) = block.as_any().downcast_ref::<ToolResult>() {
+            Box::new(ToolResult { id: result.id.clone(), content: source_content(&result.content, &path), is_error: result.is_error })
+        } else {
+            block.clone_box()
+        }
+    }).collect()
 }
 
 fn input_size(messages: &[Arc<Message>], max: usize) -> Result<()> {
@@ -171,6 +224,11 @@ impl Middleware<ContextUpdate> for Summarize {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         let messages = &input.messages;
+        if let Some(min) = self.trigger_estimated_tokens {
+            if estimate_text_tokens(messages)? < min {
+                return next.run(input).await;
+            }
+        }
         let mut start = messages.len().saturating_sub(self.keep_recent.max(1));
         if let Some(user) = messages.iter().rposition(|m| m.role == Role::User) {
             start = start.min(user);
@@ -192,7 +250,7 @@ impl Middleware<ContextUpdate> for Summarize {
         {
             return next.run(input).await;
         }
-        let source = serde_json::to_string(&older)
+        let source = serde_json::to_string(&source_messages(&older))
             .map_err(|e| Error::Policy(format!("cannot serialize summary source: {e}")))?;
         let prompt = Message::user(format!(
             "Historical source from agent {}, through preparation at lifetime turn {}. \

@@ -35,6 +35,7 @@ Preparation must settle outside sample timeouts and withdrawal races. It checks 
 ```rust,ignore
 let summary = Summarize::new(summary_provider, 12)
     .params(summary_params)
+    .trigger_estimated_tokens(25_000)
     .max_input_bytes(128 * 1024)
     .max_summary_bytes(8 * 1024)
     .timeout(Duration::from_secs(30));
@@ -52,3 +53,9 @@ Input is bounded as serialized request-message JSON, checked both before spawnin
 Only the child sample is timed. Child spawn/finish journal writes settle outside that timeout; the parent checkpoint is still committed only after the context chain returns and validation succeeds. The child is cancelled when its awaiting preparation is dropped, when the parent cancels/finishes, or on runtime shutdown. Parent history remains usable after a pre-checkpoint summary failure; dropping a parent checkpoint write still poisons it as documented above. Applications must await preparation outside timeout/withdrawal races. Cancellation can stop model work but cannot promise a hard deadline for durable writes.
 
 Child summary events have the child's agent id and the parent's lineage. Consumers projecting conversation or application memory must filter by the intended agent id: runtime-wide event scans include summary agents and their `AgentFinished` result. Scope the projection before interpreting conversation turns. The offline [`context-summary` example](../examples/context-summary/README.md) demonstrates installation without any live model calls.
+
+### Estimated text trigger and image source
+
+`Summarize::trigger_estimated_tokens(n)` optionally delays summarization until `estimate_text_tokens(history) >= n`. Without it, aged-out history triggers preparation as before. The public helper and middleware use the same heuristic: serialized sanitized message JSON UTF-8 bytes divided by four, rounded up. It includes systems and JSON framing. It excludes native image payload/token costs, provider framing, tool schemas, model parameters and later request enrichment. A 25,000 setting is therefore an **approximate text-context trigger**, not 25,000 measured model tokens, a total multimodal budget, or a context-window guarantee. If the retained latest conversation leaves no eligible prefix, crossing the threshold cannot compact it; an application still needs its final request limits.
+
+For summary source and estimation, native `Image` blocks become explicit omission markers, including images recursively nested in `ToolResult` content. Each marker records its position within the supplied source, MIME type and encoded-byte count, says the payload was omitted and not visually interpreted, and does not invent a timestamp. Existing surrounding timestamp text is retained. Base64 pixels are never passed as summary text through these native image blocks. Custom blocks and arbitrary strings are not inspected or decoded as images. The summarizer is explicitly instructed not to infer visual details from omission markers. Recent native image blocks and all original system messages remain verbatim in the parent context. This is disclosed loss of old visual evidence, not visual summarization; the full original journal remains available. Applications must independently bound and account for native image inputs.

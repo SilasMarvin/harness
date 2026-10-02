@@ -428,3 +428,165 @@ async fn a_single_aged_out_original_message_is_summarized() {
     assert_eq!(provider.calls(), 1);
     h.shutdown().await;
 }
+
+struct TriggerCheck {
+    changed: bool,
+}
+#[async_trait]
+impl Policy for TriggerCheck {
+    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        let before = serde_json::to_value(s.history()).unwrap();
+        s.prepare_request().await?;
+        assert_eq!(serde_json::to_value(s.history()).unwrap() != before, self.changed);
+        Ok(Arc::new(Message::assistant("checked")))
+    }
+}
+#[tokio::test]
+async fn estimated_trigger_is_exactly_below_at_or_above_shared_estimate() {
+    let seed = history();
+    let estimate = harness_middleware::estimate_text_tokens(&seed).unwrap();
+    assert_eq!(estimate, serde_json::to_vec(&seed).unwrap().len().div_ceil(4));
+    for (threshold, changed) in [(estimate + 1, false), (estimate, true), (estimate - 1, true)] {
+        let provider = ScriptedProvider::new([Step::text("old request pending")]);
+        let h = Harness::builder().build();
+        let mut handle = h
+            .spawn(
+                Agent::new(ScriptedProvider::new([]), Arc::new(TriggerCheck { changed }))
+                    .layer_context(Arc::new(
+                        Summarize::new(provider.clone(), 1).trigger_estimated_tokens(threshold),
+                    )),
+            )
+            .history(seed.clone())
+            .execute()
+            .await
+            .unwrap();
+        handle.join().await.unwrap();
+        assert_eq!(provider.calls(), usize::from(changed));
+        h.shutdown().await;
+    }
+}
+#[tokio::test]
+async fn crossed_trigger_with_no_eligible_prefix_keeps_history_and_skips_model() {
+    let provider = ScriptedProvider::new([]);
+    let h = Harness::builder().build();
+    let mut handle = h
+        .spawn(
+            Agent::new(ScriptedProvider::new([]), Arc::new(TriggerCheck { changed: false }))
+                .instructions("trusted")
+                .layer_context(Arc::new(
+                    Summarize::new(provider.clone(), 1).trigger_estimated_tokens(0),
+                )),
+        )
+        .prompt("current user unit".repeat(1000))
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(provider.calls(), 0);
+    h.shutdown().await;
+}
+struct PreserveImages;
+#[async_trait]
+impl Policy for PreserveImages {
+    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        let before = s.history().to_vec();
+        let request = s.prepare_request().await?;
+        assert!(
+            request.messages[request.messages.len() - 2..]
+                .iter()
+                .zip(&before[before.len() - 2..])
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        assert_eq!(request.messages[0].text(), "trusted");
+        assert!(request.messages.iter().any(|m| m.text() == "later system"));
+        let latest = &request.messages[request.messages.len() - 2];
+        assert_eq!(
+            latest.content[1].as_any().downcast_ref::<Image>().unwrap().data,
+            "RECENT_NATIVE_PAYLOAD"
+        );
+        Ok(Arc::new(Message::assistant("preserved")))
+    }
+}
+#[tokio::test]
+async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images_are_verbatim() {
+    let image = || {
+        Box::new(Image { media_type: "image/png".into(), data: "OLD_NATIVE_PAYLOAD".repeat(10000) })
+            as Box<dyn Block>
+    };
+    let seed = vec![
+        Arc::new(Message::new(
+            Role::User,
+            vec![
+                Box::new(Text {
+                    text: "captured at 2026-10-02T12:00:00Z; compare this later".into(),
+                }),
+                image(),
+            ],
+        )),
+        Arc::new(Message::new(
+            Role::Assistant,
+            vec![Box::new(ToolUse {
+                id: "a".into(),
+                name: "image source".into(),
+                input: serde_json::json!({}),
+            })],
+        )),
+        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+            id: "a".into(),
+            is_error: false,
+            content: vec![
+                image(),
+                Box::new(ToolResult {
+                    id: "nested".into(),
+                    is_error: false,
+                    content: vec![image()],
+                }),
+            ],
+        })])),
+        Arc::new(Message::system("later system")),
+        Arc::new(Message::new(
+            Role::User,
+            vec![
+                Box::new(Text { text: "current picture".into() }),
+                Box::new(Image {
+                    media_type: "image/png".into(),
+                    data: "RECENT_NATIVE_PAYLOAD".into(),
+                }),
+            ],
+        )),
+        Arc::new(Message::assistant("current answer")),
+    ];
+    assert!(
+        harness_middleware::estimate_text_tokens(&seed).unwrap() < 2000,
+        "native payload bytes are not text token costs"
+    );
+    let provider = ScriptedProvider::new([Step::text(
+        "Earlier images were omitted; no visual content inferred. Comparison request pending.",
+    )]);
+    let h = Harness::builder().build();
+    let mut handle = h
+        .spawn(
+            Agent::new(ScriptedProvider::new([]), Arc::new(PreserveImages))
+                .instructions("trusted")
+                .layer_context(Arc::new(
+                    Summarize::new(provider.clone(), 1)
+                        .trigger_estimated_tokens(0)
+                        .max_input_bytes(5000),
+                )),
+        )
+        .history(seed)
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    let requests = provider.requests();
+    let source = requests[0].messages.last().unwrap().text();
+    assert!(!source.contains("OLD_NATIVE_PAYLOAD"));
+    assert!(!source.contains("RECENT_NATIVE_PAYLOAD"));
+    assert_eq!(source.matches("Image payload omitted").count(), 3);
+    assert_eq!(source.matches("not visually interpreted").count(), 3);
+    assert!(source.contains("message[2].content[0].content[1].content[0]"));
+    assert!(source.contains("2026-10-02T12:00:00Z"));
+    assert!(source.contains(&format!("encoded_bytes={}", "OLD_NATIVE_PAYLOAD".len() * 10000)));
+    h.shutdown().await;
+}
