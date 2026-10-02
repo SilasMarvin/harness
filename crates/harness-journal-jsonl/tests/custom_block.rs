@@ -55,7 +55,7 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     let message = Message { role: Role::User, content: vec![Box::new(pin.clone())] };
     let agent =
         Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(Capture(Default::default())));
-    let handle = first.spawn(agent).history(vec![Arc::new(message)]).execute().await.unwrap();
+    let mut handle = first.spawn(agent).history(vec![Arc::new(message)]).execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
     first.shutdown().await;
@@ -70,4 +70,33 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     let history = seen.lock().unwrap().clone();
     let resumed = history[0].content[0].as_any().downcast_ref::<Pin>();
     assert_eq!(resumed, Some(&pin), "history: {history:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_harness_releases_the_journal_once_its_agents_stop() {
+    /// Runs until cancelled.
+    struct Idle;
+    #[async_trait::async_trait]
+    impl Policy for Idle {
+        async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+            session.cx().cancel_token().cancelled().await;
+            Err(harness_core::Error::Cancelled)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let harness =
+        Harness::builder().journal(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
+    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(Idle));
+    let _running = harness.spawn(agent).execute().await.unwrap();
+    drop(harness);
+    let reopened = async {
+        loop {
+            if let Ok(journal) = JsonlJournal::open(&path).await {
+                return journal;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), reopened).await.unwrap();
 }

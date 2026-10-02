@@ -10,9 +10,11 @@ use futures::stream::StreamExt;
 use harness_core::Content;
 use harness_core::Delta;
 use harness_core::ProviderError;
+use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::StopReason;
 use harness_core::Text;
+use harness_core::Thinking;
 use harness_core::ToolUse;
 use serde_json::Value;
 
@@ -25,6 +27,7 @@ where
     S: Stream<Item = Result<eventsource_stream::Event, ProviderError>>,
 {
     async_stream::stream! {
+        let mut thinking = String::new();
         let mut text = String::new();
         let mut refusal = String::new();
         let mut tool_calls: HashMap<usize, (Option<String>, String, String)> = HashMap::new();
@@ -54,7 +57,7 @@ where
                 }
             };
             if let Some(error) = chunk.error {
-                yield ProviderEvent::Error(ProviderError::stream(format!("in-stream error: {error}")));
+                yield ProviderEvent::Error(stream_error(&error));
                 return;
             }
             if let Some(u) = chunk.usage {
@@ -65,6 +68,10 @@ where
                     finish_reason = Some(r);
                 }
                 let delta = choice.delta;
+                if let Some(r) = delta.reasoning_content {
+                    thinking.push_str(&r);
+                    yield ProviderEvent::Delta(Delta::Thinking(r));
+                }
                 if let Some(content) = delta.content {
                     text.push_str(&content);
                     yield ProviderEvent::Delta(Delta::Text(content));
@@ -92,6 +99,9 @@ where
         }
 
         let mut content: Content = Vec::new();
+        if !thinking.is_empty() {
+            content.push(Box::new(Thinking { text: thinking, signature: None }));
+        }
         if !text.is_empty() {
             content.push(Box::new(Text { text }));
         }
@@ -124,6 +134,48 @@ where
             usage: usage_of(usage),
         };
     }
+}
+
+/// Classified by the error object's `code`, then its `type`. Compatible servers disagree on both
+/// vocabularies, and some send an HTTP status as the `code`.
+fn stream_error(error: &Value) -> ProviderError {
+    let field = |name| match error.get(name) {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let kind = [field("code"), field("type")]
+        .into_iter()
+        .flatten()
+        .find_map(|v| match v.as_str() {
+            "rate_limit_exceeded" | "rate_limit_error" | "429" => {
+                Some(ProviderErrorKind::RateLimited)
+            }
+            "overloaded" | "overloaded_error" | "server_is_overloaded" | "503" | "529" => {
+                Some(ProviderErrorKind::Overloaded)
+            }
+            "server_error" | "internal_error" | "api_error" | "500" => {
+                Some(ProviderErrorKind::Server)
+            }
+            "invalid_request_error" | "context_length_exceeded" | "400" | "404" | "422" => {
+                Some(ProviderErrorKind::InvalidRequest)
+            }
+            "invalid_api_key" | "authentication_error" | "permission_error" | "401" | "403" => {
+                Some(ProviderErrorKind::Auth)
+            }
+            _ => None,
+        })
+        .unwrap_or(ProviderErrorKind::Stream);
+    let mut detail = error.to_string();
+    if detail.len() > ProviderError::MAX_BODY_LEN {
+        let mut end = ProviderError::MAX_BODY_LEN;
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        detail.truncate(end);
+        detail.push('…');
+    }
+    ProviderError::new(kind, format!("in-stream error: {detail}"))
 }
 
 /// Empty arguments mean no arguments. Arguments that are not a JSON object are kept as the raw

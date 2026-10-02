@@ -26,15 +26,20 @@ use crate::event::AgentFinished;
 use crate::event::AgentSpawned;
 use crate::event::Event;
 use crate::event::MessageAppended;
+use crate::event::ModelAttempt;
+use crate::event::ModelAttemptFailed;
 use crate::event::TextDelta;
+use crate::event::ThinkingDelta;
 use crate::event_bus::EventBus;
 use crate::event_bus::Observer;
 use crate::event_bus::ObserverQueue;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::journal::NoopJournal;
+use crate::journal::Record;
 use crate::mailbox::Address;
 use crate::mailbox::Delivery;
+use crate::mailbox::Endpoint;
 use crate::mailbox::InboxShared;
 use crate::mailbox::Mailbox;
 use crate::mailbox::Signal;
@@ -49,6 +54,7 @@ use crate::middleware::ToolCall;
 use crate::middleware::ToolInvoke;
 use crate::middleware::compose;
 use crate::policy::Policy;
+use crate::provider::Delta;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::router::Router;
@@ -67,12 +73,16 @@ pub(crate) struct RuntimeShared {
     pub(crate) tool_terminal: Arc<dyn Terminal<ToolCall>>,
     pub(crate) extensions: Extensions,
     pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
-    pub(crate) broadcast: tokio::sync::broadcast::Sender<Arc<dyn Event>>,
+    /// The event bus holds the only strong sender, so subscribers see the channel close once the
+    /// bus stops.
+    pub(crate) broadcast: tokio::sync::broadcast::WeakSender<Arc<dyn Event>>,
     pub(crate) live_agents: Arc<AtomicUsize>,
     pub(crate) config: Arc<RuntimeConfig>,
     /// Every agent's scope descends from it. Shutdown cancels its token without marking it.
     pub(crate) root: CancelScope,
-    pub(crate) journal: Arc<dyn Journal>,
+    /// Replaced once shutdown has stopped every agent, so the runtime no longer holds the
+    /// journal.
+    journal: parking_lot::RwLock<Arc<dyn Journal>>,
     pub(crate) router: Arc<Router>,
     /// Every running agent's task, so shutdown can wait for them to finish.
     pub(crate) tasks: TaskTracker,
@@ -80,8 +90,18 @@ pub(crate) struct RuntimeShared {
 }
 
 impl RuntimeShared {
-    pub(crate) fn mailbox(&self) -> Result<Mailbox> {
+    pub(crate) fn mailbox(&self) -> Mailbox {
         Mailbox::reserve(self.router.clone())
+    }
+
+    pub(crate) fn journal(&self) -> Arc<dyn Journal> {
+        self.journal.read().clone()
+    }
+
+    /// Drop the runtime's reference to its journal, once no agent can write to it. Anything
+    /// that still tries fails with [`Error::ShutDown`].
+    fn release_journal(&self) {
+        *self.journal.write() = Arc::new(Released);
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -97,6 +117,22 @@ impl RuntimeShared {
     pub(crate) fn reserve_live(&self) -> (LiveReservation, usize) {
         let live = self.live_agents.fetch_add(1, Ordering::SeqCst) + 1;
         (LiveReservation { live_agents: self.live_agents.clone() }, live)
+    }
+}
+
+/// The journal of a runtime that has shut down: it refuses everything.
+struct Released;
+
+#[async_trait]
+impl Journal for Released {
+    async fn append(&self, _events: &[Arc<dyn Event>]) -> Result<()> {
+        Err(Error::ShutDown)
+    }
+    fn load(&self, _agent: AgentId) -> futures::stream::BoxStream<'static, Result<Record>> {
+        Box::pin(futures::stream::once(async { Err(Error::ShutDown) }))
+    }
+    fn agents(&self) -> futures::stream::BoxStream<'static, Result<AgentId>> {
+        Box::pin(futures::stream::once(async { Err(Error::ShutDown) }))
     }
 }
 
@@ -140,7 +176,7 @@ impl Writer {
             return Err(Error::Closed);
         }
         *finished = last;
-        let journal = rt.journal.clone();
+        let journal = rt.journal();
         let observers = rt.events.clone();
         // Runs to completion even if the caller is dropped, so an event that reaches the journal
         // always reaches observers too, and the lock is held until it has.
@@ -194,8 +230,14 @@ impl Harness {
     }
 
     /// Reserve an inbox under a fresh id for an agent about to be spawned. See [`Mailbox`].
-    pub fn mailbox(&self) -> Result<Mailbox> {
+    pub fn mailbox(&self) -> Mailbox {
         self.shared.mailbox()
+    }
+
+    /// Register an [`Endpoint`] under a fresh id, for code outside any agent to receive
+    /// deliveries, send, make requests, and reply.
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint::new(self.shared.router.clone())
     }
 
     /// The address of agent `id`.
@@ -209,14 +251,21 @@ impl Harness {
     }
 
     /// A receiver of every event emitted from now on. A receiver that falls
-    /// [`RuntimeConfig::broadcast_capacity`] events behind lags and skips the oldest.
+    /// [`RuntimeConfig::broadcast_capacity`] events behind lags and skips the oldest. Once
+    /// [`shutdown`](Self::shutdown) has delivered the last event, receivers report the channel
+    /// closed.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<dyn Event>> {
-        self.shared.broadcast.subscribe()
+        match self.shared.broadcast.upgrade() {
+            Some(sender) => sender.subscribe(),
+            None => tokio::sync::broadcast::channel(1).1,
+        }
     }
 
-    /// Cancel every agent and wait for each to finish, so its `AgentFinished` is journaled. Then
-    /// deliver every event already emitted to observers and wait for each observer to process
-    /// its queue. Spawning afterwards fails with [`Error::ShutDown`]. Idempotent.
+    /// Cancel every agent and wait for each to finish, so its `AgentFinished` is journaled, then
+    /// drop the runtime's reference to the journal, so it can be reopened once no other code holds
+    /// it. Then deliver every event already emitted to
+    /// observers and wait for each observer to process its queue. Spawning afterwards fails with
+    /// [`Error::ShutDown`]. Idempotent.
     ///
     /// Waits without a timeout for every agent's policy to return and for every observer to drain
     /// its queue, so a policy must stop on cancellation and an observer that never returns from
@@ -226,14 +275,35 @@ impl Harness {
     /// [`Cx::cancel_cause`] and finishes with [`Error::ShutDown`] where it would have finished
     /// with [`Error::Cancelled`].
     pub async fn shutdown(&self) {
-        self.shared.shutting_down.store(true, Ordering::SeqCst);
-        self.shared.root.token.cancel();
-        self.shared.tasks.close();
+        self.stop_agents();
         self.shared.tasks.wait().await;
+        self.shared.release_journal();
         self.bus_stop.cancel();
         let bus = self.bus.lock().take();
         if let Some(bus) = bus {
             let _ = bus.await;
+        }
+    }
+
+    fn stop_agents(&self) {
+        self.shared.shutting_down.store(true, Ordering::SeqCst);
+        self.shared.root.token.cancel();
+        self.shared.tasks.close();
+    }
+}
+
+/// Dropping a harness stops its agents as [`shutdown`](Harness::shutdown) does, without waiting
+/// for them: their `AgentFinished` events and the observers' last events may be lost. The runtime
+/// releases the journal once they have stopped. Call `shutdown` first.
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.stop_agents();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let shared = self.shared.clone();
+            runtime.spawn(async move {
+                shared.tasks.wait().await;
+                shared.release_journal();
+            });
         }
     }
 }
@@ -335,7 +405,8 @@ impl HarnessBuilder {
             .collect();
 
         let bus_stop = CancellationToken::new();
-        let bus = EventBus { observers, broadcast: broadcast.clone(), stop: bus_stop.clone() };
+        let weak_broadcast = broadcast.downgrade();
+        let bus = EventBus { observers, broadcast, stop: bus_stop.clone() };
         let bus = tokio::spawn(bus.run(events_rx));
 
         let shared = Arc::new(RuntimeShared {
@@ -347,11 +418,13 @@ impl HarnessBuilder {
             tool_terminal: Arc::new(ToolCallTerminal),
             extensions: self.extensions,
             events: events_tx,
-            broadcast,
+            broadcast: weak_broadcast,
             live_agents,
             config,
             root: CancelScope::new(),
-            journal: self.journal.unwrap_or_else(|| Arc::new(NoopJournal)),
+            journal: parking_lot::RwLock::new(
+                self.journal.unwrap_or_else(|| Arc::new(NoopJournal)),
+            ),
             router: Arc::new(Router::default()),
             tasks: TaskTracker::new(),
             shutting_down: AtomicBool::new(false),
@@ -367,10 +440,12 @@ impl Default for HarnessBuilder {
     }
 }
 
-/// What to spawn: a provider, a policy, tools, per-agent middleware, and model params.
+/// What to spawn: a provider, a policy, instructions, tools, per-agent middleware, and model
+/// params.
 #[derive(Clone)]
 pub struct Agent {
     pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) instructions: Option<String>,
     pub(crate) tools: Vec<Arc<dyn crate::tool::Tool>>,
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
@@ -384,6 +459,7 @@ impl Agent {
     pub fn new(provider: Arc<dyn Provider>, policy: Arc<dyn Policy>) -> Self {
         Self {
             provider,
+            instructions: None,
             tools: Vec::new(),
             spawn_mw: Vec::new(),
             model_mw: Vec::new(),
@@ -391,6 +467,14 @@ impl Agent {
             policy,
             params: ModelParams::default(),
         }
+    }
+
+    /// Give the agent a system prompt. A spawn puts it at the head of the agent's history, as a
+    /// [`Message::system`] journaled with the rest of the seed. A resumed agent keeps the
+    /// instructions journaled when it was first spawned; these are not applied again.
+    pub fn instructions(mut self, text: impl Into<String>) -> Self {
+        self.instructions = Some(text.into());
+        self
     }
 
     /// Give the agent `tool`.
@@ -429,20 +513,20 @@ impl Agent {
     }
 }
 
-/// A spawned agent.
-///
-/// Dropping the handle, or calling [`close`](Self::close), closes the agent's inbox: the agent
-/// still receives the signals already queued, then [`Session::next_signal`] fails with
-/// [`Error::Closed`], so a policy that waits on its inbox exits. Further sends fail with
-/// [`Error::Closed`]; replies to the agent's in-flight [`Cx::request`]s still arrive. Use
-/// [`detach`](Self::detach) to let the agent keep running and receiving signals without a handle.
+/// A spawned agent. Dropping the handle leaves the agent running and reachable at its address;
+/// stop it with [`close`](Self::close), [`cancel`](Self::cancel), or an interrupt.
 pub struct AgentHandle {
     id: AgentId,
     scope: CancelScope,
     address: Address,
-    inbox: Option<InboxCloser>,
+    inbox: Arc<InboxShared>,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
-    join: JoinHandle<Result<Arc<Message>>>,
+    join: Join,
+}
+
+enum Join {
+    Running(JoinHandle<Result<Arc<Message>>>),
+    Done(Result<Arc<Message>>),
 }
 
 impl AgentHandle {
@@ -466,39 +550,34 @@ impl AgentHandle {
         Arc::new(self.snapshot_rx.borrow().clone())
     }
 
-    /// Close the agent's inbox, as dropping the handle does.
+    /// Close the agent's inbox: the agent still receives the signals already queued, then
+    /// [`Session::next_signal`] fails with [`Error::Closed`], so a policy that waits on its inbox
+    /// exits. Further sends fail with [`Error::UnknownAgent`]; replies to the agent's in-flight
+    /// [`Cx::request`]s still arrive.
     pub fn close(&self) {
-        if let Some(inbox) = &self.inbox {
-            inbox.0.close();
-        }
+        self.inbox.close();
     }
 
-    /// Wait for the agent to finish and return its policy's result.
+    /// Wait for the agent to finish and return its policy's result. Once it has, every later
+    /// call returns the same result at once.
+    ///
+    /// Cancel-safe: if this future is dropped, as when a timeout around it expires, the handle
+    /// still works, so the caller can [`cancel`](Self::cancel) the agent or join again.
     ///
     /// Joining leaves the inbox open, so agents can keep messaging each other while they are
     /// joined. An agent whose policy runs until its inbox closes, such as one serving deliveries,
     /// finishes only after [`close`](Self::close), an interrupt, or cancellation.
-    pub async fn join(mut self) -> Result<Arc<Message>> {
-        (&mut self.join).await.map_err(|e| Error::Join(e.to_string()))?
-    }
-
-    /// Release the handle without closing the agent's inbox. The agent runs until its policy
-    /// returns; reach it through its address.
-    pub fn detach(mut self) {
-        self.inbox = None;
-    }
-}
-
-impl Drop for AgentHandle {
-    fn drop(&mut self) {
-        if let Some(inbox) = self.inbox.take() {
-            inbox.0.close();
+    pub async fn join(&mut self) -> Result<Arc<Message>> {
+        if let Join::Running(task) = &mut self.join {
+            let result = task.await.unwrap_or_else(|e| Err(Error::Join(e.to_string())));
+            self.join = Join::Done(result);
+        }
+        match &self.join {
+            Join::Done(result) => result.clone(),
+            Join::Running(_) => unreachable!("a finished join is stored"),
         }
     }
 }
-
-/// Close-only access to an agent's inbox.
-struct InboxCloser(Arc<InboxShared>);
 
 /// Takes a running agent out of the router when dropped: removes its route, then closes its
 /// inbox, so a send after the agent finishes consistently fails with [`Error::UnknownAgent`].
@@ -520,7 +599,8 @@ struct SpawnTerminal;
 #[async_trait]
 impl Terminal<Spawn> for SpawnTerminal {
     async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
-        let Agent { provider, tools, spawn_mw: _, model_mw, tool_mw, policy, params } = req.agent;
+        let Agent { provider, instructions, tools, spawn_mw: _, model_mw, tool_mw, policy, params } =
+            req.agent;
 
         let shared = req.runtime;
         if shared.tasks.is_closed() {
@@ -531,7 +611,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         let scope = req.parent_scope.child();
         let mailbox = match req.inbox {
             Some(mailbox) => mailbox,
-            None => shared.mailbox()?,
+            None => shared.mailbox(),
         };
         let address = mailbox.address();
         let (child_id, inbox, router) = mailbox.into_parts();
@@ -541,7 +621,12 @@ impl Terminal<Spawn> for SpawnTerminal {
 
         let is_resumed = req.resumed.is_some();
         let resumed = req.resumed.unwrap_or_default();
-        let turn = resumed.iter().filter(|m| m.role == Role::Assistant).count() as u32;
+        let instructions =
+            instructions.filter(|_| !is_resumed).map(|i| Arc::new(Message::system(i)));
+        let appended: Vec<Arc<Message>> =
+            req.repair.into_iter().chain(instructions).chain(req.seed).collect();
+        let turn =
+            resumed.iter().chain(&appended).filter(|m| m.role == Role::Assistant).count() as u32;
         let writer = Writer::new();
         let child_cx = Cx::for_agent(
             child_id,
@@ -552,21 +637,24 @@ impl Terminal<Spawn> for SpawnTerminal {
             inbox.shared().clone(),
             writer.clone(),
         );
-        let closer = InboxCloser(inbox.shared().clone());
+        let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();
 
         let spawned: Arc<dyn Event> = Arc::new(AgentSpawned {
             agent: child_id,
             lineage: req.lineage,
-            policy: std::any::type_name_of_val(&*policy).to_string(),
+            policy: policy.name().into_owned(),
             resumed: is_resumed,
+            tool_use: req.tool_use,
         });
-        let appended: Vec<Arc<Message>> = req.repair.into_iter().chain(req.seed).collect();
         let appended_events = appended.iter().map(|m| {
-            Arc::new(MessageAppended { agent: child_id, message: m.clone() }) as Arc<dyn Event>
+            let message = m.clone();
+            Arc::new(MessageAppended { agent: child_id, message, usage: None, stop: None })
+                as Arc<dyn Event>
         });
         writer.record(&shared, std::iter::once(spawned).chain(appended_events).collect()).await?;
 
+        let appended_none = appended.is_empty();
         let mut history = resumed;
         history.extend(appended);
         let _ = snap_tx.send(HistorySnapshot { messages: history.clone(), turn });
@@ -582,6 +670,8 @@ impl Terminal<Spawn> for SpawnTerminal {
             inbox,
             snapshot_tx: snap_tx,
             config: shared.config.clone(),
+            last_stop: if appended_none { req.last_stop } else { None },
+            appending: false,
         };
 
         let join = shared.tasks.spawn({
@@ -593,8 +683,10 @@ impl Terminal<Spawn> for SpawnTerminal {
                     .unwrap_or_else(|panic| {
                         Err(Error::Join(format!("policy panicked: {}", panic_message(&panic))))
                     });
-                drop(running);
+                running.inbox.close();
                 let cause = agent_cx.cancel_cause();
+                // Sub-agents never outlive their parent.
+                agent_cx.inner.children.cancel();
                 let result = match result {
                     Err(Error::Cancelled) if cause == Some(CancelCause::ShutDown) => {
                         Err(Error::ShutDown)
@@ -602,6 +694,9 @@ impl Terminal<Spawn> for SpawnTerminal {
                     other => other,
                 };
                 let result = finish(&shared, &writer, child_id, cause, result).await;
+                // Only now may the id be resumed: its `AgentFinished` precedes a resume's
+                // `AgentSpawned`.
+                drop(running);
                 drop(live);
                 result
             }
@@ -611,9 +706,9 @@ impl Terminal<Spawn> for SpawnTerminal {
             id: child_id,
             scope,
             address,
-            inbox: Some(closer),
+            inbox: closer,
             snapshot_rx: snap_rx,
-            join,
+            join: Join::Running(join),
         })
     }
 }
@@ -645,14 +740,28 @@ struct ModelCallTerminal;
 impl Terminal<ModelCall> for ModelCallTerminal {
     async fn run(&self, req: ModelCallReq) -> Result<Outcome> {
         let ModelCallReq { request, provider, cx } = req;
+        let agent = cx.agent_id();
+        let (call, attempt) = cx.next_attempt();
+        let model = request.params.model.clone();
+        cx.telemetry(ModelAttempt { agent, call, attempt, model });
         let events = cx.inner.events.clone();
-        let agent_id = cx.agent_id();
-        let on_text = move |t: String| {
-            let _ = events.send(Arc::new(TextDelta { agent: agent_id, text: t }) as Arc<dyn Event>);
+        let on_delta = move |delta: Delta| {
+            let event: Arc<dyn Event> = match delta {
+                Delta::Text(text) => Arc::new(TextDelta { agent, call, text }),
+                Delta::Thinking(text) => Arc::new(ThinkingDelta { agent, call, text }),
+            };
+            let _ = events.send(event);
         };
 
-        let (content, stop, usage) =
-            run_provider_stream(provider, request, cx.cancel_token(), on_text).await?;
+        let streamed = run_provider_stream(provider, request, cx.cancel_token(), on_delta).await;
+        let (content, stop, usage) = match streamed {
+            Err(e) if !matches!(e, Error::Cancelled) => {
+                let error = e.to_string();
+                cx.telemetry(ModelAttemptFailed { agent, call, attempt, error });
+                return Err(e);
+            }
+            other => other?,
+        };
         let message = Arc::new(Message { role: Role::Assistant, content });
         Ok(Outcome { message, stop, usage })
     }

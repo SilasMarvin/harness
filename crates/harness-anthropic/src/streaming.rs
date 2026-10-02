@@ -67,8 +67,14 @@ where
                     blocks[index] = Some(block);
                 }
                 StreamEvent::ContentBlockDelta { index, delta } => {
-                    if let ContentDelta::TextDelta { text } = &delta {
-                        yield ProviderEvent::Delta(Delta::Text(text.clone()));
+                    match &delta {
+                        ContentDelta::TextDelta { text } => {
+                            yield ProviderEvent::Delta(Delta::Text(text.clone()));
+                        }
+                        ContentDelta::ThinkingDelta { thinking } => {
+                            yield ProviderEvent::Delta(Delta::Thinking(thinking.clone()));
+                        }
+                        _ => {}
                     }
                     let Some(Some(slot)) = blocks.get_mut(index) else {
                         yield ProviderEvent::Error(ProviderError::stream(format!(

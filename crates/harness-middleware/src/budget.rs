@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use async_trait::async_trait;
 use harness_core::AgentHandle;
 use harness_core::Error;
+use harness_core::Limit;
 use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
@@ -24,13 +25,13 @@ use harness_core::SpawnReq;
 ///   limit the whole runtime regardless of which agents share the budget.
 /// - Tokens are one counter for every model call through this budget. A call is admitted while the
 ///   tokens spent are below the limit. Its usage (every input token, cached or not, plus output) is
-///   committed when it returns, because the provider has billed it; if that pushes the total over
-///   the limit, the call fails and every later call is rejected before it runs. Calls already in
-///   flight when the limit is reached still complete and are counted, so the total can overshoot by
-///   what they spend.
+///   committed when it returns, because the provider has billed it, and the call returns its reply
+///   even if that pushes the total over the limit; every later call is then rejected before it
+///   runs. Calls already in flight when the limit is reached also complete and are counted, so the
+///   total can overshoot by what they spend.
 ///
 /// Each limit is unset (unlimited) until configured. Exceeding one fails with
-/// [`Error::BudgetExceeded`] naming it: `"depth"`, `"live"`, or `"tokens"`.
+/// [`Error::BudgetExceeded`] naming it: [`Limit::Depth`], [`Limit::Live`], or [`Limit::Tokens`].
 #[derive(Debug, Default)]
 pub struct Budget {
     max_depth: Option<usize>,
@@ -45,7 +46,8 @@ impl Budget {
         Self::default()
     }
 
-    /// Reject spawning an agent deeper than `max`. A root agent has depth 1.
+    /// Reject spawning an agent deeper than `max`. A root agent has depth 1, so `max_depth(1)`
+    /// allows no sub-agents and `max_depth(2)` allows a root and its direct sub-agents.
     pub fn max_depth(mut self, max: usize) -> Self {
         self.max_depth = Some(max);
         self
@@ -63,7 +65,8 @@ impl Budget {
         self
     }
 
-    /// Tokens spent so far by every model call through this budget.
+    /// Tokens spent so far by every model call through this budget, counted whether or not
+    /// [`max_tokens`](Self::max_tokens) is set.
     pub fn tokens_spent(&self) -> u64 {
         self.tokens.load(Ordering::Acquire)
     }
@@ -72,11 +75,16 @@ impl Budget {
 #[async_trait]
 impl Middleware<Spawn> for Budget {
     async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
-        if self.max_depth.is_some_and(|max| req.depth() > max) {
-            return Err(Error::BudgetExceeded("depth".into()));
+        let exceeded = |limit, max: usize, spent: usize| Error::BudgetExceeded {
+            limit,
+            max: max as u64,
+            spent: spent as u64,
+        };
+        if let Some(max) = self.max_depth.filter(|&max| req.depth() > max) {
+            return Err(exceeded(Limit::Depth, max, req.depth()));
         }
-        if self.max_live.is_some_and(|max| req.live_agents() > max) {
-            return Err(Error::BudgetExceeded("live".into()));
+        if let Some(max) = self.max_live.filter(|&max| req.live_agents() > max) {
+            return Err(exceeded(Limit::Live, max, req.live_agents()));
         }
         next.run(req).await
     }
@@ -85,33 +93,31 @@ impl Middleware<Spawn> for Budget {
 #[async_trait]
 impl Middleware<ModelCall> for Budget {
     async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
-        let Some(max) = self.max_tokens else {
-            return next.run(req).await;
-        };
-        if self.tokens_spent() >= max {
-            return Err(Error::BudgetExceeded("tokens".into()));
+        let spent = self.tokens_spent();
+        if let Some(max) = self.max_tokens.filter(|&max| spent >= max) {
+            return Err(Error::BudgetExceeded { limit: Limit::Tokens, max, spent });
         }
         let out = next.run(req).await?;
-        let spent = out.usage.total_input() + out.usage.output_tokens;
-        let total = self.tokens.fetch_add(spent, Ordering::AcqRel) + spent;
-        if total > max {
-            return Err(Error::BudgetExceeded("tokens".into()));
-        }
+        self.tokens.fetch_add(out.usage.total_input() + out.usage.output_tokens, Ordering::AcqRel);
         Ok(out)
     }
 }
 
-/// Caps each agent at `max` model calls. The count is the calling agent's own turn counter
-/// ([`Cx::turn`](harness_core::Cx::turn)), so one instance can be shared: every agent gets its own
-/// `max`. The call that would be number `max + 1` fails with [`Error::BudgetExceeded`]`("turns")`
-/// before it runs.
+/// Caps each agent at `max` completed turns over its whole life, resumes included. The count is
+/// the calling agent's own turn counter ([`Cx::turn`](harness_core::Cx::turn)), so one instance can
+/// be shared: every agent gets its own `max`. A call attempting turn `max + 1` fails with
+/// [`Error::BudgetExceeded`] ([`Limit::Turns`]) before it runs. Failed calls complete no turn, so
+/// they do not count. Assistant messages an agent is spawned with, in its seed, count as completed
+/// turns.
 #[derive(Debug)]
 pub struct TurnLimit {
     max: u32,
 }
 
 impl TurnLimit {
-    /// Allow each agent at most `max` model calls.
+    /// Allow each agent at most `max` completed turns.
+    /// [`Session::sample`](harness_core::Session::sample) calls complete no turn, so they are
+    /// not capped; bound them with [`Budget::max_tokens`].
     pub fn new(max: u32) -> Self {
         Self { max }
     }
@@ -120,8 +126,10 @@ impl TurnLimit {
 #[async_trait]
 impl Middleware<ModelCall> for TurnLimit {
     async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
-        if req.cx.turn() > self.max {
-            return Err(Error::BudgetExceeded("turns".into()));
+        let spent = req.cx.turn();
+        if spent >= self.max {
+            let (max, spent) = (u64::from(self.max), u64::from(spent));
+            return Err(Error::BudgetExceeded { limit: Limit::Turns, max, spent });
         }
         next.run(req).await
     }

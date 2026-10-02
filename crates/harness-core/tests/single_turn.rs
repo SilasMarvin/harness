@@ -17,7 +17,7 @@ async fn single_turn_no_tools() {
 
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop));
-    let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
 
     let texts: Vec<String> = msg
@@ -37,15 +37,19 @@ async fn chat_emits_expected_event_sequence() {
     let rx = harness.subscribe();
 
     let agent = Agent::new(provider, Arc::new(ToolLoop));
-    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
     let kinds: Vec<&str> = events.iter().map(|e| common::event_kind(&**e)).collect();
     let _ = handle.join().await.unwrap();
 
-    for needed in
-        ["agent_spawned", "turn_started", "message_appended", "turn_completed", "agent_finished"]
-    {
+    for needed in [
+        "agent_spawned",
+        "model_call_started",
+        "message_appended",
+        "model_call_completed",
+        "agent_finished",
+    ] {
         assert!(kinds.contains(&needed), "missing {needed} in {kinds:?}");
     }
 }

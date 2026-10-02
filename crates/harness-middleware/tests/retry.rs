@@ -1,0 +1,60 @@
+//! `Retry`: which failures are retried, and how attempts are reported.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use harness_core::Agent;
+use harness_core::Harness;
+use harness_core::ModelAttempt;
+use harness_core::ProviderError;
+use harness_core::ProviderErrorKind;
+use harness_middleware::Retry;
+use harness_policies::Chat;
+use harness_testing::ScriptedProvider;
+use harness_testing::Step;
+use harness_testing::drain_bus;
+
+fn retry() -> Arc<Retry> {
+    Arc::new(
+        Retry::new().max_attempts(3).backoff(Duration::from_millis(1), Duration::from_millis(1)),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transient_failure_is_retried_and_each_attempt_reported() {
+    let overloaded = ProviderError::new(ProviderErrorKind::Overloaded, "busy");
+    let provider = ScriptedProvider::new(vec![Step::provider_error(overloaded), Step::text("ok")]);
+    let harness = Harness::builder().build();
+    let rx = harness.subscribe();
+    let agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_model(retry());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "ok");
+    assert_eq!(provider.calls(), 2);
+
+    let events = drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let attempts: Vec<(u64, u32)> = events
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<ModelAttempt>())
+        .map(|a| (a.call, a.attempt))
+        .collect();
+    assert_eq!(attempts, [(1, 1), (1, 2)]);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permanent_failure_is_not_retried_and_attempts_are_bounded() {
+    let harness = Harness::builder().build();
+    let provider = ScriptedProvider::new(vec![Step::error("bad request")]);
+    let agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_model(retry());
+    let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
+    assert!(result.is_err());
+    assert_eq!(provider.calls(), 1);
+
+    let busy = || Step::provider_error(ProviderError::new(ProviderErrorKind::RateLimited, "slow"));
+    let provider = ScriptedProvider::new(vec![busy(), busy(), busy(), Step::text("never")]);
+    let agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_model(retry());
+    let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
+    assert!(matches!(result, Err(harness_core::Error::Provider(_))), "got: {result:?}");
+    assert_eq!(provider.calls(), 3);
+    harness.shutdown().await;
+}

@@ -26,6 +26,7 @@ use harness_core::ProviderEvent;
 use harness_core::Request;
 use harness_core::Role;
 use harness_core::Text;
+use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
@@ -57,7 +58,11 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// [`OpenAIBuilder::from_env`].
 ///
 /// Tool results with `is_error` set are sent prefixed `"Error: "`, since the API has no error
-/// flag. Every [`ModelParams`](harness_core::ModelParams) field is sent (`max_tokens` as
+/// flag. Reasoning streamed as `reasoning_content`, which compatible servers send, becomes a
+/// [`Thinking`] block and is sent back the same way; signed or redacted thinking is unsupported.
+/// For a server that rejects `reasoning_content` in its input, drop `Thinking` blocks from
+/// requests with `harness_middleware::LowerBlocks`.
+/// Every [`ModelParams`](harness_core::ModelParams) field is sent (`max_tokens` as
 /// `max_completion_tokens`), each `extra` entry as a top-level request field. An `extra` key naming
 /// a field the provider already sets fails the call as unsupported.
 #[derive(Clone)]
@@ -229,10 +234,19 @@ fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
         Role::User => Ok(vec![wire::Message::User { content: content_parts(m, "user")? }]),
         Role::Assistant => {
             let mut parts: Vec<ContentPart> = Vec::new();
+            let mut reasoning_content: Option<String> = None;
             let mut tool_calls: Vec<ToolCall> = Vec::new();
             for b in &m.content {
                 if let Some(part) = content_part(b.as_ref()) {
                     parts.push(part);
+                } else if let Some(th) = b.as_any().downcast_ref::<Thinking>() {
+                    // The wire has nowhere to carry a signature.
+                    if th.signature.is_some() {
+                        return Err(ProviderError::unsupported(
+                            "OpenAI Chat Completions cannot represent a signed `thinking` block",
+                        ));
+                    }
+                    reasoning_content.get_or_insert_default().push_str(&th.text);
                 } else if let Some(tu) = b.as_any().downcast_ref::<ToolUse>() {
                     tool_calls.push(ToolCall {
                         id: tu.id.clone(),
@@ -251,7 +265,7 @@ fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
             } else {
                 AssistantContent::Parts(parts)
             };
-            Ok(vec![wire::Message::Assistant { content, tool_calls }])
+            Ok(vec![wire::Message::Assistant { content, reasoning_content, tool_calls }])
         }
     }
 }

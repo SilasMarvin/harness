@@ -25,6 +25,7 @@ use harness_core::Journal;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
+use harness_core::ModelCallStarted;
 use harness_core::Observer;
 use harness_core::Policy;
 use harness_core::Record;
@@ -32,7 +33,6 @@ use harness_core::Result;
 use harness_core::Session;
 use harness_core::Text;
 use harness_core::Tool;
-use harness_core::TurnStarted;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -133,7 +133,7 @@ async fn recorded_events_are_journaled_in_the_agents_order() {
         Step::tool_call("c1", "checkpoint", json!({"tag": "a", "count": 2})),
         Step::text("done"),
     ];
-    let handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
 
@@ -163,7 +163,7 @@ async fn concurrent_records_reach_the_journal_and_observers_in_one_order() {
     });
     let steps = vec![Step::tool_calls(calls), Step::text("done")];
     let rx = harness.subscribe();
-    let handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
     let subscribed = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(5)).await;
@@ -188,14 +188,21 @@ async fn record_refuses_events_that_are_not_the_agents_own_custom_durable_events
     let agent = cx.agent_id();
 
     let refused = [
-        cx.record(TurnStarted { agent, turn: 1 }).await,
+        cx.record(ModelCallStarted { agent, call: 1, turn: Some(1) }).await,
         cx.record(Checkpoint { agent: AgentId::new(), label: "foreign".into() }).await,
-        cx.record(MessageAppended { agent, message: Arc::new(Message::user("x")) }).await,
+        cx.record(MessageAppended {
+            agent,
+            message: Arc::new(Message::user("x")),
+            usage: None,
+            stop: None,
+        })
+        .await,
         cx.record(AgentSpawned {
             agent,
             lineage: Lineage::root(),
             policy: "p".into(),
             resumed: false,
+            tool_use: None,
         })
         .await,
         cx.record(AgentFinished { agent, message: None, error: None, cancel_cause: None }).await,
@@ -241,7 +248,7 @@ async fn resume_ignores_custom_and_unknown_durable_events() {
     let journal = MemoryJournal::new();
     let harness = Harness::builder().journal(journal.clone()).build();
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({"tag": "a"})), Step::text("one")];
-    let handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
     let unknown: Record = serde_json::from_value(json!({
@@ -283,6 +290,10 @@ impl Journal for StoresThenStalls {
     fn load(&self, agent: AgentId) -> futures::stream::BoxStream<'static, Result<Record>> {
         self.inner.load(agent)
     }
+
+    fn agents(&self) -> futures::stream::BoxStream<'static, Result<AgentId>> {
+        self.inner.agents()
+    }
 }
 
 /// Arms its journal, then records one checkpoint.
@@ -319,7 +330,7 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_observers() {
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({})), Step::text("done")];
     let agent = Agent::new(ScriptedProvider::new(steps), Arc::new(ToolLoop))
         .tool(Arc::new(ArmThenRecord(journal.clone())));
-    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
     journal.stored.notified().await;
     handle.cancel();
@@ -333,4 +344,13 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_observers() {
     let journaled = journaled(&journal.inner, id);
     assert!(journaled.contains(&"checkpoint:a".to_string()), "{journaled:?}");
     assert_eq!(observer.of(id), journaled, "observers see every journaled event");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_after_shutdown_fails_rather_than_journaling_nowhere() {
+    let harness = Harness::builder().journal(MemoryJournal::new()).build();
+    let cx = Cx::for_test(&harness);
+    harness.shutdown().await;
+    let result = cx.record(Checkpoint { agent: cx.agent_id(), label: "late".into() }).await;
+    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains("shut down")), "{result:?}");
 }

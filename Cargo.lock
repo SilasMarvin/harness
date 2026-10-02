@@ -620,6 +620,7 @@ dependencies = [
  "async-trait",
  "harness-core",
  "harness-testing",
+ "serde",
  "serde_json",
  "tokio",
 ]

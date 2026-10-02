@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
 
+use crate::cancel::CancelCause;
 use crate::config::RuntimeConfig;
 use crate::content::Content;
 use crate::content::Message;
@@ -15,14 +16,16 @@ use crate::content::Role;
 use crate::content::Text;
 use crate::content::ToolResult;
 use crate::content::ToolUse;
+use crate::content::clone_content;
 use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::MessageAppended;
+use crate::event::ModelCallCompleted;
+use crate::event::ModelCallFailed;
+use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallRequested;
-use crate::event::TurnCompleted;
-use crate::event::TurnStarted;
 use crate::mailbox::Inbox;
 use crate::mailbox::Signal;
 use crate::middleware::ModelCall;
@@ -38,6 +41,7 @@ use crate::provider::ProviderError;
 use crate::provider::ProviderEvent;
 use crate::provider::Request;
 use crate::provider::StopReason;
+use crate::provider::Usage;
 use crate::tool::ToolSet;
 
 /// An agent's running state, owned by its [`Policy`](crate::Policy): its history, model and tool
@@ -45,6 +49,12 @@ use crate::tool::ToolSet;
 ///
 /// The history is always valid provider input: [`call`](Self::call) refuses to run while tool
 /// uses are unanswered, and [`push`](Self::push) refuses anything but a tool message then.
+///
+/// The methods that append (`push`, `call`, `commit`, `step`, `dispatch`) are not cancel-safe
+/// while they journal: a write that has started completes even if the future is dropped, as under
+/// a timeout, but the history is not updated. Every later append then fails with
+/// [`Error::Journal`], rather than let the history and the journal diverge; resume the agent to
+/// continue from its journal.
 pub struct Session {
     pub(crate) cx: Cx,
     pub(crate) provider: Arc<dyn Provider>,
@@ -56,6 +66,11 @@ pub struct Session {
     pub(crate) inbox: Inbox,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
     pub(crate) config: Arc<RuntimeConfig>,
+    /// Why the model stopped producing the last message, if it is a reply.
+    pub(crate) last_stop: Option<StopReason>,
+    /// An append is being journaled. Still set when a session method is called, it means an
+    /// earlier call was dropped mid-append, so the journal may hold a message the history lacks.
+    pub(crate) appending: bool,
 }
 
 /// A copy of an agent's history, published by its session after every append.
@@ -63,7 +78,7 @@ pub struct Session {
 pub struct HistorySnapshot {
     /// The history.
     pub messages: Vec<Arc<Message>>,
-    /// The agent's turn counter.
+    /// The agent's turn counter, [`Cx::turn`].
     pub turn: u32,
 }
 
@@ -88,19 +103,40 @@ impl Session {
     ///
     /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses and
     /// `message` is not a [`Role::Tool`] message.
-    pub async fn push(&mut self, message: Message) -> Result<()> {
+    pub async fn push(&mut self, message: impl Into<Arc<Message>>) -> Result<()> {
+        let message = message.into();
         if message.role != Role::Tool {
             self.check_answered()?;
         }
-        self.append(Arc::new(message)).await?;
+        self.append(message, None).await?;
         self.publish_snapshot();
         Ok(())
     }
 
-    async fn append(&mut self, message: Arc<Message>) -> Result<()> {
-        let event =
-            Arc::new(MessageAppended { agent: self.cx.agent_id(), message: message.clone() });
-        self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await?;
+    /// Journal and append `message`. An assistant message advances the turn counter, so the
+    /// counter always equals the number of assistant messages in the history.
+    async fn append(
+        &mut self,
+        message: Arc<Message>,
+        reply: Option<(Usage, StopReason)>,
+    ) -> Result<()> {
+        self.check_consistent()?;
+        let agent = self.cx.agent_id();
+        let (usage, stop) = reply.unzip();
+        let event = Arc::new(MessageAppended {
+            agent,
+            message: message.clone(),
+            usage,
+            stop: stop.clone(),
+        });
+        self.appending = true;
+        let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await;
+        self.appending = false;
+        recorded?;
+        self.last_stop = stop;
+        if message.role == Role::Assistant {
+            self.cx.inner.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.history.push(message);
         Ok(())
     }
@@ -136,6 +172,27 @@ impl Session {
         pending
     }
 
+    /// Why the model stopped producing the last message in the history, when that message is a
+    /// reply that [`call`](Self::call) or [`commit`](Self::commit) appended, in this run or, for a
+    /// resumed agent, before it. `None` when the last message is anything else, including an
+    /// assistant message added with [`push`](Self::push). A policy resuming an agent reads it to
+    /// tell a finished answer from one cut short.
+    pub fn last_stop(&self) -> Option<&StopReason> {
+        self.last_stop.as_ref()
+    }
+
+    /// Fails with [`Error::Journal`] if an earlier append was dropped before it finished.
+    fn check_consistent(&self) -> Result<()> {
+        if self.appending {
+            return Err(Error::Journal(
+                "an earlier append was dropped before it finished, so the journal may hold a \
+                 message the history lacks; resume the agent from its journal"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_answered(&self) -> Result<()> {
         let pending = self.unanswered_tool_uses();
         if pending.is_empty() {
@@ -154,30 +211,94 @@ impl Session {
     }
 
     /// One model call through the model chain. The reply is appended to the history, journaled
-    /// first, before this returns. A call that fails or is cancelled appends nothing.
+    /// with the call's usage first, before this returns, and that append advances the turn
+    /// counter. A call that fails or is cancelled appends nothing and counts no turn.
     ///
     /// Fails with [`Error::UnansweredToolUses`] before calling the model if the history ends with
     /// tool uses that [`dispatch`](Self::dispatch) has not answered.
     pub async fn call(&mut self, request: Request) -> Result<Outcome> {
+        self.check_consistent()?;
         self.check_answered()?;
-        let turn = self.cx.inner.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let agent = self.cx.agent_id();
-        self.cx.telemetry(TurnStarted { agent, turn });
+        let turn = Some(self.cx.turn() + 1);
+        let (cx, call) = self.cx.for_call();
+        self.started(call, turn);
+        let result = match self.run_model_chain(request, cx).await {
+            Ok(outcome) => self.append_reply(&outcome).await.map(|()| outcome),
+            Err(e) => Err(e),
+        };
+        self.ended(call, turn, &result);
+        result
+    }
 
-        let req = ModelCallReq { request, provider: self.provider.clone(), cx: self.cx.clone() };
-        let outcome = self.model_chain.clone().run(req).await?;
+    /// Append the reply of a [`sample`](Self::sample) as [`call`](Self::call) appends its own:
+    /// journaled with the sample's usage and stop reason, completing a turn, and announcing its
+    /// tool uses. The sample's [`ModelCallCompleted`] already reported the call.
+    ///
+    /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses.
+    pub async fn commit(&mut self, outcome: &Outcome) -> Result<()> {
+        self.check_answered()?;
+        self.append_reply(outcome).await
+    }
 
-        self.append(outcome.message.clone()).await?;
+    async fn append_reply(&mut self, outcome: &Outcome) -> Result<()> {
+        let reply = (outcome.usage, outcome.stop.clone());
+        self.append(outcome.message.clone(), Some(reply)).await?;
         for tu in outcome.tool_uses() {
             self.cx.telemetry(ToolCallRequested {
-                agent,
-                id: tu.id.clone(),
+                agent: self.cx.agent_id(),
+                tool_use: tu.id.clone(),
                 name: tu.name.clone(),
+                input: tu.input.clone(),
             });
         }
         self.publish_snapshot();
-        self.cx.telemetry(TurnCompleted { agent, turn, stop: outcome.stop.clone() });
-        Ok(outcome)
+        Ok(())
+    }
+
+    /// One model call through the model chain, as [`call`](Self::call) makes, whose reply is
+    /// returned but not appended: the history, the journal, and the turn counter are unchanged.
+    /// Middleware runs as for any call, so limits still apply and usage is still counted, and
+    /// [`ModelCallCompleted`] reports it. For drawing several candidate replies, concurrently if
+    /// wanted, or validating a reply before keeping it; append a kept reply with
+    /// [`commit`](Self::commit).
+    ///
+    /// Unlike `call`, it does not require every tool use in `request` to be answered: the
+    /// request need not be the history.
+    pub async fn sample(&self, request: Request) -> Result<Outcome> {
+        let (cx, call) = self.cx.for_call();
+        self.started(call, None);
+        let result = self.run_model_chain(request, cx).await;
+        self.ended(call, None, &result);
+        result
+    }
+
+    fn started(&self, call: u64, turn: Option<u32>) {
+        self.cx.telemetry(ModelCallStarted { agent: self.cx.agent_id(), call, turn });
+    }
+
+    fn ended(&self, call: u64, turn: Option<u32>, result: &Result<Outcome>) {
+        let agent = self.cx.agent_id();
+        match result {
+            Ok(outcome) => {
+                let (stop, usage) = (outcome.stop.clone(), outcome.usage);
+                self.cx.telemetry(ModelCallCompleted { agent, call, turn, stop, usage });
+            }
+            Err(e) => {
+                self.cx.telemetry(ModelCallFailed { agent, call, turn, error: e.to_string() })
+            }
+        }
+    }
+
+    /// Runs the model chain with `cx`, failing with [`Error::Cancelled`] as soon as the agent is
+    /// cancelled, whatever the middleware is waiting on.
+    async fn run_model_chain(&self, request: Request, cx: Cx) -> Result<Outcome> {
+        let cancel = self.cx.cancel_token();
+        let req = ModelCallReq { request, provider: self.provider.clone(), cx };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            outcome = self.model_chain.clone().run(req) => outcome,
+        }
     }
 
     /// Answer the [unanswered tool uses](Self::unanswered_tool_uses): run them concurrently
@@ -186,8 +307,8 @@ impl Session {
     /// included. Does nothing when every tool use is answered.
     ///
     /// If the agent is cancelled meanwhile, in-flight calls are aborted and each call without a
-    /// result gets an error result reading `cancelled`; the message is still appended, then this
-    /// returns [`Error::Cancelled`].
+    /// result gets an error result reading `cancelled`, or `interrupted` when the runtime is
+    /// shutting down; the message is still appended, then this returns [`Error::Cancelled`].
     pub async fn dispatch(&mut self) -> Result<()> {
         let calls = self.unanswered_tool_uses();
         if calls.is_empty() {
@@ -218,13 +339,15 @@ impl Session {
                 name: call.name.clone(),
                 input: call.input.clone(),
                 tools: self.tools.clone(),
-                cx: self.cx.clone(),
+                cx: self.cx.for_tool_use(&call.id),
             };
             let task = join_set.spawn(async move {
                 let _permit = permit;
                 match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
                     Ok(result) => result,
-                    Err(panic) => Err(Error::Tool(panic_message(&panic))),
+                    Err(panic) => {
+                        Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic))))
+                    }
                 }
             });
             call_of_task.insert(task.id(), index);
@@ -249,21 +372,20 @@ impl Session {
             }
         }
 
+        // A shutdown is not a decision about this call; a resumed agent reads `interrupted`, as
+        // for calls its journal left unanswered.
+        let stopped = match self.cx.cancel_cause() {
+            Some(CancelCause::ShutDown) => "interrupted",
+            _ => "cancelled",
+        };
         let tool_results: Content = calls
             .iter()
             .zip(results)
             .map(|(call, result)| {
                 let result = result.unwrap_or_else(|| {
-                    self.cx.telemetry(ToolCallCompleted {
-                        agent: self.cx.agent_id(),
-                        id: call.id.clone(),
-                        is_error: true,
-                    });
-                    ToolResult {
-                        id: call.id.clone(),
-                        content: vec![Box::new(Text { text: "cancelled".into() })],
-                        is_error: true,
-                    }
+                    let content: Content = vec![Box::new(Text { text: stopped.into() })];
+                    self.completed(call, &content, true);
+                    ToolResult { id: call.id.clone(), content, is_error: true }
                 });
                 Box::new(result) as Box<dyn crate::content::Block>
             })
@@ -286,17 +408,25 @@ impl Session {
             Err(e) => (e.id(), Err(Error::Tool(format!("tool task failed: {e}")))),
         };
         let index = call_of_task[&task];
-        let id = calls[index].id.clone();
         let (content, is_error) = match result {
+            // A tool that stopped because the agent was cancelled gets the result the cancel
+            // writes, as an aborted one does.
+            Err(Error::Cancelled) if self.cx.cancel_token().is_cancelled() => return,
             Ok(content) => (content, false),
-            Err(e) => (vec![Box::new(Text { text: e.to_string() }) as Box<_>], true),
+            Err(e) => (vec![Box::new(Text { text: tool_error_text(e) }) as Box<_>], true),
         };
+        self.completed(&calls[index], &content, is_error);
+        results[index] = Some(ToolResult { id: calls[index].id.clone(), content, is_error });
+    }
+
+    fn completed(&self, call: &ToolUse, content: &Content, is_error: bool) {
         self.cx.telemetry(ToolCallCompleted {
             agent: self.cx.agent_id(),
-            id: id.clone(),
+            tool_use: call.id.clone(),
+            name: call.name.clone(),
+            content: clone_content(content),
             is_error,
         });
-        results[index] = Some(ToolResult { id, content, is_error });
     }
 
     /// Next signal from this agent's inbox, waiting for one. Fails with [`Error::Closed`] once
@@ -316,11 +446,20 @@ impl Session {
     }
 }
 
+/// What the model is shown for a failed tool call: an [`Error::Tool`]'s message as written, and
+/// any other error's full description.
+fn tool_error_text(e: Error) -> String {
+    match e {
+        Error::Tool(message) => message,
+        other => other.to_string(),
+    }
+}
+
 pub(crate) async fn run_provider_stream(
     provider: Arc<dyn Provider>,
     request: Request,
     cancel: tokio_util::sync::CancellationToken,
-    mut on_text: impl FnMut(String) + Send,
+    mut on_delta: impl FnMut(Delta) + Send,
 ) -> Result<(Content, StopReason, crate::provider::Usage)> {
     let mut stream = provider.complete(request);
     let mut final_content: Option<Content> = None;
@@ -335,7 +474,7 @@ pub(crate) async fn run_provider_stream(
             next = stream.next() => {
                 let Some(ev) = next else { break };
                 match ev {
-                    ProviderEvent::Delta(Delta::Text(t)) => on_text(t),
+                    ProviderEvent::Delta(delta) => on_delta(delta),
                     ProviderEvent::Done { content, stop, usage } => {
                         final_content = Some(content);
                         final_stop = Some(stop);

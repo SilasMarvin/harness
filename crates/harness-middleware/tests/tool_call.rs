@@ -14,7 +14,9 @@ use harness_core::Role;
 use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolCall;
+use harness_core::ToolInvoke;
 use harness_core::ToolResult;
+use harness_core::text_of;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
 use harness_middleware::OutputValidator;
@@ -23,7 +25,6 @@ use harness_middleware::ValidateOutput;
 use harness_policies::Chat;
 use harness_testing::EchoTool;
 use harness_testing::ScriptedProvider;
-use harness_testing::text_of;
 use serde_json::Value;
 use serde_json::json;
 
@@ -146,8 +147,8 @@ struct AllowOnly(&'static str);
 
 #[async_trait]
 impl Approver for AllowOnly {
-    async fn approve(&self, name: &str, _input: &Value) -> bool {
-        name == self.0
+    async fn approve(&self, invoke: &ToolInvoke) -> Result<(), String> {
+        if invoke.name == self.0 { Ok(()) } else { Err(format!("only `{}` may run", self.0)) }
     }
 }
 
@@ -162,7 +163,7 @@ async fn approval_denial_is_an_error_and_skips_the_tool() {
     )
     .await;
     assert!(is_error);
-    assert!(text.contains("approval denied"), "got: {text}");
+    assert_eq!(text, "approval denied for tool `count`: only `other` may run");
     assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -183,9 +184,14 @@ async fn approval_grant_runs_the_tool() {
 
 struct RejectText(&'static str);
 
+#[async_trait::async_trait]
 impl OutputValidator for RejectText {
-    fn validate(&self, _name: &str, output: &Content) -> bool {
-        text_of(output) != self.0
+    async fn validate(
+        &self,
+        _invoke: &harness_core::ToolInvoke,
+        output: &Content,
+    ) -> Result<(), String> {
+        if text_of(output) == self.0 { Err(format!("output was {:?}", self.0)) } else { Ok(()) }
     }
 }
 
@@ -213,4 +219,48 @@ async fn validate_output_passes_accepted_output() {
     .await;
     assert!(!is_error);
     assert_eq!(text, "counted");
+}
+
+/// Takes `{"name": string, "tags": [integer]}`.
+struct Shaped;
+
+#[async_trait]
+impl Tool for Shaped {
+    fn name(&self) -> &str {
+        "shaped"
+    }
+    fn description(&self) -> &str {
+        "Takes a name and integer tags."
+    }
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["name", "tags"],
+            "properties": {
+                "name": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "integer"}},
+            },
+        })
+    }
+    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<Content> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_validation_reports_every_violation_with_its_path() {
+    let (text, is_error) = run_one_call(
+        vec![Arc::new(Shaped)],
+        Arc::new(SchemaValidation::new()),
+        "shaped",
+        json!({"tags": [1, "two", 3, "four"]}),
+    )
+    .await;
+    assert!(is_error);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "invalid input for tool `shaped`:");
+    assert_eq!(lines.len(), 4, "got: {text}");
+    assert!(lines[1..].iter().any(|l| l.starts_with("- /: ") && l.contains("name")), "{text}");
+    assert!(lines[1..].iter().any(|l| l.starts_with("- /tags/1: ")), "{text}");
+    assert!(lines[1..].iter().any(|l| l.starts_with("- /tags/3: ")), "{text}");
 }

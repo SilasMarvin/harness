@@ -6,24 +6,25 @@ use parking_lot::RwLock;
 use crate::error::Error;
 use crate::error::Result;
 use crate::id::AgentId;
-use crate::mailbox::Endpoint;
+use crate::mailbox::Route;
 use crate::mailbox::Signal;
+use crate::mailbox::unreachable_as_unknown;
 
-/// The runtime's map from agent id to inbox. An agent's inbox is registered when its id is
-/// reserved and unregistered when the agent finishes.
+/// The runtime's map from id to inbox. An inbox is registered when its id is reserved and
+/// unregistered when its owner stops.
 #[derive(Default)]
 pub(crate) struct Router {
-    endpoints: RwLock<HashMap<AgentId, Endpoint>>,
+    routes: RwLock<HashMap<AgentId, Route>>,
 }
 
 impl Router {
-    /// Route signals for `id` to `endpoint`. Fails with [`Error::DuplicateAgent`] when `id` is
+    /// Route signals for `id` to `route`. Fails with [`Error::DuplicateAgent`] when `id` is
     /// already registered.
-    pub(crate) fn register(&self, id: AgentId, endpoint: Endpoint) -> Result<()> {
-        match self.endpoints.write().entry(id) {
+    pub(crate) fn register(&self, id: AgentId, route: Route) -> Result<()> {
+        match self.routes.write().entry(id) {
             Entry::Occupied(_) => Err(Error::DuplicateAgent(id)),
             Entry::Vacant(slot) => {
-                slot.insert(endpoint);
+                slot.insert(route);
                 Ok(())
             }
         }
@@ -31,13 +32,17 @@ impl Router {
 
     /// Remove the route for `id`, if any.
     pub(crate) fn unregister(&self, id: AgentId) {
-        self.endpoints.write().remove(&id);
+        self.routes.write().remove(&id);
     }
 
-    /// Fails with [`Error::UnknownAgent`] when `to` has no route and [`Error::Closed`] when its
-    /// inbox no longer accepts signals.
+    /// The route for `id`. Fails with [`Error::UnknownAgent`] when there is none.
+    pub(crate) fn route(&self, id: AgentId) -> Result<Route> {
+        self.routes.read().get(&id).cloned().ok_or(Error::UnknownAgent(id))
+    }
+
+    /// Fails with [`Error::UnknownAgent`] when `to` has no route or its inbox no longer accepts
+    /// signals, and with [`Error::RequestWithdrawn`] for a reply nobody waits for.
     pub(crate) fn deliver(&self, to: AgentId, signal: Signal) -> Result<()> {
-        let endpoint = self.endpoints.read().get(&to).cloned().ok_or(Error::UnknownAgent(to))?;
-        endpoint.push(signal)
+        self.route(to)?.push(signal).map_err(|e| unreachable_as_unknown(e, to))
     }
 }

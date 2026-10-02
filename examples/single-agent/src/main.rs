@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
         .layer_model(budget)
         .layer_model(Arc::new(TurnLimit::new(16)));
 
-    let handle = harness.spawn(agent).prompt(&prompt).execute().await?;
+    let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
 
     for block in &message.content {

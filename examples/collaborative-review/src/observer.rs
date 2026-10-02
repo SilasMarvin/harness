@@ -8,11 +8,11 @@ use harness_core::AgentFinished;
 use harness_core::AgentSpawned;
 use harness_core::Event;
 use harness_core::MessageAppended;
+use harness_core::ModelCallStarted;
 use harness_core::Observer;
 use harness_core::Role;
 use harness_core::ToolCallCompleted;
 use harness_core::ToolCallRequested;
-use harness_core::TurnStarted;
 
 const INPUT_MAX: usize = 200;
 const TOOL_INPUT_MAX: usize = 150;
@@ -62,13 +62,13 @@ impl Observer for PrintObserver {
             }
         }
         // Sub-agent label registration via Custom event.
-        if let Some(c) = event.as_any().downcast_ref::<harness_core::Custom>() {
-            if c.kind == "sub_agent_label" {
-                if let Some(name) = c.data.get("label").and_then(|v| v.as_str()) {
-                    self.remember_label(c.agent, name.to_string());
-                }
-                return;
+        if let Some(c) = event.as_any().downcast_ref::<harness_core::Custom>()
+            && c.kind == "sub_agent_label"
+        {
+            if let Some(name) = c.data.get("label").and_then(|v| v.as_str()) {
+                self.remember_label(c.agent, name.to_string());
             }
+            return;
         }
         let who = match event.agent() {
             Some(agent) => self.label_for(&agent),
@@ -91,8 +91,10 @@ fn format_event(event: &dyn Event) -> Option<String> {
             None => "finished".into(),
         });
     }
-    if let Some(e) = event.as_any().downcast_ref::<TurnStarted>() {
-        return Some(format!("turn {:>2} start", e.turn));
+    if let Some(e) = event.as_any().downcast_ref::<ModelCallStarted>()
+        && let Some(turn) = e.turn
+    {
+        return Some(format!("turn {turn:>2} start"));
     }
     if let Some(e) = event.as_any().downcast_ref::<MessageAppended>() {
         return format_message(&e.message);
@@ -102,9 +104,9 @@ fn format_event(event: &dyn Event) -> Option<String> {
     }
     if let Some(e) = event.as_any().downcast_ref::<ToolCallCompleted>() {
         return Some(if e.is_error {
-            format!("tool ← error ({})", short_id(&e.id))
+            format!("tool ← error ({})", short_id(&e.tool_use))
         } else {
-            format!("tool ← ok ({})", short_id(&e.id))
+            format!("tool ← ok ({})", short_id(&e.tool_use))
         });
     }
     None

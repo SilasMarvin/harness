@@ -108,12 +108,15 @@ impl Operation for Spawn {
 pub struct SpawnReq {
     /// The agent to spawn.
     pub agent: Agent,
-    /// Messages that start the agent's history, journaled with its `AgentSpawned`. For a resumed
-    /// agent they follow the resumed history.
+    /// Messages that start the agent's history after its
+    /// [`instructions`](crate::Agent::instructions), journaled with its `AgentSpawned`. For a
+    /// resumed agent they follow the resumed history.
     pub seed: Vec<Arc<Message>>,
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
     pub(crate) repair: Option<Arc<Message>>,
+    pub(crate) last_stop: Option<crate::provider::StopReason>,
     pub(crate) lineage: Lineage,
+    pub(crate) tool_use: Option<String>,
     pub(crate) live_agents: usize,
     pub(crate) inbox: Option<Mailbox>,
     pub(crate) parent_scope: CancelScope,
@@ -132,6 +135,12 @@ impl SpawnReq {
     /// The new agent's ancestors, nearest first. Reported as `AgentSpawned::lineage`.
     pub fn lineage(&self) -> &Lineage {
         &self.lineage
+    }
+
+    /// The parent's tool use whose call is spawning the agent; `None` if no tool is. Reported as
+    /// `AgentSpawned::tool_use`.
+    pub fn tool_use(&self) -> Option<&str> {
+        self.tool_use.as_deref()
     }
 
     /// The new agent's parent; `None` for a root agent.
@@ -167,7 +176,9 @@ impl Operation for ModelCall {
 }
 
 /// A model call. The terminal streams `request` through `provider`; middleware may replace
-/// either.
+/// either. A middleware that replaces `provider` also decides what to do with
+/// [`ModelParams::extra`](crate::ModelParams::extra), which was written for the agent's own
+/// provider.
 #[derive(Clone)]
 pub struct ModelCallReq {
     /// What to send.

@@ -122,7 +122,7 @@ async fn compact_keeps_the_head_and_the_longest_run_of_whole_recent_units(tc: Te
     )
     .await
     .unwrap();
-    let out = terminal.requests().remove(0).messages;
+    let out = support::strip_marker(&messages, terminal.requests().remove(0).messages);
 
     let kept = subsequence_indices(&messages, &out).expect("output is a subsequence of the input");
     let is_kept = |unit: &Range<usize>| unit.clone().all(|i| kept.contains(&i));

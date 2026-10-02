@@ -10,10 +10,12 @@ use serde_json::Map;
 use serde_json::Value;
 
 use crate::cancel::CancelCause;
+use crate::content::Content;
 use crate::content::Message;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::provider::StopReason;
+use crate::provider::Usage;
 
 /// Something that happened in the runtime. A [durable](Event::durable) event is journaled before
 /// the agent proceeds: the runtime records [`AgentSpawned`], [`MessageAppended`], and
@@ -38,6 +40,11 @@ pub trait Event: std::fmt::Debug + Send + Sync + 'static {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// The serialized `event` tag of `event`, such as `message_appended`.
+pub fn event_type(event: &dyn Event) -> &'static str {
+    event.typetag_name()
+}
+
 /// Durable: an agent was spawned or resumed.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AgentSpawned {
@@ -45,11 +52,14 @@ pub struct AgentSpawned {
     pub agent: AgentId,
     /// The agent's ancestors. A resumed agent keeps the lineage it was first spawned with.
     pub lineage: Lineage,
-    /// Type name of the agent's [`Policy`](crate::Policy).
+    /// The agent's [`Policy::name`](crate::Policy::name).
     pub policy: String,
     /// The agent continues a journaled history rather than starting fresh.
     #[serde(default)]
     pub resumed: bool,
+    /// The parent's tool use whose call spawned the agent, if a tool spawned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use: Option<String>,
 }
 
 #[typetag::serde(name = "agent_spawned")]
@@ -103,17 +113,98 @@ impl Event for AgentFinished {
     }
 }
 
-/// Telemetry: a model call is starting.
+/// Telemetry: a model call is starting: a [`Session::call`](crate::Session::call) or a
+/// [`Session::sample`](crate::Session::sample). Every call then ends with exactly one
+/// [`ModelCallCompleted`] or [`ModelCallFailed`].
 #[derive(Debug, Serialize, Deserialize)]
-pub struct TurnStarted {
+pub struct ModelCallStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The agent's turn counter for this call, starting at 1.
-    pub turn: u32,
+    /// The model call, numbered from 1 in each run of the agent; see
+    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    pub call: u64,
+    /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
+    /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
+    pub turn: Option<u32>,
 }
 
-#[typetag::serde(name = "turn_started")]
-impl Event for TurnStarted {
+#[typetag::serde(name = "model_call_started")]
+impl Event for ModelCallStarted {
+    fn agent(&self) -> Option<AgentId> {
+        Some(self.agent)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Telemetry: the model terminal is sending a request to the provider. A middleware that retries
+/// runs the terminal again, so a new attempt within one call means the text and thinking deltas
+/// streamed since the call's previous attempt were discarded. A middleware that answers without
+/// calling the provider, such as a cache hit, makes no attempt.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ModelAttempt {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// The model call, numbered from 1 in each run of the agent; see
+    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    pub call: u64,
+    /// 1 for the first attempt of the call, counting up with each retry.
+    pub attempt: u32,
+    /// The model requested, from the request's [`ModelParams::model`](crate::ModelParams::model);
+    /// `None` for the provider's default.
+    pub model: Option<String>,
+}
+
+#[typetag::serde(name = "model_attempt")]
+impl Event for ModelAttempt {
+    fn agent(&self) -> Option<AgentId> {
+        Some(self.agent)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Telemetry: an attempt reported by [`ModelAttempt`] failed. Its streamed deltas are void; a
+/// middleware may retry with a new attempt.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ModelAttemptFailed {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// The model call, numbered from 1 in each run of the agent; see
+    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    pub call: u64,
+    /// The attempt, as in [`ModelAttempt`].
+    pub attempt: u32,
+    /// What went wrong.
+    pub error: String,
+}
+
+#[typetag::serde(name = "model_attempt_failed")]
+impl Event for ModelAttemptFailed {
+    fn agent(&self) -> Option<AgentId> {
+        Some(self.agent)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Telemetry: a piece of streamed model reasoning.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThinkingDelta {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// The model call, numbered from 1 in each run of the agent; see
+    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    pub call: u64,
+    /// The streamed reasoning text.
+    pub text: String,
+}
+
+#[typetag::serde(name = "thinking_delta")]
+impl Event for ThinkingDelta {
     fn agent(&self) -> Option<AgentId> {
         Some(self.agent)
     }
@@ -127,6 +218,9 @@ impl Event for TurnStarted {
 pub struct TextDelta {
     /// The agent the event belongs to.
     pub agent: AgentId,
+    /// The model call, numbered from 1 in each run of the agent; see
+    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    pub call: u64,
     /// The streamed text.
     pub text: String,
 }
@@ -148,6 +242,13 @@ pub struct MessageAppended {
     pub agent: AgentId,
     /// The appended message.
     pub message: Arc<Message>,
+    /// Tokens the model call that produced the message used; `None` for a message no model call
+    /// produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    /// Why the model stopped, for a message a model call produced; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<StopReason>,
 }
 
 #[typetag::serde(name = "message_appended")]
@@ -168,10 +269,12 @@ impl Event for MessageAppended {
 pub struct ToolCallRequested {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The tool use id.
-    pub id: String,
+    /// The tool use the call answers.
+    pub tool_use: String,
     /// The tool name.
     pub name: String,
+    /// The tool's arguments.
+    pub input: serde_json::Value,
 }
 
 #[typetag::serde(name = "tool_call_requested")]
@@ -189,8 +292,14 @@ impl Event for ToolCallRequested {
 pub struct ToolCallCompleted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The tool use id.
-    pub id: String,
+    /// The tool use the call answers.
+    pub tool_use: String,
+    /// The tool name.
+    pub name: String,
+    /// What the tool returned, or the error text when `is_error`: the content of the tool
+    /// result appended once every call of the batch has finished.
+    #[serde(deserialize_with = "crate::content::deserialize_content")]
+    pub content: Content,
     /// Whether the tool result is an error.
     pub is_error: bool,
 }
@@ -205,19 +314,51 @@ impl Event for ToolCallCompleted {
     }
 }
 
-/// Telemetry: a model call finished and its reply was appended.
+/// Telemetry: a model call succeeded. For a [`Session::call`](crate::Session::call) its reply has
+/// been appended; a [`Session::sample`](crate::Session::sample)'s has not.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct TurnCompleted {
+pub struct ModelCallCompleted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The turn counter of the call.
-    pub turn: u32,
+    /// The model call, numbered from 1 in each run of the agent; see
+    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    pub call: u64,
+    /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
+    /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
+    pub turn: Option<u32>,
     /// Why the model stopped.
     pub stop: StopReason,
+    /// Tokens the call used.
+    pub usage: Usage,
 }
 
-#[typetag::serde(name = "turn_completed")]
-impl Event for TurnCompleted {
+#[typetag::serde(name = "model_call_completed")]
+impl Event for ModelCallCompleted {
+    fn agent(&self) -> Option<AgentId> {
+        Some(self.agent)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Telemetry: a model call failed or was cancelled, and appended nothing.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ModelCallFailed {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// The model call, numbered from 1 in each run of the agent; see
+    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    pub call: u64,
+    /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
+    /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
+    pub turn: Option<u32>,
+    /// What went wrong.
+    pub error: String,
+}
+
+#[typetag::serde(name = "model_call_failed")]
+impl Event for ModelCallFailed {
     fn agent(&self) -> Option<AgentId> {
         Some(self.agent)
     }
@@ -330,7 +471,7 @@ impl Event for Unknown {
 }
 
 /// A `'static` copy of `tag`, allocated once per distinct tag.
-fn intern(tag: &str) -> &'static str {
+pub(crate) fn intern(tag: &str) -> &'static str {
     static TAGS: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
     let mut tags = TAGS.lock();
     match tags.get(tag) {

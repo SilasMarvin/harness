@@ -63,6 +63,9 @@ pub enum Message {
     },
     Assistant {
         content: AssistantContent,
+        /// Text of the message's `Thinking` blocks, in the field compatible servers stream it in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
     },
@@ -223,6 +226,9 @@ pub struct StreamDelta {
     /// Text of a model refusal, sent instead of `content`.
     #[serde(default)]
     pub refusal: Option<String>,
+    /// Reasoning text, sent by compatible servers (not by OpenAI itself).
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallDelta>,
 }

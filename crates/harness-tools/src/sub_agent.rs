@@ -70,7 +70,7 @@ impl Tool for TaskTool {
                 ToolError::InvalidArguments { message: "prompt must be non-empty".into() }.into()
             );
         }
-        let handle = cx
+        let mut handle = cx
             .spawn(self.agent.clone())
             .prompt(prompt)
             .execute()
@@ -93,10 +93,11 @@ impl Tool for TaskTool {
     }
 }
 
-/// Cancellation passes through unchanged; any other error is reported as the sub-agent's.
+/// Cancellation and shutdown pass through unchanged; any other error is reported as the
+/// sub-agent's.
 fn sub_agent_error(what: &str, e: harness_core::Error) -> harness_core::Error {
     match e {
-        harness_core::Error::Cancelled => e,
+        harness_core::Error::Cancelled | harness_core::Error::ShutDown => e,
         e => ToolError::Execution { message: format!("sub-agent {what}: {e}") }.into(),
     }
 }
@@ -117,10 +118,10 @@ mod tests {
     use harness_core::Outcome;
     use harness_core::Spawn;
     use harness_core::SpawnReq;
+    use harness_core::text_of;
     use harness_policies::Chat;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
-    use harness_testing::text_of;
     use serde_json::json;
 
     use super::*;

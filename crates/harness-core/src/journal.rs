@@ -9,6 +9,7 @@ use serde::de::Error as _;
 
 use crate::Error;
 use crate::content::Message;
+use crate::content::is_unregistered_tag;
 use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::event::Unknown;
@@ -59,13 +60,6 @@ impl<'de> Deserialize<'de> for Record {
     }
 }
 
-/// Whether deserializing a `dyn Event` failed because `tag` is not registered. typetag exposes no
-/// registry lookup; it reports an unregistered tag through serde's `unknown_variant` error, whose
-/// message is matched here. The `unregistered_tag_detection` test pins that format.
-fn is_unregistered_tag(err: &serde_json::Error, tag: &str) -> bool {
-    err.to_string().starts_with(&format!("unknown variant `{tag}`"))
-}
-
 /// Durable storage for agents' durable events: spawn, message, and finish events, and custom events
 /// recorded with [`Cx::record`](crate::Cx::record).
 ///
@@ -80,6 +74,9 @@ pub trait Journal: Send + Sync {
 
     /// Every record of `agent`, in sequence order.
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>>;
+
+    /// Every agent with records, in the order of its first record.
+    fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>>;
 }
 
 /// Rebuild an agent's history from its journal records: the messages of its
@@ -103,6 +100,9 @@ impl Journal for NoopJournal {
         Ok(())
     }
     fn load(&self, _agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
+        Box::pin(futures::stream::empty())
+    }
+    fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>> {
         Box::pin(futures::stream::empty())
     }
 }
@@ -134,9 +134,9 @@ mod tests {
         let err = Box::<dyn Event>::deserialize(&malformed).err().unwrap();
         assert!(!is_unregistered_tag(&err, "agent_finished"), "{err}");
 
-        // An unregistered block tag nested in a known event is not an unregistered event tag.
+        // A malformed block nested in a known event is not an unregistered event tag.
         let nested = json!({"event": "message_appended", "agent": agent,
-            "message": {"role": "user", "content": [{"type": "no_such_block"}]}});
+            "message": {"role": "user", "content": [{"type": "text"}]}});
         let err = Box::<dyn Event>::deserialize(&nested).err().unwrap();
         assert!(!is_unregistered_tag(&err, "message_appended"), "{err}");
     }

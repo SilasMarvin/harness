@@ -12,6 +12,7 @@ use harness_core::Outcome;
 use harness_core::Request;
 use harness_core::Result;
 use harness_core::ToolChoice;
+use harness_core::Usage;
 use parking_lot::RwLock;
 use serde_json::Map;
 use serde_json::Value;
@@ -26,8 +27,10 @@ use serde_json::json;
 /// provider is not part of the key; share one `Cache` only among agents whose providers answer
 /// the same request the same way. Entries are never evicted.
 ///
-/// A hit replays the earlier outcome verbatim: the same message, stop reason, usage, and tool-use
-/// ids. A request that fails to serialize fails with [`Error::Serde`](harness_core::Error::Serde).
+/// A hit replays the earlier outcome's message, stop reason, and tool-use ids, with zero usage,
+/// since no tokens were spent: middleware outside the cache, such as a budget, counts only what
+/// the provider billed. A request that fails to serialize fails with
+/// [`Error::Serde`](harness_core::Error::Serde).
 #[derive(Default)]
 pub struct Cache {
     entries: RwLock<HashMap<String, Outcome>>,
@@ -91,7 +94,7 @@ impl Middleware<ModelCall> for Cache {
     async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
         let key = Self::key(&req.request)?;
         if let Some(hit) = self.entries.read().get(&key) {
-            return Ok(hit.clone());
+            return Ok(Outcome { usage: Usage::default(), ..hit.clone() });
         }
         let out = next.run(req).await?;
         self.entries.write().insert(key, out.clone());

@@ -19,7 +19,12 @@ use harness_core::project;
 use harness_journal_jsonl::JsonlJournal;
 
 fn message(agent: AgentId, text: &str) -> Arc<dyn Event> {
-    Arc::new(MessageAppended { agent, message: Arc::new(Message::user(text)) })
+    Arc::new(MessageAppended {
+        agent,
+        message: Arc::new(Message::user(text)),
+        usage: None,
+        stop: None,
+    })
 }
 
 fn finished(agent: AgentId) -> Arc<dyn Event> {
@@ -158,6 +163,7 @@ async fn load_returns_only_that_agents_records_in_order() {
             lineage: Lineage::root(),
             policy: "p".into(),
             resumed: false,
+            tool_use: None,
         })])
         .await
         .unwrap();
@@ -207,4 +213,43 @@ async fn dropping_appends_midway_leaves_file_and_index_consistent() {
     let seqs: Vec<u64> = reloaded.iter().map(|r| r.seq).collect();
     assert_eq!(seqs, loaded.iter().map(|r| r.seq).collect::<Vec<_>>());
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+}
+
+#[tokio::test]
+async fn a_journal_file_opens_once_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    let err = JsonlJournal::open(&path).await.err().unwrap();
+    assert!(err.to_string().contains("still open"), "got: {err}");
+    drop(journal);
+    JsonlJournal::open(&path).await.unwrap();
+}
+
+#[tokio::test]
+async fn agents_lists_each_agent_once_in_order_of_its_first_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let (a, b) = (AgentId::new(), AgentId::new());
+    {
+        let journal = JsonlJournal::open(&path).await.unwrap();
+        journal.append(&[message(b, "1"), message(a, "2"), message(b, "3")]).await.unwrap();
+    }
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    let agents: Vec<AgentId> = journal.agents().try_collect().await.unwrap();
+    assert_eq!(agents, [b, a]);
+}
+
+#[tokio::test]
+async fn an_unfinished_stream_does_not_keep_the_journal_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    let agent = AgentId::new();
+    journal.append(&[message(agent, "1")]).await.unwrap();
+    let pending = journal.load(agent);
+    drop(journal);
+    JsonlJournal::open(&path).await.unwrap();
+    let err = pending.try_collect::<Vec<_>>().await.err().unwrap();
+    assert!(err.to_string().contains("journal closed"), "got: {err}");
 }

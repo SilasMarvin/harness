@@ -8,6 +8,8 @@ use harness_core::AgentSpawned;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
+use harness_core::ModelCallCompleted;
+use harness_core::ModelCallStarted;
 use harness_core::RedactedThinking;
 use harness_core::Role;
 use harness_core::StopReason;
@@ -18,8 +20,6 @@ use harness_core::ToolCallCompleted;
 use harness_core::ToolCallRequested;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
-use harness_core::TurnCompleted;
-use harness_core::TurnStarted;
 use serde_json::json;
 
 #[test]
@@ -63,6 +63,7 @@ fn events_round_trip_with_stable_tags() {
                 lineage: Lineage::root(),
                 policy: "Chat".into(),
                 resumed: false,
+                tool_use: None,
             }),
         ),
         (
@@ -70,27 +71,57 @@ fn events_round_trip_with_stable_tags() {
             json!({}),
             Box::new(AgentFinished { agent, message: None, error: None, cancel_cause: None }),
         ),
-        ("turn_started", json!({"turn": 1}), Box::new(TurnStarted { agent, turn: 1 })),
-        ("text_delta", json!({"text": "x"}), Box::new(TextDelta { agent, text: "x".into() })),
+        (
+            "model_call_started",
+            json!({"turn": 1}),
+            Box::new(ModelCallStarted { agent, call: 1, turn: Some(1) }),
+        ),
+        (
+            "text_delta",
+            json!({"text": "x"}),
+            Box::new(TextDelta { agent, call: 1, text: "x".into() }),
+        ),
         (
             "message_appended",
             json!({}),
-            Box::new(MessageAppended { agent, message: Arc::new(Message::user("hi")) }),
+            Box::new(MessageAppended {
+                agent,
+                message: Arc::new(Message::user("hi")),
+                usage: None,
+                stop: None,
+            }),
         ),
         (
             "tool_call_requested",
             json!({"id": "c1", "name": "echo"}),
-            Box::new(ToolCallRequested { agent, id: "c1".into(), name: "echo".into() }),
+            Box::new(ToolCallRequested {
+                agent,
+                tool_use: "c1".into(),
+                name: "echo".into(),
+                input: serde_json::json!({"x": 1}),
+            }),
         ),
         (
             "tool_call_completed",
             json!({"id": "c1", "is_error": false}),
-            Box::new(ToolCallCompleted { agent, id: "c1".into(), is_error: false }),
+            Box::new(ToolCallCompleted {
+                agent,
+                tool_use: "c1".into(),
+                name: "echo".into(),
+                content: vec![Box::new(harness_core::Text { text: "ok".into() })],
+                is_error: false,
+            }),
         ),
         (
-            "turn_completed",
+            "model_call_completed",
             json!({"turn": 1, "stop": "end_turn"}),
-            Box::new(TurnCompleted { agent, turn: 1, stop: StopReason::EndTurn }),
+            Box::new(ModelCallCompleted {
+                agent,
+                call: 1,
+                turn: Some(1),
+                stop: StopReason::EndTurn,
+                usage: harness_core::Usage::default(),
+            }),
         ),
     ];
     for (tag, _expected_extras, ev) in cases {
@@ -104,7 +135,12 @@ fn events_round_trip_with_stable_tags() {
 fn arc_message_round_trips_inside_message_appended() {
     let m =
         Arc::new(Message { role: Role::User, content: vec![Box::new(Text { text: "hi".into() })] });
-    let ev = MessageAppended { agent: harness_core::AgentId::new(), message: m.clone() };
+    let ev = MessageAppended {
+        agent: harness_core::AgentId::new(),
+        message: m.clone(),
+        usage: None,
+        stop: None,
+    };
     let boxed: Box<dyn harness_core::Event> = Box::new(ev);
     let trait_obj: &dyn harness_core::Event = boxed.as_ref();
     let v = serde_json::to_value(trait_obj).unwrap();
@@ -197,6 +233,7 @@ fn agent_spawned_round_trips_its_lineage() {
         lineage: lineage.clone(),
         policy: "p".into(),
         resumed: true,
+        tool_use: Some("toolu_1".into()),
     });
     let json = serde_json::to_value(&*event).unwrap();
     assert_eq!(json["lineage"], json!({"ancestors": [parent]}));

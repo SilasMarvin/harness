@@ -16,8 +16,9 @@ use parking_lot::RwLock;
 use serde_json::Value;
 
 /// Validates each tool call's input against the tool's JSON Schema. Invalid input fails with
-/// [`Error::Tool`] before the tool runs. A tool whose schema does not compile fails every call.
-/// Calls naming no known tool pass through untouched.
+/// [`Error::Tool`] before the tool runs, listing every violation, one per line, each prefixed with
+/// the JSON Pointer of the offending value (`/` for the whole input). A tool whose schema does not
+/// compile fails every call. Calls naming no known tool pass through untouched.
 ///
 /// Validators are compiled on first use and cached by tool name. The cached entry is recompiled
 /// if a tool of the same name reports a different schema, so one instance can be shared by agents
@@ -61,8 +62,19 @@ impl Middleware<ToolCall> for SchemaValidation {
             return next.run(invoke).await;
         };
         let validator = self.validator(&invoke.name, tool.schema())?;
-        if let Err(e) = validator.validate(&invoke.input) {
-            return Err(Error::Tool(format!("invalid input for tool `{}`: {e}", invoke.name)));
+        let errors: Vec<String> = validator
+            .iter_errors(&invoke.input)
+            .map(|e| {
+                let path = e.instance_path().as_str();
+                format!("- {}: {e}", if path.is_empty() { "/" } else { path })
+            })
+            .collect();
+        if !errors.is_empty() {
+            return Err(Error::Tool(format!(
+                "invalid input for tool `{}`:\n{}",
+                invoke.name,
+                errors.join("\n")
+            )));
         }
         next.run(invoke).await
     }

@@ -14,12 +14,12 @@ use harness_core::Content;
 use harness_core::Event;
 use harness_core::Message;
 use harness_core::MessageAppended;
+use harness_core::ModelCallStarted;
 use harness_core::Observer;
 use harness_core::Role;
 use harness_core::Text;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
-use harness_core::TurnStarted;
 
 const INPUT_MAX: usize = 200;
 const TOOL_INPUT_MAX: usize = 150;
@@ -64,8 +64,10 @@ fn format_event(event: &dyn Event) -> Option<String> {
             None => "[agent] finished".into(),
         });
     }
-    if let Some(e) = event.as_any().downcast_ref::<TurnStarted>() {
-        return Some(format!("[turn {:>2}]", e.turn));
+    if let Some(e) = event.as_any().downcast_ref::<ModelCallStarted>()
+        && let Some(turn) = e.turn
+    {
+        return Some(format!("[turn {turn:>2}]"));
     }
     if let Some(e) = event.as_any().downcast_ref::<MessageAppended>() {
         return format_message(&e.message);

@@ -6,16 +6,19 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_core::Harness;
+use harness_core::Image;
 use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::Request;
 use harness_core::Role;
+use harness_core::Text;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
 use harness_middleware::Cache;
 use harness_middleware::Compact;
+use harness_middleware::LowerBlocks;
 use harness_middleware::Rag;
 use harness_middleware::Retriever;
 use harness_testing::check_tool_pairing;
@@ -57,10 +60,9 @@ fn results(ids: &[&str]) -> Arc<Message> {
 async fn compacted(max: usize, messages: Vec<Arc<Message>>) -> Vec<Arc<Message>> {
     let harness = Harness::builder().build();
     let terminal = Arc::new(Recorder::default());
-    support::call(&harness, Arc::new(Compact::new(max)), terminal.clone(), request(messages))
-        .await
-        .unwrap();
-    terminal.requests().remove(0).messages
+    let req = request(messages.clone());
+    support::call(&harness, Arc::new(Compact::new(max)), terminal.clone(), req).await.unwrap();
+    support::strip_marker(&messages, terminal.requests().remove(0).messages)
 }
 
 fn same(a: &[Arc<Message>], b: &[Arc<Message>]) -> bool {
@@ -106,6 +108,19 @@ async fn compact_drops_a_pair_rather_than_split_it() {
     assert!(same(&out, &[messages[0].clone(), messages[1].clone(), messages[8].clone()]));
     let out = compacted(5, messages.clone()).await;
     assert!(same(&out, &[&messages[..2], &messages[6..]].concat()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_tells_the_model_what_it_dropped_right_after_the_head() {
+    let messages = tool_history(3);
+    let harness = Harness::builder().build();
+    let terminal = Arc::new(Recorder::default());
+    let req = request(messages.clone());
+    support::call(&harness, Arc::new(Compact::new(4)), terminal.clone(), req).await.unwrap();
+    let out = terminal.requests().remove(0).messages;
+    assert_eq!(out.len(), 4, "the marker is not counted");
+    assert!(same(&out[..2], &messages[..2]), "the head is sent unchanged");
+    assert_eq!((out[2].role, out[2].text()), (Role::User, "[6 earlier messages omitted]".into()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -252,4 +267,38 @@ async fn rag_adds_nothing_without_user_text_or_documents() {
     assert!(same(&with_rag(vec!["d"], messages.clone()).await, &messages));
     let messages = vec![user("q")];
     assert!(same(&with_rag(Vec::new(), messages.clone()).await, &messages));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_hit_reports_no_usage() {
+    let usage = harness_core::Usage { input_tokens: 5, output_tokens: 5, ..Default::default() };
+    let (cache, terminal) = (Arc::new(Cache::new()), support::Recorder::with_usage(usage));
+    let harness = Harness::builder().build();
+    let run =
+        || support::call(&harness, cache.clone(), terminal.clone(), request(vec![user("go")]));
+    assert_eq!(run().await.unwrap().usage, usage);
+    assert_eq!(run().await.unwrap().usage, harness_core::Usage::default(), "nothing was billed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lower_blocks_rewrites_matching_blocks_inside_tool_results_too() {
+    let image = || Box::new(Image { media_type: "image/png".into(), data: "AA".into() }) as Box<_>;
+    let result = ToolResult { id: "c1".into(), content: vec![image()], is_error: false };
+    let messages = vec![
+        Arc::new(Message::new(Role::User, vec![image(), Box::new(Text { text: "hi".into() })])),
+        uses(&["c1"]),
+        Arc::new(Message::tool_results(vec![Box::new(result)])),
+    ];
+    let lower = LowerBlocks::new(|block| {
+        block.as_any().is::<Image>().then(|| vec![Box::new(Text { text: "[image]".into() }) as _])
+    });
+    let harness = Harness::builder().build();
+    let terminal = Arc::new(Recorder::default());
+    let req = request(messages.clone());
+    support::call(&harness, Arc::new(lower), terminal.clone(), req).await.unwrap();
+    let out = terminal.requests().remove(0).messages;
+    assert_eq!(out[0].text(), "[image]hi");
+    assert!(Arc::ptr_eq(&out[1], &messages[1]), "an untouched message is not copied");
+    let result = out[2].content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+    assert_eq!(harness_core::text_of(&result.content), "[image]");
 }

@@ -24,6 +24,7 @@ use harness_core::Outcome;
 use harness_core::Provider;
 use harness_core::Record;
 use harness_core::Result;
+use harness_core::Role;
 use harness_core::Spawn;
 use harness_core::SpawnReq;
 use harness_core::Text;
@@ -32,11 +33,11 @@ use harness_core::ToolCall;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::project;
+use harness_core::text_of;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
-use harness_testing::text_of;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -48,7 +49,7 @@ async fn tool_round_trip() {
     let harness = Harness::builder().build();
     let mut agent = Agent::new(provider, Arc::new(ToolLoop));
     agent = agent.tool(Arc::new(EchoTool));
-    let handle = harness.spawn(agent).prompt("use echo").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("use echo").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let text: String = msg
         .content
@@ -71,7 +72,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message() {
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
     let rx = harness.subscribe();
-    let handle = harness.spawn(agent).prompt("do both").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("do both").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
         msg.content
@@ -86,13 +87,13 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message() {
     let mut tool_appends = 0;
     let mut appended_blocks: Vec<(String, bool)> = Vec::new();
     for ev in &events {
-        if let Some(ma) = ev.as_any().downcast_ref::<harness_core::MessageAppended>() {
-            if ma.message.role == harness_core::Role::Tool {
-                tool_appends += 1;
-                for b in &ma.message.content {
-                    if let Some(tr) = b.as_any().downcast_ref::<harness_core::ToolResult>() {
-                        appended_blocks.push((tr.id.clone(), tr.is_error));
-                    }
+        if let Some(ma) = ev.as_any().downcast_ref::<harness_core::MessageAppended>()
+            && ma.message.role == harness_core::Role::Tool
+        {
+            tool_appends += 1;
+            for b in &ma.message.content {
+                if let Some(tr) = b.as_any().downcast_ref::<harness_core::ToolResult>() {
+                    appended_blocks.push((tr.id.clone(), tr.is_error));
                 }
             }
         }
@@ -110,7 +111,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message() {
     let mut completed: Vec<(String, bool)> = events
         .iter()
         .filter_map(|ev| ev.as_any().downcast_ref::<harness_core::ToolCallCompleted>())
-        .map(|c| (c.id.clone(), c.is_error))
+        .map(|c| (c.tool_use.clone(), c.is_error))
         .collect();
     completed.sort();
     assert_eq!(
@@ -128,7 +129,7 @@ async fn tool_panic_isolated() {
     ]);
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(PanicTool));
-    let handle = harness.spawn(agent).prompt("explode").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("explode").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let text: String = msg
         .content
@@ -170,7 +171,7 @@ async fn tool_error_surfaces_as_is_error_result() {
     ]);
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(ErrTool));
-    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
         msg.content
@@ -213,7 +214,7 @@ async fn tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments() {
         assert!(is_error, "{raw}");
         assert_eq!(
             text,
-            format!("tool error: invalid tool arguments: expected a JSON object, got: {expected}")
+            format!("invalid tool arguments: expected a JSON object, got: {expected}")
         );
         harness.shutdown().await;
     }
@@ -229,7 +230,7 @@ async fn parallel_tool_calls_run_concurrently() {
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_millis(150) }));
     let start = std::time::Instant::now();
-    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let elapsed = start.elapsed();
     let text: String = msg
@@ -252,7 +253,7 @@ async fn message_appended_fold_reconstructs_history() {
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(ToolLoop));
-    let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let _ = handle.join().await.unwrap();
 
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
@@ -288,8 +289,12 @@ async fn model_middleware_error_fails_agent() {
     #[async_trait]
     impl Middleware<ModelCall> for TurnLimit {
         async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
-            if req.cx.turn() > 1 {
-                return Err(harness_core::Error::BudgetExceeded("turns".into()));
+            if req.cx.turn() >= 1 {
+                return Err(harness_core::Error::BudgetExceeded {
+                    limit: harness_core::Limit::Turns,
+                    max: 0,
+                    spent: 0,
+                });
             }
             next.run(req).await
         }
@@ -304,10 +309,10 @@ async fn model_middleware_error_fails_agent() {
         .tool(Arc::new(EchoTool))
         .layer_model(Arc::new(TurnLimit))
         .layer_spawn(Arc::new(PassthroughSpawn));
-    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
     assert!(
-        matches!(result, Err(harness_core::Error::BudgetExceeded(_))),
+        matches!(result, Err(harness_core::Error::BudgetExceeded { .. })),
         "expected budget error, got {:?}",
         result.map(|m| m.text())
     );
@@ -408,7 +413,7 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
         vec![
             ("c1".into(), "echoed: hi".into(), false),
             ("c2".into(), "noon".into(), false),
-            ("c3".into(), "tool error: unknown tool: ghost".into(), true),
+            ("c3".into(), "unknown tool: ghost".into(), true),
         ]
     );
 }
@@ -541,7 +546,7 @@ async fn cancel_mid_tool() {
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(5) }));
-    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.cancel();
     let joined = tokio::time::timeout(Duration::from_secs(2), handle.join()).await;
     let result = match joined {
@@ -567,7 +572,7 @@ async fn harness_resume_replays_journal_into_history() {
     let journal = MemoryJournal::new();
     let harness = Harness::builder().journal(journal.clone()).build();
     let agent1 = Agent::new(provider1, Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
-    let handle1 = harness.spawn(agent1).prompt("go").execute().await.unwrap();
+    let mut handle1 = harness.spawn(agent1).prompt("go").execute().await.unwrap();
     let id = handle1.id();
     handle1.join().await.unwrap();
 
@@ -589,12 +594,15 @@ async fn harness_resume_replays_journal_into_history() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn spawn_without_seed_is_invalid() {
+async fn spawn_without_seed_starts_with_only_the_instructions() {
     let harness = Harness::builder().build();
     let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ToolLoop));
-    match harness.spawn(agent).execute().await {
-        Err(harness_core::Error::InvalidSpawn(_)) => {}
-        Err(e) => panic!("expected InvalidSpawn, got {e}"),
-        Ok(_) => panic!("spawn without a seed must fail"),
-    }
+    let handle = harness.spawn(agent.clone()).execute().await.unwrap();
+    assert!(handle.snapshot().messages.is_empty());
+
+    let handle = harness.spawn(agent.instructions("be brief")).execute().await.unwrap();
+    let history = handle.snapshot().messages.clone();
+    assert_eq!(history.len(), 1);
+    assert_eq!((history[0].role, history[0].text()), (Role::System, "be brief".to_string()));
+    harness.shutdown().await;
 }

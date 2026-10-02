@@ -41,6 +41,7 @@ async fn main() -> Result<()> {
     while let Some(ev) = stream.next().await {
         match ev {
             ProviderEvent::Delta(Delta::Text(t)) => text.push_str(&t),
+            ProviderEvent::Delta(Delta::Thinking(_)) => {}
             ProviderEvent::Done { content, stop, usage } => done = Some((content, stop, usage)),
             ProviderEvent::Error(e) => anyhow::bail!("provider error: {e}"),
         }

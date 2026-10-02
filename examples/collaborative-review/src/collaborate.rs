@@ -88,8 +88,8 @@ impl Tool for ReviewTool {
         let policy: Arc<dyn Policy> = Arc::new(Collaborative::new().exit_on_tool("finish_review"));
 
         // Each agent needs the other's address as a peer before either is spawned.
-        let m1 = cx.mailbox()?;
-        let m2 = cx.mailbox()?;
+        let m1 = cx.mailbox();
+        let m2 = cx.mailbox();
         let a1 =
             build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m2.address());
         let a2 =
@@ -105,8 +105,8 @@ impl Tool for ReviewTool {
             format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
         let kickoff_msg = Arc::new(Message::user(kickoff));
 
-        let h1 = cx.spawn(a1).history(vec![kickoff_msg.clone()]).inbox(m1).execute().await?;
-        let h2 = cx.spawn(a2).history(vec![kickoff_msg.clone()]).inbox(m2).execute().await?;
+        let mut h1 = cx.spawn(a1).history(vec![kickoff_msg.clone()]).inbox(m1).execute().await?;
+        let mut h2 = cx.spawn(a2).history(vec![kickoff_msg.clone()]).inbox(m2).execute().await?;
 
         // The Collaborative policy exits when the agent dispatches
         // finish_review. Wait for both.
@@ -184,9 +184,9 @@ mod tests {
     use harness_core::Role;
     use harness_core::Text;
     use harness_core::ToolUse;
+    use harness_core::text_of;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
-    use harness_testing::text_of;
     use serde_json::json;
 
     use super::*;

@@ -44,10 +44,10 @@ use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolResult;
+use harness_core::text_of;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
-use harness_testing::text_of;
 use hegel::TestCase;
 use hegel::generators as gs;
 use serde::Deserialize;
@@ -406,6 +406,10 @@ impl Journal for StopJournal {
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
         self.inner.load(agent)
     }
+
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.inner.agents()
+    }
 }
 
 async fn journaled_history(journal: &MemoryJournal, id: AgentId) -> Vec<Arc<Message>> {
@@ -461,7 +465,8 @@ fn check_pairing(
 
 /// Each tool result reads as its tool returns it, or is an error result that the runtime wrote:
 /// `cancelled` in `cancelled_at` (the tool message of the dispatch a cancel stopped),
-/// `interrupted` in a resume's repair, or a journal error when the journal failed.
+/// `interrupted` where a shutdown stopped a dispatch or in a resume's repair, or a journal error
+/// when the journal failed.
 fn check_results(
     messages: &[Arc<Message>],
     cancelled_at: Option<usize>,
@@ -480,7 +485,7 @@ fn check_results(
                 (t, is_error) => {
                     let expected = match ToolKind::named(&tool_use.name) {
                         ToolKind::Ok => ("ok", false),
-                        ToolKind::Fail => ("tool error: failed", true),
+                        ToolKind::Fail => ("failed", true),
                         ToolKind::Wait => ("waited", false),
                         ToolKind::Record => ("recorded", false),
                     };
@@ -590,7 +595,7 @@ async fn run_case(plan: Plan) {
         harness.shutdown().await;
         return;
     }
-    let handle = spawned.unwrap();
+    let mut handle = spawned.unwrap();
     let id = handle.id();
     let address = handle.address();
     let join = handle.join();
@@ -672,7 +677,7 @@ async fn run_case(plan: Plan) {
     );
     let (resumed_probe, _) = Probe::new(None);
     let harness = Harness::builder().journal(memory.clone()).build();
-    let resumed = harness
+    let mut resumed = harness
         .spawn(agent(resumed_provider.clone(), &resumed_probe))
         .resume_from(id)
         .execute()
@@ -733,7 +738,9 @@ async fn run_case(plan: Plan) {
     let cancelled_calls: Vec<&str> = full
         .iter()
         .flat_map(|m| results_of(m))
-        .filter(|r| r.is_error && text_of(&r.content) == "cancelled")
+        .filter(|r| {
+            r.is_error && ["cancelled", "interrupted"].contains(&text_of(&r.content).as_str())
+        })
         .map(|r| r.id.as_str())
         .collect();
     assert!(

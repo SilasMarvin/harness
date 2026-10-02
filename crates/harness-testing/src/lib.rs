@@ -18,7 +18,6 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use harness_core::AgentFinished;
 use harness_core::AgentId;
-use harness_core::Block;
 use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Delta;
@@ -336,6 +335,16 @@ impl Journal for MemoryJournal {
             .collect();
         futures::stream::iter(records).boxed()
     }
+
+    fn agents(&self) -> BoxStream<'static, harness_core::Result<AgentId>> {
+        let mut agents: Vec<AgentId> = Vec::new();
+        for agent in self.records.lock().unwrap().iter().filter_map(|r| r.event.agent()) {
+            if !agents.contains(&agent) {
+                agents.push(agent);
+            }
+        }
+        futures::stream::iter(agents.into_iter().map(Ok)).boxed()
+    }
 }
 
 fn clone_record(r: &Record) -> Record {
@@ -375,15 +384,6 @@ pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
         }
     }
     if pending.is_empty() { Ok(()) } else { Err(format!("tool uses {pending:?} are unanswered")) }
-}
-
-/// Concatenated text of every `Text` block in `content`.
-pub fn text_of(content: &[Box<dyn Block>]) -> String {
-    content
-        .iter()
-        .filter_map(|b| b.as_any().downcast_ref::<Text>())
-        .map(|t| t.text.as_str())
-        .collect()
 }
 
 /// Collect events from `rx` until `finished` `AgentFinished` events have been seen. Lagged

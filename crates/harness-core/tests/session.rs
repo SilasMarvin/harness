@@ -46,7 +46,7 @@ impl Policy for StepOnce {
 async fn run(agent: Agent) -> (Result<Arc<Message>>, Vec<Arc<Message>>) {
     let journal = MemoryJournal::new();
     let harness = Harness::builder().journal(journal.clone()).build();
-    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
     let result = handle.join().await;
     harness.shutdown().await;
@@ -128,16 +128,263 @@ async fn emit_accepts_own_telemetry_and_rejects_durable_or_foreign_events() {
     let cx = Cx::for_test(&harness);
     let me = cx.agent_id();
 
-    cx.emit(TextDelta { agent: me, text: "hi".into() }).unwrap();
+    cx.emit(TextDelta { agent: me, call: 1, text: "hi".into() }).unwrap();
     let received = events.recv().await.unwrap();
     assert!(received.as_any().downcast_ref::<TextDelta>().is_some());
 
-    let durable = cx.emit(MessageAppended { agent: me, message: Arc::new(Message::user("x")) });
+    let durable = cx.emit(MessageAppended {
+        agent: me,
+        message: Arc::new(Message::user("x")),
+        usage: None,
+        stop: None,
+    });
     assert!(matches!(durable, Err(Error::InvalidEvent(_))), "{durable:?}");
-    let foreign = cx.emit(TextDelta { agent: AgentId::new(), text: "hi".into() });
+    let foreign = cx.emit(TextDelta { agent: AgentId::new(), call: 1, text: "hi".into() });
     assert!(matches!(foreign, Err(Error::InvalidEvent(_))), "{foreign:?}");
     let runtime_wide = cx.emit(ObserverLagged { dropped: 1 });
     assert!(matches!(runtime_wide, Err(Error::InvalidEvent(_))), "{runtime_wide:?}");
     assert!(events.try_recv().is_err(), "rejected events are not emitted");
+    harness.shutdown().await;
+}
+
+/// Calls the model until a call succeeds, reporting the turn counter after each attempt.
+struct CallUntilOk;
+
+#[async_trait]
+impl Policy for CallUntilOk {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let mut turns = Vec::new();
+        loop {
+            let result = session.call(session.build_request()).await;
+            turns.push(session.cx().turn().to_string());
+            if let Ok(outcome) = result {
+                assert!(outcome.tool_uses().is_empty());
+                return Ok(Arc::new(Message::assistant(turns.join(","))));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_call_counts_no_turn_and_reports_the_turn_it_attempted() {
+    let provider = ScriptedProvider::new(vec![Step::error("boom"), Step::text("ok")]);
+    let harness = Harness::builder().build();
+    let rx = harness.subscribe();
+    let agent = Agent::new(provider, Arc::new(CallUntilOk));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "0,1");
+    let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
+    let started: Vec<u32> = events
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<harness_core::ModelCallStarted>())
+        .filter_map(|t| t.turn)
+        .collect();
+    assert_eq!(started, [1, 1], "the failed call and the retry both attempt turn 1");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
+    let usage = harness_core::Usage { input_tokens: 7, output_tokens: 3, ..Default::default() };
+    let provider = ScriptedProvider::new(vec![
+        Step::tool_call("c1", "echo", json!({"text": "hi"})).usage(usage),
+        Step::text("done"),
+    ]);
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let rx = harness.subscribe();
+    let agent = Agent::new(provider, Arc::new(StepOnce)).tool(Arc::new(EchoTool));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
+
+    let appended: Vec<Option<harness_core::Usage>> = journal
+        .events_of(handle.id())
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
+        .map(|m| m.usage)
+        .collect();
+    assert_eq!(appended, [None, Some(usage), None], "prompt, reply, tool results");
+
+    let find = |kind: &str| events.iter().find(|e| harness_core::event_type(e.as_ref()) == kind);
+    let completed = find("model_call_completed").unwrap();
+    let completed = completed.as_any().downcast_ref::<harness_core::ModelCallCompleted>().unwrap();
+    assert_eq!((completed.turn, completed.usage), (Some(1), usage));
+    let requested = find("tool_call_requested").unwrap();
+    let requested = requested.as_any().downcast_ref::<harness_core::ToolCallRequested>().unwrap();
+    assert_eq!(requested.input, json!({"text": "hi"}));
+    let done = find("tool_call_completed").unwrap();
+    let done = done.as_any().downcast_ref::<harness_core::ToolCallCompleted>().unwrap();
+    assert_eq!((harness_core::text_of(&done.content), done.is_error), ("echoed: hi".into(), false));
+    harness.shutdown().await;
+}
+
+/// Samples twice without appending, then keeps the second sample.
+struct SampleTwice;
+
+#[async_trait]
+impl Policy for SampleTwice {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let first = session.sample(session.build_request()).await?;
+        let second = session.sample(session.build_request()).await?;
+        assert_eq!(session.history().len(), 1, "samples are not appended");
+        assert_eq!(session.cx().turn(), 0, "samples complete no turn");
+        assert_ne!(first.message.text(), second.message.text());
+        session.push(Message::clone(&second.message)).await?;
+        assert_eq!(session.cx().turn(), 1, "a pushed assistant message completes a turn");
+        Ok(second.message)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sample_calls_the_model_without_appending() {
+    let usage = harness_core::Usage { input_tokens: 2, output_tokens: 1, ..Default::default() };
+    let provider = ScriptedProvider::new(vec![Step::text("a").usage(usage), Step::text("b")]);
+    let harness = Harness::builder().build();
+    let rx = harness.subscribe();
+    let agent = Agent::new(provider, Arc::new(SampleTwice));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "b");
+    let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
+    let samples: Vec<harness_core::Usage> = events
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<harness_core::ModelCallCompleted>())
+        .map(|s| s.usage)
+        .collect();
+    assert_eq!(samples, [usage, harness_core::Usage::default()]);
+    let started =
+        events.iter().filter_map(|e| e.as_any().downcast_ref::<harness_core::ModelCallStarted>());
+    assert!(started.into_iter().all(|s| s.turn.is_none()), "samples attempt no turn");
+    harness.shutdown().await;
+}
+
+/// Makes each call's first attempt against a provider that fails, then lets the call through.
+struct FailFirstAttempt;
+
+#[async_trait]
+impl Middleware<ModelCall> for FailFirstAttempt {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        let failing = ScriptedProvider::new(vec![Step::error("transient")]);
+        let first = next.clone().run(ModelCallReq { provider: failing, ..req.clone() }).await;
+        assert!(first.is_err());
+        next.run(req).await
+    }
+}
+
+/// Samples twice concurrently and commits the first.
+struct TwoSamples;
+
+#[async_trait]
+impl Policy for TwoSamples {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let (a, b) = tokio::join!(
+            session.sample(session.build_request()),
+            session.sample(session.build_request())
+        );
+        let (a, _b) = (a?, b?);
+        session.commit(&a).await?;
+        Ok(a.message)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_samples_number_their_attempts_separately_and_commit_keeps_usage() {
+    let usage = harness_core::Usage { input_tokens: 4, output_tokens: 2, ..Default::default() };
+    let provider =
+        ScriptedProvider::new(vec![Step::text("a").usage(usage), Step::text("b").usage(usage)]);
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let rx = harness.subscribe();
+    let agent = Agent::new(provider, Arc::new(TwoSamples)).layer_model(Arc::new(FailFirstAttempt));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
+
+    let mut attempts: Vec<(u64, u32)> = events
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<harness_core::ModelAttempt>())
+        .map(|a| (a.call, a.attempt))
+        .collect();
+    attempts.sort();
+    assert_eq!(attempts, [(1, 1), (1, 2), (2, 1), (2, 2)]);
+    let failed = events.iter().filter(|e| e.as_any().is::<harness_core::ModelAttemptFailed>());
+    assert_eq!(failed.count(), 2);
+
+    let appended: Vec<Option<harness_core::Usage>> = journal
+        .events_of(handle.id())
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
+        .map(|m| m.usage)
+        .collect();
+    assert_eq!(appended, [None, Some(usage)], "the committed sample keeps its usage");
+    assert_eq!(handle.snapshot().turn, 1);
+    harness.shutdown().await;
+}
+
+/// Waits forever without watching the cancel token.
+struct Stuck;
+
+#[async_trait]
+impl Middleware<ModelCall> for Stuck {
+    async fn handle(&self, _req: ModelCallReq, _next: Next<ModelCall>) -> Result<Outcome> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_ends_a_model_call_whatever_its_middleware_waits_on() {
+    let harness = Harness::builder().build();
+    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(StepOnce))
+        .layer_model(Arc::new(Stuck));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    handle.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), handle.join()).await;
+    assert!(matches!(result, Ok(Err(Error::Cancelled))), "got: {result:?}");
+    harness.shutdown().await;
+}
+
+/// A memory journal whose appends take 200 ms.
+struct SlowJournal(Arc<MemoryJournal>);
+
+#[async_trait]
+impl harness_core::Journal for SlowJournal {
+    async fn append(&self, events: &[Arc<dyn harness_core::Event>]) -> Result<()> {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        self.0.append(events).await
+    }
+    fn load(
+        &self,
+        agent: AgentId,
+    ) -> futures::stream::BoxStream<'static, Result<harness_core::Record>> {
+        self.0.load(agent)
+    }
+    fn agents(&self) -> futures::stream::BoxStream<'static, Result<AgentId>> {
+        self.0.agents()
+    }
+}
+
+/// Abandons a push under a timeout, then pushes again.
+struct AbandonPush;
+
+#[async_trait]
+impl Policy for AbandonPush {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let abandoned = std::time::Duration::from_millis(10);
+        let first = tokio::time::timeout(abandoned, session.push(Message::user("a"))).await;
+        assert!(first.is_err(), "the push is still journaling");
+        session.push(Message::user("b")).await?;
+        unreachable!("the second push must fail")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_dropped_mid_write_fails_every_later_append() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(Arc::new(SlowJournal(journal.clone()))).build();
+    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(AbandonPush));
+    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let result = handle.join().await;
+    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains("dropped")), "{result:?}");
     harness.shutdown().await;
 }

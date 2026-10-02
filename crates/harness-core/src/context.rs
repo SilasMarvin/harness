@@ -3,6 +3,10 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +25,7 @@ use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::mailbox::Address;
 use crate::mailbox::Delivery;
+use crate::mailbox::Endpoint;
 use crate::mailbox::InboxShared;
 use crate::mailbox::Mailbox;
 use crate::mailbox::Signal;
@@ -33,20 +38,36 @@ use crate::runtime::Writer;
 #[derive(Clone)]
 pub struct Cx {
     pub(crate) inner: Arc<CxInner>,
+    /// The model call this `Cx` was handed to middleware for.
+    call: Option<Arc<CallState>>,
+    /// The tool use this `Cx` was handed to a tool call for.
+    tool_use: Option<Arc<str>>,
+}
+
+/// One model call: its id within the agent, and the attempts the model terminal has made at it.
+pub(crate) struct CallState {
+    id: u64,
+    attempts: AtomicU32,
 }
 
 pub(crate) struct CxInner {
     pub(crate) agent_id: AgentId,
     pub(crate) lineage: Lineage,
     pub(crate) scope: CancelScope,
+    /// The scope of the sub-agents it spawns, cancelled when it finishes.
+    pub(crate) children: CancelScope,
     /// Fixed the first time it is read after the agent is cancelled.
     pub(crate) cause: OnceLock<CancelCause>,
     pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
     pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
-    pub(crate) turn: Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) turn: AtomicU32,
+    /// The id of the agent's latest model call.
+    calls: AtomicU64,
     pub(crate) inbox: Arc<InboxShared>,
     pub(crate) writer: Arc<Writer>,
+    /// The registration of a [`for_test`](Cx::for_test) `Cx`, released with its last clone.
+    _endpoint: Option<Endpoint>,
 }
 
 impl Cx {
@@ -65,16 +86,55 @@ impl Cx {
             inner: Arc::new(CxInner {
                 agent_id,
                 lineage,
+                children: scope.child(),
                 scope,
                 cause: OnceLock::new(),
                 events: runtime.events.clone(),
                 extensions: runtime.extensions.clone(),
-                turn: Arc::new(std::sync::atomic::AtomicU32::new(turn)),
+                turn: AtomicU32::new(turn),
+                calls: AtomicU64::new(0),
                 rt: runtime,
                 inbox,
                 writer,
+                _endpoint: None,
             }),
+            call: None,
+            tool_use: None,
         }
+    }
+
+    /// A `Cx` for a new model call, with the call's id.
+    pub(crate) fn for_call(&self) -> (Cx, u64) {
+        let id = self.inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let call = Arc::new(CallState { id, attempts: AtomicU32::new(0) });
+        (Cx { inner: self.inner.clone(), call: Some(call), tool_use: None }, id)
+    }
+
+    /// A `Cx` for the tool call answering tool use `id`.
+    pub(crate) fn for_tool_use(&self, id: &str) -> Cx {
+        Cx { inner: self.inner.clone(), call: None, tool_use: Some(id.into()) }
+    }
+
+    /// The id of the model call this `Cx` belongs to, as reported by its events, and its next
+    /// attempt number, counting this one. `(0, 1)` outside a model call.
+    pub(crate) fn next_attempt(&self) -> (u64, u32) {
+        match &self.call {
+            Some(call) => (call.id, call.attempts.fetch_add(1, Ordering::SeqCst) + 1),
+            None => (0, 1),
+        }
+    }
+
+    /// The id of the model call this `Cx` was handed to middleware for: it numbers the agent's
+    /// model calls from 1, and events of the call carry it. `None` outside model-call middleware.
+    pub fn model_call_id(&self) -> Option<u64> {
+        self.call.as_ref().map(|c| c.id)
+    }
+
+    /// The id of the tool use this `Cx` was handed to a tool for; `None` outside a tool call. A
+    /// sub-agent spawned with this `Cx` records it in
+    /// [`AgentSpawned::tool_use`](crate::AgentSpawned::tool_use).
+    pub fn tool_use_id(&self) -> Option<&str> {
+        self.tool_use.as_deref()
     }
 
     /// This agent's id.
@@ -97,10 +157,11 @@ impl Cx {
         self.inner.lineage.depth()
     }
 
-    /// Model calls this agent has started, counting those before a resume. During a call, that
-    /// call's number.
+    /// Turns this agent has completed: the assistant messages in its history, counting those
+    /// before a resume. A model call in progress attempts turn `turn() + 1`; one that fails
+    /// counts nothing.
     pub fn turn(&self) -> u32 {
-        self.inner.turn.load(std::sync::atomic::Ordering::Relaxed)
+        self.inner.turn.load(Ordering::SeqCst)
     }
 
     /// This agent's cancellation token. It is cancelled with the agent and its ancestors.
@@ -135,7 +196,7 @@ impl Cx {
     }
 
     /// Reserve an inbox for an agent this agent will spawn. See [`Mailbox`].
-    pub fn mailbox(&self) -> Result<Mailbox> {
+    pub fn mailbox(&self) -> Mailbox {
         self.inner.rt.mailbox()
     }
 
@@ -150,29 +211,46 @@ impl Cx {
         to.send(Signal::Deliver(delivery)).await
     }
 
-    /// Send `content` to `to` and wait for the recipient to answer with [`Cx::reply`]. The reply
-    /// is handed straight to this call and never enters this agent's inbox. Fails with
-    /// [`Error::Cancelled`] if this agent is cancelled and [`Error::Closed`] if this agent finishes
-    /// first. Closing this agent's inbox does not affect a request in flight.
-    pub async fn request(&self, to: &Address, content: Content) -> Result<Delivery> {
-        let me = self.agent_id();
-        let correlation = uuid::Uuid::now_v7();
-        let mut pending = self.inner.inbox.expect_reply(correlation)?;
-        to.send(Signal::Deliver(Delivery::new(Some(me), content, Some(correlation), Some(me))))
-            .await?;
-        tokio::select! {
-            biased;
-            _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
-            reply = pending.wait() => reply,
-        }
+    /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
+    /// [`Cx::reply`]. Pass [`Duration::MAX`] to wait as long as the recipient runs. The reply is
+    /// handed straight to this call and never enters this agent's inbox. Closing this agent's
+    /// inbox does not affect a request in flight.
+    ///
+    /// Fails with [`Error::NoReply`] if the recipient stops without replying,
+    /// [`Error::ErrorReply`] if it answers with [`reply_error`](Self::reply_error),
+    /// [`Error::TimedOut`] once `timeout` expires, [`Error::Cancelled`] if this agent is
+    /// cancelled, and [`Error::Closed`] if this agent finishes first. A reply that arrives after
+    /// the request failed is refused, and its sender's `reply` fails with
+    /// [`Error::RequestWithdrawn`].
+    pub async fn request(
+        &self,
+        to: &Address,
+        content: Content,
+        timeout: Duration,
+    ) -> Result<Delivery> {
+        let cancel = &self.inner.scope.token;
+        crate::mailbox::request(
+            self.agent_id(),
+            &self.inner.inbox,
+            to,
+            content,
+            timeout,
+            Some(cancel),
+        )
+        .await
     }
 
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
-    /// reply.
+    /// reply and [`Error::RequestWithdrawn`] if the sender has stopped waiting.
     pub async fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
-        let reply_to = to.reply_to().ok_or(Error::NoReplyTo)?;
-        let delivery = Delivery::new(Some(self.agent_id()), content, to.correlation(), None);
-        self.address_of(reply_to).send(Signal::Deliver(delivery)).await
+        crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, false)
+    }
+
+    /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
+    /// holding `message`. Fails as [`reply`](Self::reply) does.
+    pub async fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
+        let content = crate::content::text_content(message);
+        crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, true)
     }
 
     /// Wait until this agent's inbox holds at least one signal, a delivery or an interrupt.
@@ -267,19 +345,22 @@ impl Cx {
     }
 
     /// Build a `Cx` for testing a `Tool` outside an agent. The returned `Cx` belongs to a "test
-    /// agent" that never runs: it has a registered `AgentId`, an open inbox that nothing drains, a
-    /// cancel token of its own that shutdown also cancels, and the runtime's extensions, but no
-    /// session or policy. Requests made through it receive their replies.
+    /// agent" that never runs: an [`Endpoint`] with a cancel token of its own that shutdown also
+    /// cancels, and the runtime's extensions, but no session or policy. Requests made through it
+    /// receive their replies. Its id is unregistered when the last clone drops.
     ///
     /// The test agent is a root agent. Sub-agents spawned from this `Cx` have it as their parent.
     /// It does not appear in the event log unless a tool emits or records events on its behalf.
+    /// To exchange messages with agents from outside any agent, use
+    /// [`Harness::endpoint`](crate::Harness::endpoint).
     pub fn for_test(harness: &crate::runtime::Harness) -> Self {
         let shared = harness.shared.clone();
-        let (id, inbox, _) =
-            shared.mailbox().expect("the router registers a fresh agent id").into_parts();
-        let inbox = inbox.shared().clone();
+        let endpoint = Endpoint::new(shared.router.clone());
+        let (id, inbox) = (endpoint.id(), endpoint.shared().clone());
         let scope = shared.root.child();
-        Self::for_agent(id, Lineage::root(), 0, scope, shared, inbox, Writer::new())
+        let mut cx = Self::for_agent(id, Lineage::root(), 0, scope, shared, inbox, Writer::new());
+        Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
+        cx
     }
 }
 

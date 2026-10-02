@@ -455,7 +455,7 @@ async fn assembler_stitches_partial_json_into_tool_use() {
 }
 
 #[tokio::test]
-async fn assembler_captures_thinking_signature() {
+async fn assembler_streams_thinking_deltas_and_captures_signature() {
     let events = vec![
         sse(
             r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-test","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}"#,
@@ -484,12 +484,19 @@ async fn assembler_captures_thinking_signature() {
     ];
 
     let mut s = std::pin::pin!(assemble(sse_stream(events)));
+    let mut thinking_deltas = Vec::new();
+    let mut text_deltas = Vec::new();
     let mut done = None;
     while let Some(ev) = s.next().await {
-        if let ProviderEvent::Done { content, .. } = ev {
-            done = Some(content);
+        match ev {
+            ProviderEvent::Delta(Delta::Thinking(t)) => thinking_deltas.push(t),
+            ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
+            ProviderEvent::Done { content, .. } => done = Some(content),
+            ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
         }
     }
+    assert_eq!(thinking_deltas, ["Hmm", ", maybe"]);
+    assert_eq!(text_deltas, ["answer"]);
     let content = done.expect("Done event");
     assert_eq!(content.len(), 2);
     let thinking = content[0].as_any().downcast_ref::<Thinking>().expect("thinking block");

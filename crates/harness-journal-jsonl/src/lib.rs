@@ -5,12 +5,16 @@
 //! once to recover the next sequence number and an index of each agent's records, so
 //! [`Journal::load`] reads only that agent's lines. A final line without a newline is an append
 //! that never returned (the process died mid-write); opening truncates it.
+//!
+//! An open journal holds an exclusive advisory lock on its file, so no other `JsonlJournal`, in
+//! this process or another, can append to it at the same time.
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -67,21 +71,36 @@ struct EventHeader {
 }
 
 impl JsonlJournal {
-    /// Open the journal at `path`, creating it and its parent directories if needed.
+    /// Open the journal at `path`, creating it and its parent directories if needed. The file
+    /// stays locked until the journal is dropped.
     ///
-    /// Fails if a complete line is not a record or sequence numbers do not increase.
+    /// Fails if another journal holds the file open, a complete line is not a record, or sequence
+    /// numbers do not increase.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)
-            .await?;
+            .await?
+            .into_std()
+            .await;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::Journal(format!(
+                    "{}: journal is still open, in this process or another",
+                    path.display()
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut file = File::from_std(file);
 
         let mut lines: HashMap<AgentId, Vec<Line>> = HashMap::new();
         let mut next_seq = 0;
@@ -163,11 +182,30 @@ impl Journal for JsonlJournal {
             .map_err(|e| Error::Journal(format!("{}: append failed: {e}", self.path.display())))?
     }
 
+    fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>> {
+        let (state, path) = (Arc::downgrade(&self.state), self.path.clone());
+        Box::pin(async_stream::try_stream! {
+            let mut agents: Vec<(u64, AgentId)> = open_state(&state, &path)?
+                .lock()
+                .await
+                .lines
+                .iter()
+                .map(|(agent, lines)| (lines[0].offset, *agent))
+                .collect();
+            agents.sort();
+            for (_, agent) in agents {
+                yield agent;
+            }
+        })
+    }
+
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
         let path = self.path.clone();
-        let state = self.state.clone();
+        let state = Arc::downgrade(&self.state);
         Box::pin(async_stream::try_stream! {
+            let state = open_state(&state, &path)?;
             let lines = state.lock().await.lines.get(&agent).cloned().unwrap_or_default();
+            drop(state);
             if lines.is_empty() {
                 return;
             }
@@ -184,6 +222,12 @@ impl Journal for JsonlJournal {
             }
         })
     }
+}
+
+/// The journal's state, unless the journal has been dropped. Streams hold the state weakly, so
+/// that an unfinished stream does not keep the file locked.
+fn open_state(state: &Weak<Mutex<State>>, path: &Path) -> Result<Arc<Mutex<State>>, Error> {
+    state.upgrade().ok_or_else(|| Error::Journal(format!("{}: journal closed", path.display())))
 }
 
 async fn append_locked(

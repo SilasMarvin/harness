@@ -12,16 +12,22 @@ use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Result;
 use harness_core::Role;
+use harness_core::Text;
 
 /// Drops older messages from the request so it holds at most `max_messages`. Only the request is
 /// rewritten; the agent's history and journal keep every message.
 ///
 /// The request keeps its head (the leading system messages and the first message after them,
-/// normally the task prompt) and the longest run of most recent messages that fits. Messages are
-/// dropped in whole units: an assistant message that uses tools is kept or dropped together with
-/// the tool messages answering it, and the retained run never starts with a tool message. The head
-/// and the most recent unit are always kept, so a request whose head and last unit alone exceed
-/// `max_messages` is sent with just those.
+/// normally the task prompt) and the longest run of most recent messages that fits. The head counts
+/// toward `max_messages`: with a system prompt and a task prompt, `Compact::new(4)` keeps the two
+/// most recent messages. Messages are dropped in whole units: an assistant message that uses tools
+/// is kept or dropped together with the tool messages answering it, and the retained run never
+/// starts with a tool message. The head and the most recent unit are always kept, so a request
+/// whose head and last unit alone exceed `max_messages` is sent with just those.
+///
+/// When anything is dropped, the model is told: a user message reading
+/// `[N earlier messages omitted]` follows the head. It is not counted toward `max_messages`, and
+/// the head is sent unchanged, so a provider's prompt cache of it still applies.
 #[derive(Debug)]
 pub struct Compact {
     max_messages: usize,
@@ -54,7 +60,17 @@ impl Compact {
         // `units` attaches every answered tool message to its assistant message, so a unit that
         // starts with a tool message answers nothing in the request.
         let tail = rest[tail_start..].iter().skip_while(|u| messages[u.start].role == Role::Tool);
-        head.iter().chain(tail).flat_map(|u| messages[u.clone()].iter().cloned()).collect()
+        let mut out: Vec<Arc<Message>> =
+            head.iter().flat_map(|u| messages[u.clone()].iter().cloned()).collect();
+        let tail: Vec<Arc<Message>> =
+            tail.flat_map(|u| messages[u.clone()].iter().cloned()).collect();
+        let omitted = messages.len() - out.len() - tail.len();
+        if omitted > 0 {
+            let marker = Text { text: format!("[{omitted} earlier messages omitted]") };
+            out.push(Arc::new(Message::new(Role::User, vec![Box::new(marker)])));
+        }
+        out.extend(tail);
+        out
     }
 }
 

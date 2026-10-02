@@ -2,34 +2,39 @@
 //! used to reach it.
 //!
 //! Every agent has an inbox registered with the runtime under its [`AgentId`]. Senders hold an
-//! [`Address`], and the runtime hands each signal to the recipient's inbox.
+//! [`Address`], and the runtime hands each signal to the recipient's inbox. Code outside any agent
+//! takes part through an [`Endpoint`].
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::content::Content;
 use crate::content::clone_content;
+use crate::content::text_of;
 use crate::error::Error;
 use crate::error::Result;
 use crate::id::AgentId;
 use crate::router::Router;
 
 /// A message for an agent, built by [`Cx::send`](crate::Cx::send),
-/// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), or
-/// [`Harness::send`](crate::Harness::send). It carries the sending agent as `from` (`None` from
-/// outside any agent).
+/// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), the same methods on
+/// [`Endpoint`], or [`Harness::send`](crate::Harness::send).
 #[derive(Debug)]
 pub struct Delivery {
     from: Option<AgentId>,
     content: Content,
     correlation: Option<Uuid>,
     reply_to: Option<AgentId>,
+    error: bool,
+    withdrawn: Option<CancellationToken>,
 }
 
 impl Delivery {
@@ -39,10 +44,11 @@ impl Delivery {
         correlation: Option<Uuid>,
         reply_to: Option<AgentId>,
     ) -> Self {
-        Self { from, content, correlation, reply_to }
+        Self { from, content, correlation, reply_to, error: false, withdrawn: None }
     }
 
-    /// The sending agent; `None` when sent from outside any agent.
+    /// The sending agent or [`Endpoint`]; `None` when sent with
+    /// [`Harness::send`](crate::Harness::send).
     pub fn from(&self) -> Option<AgentId> {
         self.from
     }
@@ -57,14 +63,41 @@ impl Delivery {
         self.content
     }
 
+    /// The concatenated text of the content's [`Text`](crate::Text) blocks.
+    pub fn text(&self) -> String {
+        text_of(&self.content)
+    }
+
     /// Pairs a request with its reply.
     pub fn correlation(&self) -> Option<Uuid> {
         self.correlation
     }
 
-    /// The agent expecting a reply, if the sender asked for one.
+    /// Who is waiting for a reply, if the sender asked for one. Answer with
+    /// [`Cx::reply`](crate::Cx::reply) or [`Endpoint::reply`].
     pub fn reply_to(&self) -> Option<AgentId> {
         self.reply_to
+    }
+
+    /// Whether this is a request whose sender has stopped waiting for the reply: it has its
+    /// reply, timed out, was cancelled, or finished. A policy can skip such a request. Always
+    /// `false` for a delivery that is not a request.
+    pub fn is_withdrawn(&self) -> bool {
+        self.withdrawn.as_ref().is_some_and(CancellationToken::is_cancelled)
+    }
+
+    /// Completes once [`is_withdrawn`](Self::is_withdrawn) is true, so a policy can stop serving
+    /// a request nobody waits for. Never completes for a delivery that is not a request.
+    pub async fn withdrawn(&self) {
+        match &self.withdrawn {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// A reply answers a request: it carries the request's correlation and asks for no reply.
+    fn is_reply(&self) -> bool {
+        self.correlation.is_some() && self.reply_to.is_none()
     }
 }
 
@@ -75,6 +108,8 @@ impl Clone for Delivery {
             content: clone_content(&self.content),
             correlation: self.correlation,
             reply_to: self.reply_to,
+            error: self.error,
+            withdrawn: self.withdrawn.clone(),
         }
     }
 }
@@ -91,6 +126,8 @@ pub enum Signal {
 pub(crate) struct InboxShared {
     state: Mutex<InboxState>,
     notify: Notify,
+    /// Cancelled when the inbox's owner stops, so requests it holds fail rather than wait.
+    stopped: CancellationToken,
 }
 
 struct InboxState {
@@ -100,7 +137,7 @@ struct InboxState {
     pending: BTreeMap<Uuid, oneshot::Sender<Delivery>>,
     /// No more signals are queued. Replies to pending requests are still handed over.
     closed: bool,
-    /// The agent has stopped: nothing is accepted, and no request can await a reply.
+    /// The owner has stopped: nothing is accepted, and no request can await a reply.
     finished: bool,
 }
 
@@ -114,24 +151,24 @@ impl InboxShared {
                 finished: false,
             }),
             notify: Notify::new(),
+            stopped: CancellationToken::new(),
         })
     }
 
-    /// A reply whose correlation matches a pending request completes that request, even after
-    /// [`close`](Self::close); everything else is queued. A request is never taken for a reply,
-    /// even one an agent sent to itself, which shares its pending request's correlation.
+    /// A reply completes the pending request it answers, even after [`close`](Self::close), and
+    /// fails with [`Error::RequestWithdrawn`] when that request is no longer pending. Every other
+    /// signal is queued.
     fn push(&self, signal: Signal) -> Result<()> {
         let mut state = self.state.lock();
         let signal = match signal {
-            Signal::Deliver(d) if d.reply_to.is_some() => Signal::Deliver(d),
-            Signal::Deliver(d) => match d.correlation.and_then(|c| state.pending.remove(&c)) {
-                Some(waiter) => match waiter.send(d) {
-                    Ok(()) => return Ok(()),
-                    Err(d) => Signal::Deliver(d),
-                },
-                None => Signal::Deliver(d),
-            },
-            Signal::Interrupt => Signal::Interrupt,
+            Signal::Deliver(d) if d.is_reply() => {
+                let waiter = d.correlation.and_then(|c| state.pending.remove(&c));
+                return match waiter {
+                    Some(waiter) => waiter.send(d).map_err(|_| Error::RequestWithdrawn),
+                    None => Err(Error::RequestWithdrawn),
+                };
+            }
+            other => other,
         };
         if state.closed {
             return Err(Error::Closed);
@@ -149,14 +186,21 @@ impl InboxShared {
         self.notify.notify_waiters();
     }
 
-    /// Close the inbox and fail every pending request, for an agent that has stopped.
+    /// Close the inbox, fail every pending request, and fail requests waiting on this owner, for
+    /// an owner that has stopped.
     pub(crate) fn finish(&self) {
         let mut state = self.state.lock();
         state.closed = true;
         state.finished = true;
         state.pending.clear();
+        state.queue.clear();
         drop(state);
+        self.stopped.cancel();
         self.notify.notify_waiters();
+    }
+
+    pub(crate) fn stopped(&self) -> CancellationToken {
+        self.stopped.clone()
     }
 
     async fn recv(&self) -> Option<Signal> {
@@ -202,16 +246,23 @@ impl InboxShared {
             return Err(Error::Closed);
         }
         state.pending.insert(correlation, tx);
-        Ok(PendingReply { inbox: self.clone(), correlation, rx })
+        Ok(PendingReply {
+            inbox: self.clone(),
+            correlation,
+            rx,
+            withdrawn: CancellationToken::new(),
+        })
     }
 }
 
 /// A registered request awaiting its reply. Dropping it withdraws the request, so a late reply is
-/// queued as an ordinary delivery.
+/// refused with [`Error::RequestWithdrawn`], and cancels `withdrawn`, which the request's delivery
+/// carries to its recipient.
 pub(crate) struct PendingReply {
     inbox: Arc<InboxShared>,
     correlation: Uuid,
     rx: oneshot::Receiver<Delivery>,
+    withdrawn: CancellationToken,
 }
 
 impl PendingReply {
@@ -223,10 +274,68 @@ impl PendingReply {
 impl Drop for PendingReply {
     fn drop(&mut self) {
         self.inbox.state.lock().pending.remove(&self.correlation);
+        self.withdrawn.cancel();
     }
 }
 
-/// The receiving side of an agent's inbox, owned by its [`crate::Session`].
+/// Send `content` from `me` to `to` as a request and wait for its reply. `cancel`, when given,
+/// abandons the wait with [`Error::Cancelled`]. A reply sent with `reply_error` fails with
+/// [`Error::ErrorReply`].
+pub(crate) async fn request(
+    me: AgentId,
+    inbox: &Arc<InboxShared>,
+    to: &Address,
+    content: Content,
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<Delivery> {
+    let correlation = Uuid::now_v7();
+    let mut pending = inbox.expect_reply(correlation)?;
+    let route = to.router.route(to.id)?;
+    let stopped = route.shared.stopped();
+    let delivery = Delivery {
+        withdrawn: Some(pending.withdrawn.clone()),
+        ..Delivery::new(Some(me), content, Some(correlation), Some(me))
+    };
+    route.push(Signal::Deliver(delivery)).map_err(|e| unreachable_as_unknown(e, to.id))?;
+    let cancelled = async {
+        match cancel {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    // A reply already handed over wins over everything else, so its sender is never told it
+    // was received when it was not.
+    tokio::select! {
+        biased;
+        reply = pending.wait() => match reply? {
+            reply if reply.error => Err(Error::ErrorReply(reply.text())),
+            reply => Ok(reply),
+        },
+        _ = cancelled => Err(Error::Cancelled),
+        _ = stopped.cancelled() => Err(Error::NoReply(to.id)),
+        _ = tokio::time::sleep(timeout) => Err(Error::TimedOut),
+    }
+}
+
+/// Answer `to` with `content`, from `me`; with `error`, the requester's `request` fails with
+/// [`Error::ErrorReply`] holding the content's text.
+pub(crate) fn reply(
+    router: &Router,
+    me: AgentId,
+    to: &Delivery,
+    content: Content,
+    error: bool,
+) -> Result<()> {
+    let requester = to.reply_to().ok_or(Error::NoReplyTo)?;
+    let delivery = Delivery { error, ..Delivery::new(Some(me), content, to.correlation(), None) };
+    match router.deliver(requester, Signal::Deliver(delivery)) {
+        Err(Error::UnknownAgent(_)) => Err(Error::RequestWithdrawn),
+        other => other,
+    }
+}
+
+/// The receiving side of an inbox, owned by its agent's [`crate::Session`] or an [`Endpoint`].
 pub(crate) struct Inbox {
     shared: Arc<InboxShared>,
 }
@@ -250,28 +359,29 @@ impl Inbox {
     }
 }
 
-/// The push side of an inbox. The router holds one per registered agent.
+/// The push side of an inbox. The router holds one per registered id.
 #[derive(Clone)]
-pub(crate) struct Endpoint {
+pub(crate) struct Route {
     shared: Arc<InboxShared>,
 }
 
-impl Endpoint {
-    /// Hand `signal` to the inbox. Fails with [`Error::Closed`] once the agent has finished or
-    /// its inbox was closed, unless `signal` is the reply to one of the agent's pending
-    /// [`Cx::request`](crate::Cx::request)s.
+impl Route {
+    /// Hand `signal` to the inbox. Fails with [`Error::Closed`] once the inbox is closed, unless
+    /// `signal` is a reply.
     pub(crate) fn push(&self, signal: Signal) -> Result<()> {
         self.shared.push(signal)
     }
 }
 
-impl std::fmt::Debug for Endpoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Endpoint").finish_non_exhaustive()
+/// A sender sees a closed inbox the same as a missing one: nothing at `id` accepts signals.
+pub(crate) fn unreachable_as_unknown(e: Error, id: AgentId) -> Error {
+    match e {
+        Error::Closed => Error::UnknownAgent(id),
+        other => other,
     }
 }
 
-/// How to reach an agent.
+/// How to reach an agent or an [`Endpoint`].
 #[derive(Clone)]
 pub struct Address {
     id: AgentId,
@@ -283,17 +393,18 @@ impl Address {
         Self { id, router }
     }
 
-    /// The agent's id.
+    /// The id it reaches.
     pub fn id(&self) -> AgentId {
         self.id
     }
 
-    /// Route `signal` to the agent. [`Delivery`] has no public constructor, so this sends
+    /// Route `signal` to the inbox. [`Delivery`] has no public constructor, so this sends
     /// [`Signal::Interrupt`] or forwards an existing delivery unchanged. Use
-    /// [`Cx::send`](crate::Cx::send) or [`Harness::send`](crate::Harness::send) to send content.
+    /// [`Cx::send`](crate::Cx::send), [`Endpoint::send`], or
+    /// [`Harness::send`](crate::Harness::send) to send content.
     ///
-    /// Fails with [`Error::Closed`] or [`Error::UnknownAgent`] when the agent is gone (or, for an
-    /// unspawned [`Mailbox`], was never going to run).
+    /// Fails with [`Error::UnknownAgent`] when nothing at this address accepts signals, and with
+    /// [`Error::RequestWithdrawn`] for a reply nobody waits for.
     pub async fn send(&self, signal: Signal) -> Result<()> {
         self.router.deliver(self.id, signal)
     }
@@ -310,7 +421,8 @@ impl std::fmt::Debug for Address {
 /// [`Cx::mailbox`](crate::Cx::mailbox); the id is registered immediately, so signals sent before
 /// the spawn are queued. Pass it to
 /// [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and the spawned agent takes this id.
-/// Dropping an unspawned mailbox closes it and unregisters the id.
+/// Dropping an unspawned mailbox closes it, unregisters the id, and fails requests sent to it
+/// with [`Error::NoReply`].
 pub struct Mailbox {
     id: AgentId,
     inbox: Option<Inbox>,
@@ -318,14 +430,14 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
-    pub(crate) fn reserve(router: Arc<Router>) -> Result<Self> {
-        Self::adopt(router, AgentId::new())
+    pub(crate) fn reserve(router: Arc<Router>) -> Self {
+        Self::adopt(router, AgentId::new()).expect("a fresh agent id is never registered")
     }
 
     /// Reserve an inbox under an existing id. Fails if `id` is already registered.
     pub(crate) fn adopt(router: Arc<Router>, id: AgentId) -> Result<Self> {
         let inbox = Inbox::new();
-        router.register(id, Endpoint { shared: inbox.shared.clone() })?;
+        router.register(id, Route { shared: inbox.shared.clone() })?;
         Ok(Self { id, inbox: Some(inbox), router })
     }
 
@@ -360,6 +472,91 @@ impl std::fmt::Debug for Mailbox {
     }
 }
 
+/// A registered inbox with no agent behind it, for code outside any agent (such as `main`) to
+/// exchange messages with agents: receive deliveries, send, make requests, and reply. Create one
+/// with [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent: nothing journals its
+/// messages, and it has no lineage, middleware, or cancellation.
+///
+/// Dropping it unregisters its id. Requests agents made to it then fail with [`Error::NoReply`],
+/// and replies to its own requests are refused.
+pub struct Endpoint {
+    mailbox: Mailbox,
+}
+
+impl Endpoint {
+    pub(crate) fn new(router: Arc<Router>) -> Self {
+        Self { mailbox: Mailbox::reserve(router) }
+    }
+
+    fn inbox(&self) -> &Inbox {
+        self.mailbox.inbox.as_ref().expect("an endpoint's mailbox is never split")
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<InboxShared> {
+        self.inbox().shared()
+    }
+
+    /// Its id, which [`Delivery::from`] reports for what it sends.
+    pub fn id(&self) -> AgentId {
+        self.mailbox.id
+    }
+
+    /// Its address, for agents to send to.
+    pub fn address(&self) -> Address {
+        self.mailbox.address()
+    }
+
+    /// The next signal sent to it, waiting for one. Nothing ends the wait but a signal, shutdown
+    /// included; bound it with a timeout or select if needed.
+    pub async fn recv(&self) -> Signal {
+        self.inbox().recv().await.expect("an endpoint's inbox closes only when it drops")
+    }
+
+    /// The next queued signal, without waiting.
+    pub fn try_recv(&self) -> Option<Signal> {
+        self.inbox().try_recv()
+    }
+
+    /// Send `content` to `to`.
+    pub async fn send(&self, to: &Address, content: Content) -> Result<()> {
+        to.send(Signal::Deliver(Delivery::new(Some(self.id()), content, None, None))).await
+    }
+
+    /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
+    /// [`Cx::reply`](crate::Cx::reply). Pass [`Duration::MAX`] to wait as long as the recipient
+    /// runs. The reply is handed straight to this call and never enters this endpoint's inbox.
+    ///
+    /// Fails with [`Error::NoReply`] if the recipient stops without replying,
+    /// [`Error::ErrorReply`] if it answers with [`reply_error`](crate::Cx::reply_error), and
+    /// [`Error::TimedOut`] once `timeout` expires. A reply that arrives after a failure is refused.
+    pub async fn request(
+        &self,
+        to: &Address,
+        content: Content,
+        timeout: Duration,
+    ) -> Result<Delivery> {
+        request(self.id(), self.shared(), to, content, timeout, None).await
+    }
+
+    /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
+    /// reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
+    pub async fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
+        reply(&self.mailbox.router, self.id(), to, content, false)
+    }
+
+    /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
+    /// holding `message`. Fails as [`reply`](Self::reply) does.
+    pub async fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
+        reply(&self.mailbox.router, self.id(), to, crate::content::text_content(message), true)
+    }
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint").field("id", &self.id()).finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,7 +569,7 @@ mod tests {
 
     fn reserve() -> (Arc<Router>, Mailbox) {
         let router = Arc::new(Router::default());
-        let mailbox = Mailbox::reserve(router.clone()).unwrap();
+        let mailbox = Mailbox::reserve(router.clone());
         (router, mailbox)
     }
 
@@ -452,14 +649,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_reply_is_queued_after_request_is_withdrawn() {
+    async fn late_reply_is_refused_after_request_is_withdrawn() {
         let inbox = Inbox::new();
         let correlation = Uuid::now_v7();
         drop(inbox.shared.expect_reply(correlation).unwrap());
-        inbox
-            .shared
-            .push(Signal::Deliver(Delivery::new(None, text("late"), Some(correlation), None)))
-            .unwrap();
-        assert!(matches!(inbox.try_recv(), Some(Signal::Deliver(_))));
+        let late = Delivery::new(None, text("late"), Some(correlation), None);
+        assert!(matches!(inbox.shared.push(Signal::Deliver(late)), Err(Error::RequestWithdrawn)));
+        assert!(inbox.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_request_to_a_mailbox_dropped_unanswered_fails_with_no_reply() {
+        let router = Arc::new(Router::default());
+        let me = Endpoint::new(router.clone());
+        let mailbox = Mailbox::reserve(router);
+        let to = mailbox.address();
+        let request = me.request(&to, text("q"), Duration::MAX);
+        let drop_mailbox = async move {
+            tokio::task::yield_now().await;
+            drop(mailbox);
+        };
+        let (result, ()) = tokio::join!(request, drop_mailbox);
+        assert!(matches!(result, Err(Error::NoReply(id)) if id == to.id()), "got: {result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_times_out_and_its_late_reply_is_refused() {
+        let router = Arc::new(Router::default());
+        let (asker, answerer) = (Endpoint::new(router.clone()), Endpoint::new(router));
+        let result = asker.request(&answerer.address(), text("q"), Duration::from_secs(5)).await;
+        assert!(matches!(result, Err(Error::TimedOut)), "got: {result:?}");
+        let Signal::Deliver(request) = answerer.recv().await else { panic!("expected a request") };
+        let late = answerer.reply(&request, text("a")).await;
+        assert!(matches!(late, Err(Error::RequestWithdrawn)), "got: {late:?}");
+    }
+
+    #[tokio::test]
+    async fn endpoints_request_and_reply() {
+        let router = Arc::new(Router::default());
+        let (asker, answerer) = (Endpoint::new(router.clone()), Endpoint::new(router));
+        let to = answerer.address();
+        let ask = asker.request(&to, text("ping"), Duration::MAX);
+        let answer = async {
+            let Signal::Deliver(request) = answerer.recv().await else {
+                panic!("expected a request")
+            };
+            assert_eq!(request.from(), Some(asker.id()));
+            answerer.reply(&request, text("pong")).await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(ask, answer);
+        assert_eq!(reply.unwrap().text(), "pong");
+        assert!(asker.try_recv().is_none(), "a reply never enters the inbox");
+    }
+
+    #[tokio::test]
+    async fn a_closed_inbox_is_unknown_to_senders() {
+        let (router, mailbox) = reserve();
+        mailbox.inbox.as_ref().unwrap().shared.close();
+        let err = router.deliver(mailbox.id(), Signal::Interrupt).unwrap_err();
+        assert!(matches!(err, Error::UnknownAgent(id) if id == mailbox.id()), "got: {err:?}");
     }
 }

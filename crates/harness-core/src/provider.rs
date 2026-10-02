@@ -73,12 +73,15 @@ impl From<String> for StopReason {
     }
 }
 
-/// Live streaming deltas. They drive `TextDelta` events and are never stored in
-/// history; the final content arrives in `ProviderEvent::Done`.
+/// Live streaming deltas. They drive [`TextDelta`](crate::TextDelta) and
+/// [`ThinkingDelta`](crate::ThinkingDelta) events and are never stored in history; the final
+/// content arrives in `ProviderEvent::Done`.
 #[derive(Debug)]
 pub enum Delta {
     /// A piece of reply text.
     Text(String),
+    /// A piece of reasoning text.
+    Thinking(String),
 }
 
 /// One item of a [`Provider::complete`] stream. A successful stream ends with `Done`.
@@ -252,7 +255,8 @@ pub enum ToolChoice {
 /// Per-agent model settings. `None` and empty fields leave the provider's default.
 #[derive(Clone, Debug)]
 pub struct ModelParams {
-    /// Model name.
+    /// Model name. Like `extra`, it belongs to the agent: a middleware that sends the request to
+    /// a different provider should set the model that provider expects.
     pub model: Option<String>,
     /// Sampling temperature.
     pub temperature: Option<f32>,
@@ -262,7 +266,9 @@ pub struct ModelParams {
     pub stop: Vec<String>,
     /// Tool choice.
     pub tool_choice: Option<ToolChoice>,
-    /// Provider-specific request fields, merged into the request body.
+    /// Provider-specific request fields, merged into the request body. They belong to the agent,
+    /// not to a provider: a middleware that sends the request to a different provider (a
+    /// fallback, say) sends these fields too, so it should rewrite them for that provider.
     pub extra: Map<String, Value>,
 }
 
@@ -316,9 +322,4 @@ pub trait Provider: Send + Sync {
     /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
     /// yields a [`ProviderEvent::Error`].
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent>;
-
-    /// Optional model-specific token count for compaction middleware. Default: unknown.
-    fn count_tokens(&self, _messages: &[Arc<Message>]) -> Option<usize> {
-        None
-    }
 }

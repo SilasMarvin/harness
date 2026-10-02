@@ -73,3 +73,20 @@ pub async fn call(
 pub fn request(messages: Vec<Arc<Message>>) -> Request {
     Request { messages, tools: Vec::new(), params: ModelParams::default() }
 }
+
+/// `out` without the marker [`Compact`](harness_middleware::Compact) adds when it drops messages,
+/// checking that the marker is there exactly when messages of `input` are missing, and counts them.
+pub fn strip_marker(input: &[Arc<Message>], mut out: Vec<Arc<Message>>) -> Vec<Arc<Message>> {
+    let marker = out.iter().position(|m| {
+        m.role == harness_core::Role::User && m.text().ends_with(" earlier messages omitted]")
+    });
+    match marker {
+        Some(i) => {
+            let marker = out.remove(i);
+            let omitted = input.len() - out.len();
+            assert_eq!(marker.text(), format!("[{omitted} earlier messages omitted]"));
+        }
+        None => assert_eq!(out.len(), input.len(), "messages were dropped without a marker"),
+    }
+    out
+}

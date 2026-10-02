@@ -1,9 +1,8 @@
 //! Spawn builder and [`Spawner`] trait.
 //!
 //! `Harness::spawn(agent)` and `Cx::spawn(agent)` both return a
-//! [`SpawnBuilder`]. The builder collects the seed (prompt, history, or
-//! resume target) and optional inbox, then dispatches via the [`Spawner`] trait
-//! at `execute()` time.
+//! [`SpawnBuilder`]. The builder collects the seed (a prompt or history), the agent to resume,
+//! and an optional inbox, then dispatches via the [`Spawner`] trait at `execute()` time.
 //! `Harness` and `Cx` each implement `Spawner`; the implementations differ in
 //! the lineage and cancel token they give the new agent.
 
@@ -23,6 +22,7 @@ use crate::content::ToolUse;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentSpawned;
+use crate::event::MessageAppended;
 use crate::id::AgentId;
 use crate::journal::Record;
 use crate::journal::project;
@@ -41,14 +41,21 @@ use crate::runtime::RuntimeShared;
 /// Both run the same chain: runtime spawn middleware, then the child agent's spawn middleware,
 /// then the terminal. They differ in the lineage and cancel token the new agent gets.
 pub trait Spawner: sealed::Sealed + Send + Sync {
-    /// Run the spawn chain for `agent`.
+    /// Run the spawn chain for `spawn`.
     fn dispatch(
         &self,
-        agent: Agent,
-        seed: Vec<Arc<Message>>,
-        inbox: Option<Mailbox>,
-        resume_from: Option<AgentId>,
+        spawn: PendingSpawn,
     ) -> Pin<Box<dyn Future<Output = Result<AgentHandle>> + Send + '_>>;
+}
+
+/// A spawn a [`SpawnBuilder`] has configured, handed to its [`Spawner`]. Only core builds one, so
+/// `SpawnBuilder::execute` is the only way to spawn.
+pub struct PendingSpawn {
+    agent: Agent,
+    seed: Vec<Arc<Message>>,
+    inbox: Option<Mailbox>,
+    resume: Option<AgentId>,
+    detached: bool,
 }
 
 mod sealed {
@@ -60,13 +67,11 @@ mod sealed {
 impl Spawner for Harness {
     fn dispatch(
         &self,
-        agent: Agent,
-        seed: Vec<Arc<Message>>,
-        inbox: Option<Mailbox>,
-        resume_from: Option<AgentId>,
+        spawn: PendingSpawn,
     ) -> Pin<Box<dyn Future<Output = Result<AgentHandle>> + Send + '_>> {
+        let PendingSpawn { agent, seed, inbox, resume, detached: _ } = spawn;
         Box::pin(async move {
-            let (resume, inbox, lineage) = match resume_from {
+            let (resume, inbox, lineage) = match resume {
                 None => (None, inbox, Lineage::root()),
                 Some(id) => {
                     if inbox.is_some() {
@@ -82,12 +87,13 @@ impl Spawner for Harness {
                         return Err(Error::Journal(format!("no journal records for agent {id}")));
                     }
                     let lineage = first_lineage(&records);
+                    let last_stop = last_stop(&records);
                     let history = project(records);
                     let repair = interrupted_results(id, &history)?.map(Arc::new);
-                    (Some(Resume { history, repair }), Some(mailbox), lineage)
+                    (Some(Resume { history, repair, last_stop }), Some(mailbox), lineage)
                 }
             };
-            let parent = Parent { lineage, scope: self.shared.root.clone() };
+            let parent = Parent { lineage, scope: self.shared.root.clone(), tool_use: None };
             run_spawn(&self.shared, agent, seed, resume, parent, inbox).await
         })
     }
@@ -96,19 +102,14 @@ impl Spawner for Harness {
 impl Spawner for crate::context::Cx {
     fn dispatch(
         &self,
-        agent: Agent,
-        seed: Vec<Arc<Message>>,
-        inbox: Option<Mailbox>,
-        resume_from: Option<AgentId>,
+        spawn: PendingSpawn,
     ) -> Pin<Box<dyn Future<Output = Result<AgentHandle>> + Send + '_>> {
+        let PendingSpawn { agent, seed, inbox, resume: _, detached } = spawn;
         Box::pin(async move {
-            if resume_from.is_some() {
-                return Err(Error::InvalidSpawn(
-                    "resume_from is only supported on Harness; use Harness::spawn(agent).resume_from(id).execute()"
-                        .into(),
-                ));
-            }
-            let parent = Parent { lineage: self.child_lineage(), scope: self.inner.scope.clone() };
+            let scope =
+                if detached { self.inner.rt.root.clone() } else { self.inner.children.clone() };
+            let tool_use = self.tool_use_id().map(str::to_string);
+            let parent = Parent { lineage: self.child_lineage(), scope, tool_use };
             run_spawn(&self.inner.rt, agent, seed, None, parent, inbox).await
         })
     }
@@ -116,7 +117,7 @@ impl Spawner for crate::context::Cx {
 
 /// Every journal record of agent `id`.
 async fn load_records(runtime: &RuntimeShared, id: AgentId) -> Result<Vec<Record>> {
-    runtime.journal.load(id).try_collect().await.map_err(journal_error)
+    runtime.journal().load(id).try_collect().await.map_err(journal_error)
 }
 
 fn journal_error(e: Error) -> Error {
@@ -133,6 +134,15 @@ fn first_lineage(records: &[Record]) -> Lineage {
         .find_map(|r| r.event.as_any().downcast_ref::<AgentSpawned>())
         .map(|spawned| spawned.lineage.clone())
         .unwrap_or_default()
+}
+
+/// The stop reason journaled with the last appended message, if it was a reply.
+fn last_stop(records: &[Record]) -> Option<crate::provider::StopReason> {
+    records
+        .iter()
+        .rev()
+        .find_map(|r| r.event.as_any().downcast_ref::<MessageAppended>())
+        .and_then(|appended| appended.stop.clone())
 }
 
 /// A tool message answering, with an `interrupted` error result, each tool use at the end of
@@ -170,16 +180,20 @@ fn interrupted_results(agent: AgentId, history: &[Arc<Message>]) -> Result<Optio
     Ok(Some(Message::tool_results(results)))
 }
 
-/// A resumed agent's journaled history, and the message answering tool uses it left unanswered.
+/// A resumed agent's journaled history, the message answering tool uses it left unanswered, and
+/// why the model stopped producing its last message.
 struct Resume {
     history: Vec<Arc<Message>>,
     repair: Option<Arc<Message>>,
+    last_stop: Option<crate::provider::StopReason>,
 }
 
-/// Where a new agent sits in the agent tree: its lineage, and the scope its own is a child of.
+/// Where a new agent sits in the agent tree: its lineage, the scope its own is a child of, and the
+/// parent's tool use that spawned it.
 struct Parent {
     lineage: Lineage,
     scope: CancelScope,
+    tool_use: Option<String>,
 }
 
 /// Runs the runtime's spawn middleware, then the child agent's, then the spawn terminal. Fails
@@ -200,16 +214,18 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, repair) = match resume {
-        Some(Resume { history, repair }) => (Some(history), repair),
-        None => (None, None),
+    let (resumed, repair, last_stop) = match resume {
+        Some(Resume { history, repair, last_stop }) => (Some(history), repair, last_stop),
+        None => (None, None, None),
     };
     let req = SpawnReq {
         agent,
         seed,
         resumed,
         repair,
+        last_stop,
         lineage: parent.lineage,
+        tool_use: parent.tool_use,
         live_agents,
         inbox,
         parent_scope: parent.scope,
@@ -222,47 +238,37 @@ async fn run_spawn(
 
 /// Builder for a pending spawn. Constructed by
 /// [`Harness::spawn`](crate::runtime::Harness::spawn) or
-/// [`Cx::spawn`](crate::context::Cx::spawn). Configure with
-/// [`prompt`](Self::prompt), [`history`](Self::history),
-/// [`inbox`](Self::inbox), or [`resume_from`](Self::resume_from), then call
+/// [`Cx::spawn`](crate::context::Cx::spawn). Optionally build the seed with
+/// [`prompt`](Self::prompt) and [`history`](Self::history), and set [`inbox`](Self::inbox),
+/// [`resume_from`](Self::resume_from), or [`detached`](Self::detached), then call
 /// [`execute`](Self::execute) to dispatch.
+///
+/// The seed starts the agent's history, after the agent's
+/// [`instructions`](crate::Agent::instructions), and is journaled with its `AgentSpawned`. It may
+/// be empty, as for an agent that waits for deliveries.
 pub struct SpawnBuilder<'a, S: Spawner + ?Sized> {
     spawner: &'a S,
     agent: Agent,
-    seed: Seed,
+    seed: Vec<Arc<Message>>,
+    resume: Option<AgentId>,
     inbox: Option<Mailbox>,
-}
-
-/// Where the seed for a spawned agent comes from. `Prompt` and
-/// `History` are caller-supplied; `Resume` instructs the `Spawner`
-/// (only `Harness` supports it) to continue the given agent from its
-/// journal. The variants are mutually exclusive — calling any of the setters
-/// replaces the previous choice, so combining them is impossible
-/// by construction.
-enum Seed {
-    Empty,
-    Prompt(String),
-    History(Vec<Arc<Message>>),
-    Resume(AgentId),
+    detached: bool,
 }
 
 impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
     pub(crate) fn new(spawner: &'a S, agent: Agent) -> Self {
-        Self { spawner, agent, seed: Seed::Empty, inbox: None }
+        Self { spawner, agent, seed: Vec::new(), resume: None, inbox: None, detached: false }
     }
 
-    /// Set the seed to a single user message built from `prompt`.
-    /// Replaces any previous seed.
+    /// Append a user message built from `prompt` to the seed.
     pub fn prompt(mut self, p: impl Into<String>) -> Self {
-        self.seed = Seed::Prompt(p.into());
+        self.seed.push(Arc::new(Message::user(p)));
         self
     }
 
-    /// Set the seed to an explicit message history. Useful for
-    /// callers that want to inject system or developer messages
-    /// before the user prompt. Replaces any previous seed.
+    /// Append `h` to the seed.
     pub fn history(mut self, h: Vec<Arc<Message>>) -> Self {
-        self.seed = Seed::History(h);
+        self.seed.extend(h);
         self
     }
 
@@ -273,35 +279,44 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
         self.inbox = Some(m);
         self
     }
+}
 
+impl<'a> SpawnBuilder<'a, Harness> {
     /// Continue agent `id`: the spawned agent takes id `id` and the lineage of its first
     /// `AgentSpawned`, and starts from the history projected from its journal records, which are
     /// not journaled again. If that history ends
     /// with tool uses that have no results (the agent stopped mid-dispatch), a tool message
-    /// answering each with an `interrupted` error result is appended and journaled. The agent's
-    /// turn counter continues from the number of assistant messages in that history.
+    /// answering each with an `interrupted` error result is appended and journaled. The seed, if
+    /// any, follows, so a resumed agent can be given new input. The agent's
+    /// [`instructions`](crate::Agent::instructions) are not applied again: it keeps the ones
+    /// journaled when it was first spawned. Its turn counter continues from the number of
+    /// assistant messages in its history.
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered (the agent is still running
     /// or its mailbox is reserved) and with [`Error::Journal`] when the journal holds nothing for
-    /// `id`. Only valid on `Harness::spawn`. Replaces any previous seed.
+    /// `id`, and with [`Error::InvalidSpawn`] when combined with [`inbox`](Self::inbox).
     pub fn resume_from(mut self, id: AgentId) -> Self {
-        self.seed = Seed::Resume(id);
+        self.resume = Some(id);
         self
     }
+}
 
+impl<'a> SpawnBuilder<'a, crate::context::Cx> {
+    /// Run the sub-agent under the runtime rather than under the agent spawning it, as a resumed
+    /// agent runs: it keeps its place in the tree (its lineage names its parent) but outlives the
+    /// parent, and only its own cancel or shutdown stops it. For work a tool starts in the
+    /// background.
+    pub fn detached(mut self) -> Self {
+        self.detached = true;
+        self
+    }
+}
+
+impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
     /// Dispatch the spawn. Returns the [`AgentHandle`] for the new agent. Fails with
     /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called.
     pub async fn execute(self) -> Result<AgentHandle> {
-        let (seed, resume_from) = match self.seed {
-            Seed::Empty => {
-                return Err(Error::InvalidSpawn(
-                    "spawn requires prompt(), history(), or resume_from()".into(),
-                ));
-            }
-            Seed::Prompt(p) => (vec![Arc::new(Message::user(p))], None),
-            Seed::History(h) => (h, None),
-            Seed::Resume(id) => (Vec::new(), Some(id)),
-        };
-        self.spawner.dispatch(self.agent, seed, self.inbox, resume_from).await
+        let Self { spawner, agent, seed, resume, inbox, detached } = self;
+        spawner.dispatch(PendingSpawn { agent, seed, inbox, resume, detached }).await
     }
 }

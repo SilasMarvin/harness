@@ -18,8 +18,8 @@ use harness_core::Result;
 use harness_core::Session;
 use harness_core::Signal;
 use harness_core::Text;
+use harness_core::text_of;
 use harness_testing::ScriptedProvider;
-use harness_testing::text_of;
 
 fn text(t: &str) -> Content {
     vec![Box::new(Text { text: t.into() })]
@@ -66,7 +66,7 @@ struct Requester {
 #[async_trait]
 impl Policy for Requester {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let reply = session.cx().request(&self.to, text("ping")).await?;
+        let reply = session.cx().request(&self.to, text("ping"), Duration::MAX).await?;
         if session.try_signal().is_some() {
             return Err(Error::Tool("the reply must not enter the requester's inbox".into()));
         }
@@ -82,7 +82,7 @@ async fn handle_id_matches_address_id() {
     let fresh = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
     assert_eq!(fresh.id(), fresh.address().id());
 
-    let mailbox = harness.mailbox().unwrap();
+    let mailbox = harness.mailbox();
     let reserved = mailbox.id();
     let adopted = harness.spawn(agent(Recorder)).prompt("").inbox(mailbox).execute().await.unwrap();
     assert_eq!(adopted.id(), reserved);
@@ -93,12 +93,13 @@ async fn handle_id_matches_address_id() {
 #[tokio::test]
 async fn signals_sent_to_a_reserved_mailbox_before_spawn_reach_the_agent() {
     let harness = Harness::builder().build();
-    let mailbox = harness.mailbox().unwrap();
+    let mailbox = harness.mailbox();
     let address = mailbox.address();
     harness.send(&address, text("early")).await.unwrap();
     address.send(Signal::Interrupt).await.unwrap();
 
-    let handle = harness.spawn(agent(Recorder)).prompt("").inbox(mailbox).execute().await.unwrap();
+    let mut handle =
+        harness.spawn(agent(Recorder)).prompt("").inbox(mailbox).execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "none");
     harness.shutdown().await;
 }
@@ -106,7 +107,7 @@ async fn signals_sent_to_a_reserved_mailbox_before_spawn_reach_the_agent() {
 #[tokio::test]
 async fn runtime_stamps_the_sender() {
     let harness = Harness::builder().build();
-    let handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
+    let mut handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
     let address = handle.address();
     let sender = Cx::for_test(&harness);
 
@@ -123,7 +124,7 @@ async fn runtime_stamps_the_sender() {
 async fn request_is_answered_by_reply_without_entering_the_inbox() {
     let harness = Harness::builder().build();
     let responder = harness.spawn(agent(Responder)).prompt("").execute().await.unwrap();
-    let requester = harness
+    let mut requester = harness
         .spawn(agent(Requester { to: responder.address() }))
         .prompt("")
         .execute()
@@ -146,7 +147,8 @@ impl Policy for SelfRequester {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         let me = cx.address_of(cx.agent_id());
-        let request = tokio::spawn(async move { cx.request(&me, text("ping")).await });
+        let request =
+            tokio::spawn(async move { cx.request(&me, text("ping"), Duration::MAX).await });
         let Signal::Deliver(d) = session.next_signal().await? else {
             return Err(Error::Tool("expected the request".into()));
         };
@@ -159,7 +161,7 @@ impl Policy for SelfRequester {
 #[tokio::test]
 async fn a_request_an_agent_sends_itself_is_not_taken_for_its_reply() {
     let harness = Harness::builder().build();
-    let handle = harness.spawn(agent(SelfRequester)).prompt("").execute().await.unwrap();
+    let mut handle = harness.spawn(agent(SelfRequester)).prompt("").execute().await.unwrap();
     let out = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
         .expect("request must complete")
@@ -171,8 +173,8 @@ async fn a_request_an_agent_sends_itself_is_not_taken_for_its_reply() {
 #[tokio::test]
 async fn cancelling_the_requester_ends_the_wait() {
     let harness = Harness::builder().build();
-    let silent = harness.mailbox().unwrap();
-    let requester = harness
+    let silent = harness.mailbox();
+    let mut requester = harness
         .spawn(agent(Requester { to: silent.address() }))
         .prompt("")
         .execute()
@@ -191,7 +193,7 @@ async fn cancelling_the_requester_ends_the_wait() {
 #[tokio::test]
 async fn replying_to_an_unrequested_delivery_fails() {
     let harness = Harness::builder().build();
-    let responder = harness.spawn(agent(Responder)).prompt("").execute().await.unwrap();
+    let mut responder = harness.spawn(agent(Responder)).prompt("").execute().await.unwrap();
     harness.send(&responder.address(), text("no reply wanted")).await.unwrap();
 
     let result = responder.join().await;
@@ -239,7 +241,7 @@ async fn delivery_to_an_unknown_or_finished_agent_fails() {
     let err = harness.address_of(stranger).send(Signal::Interrupt).await.unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(id) if id == stranger), "got: {err:?}");
 
-    let handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
+    let mut handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
     let address = handle.address();
     address.send(Signal::Interrupt).await.unwrap();
     handle.join().await.unwrap();
@@ -249,22 +251,21 @@ async fn delivery_to_an_unknown_or_finished_agent_fails() {
 }
 
 #[tokio::test]
-async fn dropping_the_handle_closes_the_inbox_and_detach_does_not() {
+async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
     let harness = Harness::builder().build();
 
-    let dropped = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
+    let rx = harness.subscribe();
+    let dropped = harness.spawn(agent(Recorder)).execute().await.unwrap();
     let dropped_address = dropped.address();
     drop(dropped);
-    let err = harness.send(&dropped_address, text("hi")).await.unwrap_err();
-    assert!(matches!(err, Error::Closed | Error::UnknownAgent(_)), "got: {err:?}");
-
-    let rx = harness.subscribe();
-    let detached = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
-    let detached_address = detached.address();
-    detached.detach();
-    harness.send(&detached_address, text("hi")).await.unwrap();
-    detached_address.send(Signal::Interrupt).await.unwrap();
+    harness.send(&dropped_address, text("hi")).await.unwrap();
+    dropped_address.send(Signal::Interrupt).await.unwrap();
     harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+
+    let closed = harness.spawn(agent(Recorder)).execute().await.unwrap();
+    closed.close();
+    let err = harness.send(&closed.address(), text("hi")).await.unwrap_err();
+    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -291,7 +292,7 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     #[async_trait]
     impl Policy for ReportingRequester {
         async fn run(&self, session: Session) -> Result<Arc<Message>> {
-            let reply = session.cx().request(&self.to, text("ping")).await;
+            let reply = session.cx().request(&self.to, text("ping"), Duration::MAX).await;
             let reply = reply.map(|d| text_of(d.content()));
             let _ = self.done.lock().unwrap().take().unwrap().send(reply);
             Ok(Arc::new(Message::assistant("")))
@@ -309,5 +310,86 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     let reply = tokio::time::timeout(Duration::from_secs(3), outcome).await.unwrap().unwrap();
     assert_eq!(reply.unwrap(), "late");
     drop(responder);
+    harness.shutdown().await;
+}
+
+/// Takes one delivery and finishes without replying.
+struct TakeOneAndQuit;
+
+#[async_trait]
+impl Policy for TakeOneAndQuit {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        session.next_signal().await?;
+        Ok(Arc::new(Message::assistant("")))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_to_an_agent_that_finishes_without_replying_fails_with_no_reply() {
+    let harness = Harness::builder().build();
+    let me = harness.endpoint();
+    let recipient = harness.spawn(agent(TakeOneAndQuit)).execute().await.unwrap();
+    let to = recipient.address();
+    let result = me.request(&to, text("hello?"), Duration::MAX).await;
+    assert!(matches!(result, Err(Error::NoReply(id)) if id == to.id()), "got: {result:?}");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_request_times_out_and_the_late_reply_is_refused() {
+    let harness = Harness::builder().build();
+    let silent = harness.endpoint();
+    let cx = Cx::for_test(&harness);
+    let result = cx.request(&silent.address(), text("hello?"), Duration::from_millis(20)).await;
+    assert!(matches!(result, Err(Error::TimedOut)), "got: {result:?}");
+    let Signal::Deliver(request) = silent.recv().await else { panic!("expected the request") };
+    let late = silent.reply(&request, text("sorry")).await;
+    assert!(matches!(late, Err(Error::RequestWithdrawn)), "got: {late:?}");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_requests_from_agents_and_receives_their_sends() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let responder = harness.spawn(agent(Responder)).execute().await.unwrap();
+    let reply = main.request(&responder.address(), text("ping"), Duration::MAX).await.unwrap();
+    assert_eq!((reply.text(), reply.from()), ("re: ping".to_string(), Some(responder.id())));
+
+    let cx = Cx::for_test(&harness);
+    cx.send(&main.address(), text("note")).await.unwrap();
+    let Signal::Deliver(note) = main.recv().await else { panic!("expected a delivery") };
+    assert_eq!((note.text(), note.from()), ("note".to_string(), Some(cx.agent_id())));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_reply_fails_the_request_with_its_message() {
+    let harness = Harness::builder().build();
+    let (asker, answerer) = (harness.endpoint(), harness.endpoint());
+    let to = answerer.address();
+    let ask = asker.request(&to, text("q"), Duration::from_secs(3));
+    let answer = async {
+        let Signal::Deliver(request) = answerer.recv().await else { panic!("expected a request") };
+        answerer.reply_error(&request, "cannot answer").await.unwrap();
+    };
+    let (result, ()) = tokio::join!(ask, answer);
+    assert!(matches!(result, Err(Error::ErrorReply(m)) if m == "cannot answer"));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_shows_its_recipient_when_the_requester_stops_waiting() {
+    let harness = Harness::builder().build();
+    let (asker, answerer) = (harness.endpoint(), harness.endpoint());
+    let result = asker.request(&answerer.address(), text("q"), Duration::from_millis(10)).await;
+    assert!(matches!(result, Err(Error::TimedOut)));
+    let Signal::Deliver(request) = answerer.recv().await else { panic!("expected a request") };
+    assert!(request.is_withdrawn());
+    request.withdrawn().await;
+
+    harness.send(&answerer.address(), text("note")).await.unwrap();
+    let Signal::Deliver(note) = answerer.recv().await else { panic!("expected a delivery") };
+    assert!(!note.is_withdrawn(), "only requests can be withdrawn");
     harness.shutdown().await;
 }

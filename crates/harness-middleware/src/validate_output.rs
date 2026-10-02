@@ -12,13 +12,20 @@ use harness_core::ToolCall;
 use harness_core::ToolInvoke;
 
 /// Decides whether a tool's output may reach the model.
+#[async_trait]
 pub trait OutputValidator: Send + Sync {
-    /// Whether `output` from tool `name` may reach the model.
-    fn validate(&self, name: &str, output: &Content) -> bool;
+    /// `Ok` if `output` of the call `invoke` may reach the model; otherwise the reason it may not,
+    /// which the model is shown.
+    async fn validate(
+        &self,
+        invoke: &ToolInvoke,
+        output: &Content,
+    ) -> std::result::Result<(), String>;
 }
 
 /// Checks each tool's output with an [`OutputValidator`]. Rejected output is replaced by an
-/// [`Error::Tool`], so the model sees an error result instead of the output.
+/// [`Error::Tool`] giving the validator's reason, so the model sees an error result instead of the
+/// output.
 pub struct ValidateOutput {
     validator: Arc<dyn OutputValidator>,
 }
@@ -33,10 +40,13 @@ impl ValidateOutput {
 #[async_trait]
 impl Middleware<ToolCall> for ValidateOutput {
     async fn handle(&self, invoke: ToolInvoke, next: Next<ToolCall>) -> Result<Content> {
-        let name = invoke.name.clone();
+        let call = invoke.clone();
         let out = next.run(invoke).await?;
-        if !self.validator.validate(&name, &out) {
-            return Err(Error::Tool(format!("output of tool `{name}` failed validation")));
+        if let Err(reason) = self.validator.validate(&call, &out).await {
+            let name = call.name;
+            return Err(Error::Tool(format!(
+                "output of tool `{name}` failed validation: {reason}"
+            )));
         }
         Ok(out)
     }

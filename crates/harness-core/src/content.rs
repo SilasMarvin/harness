@@ -1,7 +1,13 @@
 use std::any::Any;
 
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::de::Error as _;
+use serde_json::Map;
+use serde_json::Value;
+
+use crate::event::intern;
 
 /// The content of a message or tool result: an ordered list of blocks.
 pub type Content = Vec<Box<dyn Block>>;
@@ -9,6 +15,52 @@ pub type Content = Vec<Box<dyn Block>>;
 /// Deep-clone `content` through each block's [`Block::clone_box`].
 pub fn clone_content(content: &[Box<dyn Block>]) -> Vec<Box<dyn Block>> {
     content.iter().map(|b| b.clone_box()).collect()
+}
+
+/// Content holding one [`Text`] block.
+pub fn text_content(text: impl Into<String>) -> Content {
+    vec![Box::new(Text { text: text.into() })]
+}
+
+/// The concatenated text of `content`'s [`Text`] blocks.
+pub fn text_of(content: &[Box<dyn Block>]) -> String {
+    let mut out = String::new();
+    for block in content {
+        if let Some(t) = block.as_any().downcast_ref::<Text>() {
+            out.push_str(&t.text);
+        }
+    }
+    out
+}
+
+/// Deserializes [`Content`], reading a block whose `type` is not registered as an
+/// [`UnknownBlock`]. Message and tool-result content use it; use it with
+/// `#[serde(deserialize_with = "harness_core::deserialize_content")]` on the `Content` of a custom
+/// block or event, so blocks nested in it are read the same way.
+pub fn deserialize_content<'de, D: Deserializer<'de>>(de: D) -> Result<Content, D::Error> {
+    let values = Vec::<Value>::deserialize(de)?;
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let tag = value.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
+            match Box::<dyn Block>::deserialize(&value) {
+                Ok(block) => Ok(block),
+                Err(e) if is_unregistered_tag(&e, &tag) => {
+                    UnknownBlock::from_json(value).map(|b| Box::new(b) as Box<dyn Block>)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+            .map_err(|e| D::Error::custom(format!("block {i} (`{tag}`): {e}")))
+        })
+        .collect()
+}
+
+/// Whether deserializing a typetag trait object failed because `tag` is not registered. typetag
+/// exposes no registry lookup; it reports an unregistered tag through serde's `unknown_variant`
+/// error, whose message is matched here.
+pub(crate) fn is_unregistered_tag(err: &serde_json::Error, tag: &str) -> bool {
+    err.to_string().starts_with(&format!("unknown variant `{tag}`"))
 }
 
 /// One piece of message content. Serialized with its typetag name in a `type` field.
@@ -87,6 +139,7 @@ pub struct ToolResult {
     /// Id of the answered tool use.
     pub id: String,
     /// What the tool returned, or the error text when `is_error`.
+    #[serde(deserialize_with = "deserialize_content")]
     pub content: Content,
     /// Whether the call failed.
     pub is_error: bool,
@@ -146,6 +199,64 @@ impl Block for RedactedThinking {
     }
 }
 
+/// A block whose `type` is not registered in this process, kept verbatim. It serializes back to
+/// the JSON it was read from, so a journal holding it stays readable and re-saving it loses
+/// nothing. Providers cannot represent it and fail the request, as for any unsupported block.
+///
+/// Each distinct tag is kept in memory for the life of the process, so reading untrusted input
+/// with many distinct tags grows memory.
+#[derive(Debug, Clone)]
+pub struct UnknownBlock {
+    tag: &'static str,
+    data: Map<String, Value>,
+}
+
+impl UnknownBlock {
+    /// `data` is the block's JSON object, holding its `type` tag.
+    fn from_json(data: Value) -> Result<Self, String> {
+        let Value::Object(mut data) = data else {
+            return Err(format!("a block must be a JSON object, got: {data}"));
+        };
+        let tag = match data.remove("type") {
+            Some(Value::String(tag)) => intern(&tag),
+            other => return Err(format!("block type must be a string, got: {other:?}")),
+        };
+        Ok(Self { tag, data })
+    }
+
+    /// The block's original `type` tag.
+    pub fn tag(&self) -> &str {
+        self.tag
+    }
+
+    /// The block's fields, excluding its tag.
+    pub fn data(&self) -> &Map<String, Value> {
+        &self.data
+    }
+}
+
+// Writes the block's fields; the `Block` serializer adds the `type` tag.
+impl Serialize for UnknownBlock {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        self.data.serialize(ser)
+    }
+}
+
+// Implemented by hand rather than with `#[typetag::serde]`: the tag written on serialization is
+// the original one, and `UnknownBlock` is never looked up by tag when deserializing.
+impl Block for UnknownBlock {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn Block> {
+        Box::new(self.clone())
+    }
+    fn typetag_name(&self) -> &'static str {
+        self.tag
+    }
+    fn typetag_deserialize(&self) {}
+}
+
 /// The serialized `type` tag of `block`, for naming it in errors.
 pub fn block_type(block: &dyn Block) -> &'static str {
     block.typetag_name()
@@ -171,6 +282,7 @@ pub struct Message {
     /// Who the message is from.
     pub role: Role,
     /// The message's blocks, in order.
+    #[serde(deserialize_with = "deserialize_content")]
     pub content: Content,
 }
 
@@ -181,6 +293,11 @@ impl Clone for Message {
 }
 
 impl Message {
+    /// A message from `role` holding `content`.
+    pub fn new(role: Role, content: Content) -> Self {
+        Self { role, content }
+    }
+
     /// A user message holding one text block.
     pub fn user(text: impl Into<String>) -> Self {
         Self { role: Role::User, content: vec![Box::new(Text { text: text.into() })] }
@@ -203,13 +320,7 @@ impl Message {
 
     /// The concatenated text of the message's [`Text`] blocks.
     pub fn text(&self) -> String {
-        let mut out = String::new();
-        for block in &self.content {
-            if let Some(t) = block.as_any().downcast_ref::<Text>() {
-                out.push_str(&t.text);
-            }
-        }
-        out
+        text_of(&self.content)
     }
 
     /// The message's [`ToolUse`] blocks, in order.
@@ -240,6 +351,30 @@ mod tests {
         fn clone_box(&self) -> Box<dyn Block> {
             Box::new(self.clone())
         }
+    }
+
+    #[test]
+    fn an_unregistered_block_round_trips_verbatim_even_inside_a_tool_result() {
+        let json = serde_json::json!({"role": "tool", "content": [{
+            "type": "tool_result", "id": "t1", "is_error": false,
+            "content": [{"type": "gone_block", "x": {"nested": [1, 2]}}, {"type": "text", "text": "hi"}],
+        }]});
+        let message: Message = serde_json::from_value(json.clone()).unwrap();
+        let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+        let unknown = result.content[0].as_any().downcast_ref::<UnknownBlock>().unwrap();
+        assert_eq!(unknown.tag(), "gone_block");
+        assert_eq!(block_type(unknown), "gone_block");
+        assert_eq!(text_of(&result.content), "hi");
+        assert_eq!(serde_json::to_value(&message).unwrap(), json);
+    }
+
+    #[test]
+    fn a_malformed_registered_block_is_an_error_naming_its_position() {
+        let json = serde_json::json!({"role": "user", "content": [
+            {"type": "text", "text": "ok"}, {"type": "text"},
+        ]});
+        let err = serde_json::from_value::<Message>(json).unwrap_err();
+        assert!(err.to_string().starts_with("block 1 (`text`)"), "got: {err}");
     }
 
     #[test]

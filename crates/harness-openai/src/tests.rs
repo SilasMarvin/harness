@@ -98,6 +98,7 @@ fn message_role_tagged_round_trip() {
 fn message_assistant_with_tool_calls_emits_null_content() {
     let m = wire::Message::Assistant {
         content: AssistantContent::Null,
+        reasoning_content: None,
         tool_calls: vec![ToolCall {
             id: "c1".into(),
             kind: ToolCallKind::Function,
@@ -325,6 +326,33 @@ fn assistant_text_with_no_tool_calls_keeps_content_only() {
 }
 
 #[test]
+fn assistant_thinking_is_sent_as_reasoning_content() {
+    let p = provider();
+    let req = request(vec![message(
+        Role::Assistant,
+        vec![
+            Box::new(Thinking { text: "First, ".into(), signature: None }),
+            Box::new(Thinking { text: "check the weather.".into(), signature: None }),
+            Box::new(Text { text: "Checking.".into() }),
+            Box::new(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({}) }),
+        ],
+    )]);
+    let v = serde_json::to_value(p.build_wire(&req).unwrap()).unwrap();
+    let entry = &v["messages"][0];
+    assert_eq!(entry["role"], "assistant");
+    assert_eq!(entry["reasoning_content"], "First, check the weather.");
+    assert_eq!(entry["content"], json!([{"type": "text", "text": "Checking."}]));
+    assert_eq!(entry["tool_calls"][0]["id"], "c1");
+}
+
+#[test]
+fn assistant_without_thinking_omits_reasoning_content() {
+    let req = request(vec![Arc::new(Message::assistant("hello"))]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert!(v["messages"][0].get("reasoning_content").is_none());
+}
+
+#[test]
 fn user_image_emits_image_url_data_block() {
     let p = provider();
     let req = request(vec![Arc::new(Message {
@@ -455,6 +483,50 @@ async fn assembler_emits_text_deltas_and_done() {
     // No usage chunk in this fixture
     assert_eq!(usage.input_tokens, 0);
     assert_eq!(usage.output_tokens, 0);
+}
+
+#[tokio::test]
+async fn assembler_streams_reasoning_and_puts_thinking_first() {
+    use harness_core::StopReason;
+
+    let chunks = vec![
+        sse(
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Let me "},"finish_reason":null}]}"#,
+        ),
+        sse(
+            r#"{"id":"x","choices":[{"index":0,"delta":{"reasoning_content":"think."},"finish_reason":null}]}"#,
+        ),
+        sse(
+            r#"{"id":"x","choices":[{"index":0,"delta":{"content":"Answer"},"finish_reason":null}]}"#,
+        ),
+        sse(
+            r#"{"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"echo","arguments":"{}"}}]},"finish_reason":null}]}"#,
+        ),
+        sse(r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#),
+        sse("[DONE]"),
+    ];
+    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut thinking_deltas = Vec::new();
+    let mut text_deltas = Vec::new();
+    let mut done = None;
+    while let Some(ev) = s.next().await {
+        match ev {
+            ProviderEvent::Delta(Delta::Thinking(t)) => thinking_deltas.push(t),
+            ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
+            ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
+            ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    assert_eq!(thinking_deltas, ["Let me ", "think."]);
+    assert_eq!(text_deltas, ["Answer"]);
+    let (content, stop) = done.expect("Done event");
+    assert_eq!(stop, StopReason::ToolUse);
+    assert_eq!(content.len(), 3);
+    let thinking = content[0].as_any().downcast_ref::<Thinking>().expect("thinking first");
+    assert_eq!(thinking.text, "Let me think.");
+    assert_eq!(thinking.signature, None);
+    assert_eq!(content[1].as_any().downcast_ref::<Text>().expect("text").text, "Answer");
+    assert_eq!(content[2].as_any().downcast_ref::<ToolUse>().expect("tool use").id, "call_1");
 }
 
 #[tokio::test]
@@ -624,9 +696,12 @@ fn request_asks_for_stream_usage() {
 }
 
 #[test]
-fn thinking_is_unsupported() {
-    let thinking = Thinking { text: "hmm".into(), signature: None };
-    assert_unsupported(vec![message(Role::Assistant, vec![Box::new(thinking)])], "`thinking`");
+fn signed_and_redacted_thinking_are_unsupported() {
+    let thinking = Thinking { text: "hmm".into(), signature: Some("sig".into()) };
+    assert_unsupported(
+        vec![message(Role::Assistant, vec![Box::new(thinking)])],
+        "signed `thinking`",
+    );
     let redacted = RedactedThinking { data: "x".into() };
     assert_unsupported(
         vec![message(Role::Assistant, vec![Box::new(redacted)])],
@@ -750,11 +825,40 @@ async fn assembler_errors_without_finish_reason() {
 }
 
 #[tokio::test]
-async fn assembler_errors_on_in_stream_error_chunk() {
-    let chunks = vec![sse(r#"{"error":{"message":"server exploded","type":"server_error"}}"#)];
-    let err = assemble_result(chunks).await.unwrap_err();
-    assert_eq!(err.kind, ProviderErrorKind::Stream);
-    assert!(err.message.contains("server exploded"), "{err}");
+async fn assembler_classifies_in_stream_errors() {
+    for (error, expected) in [
+        (r#"{"message":"server exploded","type":"server_error"}"#, ProviderErrorKind::Server),
+        (r#"{"message":"m","type":"api_error"}"#, ProviderErrorKind::Server),
+        (r#"{"message":"m","code":500}"#, ProviderErrorKind::Server),
+        (
+            r#"{"message":"m","type":"tokens","code":"rate_limit_exceeded"}"#,
+            ProviderErrorKind::RateLimited,
+        ),
+        (r#"{"message":"m","type":"rate_limit_error"}"#, ProviderErrorKind::RateLimited),
+        (r#"{"message":"m","code":429}"#, ProviderErrorKind::RateLimited),
+        (r#"{"message":"m","code":"429"}"#, ProviderErrorKind::RateLimited),
+        (r#"{"message":"m","type":"overloaded_error"}"#, ProviderErrorKind::Overloaded),
+        (r#"{"message":"m","code":"server_is_overloaded"}"#, ProviderErrorKind::Overloaded),
+        (r#"{"message":"m","code":529}"#, ProviderErrorKind::Overloaded),
+        (r#"{"message":"m","code":503}"#, ProviderErrorKind::Overloaded),
+        (r#"{"message":"m","type":"invalid_request_error"}"#, ProviderErrorKind::InvalidRequest),
+        (r#"{"message":"m","code":"invalid_api_key"}"#, ProviderErrorKind::Auth),
+        (r#"{"message":"m","code":"insufficient_quota"}"#, ProviderErrorKind::Stream),
+        (r#""bare string""#, ProviderErrorKind::Stream),
+    ] {
+        let chunk = format!(r#"{{"error":{error}}}"#);
+        let err = assemble_result(vec![sse(&chunk)]).await.unwrap_err();
+        assert_eq!(err.kind, expected, "{error}");
+        assert_eq!(err.retryable(), expected.is_transient(), "{error}");
+        assert!(err.message.contains(error), "{err} must carry {error}");
+    }
+}
+
+#[tokio::test]
+async fn in_stream_error_code_takes_precedence_over_type() {
+    let chunk = r#"{"error":{"message":"m","type":"server_error","code":"rate_limit_exceeded"}}"#;
+    let err = assemble_result(vec![sse(chunk)]).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::RateLimited);
 }
 
 #[test]
@@ -808,6 +912,7 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Delta(Delta::Text(t)) => deltas.push_str(&t),
+            ProviderEvent::Delta(Delta::Thinking(t)) => panic!("unexpected thinking: {t}"),
             ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
         }

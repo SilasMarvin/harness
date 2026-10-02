@@ -9,24 +9,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_core::AgentFinished;
-use harness_core::AgentSpawned;
 use harness_core::Content;
-use harness_core::Custom;
 use harness_core::Event;
 use harness_core::Message;
-use harness_core::MessageAppended;
-use harness_core::ObserverLagged;
 use harness_core::Policy;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::Text;
-use harness_core::TextDelta;
-use harness_core::ToolCallCompleted;
-use harness_core::ToolCallRequested;
-use harness_core::TurnCompleted;
-use harness_core::TurnStarted;
-use harness_core::Unknown;
 use serde_json::json;
 
 /// Calls the model and dispatches tool calls until the model ends its turn.
@@ -44,34 +33,9 @@ impl Policy for ToolLoop {
     }
 }
 
-/// Stable string tag for an event, matching the typetag `name` on each
-/// variant. `"other"` is returned for any unrecognized variant.
+/// The event's typetag name.
 pub fn event_kind(ev: &dyn Event) -> &'static str {
-    if ev.as_any().downcast_ref::<AgentSpawned>().is_some() {
-        "agent_spawned"
-    } else if ev.as_any().downcast_ref::<TurnStarted>().is_some() {
-        "turn_started"
-    } else if ev.as_any().downcast_ref::<TextDelta>().is_some() {
-        "text_delta"
-    } else if ev.as_any().downcast_ref::<MessageAppended>().is_some() {
-        "message_appended"
-    } else if ev.as_any().downcast_ref::<ToolCallRequested>().is_some() {
-        "tool_call_requested"
-    } else if ev.as_any().downcast_ref::<ToolCallCompleted>().is_some() {
-        "tool_call_completed"
-    } else if ev.as_any().downcast_ref::<TurnCompleted>().is_some() {
-        "turn_completed"
-    } else if ev.as_any().downcast_ref::<AgentFinished>().is_some() {
-        "agent_finished"
-    } else if ev.as_any().downcast_ref::<ObserverLagged>().is_some() {
-        "observer_lagged"
-    } else if ev.as_any().downcast_ref::<Custom>().is_some() {
-        "custom"
-    } else if ev.as_any().downcast_ref::<Unknown>().is_some() {
-        "unknown"
-    } else {
-        "other"
-    }
+    harness_core::event_type(ev)
 }
 
 pub struct PanicTool;

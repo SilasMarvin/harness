@@ -131,7 +131,7 @@ flowchart LR
     cx -- "cx.spawn()" --> s1
     writer -- "1. append, wait<br/>until durable" --> journal
     writer -- "2. emit" --> bus
-    session -. "telemetry: turn and<br/>tool-call markers" .-> bus
+    session -. "telemetry: model-call and<br/>tool-call markers" .-> bus
     mt -. "telemetry: text deltas" .-> bus
     cx -- "cx.send(), request(), reply()" --> peers
 ```
@@ -198,7 +198,7 @@ A middleware receives the operation's input and a `Next`. It can rewrite the inp
 | Chain | Runs when | Input | Terminal does | Reference middleware |
 |---|---|---|---|---|
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, seed messages, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
-| Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Compact`, `Cache`, `Rag` |
+| Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `Compact`, `Cache`, `Rag`, `LowerBlocks` |
 | Tool call | `Session::dispatch`, once per tool use | `ToolInvoke`: tool name, input, tool set, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation`, `ValidateOutput` |
 
 Middleware sits in front of the journal, not behind it:
@@ -225,12 +225,13 @@ let agent = Agent::new(provider, Arc::new(Chat))
     .layer_model(Arc::new(TurnLimit::new(16)))              // only this agent's model calls
     .layer_tool(Arc::new(Approval::new(approver)));         // only this agent's tool calls
 
-let reply = harness.spawn(agent).prompt("...").execute().await?.join().await?;
+let mut handle = harness.spawn(agent).prompt("...").execute().await?;
+let reply = handle.join().await?;
 ```
 
 ## Agents spawning agents
 
-A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `task` tool does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
+A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `task` tool does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, and so does an agent finishing: sub-agents never outlive their parent. A tool that starts background work spawns it `detached()`: it keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
 
 ```mermaid
 flowchart LR
@@ -244,16 +245,16 @@ flowchart LR
     sub -- "cx.spawn(agent)<br/>child of sub's token" --> subsub
 ```
 
-After a cancel, the history is still valid model input: any tool use that was running gets a `cancelled` result. Shutdown also stops agents but is not a cancel: an agent stopped by `Harness::shutdown` finishes with `ShutDown` instead of `Cancelled`, and that difference is journaled.
+After a cancel, the history is still valid model input: any tool use that was running gets a `cancelled` result. Shutdown also stops agents but is not a cancel: an agent stopped by `Harness::shutdown` finishes with `ShutDown` instead of `Cancelled`, its running tool uses get an `interrupted` result, and that difference is journaled.
 
 ## Talking between agents
 
-Agents address each other by id.
+Agents address each other by id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, and reply.
 
 - **`send`** is fire-and-forget. The message lands in the recipient's inbox.
-- **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Replying is up to the recipient's policy or tools, and the reference policies never reply. `request` has no timeout: it waits until the reply arrives or the requester is cancelled or finishes, even if the recipient finishes without replying.
+- **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
 
-What an agent does with inbox messages is its policy's choice. `Service` runs a turn on each one; `Collaborative` folds them into its history as it works.
+What an agent does with inbox messages is its policy's choice. `Service` runs a turn on each one and answers requests with the turn's final message; `Collaborative` folds them into its history as it works.
 
 ```mermaid
 sequenceDiagram
@@ -261,7 +262,7 @@ sequenceDiagram
     participant R as Runtime
     participant B as Agent B (your policy or tool)
 
-    A->>R: cx.request(B, content)
+    A->>R: cx.request(B, content, timeout)
     R->>B: into B's inbox
     B->>B: next_signal(), handle it
     B->>R: cx.reply(delivery, answer)

@@ -13,9 +13,10 @@ async-trait   = { workspace = true }
 serde_json    = { workspace = true }
 parking_lot   = { workspace = true }
 jsonschema    = { workspace = true }
+tokio         = { workspace = true, features = ["macros", "time"] }
 
 [dev-dependencies]
 hegel         = { workspace = true }
 harness-testing = { workspace = true }
 harness-policies = { workspace = true }
-tokio         = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tokio         = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }

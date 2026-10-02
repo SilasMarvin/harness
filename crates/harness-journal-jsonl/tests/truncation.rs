@@ -24,11 +24,11 @@ use serde_json::Value;
 use serde_json::json;
 
 fn spawned(agent: AgentId, lineage: Lineage) -> Arc<dyn Event> {
-    Arc::new(AgentSpawned { agent, lineage, policy: "p".into(), resumed: false })
+    Arc::new(AgentSpawned { agent, lineage, policy: "p".into(), resumed: false, tool_use: None })
 }
 
 fn appended(agent: AgentId, message: Message) -> Arc<dyn Event> {
-    Arc::new(MessageAppended { agent, message: Arc::new(message) })
+    Arc::new(MessageAppended { agent, message: Arc::new(message), usage: None, stop: None })
 }
 
 fn finished(agent: AgentId, error: Option<&str>) -> Arc<dyn Event> {

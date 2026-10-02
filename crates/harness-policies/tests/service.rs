@@ -18,13 +18,13 @@ fn text(text: &str) -> Content {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn service_ends_when_inbox_closes() {
+async fn a_service_ends_when_its_inbox_is_closed() {
     let provider = ScriptedProvider::new(Vec::new());
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
-    let agent = Agent::new(provider, Arc::new(Service));
-    let handle = harness.spawn(agent).prompt("").execute().await.unwrap();
-    drop(handle);
+    let agent = Agent::new(provider, Arc::new(Service::new()));
+    let handle = harness.spawn(agent).execute().await.unwrap();
+    handle.close();
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
     let saw_finished = events.iter().any(|e| e.as_any().downcast_ref::<AgentFinished>().is_some());
     assert!(saw_finished, "Service agent should emit AgentFinished when its inbox closes");
@@ -36,10 +36,10 @@ async fn service_two_agents_exchange_messages() {
     let b_provider = ScriptedProvider::new(vec![Step::text("reply-b")]);
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
-    let a_agent = Agent::new(a_provider, Arc::new(Service));
-    let b_agent = Agent::new(b_provider, Arc::new(Service));
-    let a_handle = harness.spawn(a_agent).prompt("").execute().await.unwrap();
-    let b_handle = harness.spawn(b_agent).prompt("").execute().await.unwrap();
+    let a_agent = Agent::new(a_provider, Arc::new(Service::new()));
+    let b_agent = Agent::new(b_provider, Arc::new(Service::new()));
+    let a_handle = harness.spawn(a_agent).execute().await.unwrap();
+    let b_handle = harness.spawn(b_agent).execute().await.unwrap();
     let a_id = a_handle.id();
     let b_id = b_handle.id();
     let a_addr = a_handle.address();
@@ -47,8 +47,8 @@ async fn service_two_agents_exchange_messages() {
     harness.send(&a_addr, text("hi a")).await.unwrap();
     drop(a_addr);
     drop(b_addr);
-    drop(a_handle);
-    drop(b_handle);
+    a_handle.close();
+    b_handle.close();
     let events = harness_testing::drain_bus(rx, 2, Duration::from_secs(3)).await;
     let mut a_finished = false;
     let mut b_finished = false;
@@ -77,8 +77,8 @@ async fn service_calls_model_again_after_tool_dispatch() {
         Step::text("done"),
     ]);
     let harness = Harness::builder().build();
-    let agent = Agent::new(provider.clone(), Arc::new(Service)).tool(Arc::new(EchoTool));
-    let handle = harness.spawn(agent).prompt("").execute().await.unwrap();
+    let agent = Agent::new(provider.clone(), Arc::new(Service::new())).tool(Arc::new(EchoTool));
+    let mut handle = harness.spawn(agent).execute().await.unwrap();
     let addr = handle.address();
     harness.send(&addr, text("use echo")).await.unwrap();
     addr.send(Signal::Interrupt).await.unwrap();
@@ -96,17 +96,128 @@ async fn service_calls_model_again_after_tool_dispatch() {
 async fn close_then_join_ends_a_service_after_its_queued_work() {
     let provider = ScriptedProvider::new(vec![Step::text("answered")]);
     let harness = Harness::builder().build();
-    let handle = harness.spawn(Agent::new(provider, Arc::new(Service))).prompt("").execute().await;
-    let handle = handle.unwrap();
+    let handle = harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await;
+    let mut handle = handle.unwrap();
     harness.send(&handle.address(), text("question")).await.unwrap();
     handle.close();
     let err = harness.send(&handle.address(), text("too late")).await.unwrap_err();
-    assert!(matches!(err, harness_core::Error::Closed), "{err:?}");
+    assert!(matches!(err, harness_core::Error::UnknownAgent(_)), "{err:?}");
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
         .expect("a closed service finishes")
         .unwrap();
     assert_eq!(msg.text(), "answered");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_answers_requests_and_keeps_serving_after_a_failed_turn() {
+    let provider = ScriptedProvider::new(vec![Step::error("boom"), Step::text("answered")]);
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let service = harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await;
+    let service = service.unwrap();
+    let to = service.address();
+
+    let failed = main.request(&to, text("first"), Duration::from_secs(3)).await;
+    assert!(
+        matches!(&failed, Err(harness_core::Error::ErrorReply(e)) if e.contains("boom")),
+        "the failed turn's error is the reply: {failed:?}"
+    );
+    let answered = main.request(&to, text("second"), Duration::from_secs(3)).await.unwrap();
+    assert_eq!(answered.text(), "answered");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn max_turns_per_delivery_fails_only_that_delivery() {
+    let provider = ScriptedProvider::new(vec![
+        Step::tool_call("c1", "echo", json!({"text": "a"})),
+        Step::text("fine"),
+    ]);
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let agent = Agent::new(provider, Arc::new(Service::new().max_turns_per_delivery(1)))
+        .tool(Arc::new(EchoTool));
+    let service = harness.spawn(agent).execute().await.unwrap();
+    let to = service.address();
+
+    let limited = main.request(&to, text("loop"), Duration::from_secs(3)).await;
+    assert!(
+        matches!(&limited, Err(harness_core::Error::ErrorReply(e)) if e.contains("turns limit is 1")),
+        "got: {limited:?}"
+    );
+    let fine = main.request(&to, text("again"), Duration::from_secs(3)).await.unwrap();
+    assert_eq!(fine.text(), "fine");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_answers_its_seed_before_any_delivery() {
+    let provider = ScriptedProvider::new(vec![Step::text("seed answered"), Step::text("second")]);
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+    let service = harness.spawn(agent).prompt("first").execute().await.unwrap();
+    let reply = main.request(&service.address(), text("next"), Duration::from_secs(3)).await;
+    assert_eq!(reply.unwrap().text(), "second");
+    let roles: Vec<harness_core::Role> =
+        provider.requests()[1].messages.iter().map(|m| m.role).collect();
+    use harness_core::Role::*;
+    assert_eq!(roles, [User, Assistant, User], "the seed was answered on its own");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_skips_a_request_withdrawn_before_its_turn() {
+    let provider = ScriptedProvider::new(vec![Step::text("served")]);
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let mailbox = harness.mailbox();
+    let to = mailbox.address();
+    let gave_up = main.request(&to, text("early"), Duration::from_millis(10)).await;
+    assert!(matches!(gave_up, Err(harness_core::Error::TimedOut)));
+
+    let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+    let service = harness.spawn(agent).inbox(mailbox).execute().await.unwrap();
+    let reply = main.request(&to, text("late"), Duration::from_secs(3)).await.unwrap();
+    assert_eq!(reply.text(), "served");
+    assert_eq!(provider.calls(), 1, "the withdrawn request was never served");
+    assert!(service.snapshot().messages.iter().all(|m| m.text() != "early"));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_resumed_mid_tool_finishes_its_seed_and_fails_if_that_turn_fails() {
+    use harness_core::Role::*;
+    let harness = Harness::builder().build();
+    let interrupted = vec![
+        Arc::new(harness_core::Message::user("seed")),
+        Arc::new(harness_core::Message::new(
+            Assistant,
+            vec![Box::new(harness_core::ToolUse {
+                id: "c1".into(),
+                name: "echo".into(),
+                input: json!({"text": "x"}),
+            })],
+        )),
+        Arc::new(harness_core::Message::tool_results(vec![Box::new(harness_core::ToolResult {
+            id: "c1".into(),
+            content: text("interrupted"),
+            is_error: true,
+        })])),
+    ];
+    let provider = ScriptedProvider::new(vec![Step::text("seed answered")]);
+    let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+    let mut service = harness.spawn(agent).history(interrupted.clone()).execute().await.unwrap();
+    service.close();
+    assert_eq!(service.join().await.unwrap().text(), "seed answered");
+    assert_eq!(provider.calls(), 1);
+
+    let failing = ScriptedProvider::new(vec![Step::error("boom")]);
+    let agent = Agent::new(failing, Arc::new(Service::new()));
+    let mut service = harness.spawn(agent).history(interrupted).execute().await.unwrap();
+    assert!(matches!(service.join().await, Err(harness_core::Error::Provider(_))));
     harness.shutdown().await;
 }
