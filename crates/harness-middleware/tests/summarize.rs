@@ -51,7 +51,7 @@ impl Policy for Rolling {
         assert!(session.history()[1].text().contains("A cancelled"));
         assert_eq!(session.history()[0].role, Role::System);
         assert_eq!(session.history()[1].role, Role::User);
-        assert!(session.history()[1].text().contains("possibly incomplete"));
+        assert!(session.history()[1].text().contains("may be incomplete"));
         Ok(Arc::new(Message::assistant("done")))
     }
 }
@@ -428,7 +428,7 @@ async fn a_single_aged_out_original_message_is_summarized() {
         .await
         .unwrap();
     handle.join().await.unwrap();
-    assert!(handle.snapshot().messages[0].text().contains("Model-generated working summary"));
+    assert!(handle.snapshot().messages[0].text().contains("Summary of the earlier conversation"));
     assert_eq!(provider.calls(), 1);
     h.shutdown().await;
 }
