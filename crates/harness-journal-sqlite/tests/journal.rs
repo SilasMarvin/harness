@@ -294,7 +294,8 @@ impl harness_core::Policy for Answer {
         if let Some(answer) = session.last_assistant() {
             return Ok(answer);
         }
-        Ok(session.step(session.build_request()).await?.message)
+        let request = session.build_request().await?;
+        Ok(session.step(request).await?.message)
     }
 }
 

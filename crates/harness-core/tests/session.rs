@@ -38,7 +38,8 @@ struct StepOnce;
 #[async_trait]
 impl Policy for StepOnce {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        Ok(session.step(session.build_request()).await?.message)
+        let request = session.build_request().await?;
+        Ok(session.step(request).await?.message)
     }
 }
 
@@ -100,10 +101,12 @@ async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
     #[async_trait]
     impl Policy for CallTwice {
         async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-            session.call(session.build_request()).await?;
+            let request = session.build_request().await?;
+            session.call(request).await?;
             let pushed = session.push(Message::user("more")).await;
             assert!(matches!(pushed, Err(Error::UnansweredToolUses(_))), "{pushed:?}");
-            Ok(session.call(session.build_request()).await?.message)
+            let request = session.build_request().await?;
+            Ok(session.call(request).await?.message)
         }
     }
 
@@ -155,7 +158,8 @@ impl Policy for CallUntilOk {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let mut turns = Vec::new();
         loop {
-            let result = session.call(session.build_request()).await;
+            let request = session.build_request().await?;
+            let result = session.call(request).await;
             turns.push(session.cx().turn().to_string());
             if let Ok(outcome) = result {
                 assert!(outcome.tool_uses().is_empty());
@@ -225,8 +229,10 @@ struct SampleTwice;
 #[async_trait]
 impl Policy for SampleTwice {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let first = session.sample(session.build_request()).await?;
-        let second = session.sample(session.build_request()).await?;
+        let request = session.build_request().await?;
+        let first = session.sample(request).await?;
+        let request = session.build_request().await?;
+        let second = session.sample(request).await?;
         assert_eq!(session.history().len(), 1, "samples are not appended");
         assert_eq!(session.cx().turn(), 0, "samples complete no turn");
         assert_ne!(first.message.text(), second.message.text());
@@ -277,10 +283,8 @@ struct TwoSamples;
 #[async_trait]
 impl Policy for TwoSamples {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let (a, b) = tokio::join!(
-            session.sample(session.build_request()),
-            session.sample(session.build_request())
-        );
+        let request = session.build_request().await?;
+        let (a, b) = tokio::join!(session.sample(request.clone()), session.sample(request));
         let (a, _b) = (a?, b?);
         session.commit(&a).await?;
         Ok(a.message)

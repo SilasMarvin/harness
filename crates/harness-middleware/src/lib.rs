@@ -8,7 +8,6 @@
 pub mod approval;
 pub mod budget;
 pub mod cache;
-pub mod compact;
 pub mod lower_blocks;
 pub mod rag;
 pub mod retry;
@@ -21,7 +20,6 @@ pub use approval::Approver;
 pub use budget::Budget;
 pub use budget::TurnLimit;
 pub use cache::Cache;
-pub use compact::Compact;
 pub use lower_blocks::LowerBlocks;
 pub use rag::Rag;
 pub use rag::Retriever;

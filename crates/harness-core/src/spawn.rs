@@ -86,7 +86,7 @@ impl Spawner for Harness {
                         return Err(Error::Journal(format!("no journal records for agent {id}")));
                     }
                     let lineage = first_lineage(&records);
-                    let (history, last_stop, turn) = resume_context(&records, id, &lineage)?;
+                    let (history, last_stop, turn) = resume_context(&records, id)?;
                     let repair = interrupted_results(id, &history)?.map(Arc::new);
                     (Some(Resume { history, repair, last_stop, turn }), Some(mailbox), lineage)
                 }
@@ -143,7 +143,6 @@ fn first_lineage(records: &[Record]) -> Lineage {
 fn resume_context(
     records: &[Record],
     agent: AgentId,
-    lineage: &Lineage,
 ) -> Result<(Vec<Arc<Message>>, Option<crate::StopReason>, u32)> {
     let mut history = Vec::new();
     let mut stop = None;
@@ -171,10 +170,7 @@ fn resume_context(
             }
             let retained_turns =
                 checkpoint.messages.iter().filter(|m| m.role == Role::Assistant).count();
-            if checkpoint.agent != agent
-                || &checkpoint.lineage != lineage
-                || (checkpoint.turn as usize) < retained_turns
-            {
+            if checkpoint.agent != agent || (checkpoint.turn as usize) < retained_turns {
                 return Err(Error::Journal("invalid context checkpoint metadata".into()));
             }
             crate::checkpoint::validate(

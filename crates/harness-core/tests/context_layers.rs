@@ -37,7 +37,7 @@ struct Prepare(Arc<MemoryJournal>);
 impl Policy for Prepare {
     async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
         let before = s.cx().turn();
-        let req = s.prepare_request().await?;
+        let req = s.build_request().await?;
         assert_eq!(req.messages[1].text(), "summary");
         assert_eq!(s.cx().turn(), before);
         assert_eq!(
@@ -45,7 +45,7 @@ impl Policy for Prepare {
             1
         );
         // Rebuilt equal messages do not create a second checkpoint.
-        s.prepare_request().await?;
+        s.build_request().await?;
         assert_eq!(
             self.0.records().iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count(),
             1
@@ -94,14 +94,16 @@ struct Boundaries(Arc<Mutex<Vec<String>>>);
 #[async_trait]
 impl Policy for Boundaries {
     async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
-        let out = s.sample(s.build_request()).await?;
-        assert!(self.0.lock().unwrap().is_empty());
-        s.commit(&out).await?;
-        assert!(matches!(s.prepare_request().await, Err(Error::UnansweredToolUses(_))));
-        assert!(self.0.lock().unwrap().is_empty());
-        s.dispatch().await?;
-        s.prepare_request().await?;
+        let request = s.build_request().await?;
         assert_eq!(self.0.lock().unwrap().len(), 2);
+        let out = s.sample(request).await?;
+        assert_eq!(self.0.lock().unwrap().len(), 2, "sampling runs no context layers");
+        s.commit(&out).await?;
+        assert!(matches!(s.build_request().await, Err(Error::UnansweredToolUses(_))));
+        assert_eq!(self.0.lock().unwrap().len(), 2);
+        s.dispatch().await?;
+        s.build_request().await?;
+        assert_eq!(self.0.lock().unwrap().len(), 4);
         Ok(out.message)
     }
 }
@@ -150,10 +152,10 @@ struct Recover;
 impl Policy for Recover {
     async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(s.history()).unwrap();
-        assert!(s.prepare_request().await.is_err());
-        assert!(s.prepare_request().await.is_err());
+        assert!(s.build_request().await.is_err());
+        assert!(s.build_request().await.is_err());
         assert_eq!(serde_json::to_value(s.history()).unwrap(), before);
-        let req = s.prepare_request().await?;
+        let req = s.build_request().await?;
         Ok(s.call(req).await?.message)
     }
 }
@@ -194,7 +196,7 @@ struct AcceptRewrite(usize);
 #[async_trait]
 impl Policy for AcceptRewrite {
     async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
-        let request = s.prepare_request().await?;
+        let request = s.build_request().await?;
         let expected = if self.0 == 0 { "forged" } else { "rewritten latest" };
         assert_eq!(request.messages[self.0].text(), expected);
         assert_eq!(s.history()[self.0].text(), expected);

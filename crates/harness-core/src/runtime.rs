@@ -369,7 +369,7 @@ impl HarnessBuilder {
         self
     }
 
-    /// Wrap every agent's context chain in `m`, run by `Session::prepare_request`. Earlier layers
+    /// Wrap every agent's context chain in `m`, run by `Session::build_request`. Earlier layers
     /// run outside later ones.
     pub fn layer_context(mut self, m: Arc<dyn Middleware<ContextUpdate>>) -> Self {
         self.context_mw.push(m);
@@ -515,7 +515,7 @@ impl Agent {
         self
     }
 
-    /// Wrap this agent's context chain in `m`, run by `Session::prepare_request`, inside the
+    /// Wrap this agent's context chain in `m`, run by `Session::build_request`, inside the
     /// runtime's layers.
     pub fn layer_context(mut self, m: Arc<dyn Middleware<ContextUpdate>>) -> Self {
         self.context_mw.push(m);

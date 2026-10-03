@@ -33,7 +33,8 @@ struct Prepare {
 #[async_trait]
 impl Policy for Prepare {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        session.call(session.build_request()).await?;
+        let request = session.build_request().await?;
+        session.call(request).await?;
         assert_eq!(session.cx().turn(), 3);
         let compacted = replacement(&session);
         session.checkpoint_context(compacted).await?;
@@ -43,7 +44,8 @@ impl Policy for Prepare {
             session.push(Message::user("suffix")).await?;
         }
         if self.finish {
-            return Ok(session.call(session.build_request()).await?.message);
+            let request = session.build_request().await?;
+            return Ok(session.call(request).await?.message);
         }
         Ok(session.last_assistant().unwrap())
     }
@@ -55,7 +57,8 @@ impl Policy for Continue {
         assert_eq!(session.cx().turn(), 3);
         assert_eq!(session.last_stop(), None, "the suffix resets the checkpoint's stop state");
         assert_eq!(session.history().last().unwrap().text(), "suffix");
-        Ok(session.call(session.build_request()).await?.message)
+        let request = session.build_request().await?;
+        Ok(session.call(request).await?.message)
     }
 }
 
@@ -233,7 +236,8 @@ impl Policy for LeaveTool {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let good = replacement(&session);
         session.checkpoint_context(good).await?;
-        session.call(session.build_request()).await?;
+        let request = session.build_request().await?;
+        session.call(request).await?;
         let unchanged = session.history().to_vec();
         assert!(matches!(
             session.checkpoint_context(unchanged).await,
@@ -345,7 +349,7 @@ impl Policy for FaultPolicy {
             let cx = session.cx().clone();
             let mut pending = Box::pin(async {
                 if self.1 {
-                    session.prepare_request().await.map(|_| ())
+                    session.build_request().await.map(|_| ())
                 } else {
                     session.checkpoint_context(proposed).await
                 }
@@ -359,7 +363,7 @@ impl Policy for FaultPolicy {
             self.0.release.notify_one();
         } else {
             let result = if self.1 {
-                session.prepare_request().await.map(|_| ())
+                session.build_request().await.map(|_| ())
             } else {
                 session.checkpoint_context(proposed).await
             };
@@ -371,9 +375,14 @@ impl Policy for FaultPolicy {
             session.push(Message::user("must not append")).await,
             Err(Error::Journal(_))
         ));
-        assert!(matches!(session.sample(session.build_request()).await, Err(Error::Journal(_))));
+        let request = Request {
+            messages: session.history().to_vec(),
+            tools: Vec::new(),
+            params: ModelParams::default(),
+        };
+        assert!(matches!(session.sample(request).await, Err(Error::Journal(_))));
         assert!(matches!(session.dispatch().await, Err(Error::Journal(_))));
-        assert!(matches!(session.prepare_request().await, Err(Error::Journal(_))));
+        assert!(matches!(session.build_request().await, Err(Error::Journal(_))));
         let proposed = replacement(&session);
         assert!(matches!(session.checkpoint_context(proposed).await, Err(Error::Journal(_))));
         Err(Error::Cancelled)
@@ -563,7 +572,7 @@ struct CancelDuringPreparation(Arc<FaultJournal>);
 impl Policy for CancelDuringPreparation {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
-        let mut pending = Box::pin(session.prepare_request());
+        let mut pending = Box::pin(session.build_request());
         tokio::select! {
             result = &mut pending => panic!("must wait for durable write: {}", result.is_ok()),
             _ = self.0.committed.notified() => {}

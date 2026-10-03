@@ -52,7 +52,7 @@ use crate::tool::ToolSet;
 /// The history is always valid provider input: [`call`](Self::call) refuses to run while tool
 /// uses are unanswered, and [`push`](Self::push) refuses anything but a tool message then.
 ///
-/// The methods that journal (`push`, `call`, `commit`, `step`, `dispatch`, `prepare_request`,
+/// The methods that journal (`push`, `call`, `commit`, `step`, `dispatch`, `build_request`,
 /// `checkpoint_context`) are not cancel-safe while they write: a write that has started completes
 /// even if the future is dropped, as under a timeout, but the history is not updated. A journal
 /// error is treated the same way, since the failed write may still have committed. Either way,
@@ -199,15 +199,16 @@ impl Session {
         let _ = self.snapshot_tx.send(snap);
     }
 
-    /// Run the context middleware ([`ContextUpdate`]) over the history, checkpoint its result
-    /// with [`checkpoint_context`](Self::checkpoint_context) if it differs, then return
-    /// [`build_request`](Self::build_request). With no context layers this is `build_request`.
+    /// A request for the whole history, with the agent's tools and model params: the only way
+    /// to build one. It first runs the agent's context middleware ([`ContextUpdate`]) over the
+    /// history and, if the result differs, checkpoints it with
+    /// [`checkpoint_context`](Self::checkpoint_context), so the request reflects any compaction.
+    /// With no context layers it changes nothing.
     ///
-    /// Call it at the start of each model step, outside any timeout or race: dropping it while
-    /// the checkpoint is being written has the same effect as dropping `checkpoint_context`. A
-    /// middleware error leaves the history unchanged. Fails with [`Error::UnansweredToolUses`]
-    /// while tool uses are unanswered.
-    pub async fn prepare_request(&mut self) -> Result<Request> {
+    /// Call it outside any timeout or race: dropping it while the checkpoint is being written has
+    /// the same effect as dropping `checkpoint_context`. A middleware error leaves the history
+    /// unchanged. Fails with [`Error::UnansweredToolUses`] while tool uses are unanswered.
+    pub async fn build_request(&mut self) -> Result<Request> {
         self.check_consistent()?;
         self.check_answered()?;
         let input = ContextUpdateReq { messages: self.history.clone(), cx: self.cx.clone() };
@@ -223,16 +224,11 @@ impl Session {
                 self.checkpoint_context(replacement).await?;
             }
         }
-        Ok(self.build_request())
-    }
-
-    /// A request for the whole history with the agent's tools and model params.
-    pub fn build_request(&self) -> Request {
-        Request {
+        Ok(Request {
             messages: self.history.clone(),
             tools: self.tools.specs().to_vec(),
             params: self.params.clone(),
-        }
+        })
     }
 
     /// Tool uses of the latest assistant message that no later tool result answers.

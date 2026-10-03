@@ -84,7 +84,7 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
         loop {
             let reply = match reply.take() {
                 Some(reply) => reply,
-                None => run_until_end_turn(&mut session, Session::build_request).await?,
+                None => run_until_end_turn(&mut session).await?,
             };
             attempts += 1;
             let problem = match self.accept(&reply) {

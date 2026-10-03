@@ -1,0 +1,46 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use harness_core::*;
+use harness_testing::ScriptedProvider;
+
+struct CountPreparation(Arc<std::sync::atomic::AtomicUsize>);
+#[async_trait]
+impl Middleware<ContextUpdate> for CountPreparation {
+    async fn handle(
+        &self,
+        input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        next.run(input).await
+    }
+}
+#[tokio::test]
+async fn every_reference_policy_runs_context_layers_before_sampling() {
+    let policies: Vec<Arc<dyn Policy>> = vec![
+        Arc::new(harness_policies::Chat),
+        Arc::new(harness_policies::Service::new()),
+        Arc::new(harness_policies::Collaborative::new()),
+        Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new()),
+    ];
+    for policy in policies {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let harness = Harness::builder().build();
+        let provider = ScriptedProvider::new([harness_testing::Step::text("{}")]);
+        let mut handle = harness
+            .spawn(
+                Agent::new(provider.clone(), policy)
+                    .layer_context(Arc::new(CountPreparation(count.clone()))),
+            )
+            .prompt("question")
+            .execute()
+            .await
+            .unwrap();
+        handle.close();
+        handle.join().await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(provider.calls(), 1);
+        harness.shutdown().await;
+    }
+}

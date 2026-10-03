@@ -36,18 +36,18 @@ struct Rolling;
 #[async_trait]
 impl Policy for Rolling {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        session.prepare_request().await?;
+        session.build_request().await?;
         let saved = serde_json::to_value(session.history()).unwrap();
-        session.prepare_request().await?;
+        session.build_request().await?;
         assert_eq!(serde_json::to_value(session.history()).unwrap(), saved);
         assert!(session.history()[1].text().contains("A pending"));
         session.push(Message::assistant("B fulfilled; A still pending")).await?;
         session.push(Message::user("A cancelled. New request C")).await?;
-        session.prepare_request().await?;
+        session.build_request().await?;
         assert!(session.history()[1].text().contains("B fulfilled"));
         session.push(Message::assistant("A cancellation acknowledged")).await?;
         session.push(Message::user("current D")).await?;
-        session.prepare_request().await?;
+        session.build_request().await?;
         assert!(session.history()[1].text().contains("A cancelled"));
         assert_eq!(session.history()[0].role, Role::System);
         assert_eq!(session.history()[1].role, Role::User);
@@ -60,7 +60,7 @@ struct InspectResume;
 impl Policy for InspectResume {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(session.history()).unwrap();
-        session.prepare_request().await?;
+        session.build_request().await?;
         assert_eq!(serde_json::to_value(session.history()).unwrap(), before);
         Ok(Arc::new(Message::assistant("resumed")))
     }
@@ -77,7 +77,7 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     let h = Harness::builder()
         .journal(journal.clone())
         .layer_model(Arc::new(Clock(count.clone())))
-        .layer_context(Arc::new(Summarize::new(provider.clone(), 1)))
+        .layer_context(Arc::new(Summarize::new(provider.clone(), 0).keep_recent(1)))
         .build();
     let mut parent = h
         .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Rolling)).instructions("trusted"))
@@ -134,7 +134,7 @@ struct Failure;
 impl Policy for Failure {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let original = serde_json::to_value(session.history()).unwrap();
-        assert!(session.prepare_request().await.is_err());
+        assert!(session.build_request().await.is_err());
         assert_eq!(serde_json::to_value(session.history()).unwrap(), original);
         session.push(Message::user("still usable")).await?;
         Ok(Arc::new(Message::assistant("safe")))
@@ -152,9 +152,13 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
         let journal = MemoryJournal::new();
         let h = Harness::builder().journal(journal.clone()).build();
         let mut handle = h
-            .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(
-                Arc::new(Summarize::new(ScriptedProvider::new([step]), 1).max_summary_bytes(100)),
-            ))
+            .spawn(
+                Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(Arc::new(
+                    Summarize::new(ScriptedProvider::new([step]), 0)
+                        .keep_recent(1)
+                        .max_summary_bytes(100),
+                )),
+            )
             .history(history())
             .execute()
             .await
@@ -170,10 +174,9 @@ async fn oversized_source_fails_before_model_call() {
     let provider = ScriptedProvider::new([]);
     let h = Harness::builder().build();
     let mut handle = h
-        .spawn(
-            Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
-                .layer_context(Arc::new(Summarize::new(provider.clone(), 1).max_input_bytes(10))),
-        )
+        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(Arc::new(
+            Summarize::new(provider.clone(), 0).keep_recent(1).max_input_bytes(10),
+        )))
         .history(history())
         .execute()
         .await
@@ -208,7 +211,7 @@ struct DropPreparation {
 #[async_trait]
 impl Policy for DropPreparation {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let mut pending = Box::pin(session.prepare_request());
+        let mut pending = Box::pin(session.build_request());
         tokio::select! { r = &mut pending => panic!("unexpected finish: {}", r.is_ok()), _ = self.started.notified() => {} }
         drop(pending);
         session.push(Message::user("still usable")).await?;
@@ -224,7 +227,8 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
         let dropped = Arc::new(AtomicUsize::new(0));
         let abandoned = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let layer = Summarize::new(ScriptedProvider::new([]), 1)
+        let layer = Summarize::new(ScriptedProvider::new([]), 0)
+            .keep_recent(1)
             .timeout(if drop_preparation {
                 Duration::from_secs(60)
             } else {
@@ -271,11 +275,11 @@ struct RetainSuffix;
 impl Policy for RetainSuffix {
     async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
         let before = s.history().to_vec();
-        let request = s.prepare_request().await?;
+        let request = s.build_request().await?;
         assert!(
-            request.messages[request.messages.len() - 4..]
+            request.messages[request.messages.len() - 3..]
                 .iter()
-                .zip(&before[before.len() - 4..])
+                .zip(&before[before.len() - 3..])
                 .all(|(a, b)| Arc::ptr_eq(a, b))
         );
         assert_eq!(
@@ -327,10 +331,10 @@ async fn recent_suffix_extends_over_parallel_tool_results_and_preserves_all_syst
         .spawn(
             Agent::new(ScriptedProvider::new([]), Arc::new(RetainSuffix))
                 .instructions("trusted")
-                .layer_context(Arc::new(Summarize::new(
-                    ScriptedProvider::new([Step::text("older summary")]),
-                    1,
-                ))),
+                .layer_context(Arc::new(
+                    Summarize::new(ScriptedProvider::new([Step::text("older summary")]), 0)
+                        .keep_recent(1),
+                )),
         )
         .history(seed)
         .execute()
@@ -355,10 +359,9 @@ async fn bound_is_checked_after_runtime_request_enrichment() {
     let provider = ScriptedProvider::new([]);
     let h = Harness::builder().layer_model(Arc::new(Enrich)).build();
     let mut handle = h
-        .spawn(
-            Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
-                .layer_context(Arc::new(Summarize::new(provider.clone(), 1).max_input_bytes(5000))),
-        )
+        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(Arc::new(
+            Summarize::new(provider.clone(), 0).keep_recent(2).max_input_bytes(5000),
+        )))
         .history(history())
         .execute()
         .await
@@ -372,7 +375,8 @@ async fn attached_summary_is_cancelled_by_parent_cancel_or_runtime_shutdown() {
     for shutdown in [false, true] {
         let started = Arc::new(tokio::sync::Notify::new());
         let dropped = Arc::new(AtomicUsize::new(0));
-        let layer = Summarize::new(ScriptedProvider::new([]), 1)
+        let layer = Summarize::new(ScriptedProvider::new([]), 0)
+            .keep_recent(1)
             .layer_model(Arc::new(Blocking { started: started.clone(), dropped: dropped.clone() }));
         let h = Harness::builder().build();
         let mut handle = h
@@ -404,8 +408,8 @@ async fn a_single_aged_out_original_message_is_summarized() {
     #[async_trait]
     impl Policy for PrepareOnce {
         async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
-            s.prepare_request().await?;
-            s.prepare_request().await?;
+            s.build_request().await?;
+            s.build_request().await?;
             Ok(Arc::new(Message::assistant("ready")))
         }
     }
@@ -414,7 +418,7 @@ async fn a_single_aged_out_original_message_is_summarized() {
     let mut handle = h
         .spawn(
             Agent::new(ScriptedProvider::new([]), Arc::new(PrepareOnce))
-                .layer_context(Arc::new(Summarize::new(provider.clone(), 1))),
+                .layer_context(Arc::new(Summarize::new(provider.clone(), 0).keep_recent(1))),
         )
         .history(vec![
             Arc::new(Message::user("older request")),
@@ -436,7 +440,7 @@ struct TriggerCheck {
 impl Policy for TriggerCheck {
     async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(s.history()).unwrap();
-        s.prepare_request().await?;
+        s.build_request().await?;
         assert_eq!(serde_json::to_value(s.history()).unwrap() != before, self.changed);
         Ok(Arc::new(Message::assistant("checked")))
     }
@@ -453,7 +457,7 @@ async fn estimated_trigger_is_exactly_below_at_or_above_shared_estimate() {
             .spawn(
                 Agent::new(ScriptedProvider::new([]), Arc::new(TriggerCheck { changed }))
                     .layer_context(Arc::new(
-                        Summarize::new(provider.clone(), 1).trigger_estimated_tokens(threshold),
+                        Summarize::new(provider.clone(), threshold).keep_recent(1),
                     )),
             )
             .history(seed.clone())
@@ -473,9 +477,7 @@ async fn crossed_trigger_with_no_eligible_prefix_keeps_history_and_skips_model()
         .spawn(
             Agent::new(ScriptedProvider::new([]), Arc::new(TriggerCheck { changed: false }))
                 .instructions("trusted")
-                .layer_context(Arc::new(
-                    Summarize::new(provider.clone(), 1).trigger_estimated_tokens(0),
-                )),
+                .layer_context(Arc::new(Summarize::new(provider.clone(), 0).keep_recent(1))),
         )
         .prompt("current user unit".repeat(1000))
         .execute()
@@ -490,7 +492,7 @@ struct PreserveImages;
 impl Policy for PreserveImages {
     async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
         let before = s.history().to_vec();
-        let request = s.prepare_request().await?;
+        let request = s.build_request().await?;
         assert!(
             request.messages[request.messages.len() - 2..]
                 .iter()
@@ -569,9 +571,7 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
             Agent::new(ScriptedProvider::new([]), Arc::new(PreserveImages))
                 .instructions("trusted")
                 .layer_context(Arc::new(
-                    Summarize::new(provider.clone(), 1)
-                        .trigger_estimated_tokens(0)
-                        .max_input_bytes(5000),
+                    Summarize::new(provider.clone(), 0).keep_recent(2).max_input_bytes(5000),
                 )),
         )
         .history(seed)
@@ -588,5 +588,33 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
     assert!(source.contains("message[2].content[0].content[1].content[0]"));
     assert!(source.contains("2026-10-02T12:00:00Z"));
     assert!(source.contains(&format!("encoded_bytes={}", "OLD_NATIVE_PAYLOAD".len() * 10000)));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_long_single_request_turn_is_summarized_including_the_request() {
+    let summarizer = ScriptedProvider::new(
+        (0..20).map(|i| Step::text(format!("request: do it; {i} tool calls so far"))),
+    );
+    let mut steps: Vec<Step> = (0..20)
+        .map(|i| Step::tool_call(format!("t{i}"), "echo", serde_json::json!({"text": "x"})))
+        .collect();
+    steps.push(Step::text("done"));
+    let provider = ScriptedProvider::new(steps);
+    let h = Harness::builder().build();
+    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat))
+        .instructions("trusted")
+        .tool(Arc::new(harness_testing::EchoTool))
+        .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent(4)));
+    let mut handle = h.spawn(agent).prompt("do it").execute().await.unwrap();
+    handle.join().await.unwrap();
+
+    let last = provider.requests().pop().unwrap().messages;
+    assert!(last.len() <= 6, "{} messages", last.len());
+    assert_eq!(last[0].text(), "trusted");
+    assert!(last[1].text().contains("tool calls so far"));
+    harness_testing::check_tool_pairing(&last).unwrap();
+    let first_source = &summarizer.requests()[0].messages[1];
+    assert!(first_source.text().contains("do it"), "the request itself is summarized");
     h.shutdown().await;
 }

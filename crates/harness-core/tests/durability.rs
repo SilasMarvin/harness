@@ -734,7 +734,8 @@ async fn resume_continues_the_turn_counter() {
     impl Policy for ReportTurn {
         async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
             let before = session.cx().turn();
-            session.step(session.build_request()).await?;
+            let request = session.build_request().await?;
+            session.step(request).await?;
             Ok(Arc::new(Message::assistant(format!("{before}->{}", session.cx().turn()))))
         }
     }

@@ -243,7 +243,7 @@ impl ToolInvoke {
 }
 
 /// Rewriting an agent's history before a model step, run by
-/// [`Session::prepare_request`](crate::Session::prepare_request). The terminal returns the
+/// [`Session::build_request`](crate::Session::build_request). The terminal returns the
 /// messages unchanged. When the chain's result differs from the history, the session checkpoints
 /// it once, after every layer has returned, so a layer may call `next` more than once.
 pub struct ContextUpdate;

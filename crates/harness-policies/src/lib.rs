@@ -27,7 +27,6 @@ use harness_core::Limit;
 use harness_core::Message;
 use harness_core::Outcome;
 use harness_core::Policy;
-use harness_core::Request;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
@@ -51,7 +50,7 @@ impl Policy for Chat {
         if let Some(answer) = answered(&session)? {
             return Ok(answer);
         }
-        run_until_end_turn(&mut session, Session::build_request).await
+        run_until_end_turn(&mut session).await
     }
 }
 
@@ -140,7 +139,7 @@ impl Service {
                 return Err(Error::BudgetExceeded { limit: Limit::Turns, max, spent });
             }
             turns += 1;
-            let request = session.prepare_request().await?;
+            let request = session.build_request().await?;
             let outcome = session.step(request).await?;
             if let Action::Finish = next_action(&outcome)? {
                 return Ok(outcome.message);
@@ -216,7 +215,7 @@ impl Policy for Collaborative {
                 continue;
             }
 
-            let request = session.prepare_request().await?.force_tool_call();
+            let request = session.build_request().await?.force_tool_call();
             let outcome = session.step(request).await?;
             let exit = self
                 .exit_on_tool
@@ -249,15 +248,11 @@ fn succeeded(session: &Session, outcome: &Outcome, name: &str) -> bool {
         .any(|r| !r.is_error && ids.contains(&r.id.as_str()))
 }
 
-/// Step the session with `request(session)` until [`next_action`] says the turn is over, and
-/// return the final reply. Context middleware settles before `request` reads the session.
-pub async fn run_until_end_turn(
-    session: &mut Session,
-    request: impl Fn(&Session) -> Request + Send,
-) -> Result<Arc<Message>> {
+/// Step the session until [`next_action`] says the turn is over, and return the final reply.
+pub async fn run_until_end_turn(session: &mut Session) -> Result<Arc<Message>> {
     loop {
-        session.prepare_request().await?;
-        let outcome = session.step(request(session)).await?;
+        let request = session.build_request().await?;
+        let outcome = session.step(request).await?;
         if let Action::Finish = next_action(&outcome)? {
             return Ok(outcome.message);
         }

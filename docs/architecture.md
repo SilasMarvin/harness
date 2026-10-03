@@ -71,7 +71,7 @@ flowchart LR
         providers["harness-anthropic, harness-openai<br/>Providers"]
         policies["harness-policies<br/>Chat, Service, Collaborative"]
         tools["harness-tools<br/>read_file, edit_file, bash, task"]
-        mw["harness-middleware<br/>Budget, TurnLimit, Compact, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
+        mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
         jsonl["harness-journal-jsonl<br/>Journal"]
     end
 
@@ -198,13 +198,14 @@ A middleware receives the operation's input and a `Next`. It can rewrite the inp
 | Chain | Runs when | Input | Terminal does | Reference middleware |
 |---|---|---|---|---|
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, seed messages, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
-| Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `Compact`, `Cache`, `Rag`, `LowerBlocks` |
+| Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `Cache`, `Rag`, `LowerBlocks` |
+| Context | `Session::build_request`, before each model step | `ContextUpdateReq`: the history, `Cx` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
 | Tool call | `Session::dispatch`, once per tool use | `ToolInvoke`: tool name, input, tool set, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation`, `ValidateOutput` |
 
 Middleware sits in front of the journal, not behind it:
 
 - **Results are journaled.** The session journals what the chain returns. A model middleware that rewrites the reply changes what is persisted, and the tool results journaled are the ones the tool chain returned.
-- **Requests are not.** A rewritten request, such as one `Compact` trimmed or `Rag` extended, is sent to the model but never journaled; the agent's history is unchanged.
+- **Requests are not.** A rewritten request, such as one `Rag` extended or `LowerBlocks` rewrote, is sent to the model but never journaled; the agent's history is unchanged.
 
 The spawn chain belongs to the agent being spawned: it is the runtime's spawn layers followed by that new agent's own spawn layers. An agent's spawn layers do not wrap the sub-agents it spawns.
 

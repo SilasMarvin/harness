@@ -25,7 +25,8 @@ pub struct ToolLoop;
 impl Policy for ToolLoop {
     async fn run(&self, mut session: Session) -> harness_core::Result<Arc<Message>> {
         loop {
-            let outcome = session.step(session.build_request()).await?;
+            let request = session.build_request().await?;
+            let outcome = session.step(request).await?;
             if outcome.stop == StopReason::EndTurn {
                 return Ok(outcome.message);
             }
