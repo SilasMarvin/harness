@@ -175,12 +175,7 @@ struct InvalidReplacements;
 impl Policy for InvalidReplacements {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let original = serde_json::to_value(session.history()).unwrap();
-        let mut bad = replacement(&session);
-        bad[0] = Arc::new(Message::system("changed authority"));
-        assert!(session.checkpoint_context(bad).await.is_err());
-        let mut bad = replacement(&session);
-        bad.pop();
-        assert!(session.checkpoint_context(bad).await.is_err());
+        assert!(session.checkpoint_context(vec![]).await.is_err());
         let mut bad = replacement(&session);
         bad.insert(
             1,

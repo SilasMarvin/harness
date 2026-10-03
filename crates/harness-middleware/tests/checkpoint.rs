@@ -191,3 +191,38 @@ async fn every_reference_policy_prepares_context_before_sampling() {
         harness.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn durable_compaction_bounds_a_single_prompt_tool_loop() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let mut steps: Vec<harness_testing::Step> = (0..20)
+        .map(|i| {
+            harness_testing::Step::tool_call(
+                format!("t{i}"),
+                "echo",
+                serde_json::json!({"text": "x"}),
+            )
+        })
+        .collect();
+    steps.push(harness_testing::Step::text("done"));
+    let provider = ScriptedProvider::new(steps);
+    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat))
+        .instructions("trusted")
+        .tool(Arc::new(harness_testing::EchoTool))
+        .layer_context(Arc::new(Compact::new(6)));
+    let mut handle = harness.spawn(agent).prompt("task").execute().await.unwrap();
+    handle.join().await.unwrap();
+
+    let last = provider.requests().pop().unwrap().messages;
+    assert!(last.len() <= 8, "{} messages", last.len());
+    assert_eq!((last[0].text(), last[1].text()), ("trusted".into(), "task".into()));
+    // Every compaction folds the previous marker's count into its own.
+    assert_eq!(
+        last[2].text(),
+        format!("[{} earlier messages omitted]", 2 + 2 * 20 - (last.len() - 1))
+    );
+    harness_testing::check_tool_pairing(&last).unwrap();
+    assert!(journal.records().iter().any(|r| r.event.as_any().is::<ContextCheckpoint>()));
+    harness.shutdown().await;
+}

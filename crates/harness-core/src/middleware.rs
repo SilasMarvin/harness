@@ -242,22 +242,23 @@ impl ToolInvoke {
     }
 }
 
-/// Preparing durable context before building a model request.
-/// The identity terminal returns the proposed messages. The session validates and commits the
-/// final result once, after every layer returns; calling `next` never writes a checkpoint.
+/// Rewriting an agent's history before a model step, run by
+/// [`Session::prepare_request`](crate::Session::prepare_request). The terminal returns the
+/// messages unchanged. When the chain's result differs from the history, the session checkpoints
+/// it once, after every layer has returned, so a layer may call `next` more than once.
 pub struct ContextUpdate;
 impl Operation for ContextUpdate {
     type In = ContextUpdateReq;
     type Out = Vec<Arc<Message>>;
 }
 
-/// An owned proposal, isolated from live session history. Preserve system instructions and the
-/// latest complete conversation unit; invalid final proposals fail before any checkpoint write.
+/// The history to rewrite. Changing it changes the agent's history durably, so a layer decides
+/// what the model must keep seeing, such as system instructions and the latest request.
 #[derive(Clone)]
 pub struct ContextUpdateReq {
-    /// Context to retain or replace. Returning the original message Arcs avoids a checkpoint.
+    /// The agent's history. Returning it unchanged writes no checkpoint.
     pub messages: Vec<Arc<Message>>,
-    /// The preparing agent's context. No model call has started yet.
+    /// The agent's context.
     pub cx: Cx,
 }
 

@@ -369,8 +369,8 @@ impl HarnessBuilder {
         self
     }
 
-    /// Prepare durable context before model requests. Earlier layers wrap later layers;
-    /// runtime layers wrap agent layers. Policies invoke these through `Session::prepare_request`.
+    /// Wrap every agent's context chain in `m`, run by `Session::prepare_request`. Earlier layers
+    /// run outside later ones.
     pub fn layer_context(mut self, m: Arc<dyn Middleware<ContextUpdate>>) -> Self {
         self.context_mw.push(m);
         self
@@ -515,8 +515,8 @@ impl Agent {
         self
     }
 
-    /// Prepare durable context before model requests. Earlier layers wrap later layers;
-    /// runtime layers wrap agent layers. Policies invoke these through `Session::prepare_request`.
+    /// Wrap this agent's context chain in `m`, run by `Session::prepare_request`, inside the
+    /// runtime's layers.
     pub fn layer_context(mut self, m: Arc<dyn Middleware<ContextUpdate>>) -> Self {
         self.context_mw.push(m);
         self

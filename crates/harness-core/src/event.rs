@@ -75,10 +75,10 @@ impl Event for AgentSpawned {
     }
 }
 
-/// A durable replacement for an agent's model context, recorded only by
-/// [`Session::checkpoint_context`](crate::Session::checkpoint_context). Its record sequence is
-/// the boundary for replaying later messages; it does not cover custom policy state or authorize
-/// journal deletion.
+/// Durable: an agent's history was replaced, by
+/// [`Session::checkpoint_context`](crate::Session::checkpoint_context). Resuming starts from the
+/// newest checkpoint and replays the messages appended after it. Earlier records stay in the
+/// journal.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ContextCheckpoint {
     /// The owning agent.

@@ -157,10 +157,10 @@ impl Cx {
         self.inner.lineage.depth()
     }
 
-    /// Lifetime turns this agent has completed: assistant messages appended, including those
-    /// removed from model context by a checkpoint and those
-    /// before a resume. A model call in progress attempts turn `turn() + 1`; one that fails
-    /// counts nothing.
+    /// Turns this agent has completed: the assistant messages it has appended over its life,
+    /// including those before a resume and those a context checkpoint has since removed from its
+    /// history. A model call in progress attempts turn `turn() + 1`; one that fails counts
+    /// nothing.
     pub fn turn(&self) -> u32 {
         self.inner.turn.load(Ordering::SeqCst)
     }

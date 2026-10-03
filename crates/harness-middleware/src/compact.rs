@@ -14,10 +14,13 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::Text;
 
-/// Installed with `layer_context`, durably compacts during `Session::prepare_request`, retaining
-/// all system messages and the latest complete user conversation. Installed with `layer_model`:
-/// drops older messages from the request so it holds at most `max_messages`. Only the request is
-/// rewritten; the agent's history and journal keep every message.
+/// Drops older messages so the model sees at most `max_messages`.
+///
+/// Installed with `layer_model`, it rewrites only each request; the agent's history and journal
+/// keep every message. Installed with `layer_context`, it rewrites the history itself during
+/// `Session::prepare_request`, as a checkpoint, so the history stops growing. The journal still
+/// keeps every message. The durable form also keeps every system message and the latest user
+/// message wherever they sit, and can trim to a byte target with [`max_bytes`](Self::max_bytes).
 ///
 /// The request keeps its head (the leading system messages and the first message after them,
 /// normally the task prompt) and the longest run of most recent messages that fits. The head counts
@@ -42,17 +45,16 @@ impl Compact {
         Self { max_messages, max_bytes: None }
     }
 
-    /// Also target at most `max` serialized JSON bytes in durable context. Required system
-    /// instructions, the first non-system unit, and the latest complete conversation may exceed
-    /// this target. This setting
-    /// applies to context layers and `checkpoint`, not request-only model layers.
+    /// Also drop the oldest messages until the history's serialized JSON fits in `max` bytes.
+    /// Messages the durable form always keeps can still exceed it. Applies only when installed
+    /// with `layer_context` or used through [`checkpoint`](Self::checkpoint).
     pub fn max_bytes(mut self, max: usize) -> Self {
         self.max_bytes = Some(max);
         self
     }
 
-    /// Explicitly checkpoint context. Prefer installing this with `Agent::layer_context` and
-    /// preparing requests through `Session::prepare_request` in a custom policy.
+    /// Compact the session's history now, as the `layer_context` form would, and return whether
+    /// it changed.
     pub async fn checkpoint(&self, session: &mut harness_core::Session) -> Result<bool> {
         let replacement = self.compact_context(session.history())?;
         if replacement.len() == session.history().len()
@@ -64,16 +66,14 @@ impl Compact {
         Ok(true)
     }
 
+    /// The durable form of [`compact`](Self::compact). Besides the head and the most recent
+    /// unit, it keeps every system message and the latest user message wherever they sit, and it
+    /// can also trim to `max_bytes`. Each run of dropped messages becomes one marker, whose count
+    /// includes the messages earlier markers stood for.
     fn compact_context(&self, messages: &[Arc<Message>]) -> Result<Vec<Arc<Message>>> {
-        let size = |messages: &[Arc<Message>]| -> Result<usize> {
-            serde_json::to_vec(messages)
-                .map(|v| v.len())
-                .map_err(|e| harness_core::Error::Policy(format!("cannot measure context: {e}")))
-        };
         let original_bytes = self.max_bytes.map(|_| size(messages)).transpose()?;
-        if messages.len() <= self.max_messages
-            && self.max_bytes.zip(original_bytes).is_none_or(|(max, bytes)| bytes <= max)
-        {
+        let over_bytes = self.max_bytes.zip(original_bytes).is_some_and(|(max, n)| n > max);
+        if messages.len() <= self.max_messages && !over_bytes {
             return Ok(messages.to_vec());
         }
         let groups = units(messages);
@@ -81,16 +81,15 @@ impl Compact {
             .iter()
             .position(|u| messages[u.start].role != Role::System)
             .map_or(groups.len(), |i| i + 1);
-        let latest = messages
-            .iter()
-            .rposition(|m| m.role == Role::User)
-            .unwrap_or_else(|| groups.last().map_or(0, |u| u.start));
+        let latest_user =
+            messages.iter().rposition(|m| m.role == Role::User && marker_count(m).is_none());
         let required: Vec<bool> = groups
             .iter()
             .enumerate()
             .map(|(i, u)| {
                 i < head_end
-                    || u.end > latest
+                    || i + 1 == groups.len()
+                    || latest_user.is_some_and(|l| u.contains(&l))
                     || messages[u.clone()].iter().any(|m| m.role == Role::System)
             })
             .collect();
@@ -98,68 +97,52 @@ impl Compact {
         let mut count: usize =
             groups.iter().zip(&keep).filter(|(_, k)| **k).map(|(u, _)| u.len()).sum();
         for (u, kept) in groups.iter().zip(&mut keep).rev() {
-            if !*kept && count + u.len() <= self.max_messages {
-                *kept = true;
-                count += u.len();
+            if *kept {
+                continue;
             }
+            if count + u.len() > self.max_messages {
+                break;
+            }
+            *kept = true;
+            count += u.len();
         }
-        let render = |keep: &[bool]| {
-            let count: usize =
-                groups.iter().zip(keep).filter(|(_, k)| **k).map(|(u, _)| u.len()).sum();
-            let omitted = messages.len() - count;
-            let mut out = Vec::new();
-            let mut marked = false;
-            for (u, kept) in groups.iter().zip(keep) {
-                if *kept {
-                    out.extend_from_slice(&messages[u.clone()]);
-                } else if !marked {
-                    out.push(Arc::new(Message::user(format!(
-                        "[{omitted} earlier messages omitted]"
-                    ))));
-                    marked = true;
-                }
-            }
-            out
-        };
         if let Some(max) = self.max_bytes {
-            let weights: Vec<usize> = groups
-                .iter()
-                .map(|u| size(&messages[u.clone()]).map(|n| n - 1))
-                .collect::<Result<_>>()?;
-            let mut retained: usize =
-                weights.iter().zip(&keep).filter(|(_, k)| **k).map(|(n, _)| *n).sum();
+            let weights: Vec<usize> =
+                groups.iter().map(|u| size(&messages[u.clone()])).collect::<Result<_>>()?;
+            let marker_bytes = size(&[marker(usize::MAX)])?;
+            let estimate = |keep: &[bool]| {
+                let gaps =
+                    keep.iter().enumerate().filter(|&(i, k)| !k && (i == 0 || keep[i - 1])).count();
+                weights.iter().zip(keep).filter(|(_, k)| **k).map(|(w, _)| w).sum::<usize>()
+                    + gaps * marker_bytes
+            };
             for i in 0..keep.len() {
-                let omitted = messages.len() - count;
-                let marker = if omitted == 0 {
-                    0
-                } else {
-                    size(&[Arc::new(Message::user(format!(
-                        "[{omitted} earlier messages omitted]"
-                    )))])?
-                        - 1
-                };
-                if retained + marker + 1 <= max {
+                if estimate(&keep) <= max {
                     break;
                 }
-                if keep[i] && !required[i] {
+                if !required[i] {
                     keep[i] = false;
-                    retained -= weights[i];
-                    count -= groups[i].len();
                 }
             }
         }
-        let out = render(&keep);
-        // Replacing only an existing marker must not create checkpoint churn.
-        if out.len() >= messages.len() {
-            let shrinks_bytes = match original_bytes {
-                Some(bytes) => size(&out)? < bytes,
-                None => false,
-            };
-            if !shrinks_bytes {
-                return Ok(messages.to_vec());
+        let mut out = Vec::new();
+        let mut omitted = 0;
+        for (u, kept) in groups.iter().zip(&keep) {
+            if *kept {
+                if omitted > 0 {
+                    out.push(marker(omitted));
+                    omitted = 0;
+                }
+                out.extend_from_slice(&messages[u.clone()]);
+            } else {
+                omitted +=
+                    messages[u.clone()].iter().map(|m| marker_count(m).unwrap_or(1)).sum::<usize>();
             }
         }
-        Ok(out)
+        // Swapping old markers for an equal number of new ones is not worth a checkpoint.
+        let shrinks = out.len() < messages.len()
+            || original_bytes.map(|n| size(&out).map(|m| m < n)).transpose()?.unwrap_or(false);
+        Ok(if shrinks { out } else { messages.to_vec() })
     }
 
     fn compact(&self, messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
@@ -189,12 +172,31 @@ impl Compact {
             tail.flat_map(|u| messages[u.clone()].iter().cloned()).collect();
         let omitted = messages.len() - out.len() - tail.len();
         if omitted > 0 {
-            let marker = Text { text: format!("[{omitted} earlier messages omitted]") };
-            out.push(Arc::new(Message::new(Role::User, vec![Box::new(marker)])));
+            out.push(marker(omitted));
         }
         out.extend(tail);
         out
     }
+}
+
+fn marker(omitted: usize) -> Arc<Message> {
+    let text = Text { text: format!("[{omitted} earlier messages omitted]") };
+    Arc::new(Message::new(Role::User, vec![Box::new(text)]))
+}
+
+/// How many messages `message` stands for, if it is a marker [`marker`] made.
+fn marker_count(message: &Message) -> Option<usize> {
+    if message.role != Role::User || message.content.len() != 1 {
+        return None;
+    }
+    let text = &message.content[0].as_any().downcast_ref::<Text>()?.text;
+    text.strip_prefix('[')?.strip_suffix(" earlier messages omitted]")?.parse().ok()
+}
+
+fn size(messages: &[Arc<Message>]) -> Result<usize> {
+    serde_json::to_vec(messages)
+        .map(|v| v.len())
+        .map_err(|e| harness_core::Error::Policy(format!("cannot measure context: {e}")))
 }
 
 /// Splits `messages` into index ranges that must be kept or dropped whole: an assistant message
@@ -223,8 +225,6 @@ impl Middleware<ModelCall> for Compact {
     }
 }
 
-/// Durable compaction retains every system message and the latest user/tool conversation,
-/// even when these exceed the budget. The omission marker is outside the message budget.
 #[async_trait]
 impl Middleware<harness_core::ContextUpdate> for Compact {
     async fn handle(

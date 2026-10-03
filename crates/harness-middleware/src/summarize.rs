@@ -224,10 +224,10 @@ impl Middleware<ContextUpdate> for Summarize {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         let messages = &input.messages;
-        if let Some(min) = self.trigger_estimated_tokens {
-            if estimate_text_tokens(messages)? < min {
-                return next.run(input).await;
-            }
+        if let Some(min) = self.trigger_estimated_tokens
+            && estimate_text_tokens(messages)? < min
+        {
+            return next.run(input).await;
         }
         let mut start = messages.len().saturating_sub(self.keep_recent.max(1));
         if let Some(user) = messages.iter().rposition(|m| m.role == Role::User) {

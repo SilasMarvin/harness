@@ -52,13 +52,12 @@ use crate::tool::ToolSet;
 /// The history is always valid provider input: [`call`](Self::call) refuses to run while tool
 /// uses are unanswered, and [`push`](Self::push) refuses anything but a tool message then.
 ///
-/// The methods that append (`push`, `call`, `commit`, `step`, `dispatch`, `prepare_request`,
-/// `checkpoint_context`) are
-/// not cancel-safe while they journal: a write that has started completes even if the future is
-/// dropped, as under a timeout, but the history is not updated. Every later append then fails with
-/// [`Error::Journal`], rather than let the history and the journal diverge; resume the agent to
-/// continue from its journal. Returned journal errors also poison the session, because a failed
-/// write may have committed. Sampling and dispatch are refused until the agent is resumed.
+/// The methods that journal (`push`, `call`, `commit`, `step`, `dispatch`, `prepare_request`,
+/// `checkpoint_context`) are not cancel-safe while they write: a write that has started completes
+/// even if the future is dropped, as under a timeout, but the history is not updated. A journal
+/// error is treated the same way, since the failed write may still have committed. Either way,
+/// every later call that journals or samples fails with [`Error::Journal`] rather than let the
+/// history and the journal diverge; resume the agent to continue from its journal.
 pub struct Session {
     pub(crate) cx: Cx,
     pub(crate) provider: Arc<dyn Provider>,
@@ -74,7 +73,7 @@ pub struct Session {
     /// Why the model stopped producing the last message, if it is a reply.
     pub(crate) last_stop: Option<StopReason>,
     /// An append is being journaled. Still set when a session method is called, it means an
-    /// earlier call was dropped or failed, so persisted context may differ from memory.
+    /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
 }
 
@@ -118,19 +117,23 @@ impl Session {
         Ok(())
     }
 
-    /// Durably replace model context at a completed tool-cycle boundary. All system messages
-    /// must remain unchanged and ordered, with the leading system prefix still at the front.
-    /// Retain the final conversation unit verbatim: the most recent user message and everything
-    /// after it, or, without a user message, the last message with its complete tool group.
+    /// Durably replace the history the model sees with `replacement`, recorded as a
+    /// [`ContextCheckpoint`](crate::ContextCheckpoint). The journal keeps every original record,
+    /// and the turn counter is unchanged. A resume replays from the newest checkpoint.
     ///
-    /// This does not generate a summary or reset lifetime turns. A configured journal commits
-    /// the checkpoint before it is adopted; NoopJournal retains its non-resumable semantics.
-    /// A dropped write future or any returned journal error poisons this session because the
-    /// write may have committed. Resume from the journal before continuing.
+    /// Core checks only structure: every tool use in `replacement` must be answered, a non-empty
+    /// history cannot become empty, a history ending in a model reply must still end in an
+    /// assistant message, and `replacement` cannot hold more assistant messages than the agent
+    /// has had turns. Which messages to keep is up to the caller. Fails with
+    /// [`Error::UnansweredToolUses`] while the current history has unanswered tool uses; a
+    /// rejected replacement leaves the session unchanged.
+    ///
+    /// The checkpoint is journaled before the history changes. A journal error, or dropping the
+    /// future mid-write, leaves the session refusing further work, as for any append.
     pub async fn checkpoint_context(&mut self, replacement: Vec<Arc<Message>>) -> Result<()> {
         self.check_consistent()?;
         self.check_answered()?;
-        crate::checkpoint::validate(&self.history, &replacement)?;
+        crate::checkpoint::validate(&self.history, &replacement, self.last_stop.as_ref())?;
         if replacement.iter().filter(|m| m.role == Role::Assistant).count()
             > self.cx.turn() as usize
         {
@@ -196,15 +199,14 @@ impl Session {
         let _ = self.snapshot_tx.send(snap);
     }
 
-    /// Run context middleware at a complete tool-cycle boundary, durably checkpoint any
-    /// changed proposal, then build a request. With no layers this leaves history unchanged.
-    /// Runtime layers wrap agent layers, in registration order; only the final output is saved.
+    /// Run the context middleware ([`ContextUpdate`]) over the history, checkpoint its result
+    /// with [`checkpoint_context`](Self::checkpoint_context) if it differs, then return
+    /// [`build_request`](Self::build_request). With no context layers this is `build_request`.
     ///
-    /// Await this outside sample timeouts or withdrawal races. Agent cancellation does not
-    /// interrupt preparation: middleware can check `Cx::cancel_token`, but a checkpoint already
-    /// writing must settle. Dropping this future during that write poisons the session just as
-    /// dropping `checkpoint_context` does. Hook errors leave context unchanged; validation
-    /// errors do not poison it. This is never invoked by `sample` or `build_request`.
+    /// Call it at the start of each model step, outside any timeout or race: dropping it while
+    /// the checkpoint is being written has the same effect as dropping `checkpoint_context`. A
+    /// middleware error leaves the history unchanged. Fails with [`Error::UnansweredToolUses`]
+    /// while tool uses are unanswered.
     pub async fn prepare_request(&mut self) -> Result<Request> {
         self.check_consistent()?;
         self.check_answered()?;
@@ -259,13 +261,12 @@ impl Session {
         self.last_stop.as_ref()
     }
 
-    /// Fails with [`Error::Journal`] if an earlier context write failed or was dropped before it
-    /// finished.
+    /// Fails with [`Error::Journal`] if an earlier write failed or was dropped before it finished.
     fn check_consistent(&self) -> Result<()> {
         if self.appending {
             return Err(Error::Journal(
-                "an earlier context write failed or was dropped, so the journal may hold a \
-                 message the history lacks; resume the agent from its journal"
+                "an earlier journal write failed or was dropped, so the journal and the history \
+                 may differ; resume the agent from its journal"
                     .into(),
             ));
         }

@@ -139,7 +139,7 @@ impl Middleware<ContextUpdate> for Invalid {
     ) -> Result<Vec<Arc<Message>>> {
         match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
             0 => return Err(Error::Policy("hook failed".into())),
-            1 => input.messages[0] = Arc::new(Message::system("changed")),
+            1 => input.messages.clear(),
             _ => {}
         }
         next.run(input).await
@@ -190,19 +190,19 @@ impl Middleware<ContextUpdate> for Rewrite {
         next.run(input).await
     }
 }
-struct RejectFinal;
+struct AcceptRewrite(usize);
 #[async_trait]
-impl Policy for RejectFinal {
+impl Policy for AcceptRewrite {
     async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
-        let original = serde_json::to_value(s.history()).unwrap();
-        assert!(matches!(s.prepare_request().await, Err(Error::Policy(_))));
-        assert_eq!(serde_json::to_value(s.history()).unwrap(), original);
-        s.push(Message::user("still usable")).await?;
+        let request = s.prepare_request().await?;
+        let expected = if self.0 == 0 { "forged" } else { "rewritten latest" };
+        assert_eq!(request.messages[self.0].text(), expected);
+        assert_eq!(s.history()[self.0].text(), expected);
         Ok(Arc::new(Message::assistant("checked")))
     }
 }
 #[tokio::test]
-async fn multiple_layer_output_is_validated_against_original_system_and_latest_unit() {
+async fn core_checkpoints_layer_rewrites_of_system_and_latest_messages() {
     for index in [0, 1] {
         let journal = MemoryJournal::new();
         let h = Harness::builder()
@@ -211,7 +211,7 @@ async fn multiple_layer_output_is_validated_against_original_system_and_latest_u
             .build();
         let mut handle = h
             .spawn(
-                Agent::new(ScriptedProvider::new([]), Arc::new(RejectFinal))
+                Agent::new(ScriptedProvider::new([]), Arc::new(AcceptRewrite(index)))
                     .instructions("trusted")
                     .layer_context(Arc::new(Rewrite(index))),
             )
@@ -220,7 +220,9 @@ async fn multiple_layer_output_is_validated_against_original_system_and_latest_u
             .await
             .unwrap();
         handle.join().await.unwrap();
-        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ContextCheckpoint>()));
+        let checkpoints =
+            journal.records().iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count();
+        assert_eq!(checkpoints, 1);
         h.shutdown().await;
     }
 }

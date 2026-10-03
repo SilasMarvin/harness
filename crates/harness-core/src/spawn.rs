@@ -174,13 +174,15 @@ fn resume_context(
             if checkpoint.agent != agent
                 || &checkpoint.lineage != lineage
                 || (checkpoint.turn as usize) < retained_turns
-                || (checkpoint.last_stop.is_some()
-                    && checkpoint.messages.last().is_none_or(|m| m.role != Role::Assistant))
             {
                 return Err(Error::Journal("invalid context checkpoint metadata".into()));
             }
-            crate::checkpoint::validate(&checkpoint.messages, &checkpoint.messages)
-                .map_err(journal_error)?;
+            crate::checkpoint::validate(
+                &checkpoint.messages,
+                &checkpoint.messages,
+                checkpoint.last_stop.as_ref(),
+            )
+            .map_err(journal_error)?;
             turn = checkpoint.turn;
             stop = checkpoint.last_stop.clone();
             history = checkpoint.messages.clone();

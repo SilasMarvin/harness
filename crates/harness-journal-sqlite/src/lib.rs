@@ -31,6 +31,8 @@ struct Inner {
     head: watch::Sender<Result<Option<u64>, Error>>,
 }
 
+/// A journal in one SQLite file, which also implements [`JournalRead`] and [`ConsumerCursors`].
+/// Clones share one connection.
 #[derive(Clone)]
 pub struct SqliteJournal {
     inner: Arc<Inner>,

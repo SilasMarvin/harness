@@ -5,6 +5,7 @@ use crate::Error;
 use crate::Message;
 use crate::Result;
 use crate::Role;
+use crate::StopReason;
 use crate::ToolResult;
 
 fn invalid(message: &str) -> Error {
@@ -42,40 +43,20 @@ fn closed_tools(messages: &[Arc<Message>]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate(current: &[Arc<Message>], replacement: &[Arc<Message>]) -> Result<()> {
-    closed_tools(current)?;
+/// The structural checks core applies to a replacement context: tool calls and results stay
+/// paired, a non-empty context is not emptied, and a recorded stop reason still describes an
+/// assistant reply at the end. What a replacement keeps is up to the middleware that builds it.
+pub(crate) fn validate(
+    current: &[Arc<Message>],
+    replacement: &[Arc<Message>],
+    last_stop: Option<&StopReason>,
+) -> Result<()> {
     closed_tools(replacement)?;
-    let old = serde_json::to_value(current).map_err(|e| invalid(&e.to_string()))?;
-    let new = serde_json::to_value(replacement).map_err(|e| invalid(&e.to_string()))?;
-    let (old, new) =
-        (old.as_array().expect("message array"), new.as_array().expect("message array"));
-    let old_system: Vec<_> =
-        current.iter().zip(old).filter(|(m, _)| m.role == Role::System).map(|(_, v)| v).collect();
-    let new_system: Vec<_> = replacement
-        .iter()
-        .zip(new)
-        .filter(|(m, _)| m.role == Role::System)
-        .map(|(_, v)| v)
-        .collect();
-    if old_system != new_system {
-        return Err(invalid("system instructions must remain unchanged and in order"));
+    if replacement.is_empty() && !current.is_empty() {
+        return Err(invalid("the replacement is empty"));
     }
-    let prefix = current.iter().take_while(|m| m.role == Role::System).count();
-    if new.get(..prefix) != Some(&old[..prefix]) {
-        return Err(invalid("leading system instructions must remain at the front"));
-    }
-    if !current.is_empty() {
-        let mut start =
-            current.iter().rposition(|m| m.role == Role::User).unwrap_or(current.len() - 1);
-        if current[start].role == Role::Tool {
-            while start > 0 && current[start].role == Role::Tool {
-                start -= 1;
-            }
-        }
-        let final_unit = &old[start..];
-        if new.len() < final_unit.len() || &new[new.len() - final_unit.len()..] != final_unit {
-            return Err(invalid("final conversation unit must remain unchanged"));
-        }
+    if last_stop.is_some() && replacement.last().is_none_or(|m| m.role != Role::Assistant) {
+        return Err(invalid("the last message has a stop reason but is not an assistant reply"));
     }
     Ok(())
 }
@@ -83,50 +64,35 @@ pub(crate) fn validate(current: &[Arc<Message>], replacement: &[Arc<Message>]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call(id: &str) -> Arc<Message> {
+        Arc::new(Message::new(
+            Role::Assistant,
+            vec![Box::new(crate::ToolUse {
+                id: id.into(),
+                name: "tool".into(),
+                input: serde_json::json!({}),
+            })],
+        ))
+    }
+
+    fn result(id: &str) -> Arc<Message> {
+        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+            id: id.into(),
+            content: crate::text_content("result"),
+            is_error: false,
+        })]))
+    }
+
     #[test]
-    fn newest_user_and_complete_multi_tool_group_are_preserved() {
-        let messages = vec![
-            Arc::new(Message::system("trusted")),
-            Arc::new(Message::user("old")),
-            Arc::new(Message::assistant("old answer")),
-            Arc::new(Message::user("current question")),
-            Arc::new(Message::new(
-                Role::Assistant,
-                vec![
-                    Box::new(crate::ToolUse {
-                        id: "a".into(),
-                        name: "one".into(),
-                        input: serde_json::json!({}),
-                    }),
-                    Box::new(crate::ToolUse {
-                        id: "b".into(),
-                        name: "two".into(),
-                        input: serde_json::json!({}),
-                    }),
-                ],
-            )),
-            Arc::new(Message::tool_results(vec![Box::new(ToolResult {
-                id: "a".into(),
-                content: crate::text_content("a result"),
-                is_error: false,
-            })])),
-            Arc::new(Message::tool_results(vec![Box::new(ToolResult {
-                id: "b".into(),
-                content: crate::text_content("b result"),
-                is_error: false,
-            })])),
-        ];
-        let mut replacement = vec![messages[0].clone(), Arc::new(Message::user("summary"))];
-        replacement.extend_from_slice(&messages[3..]);
-        validate(&messages, &replacement).unwrap();
-        let mut bad = replacement.clone();
-        bad.remove(2);
-        assert!(validate(&messages, &bad).is_err(), "current user must survive");
-        let mut bad = replacement.clone();
-        bad.pop();
-        assert!(validate(&messages, &bad).is_err(), "all parallel results must survive");
-        let mut bad = replacement;
-        bad[3] = Arc::new(Message::assistant("tool calls omitted"));
-        assert!(validate(&messages, &bad).is_err());
+    fn replacements_must_keep_tool_pairs_and_stop_state() {
+        let current = vec![Arc::new(Message::user("task")), call("a"), result("a")];
+        validate(&current, &[Arc::new(Message::user("rewritten"))], None).unwrap();
+        assert!(validate(&current, &[], None).is_err(), "emptied");
+        assert!(validate(&current, &[call("a")], None).is_err(), "unanswered call");
+        assert!(validate(&current, &[result("a")], None).is_err(), "orphaned result");
+        let stop = StopReason::EndTurn;
+        assert!(validate(&current, &[Arc::new(Message::user("q"))], Some(&stop)).is_err());
+        validate(&current, &[Arc::new(Message::assistant("a"))], Some(&stop)).unwrap();
     }
 }
