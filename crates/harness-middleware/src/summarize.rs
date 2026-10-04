@@ -20,11 +20,13 @@ use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Provider;
+use harness_core::RedactedThinking;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::Text;
+use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
 
@@ -197,15 +199,20 @@ impl Policy for SummaryPolicy {
             return Err(Error::UnexpectedStop(outcome.stop));
         }
         if outcome.message.role != Role::Assistant
-            || outcome.message.content.iter().any(|b| !b.as_any().is::<Text>())
+            || outcome.message.content.iter().any(|b| {
+                let block = b.as_any();
+                !block.is::<Text>() && !block.is::<Thinking>() && !block.is::<RedactedThinking>()
+            })
         {
-            return Err(Error::Policy("summary must contain only assistant text".into()));
+            return Err(Error::Policy(
+                "summary must contain assistant text with only optional reasoning".into(),
+            ));
         }
         let text = outcome.message.text();
         if text.trim().is_empty() || text.len() > self.max_summary_bytes {
             return Err(Error::Policy("summary is empty or exceeds its byte bound".into()));
         }
-        Ok(outcome.message)
+        Ok(Arc::new(Message::assistant(text)))
     }
 }
 
