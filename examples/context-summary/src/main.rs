@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(Chat),
     )
     .instructions("Be concise and preserve outstanding requests.")
-    .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent(1)));
+    .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(0)));
     let mut handle = harness
         .spawn(agent)
         .history(vec![

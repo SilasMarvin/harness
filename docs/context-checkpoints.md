@@ -36,13 +36,17 @@ let outcome = session.step(request).await?;
 
 ## Summarize
 
-`Summarize` is the reference context middleware: compaction by summary. Once the history's estimated size reaches its trigger, it replaces everything except system messages and the last `keep_recent` messages with one model-written summary. The previous summary is part of what the next one summarizes, so the summary rolls forward.
+`Summarize` is the reference context middleware: compaction by summary. Once the history reaches its trigger, it replaces everything except system messages and the most recent messages with one model-written summary. The previous summary is part of what the next one summarizes, so the summary rolls forward.
 
 ```rust,ignore
-let agent = agent.layer_context(Arc::new(Summarize::new(summary_provider, 25_000).keep_recent(8)));
+let agent = agent.layer_context(Arc::new(Summarize::new(summary_provider, 100_000)));
 ```
 
-The kept suffix never starts with tool results. It doesn't stop at the latest user message: in one long turn, the request itself and the early tool calls are summarized, and the summarizer is told to state the request in full and what has been done so far. The size estimate is serialized text bytes divided by four (`estimate_text_tokens`); images count only as short placeholders.
+**Sizing the history.** The session keeps the latest reply (`Session::last_reply`) with the usage of the call that produced it. When that call's request held the whole history, the usage is the provider's own count of it, and `LastReply::measures_context` says so. `Summarize` then sizes the history as that count plus an estimate of the messages after the reply. Otherwise, as after a checkpoint or a resume, or when a policy sent a request without part of the history, it estimates the whole history. The provider's count includes whatever the request added to the history, such as a system prompt, retrieved context or tool schemas: it is the size the model receives.
+
+**The estimate** (`estimate_tokens`) is the characters of each message's content divided by four, with each image counted as 1,200 tokens. It counts text, thinking, tool names and arguments, and tool results, but not message structure.
+
+**What it keeps.** The most recent messages adding up to at least `keep_recent_tokens` by estimate (20,000 by default), extended back so they never start with tool results. They don't reach back to the latest user message: in one long turn, the request itself and the early tool calls are summarized, and the summarizer is told to state the request in full and what has been done so far.
 
 The summary is written by a short-lived child agent that samples once, with no tools and a request it builds itself, so context middleware never runs for it and it never recurses. Runtime model middleware applies to it; the parent agent's own model layers do not, so use `Summarize::layer_model` to add any. Native images in the source become text placeholders, since the summarizer reads the source as text. Any failure, including a timeout or an oversized source or summary, fails the request and leaves the history unchanged.
 

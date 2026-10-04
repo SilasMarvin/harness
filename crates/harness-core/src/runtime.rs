@@ -691,7 +691,6 @@ impl Terminal<Spawn> for SpawnTerminal {
         });
         writer.record(&shared, std::iter::once(spawned).chain(appended_events).collect()).await?;
 
-        let appended_none = appended.is_empty();
         let mut history = resumed;
         history.extend(appended);
         let _ = snap_tx.send(HistorySnapshot { messages: history.clone(), turn });
@@ -712,7 +711,8 @@ impl Terminal<Spawn> for SpawnTerminal {
             inbox,
             snapshot_tx: snap_tx,
             config: shared.config.clone(),
-            last_stop: if appended_none { req.last_stop } else { None },
+            last_reply: req.last_reply,
+            measured_samples: Default::default(),
             appending: false,
         };
 

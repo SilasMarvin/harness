@@ -30,6 +30,7 @@ use crate::mailbox::Inbox;
 use crate::mailbox::Signal;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
+use crate::middleware::LastReply;
 use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
@@ -43,7 +44,6 @@ use crate::provider::ProviderError;
 use crate::provider::ProviderEvent;
 use crate::provider::Request;
 use crate::provider::StopReason;
-use crate::provider::Usage;
 use crate::tool::ToolSet;
 
 /// An agent's running state, owned by its [`Policy`](crate::Policy): its history, model and tool
@@ -70,8 +70,12 @@ pub struct Session {
     pub(crate) inbox: Inbox,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
     pub(crate) config: Arc<RuntimeConfig>,
-    /// Why the model stopped producing the last message, if it is a reply.
-    pub(crate) last_stop: Option<StopReason>,
+    /// The latest reply appended; see [`last_reply`](Self::last_reply).
+    pub(crate) last_reply: Option<LastReply>,
+    /// Replies [`sample`](Self::sample) drew from a request holding the whole history, with the
+    /// history's length then, so [`commit`](Self::commit) can tell whether their usage measures
+    /// it. Cleared by every append.
+    pub(crate) measured_samples: std::sync::Mutex<Vec<(Arc<Message>, usize)>>,
     /// An append is being journaled. Still set when a session method is called, it means an
     /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
@@ -133,7 +137,11 @@ impl Session {
     pub async fn checkpoint_context(&mut self, replacement: Vec<Arc<Message>>) -> Result<()> {
         self.check_consistent()?;
         self.check_answered()?;
-        crate::checkpoint::validate(&self.history, &replacement, self.last_stop.as_ref())?;
+        let ends_with_reply = self.ends_with_reply();
+        // The reply the history ends with, which must stay a reply at the end.
+        let final_reply = self.last_reply.as_ref().filter(|_| ends_with_reply).map(|r| &r.outcome);
+        let last_stop = final_reply.map(|o| o.stop.clone());
+        crate::checkpoint::validate(&self.history, &replacement, last_stop.as_ref())?;
         if replacement.iter().filter(|m| m.role == Role::Assistant).count()
             > self.cx.turn() as usize
         {
@@ -147,22 +155,26 @@ impl Session {
             lineage: self.cx.lineage().clone(),
             messages: replacement.clone(),
             turn: self.cx.turn(),
-            last_stop: self.last_stop.clone(),
+            last_usage: final_reply.map(|o| o.usage),
+            last_stop,
         };
         self.appending = true;
         self.cx.inner.writer.record(&self.cx.inner.rt, vec![Arc::new(event)]).await?;
+        if let Some(reply) = &mut self.last_reply {
+            if ends_with_reply {
+                reply.outcome.message = replacement.last().expect("validated non-empty").clone();
+            }
+            reply.measures_context = false;
+        }
         self.history = replacement;
         self.appending = false;
         self.publish_snapshot();
         Ok(())
     }
 
-    /// Journal and append `message`. An assistant message advances the lifetime turn counter.
-    async fn append(
-        &mut self,
-        message: Arc<Message>,
-        reply: Option<(Usage, StopReason)>,
-    ) -> Result<()> {
+    /// Journal and append `message`, with `reply` when it is a model reply. An assistant message
+    /// advances the lifetime turn counter.
+    async fn append(&mut self, message: Arc<Message>, reply: Option<LastReply>) -> Result<()> {
         self.check_consistent()?;
         let next_turn = if message.role == Role::Assistant {
             Some(
@@ -175,18 +187,20 @@ impl Session {
             None
         };
         let agent = self.cx.agent_id();
-        let (usage, stop) = reply.unzip();
         let event = Arc::new(MessageAppended {
             agent,
             message: message.clone(),
-            usage,
-            stop: stop.clone(),
+            usage: reply.as_ref().map(|r| r.outcome.usage),
+            stop: reply.as_ref().map(|r| r.outcome.stop.clone()),
         });
         self.appending = true;
         let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await;
         recorded?;
         self.appending = false;
-        self.last_stop = stop;
+        self.measured_samples.lock().expect("measured samples").clear();
+        if reply.is_some() {
+            self.last_reply = reply;
+        }
         if let Some(turn) = next_turn {
             self.cx.inner.turn.store(turn, std::sync::atomic::Ordering::SeqCst);
         }
@@ -211,7 +225,11 @@ impl Session {
     pub async fn build_request(&mut self) -> Result<Request> {
         self.check_consistent()?;
         self.check_answered()?;
-        let input = ContextUpdateReq { messages: self.history.clone(), cx: self.cx.clone() };
+        let input = ContextUpdateReq {
+            messages: self.history.clone(),
+            last_reply: self.last_reply.clone(),
+            cx: self.cx.clone(),
+        };
         let replacement = self.context_chain.clone().run(input).await?;
         if replacement.len() != self.history.len()
             || !replacement.iter().zip(&self.history).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -248,13 +266,21 @@ impl Session {
         pending
     }
 
-    /// Why the model stopped producing the last message in the history, when that message is a
-    /// reply that [`call`](Self::call) or [`commit`](Self::commit) appended, in this run or, for a
-    /// resumed agent, before it. `None` when the last message is anything else, including an
-    /// assistant message added with [`push`](Self::push). A policy resuming an agent reads it to
-    /// tell a finished answer from one cut short.
-    pub fn last_stop(&self) -> Option<&StopReason> {
-        self.last_stop.as_ref()
+    /// The latest reply that [`call`](Self::call) or [`commit`](Self::commit) appended, in this run
+    /// or, for a resumed agent, before it, even when other messages have followed it. An
+    /// assistant message added with [`push`](Self::push) is not a reply. When the reply's message
+    /// is the history's last message, its stop reason tells a policy resuming an agent a finished
+    /// answer from one cut short.
+    pub fn last_reply(&self) -> Option<&LastReply> {
+        self.last_reply.as_ref()
+    }
+
+    /// Whether the history's last message is the latest reply.
+    fn ends_with_reply(&self) -> bool {
+        match (&self.last_reply, self.history.last()) {
+            (Some(reply), Some(last)) => Arc::ptr_eq(&reply.outcome.message, last),
+            _ => false,
+        }
     }
 
     /// Fails with [`Error::Journal`] if an earlier write failed or was dropped before it finished.
@@ -301,10 +327,11 @@ impl Session {
                 .checked_add(1)
                 .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?,
         );
+        let measured = holds_history(&request, &self.history);
         let (cx, call) = self.cx.for_call();
         self.started(call, turn);
         let result = match self.run_model_chain(request, cx).await {
-            Ok(outcome) => self.append_reply(&outcome).await.map(|()| outcome),
+            Ok(outcome) => self.append_reply(&outcome, measured).await.map(|()| outcome),
             Err(e) => Err(e),
         };
         self.ended(call, turn, &result);
@@ -318,11 +345,22 @@ impl Session {
     /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses.
     pub async fn commit(&mut self, outcome: &Outcome) -> Result<()> {
         self.check_answered()?;
-        self.append_reply(outcome).await
+        let measured = self
+            .measured_samples
+            .lock()
+            .expect("measured samples")
+            .iter()
+            .any(|(m, len)| Arc::ptr_eq(m, &outcome.message) && *len == self.history.len());
+        self.append_reply(outcome, measured).await
     }
 
-    async fn append_reply(&mut self, outcome: &Outcome) -> Result<()> {
-        let reply = (outcome.usage, outcome.stop.clone());
+    /// `measured`: the request that produced `outcome` held the whole history.
+    async fn append_reply(&mut self, outcome: &Outcome, measured: bool) -> Result<()> {
+        let usage = outcome.usage;
+        let reply = LastReply {
+            outcome: outcome.clone(),
+            measures_context: measured && usage.total_input() + usage.output_tokens > 0,
+        };
         self.append(outcome.message.clone(), Some(reply)).await?;
         for tu in outcome.tool_uses() {
             self.cx.telemetry(ToolCallRequested {
@@ -347,10 +385,15 @@ impl Session {
     /// request need not be the history.
     pub async fn sample(&self, request: Request) -> Result<Outcome> {
         self.check_consistent()?;
+        let measured = holds_history(&request, &self.history).then_some(self.history.len());
         let (cx, call) = self.cx.for_call();
         self.started(call, None);
         let result = self.run_model_chain(request, cx).await;
         self.ended(call, None, &result);
+        if let (Ok(outcome), Some(len)) = (&result, measured) {
+            let mut samples = self.measured_samples.lock().expect("measured samples");
+            samples.push((outcome.message.clone(), len));
+        }
         result
     }
 
@@ -585,4 +628,16 @@ pub(crate) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     } else {
         "tool panicked".to_string()
     }
+}
+
+/// Whether `request` holds every message of `history`, as the same messages and in order, with
+/// anything else around them.
+fn holds_history(request: &Request, history: &[Arc<Message>]) -> bool {
+    let mut remaining = history.iter().peekable();
+    for message in &request.messages {
+        if remaining.peek().is_some_and(|h| Arc::ptr_eq(h, message)) {
+            remaining.next();
+        }
+    }
+    remaining.peek().is_none()
 }

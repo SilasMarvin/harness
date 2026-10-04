@@ -27,6 +27,8 @@ use crate::id::AgentId;
 use crate::journal::Record;
 use crate::lineage::Lineage;
 use crate::mailbox::Mailbox;
+use crate::middleware::LastReply;
+use crate::middleware::Outcome;
 use crate::middleware::SpawnReq;
 use crate::middleware::compose;
 use crate::runtime::Agent;
@@ -86,9 +88,9 @@ impl Spawner for Harness {
                         return Err(Error::Journal(format!("no journal records for agent {id}")));
                     }
                     let lineage = first_lineage(&records);
-                    let (history, last_stop, turn) = resume_context(&records, id)?;
+                    let (history, last_reply, turn) = resume_context(&records, id)?;
                     let repair = interrupted_results(id, &history)?.map(Arc::new);
-                    (Some(Resume { history, repair, last_stop, turn }), Some(mailbox), lineage)
+                    (Some(Resume { history, repair, last_reply, turn }), Some(mailbox), lineage)
                 }
             };
             let parent = Parent { lineage, scope: self.shared.root.clone(), tool_use: None };
@@ -139,13 +141,15 @@ fn first_lineage(records: &[Record]) -> Lineage {
         .unwrap_or_default()
 }
 
-/// Rebuild only model context; custom policy events remain available through Journal::load.
+/// The history, latest reply and turn count to resume from. Only model context: custom policy
+/// events remain available through `Journal::load`. A restored reply does not measure the
+/// history, since nothing records what request produced it.
 fn resume_context(
     records: &[Record],
     agent: AgentId,
-) -> Result<(Vec<Arc<Message>>, Option<crate::StopReason>, u32)> {
+) -> Result<(Vec<Arc<Message>>, Option<LastReply>, u32)> {
     let mut history = Vec::new();
-    let mut stop = None;
+    let mut last_reply = None;
     let mut turn = 0_u32;
     for record in records {
         if let Some(appended) = record.event.as_any().downcast_ref::<MessageAppended>() {
@@ -158,7 +162,13 @@ fn resume_context(
                     .ok_or_else(|| Error::Journal("turn counter exhausted".into()))?;
             }
             history.push(appended.message.clone());
-            stop = appended.stop.clone();
+            if let Some(stop) = &appended.stop {
+                last_reply = Some(restored_reply(
+                    appended.message.clone(),
+                    stop.clone(),
+                    appended.usage.unwrap_or_default(),
+                ));
+            }
         } else if let Some(checkpoint) =
             record.event.as_any().downcast_ref::<crate::ContextCheckpoint>()
         {
@@ -180,11 +190,22 @@ fn resume_context(
             )
             .map_err(journal_error)?;
             turn = checkpoint.turn;
-            stop = checkpoint.last_stop.clone();
+            last_reply = checkpoint.last_stop.clone().map(|stop| {
+                let message = checkpoint.messages.last().expect("validated non-empty").clone();
+                restored_reply(message, stop, checkpoint.last_usage.unwrap_or_default())
+            });
             history = checkpoint.messages.clone();
         }
     }
-    Ok((history, stop, turn))
+    Ok((history, last_reply, turn))
+}
+
+fn restored_reply(
+    message: Arc<Message>,
+    stop: crate::StopReason,
+    usage: crate::Usage,
+) -> LastReply {
+    LastReply { outcome: Outcome { message, stop, usage }, measures_context: false }
 }
 
 /// A tool message answering, with an `interrupted` error result, each tool use at the end of
@@ -222,12 +243,12 @@ fn interrupted_results(agent: AgentId, history: &[Arc<Message>]) -> Result<Optio
     Ok(Some(Message::tool_results(results)))
 }
 
-/// A resumed agent's journaled history, the message answering tool uses it left unanswered, and
-/// why the model stopped producing its last message.
+/// A resumed agent's journaled history, the message answering tool uses it left unanswered, its
+/// latest reply, and its turn count.
 struct Resume {
     history: Vec<Arc<Message>>,
     repair: Option<Arc<Message>>,
-    last_stop: Option<crate::provider::StopReason>,
+    last_reply: Option<LastReply>,
     turn: u32,
 }
 
@@ -257,9 +278,9 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, repair, last_stop, resumed_turn) = match resume {
-        Some(Resume { history, repair, last_stop, turn }) => {
-            (Some(history), repair, last_stop, Some(turn))
+    let (resumed, repair, last_reply, resumed_turn) = match resume {
+        Some(Resume { history, repair, last_reply, turn }) => {
+            (Some(history), repair, last_reply, Some(turn))
         }
         None => (None, None, None, None),
     };
@@ -268,7 +289,7 @@ async fn run_spawn(
         seed,
         resumed,
         repair,
-        last_stop,
+        last_reply,
         resumed_turn,
         lineage: parent.lineage,
         tool_use: parent.tool_use,

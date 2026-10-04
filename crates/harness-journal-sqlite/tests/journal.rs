@@ -474,6 +474,7 @@ async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsuppor
             messages: vec![Arc::new(Message::user("current"))],
             turn: 0,
             last_stop: None,
+            last_usage: None,
         }) as Arc<dyn Event>
     };
     db.append(&[checkpoint(1), event(agent)]).await.unwrap();

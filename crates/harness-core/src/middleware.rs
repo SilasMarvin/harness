@@ -116,7 +116,7 @@ pub struct SpawnReq {
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
     pub(crate) repair: Option<Arc<Message>>,
     pub(crate) resumed_turn: Option<u32>,
-    pub(crate) last_stop: Option<crate::provider::StopReason>,
+    pub(crate) last_reply: Option<LastReply>,
     pub(crate) lineage: Lineage,
     pub(crate) tool_use: Option<String>,
     pub(crate) live_agents: usize,
@@ -203,6 +203,22 @@ pub struct Outcome {
     pub usage: Usage,
 }
 
+/// The latest reply appended to an agent's history, as [`Session::last_reply`] reports it.
+///
+/// [`Session::last_reply`]: crate::Session::last_reply
+#[derive(Clone)]
+pub struct LastReply {
+    /// The reply, why the model stopped, and the usage of the call that produced it. A context
+    /// checkpoint may since have rewritten the message or removed it from the history.
+    pub outcome: Outcome,
+    /// Whether `outcome.usage` measures the current history: the request that produced the reply
+    /// held every message of the history before it, as the same messages and in order, its usage
+    /// is not zero, and no checkpoint or resume has happened since. Its input and output tokens
+    /// are then the size of the history through the reply, plus whatever the request added, such
+    /// as an injected system prompt, retrieved context, or tool schemas.
+    pub measures_context: bool,
+}
+
 impl Outcome {
     /// The reply's tool uses, in order.
     pub fn tool_uses(&self) -> Vec<&ToolUse> {
@@ -258,6 +274,9 @@ impl Operation for ContextUpdate {
 pub struct ContextUpdateReq {
     /// The agent's history. Returning it unchanged writes no checkpoint.
     pub messages: Vec<Arc<Message>>,
+    /// The latest reply in the history, to size it from the provider's own token count; see
+    /// [`LastReply::measures_context`].
+    pub last_reply: Option<LastReply>,
     /// The agent's context.
     pub cx: Cx,
 }

@@ -91,6 +91,7 @@ pub use mailbox::Mailbox;
 pub use mailbox::Signal;
 pub use middleware::ContextUpdate;
 pub use middleware::ContextUpdateReq;
+pub use middleware::LastReply;
 pub use middleware::Middleware;
 pub use middleware::ModelCall;
 pub use middleware::ModelCallReq;

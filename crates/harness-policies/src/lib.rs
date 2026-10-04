@@ -288,15 +288,18 @@ fn action(stop: &StopReason, used_tools: bool) -> Result<Action> {
 }
 
 /// The finished answer a history already ends with, as when a finished agent is resumed with no
-/// new input: its last message is a model reply ([`Session::last_stop`]) that [`next_action`]
+/// new input: its last message is a model reply ([`Session::last_reply`]) that [`next_action`]
 /// reads as finished. `None` when the model has more to do: the last message is anything else
 /// (including an assistant message a policy pushed itself, which the next call continues), or a
 /// reply that paused or used tools. Fails as `next_action` does for a reply that stopped short.
 pub fn answered(session: &Session) -> Result<Option<Arc<Message>>> {
-    let (Some(last), Some(stop)) = (session.history().last(), session.last_stop()) else {
+    let (Some(last), Some(reply)) = (session.history().last(), session.last_reply()) else {
         return Ok(None);
     };
-    match action(stop, !last.tool_uses().is_empty())? {
+    if !Arc::ptr_eq(last, &reply.outcome.message) {
+        return Ok(None);
+    }
+    match action(&reply.outcome.stop, !last.tool_uses().is_empty())? {
         Action::Finish => Ok(Some(last.clone())),
         Action::Continue => Ok(None),
     }

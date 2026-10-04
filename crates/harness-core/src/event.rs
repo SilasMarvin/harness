@@ -91,9 +91,12 @@ pub struct ContextCheckpoint {
     pub messages: Vec<Arc<Message>>,
     /// Lifetime assistant-message count, not the count in the retained context.
     pub turn: u32,
-    /// The last retained message's model stop state, captured by the session.
+    /// Why the model stopped, when the last message is a model reply; `None` otherwise.
     #[serde(deserialize_with = "required")]
     pub last_stop: Option<StopReason>,
+    /// The usage of the call that produced that reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_usage: Option<Usage>,
 }
 
 #[typetag::serde(name = "context_checkpoint")]

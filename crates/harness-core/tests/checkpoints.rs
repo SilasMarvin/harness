@@ -8,6 +8,13 @@ use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::check_tool_pairing;
 
+/// The stop reason of the reply the history ends with, if it ends with one.
+fn final_stop(session: &Session) -> Option<StopReason> {
+    let last = session.history().last()?;
+    let reply = session.last_reply().filter(|r| Arc::ptr_eq(&r.outcome.message, last))?;
+    Some(reply.outcome.stop.clone())
+}
+
 fn seed() -> Vec<Arc<Message>> {
     vec![
         Message::user("old question"),
@@ -39,7 +46,7 @@ impl Policy for Prepare {
         let compacted = replacement(&session);
         session.checkpoint_context(compacted).await?;
         assert_eq!(session.cx().turn(), 3);
-        assert_eq!(session.last_stop(), Some(&StopReason::EndTurn));
+        assert_eq!(final_stop(&session), Some(StopReason::EndTurn));
         if self.suffix {
             session.push(Message::user("suffix")).await?;
         }
@@ -55,7 +62,7 @@ struct Continue;
 impl Policy for Continue {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), 3);
-        assert_eq!(session.last_stop(), None, "the suffix resets the checkpoint's stop state");
+        assert_eq!(final_stop(&session), None, "the suffix resets the checkpoint's stop state");
         assert_eq!(session.history().last().unwrap().text(), "suffix");
         let request = session.build_request().await?;
         Ok(session.call(request).await?.message)
@@ -118,7 +125,7 @@ struct Inspect {
 impl Policy for Inspect {
     async fn run(&self, session: Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), self.turn);
-        assert_eq!(session.last_stop(), self.stop.as_ref());
+        assert_eq!(final_stop(&session), self.stop.clone());
         assert_eq!(session.history()[0].text(), "trusted");
         assert_eq!(session.history().iter().any(|m| m.text() == "summary"), self.compacted);
         if self.tools {
@@ -201,7 +208,8 @@ impl Policy for InvalidReplacements {
             lineage: session.cx().lineage().clone(),
             messages: replacement(&session),
             turn: session.cx().turn(),
-            last_stop: session.last_stop().cloned(),
+            last_stop: final_stop(&session),
+            last_usage: None,
         };
         assert!(matches!(session.cx().record(forged).await, Err(Error::InvalidEvent(_))));
         let good = replacement(&session);
@@ -471,6 +479,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
                 messages,
                 turn: if kind == "turn" { 0 } else { 3 },
                 last_stop: Some(StopReason::EndTurn),
+                last_usage: None,
             })])
             .await
             .unwrap();
@@ -557,6 +566,7 @@ fn checkpoint_serialization_requires_all_runtime_metadata() {
         messages: vec![Arc::new(Message::user("current"))],
         turn: 0,
         last_stop: None,
+        last_usage: None,
     });
     let value = serde_json::to_value(Record { seq: 1, ts_millis: 1, event: checkpoint }).unwrap();
     assert!(serde_json::from_value::<Record>(value.clone()).is_ok());

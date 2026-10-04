@@ -26,8 +26,10 @@ use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::Text;
+use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
+use harness_core::ToolUse;
 
 /// Starts every summary message, telling the model what it is and marking it for the next pass.
 const SUMMARY_LABEL: &str =
@@ -46,15 +48,19 @@ never infer visual details from them or claim to have inspected an omitted image
 partway through the user's current request, which is still being worked on: state that request in full \
 and what has been done toward it so far. This is a best-effort summary, not a verified task ledger.";
 
-/// Context compaction by summary. Once the history's [`estimate_text_tokens`] reaches the
-/// trigger, every message except system messages and the last `keep_recent` is replaced by one
-/// model-written summary. A previous summary is part of what the next one summarizes, so the
-/// summary rolls forward.
+/// Context compaction by summary. Once the history reaches the trigger, every message except
+/// system messages and the most recent ones is replaced by one model-written summary. A previous
+/// summary is part of what the next one summarizes, so the summary rolls forward.
 ///
-/// The kept suffix never starts with tool results, so it may hold one more message than
-/// `keep_recent`. It does not stop at the latest user message: in a long turn, the request
-/// itself and the early tool calls are summarized, and the summarizer is told to state that
-/// request in full.
+/// The history's size is the provider's own count from the latest reply when that
+/// [measures it](harness_core::LastReply::measures_context), plus an [`estimate_tokens`] of the
+/// messages after it; otherwise the estimate of the whole history. The provider's count includes
+/// whatever the request added to the history, such as a system prompt or tool schemas.
+///
+/// The kept messages are the most recent ones adding up to at least `keep_recent_tokens` by
+/// estimate, and never start with tool results. They do not reach back to the latest user
+/// message: in a long turn, the request itself and the early tool calls are summarized, and the
+/// summarizer is told to state that request in full.
 ///
 /// The summary is written by a short-lived child agent that samples once with no tools. Runtime
 /// model middleware applies to it, but context middleware does not, so it never recurses; add
@@ -63,8 +69,8 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 /// fails the request and leaves the history unchanged.
 pub struct Summarize {
     provider: Arc<dyn Provider>,
-    trigger_estimated_tokens: usize,
-    keep_recent: usize,
+    trigger_tokens: usize,
+    keep_recent_tokens: usize,
     params: ModelParams,
     max_input_bytes: usize,
     max_summary_bytes: usize,
@@ -73,25 +79,26 @@ pub struct Summarize {
 }
 
 impl Summarize {
-    /// Summarize once the history reaches `trigger_estimated_tokens` by [`estimate_text_tokens`].
-    /// Defaults: keep the last 8 messages, a 128 KiB source bound, an 8 KiB summary bound, at
-    /// most 2,048 output tokens, and a 30-second timeout.
-    pub fn new(provider: Arc<dyn Provider>, trigger_estimated_tokens: usize) -> Self {
+    /// Summarize once the history reaches `trigger_tokens`. Defaults: keep about 20,000 tokens of
+    /// recent messages, no bound on the source, an 8 KiB summary bound, at most 2,048 output
+    /// tokens, and a 30-second timeout.
+    pub fn new(provider: Arc<dyn Provider>, trigger_tokens: usize) -> Self {
         Self {
             provider,
-            trigger_estimated_tokens,
-            keep_recent: 8,
+            trigger_tokens,
+            keep_recent_tokens: 20_000,
             params: ModelParams { max_tokens: Some(2048), ..Default::default() },
-            max_input_bytes: 128 * 1024,
+            max_input_bytes: usize::MAX,
             max_summary_bytes: 8 * 1024,
             timeout: Duration::from_secs(30),
             model_layers: Vec::new(),
         }
     }
 
-    /// Keep at least the last `n` messages verbatim.
-    pub fn keep_recent(mut self, n: usize) -> Self {
-        self.keep_recent = n;
+    /// Keep the most recent messages adding up to at least `tokens` by [`estimate_tokens`], and
+    /// always at least the last message.
+    pub fn keep_recent_tokens(mut self, tokens: usize) -> Self {
+        self.keep_recent_tokens = tokens;
         self
     }
 
@@ -101,7 +108,8 @@ impl Summarize {
         self
     }
 
-    /// Fail rather than summarize a source whose serialized request exceeds `max` bytes.
+    /// Fail rather than summarize a source whose serialized request exceeds `max` bytes. Unbounded
+    /// by default.
     pub fn max_input_bytes(mut self, max: usize) -> Self {
         self.max_input_bytes = max;
         self
@@ -126,17 +134,59 @@ impl Summarize {
     }
 }
 
-/// Approximate text-context cost: serialized message JSON UTF-8 bytes, rounded up per four
-/// bytes. Native image payloads are replaced with omission metadata, including images nested in
-/// tool results. Includes system messages and JSON framing, but excludes native image token costs,
-/// provider framing, tool schemas, model parameters and later request enrichment. This is a
-/// repeatable heuristic for a trigger, never an exact token count or context-window guarantee.
-pub fn estimate_text_tokens(messages: &[Arc<Message>]) -> Result<usize> {
-    let source = source_messages(messages);
-    let bytes = serde_json::to_vec(&source)
-        .map_err(|e| Error::Policy(format!("cannot estimate summary context: {e}")))?
-        .len();
-    Ok(bytes.div_ceil(4))
+/// Tokens an image counts for in [`estimate_tokens`]: about what providers charge for a
+/// typical one.
+const IMAGE_TOKENS: usize = 1_200;
+
+/// A rough token count for `messages`: the characters of their content divided by four, per
+/// message, rounded up, with each image counted as 1,200 tokens. Content means text, thinking,
+/// tool names and arguments, and tool results; message structure is not counted. Custom blocks
+/// count their serialized size. It is a heuristic for when to compact, not a tokenizer.
+pub fn estimate_tokens(messages: &[Arc<Message>]) -> usize {
+    messages.iter().map(|m| message_tokens(m)).sum()
+}
+
+fn message_tokens(message: &Message) -> usize {
+    let (chars, images) = content_size(&message.content);
+    chars.div_ceil(4) + images * IMAGE_TOKENS
+}
+
+/// The characters and images in `content`, counting into tool results.
+fn content_size(content: &Content) -> (usize, usize) {
+    let mut size = (0, 0);
+    for block in content {
+        let any = block.as_any();
+        if let Some(text) = any.downcast_ref::<Text>() {
+            size.0 += text.text.chars().count();
+        } else if let Some(thinking) = any.downcast_ref::<Thinking>() {
+            size.0 += thinking.text.chars().count();
+        } else if let Some(call) = any.downcast_ref::<ToolUse>() {
+            size.0 += call.name.chars().count() + call.input.to_string().chars().count();
+        } else if let Some(result) = any.downcast_ref::<ToolResult>() {
+            let (chars, images) = content_size(&result.content);
+            size = (size.0 + chars, size.1 + images);
+        } else if any.is::<Image>() {
+            size.1 += 1;
+        } else {
+            size.0 += serde_json::to_string(block).map_or(0, |json| json.chars().count());
+        }
+    }
+    size
+}
+
+/// The size of `input`'s history: measured through the latest reply when that is possible,
+/// estimated otherwise.
+fn context_tokens(input: &ContextUpdateReq) -> usize {
+    let messages = &input.messages;
+    let measured = input.last_reply.as_ref().filter(|r| r.measures_context).and_then(|r| {
+        let at = messages.iter().rposition(|m| Arc::ptr_eq(m, &r.outcome.message))?;
+        let usage = r.outcome.usage;
+        Some(
+            (usage.total_input() + usage.output_tokens) as usize
+                + estimate_tokens(&messages[at + 1..]),
+        )
+    });
+    measured.unwrap_or_else(|| estimate_tokens(messages))
 }
 
 fn source_messages(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
@@ -238,10 +288,15 @@ impl Middleware<ContextUpdate> for Summarize {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         let messages = &input.messages;
-        if estimate_text_tokens(messages)? < self.trigger_estimated_tokens {
+        if context_tokens(&input) < self.trigger_tokens {
             return next.run(input).await;
         }
-        let mut start = messages.len().saturating_sub(self.keep_recent.max(1));
+        let mut start = messages.len().saturating_sub(1);
+        let mut kept = messages.last().map_or(0, |m| message_tokens(m));
+        while start > 0 && kept < self.keep_recent_tokens {
+            start -= 1;
+            kept += message_tokens(&messages[start]);
+        }
         while start > 0 && messages[start].role == Role::Tool {
             start -= 1;
         }
