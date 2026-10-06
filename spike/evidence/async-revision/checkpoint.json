@@ -1,0 +1,40 @@
+{
+  "ownership_commit": "6ec9d6a22c8b1cf8f8c5a1aeb8a8489e7ae48039",
+  "runtime_source": "committed",
+  "guest": "compiled Rust 1.95.0 via existing stable alias with wasm target",
+  "adapted_runtime_suite": "5 unit + 4 integration tests passed; 52 main cases and 2 media cases inside integration",
+  "async_proofs_attempt2": {
+    "task_overlap_floating_cleanup": "passed",
+    "pending_argument_queue_bounds": "passed",
+    "native_overlap_contract": "barrier itself passed; later test helper assertion incorrectly required agent layer after schema/approval rejection, corrected"
+  },
+  "currently_running": "none",
+  "writer_commit": "901a0fe4e2770025c1b7cdb1c13d59cb3866eb60",
+  "writer_validation": "2 expected red, 42 green, strict core Clippy and formatting passed",
+  "scheduling": "heavy slot released, serial jobs2",
+  "publication": "none; PR1 unchanged",
+  "async_proofs_attempt3": "3 passed",
+  "ownership_tests": "8 passed in final workspace",
+  "task_ownership_tests": "13 passed (attempt2; missing parent prompt corrected)",
+  "diagnostic_notes": [
+    "Shared target reused a stale core library lacking ownership; cleaned only harness packages, retained dependencies.",
+    "ownership-attempt2 fixture typo fixed in attempt3.",
+    "Task dispatcher fixture lacked Chat seed prompt; corrected before accepted attempt2.",
+    "runtime-attempt2 new shutdown fixture called pairing helper with Records; corrected.",
+    "runtime-attempt3 shutdown reached correct cause and zero active work; removed assertion that aborted middleware must return.",
+    "Old linear-memory fixture tested startup schema ceiling; retained under accurate name, added genuine guest allocation proof."
+  ],
+  "runtime_tests": "runtime-attempt4: 6 unit + 3 async + 6 offline integration tests passed",
+  "new_descendant_regression": "passed in full workspace run",
+  "runtime_commit": "7246e3dff3108e8629da9e4674965394b5686aa9",
+  "workspace_attempt1": "53/56 provider tests passed; three localhost bind EPERM failures before later targets ran; no runtime claim from this attempt",
+  "tested_source": "7871aa518fa1d876a2e01a2c9931433e771dc2b6",
+  "workspace_final": {
+    "passed": 462,
+    "targets": 49,
+    "failed": 0,
+    "ignored": 0,
+    "filtered": 0
+  },
+  "validation_summary": "summary.json"
+}
