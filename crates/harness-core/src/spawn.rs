@@ -93,7 +93,8 @@ impl Spawner for Harness {
                     (Some(Resume { history, repair, last_reply, turn }), Some(mailbox), lineage)
                 }
             };
-            let parent = Parent { lineage, scope: self.shared.root.clone(), tool_use: None };
+            let parent =
+                Parent { lineage, scope: self.shared.root.clone(), tool_use: None, owned: None };
             run_spawn(&self.shared, agent, seed, resume, parent, inbox).await
         })
     }
@@ -109,7 +110,12 @@ impl Spawner for crate::context::Cx {
             let scope =
                 if detached { self.inner.rt.root.clone() } else { self.inner.children.clone() };
             let tool_use = self.tool_use_id().map(str::to_string);
-            let parent = Parent { lineage: self.child_lineage(), scope, tool_use };
+            let owned = if detached {
+                None
+            } else {
+                self.invocation_extension::<crate::OwnedAgents>().cloned()
+            };
+            let parent = Parent { lineage: self.child_lineage(), scope, tool_use, owned };
             run_spawn(&self.inner.rt, agent, seed, None, parent, inbox).await
         })
     }
@@ -258,6 +264,7 @@ struct Parent {
     lineage: Lineage,
     scope: CancelScope,
     tool_use: Option<String>,
+    owned: Option<crate::OwnedAgents>,
 }
 
 /// Runs the runtime's spawn middleware, then the child agent's, then the spawn terminal. Fails
@@ -296,6 +303,7 @@ async fn run_spawn(
         live_agents,
         inbox,
         parent_scope: parent.scope,
+        owned: parent.owned,
         runtime: runtime.clone(),
         reservation,
         _running: running,

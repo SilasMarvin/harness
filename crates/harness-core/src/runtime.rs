@@ -544,6 +544,7 @@ pub struct AgentHandle {
     inbox: Arc<InboxShared>,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
     join: Join,
+    finished: watch::Receiver<Option<Result<Arc<Message>>>>,
 }
 
 enum Join {
@@ -565,6 +566,11 @@ impl AgentHandle {
     /// Cancel the agent and its descendants.
     pub fn cancel(&self) {
         self.scope.cancel();
+    }
+
+    /// Own cancellation independently of this detachable handle.
+    pub fn lease(&self) -> crate::AgentLease {
+        crate::AgentLease { scope: self.scope.clone(), finished: self.finished.clone() }
     }
 
     /// The agent's latest history.
@@ -637,6 +643,8 @@ impl Terminal<Spawn> for SpawnTerminal {
         if shared.tasks.is_closed() {
             return Err(Error::ShutDown);
         }
+        let owned = req.owned;
+        let ownership = owned.as_ref().map(crate::OwnedAgents::reserve).transpose()?;
         let tools = Arc::new(ToolSet::new(tools));
 
         let scope = req.parent_scope.child();
@@ -665,7 +673,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             .checked_add(added_turns)
             .ok_or_else(|| Error::InvalidSpawn("turn counter exhausted".into()))?;
         let writer = Writer::new();
-        let child_cx = Cx::for_agent(
+        let mut child_cx = Cx::for_agent(
             child_id,
             req.lineage.clone(),
             turn,
@@ -674,6 +682,9 @@ impl Terminal<Spawn> for SpawnTerminal {
             inbox.shared().clone(),
             writer.clone(),
         );
+        if let Some(owned) = owned {
+            child_cx = child_cx.with_invocation_extension(owned);
+        }
         let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();
 
@@ -716,9 +727,11 @@ impl Terminal<Spawn> for SpawnTerminal {
             appending: false,
         };
 
+        let (finished_tx, finished_rx) = watch::channel(None);
         let join = shared.tasks.spawn({
             let shared = shared.clone();
             async move {
+                let completed = AgentCompletion(finished_tx);
                 let result = AssertUnwindSafe(policy.run(session))
                     .catch_unwind()
                     .await
@@ -740,18 +753,36 @@ impl Terminal<Spawn> for SpawnTerminal {
                 // `AgentSpawned`.
                 drop(running);
                 drop(live);
+                completed.0.send_replace(Some(result.clone()));
                 result
             }
         });
 
-        Ok(AgentHandle {
+        let handle = AgentHandle {
             id: child_id,
             scope,
             address,
             inbox: closer,
             snapshot_rx: snap_rx,
             join: Join::Running(join),
-        })
+            finished: finished_rx,
+        };
+        if let Some(ownership) = ownership {
+            ownership.register(&handle);
+        }
+        Ok(handle)
+    }
+}
+
+struct AgentCompletion(watch::Sender<Option<Result<Arc<Message>>>>);
+
+impl Drop for AgentCompletion {
+    fn drop(&mut self) {
+        if self.0.borrow().is_none() {
+            self.0.send_replace(Some(Err(Error::Join(
+                "agent task dropped before completion".into(),
+            ))));
+        }
     }
 }
 

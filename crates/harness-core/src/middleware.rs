@@ -121,6 +121,7 @@ pub struct SpawnReq {
     pub(crate) live_agents: usize,
     pub(crate) inbox: Option<Mailbox>,
     pub(crate) parent_scope: CancelScope,
+    pub(crate) owned: Option<crate::OwnedAgents>,
     pub(crate) runtime: Arc<RuntimeShared>,
     pub(crate) reservation: LiveReservation,
     pub(crate) _running: TaskTrackerToken,

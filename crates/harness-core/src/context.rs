@@ -174,8 +174,41 @@ impl Cx {
         chain: crate::Next<crate::ToolCall>,
         tools: Arc<crate::ToolSet>,
     ) -> Self {
-        self.invoker = Some(Arc::new(ToolInvoker { chain, tools }));
+        self.invoker = Some(Arc::new(ToolInvoker {
+            chain,
+            tools,
+            owned: parking_lot::Mutex::new(Vec::new()),
+        }));
         self
+    }
+
+    /// Register ownership cleanup with this tool dispatch. Install the returned scope
+    /// with with_invocation_extension before spawning to attach ownership. An inherited
+    /// scope also owns these children. Outside dispatch the caller must cancel and wait.
+    pub fn owned_agents(&self, max: usize) -> crate::OwnedAgents {
+        let owner = self
+            .invocation_extension::<crate::OwnedAgents>()
+            .map(|parent| parent.child(max))
+            .unwrap_or_else(|| crate::OwnedAgents::new(max));
+        if let Some(invoker) = &self.invoker {
+            invoker.owned.lock().push(owner.clone());
+        }
+        owner
+    }
+
+    pub(crate) async fn settle_owned_agents(&self) -> Result<()> {
+        let owners = self.invoker.as_ref().map(|i| i.owned.lock().clone()).unwrap_or_default();
+        let mut fatal = None;
+        for owner in owners {
+            for result in owner.cancel_and_wait().await {
+                if let Err(error @ (Error::Journal(_) | Error::ShutDown)) = result
+                    && fatal.is_none()
+                {
+                    fatal = Some(error);
+                }
+            }
+        }
+        fatal.map_or(Ok(()), Err)
     }
 
     /// Invoke a native tool through this agent's entire tool chain without acquiring the
@@ -486,4 +519,5 @@ impl std::fmt::Debug for Cx {
 struct ToolInvoker {
     chain: crate::Next<crate::ToolCall>,
     tools: Arc<crate::ToolSet>,
+    owned: parking_lot::Mutex<Vec<crate::OwnedAgents>>,
 }

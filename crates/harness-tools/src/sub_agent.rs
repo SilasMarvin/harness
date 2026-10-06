@@ -5,6 +5,7 @@ use harness_core::Agent;
 use harness_core::Block;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::OwnedAgents;
 use harness_core::Text;
 use harness_core::Tool;
 use serde::Deserialize;
@@ -70,34 +71,58 @@ impl Tool for TaskTool {
                 ToolError::InvalidArguments { message: "prompt must be non-empty".into() }.into()
             );
         }
-        let mut handle = cx
-            .spawn(self.agent.clone())
-            .prompt(prompt)
-            .execute()
-            .await
-            .map_err(|e| sub_agent_error("could not be spawned", e))?;
-        let message = handle.join().await.map_err(|e| sub_agent_error("failed", e))?;
+        let owner = cx.owned_agents(usize::MAX);
+        let _cancel = CancelOwned(owner.clone());
+        let cx = cx.with_invocation_extension(owner.clone());
+        let result: Result<Content, harness_core::Error> = async {
+            let mut handle = cx
+                .spawn(self.agent.clone())
+                .prompt(prompt)
+                .execute()
+                .await
+                .map_err(|e| sub_agent_error("could not be spawned", e))?;
+            let message = handle.join().await.map_err(|e| sub_agent_error("failed", e))?;
 
-        let mut out: Content = Vec::new();
-        for block in &message.content {
-            if let Some(t) = block.as_any().downcast_ref::<Text>() {
-                out.push(Box::new(t.clone()) as Box<dyn Block>);
+            let mut out: Content = Vec::new();
+            for block in &message.content {
+                if let Some(t) = block.as_any().downcast_ref::<Text>() {
+                    out.push(Box::new(t.clone()) as Box<dyn Block>);
+                }
+            }
+            if out.is_empty() {
+                return Err(ToolError::Execution {
+                    message: "sub-agent returned no content".into(),
+                }
+                .into());
+            }
+            Ok(out)
+        }
+        .await;
+        for outcome in owner.cancel_and_wait().await {
+            if let Err(error @ (harness_core::Error::Journal(_) | harness_core::Error::ShutDown)) =
+                outcome
+            {
+                return Err(error);
             }
         }
-        if out.is_empty() {
-            return Err(
-                ToolError::Execution { message: "sub-agent returned no content".into() }.into()
-            );
-        }
-        Ok(out)
+        result
     }
 }
 
-/// Cancellation and shutdown pass through unchanged; any other error is reported as the
-/// sub-agent's.
+struct CancelOwned(OwnedAgents);
+impl Drop for CancelOwned {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Cancellation, shutdown and journal errors pass through unchanged; other errors are reported as
+/// the sub-agent's.
 fn sub_agent_error(what: &str, e: harness_core::Error) -> harness_core::Error {
     match e {
-        harness_core::Error::Cancelled | harness_core::Error::ShutDown => e,
+        harness_core::Error::Cancelled
+        | harness_core::Error::ShutDown
+        | harness_core::Error::Journal(_) => e,
         e => ToolError::Execution { message: format!("sub-agent {what}: {e}") }.into(),
     }
 }
@@ -314,6 +339,170 @@ mod tests {
         let out = tool.call(json!({ "prompt": "do the thing" }), cx).await.expect("task call");
         assert_eq!(text_of(&out), "sub-agent reply");
         harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_task_call_cancels_its_owned_child() {
+        use harness_core::AgentLease;
+        use harness_core::Message;
+        use harness_core::Policy;
+        use harness_core::Session;
+        use tokio::sync::Notify;
+
+        struct Wait(Arc<Notify>);
+        #[async_trait]
+        impl Policy for Wait {
+            async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+                self.0.notify_one();
+                session.cx().cancel_token().cancelled().await;
+                Err(harness_core::Error::Cancelled)
+            }
+        }
+
+        struct Capture(Arc<Mutex<Option<AgentLease>>>);
+        #[async_trait]
+        impl Middleware<Spawn> for Capture {
+            async fn handle(
+                &self,
+                req: SpawnReq,
+                next: Next<Spawn>,
+            ) -> harness_core::Result<AgentHandle> {
+                let handle = next.run(req).await?;
+                *self.0.lock().unwrap() = Some(handle.lease());
+                Ok(handle)
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let started = Arc::new(Notify::new());
+        let child = Agent::new(ScriptedProvider::new([]), Arc::new(Wait(started.clone())))
+            .layer_spawn(Arc::new(Capture(captured.clone())));
+        let tool = TaskTool::new(child);
+        let harness = Harness::builder().build();
+        let cx = Cx::for_test(&harness);
+        let call = tokio::spawn(async move { tool.call(json!({"prompt":"wait"}), cx).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified()).await.unwrap();
+        // Capture runs before execute returns, so let the TaskTool reach its join.
+        tokio::task::yield_now().await;
+        call.abort();
+        assert!(call.await.err().unwrap().is_cancelled());
+        let mut lease = captured.lock().unwrap().take().unwrap();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(2), lease.wait()).await.unwrap();
+        assert!(matches!(result, Err(harness_core::Error::Cancelled)));
+        harness.shutdown().await;
+    }
+
+    struct PausedChild {
+        returned: Arc<tokio::sync::Notify>,
+        lease: Arc<Mutex<Option<harness_core::AgentLease>>>,
+    }
+    #[async_trait]
+    impl Middleware<Spawn> for PausedChild {
+        async fn handle(
+            &self,
+            req: SpawnReq,
+            next: Next<Spawn>,
+        ) -> harness_core::Result<AgentHandle> {
+            let handle = next.run(req).await?;
+            *self.lease.lock().unwrap() = Some(handle.lease());
+            self.returned.notify_one();
+            std::future::pending::<()>().await;
+            Ok(handle)
+        }
+    }
+
+    struct HeldCancellation {
+        stopped: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl harness_core::Policy for HeldCancellation {
+        async fn run(
+            &self,
+            session: harness_core::Session,
+        ) -> harness_core::Result<Arc<harness_core::Message>> {
+            session.cx().cancel_token().cancelled().await;
+            self.stopped.notify_one();
+            self.release.notified().await;
+            Err(harness_core::Error::Cancelled)
+        }
+    }
+
+    struct ReleaseChild(Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseChild {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    async fn paused_task_spawn_cleanup(through_dispatch: bool) {
+        let returned = Arc::new(tokio::sync::Notify::new());
+        let stopped = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let _release = ReleaseChild(release.clone());
+        let lease = Arc::new(Mutex::new(None));
+        let child = Agent::new(
+            ScriptedProvider::new([]),
+            Arc::new(HeldCancellation { stopped: stopped.clone(), release: release.clone() }),
+        )
+        .layer_spawn(Arc::new(PausedChild { returned: returned.clone(), lease: lease.clone() }));
+        let tool = Arc::new(TaskTool::new(child));
+        let harness = Harness::builder().build();
+        if through_dispatch {
+            let parent = Agent::new(
+                ScriptedProvider::new([Step::tool_call(
+                    "task-parent",
+                    "task",
+                    json!({"prompt":"wait"}),
+                )]),
+                Arc::new(Chat),
+            )
+            .tool(tool);
+            let mut parent =
+                harness.spawn(parent).prompt("run task fixture").execute().await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), returned.notified())
+                .await
+                .unwrap();
+            parent.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(2), stopped.notified())
+                .await
+                .unwrap();
+            let mut join = Box::pin(parent.join());
+            let before_release =
+                tokio::time::timeout(std::time::Duration::from_millis(25), &mut join).await;
+            release.notify_one();
+            assert!(before_release.is_err(), "dispatcher returned before child settlement");
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(2), join).await.unwrap();
+            assert!(matches!(result, Err(harness_core::Error::Cancelled)));
+        } else {
+            let cx = Cx::for_test(&harness);
+            let call = tokio::spawn(async move { tool.call(json!({"prompt":"wait"}), cx).await });
+            tokio::time::timeout(std::time::Duration::from_secs(2), returned.notified())
+                .await
+                .unwrap();
+            call.abort();
+            assert!(call.await.err().unwrap().is_cancelled());
+            tokio::time::timeout(std::time::Duration::from_secs(2), stopped.notified())
+                .await
+                .unwrap();
+            release.notify_one();
+        }
+        let mut lease = lease.lock().unwrap().take().unwrap();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(2), lease.wait()).await.unwrap();
+        assert!(matches!(result, Err(harness_core::Error::Cancelled)));
+        tokio::time::timeout(std::time::Duration::from_secs(2), harness.shutdown()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_task_abort_owns_child_before_spawn_middleware_returns() {
+        paused_task_spawn_cleanup(false).await;
+    }
+    #[tokio::test]
+    async fn dispatcher_abort_waits_for_child_paused_in_spawn_middleware() {
+        paused_task_spawn_cleanup(true).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

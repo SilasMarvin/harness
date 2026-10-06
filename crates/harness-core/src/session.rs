@@ -447,6 +447,7 @@ impl Session {
         let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
         let mut results: Vec<Option<ToolResult>> = calls.iter().map(|_| None).collect();
         let mut cancelled = false;
+        let mut ownership = Vec::new();
 
         for (index, call) in calls.iter().enumerate() {
             let permit = tokio::select! {
@@ -471,6 +472,7 @@ impl Session {
                     .for_tool_use(&call.id)
                     .with_tool_invoker(chain.clone(), self.tools.clone()),
             };
+            ownership.push(invoke.cx.clone());
             let task = join_set.spawn(async move {
                 let _permit = permit;
                 match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
@@ -502,6 +504,15 @@ impl Session {
             }
         }
 
+        let mut cleanup_error = None;
+        for cx in ownership {
+            if let Err(error) = cx.settle_owned_agents().await
+                && cleanup_error.is_none()
+            {
+                cleanup_error = Some(error);
+            }
+        }
+
         // A shutdown is not a decision about this call; a resumed agent reads `interrupted`, as
         // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
@@ -521,7 +532,13 @@ impl Session {
             })
             .collect();
         self.push(Message::tool_results(tool_results)).await?;
-        if cancelled { Err(Error::Cancelled) } else { Ok(()) }
+        if let Some(error) = cleanup_error {
+            Err(error)
+        } else if cancelled {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     /// Store the result of a finished tool task in its call's slot. A task that failed to join
