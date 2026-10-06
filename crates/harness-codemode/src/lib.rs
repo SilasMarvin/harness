@@ -688,7 +688,7 @@ pub fn schema_type(schema: &Value) -> String {
 }
 pub fn declarations(tools: &[Arc<dyn Tool>]) -> String {
     let mut result = "type NativeImage = { type: \"image\"; media_type: string; data: string };\ndeclare const tools: {\n".to_string();
-    for tool in tools.iter().filter(|t| t.name() != "code") {
+    for tool in tools {
         let output = tool.output_schema().map(|s| schema_type(&s)).unwrap_or(
             "unknown /* singleton value or ordered mixed array; no output schema */".into(),
         );

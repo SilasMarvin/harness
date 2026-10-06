@@ -286,6 +286,21 @@ async fn wrapper_only_retains_native_instances_and_does_not_reserve_code_name() 
         provider.requests()[0].tools.len() == 1 && provider.requests()[0].tools[0].name == "code",
         "private tools were advertised"
     );
+    let requests = provider.requests();
+    let advertised = &requests[0].tools[0].description;
+    ensure!(advertised.contains("/** private */"), "native code documentation was omitted");
+    let signature = advertised
+        .lines()
+        .find(|line| line.trim_start().starts_with("\"code\"(args: "))
+        .ok_or_else(|| anyhow::anyhow!("native code declaration was omitted"))?;
+    let (input, output) = signature
+        .split_once("): Promise<")
+        .ok_or_else(|| anyhow::anyhow!("native code Promise result type was omitted"))?;
+    ensure!(input.contains("\"value\": number"), "native code input type was omitted");
+    ensure!(
+        output.contains("\"instance\": \"private\"") && output.contains("\"value\": number"),
+        "native code structured output type was omitted"
+    );
     ensure!(weak.upgrade().is_none(), "native references survived wrapper teardown");
     Ok(())
 }
