@@ -1,0 +1,449 @@
+{
+  "base": "d9a7c453b44bd53da9a42292aff54720b48ee590",
+  "tested_source": "f6ab1e4971791f16dfab0df1f0c6d05308afaf90",
+  "tested_tree": "f50eb7b90b38a91a9ef78474deefe19b5ff4c1bd",
+  "baseline_test_source": "5fabb88",
+  "runtime_source_independent_review": "0de8e188a3e79cfb1bf6190acfea197dd3cc4fa5 source acceptance, final validation acceptance pending",
+  "runtime_source_changed_since_review": false,
+  "workspace": {
+    "targets": 51,
+    "passed": 483,
+    "failed": 0,
+    "ignored": 0,
+    "filtered": 0,
+    "all_summaries_ok": true
+  },
+  "affected": {
+    "targets": 26,
+    "passed": 321,
+    "failed": 0,
+    "ignored": 0,
+    "filtered": 0,
+    "all_summaries_ok": true
+  },
+  "focused": {
+    "targets": 1,
+    "passed": 11,
+    "failed": 0,
+    "ignored": 0,
+    "filtered": 0,
+    "all_summaries_ok": true
+  },
+  "doc_tests": {
+    "targets": 10,
+    "passed": 2,
+    "failed": 0,
+    "ignored": 0,
+    "filtered": 0,
+    "all_summaries_ok": true
+  },
+  "strict_workspace_clippy": "passed, warnings denied",
+  "rustdoc": "passed, warnings denied",
+  "fmt": "passed",
+  "diff_check": "passed",
+  "toolchain": {
+    "rustc": "1.95.0 (59807616e 2026-04-14)",
+    "cargo": "1.95.0 (f2d3ce0bd 2026-03-21)",
+    "platform": "macOS 15.6.1 ARM64",
+    "jobs": 2,
+    "dependencies": "locked offline",
+    "target_dir": "/tmp/harness-wasm-spike-target",
+    "hegel": "normal native setup; no DOCS_RS or HEGEL_C_LIB_DIR override"
+  },
+  "guest": {
+    "path": "spike/artifacts/harness_async_guest.wasm",
+    "bytes": 1350885,
+    "sha256": "1b725a77b4cf530f814690a677bca8c34db73adc01b91cadf2ee3b2c8037aa83",
+    "rebuilt": false,
+    "source_changed": false
+  },
+  "case_probes": [
+    {
+      "case": "getter_late_rejection",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "getter_late_tool_rejection",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "to_json_late_rejection",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "to_json_late_tool_rejection",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "getter_late_rejection_overflow",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "to_json_late_rejection_overflow",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "handled_getter_rejection_no_flush",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "handled_to_json_rejection_no_flush",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "undeclared_tool",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "wrapper_reentry",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "alias_reentry",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "fatal_cancel",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "fatal_shutdown",
+      "pass": true,
+      "agent_error": "the harness is shut down"
+    },
+    {
+      "case": "guest_diagnostic_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "oversized_native_error",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "image_helper_extra_fields",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "fatal_journal",
+      "pass": true,
+      "agent_error": "journal error: journal error: synthetic journal failure"
+    },
+    {
+      "case": "explicit_null",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "empty_content",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "mixed_json_image",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "image_bad_base64",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "image_bad_mime",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "image_mime_signature_mismatch",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "image_extra_fields",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "partial_output_discarded",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "serial_await_middleware",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "json_text_stays_text",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "structured_object",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "structured_array",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "output_schema_rejection",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "image_forwarding",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "missing_tool",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "approval_rejection",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "schema_rejection",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "tool_failure",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "catch_tool_failure",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "no_ambient_io",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "process_call_rejected",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "cpu_deadline",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "quickjs_memory_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "per_call_limit_raise_rejected",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "guest_output_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "native_output_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "completed_effect_survives_failure",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "host_deadline",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "call_count_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "input_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "stack_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "recursive_code",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "promise_resolve",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "instance_writes",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "fresh_instance",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "output_order",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "image_requires_tag",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "host_image_count",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "host_image_array_count",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "image_output_byte_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "guest_output_item_envelope_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "fatal_cancel_all_settled",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "fatal_shutdown_all_settled",
+      "pass": true,
+      "agent_error": "the harness is shut down"
+    },
+    {
+      "case": "fatal_journal_all_settled",
+      "pass": true,
+      "agent_error": "journal error: journal error: synthetic journal failure"
+    },
+    {
+      "case": "private_helper_state",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "helper_intrinsic_isolation",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "text_promise_rejected",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "stalled_promise",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "microtask_loop_bound",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "floating_continuation_discarded",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "getter_continuation_discarded",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "unhandled_rejection",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "explicit_bash",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "cancel_host_await",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "media_default_at_limit",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "media_default_over_limit",
+      "pass": true,
+      "agent_error": null
+    },
+    {
+      "case": "wasm_linear_memory_execution",
+      "pass": true,
+      "agent_error": null
+    }
+  ],
+  "historical_failures": {
+    "baseline-red.log": "expected early completion/persistence failure; partial resume passes",
+    "core-initial.log": "three aggregate-message test assumptions, adapted then green",
+    "affected-suites-old-oracle.log": "generated test assumed aggregate result messages; changed to ID pairing with partial tail repair and per-result checks",
+    "workspace-missing-evidence-directory.log": "evidence output directory absent, corrected without source changes",
+    "workspace-old-fatal-fixture.log": "fixture expected successful join despite fatal shutdown/journal propagation; strengthened to typed join failures and retained durable results",
+    "test-authoring-compile-error.log": "fixed private-field fixture access"
+  },
+  "evidence_packaging": "Trailing EOF blank lines in logs and trailing horizontal whitespace in generated declarations normalized; substantive output retained. Raw declaration receipt and historical commit preserve original bytes.",
+  "scope": {
+    "published": false,
+    "merged": false,
+    "deployed": false,
+    "live_model_calls": false,
+    "production_changes": false
+  },
+  "heavy_rust_slot": "released after all checks; no active build"
+}

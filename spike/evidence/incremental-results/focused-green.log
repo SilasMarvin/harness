@@ -1,0 +1,10 @@
+   Compiling harness-core v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-core)
+   Compiling harness-testing v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-testing)
+    Finished `test` profile [unoptimized] target(s) in 2.87s
+     Running tests/incremental_results.rs (/tmp/harness-wasm-spike-target/debug/deps/incremental_results-9fa8078240f90723)
+
+running 2 tests
+test resume_preserves_an_out_of_order_partial_result_and_repairs_only_missing_ids ... ok
+test fast_result_is_durable_while_next_call_is_gated_and_another_is_queued ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

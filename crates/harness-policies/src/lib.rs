@@ -229,8 +229,8 @@ impl Policy for Collaborative {
     }
 }
 
-/// Whether `outcome` called tool `name` and the last message, the dispatched results, answers
-/// one of those calls without an error.
+/// Whether the current turn called tool `name` and its dispatched results answer one of
+/// those calls without an error.
 fn succeeded(session: &Session, outcome: &Outcome, name: &str) -> bool {
     let ids: Vec<&str> = outcome
         .tool_uses()
@@ -238,12 +238,12 @@ fn succeeded(session: &Session, outcome: &Outcome, name: &str) -> bool {
         .filter(|tu| tu.name == name)
         .map(|tu| tu.id.as_str())
         .collect();
-    let Some(results) = session.history().last().filter(|m| m.role == Role::Tool) else {
-        return false;
-    };
-    results
-        .content
+    session
+        .history()
         .iter()
+        .rev()
+        .take_while(|message| message.role == Role::Tool)
+        .flat_map(|message| &message.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
         .any(|r| !r.is_error && ids.contains(&r.id.as_str()))
 }

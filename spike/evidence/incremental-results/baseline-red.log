@@ -1,0 +1,21 @@
+   Compiling harness-core v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-core)
+   Compiling harness-testing v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-testing)
+    Finished `test` profile [unoptimized] target(s) in 4.99s
+     Running tests/incremental_results.rs (/tmp/harness-wasm-spike-target/debug/deps/incremental_results-9fa8078240f90723)
+
+running 2 tests
+test resume_preserves_an_out_of_order_partial_result_and_repairs_only_missing_ids ... ok
+
+thread 'fast_result_is_durable_while_next_call_is_gated_and_another_is_queued' (47785487) panicked at crates/harness-core/tests/incremental_results.rs:137:5:
+a must emit completion and commit its result before b is released
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test fast_result_is_durable_while_next_call_is_gated_and_another_is_queued ... FAILED
+
+failures:
+
+failures:
+    fast_result_is_durable_while_next_call_is_gated_and_another_is_queued
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+error: test failed, to rerun pass `-p harness-core --test incremental_results`

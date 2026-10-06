@@ -324,7 +324,7 @@ impl Event for ToolCallRequested {
     }
 }
 
-/// Telemetry: a tool call finished, successfully or not.
+/// Telemetry: a tool call finished and its result was appended, successfully or not.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ToolCallCompleted {
     /// The agent the event belongs to.
@@ -333,8 +333,8 @@ pub struct ToolCallCompleted {
     pub tool_use: String,
     /// The tool name.
     pub name: String,
-    /// What the tool returned, or the error text when `is_error`: the content of the tool
-    /// result appended once every call of the batch has finished.
+    /// What the complete tool chain returned, or the error text when `is_error`: the content
+    /// of the individually appended tool result.
     #[serde(deserialize_with = "crate::content::deserialize_content")]
     pub content: Content,
     /// Whether the tool result is an error.

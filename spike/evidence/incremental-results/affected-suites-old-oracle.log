@@ -1,0 +1,244 @@
+   Compiling harness-core v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-core)
+   Compiling tower-http v0.6.11
+   Compiling reqwest v0.13.4
+   Compiling harness-testing v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-testing)
+   Compiling harness-policies v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-policies)
+   Compiling harness-openai v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-openai)
+   Compiling harness-anthropic v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-anthropic)
+    Finished `test` profile [unoptimized] target(s) in 19.52s
+     Running unittests src/lib.rs (/tmp/harness-wasm-spike-target/debug/deps/harness_anthropic-ecab856ab4052729)
+
+running 57 tests
+test tests::assembler_assembles_redacted_thinking ... ok
+test tests::assembler_drains_text_deltas_with_helper ... ok
+test tests::assembler_emits_text_deltas_and_done ... ok
+test tests::assembler_errors_on_a_tool_use_without_an_id ... ok
+test tests::assembler_errors_on_delta_for_unstarted_block ... ok
+test tests::assembler_errors_on_delta_that_does_not_match_its_block ... ok
+test tests::assembler_errors_on_unknown_content_block_type ... ok
+test tests::assembler_errors_when_stream_ends_without_stop_reason ... ok
+test tests::assembler_keeps_input_that_is_not_an_object_as_the_raw_string ... ok
+test tests::assembler_keeps_start_input_when_no_json_deltas_follow ... ok
+test tests::assembler_maps_every_stop_reason ... ok
+test tests::api_key_requests_send_anthropic_version ... ok
+test tests::assembler_maps_in_stream_overloaded_error_to_retryable_overloaded ... ok
+test tests::assembler_maps_other_in_stream_errors_to_stream ... ok
+test tests::assembler_merges_usage_across_start_and_delta ... ok
+test tests::assembler_passes_classified_sse_errors_through ... ok
+test tests::assembler_rejects_input_only_blocks_in_output ... ok
+test tests::assembler_skips_unknown_event_types ... ok
+test tests::assembler_stitches_partial_json_into_tool_use ... ok
+test tests::assembler_streams_thinking_deltas_and_captures_signature ... ok
+test tests::build_requires_a_credential_and_a_model ... ok
+test tests::consecutive_user_role_messages_are_sent_unmerged ... ok
+test tests::content_block_image_round_trip ... ok
+test tests::content_block_thinking_with_signature_round_trips ... ok
+test tests::debug_output_redacts_the_credential ... ok
+test tests::empty_assistant_message_is_omitted ... ok
+test tests::auth_token_requests_send_anthropic_version ... ok
+test tests::extra_param_naming_a_provider_field_is_unsupported ... ok
+test tests::fields_lists_every_serialized_field ... ok
+test tests::from_env_reads_the_conventional_variables ... ok
+test tests::from_env_rejects_two_credentials_and_leaves_missing_ones_to_build ... ok
+test tests::http_error_body_is_truncated ... ok
+test tests::http_errors_are_classified_by_status ... ok
+test tests::multiple_system_messages_join_with_blank_line ... ok
+test tests::non_media_tool_result_block_is_unsupported ... ok
+test tests::non_text_system_block_is_unsupported ... ok
+test tests::overloaded_error_body_is_overloaded_whatever_the_status ... ok
+test tests::raw_tool_input_is_sent_wrapped_in_an_object ... ok
+test tests::http_error_includes_status_and_response_body_but_not_request ... ok
+test tests::redacted_thinking_lowers_to_wire_block ... ok
+test tests::request_round_trip_minimal ... ok
+test tests::request_tool_choice_serializes_both_forms ... ok
+test tests::sse_transport_errors_are_retryable_transport_and_parse_errors_are_stream ... ok
+test tests::stop_and_extra_params_are_sent ... ok
+test tests::stream_event_round_trip_content_delta ... ok
+test tests::stream_event_round_trip_message_start ... ok
+test tests::split_reversed_results_preserve_ids_errors_and_canonical_json_media ... ok
+test tests::system_message_is_hoisted_to_top_level ... ok
+test tests::thinking_block_with_signature_serializes_signature_top_level ... ok
+test tests::tool_choice_named_serializes_as_object ... ok
+test tests::tool_choice_required_serializes_as_any ... ok
+test tests::tool_message_is_sent_with_user_role ... ok
+test tests::tool_result_emits_tool_use_id_with_is_error ... ok
+test tests::tool_use_survives_round_trip ... ok
+test tests::unknown_block_is_unsupported ... ok
+test tests::unsupported_request_errors_without_sending ... ok
+test tests::user_image_emits_base64_source_block ... ok
+
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (/tmp/harness-wasm-spike-target/debug/deps/harness_core-d4ed574e804e7c17)
+
+running 30 tests
+test cancel::tests::cancelling_the_token_directly_records_nothing ... ok
+test cancel::tests::a_child_sees_its_ancestors_cancel_but_not_the_reverse ... ok
+test checkpoint::tests::replacements_must_keep_tool_pairs_and_stop_state ... ok
+test content::tests::a_malformed_registered_block_is_an_error_naming_its_position ... ok
+test content::tests::block_type_is_the_typetag_name_without_serializing ... ok
+test content::tests::an_unregistered_block_round_trips_verbatim_even_inside_a_tool_result ... ok
+test event_bus::tests::close_drains_then_ends ... ok
+test event_bus::tests::overflow_drops_oldest_and_reports_the_gap_first ... ok
+test event_bus::tests::push_within_cap_preserves_order_no_markers ... ok
+test id::tests::fresh_ids_are_distinct ... ok
+test id::tests::serializes_as_uuid_string_and_round_trips ... ok
+test journal::tests::malformed_known_event_is_an_error ... ok
+test event_bus::tests::sustained_overflow_stays_bounded_with_one_marker ... ok
+test journal::tests::record_round_trips ... ok
+test journal::tests::unknown_without_an_agent_belongs_to_none ... ok
+test journal::tests::unregistered_tag_detection ... ok
+test journal::tests::unregistered_tag_loads_as_unknown_and_saves_back_unchanged ... ok
+test lineage::tests::child_puts_the_parent_first ... ok
+test mailbox::tests::a_closed_inbox_is_unknown_to_senders ... ok
+test mailbox::tests::a_request_times_out_and_its_late_reply_is_refused ... ok
+test mailbox::tests::a_request_to_a_mailbox_dropped_unanswered_fails_with_no_reply ... ok
+test mailbox::tests::address_send_delivers_to_inbox ... ok
+test mailbox::tests::adopting_a_registered_id_fails ... ok
+test mailbox::tests::close_drains_queued_then_rejects ... ok
+test mailbox::tests::closing_keeps_pending_requests_and_finishing_fails_them ... ok
+test mailbox::tests::correlated_reply_bypasses_queue ... ok
+test mailbox::tests::dropping_unspawned_mailbox_unregisters_it ... ok
+test mailbox::tests::endpoints_request_and_reply ... ok
+test mailbox::tests::late_reply_is_refused_after_request_is_withdrawn ... ok
+test policy::tests::short_type_names_drop_every_module_path ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/acceptance.rs (/tmp/harness-wasm-spike-target/debug/deps/acceptance-717c54347decb8cc)
+
+running 18 tests
+test cancel_mid_tool ... ok
+test core_does_not_validate_tool_input ... ok
+test message_appended_fold_reconstructs_history ... ok
+test harness_resume_replays_journal_into_history ... ok
+test middleware_order_is_runtime_then_agent ... ok
+test mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_result ... ok
+test model_middleware_can_fall_back_to_another_provider ... ok
+test model_middleware_error_fails_agent ... ok
+test runtime_extensions_reach_tools_in_every_agent ... ok
+test spawn_middleware_sees_parent_and_depth ... ok
+test spawn_without_seed_starts_with_only_the_instructions ... ok
+test tool_error_surfaces_as_is_error_result ... ok
+test tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments ... ok
+test tool_middleware_sees_unknown_tools_and_can_alias_or_answer ... ok
+test tool_panic_isolated ... ok
+test tool_round_trip ... ok
+test unknown_event_fallback ... ok
+test parallel_tool_calls_run_concurrently ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/agent_tree.rs (/tmp/harness-wasm-spike-target/debug/deps/agent_tree-c130c244451effdd)
+
+running 8 tests
+test agent_finished_records_the_cancel_cause_whatever_the_policy_returned ... ok
+test a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent ... ok
+test agent_spawned_names_the_concrete_policy ... ok
+test cancelling_a_test_cx_cancels_only_it_and_its_sub_agents ... ok
+test local_children_and_grandchildren_carry_their_lineage ... ok
+test resume_restores_the_lineage_of_a_sub_agent ... ok
+test shutdown_is_journaled_as_shut_down_and_a_cancel_as_cancelled ... ok
+test spawn_middleware_sees_each_sub_agents_depth_and_can_reject_it ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/canonical_content.rs (/tmp/harness-wasm-spike-target/debug/deps/canonical_content-4e8a4f5c4bed5027)
+
+running 3 tests
+test mixed_content_preserves_order_and_images ... ok
+test unknown_blocks_remain_durable_but_fail_programmatic_projection ... ok
+test domain_values_round_trip_without_wire_envelopes_or_text_inference ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/checkpoints.rs (/tmp/harness-wasm-spike-target/debug/deps/checkpoints-ad0ec3dcf08b7180)
+
+running 9 tests
+test cancellation_does_not_drop_preparation_and_durable_write_settles_before_sampling ... ok
+test checkpoint_serialization_requires_all_runtime_metadata ... ok
+test checkpoint_stop_state_is_restored_without_suffix ... ok
+test invalid_context_and_forged_checkpoint_are_rejected_without_poisoning ... ok
+test newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_back ... ok
+test nonroot_lineage_survives_repeated_checkpoint_and_resume ... ok
+test failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual_commit ... ok
+test resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent ... ok
+test unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_on_resume ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/context_layers.rs (/tmp/harness-wasm-spike-target/debug/deps/context_layers-2dd28d166d8908bc)
+
+running 4 tests
+test hook_and_validation_errors_leave_original_session_usable ... ok
+test core_checkpoints_layer_rewrites_of_system_and_latest_messages ... ok
+test runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write ... ok
+test sampling_is_pure_and_hooks_require_completed_tool_cycle ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/durability.rs (/tmp/harness-wasm-spike-target/debug/deps/durability-325aaa79d38d81cc)
+
+running 19 tests
+test a_failed_finish_write_surfaces_through_join ... ok
+test a_failed_message_write_fails_the_agent_before_its_next_step ... ok
+test agent_finished_records_the_returned_message ... ok
+test cancel_before_a_call_starts_still_answers_it ... ok
+test a_lagging_observer_is_told_how_many_events_it_missed ... ok
+test cancel_mid_dispatch_leaves_valid_history_for_resume ... ok
+test durable_events_are_journaled_in_order_and_telemetry_is_not ... ok
+test finished_agents_are_unreachable_by_id ... ok
+test cancel_during_a_model_call_appends_nothing ... ok
+test resume_answers_tool_uses_left_unanswered_by_a_crash ... ok
+test observers_see_each_agents_events_in_order ... ok
+test resume_claims_the_id_before_reading_the_journal ... ok
+test resume_continues_the_turn_counter ... ok
+test resume_fails_when_unanswered_tool_uses_are_not_at_the_end ... ok
+test resume_fails_for_a_running_or_unknown_agent ... ok
+test resume_keeps_the_id_and_a_second_resume_sees_everything ... ok
+test spawn_fails_when_agent_spawned_cannot_be_journaled ... ok
+test spawning_after_shutdown_fails ... ok
+test shutdown_delivers_queued_events_and_ends_observer_tasks ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests/durability_properties.rs (/tmp/harness-wasm-spike-target/debug/deps/durability_properties-ed7dfe8b28b91e36)
+
+running 1 test
+test journal_and_history_survive_any_stop ... FAILED
+
+failures:
+
+---- journal_and_history_survive_any_stop stdout ----
+let draw_1 = 1;
+let draw_2 = 3;
+let draw_3 = 2;
+let draw_4 = 0;
+let draw_5 = 0;
+let draw_6 = 1;
+let draw_7 = 0;
+Plan {
+    steps: [
+        Tools(
+            [
+                Ok,
+                Ok,
+            ],
+        ),
+    ],
+    concurrency: 1,
+    stop: None,
+}
+thread 'journal_and_history_survive_any_stop' (2) panicked at crates/harness-core/tests/durability_properties.rs:636:42:
+called `Result::unwrap()` on an `Err` value: "tool message 2 answers [\"s0c0\"], expected [\"s0c0\", \"s0c1\"]"
+
+To reproduce this failure, add the attribute below #[hegel::test]:
+    #[hegel::reproduce_failure("AXicVcqxDQAACAJB0MLE/QeWBBsouOYH2lJH06YMgk9wCpkAXA==")]
+
+
+failures:
+    journal_and_history_survive_any_stop
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.87s
+
+error: test failed, to rerun pass `-p harness-core --test durability_properties`

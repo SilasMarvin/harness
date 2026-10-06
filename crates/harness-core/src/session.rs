@@ -427,13 +427,13 @@ impl Session {
     }
 
     /// Answer the [unanswered tool uses](Self::unanswered_tool_uses): run them concurrently
-    /// through the tool chain, at most [`RuntimeConfig::max_tool_concurrency`] at a time, and
-    /// append one tool message holding a result for every call, in call order, failed calls
-    /// included. Does nothing when every tool use is answered.
+    /// through the complete tool chain, at most [`RuntimeConfig::max_tool_concurrency`] at a
+    /// time. Append each result in observed completion order as its own tool message, failed
+    /// calls included. Does nothing when every tool use is answered.
     ///
-    /// If the agent is cancelled meanwhile, in-flight calls are aborted and each call without a
-    /// result gets an error result reading `cancelled`, or `interrupted` when the runtime is
-    /// shutting down; the message is still appended, then this returns [`Error::Cancelled`].
+    /// Cancellation aborts and drains in-flight calls and settles owned agents. Calls without a
+    /// result get `cancelled`, or `interrupted` on shutdown or fatal failure. A failed journal
+    /// append stops further writes; resume repairs only calls the journal left unanswered.
     pub async fn dispatch(&mut self) -> Result<()> {
         self.check_consistent()?;
         let calls = self.unanswered_tool_uses();
@@ -441,113 +441,112 @@ impl Session {
             return Ok(());
         }
         let cancel = self.cx.cancel_token();
-        let semaphore =
-            Arc::new(tokio::sync::Semaphore::new(self.config.max_tool_concurrency.get()));
+        let concurrency = self.config.max_tool_concurrency.get();
         let mut join_set: JoinSet<Result<Content>> = JoinSet::new();
         let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
-        let mut results: Vec<Option<ToolResult>> = calls.iter().map(|_| None).collect();
+        let mut answered = vec![false; calls.len()];
+        let mut next_call = 0;
         let mut cancelled = false;
         let mut ownership = Vec::new();
+        let mut failures = Vec::new();
 
-        for (index, call) in calls.iter().enumerate() {
-            let permit = tokio::select! {
+        loop {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            while next_call < calls.len() && join_set.len() < concurrency {
+                let index = next_call;
+                let call = &calls[index];
+                let chain = self.tool_chain.clone();
+                let invoke = ToolInvoke {
+                    id: call.id.clone(),
+                    parent_id: None,
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                    tools: self.tools.clone(),
+                    cx: self
+                        .cx
+                        .for_tool_use(&call.id)
+                        .with_tool_invoker(chain.clone(), self.tools.clone()),
+                };
+                ownership.push(invoke.cx.clone());
+                let task = join_set.spawn(async move {
+                    match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
+                        Ok(result) => result,
+                        Err(panic) => {
+                            Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic))))
+                        }
+                    }
+                });
+                call_of_task.insert(task.id(), index);
+                next_call += 1;
+            }
+            let joined = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     cancelled = true;
                     break;
                 }
-                permit = semaphore.clone().acquire_owned() => {
-                    permit.expect("the dispatch semaphore is never closed")
-                }
+                joined = join_set.join_next_with_id() => joined,
             };
-            let chain = self.tool_chain.clone();
-            let invoke = ToolInvoke {
-                id: call.id.clone(),
-                parent_id: None,
-                name: call.name.clone(),
-                input: call.input.clone(),
-                tools: self.tools.clone(),
-                cx: self
-                    .cx
-                    .for_tool_use(&call.id)
-                    .with_tool_invoker(chain.clone(), self.tools.clone()),
-            };
-            ownership.push(invoke.cx.clone());
-            let task = join_set.spawn(async move {
-                let _permit = permit;
-                match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
-                    Ok(result) => result,
-                    Err(panic) => {
-                        Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic))))
-                    }
-                }
-            });
-            call_of_task.insert(task.id(), index);
-        }
-
-        while !cancelled {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => cancelled = true,
-                joined = join_set.join_next_with_id() => match joined {
-                    None => break,
-                    Some(joined) => self.record_result(&calls, &call_of_task, &mut results, joined),
-                },
+            let Some(joined) = joined else { break };
+            self.record_result(&calls, &call_of_task, &mut answered, &mut failures, joined).await;
+            if !failures.is_empty() {
+                break;
             }
         }
-        if cancelled {
+        if cancelled || !failures.is_empty() {
             join_set.abort_all();
             while let Some(joined) = join_set.join_next_with_id().await {
                 if !matches!(&joined, Err(e) if e.is_cancelled()) {
-                    self.record_result(&calls, &call_of_task, &mut results, joined);
+                    self.record_result(&calls, &call_of_task, &mut answered, &mut failures, joined)
+                        .await;
                 }
             }
         }
 
-        let mut cleanup_error = None;
         for cx in ownership {
-            if let Err(error) = cx.settle_owned_agents().await
-                && cleanup_error.is_none()
-            {
-                cleanup_error = Some(error);
+            if let Err(error) = cx.settle_owned_agents().await {
+                failures.push(error);
             }
         }
 
-        // A shutdown is not a decision about this call; a resumed agent reads `interrupted`, as
-        // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
             Some(CancelCause::ShutDown) => "interrupted",
-            _ => "cancelled",
+            Some(CancelCause::Cancelled) => "cancelled",
+            None if !failures.is_empty() => "interrupted",
+            None => "cancelled",
         };
-        let tool_results: Content = calls
-            .iter()
-            .zip(results)
-            .map(|(call, result)| {
-                let result = result.unwrap_or_else(|| {
+        // An uncertain write poisons this session. Its journal, rather than this in-memory
+        // bitmap, decides which calls need repair on resume.
+        if !self.appending {
+            for (call, answered) in calls.iter().zip(answered) {
+                if !answered {
                     let content: Content = vec![Box::new(Text { text: stopped.into() })];
-                    self.completed(call, &content, true);
-                    ToolResult { id: call.id.clone(), content, is_error: true }
-                });
-                Box::new(result) as Box<dyn crate::content::Block>
-            })
-            .collect();
-        self.push(Message::tool_results(tool_results)).await?;
-        if let Some(error) = cleanup_error {
-            Err(error)
-        } else if cancelled {
-            Err(Error::Cancelled)
-        } else {
-            Ok(())
+                    let result = ToolResult { id: call.id.clone(), content, is_error: true };
+                    if let Err(error) = self.append_tool_result(call, result).await {
+                        failures.push(error);
+                        break;
+                    }
+                }
+            }
+        }
+        match dispatch_failure(failures) {
+            Some(error) => Err(error),
+            None if cancelled => Err(Error::Cancelled),
+            None => Ok(()),
         }
     }
 
-    /// Store the result of a finished tool task in its call's slot. A task that failed to join
-    /// yields an error result for its call.
-    fn record_result(
-        &self,
+    /// Append the complete middleware outcome of a joined task. Fatal errors also stop dispatch;
+    /// they are never converted into a successful agent continuation.
+    async fn record_result(
+        &mut self,
         calls: &[ToolUse],
         call_of_task: &HashMap<tokio::task::Id, usize>,
-        results: &mut [Option<ToolResult>],
+        answered: &mut [bool],
+        failures: &mut Vec<Error>,
         joined: std::result::Result<(tokio::task::Id, Result<Content>), JoinError>,
     ) {
         let (task, result) = match joined {
@@ -556,24 +555,35 @@ impl Session {
         };
         let index = call_of_task[&task];
         let (content, is_error) = match result {
-            // A tool that stopped because the agent was cancelled gets the result the cancel
-            // writes, as an aborted one does.
             Err(Error::Cancelled) if self.cx.cancel_token().is_cancelled() => return,
             Ok(content) => (content, false),
-            Err(e) => (vec![Box::new(Text { text: tool_error_text(e) }) as Box<_>], true),
+            Err(e) => {
+                if matches!(e, Error::Journal(_) | Error::ShutDown) {
+                    failures.push(e.clone());
+                }
+                (vec![Box::new(Text { text: tool_error_text(e) }) as Box<_>], true)
+            }
         };
-        self.completed(&calls[index], &content, is_error);
-        results[index] = Some(ToolResult { id: calls[index].id.clone(), content, is_error });
+        if !self.appending {
+            let result = ToolResult { id: calls[index].id.clone(), content, is_error };
+            match self.append_tool_result(&calls[index], result).await {
+                Ok(()) => answered[index] = true,
+                Err(error) => failures.push(error),
+            }
+        }
     }
 
-    fn completed(&self, call: &ToolUse, content: &Content, is_error: bool) {
-        self.cx.telemetry(ToolCallCompleted {
+    async fn append_tool_result(&mut self, call: &ToolUse, result: ToolResult) -> Result<()> {
+        let completed = ToolCallCompleted {
             agent: self.cx.agent_id(),
             tool_use: call.id.clone(),
             name: call.name.clone(),
-            content: clone_content(content),
-            is_error,
-        });
+            content: clone_content(&result.content),
+            is_error: result.is_error,
+        };
+        self.push(Message::tool_results(vec![Box::new(result)])).await?;
+        self.cx.telemetry(completed);
+        Ok(())
     }
 
     /// Next signal from this agent's inbox, waiting for one. Fails with [`Error::Closed`] once
@@ -590,6 +600,15 @@ impl Session {
     /// Next queued signal, without waiting.
     pub fn try_signal(&mut self) -> Option<Signal> {
         self.inbox.try_recv()
+    }
+}
+
+fn dispatch_failure(failures: Vec<Error>) -> Option<Error> {
+    if failures.iter().any(|error| matches!(error, Error::Journal(_))) {
+        let messages = failures.iter().map(ToString::to_string).collect::<Vec<_>>();
+        Some(Error::Journal(messages.join("; ")))
+    } else {
+        failures.into_iter().next()
     }
 }
 

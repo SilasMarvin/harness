@@ -411,8 +411,37 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
     let started = Instant::now();
     let mut handle = harness.spawn(agent).prompt("offline code fixture").execute().await?;
     let id = handle.id().to_string();
-    let message = tokio::time::timeout(Duration::from_secs(5), handle.join()).await??;
+    let joined = tokio::time::timeout(Duration::from_secs(5), handle.join()).await?;
     harness.shutdown().await;
+    let expected_fatal = match case.name {
+        "fatal_shutdown" | "fatal_shutdown_all_settled" => Some("shutdown"),
+        "fatal_journal" | "fatal_journal_all_settled" => Some("journal"),
+        _ => None,
+    };
+    let agent_error = joined.as_ref().err().map(ToString::to_string);
+    let message = match joined {
+        Ok(message) => {
+            ensure!(expected_fatal.is_none(), "fatal native error became agent success");
+            message
+        }
+        Err(error) => {
+            ensure!(
+                matches!(
+                    (&error, expected_fatal),
+                    (Error::ShutDown, Some("shutdown")) | (Error::Journal(_), Some("journal"))
+                ),
+                "{}: unexpected agent failure {error}",
+                case.name
+            );
+            ensure!(provider.calls() == 1, "fatal dispatch continued sampling");
+            let snapshot = handle.snapshot();
+            snapshot
+                .messages
+                .last()
+                .cloned()
+                .ok_or_else(|| anyhow!("missing durable fatal result"))?
+        }
+    };
     let result = message
         .content
         .iter()
@@ -545,7 +574,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
     }
     println!(
         "{}",
-        json!({"case":case.name,"pass":true,"elapsed_ms":started.elapsed().as_millis(),"is_error":result.is_error,"result":text,"trace":*calls,"active_after":0,"effects":trace.effects.load(Ordering::SeqCst)})
+        json!({"case":case.name,"pass":true,"elapsed_ms":started.elapsed().as_millis(),"is_error":result.is_error,"result":text,"trace":*calls,"active_after":0,"effects":trace.effects.load(Ordering::SeqCst),"agent_error":agent_error})
     );
     Ok(())
 }

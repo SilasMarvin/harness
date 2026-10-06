@@ -1115,3 +1115,72 @@ fn from_env_reads_the_conventional_variables() {
         .unwrap_err();
     assert!(matches!(err, crate::BuildError::MissingApiKey), "{err}");
 }
+
+#[test]
+fn split_reversed_results_preserve_ids_errors_and_canonical_json_media() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+    let domain = json!({"count":3,"items":[1,2]});
+    let literal = "{\"literal\":true}";
+    let mut media = harness_core::json_content(domain.clone()).unwrap();
+    media.push(Box::new(Image { media_type: "image/png".into(), data: PNG.into() }));
+    let messages = vec![
+        Arc::new(Message::user("go")),
+        Arc::new(Message::new(
+            Role::Assistant,
+            ["a", "b", "c"]
+                .into_iter()
+                .map(|id| {
+                    Box::new(ToolUse { id: id.into(), name: "echo".into(), input: json!({}) })
+                        as Box<dyn harness_core::Block>
+                })
+                .collect(),
+        )),
+        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+            id: "c".into(),
+            content: harness_core::text_content("denied"),
+            is_error: true,
+        })])),
+        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+            id: "b".into(),
+            content: media,
+            is_error: false,
+        })])),
+        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+            id: "a".into(),
+            content: harness_core::text_content(literal),
+            is_error: false,
+        })])),
+    ];
+    harness_testing::check_tool_pairing(&messages).unwrap();
+    let original = serde_json::to_value(&messages).unwrap();
+    let req = request(messages);
+    let wire = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    let sent = wire["messages"].as_array().unwrap();
+    assert_eq!(sent.len(), 5);
+    let calls: Vec<_> = sent[1]["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(calls, ["a", "b", "c"]);
+    let ids: Vec<_> = sent[2..]
+        .iter()
+        .map(|message| {
+            assert_eq!(message["role"], "tool");
+            message["tool_call_id"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(ids, ["c", "b", "a"]);
+    assert_eq!(sent[2]["content"], "Error: denied");
+    let mixed = &sent[3]["content"];
+    assert_eq!(mixed.as_array().unwrap().len(), 2);
+    assert_eq!(mixed[0]["text"], domain.to_string());
+    assert_eq!(mixed[1]["image_url"]["url"], format!("data:image/png;base64,{PNG}"));
+    assert_eq!(sent[4]["content"], literal);
+    assert_eq!(
+        serde_json::to_value(&req.messages).unwrap(),
+        original,
+        "wire conversion cannot mutate canonical history"
+    );
+}

@@ -143,6 +143,131 @@ async fn exit_on_tool_waits_for_a_call_that_succeeds() {
     harness.shutdown().await;
 }
 
+struct GatedSibling {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Tool for GatedSibling {
+    fn name(&self) -> &str {
+        "sibling"
+    }
+    fn description(&self) -> &str {
+        "Finish after the terminal result is appended."
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<Content> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(harness_core::text_content("sibling result"))
+    }
+}
+
+struct ReleaseSibling(Arc<tokio::sync::Notify>);
+
+impl Drop for ReleaseSibling {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
+    let mut script = vec![Step::tool_calls(vec![
+        ("terminal", "submit", json!({"ok":terminal_ok})),
+        ("sibling", "sibling", json!({})),
+    ])];
+    if !terminal_ok {
+        script.push(Step::text("continued"));
+    }
+    let provider = ScriptedProvider::new(script);
+    let harness = Harness::builder()
+        .config(harness_core::RuntimeConfig {
+            max_tool_concurrency: std::num::NonZeroUsize::new(2).unwrap(),
+            ..Default::default()
+        })
+        .build();
+    let mut events = harness.subscribe();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let _release = ReleaseSibling(release.clone());
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new().exit_on_tool("submit")))
+        .tool(Arc::new(Submit))
+        .tool(Arc::new(GatedSibling { entered: entered.clone(), release: release.clone() }));
+    let mut seed = vec![Arc::new(Message::user("go"))];
+    if prior_success {
+        seed.extend([
+            Arc::new(Message::new(
+                harness_core::Role::Assistant,
+                vec![Box::new(harness_core::ToolUse {
+                    id: "prior-terminal".into(),
+                    name: "submit".into(),
+                    input: json!({"ok":true}),
+                })],
+            )),
+            Arc::new(Message::tool_results(vec![Box::new(harness_core::ToolResult {
+                id: "prior-terminal".into(),
+                content: harness_core::text_content("accepted"),
+                is_error: false,
+            })])),
+            Arc::new(Message::user("another turn")),
+        ]);
+    }
+    let mut handle = harness.spawn(agent).history(seed).execute().await.unwrap();
+    let started = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.is_ok();
+    let terminal_finished = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event
+                .as_any()
+                .downcast_ref::<harness_core::ToolCallCompleted>()
+                .is_some_and(|done| done.tool_use == "terminal")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .is_ok();
+    release.notify_one();
+    let finished = tokio::time::timeout(Duration::from_secs(2), handle.join()).await;
+    harness.shutdown().await;
+    assert!(started && terminal_finished, "terminal must finish before the held sibling");
+    let answer = finished.unwrap().unwrap();
+    assert_eq!(provider.calls(), if terminal_ok { 1 } else { 2 });
+    let snapshot = handle.snapshot();
+    let requests = provider.requests();
+    harness_testing::check_tool_pairing(&snapshot.messages).unwrap();
+    let batch = if terminal_ok {
+        assert_eq!(answer.tool_uses().len(), 2);
+        &snapshot.messages
+    } else {
+        assert_eq!(answer.text(), "continued");
+        &requests[1].messages
+    };
+    let last = batch.last().unwrap();
+    assert_eq!(last.role, harness_core::Role::Tool);
+    let last_result = last.content[0].as_any().downcast_ref::<harness_core::ToolResult>().unwrap();
+    assert_eq!(last_result.id, "sibling", "terminal success cannot depend on history.last");
+}
+
+#[tokio::test]
+async fn terminal_success_finishing_first_ends_without_an_extra_model_call() {
+    terminal_first_batch(true, false).await;
+}
+
+#[tokio::test]
+async fn terminal_failure_finishing_first_continues_after_a_successful_sibling() {
+    terminal_first_batch(false, false).await;
+}
+
+#[tokio::test]
+async fn prior_turn_terminal_success_does_not_end_a_current_failed_terminal_turn() {
+    terminal_first_batch(false, true).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn collaborative_with_no_history_waits_for_a_delivery() {
     let provider = ScriptedProvider::new(vec![Step::text("got it")]);

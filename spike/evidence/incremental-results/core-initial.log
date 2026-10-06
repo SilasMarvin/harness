@@ -1,0 +1,91 @@
+   Compiling harness-core v0.1.0 (/Users/silas/Documents/Codex/2026-10-05/task-5/harness-incremental-results-spike/crates/harness-core)
+    Finished `test` profile [unoptimized] target(s) in 11.89s
+     Running unittests src/lib.rs (/tmp/harness-wasm-spike-target/debug/deps/harness_core-80f06313314c92d3)
+
+running 30 tests
+test cancel::tests::cancelling_the_token_directly_records_nothing ... ok
+test cancel::tests::a_child_sees_its_ancestors_cancel_but_not_the_reverse ... ok
+test checkpoint::tests::replacements_must_keep_tool_pairs_and_stop_state ... ok
+test content::tests::a_malformed_registered_block_is_an_error_naming_its_position ... ok
+test content::tests::block_type_is_the_typetag_name_without_serializing ... ok
+test content::tests::an_unregistered_block_round_trips_verbatim_even_inside_a_tool_result ... ok
+test event_bus::tests::overflow_drops_oldest_and_reports_the_gap_first ... ok
+test event_bus::tests::close_drains_then_ends ... ok
+test event_bus::tests::push_within_cap_preserves_order_no_markers ... ok
+test id::tests::fresh_ids_are_distinct ... ok
+test id::tests::serializes_as_uuid_string_and_round_trips ... ok
+test event_bus::tests::sustained_overflow_stays_bounded_with_one_marker ... ok
+test journal::tests::malformed_known_event_is_an_error ... ok
+test journal::tests::record_round_trips ... ok
+test journal::tests::unknown_without_an_agent_belongs_to_none ... ok
+test journal::tests::unregistered_tag_detection ... ok
+test journal::tests::unregistered_tag_loads_as_unknown_and_saves_back_unchanged ... ok
+test lineage::tests::child_puts_the_parent_first ... ok
+test mailbox::tests::a_closed_inbox_is_unknown_to_senders ... ok
+test mailbox::tests::a_request_times_out_and_its_late_reply_is_refused ... ok
+test mailbox::tests::a_request_to_a_mailbox_dropped_unanswered_fails_with_no_reply ... ok
+test mailbox::tests::address_send_delivers_to_inbox ... ok
+test mailbox::tests::adopting_a_registered_id_fails ... ok
+test mailbox::tests::close_drains_queued_then_rejects ... ok
+test mailbox::tests::closing_keeps_pending_requests_and_finishing_fails_them ... ok
+test mailbox::tests::correlated_reply_bypasses_queue ... ok
+test mailbox::tests::dropping_unspawned_mailbox_unregisters_it ... ok
+test mailbox::tests::endpoints_request_and_reply ... ok
+test mailbox::tests::late_reply_is_refused_after_request_is_withdrawn ... ok
+test policy::tests::short_type_names_drop_every_module_path ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/acceptance.rs (/tmp/harness-wasm-spike-target/debug/deps/acceptance-b0debb746f36646d)
+
+running 18 tests
+test cancel_mid_tool ... ok
+test core_does_not_validate_tool_input ... ok
+test message_appended_fold_reconstructs_history ... ok
+test harness_resume_replays_journal_into_history ... ok
+test middleware_order_is_runtime_then_agent ... ok
+test model_middleware_can_fall_back_to_another_provider ... ok
+test mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message ... FAILED
+test model_middleware_error_fails_agent ... ok
+test runtime_extensions_reach_tools_in_every_agent ... FAILED
+test spawn_middleware_sees_parent_and_depth ... ok
+test spawn_without_seed_starts_with_only_the_instructions ... ok
+test tool_error_surfaces_as_is_error_result ... ok
+test tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments ... ok
+test tool_middleware_sees_unknown_tools_and_can_alias_or_answer ... FAILED
+test tool_panic_isolated ... ok
+test tool_round_trip ... ok
+test unknown_event_fallback ... ok
+test parallel_tool_calls_run_concurrently ... ok
+
+failures:
+
+---- mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message stdout ----
+
+thread 'mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message' (47791312) panicked at crates/harness-core/tests/acceptance.rs:101:5:
+assertion `left == right` failed: expected exactly one MessageAppended for the consolidated tool message, got 2
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- runtime_extensions_reach_tools_in_every_agent stdout ----
+
+thread 'runtime_extensions_reach_tools_in_every_agent' (47791365) panicked at crates/harness-core/tests/acceptance.rs:484:10:
+called `Option::unwrap()` on a `None` value
+
+---- tool_middleware_sees_unknown_tools_and_can_alias_or_answer stdout ----
+
+thread 'tool_middleware_sees_unknown_tools_and_can_alias_or_answer' (47791430) panicked at crates/harness-core/tests/acceptance.rs:411:5:
+assertion `left == right` failed
+  left: [("c2", "noon", false)]
+ right: [("c1", "echoed: hi", false), ("c2", "noon", false), ("c3", "unknown tool: ghost", true)]
+
+
+failures:
+    mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message
+    runtime_extensions_reach_tools_in_every_agent
+    tool_middleware_sees_unknown_tools_and_can_alias_or_answer
+
+test result: FAILED. 15 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+error: test failed, to rerun pass `-p harness-core --test acceptance`
