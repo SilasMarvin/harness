@@ -87,7 +87,7 @@ pub(crate) struct RuntimeShared {
     /// journal.
     journal: parking_lot::RwLock<Arc<dyn Journal>>,
     pub(crate) router: Arc<Router>,
-    /// Every running agent's task, so shutdown can wait for them to finish.
+    /// Running agents and shielded journal writes, drained before the event bus closes.
     pub(crate) tasks: TaskTracker,
     pub(crate) shutting_down: AtomicBool,
 }
@@ -183,7 +183,7 @@ impl Writer {
         let observers = rt.events.clone();
         // Runs to completion even if the caller is dropped, so an event that reaches the journal
         // always reaches observers too, and the lock is held until it has.
-        let write = tokio::spawn(async move {
+        let write = rt.tasks.spawn(async move {
             let _finished = finished;
             journal.append(&events).await.map_err(|e| match e {
                 Error::Journal(_) => e,
@@ -270,9 +270,9 @@ impl Harness {
     /// observers and wait for each observer to process its queue. Spawning afterwards fails with
     /// [`Error::ShutDown`]. Idempotent.
     ///
-    /// Waits without a timeout for every agent's policy to return and for every observer to drain
-    /// its queue, so a policy must stop on cancellation and an observer that never returns from
-    /// [`Observer::observe`] blocks shutdown.
+    /// Waits without a timeout for admitted journal writes, every agent's policy to return and
+    /// every observer to drain its queue. A policy must stop on cancellation; a journal append
+    /// or [`Observer::observe`] that never returns blocks shutdown.
     ///
     /// Shutdown is not a cancel: an agent it stops reports [`CancelCause::ShutDown`] from
     /// [`Cx::cancel_cause`] and finishes with [`Error::ShutDown`] where it would have finished
