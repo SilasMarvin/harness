@@ -1,0 +1,21 @@
+[package]
+name = "harness-codemode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.91"
+[dependencies]
+anyhow.workspace = true
+base64 = "=0.22.1"
+async-trait.workspace = true
+harness-core.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+wasmtime = { version = "=42.0.0", default-features = false, features = ["async", "cranelift", "runtime", "std", "anyhow"] }
+[dev-dependencies]
+harness-middleware.workspace = true
+harness-testing.workspace = true
+harness-tools.workspace = true
+tempfile.workspace = true
+harness-policies.workspace = true

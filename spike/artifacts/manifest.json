@@ -1,0 +1,16 @@
+{
+  "artifact": "harness_content_guest.wasm",
+  "bytes": 1239740,
+  "sha256": "4cff1b7bad313e1ebac5026c8b5d9cfe2b466c4bc1f4ba5bc80e35de5af8776a",
+  "target": "wasm32-unknown-unknown",
+  "rust": "1.95.0",
+  "rquickjs": "0.14.0",
+  "wasmtime": "42.0.0",
+  "imports": [
+    "harness.tool_call",
+    "env.__rquickjs_host_now_us"
+  ],
+  "build": "cargo build --locked --offline -j2 --manifest-path spike/guest/Cargo.toml --release --target wasm32-unknown-unknown",
+  "guest_package": "harness-content-guest",
+  "capabilities": "No WASI linker; clock and explicit tool bridge only."
+}
