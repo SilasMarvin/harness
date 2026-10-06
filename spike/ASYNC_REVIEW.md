@@ -1,5 +1,8 @@
 # Async WASM code-mode local checkpoint
 
+Historical review: the `OnlyCode` wiring below is superseded by
+[wrapper-owned tool composition](../docs/code-mode.md).
+
 This isolated branch starts at PR #1 head
 `05d72fa73d7a5bdd7f62367d622b977d44bbf0f0`, whose original main base is
 `0aff1301a61cdf52497176ffed2674ccfc1a3a4b`. The synchronous PR and checkout,

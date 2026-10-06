@@ -22,14 +22,10 @@ use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Image;
-use harness_core::Middleware;
-use harness_core::ModelCall;
-use harness_core::ModelCallReq;
-use harness_core::Next;
-use harness_core::Outcome;
 use harness_core::OwnedAgents;
 use harness_core::Text;
 use harness_core::Tool;
+use harness_core::ToolSet;
 use harness_core::programmatic_value;
 use serde_json::Value;
 use serde_json::json;
@@ -483,33 +479,50 @@ fn validated_image(value: &Value, limits: &Limits) -> Result<Image> {
     Ok(Image { media_type: media_type.into(), data: data.into() })
 }
 
-/// One async JavaScript tool backed by a fresh WASM instance per call.
+/// An async JavaScript tool owning its supplied native tools, with a fresh WASM instance per call.
 pub struct CodeTool {
     vm: Arc<Vm>,
+    name: String,
+    tools: Arc<ToolSet>,
     description: String,
     names: Vec<String>,
 }
 impl CodeTool {
+    /// Retain `tools` for nested execution and derive their JavaScript declarations.
+    /// Only this wrapper needs to be registered on the agent to expose them through JavaScript.
     pub fn new(vm: Arc<Vm>, tools: &[Arc<dyn Tool>]) -> Result<Self> {
         let names = tools.iter().map(|t| t.name().to_string()).collect::<Vec<_>>();
         ensure!(
             names.iter().all(|name| !name.is_empty() && name.len() <= 128),
             "invalid native tool name for bridge"
         );
-        ensure!(!names.iter().any(|n| n == "code"), "code cannot be its own native capability");
         let unique = names.iter().collect::<std::collections::HashSet<_>>();
         ensure!(unique.len() == names.len(), "duplicate native tool names");
         let description = format!(
             "Execute JavaScript with top-level await. Native tools return Promises; use await, chaining, Promise.all or Promise.allSettled. Use text(value), return value, image(taggedBase64Image). Independent host calls overlap through normal middleware. Top-level settlement cancels unawaited calls and reports discarded work. No Node, filesystem, process, network, timers, or persistent state. Completed host effects survive script errors.\n{}",
             declarations(tools)
         );
-        Ok(Self { vm, description, names })
+        Ok(Self {
+            vm,
+            name: "code".into(),
+            tools: Arc::new(ToolSet::new(tools.to_vec())),
+            description,
+            names,
+        })
+    }
+
+    /// Name this wrapper independently of the native tools it contains.
+    pub fn with_name(mut self, name: impl Into<String>) -> Result<Self> {
+        let name = name.into();
+        ensure!(!name.is_empty() && name.len() <= 128, "invalid code tool name");
+        self.name = name;
+        Ok(self)
     }
 }
 #[async_trait]
 impl Tool for CodeTool {
     fn name(&self) -> &str {
-        "code"
+        &self.name
     }
     fn description(&self) -> &str {
         &self.description
@@ -527,7 +540,7 @@ impl Tool for CodeTool {
         if cx.invocation_extension::<CodeExecution>().is_some() {
             return Err(Error::Tool("recursive code entry forbidden".into()));
         }
-        let cx = cx.with_invocation_extension(CodeExecution);
+        let cx = cx.with_tool_scope(self.tools.clone()).with_invocation_extension(CodeExecution);
         let source =
             input["source"].as_str().ok_or_else(|| Error::Tool("missing source".into()))?;
         let number = |key: &str, default: usize, max: usize| -> harness_core::Result<usize> {
@@ -629,32 +642,6 @@ impl Drop for CancelOwned {
     }
 }
 
-/// Preserve the native registry while advertising only the code tool to the provider.
-pub struct OnlyCode;
-#[async_trait]
-impl Middleware<harness_core::ToolCall> for OnlyCode {
-    async fn handle(
-        &self,
-        invoke: harness_core::ToolInvoke,
-        next: Next<harness_core::ToolCall>,
-    ) -> harness_core::Result<Content> {
-        if invoke.parent_id().is_none() && invoke.name != "code" {
-            return Err(Error::Tool("code-only dispatch requires an outer code call".into()));
-        }
-        next.run(invoke).await
-    }
-}
-#[async_trait]
-impl Middleware<ModelCall> for OnlyCode {
-    async fn handle(
-        &self,
-        mut req: ModelCallReq,
-        next: Next<ModelCall>,
-    ) -> harness_core::Result<Outcome> {
-        req.request.tools.retain(|tool| tool.name == "code");
-        next.run(req).await
-    }
-}
 pub fn schema_type(schema: &Value) -> String {
     if let Some(choices) = schema["anyOf"].as_array() {
         return choices.iter().map(schema_type).collect::<Vec<_>>().join(" | ");

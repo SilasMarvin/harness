@@ -1,5 +1,9 @@
 # Canonical Content and synchronous WASM spike
 
+Historical review: the gate-based wiring below is superseded by
+[wrapper-owned tool composition](../docs/code-mode.md); current native functions
+return Promises and support concurrent execution.
+
 This revision supersedes the dual-channel experiment preserved at `0556265d7c3dd69bdc52fe31e4ab1d8e4990fa2a`. Chosen base: `0aff1301a61cdf52497176ffed2674ccfc1a3a4b`; branch: `spike/wasm-content-types`. All work is local only.
 
 ## Exact API and shape

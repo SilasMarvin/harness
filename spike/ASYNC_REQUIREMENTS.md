@@ -1,5 +1,9 @@
 # Async code-mode revision: requirements checkpoint
 
+Historical checkpoint: the `OnlyCode` wiring described below is superseded by
+[wrapper-owned tool composition](../docs/code-mode.md). Its async execution and
+ownership requirements remain applicable.
+
 Status: local implementation and validation are complete. The final workspace
 run passes 462 tests across 49 targets, plus strict lint/docs/format checks and
 MSRV/Linux library compile checks. Evidence is separate from the synchronous PR.

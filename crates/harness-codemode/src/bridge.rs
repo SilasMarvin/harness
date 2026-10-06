@@ -14,9 +14,6 @@ pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
                     let bound = caller.data().config.source_bytes;
                     let input_text = read(&mut caller, input_ptr, input_len, bound)?;
                     let state = caller.data_mut();
-                    if name == "code" {
-                        return Ok(-6);
-                    }
                     if !state.allowed.contains(&name) {
                         return Ok(-1);
                     }

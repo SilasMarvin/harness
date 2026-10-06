@@ -1,0 +1,117 @@
+{
+  "base": "6388c0d624471d14044c74742da715e7a3185436",
+  "published_head_unchanged": "d9a7c453b44bd53da9a42292aff54720b48ee590",
+  "tested_source": "b2640ac68a05ac921ccd9bfaf251893fd69f0c87",
+  "tested_tree": "dd9e1f68233807a78e0dfc856710197bf0309342",
+  "implementation_commit": "d974bcd98d6c2fd2b78e2d22e8e7e768d2529d32",
+  "workspace": {
+    "targets": 53,
+    "passed": 490,
+    "failed": 0,
+    "ignored": 0,
+    "filtered": 0,
+    "all_summaries_ok": true
+  },
+  "codemode": {
+    "targets": 5,
+    "passed": 23,
+    "failed": 0,
+    "ignored": 0,
+    "filtered": 0,
+    "all_summaries_ok": true
+  },
+  "doc_tests": {
+    "targets": 10,
+    "passed": 2,
+    "failed": 0,
+    "ignored": 0,
+    "filtered": 0,
+    "all_summaries_ok": true
+  },
+  "strict_workspace_clippy": "passed, warnings denied",
+  "rustdoc": "passed, warnings denied",
+  "fmt": "passed",
+  "diff_check": "passed",
+  "case_probes": {
+    "total": 74,
+    "passed": 74,
+    "failed": 0
+  },
+  "composition_tests": 7,
+  "example": {
+    "advertised": [
+      "number_code",
+      "text_code",
+      "echo"
+    ],
+    "results": [
+      {
+        "error": false,
+        "id": "ordinary",
+        "value": "echoed: normal tool"
+      },
+      {
+        "error": false,
+        "id": "strings",
+        "value": "HELLO"
+      },
+      {
+        "error": false,
+        "id": "numbers",
+        "value": [
+          4,
+          6
+        ]
+      }
+    ]
+  },
+  "toolchain": {
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "platform": "macOS-15.6.1-arm64-arm-64bit",
+    "jobs": 2,
+    "dependencies": "locked offline",
+    "target_dir": "/tmp/harness-wasm-spike-target",
+    "mise": "unavailable; used Cargo directly",
+    "hegel": "normal native setup, no DOCS_RS or HEGEL_C_LIB_DIR override"
+  },
+  "guest": {
+    "path": "spike/artifacts/harness_async_guest.wasm",
+    "bytes": 1350885,
+    "sha256": "1b725a77b4cf530f814690a677bca8c34db73adc01b91cadf2ee3b2c8037aa83",
+    "rebuilt": false,
+    "source_changed": false
+  },
+  "review_passes": {
+    "author_api_composition": "complete",
+    "author_lifecycle_concurrency": "complete",
+    "author_docs_migration": "complete",
+    "independent_api_composition": "pending",
+    "independent_lifecycle_concurrency": "pending"
+  },
+  "historical_attempts": {
+    "composition-initial.log": "six pass; ordinary EchoTool expectation lacked echoed: prefix, corrected",
+    "example-authoring-compile-error.log": "added explicit Value type for JsonTool closure parameter",
+    "clippy-initial.log": "borrowed one-tool slice using std::slice::from_ref",
+    "initial_test_authoring": "Block trait object uses clone_box rather than Clone; corrected before executable tests"
+  },
+  "limits": [
+    "No new Linux execution or MSRV validation for this revision.",
+    "Native Future continuations still progress at bridge polling points.",
+    "Top-level settlement cancels floating calls; completed effects remain.",
+    "Owned cleanup can outlast the script deadline.",
+    "Scoped tool lookup does not sandbox native tools or trusted middleware.",
+    "Inherited invocation guard continues to reject nested code wrappers."
+  ],
+  "scope": {
+    "published": false,
+    "merged": false,
+    "deployed": false,
+    "live_model_calls": false,
+    "production_changes": false,
+    "buddy_pin_changed": false,
+    "guest_promise_machinery_changed": false
+  },
+  "heavy_rust_slot": "released; all build/test sessions completed",
+  "recorded_at_utc": "2026-10-06T17:02:44.355157+00:00",
+  "evidence_packaging": "Raw log and declaration bytes retained outside the repository, without whitespace normalization."
+}

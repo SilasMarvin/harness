@@ -25,7 +25,7 @@ pub trait Tool: Send + Sync {
     async fn call(&self, input: Value, cx: Cx) -> Result<Content>;
 }
 
-/// An agent's tools, looked up by name.
+/// A collection of tools, looked up by name.
 pub struct ToolSet {
     inner: Vec<Arc<dyn Tool>>,
     specs: Vec<ToolSpec>,

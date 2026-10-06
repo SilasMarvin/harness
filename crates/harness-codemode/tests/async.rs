@@ -9,7 +9,6 @@ use anyhow::ensure;
 use async_trait::async_trait;
 use harness_codemode::CodeTool;
 use harness_codemode::Limits;
-use harness_codemode::OnlyCode;
 use harness_codemode::Vm;
 use harness_core::Agent;
 use harness_core::Content;
@@ -142,14 +141,9 @@ fn setup(
     let provider =
         ScriptedProvider::new([Step::tool_call("async-code", "code", json!({"source":source}))]);
     let code = Arc::new(CodeTool::new(vm, &tools).unwrap());
-    let mut agent = Agent::new(provider.clone(), Arc::new(Once))
-        .layer_model(Arc::new(OnlyCode))
-        .layer_tool(Arc::new(OnlyCode))
+    let agent = Agent::new(provider.clone(), Arc::new(Once))
         .layer_tool(Arc::new(Audit(trace, "agent")))
         .tool(code);
-    for tool in tools {
-        agent = agent.tool(tool);
-    }
     (harness, agent, journal, provider)
 }
 async fn execute(

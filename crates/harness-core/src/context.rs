@@ -169,6 +169,13 @@ impl Cx {
         self.invocation_extensions.get::<T>()
     }
 
+    /// Use `tools` for nested tool lookup on this context and its clones. The agent's
+    /// advertised tools, full middleware chain, and ownership tracking are preserved.
+    /// Unknown names do not fall back to the agent's tools.
+    pub fn with_tool_scope(self, tools: Arc<crate::ToolSet>) -> Self {
+        self.with_invocation_extension(ToolScope(tools))
+    }
+
     pub(crate) fn with_tool_invoker(
         mut self,
         chain: crate::Next<crate::ToolCall>,
@@ -228,7 +235,10 @@ impl Cx {
             parent_id: self.tool_use_id().map(str::to_owned),
             name: name.into(),
             input,
-            tools: invoker.tools.clone(),
+            tools: self
+                .invocation_extension::<ToolScope>()
+                .map(|scope| scope.0.clone())
+                .unwrap_or_else(|| invoker.tools.clone()),
             cx: self.for_tool_use(&id),
         };
         invoker.chain.clone().run(invoke).await
@@ -515,6 +525,8 @@ impl std::fmt::Debug for Cx {
             .finish()
     }
 }
+
+struct ToolScope(Arc<crate::ToolSet>);
 
 struct ToolInvoker {
     chain: crate::Next<crate::ToolCall>,

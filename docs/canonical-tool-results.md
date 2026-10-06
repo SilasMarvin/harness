@@ -32,3 +32,9 @@ Existing Tool::call, Content and OutputValidator signatures stay unchanged. Tool
 Sanitize canonical Json in ToolCall middleware before validation/projection/completion journaling if all consumers need redaction. Model-only LowerBlocks transforms outgoing display, not earlier guest values or stored journals. Its apply method is now fallible and atomic. A callback returning None on Json fails closed; add a Json redaction or explicit clone/identity case. Block's new projection methods have defaults, so existing implementations need not change unless programmatic use is intended.
 
 Cx::invoke_tool starts the complete runtime-plus-agent chain, keeping original context and cancellation with unique host IDs and parent IDs. It bypasses only reacquisition of the already-held outer semaphore, not middleware. It creates no synthetic model tool-use/result journal pairs. The invocation-extension map is transient inherited context, separate from global runtime extensions and persistent sessions.
+
+`Cx::with_tool_scope` selects a supplied collection for nested invocation lookup,
+including input/output middleware and further native calls. It preserves the
+invoker and shared ownership tracking; missing names never fall back to the
+agent registry. [CodeTool](code-mode.md) uses this mechanism to own its native
+tools independently of model-visible agent registration.

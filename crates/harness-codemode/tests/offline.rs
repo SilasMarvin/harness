@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use harness_codemode::CodeTool;
 use harness_codemode::Limits;
-use harness_codemode::OnlyCode;
 use harness_codemode::Vm;
 use harness_codemode::declarations;
 use harness_core::Agent;
@@ -97,7 +96,8 @@ impl Tool for FixtureTool {
                 self.trace.effects.fetch_add(1, Ordering::SeqCst);
                 Ok(text_content("hidden executed"))
             }
-            "wrapper" => cx.invoke_tool("code", input).await,
+            "wrapper" => cx.invoke_tool("alias", input).await,
+            "missing" => cx.invoke_tool("absent", input).await,
             "cancel_fail" => Err(Error::Cancelled),
             "shutdown_fail" => Err(Error::ShutDown),
             "huge_error" => Err(Error::Tool("x".repeat(100_000))),
@@ -148,7 +148,7 @@ impl Tool for FixtureTool {
         }
     }
 }
-struct AliasTool(std::sync::Weak<CodeTool>);
+struct AliasTool(Arc<Mutex<std::sync::Weak<CodeTool>>>);
 #[async_trait]
 impl Tool for AliasTool {
     fn name(&self) -> &str {
@@ -161,7 +161,8 @@ impl Tool for AliasTool {
         json!({"type":"object"})
     }
     async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<Content> {
-        self.0.upgrade().unwrap().call(input, cx).await
+        let code = self.0.lock().unwrap().upgrade().unwrap();
+        code.call(input, cx).await
     }
 }
 struct Observe(Arc<Trace>, &'static str);
@@ -362,11 +363,9 @@ fn setup(
         .layer_tool(Arc::new(ValidateOutput::new(Arc::new(OutputCheck))))
         .build();
     let provider = ScriptedProvider::new([Step::tool_call("code-1", "code", input)]);
-    let mut agent = Agent::new(provider.clone(), Arc::new(RunOnce))
-        .layer_model(Arc::new(OnlyCode))
-        .layer_tool(Arc::new(OnlyCode))
-        .layer_tool(Arc::new(Observe(trace.clone(), "agent")));
-    let mut native: Vec<Arc<dyn Tool>> = vec![Arc::new(harness_tools::BashTool)];
+    let alias = Arc::new(Mutex::new(std::sync::Weak::new()));
+    let mut native: Vec<Arc<dyn Tool>> =
+        vec![Arc::new(harness_tools::BashTool), Arc::new(AliasTool(alias.clone()))];
     for name in [
         "echo",
         "deny",
@@ -379,7 +378,6 @@ fn setup(
         "empty",
         "mixed",
         "wrapper",
-        "alias",
         "cancel_fail",
         "journal_fail",
         "shutdown_fail",
@@ -389,18 +387,10 @@ fn setup(
         native.push(Arc::new(FixtureTool { name, trace: trace.clone() }));
     }
     let code = Arc::new(CodeTool::new(vm, &native).unwrap());
-    agent = agent.tool(code.clone());
-    for tool in native {
-        if tool.name() == "missing" {
-            continue;
-        }
-        if tool.name() == "alias" {
-            agent = agent.tool(Arc::new(AliasTool(Arc::downgrade(&code))));
-        } else {
-            agent = agent.tool(tool);
-        }
-    }
-    agent = agent.tool(Arc::new(FixtureTool { name: "hidden", trace: trace.clone() }));
+    *alias.lock().unwrap() = Arc::downgrade(&code);
+    let agent = Agent::new(provider.clone(), Arc::new(RunOnce))
+        .layer_tool(Arc::new(Observe(trace, "agent")))
+        .tool(code);
     (harness, agent, provider, journal)
 }
 async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
@@ -646,22 +636,19 @@ async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> 
 }
 
 #[tokio::test]
-async fn direct_native_model_calls_are_rejected_by_code_only_gate() -> Result<()> {
+async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
     let trace = Arc::new(Trace::default());
     let provider = ScriptedProvider::builder()
         .tool_call("direct", "echo", json!({"text":"should not execute"}))
         .build();
     let harness = Harness::builder().build();
-    let agent = Agent::new(provider.clone(), Arc::new(RunOnce))
-        .layer_model(Arc::new(OnlyCode))
-        .layer_tool(Arc::new(OnlyCode))
-        .tool(Arc::new(FixtureTool { name: "echo", trace: trace.clone() }));
+    let agent = Agent::new(provider.clone(), Arc::new(RunOnce));
     let mut handle = harness.spawn(agent).prompt("direct native gate").execute().await?;
     let message = handle.join().await?;
     let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
     ensure!(
-        result.is_error && text_of(&result.content).contains("code-only dispatch"),
-        "direct native call escaped gate"
+        result.is_error && text_of(&result.content).contains("unknown tool: echo"),
+        "unregistered tool did not fail lookup"
     );
     ensure!(trace.effects.load(Ordering::SeqCst) == 0, "direct tool executed");
     ensure!(provider.requests()[0].tools.is_empty(), "unexpected native advertisement");
