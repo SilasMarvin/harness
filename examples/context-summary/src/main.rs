@@ -23,13 +23,16 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(Chat),
     )
     .instructions("Be concise and preserve outstanding requests.")
-    .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(0)));
+    .layer_context(Arc::new(
+        Summarize::new(summarizer.clone(), 0).keep_recent_tokens(0).keep_latest_user(),
+    ));
     let mut handle = harness
         .spawn(agent)
         .history(vec![
             Arc::new(Message::user("Please draft an itinerary.")),
             Arc::new(Message::assistant("I will draft it.")),
             Arc::new(Message::user("Include a quiet afternoon.")),
+            Arc::new(Message::assistant("I will leave the afternoon free.")),
         ])
         .execute()
         .await?;

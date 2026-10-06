@@ -621,6 +621,184 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
     h.shutdown().await;
 }
 
+struct KeepUserTurn(Arc<ScriptedProvider>);
+#[async_trait]
+impl Policy for KeepUserTurn {
+    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        let current = s.history().last().unwrap().clone();
+        let systems: Vec<_> =
+            s.history().iter().filter(|m| m.role == Role::System).cloned().collect();
+        for _ in 0..3 {
+            let turn = s.cx().turn();
+            let start = s.history().iter().rposition(|m| Arc::ptr_eq(m, &current)).unwrap();
+            let suffix = s.history()[start..].to_vec();
+            let request = s.build_request().await?;
+            assert_eq!(s.cx().turn(), turn, "compaction does not reset lifetime turns");
+            let start = request.messages.len() - suffix.len();
+            assert!(request.messages[start..].iter().zip(&suffix).all(|(a, b)| Arc::ptr_eq(a, b)));
+            assert!(systems.iter().all(|system| {
+                request.messages.iter().any(|message| Arc::ptr_eq(message, system))
+            }));
+            harness_testing::check_tool_pairing(&request.messages).unwrap();
+            let out = s.call(request).await?;
+            if !out.tool_uses().is_empty() {
+                assert!(matches!(s.build_request().await, Err(Error::UnansweredToolUses(_))));
+                assert_eq!(self.0.calls(), 1, "no compaction while a tool cycle is open");
+                s.dispatch().await?;
+            }
+        }
+        let before = serde_json::to_value(s.history()).unwrap();
+        s.build_request().await?;
+        assert_eq!(serde_json::to_value(s.history()).unwrap(), before);
+        assert_eq!(self.0.calls(), 1, "a retained long turn does not churn its summary");
+        assert_eq!(s.cx().turn(), 4);
+        Ok(s.last_assistant().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn latest_user_retains_whole_tool_turn_and_native_images_until_next_request_then_resumes() {
+    let summarizer = ScriptedProvider::new([
+        Step::text("earlier request acknowledged"),
+        Step::text("current request completed with three tool results"),
+    ]);
+    let provider = ScriptedProvider::new([
+        Step::tool_calls([
+            ("a", "echo", serde_json::json!({"text": "one"})),
+            ("b", "echo", serde_json::json!({"text": "two"})),
+        ]),
+        Step::tool_call("c", "echo", serde_json::json!({"text": "three"})),
+        Step::text("completed"),
+    ]);
+    let journal = MemoryJournal::new();
+    let h = Harness::builder().journal(journal.clone()).build();
+    let layer =
+        Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(0).keep_latest_user());
+    let current = Arc::new(Message::new(
+        Role::User,
+        vec![
+            Box::new(Text { text: "CURRENT_REQUEST".into() }),
+            Box::new(Image { media_type: "image/png".into(), data: "CURRENT_IMAGE".into() }),
+        ],
+    ));
+    let mut handle = h
+        .spawn(
+            Agent::new(provider.clone(), Arc::new(KeepUserTurn(summarizer.clone())))
+                .instructions("trusted")
+                .tool(Arc::new(harness_testing::EchoTool))
+                .layer_context(layer.clone()),
+        )
+        .history(vec![
+            Arc::new(Message::user("old request")),
+            Arc::new(Message::assistant("old acknowledgement")),
+            Arc::new(Message::system("later system")),
+            current,
+        ])
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    let id = handle.id();
+    assert_eq!(provider.calls(), 3);
+    assert_eq!(summarizer.calls(), 1);
+    assert!(!summarizer.requests()[0].messages[1].text().contains("CURRENT_REQUEST"));
+    assert_eq!(handle.snapshot().turn, 4);
+    h.shutdown().await;
+
+    let h = Harness::builder().journal(journal.clone()).build();
+    let mut resumed = h
+        .spawn(
+            Agent::new(
+                ScriptedProvider::new([Step::text("next answer")]),
+                Arc::new(harness_policies::Chat),
+            )
+            .layer_context(layer.clone()),
+        )
+        .resume_from(id)
+        .prompt("next request")
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(resumed.join().await.unwrap().text(), "next answer");
+    assert_eq!(summarizer.calls(), 2);
+    assert_eq!(resumed.snapshot().turn, 5);
+    assert!(!resumed.snapshot().messages.iter().any(|m| m.text() == "CURRENT_REQUEST"));
+    let source = summarizer.requests()[1].messages[1].text();
+    assert!(source.contains("CURRENT_REQUEST"));
+    assert!(source.contains("completed"));
+    assert!(!source.contains("CURRENT_IMAGE"));
+    assert!(!source.contains("next request"));
+    let expected = serde_json::to_value(&resumed.snapshot().messages).unwrap();
+    h.shutdown().await;
+
+    let h = Harness::builder().journal(journal.clone()).build();
+    let mut resumed = h
+        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(InspectResume)).layer_context(layer))
+        .resume_from(id)
+        .execute()
+        .await
+        .unwrap();
+    resumed.join().await.unwrap();
+    assert_eq!(serde_json::to_value(&resumed.snapshot().messages).unwrap(), expected);
+    assert_eq!(resumed.snapshot().turn, 5);
+    assert_eq!(summarizer.calls(), 2);
+    assert_eq!(
+        journal
+            .records()
+            .iter()
+            .filter(|r| {
+                r.event.agent() == Some(id) && r.event.as_any().is::<ContextCheckpoint>()
+            })
+            .count(),
+        2
+    );
+    h.shutdown().await;
+}
+
+struct PrepareOnly;
+#[async_trait]
+impl Policy for PrepareOnly {
+    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        s.build_request().await?;
+        Ok(Arc::new(Message::assistant("checked")))
+    }
+}
+
+#[tokio::test]
+async fn latest_user_does_not_shorten_token_suffix_and_no_user_uses_token_suffix() {
+    for has_user in [true, false] {
+        let summarizer = ScriptedProvider::new([Step::text("summary")]);
+        let h = Harness::builder().build();
+        let seed: Vec<_> = if has_user {
+            history()
+        } else {
+            vec![Arc::new(Message::assistant("old")), Arc::new(Message::assistant("recent"))]
+        };
+        let mut handle = h
+            .spawn(
+                Agent::new(ScriptedProvider::new([]), Arc::new(PrepareOnly)).layer_context(
+                    Arc::new(
+                        Summarize::new(summarizer.clone(), 0)
+                            .keep_recent_tokens(if has_user { usize::MAX } else { 0 })
+                            .keep_latest_user(),
+                    ),
+                ),
+            )
+            .history(seed.clone())
+            .execute()
+            .await
+            .unwrap();
+        handle.join().await.unwrap();
+        assert_eq!(summarizer.calls(), usize::from(!has_user));
+        if has_user {
+            assert!(handle.snapshot().messages.iter().zip(&seed).all(|(a, b)| Arc::ptr_eq(a, b)));
+        } else {
+            assert_eq!(handle.snapshot().messages.last().unwrap().text(), "recent");
+        }
+        h.shutdown().await;
+    }
+}
+
 struct TwoTurns;
 #[async_trait]
 impl Policy for TwoTurns {

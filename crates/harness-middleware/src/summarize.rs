@@ -60,7 +60,9 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 /// The kept messages are the most recent ones adding up to at least `keep_recent_tokens` by
 /// estimate, and never start with tool results. They do not reach back to the latest user
 /// message: in a long turn, the request itself and the early tool calls are summarized, and the
-/// summarizer is told to state that request in full.
+/// summarizer is told to state that request in full. Use
+/// [`keep_latest_user`](Self::keep_latest_user) to keep that request and every message after it
+/// verbatim instead.
 ///
 /// The summary is written by a short-lived child agent that samples once with no tools. Runtime
 /// model middleware applies to it, but context middleware does not, so it never recurses; add
@@ -71,6 +73,7 @@ pub struct Summarize {
     provider: Arc<dyn Provider>,
     trigger_tokens: usize,
     keep_recent_tokens: usize,
+    keep_latest_user: bool,
     params: ModelParams,
     max_input_bytes: usize,
     max_summary_bytes: usize,
@@ -87,6 +90,7 @@ impl Summarize {
             provider,
             trigger_tokens,
             keep_recent_tokens: 20_000,
+            keep_latest_user: false,
             params: ModelParams { max_tokens: Some(2048), ..Default::default() },
             max_input_bytes: usize::MAX,
             max_summary_bytes: 8 * 1024,
@@ -99,6 +103,14 @@ impl Summarize {
     /// always at least the last message.
     pub fn keep_recent_tokens(mut self, tokens: usize) -> Self {
         self.keep_recent_tokens = tokens;
+        self
+    }
+
+    /// Extend the recent suffix back to the latest user message, keeping its whole turn verbatim.
+    /// A long turn can then exceed the trigger without being summarized until another user
+    /// message arrives. If there is no user message, the token-based suffix is unchanged.
+    pub fn keep_latest_user(mut self) -> Self {
+        self.keep_latest_user = true;
         self
     }
 
@@ -296,6 +308,11 @@ impl Middleware<ContextUpdate> for Summarize {
         while start > 0 && kept < self.keep_recent_tokens {
             start -= 1;
             kept += message_tokens(&messages[start]);
+        }
+        if self.keep_latest_user
+            && let Some(user) = messages.iter().rposition(|m| m.role == Role::User)
+        {
+            start = start.min(user);
         }
         while start > 0 && messages[start].role == Role::Tool {
             start -= 1;
