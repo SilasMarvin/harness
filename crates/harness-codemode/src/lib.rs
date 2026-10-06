@@ -1,4 +1,9 @@
+mod bridge;
+
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -8,6 +13,10 @@ use anyhow::bail;
 use anyhow::ensure;
 use async_trait::async_trait;
 use base64::Engine as _;
+use futures::FutureExt;
+use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
 use harness_core::Block;
 use harness_core::Content;
 use harness_core::Cx;
@@ -18,6 +27,7 @@ use harness_core::ModelCall;
 use harness_core::ModelCallReq;
 use harness_core::Next;
 use harness_core::Outcome;
+use harness_core::OwnedAgents;
 use harness_core::Text;
 use harness_core::Tool;
 use harness_core::programmatic_value;
@@ -41,6 +51,27 @@ struct HostState {
     deadline: Instant,
     config: Limits,
     fatal: Option<Error>,
+    pending: FuturesUnordered<BoxFuture<'static, Completion>>,
+    ready: VecDeque<Vec<u8>>,
+    argument_bytes: usize,
+    ready_bytes: usize,
+    stats: Arc<ExecutionStats>,
+}
+struct Completion {
+    id: u32,
+    argument_bytes: usize,
+    result: harness_core::Result<Content>,
+}
+#[derive(Default)]
+struct ExecutionStats {
+    cancelled: AtomicUsize,
+    discarded: AtomicUsize,
+}
+impl Drop for HostState {
+    fn drop(&mut self) {
+        self.stats.cancelled.fetch_add(self.pending.len(), Ordering::SeqCst);
+        self.stats.discarded.fetch_add(self.ready.len(), Ordering::SeqCst);
+    }
 }
 pub struct Vm {
     engine: Engine,
@@ -66,6 +97,9 @@ pub struct Limits {
     pub max_blocks: usize,
     pub max_images: usize,
     pub max_calls: u32,
+    pub max_pending: usize,
+    pub pending_bytes: usize,
+    pub max_jobs: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -85,6 +119,9 @@ impl Default for Limits {
             max_blocks: 1024,
             max_images: 32,
             max_calls: 32,
+            max_pending: 8,
+            pending_bytes: 8 * 1024 * 1024,
+            max_jobs: 100_000,
         }
     }
 }
@@ -102,6 +139,9 @@ impl Limits {
             self.image_decoded_bytes,
             self.max_blocks,
             self.max_images,
+            self.max_pending,
+            self.pending_bytes,
+            self.max_jobs,
         ] {
             ensure!(size > 0 && size <= i32::MAX as usize, "invalid startup limit");
         }
@@ -117,7 +157,10 @@ impl Limits {
             "invalid startup fuel"
         );
         ensure!(
-            self.max_calls > 0 && self.max_images <= self.max_blocks,
+            self.max_calls > 0
+                && self.max_calls <= i32::MAX as u32
+                && self.max_pending <= self.max_calls as usize
+                && self.max_images <= self.max_blocks,
             "invalid startup count limits"
         );
         ensure!(
@@ -180,10 +223,10 @@ impl Vm {
         let imports =
             module.imports().map(|i| format!("{}.{}", i.module(), i.name())).collect::<Vec<_>>();
         ensure!(
-            imports.len() == 2
-                && imports
-                    .iter()
-                    .all(|s| s == "env.__rquickjs_host_now_us" || s == "harness.tool_call"),
+            imports.len() == 3
+                && imports.iter().all(|s| s == "env.__rquickjs_host_now_us"
+                    || s == "harness.tool_start"
+                    || s == "harness.tool_next"),
             "unexpected imports: {imports:?}"
         );
         Ok(Self { engine, module, imports, limits })
@@ -194,12 +237,13 @@ impl Vm {
         names: &[String],
         cx: Cx,
         limits: ExecutionLimits,
+        stats: Arc<ExecutionStats>,
     ) -> Result<Content> {
         let ExecutionLimits { timeout, qjs_memory, wasm_memory, output_cap } = limits;
         ensure!(code.len() <= self.limits.source_bytes, "code exceeds input bound");
         let code = json!({"source":code,"names":names,"bridge_bytes":self.limits.bridge_bytes,
             "diagnostic_bytes":self.limits.diagnostic_bytes,"qjs_stack":self.limits.qjs_stack,"max_blocks":self.limits.max_blocks,
-            "max_images":self.limits.max_images})
+            "max_images":self.limits.max_images,"max_jobs":self.limits.max_jobs})
         .to_string();
         ensure!(code.len() <= i32::MAX as usize, "guest payload exceeds ABI bound");
         let deadline =
@@ -220,6 +264,11 @@ impl Vm {
                 deadline,
                 config: self.limits.clone(),
                 fatal: None,
+                pending: FuturesUnordered::new(),
+                ready: VecDeque::new(),
+                argument_bytes: 0,
+                ready_bytes: 0,
+                stats,
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -229,106 +278,7 @@ impl Vm {
         linker.func_wrap("env", "__rquickjs_host_now_us", || -> f64 {
             harness_core::now_millis() as f64 * 1000.0
         })?;
-        linker.func_wrap_async(
-            "harness",
-            "tool_call",
-            |mut caller: Caller<'_, HostState>,
-             (name_ptr, name_len, input_ptr, input_len, out_ptr, out_cap): (
-                i32,
-                i32,
-                i32,
-                i32,
-                i32,
-                i32,
-            )| {
-                Box::new(async move {
-                    let response: Result<i32> = async {
-                        let name = read(&mut caller, name_ptr, name_len, 128)?;
-                        let input_bound = caller.data().config.source_bytes;
-                        let input: Value = serde_json::from_str(&read(
-                            &mut caller,
-                            input_ptr,
-                            input_len,
-                            input_bound,
-                        )?)?;
-                        ensure!(name != "code", "recursive code entry forbidden");
-                        ensure!(
-                            caller.data().allowed.iter().any(|allowed| allowed == &name),
-                            "undeclared native capability: {name}"
-                        );
-                        ensure!(
-                            out_ptr >= 0
-                                && out_cap > 0
-                                && out_cap as usize <= caller.data().config.bridge_bytes,
-                            "invalid output buffer"
-                        );
-                        let state = caller.data_mut();
-                        ensure!(
-                            state.calls < state.config.max_calls,
-                            "native call count exceeds bound"
-                        );
-                        state.calls += 1;
-                        let cx = state.cx.clone();
-                        let deadline = state.deadline;
-                        // No guest memory borrow or JS value is retained over the native await.
-                        let result = tokio::time::timeout_at(
-                            tokio::time::Instant::from_std(deadline),
-                            cx.invoke_tool(&name, input),
-                        )
-                        .await
-                        .map_err(|_| anyhow!("host tool deadline"))?;
-                        let encoded = match result {
-                            Ok(output) => {
-                                let mut counter =
-                                    ByteCounter { remaining: out_cap as usize, written: 0 };
-                                if serde_json::to_writer(&mut counter, &output).is_err() {
-                                    return Ok(-1i32);
-                                }
-                                let response =
-                                    json!({"ok":true,"value":programmatic_value(&output)?});
-                                let mut encoded =
-                                    BoundedBuffer { bytes: Vec::new(), cap: out_cap as usize };
-                                if serde_json::to_writer(&mut encoded, &response).is_err() {
-                                    return Ok(-1i32);
-                                }
-                                String::from_utf8(encoded.bytes)?
-                            }
-                            Err(
-                                error @ (Error::Cancelled | Error::ShutDown | Error::Journal(_)),
-                            ) => {
-                                caller.data_mut().fatal = Some(error);
-                                bail!("fatal native call");
-                            }
-                            Err(error) => match error_envelope(
-                                &error,
-                                (out_cap as usize).min(caller.data().config.diagnostic_bytes),
-                            ) {
-                                Ok(encoded) => encoded,
-                                Err(_) => return Ok(-1i32),
-                            },
-                        };
-                        if encoded.len() > out_cap as usize {
-                            return Ok(-1i32);
-                        }
-                        memory(&mut caller)?.write(
-                            &mut caller,
-                            out_ptr as usize,
-                            encoded.as_bytes(),
-                        )?;
-                        Ok(encoded.len() as i32)
-                    }
-                    .await;
-                    response.map_err(|error| {
-                        let cap = caller.data().config.diagnostic_bytes;
-                        let diagnostic = bounded_message(format_args!("{error:#}"), cap)
-                            .unwrap_or_else(|_| {
-                                "host bridge error exceeds diagnostic bound".into()
-                            });
-                        wasmtime::Error::msg(diagnostic)
-                    })
-                })
-            },
-        )?;
+        bridge::install(&mut linker)?;
         let instance = linker.instantiate_async(&mut store, &self.module).await?;
         let mem = instance.get_memory(&mut store, "memory").ok_or_else(|| anyhow!("no memory"))?;
         let allocate = instance.get_typed_func::<i32, i32>(&mut store, "allocate")?;
@@ -497,6 +447,7 @@ fn bounded_message(args: std::fmt::Arguments<'_>, cap: usize) -> Result<String> 
         .map_err(|_| anyhow!("native error exceeds bridge bound"))?;
     Ok(String::from_utf8(message.bytes)?)
 }
+#[cfg(test)]
 fn error_envelope(error: &Error, cap: usize) -> Result<String> {
     let message = bounded_message(format_args!("{error}"), cap)?;
     #[derive(serde::Serialize)]
@@ -532,7 +483,7 @@ fn validated_image(value: &Value, limits: &Limits) -> Result<Image> {
     Ok(Image { media_type: media_type.into(), data: data.into() })
 }
 
-/// One synchronous JavaScript tool backed by a fresh WASM instance per call.
+/// One async JavaScript tool backed by a fresh WASM instance per call.
 pub struct CodeTool {
     vm: Arc<Vm>,
     description: String,
@@ -541,11 +492,15 @@ pub struct CodeTool {
 impl CodeTool {
     pub fn new(vm: Arc<Vm>, tools: &[Arc<dyn Tool>]) -> Result<Self> {
         let names = tools.iter().map(|t| t.name().to_string()).collect::<Vec<_>>();
+        ensure!(
+            names.iter().all(|name| !name.is_empty() && name.len() <= 128),
+            "invalid native tool name for bridge"
+        );
         ensure!(!names.iter().any(|n| n == "code"), "code cannot be its own native capability");
         let unique = names.iter().collect::<std::collections::HashSet<_>>();
         ensure!(unique.len() == names.len(), "duplicate native tool names");
         let description = format!(
-            "Execute synchronous JavaScript. Use text(value), return value, image(taggedBase64Image). Host calls run serially through normal middleware. No Node, filesystem, process, network, timers, or persistent state. Completed host effects survive script errors.\n{}",
+            "Execute JavaScript with top-level await. Native tools return Promises; use await, chaining, Promise.all or Promise.allSettled. Use text(value), return value, image(taggedBase64Image). Independent host calls overlap through normal middleware. Top-level settlement cancels unawaited calls and reports discarded work. No Node, filesystem, process, network, timers, or persistent state. Completed host effects survive script errors.\n{}",
             declarations(tools)
         );
         Ok(Self { vm, description, names })
@@ -595,28 +550,84 @@ impl Tool for CodeTool {
         let qjs = number("qjs_memory", self.vm.limits.qjs_memory, self.vm.limits.qjs_memory)?;
         let wasm = number("wasm_memory", self.vm.limits.wasm_memory, self.vm.limits.wasm_memory)?;
         let cap = number("output_cap", self.vm.limits.output_bytes, self.vm.limits.output_bytes)?;
-        tokio::time::timeout(
-            timeout,
-            self.vm.execute(
-                source,
-                &self.names,
-                cx,
+        let owner = cx.owned_agents(self.vm.limits.max_calls as usize);
+        let _cancel = CancelOwned(owner.clone());
+        let cx = cx.with_invocation_extension(owner.clone());
+        let cancel = cx.cancel_token();
+        let cause = cx.clone();
+        let stats = Arc::new(ExecutionStats::default());
+        let mut result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(match cause.cancel_cause() {
+                Some(harness_core::CancelCause::ShutDown) => Error::ShutDown,
+                _ => Error::Cancelled,
+            }),
+            result = tokio::time::timeout(timeout, self.vm.execute(
+                source, &self.names, cx,
                 ExecutionLimits { timeout, qjs_memory: qjs, wasm_memory: wasm, output_cap: cap },
-            ),
-        )
-        .await
-        .map_err(|_| Error::Tool("script deadline".into()))?
-        .map_err(|e| match e.downcast::<Error>() {
-            Ok(error) => error,
-            Err(other) => Error::Tool(
-                bounded_message(format_args!("{other:#}"), self.vm.limits.diagnostic_bytes)
-                    .unwrap_or_else(|_| "script diagnostic exceeds bound".into()),
-            ),
-        })
+                stats.clone(),
+            )) => match result {
+                Err(_) => Err(Error::Tool("script deadline".into())),
+                Ok(result) => result.map_err(|error| match error.downcast::<Error>() {
+                    Ok(error) => error,
+                    Err(error) => Error::Tool(bounded_message(format_args!("{error:#}"), self.vm.limits.diagnostic_bytes)
+                        .unwrap_or_else(|_| "script diagnostic exceeds bound".into())),
+                }),
+            }
+        };
+        for outcome in owner.cancel_and_wait().await {
+            if let Err(error @ (Error::Journal(_) | Error::ShutDown)) = outcome
+                && !matches!(&result, Err(Error::Cancelled | Error::ShutDown | Error::Journal(_)))
+            {
+                result = Err(error);
+            }
+        }
+        let cancelled = stats.cancelled.load(Ordering::SeqCst);
+        let discarded = stats.discarded.load(Ordering::SeqCst);
+        if cancelled != 0 || discarded != 0 {
+            let notice = format!(
+                "Code mode: cancelled {cancelled} unawaited native calls; discarded {discarded} unawaited native results."
+            );
+            match &mut result {
+                Ok(content) => {
+                    let block: Box<dyn Block> = Box::new(Text { text: notice });
+                    let mut counter = ByteCounter { remaining: cap, written: 0 };
+                    serde_json::to_writer(&mut counter, &content)
+                        .map_err(|_| Error::Tool("output exceeds bound".into()))?;
+                    let extra =
+                        serde_json::to_vec(&block).map_err(|e| Error::Tool(e.to_string()))?;
+                    if content.len() >= self.vm.limits.max_blocks
+                        || extra.len() + usize::from(!content.is_empty()) > counter.remaining
+                    {
+                        return Err(Error::Tool(
+                            "output including cancellation notice exceeds bound".into(),
+                        ));
+                    }
+                    content.push(block);
+                }
+                Err(Error::Tool(message)) => {
+                    *message = bounded_message(
+                        format_args!("{message}; {notice}"),
+                        self.vm.limits.diagnostic_bytes,
+                    )
+                    .unwrap_or_else(|_| {
+                        "script diagnostic including cancellation notice exceeds bound".into()
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        result
     }
 }
 
 struct CodeExecution;
+struct CancelOwned(OwnedAgents);
+impl Drop for CancelOwned {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 /// Preserve the native registry while advertising only the code tool to the provider.
 pub struct OnlyCode;
@@ -674,7 +685,8 @@ pub fn schema_type(schema: &Value) -> String {
                         .as_array()
                         .is_some_and(|names| names.iter().any(|n| n == name));
                     format!(
-                        "{}{}: {}",
+                        "{}{}{}: {}",
+                        property["description"].as_str().map(doc_comment).unwrap_or_default(),
                         serde_json::to_string(name).unwrap_or_default(),
                         if required { "" } else { "?" },
                         schema_type(property)
@@ -694,19 +706,54 @@ pub fn declarations(tools: &[Arc<dyn Tool>]) -> String {
             "unknown /* singleton value or ordered mixed array; no output schema */".into(),
         );
         result.push_str(&format!(
-            "  {}(args: {}): {};\n",
+            "  {}\n  {}(args: {}): Promise<{}>;\n",
+            doc_comment(tool.description()),
             serde_json::to_string(tool.name()).unwrap(),
             schema_type(&tool.schema()),
             output
         ));
     }
-    result.push_str("};\ndeclare function callTool(name: string, args: unknown): unknown;\ndeclare function text(value: unknown): void;\ndeclare function image(result: NativeImage): void;\n");
+    result.push_str("};\ndeclare function callTool(name: string, args: unknown): Promise<unknown>;\ndeclare function text(value: unknown): void;\ndeclare function image(result: NativeImage): void;\n");
     result
+}
+fn doc_comment(description: &str) -> String {
+    format!(
+        "/** {} */ ",
+        description.split_whitespace().collect::<Vec<_>>().join(" ").replace("*/", "* /")
+    )
 }
 
 #[cfg(test)]
 mod output_budget_tests {
     use super::*;
+    #[test]
+    fn declarations_retain_tool_and_nested_property_documentation() {
+        struct Documented;
+        #[async_trait]
+        impl Tool for Documented {
+            fn name(&self) -> &str {
+                "documented"
+            }
+            fn description(&self) -> &str {
+                "Look up a local fixture. */ Safe comment"
+            }
+            fn schema(&self) -> Value {
+                json!({"type":"object","required":["query"],"properties":{"query":{"type":"object","description":"Query options","properties":{"label":{"type":"string","description":"The fixture label"}}}}})
+            }
+            fn output_schema(&self) -> Option<Value> {
+                Some(json!({"type":"array","items":{"type":"integer"}}))
+            }
+            async fn call(&self, _: Value, _: Cx) -> harness_core::Result<Content> {
+                unreachable!()
+            }
+        }
+        let actual = declarations(&[Arc::new(Documented)]);
+        assert!(actual.contains("Look up a local fixture. * / Safe comment"));
+        assert!(actual.contains("/** Query options */"));
+        assert!(actual.contains("/** The fixture label */"));
+        assert!(actual.contains("Promise<Array<number>>"));
+    }
+
     #[test]
     fn empty_content_still_counts_array_delimiters() {
         assert!(OutputBudget::new(1, &Limits::default()).finish().is_err());

@@ -791,6 +791,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "futures",
  "harness-core",
  "harness-middleware",
  "harness-policies",

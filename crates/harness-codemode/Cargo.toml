@@ -8,6 +8,7 @@ rust-version = "1.91"
 anyhow.workspace = true
 base64 = "=0.22.1"
 async-trait.workspace = true
+futures.workspace = true
 harness-core.workspace = true
 serde_json.workspace = true
 serde.workspace = true

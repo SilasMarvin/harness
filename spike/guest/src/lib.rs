@@ -1,17 +1,20 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use rquickjs::Context;
+use rquickjs::Ctx;
 use rquickjs::Function;
+use rquickjs::Object;
+use rquickjs::Persistent;
+use rquickjs::Promise;
 use rquickjs::Runtime;
+use rquickjs::Value;
+use rquickjs::promise::PromiseState;
 
 #[link(wasm_import_module = "harness")]
 unsafe extern "C" {
-    fn tool_call(
-        name: *const u8,
-        name_len: usize,
-        input: *const u8,
-        input_len: usize,
-        output: *mut u8,
-        capacity: usize,
-    ) -> i32;
+    fn tool_start(name: *const u8, name_len: usize, input: *const u8, input_len: usize) -> i32;
+    fn tool_next(output: *mut u8, capacity: usize) -> i32;
 }
 
 #[unsafe(no_mangle)]
@@ -26,6 +29,37 @@ pub unsafe extern "C" fn release(ptr: *mut u8, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
 }
 
+type SavedValue = Persistent<Value<'static>>;
+type Rejections = Rc<RefCell<Vec<(SavedValue, SavedValue)>>>;
+
+fn describe<'js>(cx: &Ctx<'js>, api: &Object<'js>, error: rquickjs::Error) -> String {
+    let exception = cx.catch();
+    api.get::<_, Function>("describe")
+        .and_then(|describe| describe.call::<_, String>((exception,)))
+        .unwrap_or_else(|_| error.to_string())
+}
+
+fn check_rejections<'js>(
+    cx: &Ctx<'js>,
+    api: &Object<'js>,
+    rejected: &Rejections,
+    overflow: &Rc<RefCell<bool>>,
+) -> Result<(), String> {
+    if *overflow.borrow() {
+        return Err("Unhandled Promise rejection count exceeds bound".into());
+    }
+    let rejection = rejected.borrow().first().map(|(_, reason)| reason.clone());
+    if let Some(reason) = rejection {
+        let reason = reason.restore(cx).map_err(|e| e.to_string())?;
+        let message = api
+            .get::<_, Function>("describe")
+            .and_then(|describe| describe.call::<_, String>((reason,)))
+            .map_err(|e| e.to_string())?;
+        return Err(format!("Unhandled Promise rejection: {message}"));
+    }
+    Ok(())
+}
+
 fn evaluate(
     payload: &serde_json::Value,
     memory: usize,
@@ -35,62 +69,160 @@ fn evaluate(
     rt.set_max_stack_size(payload["qjs_stack"].as_u64().ok_or("missing stack limit")? as usize);
     rt.set_memory_limit(memory);
     let context = Context::full(&rt).map_err(|e| e.to_string())?;
-    context.with(|cx| {
-        let bridge_bytes = payload["bridge_bytes"].as_u64().ok_or("missing bridge limit")? as usize;
-        let call = Function::new(cx.clone(), move |name: String, input: String| -> String {
-            let mut output = vec![0u8; bridge_bytes];
-            let len = unsafe { tool_call(name.as_ptr(), name.len(), input.as_ptr(), input.len(),
-                output.as_mut_ptr(), output.len()) };
-            if len < 0 { return r#"{"ok":false,"error":"host response exceeds bound"}"#.into(); }
-            String::from_utf8_lossy(&output[..len as usize]).into_owned()
-        }).map_err(|e| e.to_string())?;
-        cx.globals().set("__call", call).map_err(|e| e.to_string())?;
-        let source = payload["source"].as_str().ok_or("missing source")?;
-        let names = &payload["names"];
-        let max_blocks = payload["max_blocks"].as_u64().ok_or("missing block limit")?;
-        let max_images = payload["max_images"].as_u64().ok_or("missing image limit")?;
-        let program = format!(r#"
-            const __native = __call;
-            delete globalThis.__call;
-            const callTool = (name,args) => {{
-                const r=JSON.parse(__native(name,JSON.stringify(args)));
-                if(!r.ok) throw Error(r.error);
-                return r.value;
-            }};
-            const tools=Object.create(null);
-            for(const name of {names}) tools[name]=(args)=>callTool(name,args);
-            Object.freeze(tools);
-            const __items=[];
-            let __images=0;
-            let __size=0;
-            const text=(v)=>{{
-                const s=typeof v==='string'?v:JSON.stringify(v);
-                if(s===undefined) throw Error('undefined output');
-                __size+=s.length;
-                if(__size>{output_cap} || __items.length>={max_blocks}) throw Error('guest output exceeds bound');
-                __items.push({{type:'text',text:s}});
-            }};
-            const image=(r)=>{{
-                if(!r || Object.keys(r).length!==3 || !['type','media_type','data'].every(k=>Object.prototype.hasOwnProperty.call(r,k)) || r.type!=='image' || typeof r.media_type!=='string' || typeof r.data!=='string') throw Error('image requires tagged base64 object');
-                if(__images>={max_images}) throw Error('image count exceeds bound');
-                __images++;
-                __items.push({{type:'image',media_type:r.media_type,data:r.data}});
-            }};
-            const __value=(function(){{ {source}
- }})();
-            if(__value && typeof __value.then==='function') throw Error('Promise results are unsupported by this synchronous spike');
-            if(__value!==undefined) {{ if(typeof __value==='string') text(__value); else __items.push({{type:'json',value:__value}}); }}
-            JSON.stringify({{items:__items}})
-        "#);
-        match cx.eval::<String, _>(program) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                let exception = cx.catch();
-                let text = exception.as_object().and_then(|o| o.get::<_, String>("message").ok());
-                Err(text.unwrap_or_else(|| error.to_string()))
-            }
+    let rejected: Rejections = Rc::new(RefCell::new(Vec::new()));
+    let rejection_overflow = Rc::new(RefCell::new(false));
+    let tracked = rejected.clone();
+    let overflow = rejection_overflow.clone();
+    rt.set_host_promise_rejection_tracker(Some(Box::new(move |cx, promise, reason, handled| {
+        let promise = Persistent::save(&cx, promise);
+        let mut entries = tracked.borrow_mut();
+        if handled {
+            entries.retain(|(entry, _)| entry != &promise);
+        } else if entries.len() >= 128 {
+            *overflow.borrow_mut() = true;
+        } else {
+            entries.push((promise, Persistent::save(&cx, reason)));
         }
-    })
+    })));
+    let outcome = drive(&rt, &context, payload, output_cap, &rejected, &rejection_overflow);
+    rt.set_host_promise_rejection_tracker(None);
+    rejected.borrow_mut().clear();
+    outcome
+}
+
+fn drive(
+    rt: &Runtime,
+    context: &Context,
+    payload: &serde_json::Value,
+    output_cap: usize,
+    rejected: &Rejections,
+    rejection_overflow: &Rc<RefCell<bool>>,
+) -> Result<String, String> {
+    let bridge_bytes = payload["bridge_bytes"].as_u64().ok_or("missing bridge limit")? as usize;
+    let max_jobs = payload["max_jobs"].as_u64().ok_or("missing job limit")? as usize;
+    let source = payload["source"].as_str().ok_or("missing source")?;
+    let (api, main) = context.with(|cx| {
+        let start = Function::new(cx.clone(), |name: String, input: String| -> i32 {
+            unsafe { tool_start(name.as_ptr(), name.len(), input.as_ptr(), input.len()) }
+        })
+        .map_err(|e| e.to_string())?;
+        let factory =
+            cx.eval::<Function, _>(include_str!("prelude.js")).map_err(|e| e.to_string())?;
+        let api: Object = factory
+            .call((
+                start,
+                payload["names"].to_string(),
+                output_cap,
+                payload["max_blocks"].as_u64().ok_or("missing block limit")? as usize,
+                payload["max_images"].as_u64().ok_or("missing image limit")? as usize,
+            ))
+            .map_err(|e| e.to_string())?;
+        // A separate eval gives user code no lexical access to the helper closure.
+        let function = cx
+            .eval::<Function, _>(format!(
+                "(async function(tools,callTool,text,image){{\"use strict\";{source}\n}})"
+            ))
+            .map_err(|e| describe(&cx, &api, e))?;
+        let main: Promise = api
+            .get::<_, Function>("run")
+            .and_then(|run| run.call((function,)))
+            .map_err(|e| describe(&cx, &api, e))?;
+        Ok::<_, String>((Persistent::save(&cx, api), Persistent::save(&cx, main)))
+    })?;
+    let mut jobs = 0;
+    loop {
+        if *rejection_overflow.borrow() {
+            return Err("Unhandled Promise rejection count exceeds bound".into());
+        }
+        let jobs_pending = rt.is_job_pending();
+        let completed = context.with(|cx| {
+            let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
+            let main = main.clone().restore(&cx).map_err(|e| e.to_string())?;
+            match main.state() {
+                PromiseState::Pending => Ok(None),
+                PromiseState::Rejected => {
+                    let error = main.result::<Value>().unwrap().unwrap_err();
+                    Err(describe(&cx, &api, error))
+                }
+                PromiseState::Resolved => {
+                    check_rejections(&cx, &api, rejected, rejection_overflow)?;
+                    let value =
+                        main.result::<Value>().unwrap().map_err(|e| describe(&cx, &api, e))?;
+                    if jobs_pending {
+                        api.get::<_, Function>("discarded_jobs")
+                            .and_then(|notice| notice.call::<_, ()>(()))
+                            .map_err(|e| describe(&cx, &api, e))?;
+                    }
+                    api.get::<_, Function>("finish")
+                        .and_then(|finish| finish.call::<_, String>((value,)))
+                        .map(Some)
+                        .map_err(|e| describe(&cx, &api, e))
+                }
+            }
+        })?;
+        if let Some(result) = completed {
+            // Getters and toJSON can reject Promises while output is serialized.
+            context.with(|cx| {
+                let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
+                check_rejections(&cx, &api, rejected, rejection_overflow)
+            })?;
+            // Serializing user values may itself queue jobs. Report them without running
+            // more user code or reserializing getters in QuickJS.
+            if !jobs_pending && rt.is_job_pending() {
+                let mut envelope: serde_json::Value =
+                    serde_json::from_str(&result).map_err(|e| e.to_string())?;
+                let items = envelope["items"].as_array_mut().ok_or("missing output items")?;
+                let max_blocks =
+                    payload["max_blocks"].as_u64().ok_or("missing block limit")? as usize;
+                if items.len() >= max_blocks {
+                    return Err("Output including discarded-job notice exceeds block bound".into());
+                }
+                items.push(serde_json::json!({"type":"text","text":"Code mode: discarded queued Promise continuations after top-level settlement."}));
+                if serde_json::to_vec(&items).map_err(|e| e.to_string())?.len() > output_cap {
+                    return Err("Output including discarded-job notice exceeds byte bound".into());
+                }
+                return serde_json::to_string(&envelope).map_err(|e| e.to_string());
+            }
+            return Ok(result);
+        }
+        if rt.is_job_pending() {
+            jobs += 1;
+            if jobs > max_jobs {
+                return Err("Promise job count exceeds bound".into());
+            }
+            if let Err(error) = rt.execute_pending_job() {
+                return Err(error.0.with(|cx| {
+                    let api = api.clone().restore(&cx).unwrap();
+                    describe(&cx, &api, rquickjs::Error::Exception)
+                }));
+            }
+            continue;
+        }
+        let pending = context.with(|cx| {
+            let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
+            api.get::<_, Function>("pending")
+                .and_then(|count| count.call::<_, usize>(()))
+                .map_err(|e| describe(&cx, &api, e))
+        })?;
+        if pending == 0 {
+            return Err(
+                "Script waits on a Promise that cannot settle; no native call is pending".into()
+            );
+        }
+        let mut response = vec![0u8; bridge_bytes];
+        let len = unsafe { tool_next(response.as_mut_ptr(), response.len()) };
+        if len < 0 || len as usize > response.len() {
+            return Err("Invalid host completion length".into());
+        }
+        let wire =
+            String::from_utf8(response[..len as usize].to_vec()).map_err(|e| e.to_string())?;
+        context.with(|cx| {
+            let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
+            api.get::<_, Function>("settle")
+                .and_then(|settle| settle.call::<_, ()>((wire,)))
+                .map_err(|e| describe(&cx, &api, e))
+        })?;
+    }
 }
 
 /// # Safety

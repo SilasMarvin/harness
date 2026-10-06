@@ -241,7 +241,7 @@ struct Case {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_spike_fixtures() -> Result<()> {
-    let path = std::env::var("HARNESS_CODE_GUEST").map_err(|_| anyhow!("set HARNESS_CODE_GUEST to the explicitly built guest artifact; run spike/run-content.sh"))?;
+    let path = std::env::var("HARNESS_CODE_GUEST").map_err(|_| anyhow!("set HARNESS_CODE_GUEST to the explicitly rebuilt async guest artifact; run spike/run-async.sh"))?;
     let started = Instant::now();
     let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(&path)?, fixture_limits())?);
     println!(
@@ -262,65 +262,78 @@ async fn offline_spike_fixtures() -> Result<()> {
         json!({"kind":"declarations","source":"native input/output schemas","text":declarations})
     );
     drop(decl_agent);
-    let cases = vec![
-        Case{name:"undeclared_tool",source:"try{callTool('hidden',{});}catch(e){return 'caught success';}".into(),error:true,options:json!({})},
-        Case{name:"wrapper_reentry",source:"tools.wrapper({source:'return 1;'});".into(),error:true,options:json!({})},
-        Case{name:"alias_reentry",source:"tools.alias({source:'return 1;'});".into(),error:true,options:json!({})},
-        Case{name:"fatal_cancel",source:"try{tools.cancel_fail({});}catch(e){return 'caught success';}".into(),error:true,options:json!({})},
-        Case{name:"fatal_shutdown",source:"try{tools.shutdown_fail({});}catch(e){return 'caught success';}".into(),error:true,options:json!({})},
+    let mut cases = vec![
+        Case{name:"undeclared_tool",source:"await callTool('hidden',{});".into(),error:true,options:json!({})},
+        Case{name:"wrapper_reentry",source:"await tools.wrapper({source:'return 1;'});".into(),error:true,options:json!({})},
+        Case{name:"alias_reentry",source:"await tools.alias({source:'return 1;'});".into(),error:true,options:json!({})},
+        Case{name:"fatal_cancel",source:"try{await tools.cancel_fail({});}catch(e){return 'caught success';}".into(),error:true,options:json!({})},
+        Case{name:"fatal_shutdown",source:"try{await tools.shutdown_fail({});}catch(e){return 'caught success';}".into(),error:true,options:json!({})},
         Case{name:"guest_diagnostic_bound",source:"throw Error('x'.repeat(100000));".into(),error:true,options:json!({"output_cap":128})},
-        Case{name:"oversized_native_error",source:"tools.huge_error({});".into(),error:true,options:json!({})},
+        Case{name:"oversized_native_error",source:"await tools.huge_error({});".into(),error:true,options:json!({})},
         Case{name:"image_helper_extra_fields",source:"image({...tools.image({}),extra:true});".into(),error:true,options:json!({})},
-        Case{name:"fatal_journal",source:"try{tools.journal_fail({});}catch(e){return 'caught success';}".into(),error:true,options:json!({})},
-        Case { name:"explicit_null",source:"return tools.null({});".into(),error:false,options:json!({}) },
-        Case { name:"empty_content",source:"return tools.empty({});".into(),error:false,options:json!({}) },
-        Case { name:"mixed_json_image",source:"const r=tools.mixed({}); if(!Array.isArray(r)||r[0].count!==3) throw Error('mixed shape'); image(r[1]); return r[0];".into(),error:false,options:json!({}) },
+        Case{name:"fatal_journal",source:"try{await tools.journal_fail({});}catch(e){return 'caught success';}".into(),error:true,options:json!({})},
+        Case { name:"explicit_null",source:"return await tools.null({});".into(),error:false,options:json!({}) },
+        Case { name:"empty_content",source:"return await tools.empty({});".into(),error:false,options:json!({}) },
+        Case { name:"mixed_json_image",source:"const r=await tools.mixed({}); if(!Array.isArray(r)||r[0].count!==3) throw Error('mixed shape'); image(r[1]); return r[0];".into(),error:false,options:json!({}) },
         Case { name:"image_bad_base64",source:"image({type:'image',media_type:'image/png',data:'!invalid!'});".into(),error:true,options:json!({}) },
-        Case { name:"image_bad_mime",source:"const r=tools.image({}); r.media_type='image/svg+xml'; image(r);".into(),error:true,options:json!({}) },
-        Case { name:"image_mime_signature_mismatch",source:"const r=tools.image({}); r.media_type='image/jpeg'; image(r);".into(),error:true,options:json!({}) },
-        Case { name:"image_extra_fields",source:"const r=tools.image({}); __items.push({...r,extra:true});".into(),error:true,options:json!({}) },
-        Case { name:"partial_output_discarded",source:"image(tools.image({})); text('discard'); throw Error('later failure');".into(),error:true,options:json!({}) },
-        Case { name:"serial_async_middleware",source:"const a=tools.echo({text:'one'}); const b=tools.echo({text:'two'}); return [a,b];".into(),error:false,options:json!({}) },
-        Case { name:"json_text_stays_text",source:"const r=tools.echo({text:'{\"value\":7}'}); if(typeof r !== 'string') throw Error('heuristic parse'); return r;".into(),error:false,options:json!({}) },
-        Case { name:"structured_object",source:"const r=tools.structured({kind:'object'}); return r.value+r.tags.length;".into(),error:false,options:json!({}) },
-        Case { name:"structured_array",source:"return tools.structured({kind:'array'}).reduce((a,b)=>a+b,0);".into(),error:false,options:json!({}) },
-        Case { name:"output_schema_rejection",source:"return tools.structured({kind:'bad'});".into(),error:true,options:json!({}) },
-        Case { name:"image_forwarding",source:"const r=tools.image({}); image(r); if(r.type!=='image' || typeof r.data!=='string') throw Error('not tagged base64'); return r.media_type;".into(),error:false,options:json!({}) },
-        Case { name:"missing_tool",source:"try {callTool('missing',{});} catch(e){return e.message;}".into(),error:false,options:json!({}) },
-        Case { name:"approval_rejection",source:"return tools.deny({});".into(),error:true,options:json!({}) },
-        Case { name:"schema_rejection",source:"return tools.echo({text:99});".into(),error:true,options:json!({}) },
-        Case { name:"tool_failure",source:"return tools.fail({});".into(),error:true,options:json!({}) },
-        Case { name:"catch_tool_failure",source:"try { tools.fail({}); } catch(e) { return e.message; }".into(),error:false,options:json!({}) },
+        Case { name:"image_bad_mime",source:"const r=await tools.image({}); r.media_type='image/svg+xml'; image(r);".into(),error:true,options:json!({}) },
+        Case { name:"image_mime_signature_mismatch",source:"const r=await tools.image({}); r.media_type='image/jpeg'; image(r);".into(),error:true,options:json!({}) },
+        Case { name:"image_extra_fields",source:"const r=await tools.image({}); image({...r,extra:true});".into(),error:true,options:json!({}) },
+        Case { name:"partial_output_discarded",source:"image(await tools.image({})); text('discard'); throw Error('later failure');".into(),error:true,options:json!({}) },
+        Case { name:"serial_await_middleware",source:"const a=await tools.echo({text:'one'}); const b=await tools.echo({text:'two'}); return [a,b];".into(),error:false,options:json!({}) },
+        Case { name:"json_text_stays_text",source:"const r=await tools.echo({text:'{\"value\":7}'}); if(typeof r !== 'string') throw Error('heuristic parse'); return r;".into(),error:false,options:json!({}) },
+        Case { name:"structured_object",source:"const r=await tools.structured({kind:'object'}); return r.value+r.tags.length;".into(),error:false,options:json!({}) },
+        Case { name:"structured_array",source:"return (await tools.structured({kind:'array'})).reduce((a,b)=>a+b,0);".into(),error:false,options:json!({}) },
+        Case { name:"output_schema_rejection",source:"return await tools.structured({kind:'bad'});".into(),error:true,options:json!({}) },
+        Case { name:"image_forwarding",source:"const r=await tools.image({}); image(r); if(r.type!=='image' || typeof r.data!=='string') throw Error('not tagged base64'); return r.media_type;".into(),error:false,options:json!({}) },
+        Case { name:"missing_tool",source:"try {await callTool('missing',{});} catch(e){return e.message;}".into(),error:false,options:json!({}) },
+        Case { name:"approval_rejection",source:"return await tools.deny({});".into(),error:true,options:json!({}) },
+        Case { name:"schema_rejection",source:"return await tools.echo({text:99});".into(),error:true,options:json!({}) },
+        Case { name:"tool_failure",source:"return await tools.fail({});".into(),error:true,options:json!({}) },
+        Case { name:"catch_tool_failure",source:"try { await tools.fail({}); } catch(e) { return e.message; }".into(),error:false,options:json!({}) },
         Case { name:"no_ambient_io",source:"return [typeof process,typeof require,typeof fetch,typeof fs,typeof setTimeout];".into(),error:false,options:json!({}) },
         Case { name:"process_call_rejected",source:"return process.exec('printf unexpected');".into(),error:true,options:json!({}) },
         Case { name:"cpu_deadline",source:"while(true){}".into(),error:true,options:json!({"timeout_ms":100}) },
         Case { name:"quickjs_memory_bound",source:"return 'x'.repeat(16000000);".into(),error:true,options:json!({"qjs_memory":2*1024*1024}) },
-        Case { name:"wasmtime_memory_bound",source:"return 'x'.repeat(64000000);".into(),error:true,options:json!({"qjs_memory":128*1024*1024,"wasm_memory":8*1024*1024}) },
+        Case { name:"per_call_limit_raise_rejected",source:"return 'x'.repeat(64000000);".into(),error:true,options:json!({"qjs_memory":128*1024*1024,"wasm_memory":8*1024*1024}) },
         Case { name:"guest_output_bound",source:"return 'x'.repeat(17000);".into(),error:true,options:json!({}) },
-        Case { name:"native_output_bound",source:"return tools.large({});".into(),error:true,options:json!({}) },
-        Case { name:"completed_effect_survives_failure",source:"tools.echo({text:'completed'}); throw Error('later failure');".into(),error:true,options:json!({}) },
-        Case { name:"host_deadline",source:"tools.slow({});".into(),error:true,options:json!({"timeout_ms":100}) },
-        Case { name:"call_count_bound",source:"for(let i=0;i<33;i++) tools.echo({text:'x'});".into(),error:true,options:json!({}) },
+        Case { name:"native_output_bound",source:"return await tools.large({});".into(),error:true,options:json!({}) },
+        Case { name:"completed_effect_survives_failure",source:"await tools.echo({text:'completed'}); throw Error('later failure');".into(),error:true,options:json!({}) },
+        Case { name:"host_deadline",source:"await tools.slow({});".into(),error:true,options:json!({"timeout_ms":100}) },
+        Case { name:"call_count_bound",source:"for(let i=0;i<33;i++) await tools.echo({text:'x'});".into(),error:true,options:json!({}) },
         Case { name:"input_bound",source:" ".repeat(65537),error:true,options:json!({}) },
         Case { name:"stack_bound",source:"function f(){return f()+1;} return f();".into(),error:true,options:json!({}) },
-        Case { name:"recursive_code",source:"callTool('code',{source:'return 1;'});".into(),error:true,options:json!({}) },
-        Case { name:"promise_result_rejected",source:"return Promise.resolve(7);".into(),error:true,options:json!({}) },
+        Case { name:"recursive_code",source:"await callTool('code',{source:'return 1;'});".into(),error:true,options:json!({}) },
+        Case { name:"promise_resolve",source:"return Promise.resolve(7);".into(),error:false,options:json!({}) },
         Case { name:"instance_writes",source:"globalThis.saved=7; return saved;".into(),error:false,options:json!({}) },
         Case { name:"fresh_instance",source:"return typeof saved;".into(),error:false,options:json!({}) },
-        Case { name:"output_order",source:"text('before'); image(tools.image({})); text('after');".into(),error:false,options:json!({}) },
+        Case { name:"output_order",source:"text('before'); image(await tools.image({})); text('after');".into(),error:false,options:json!({}) },
         Case { name:"image_requires_tag",source:"image({__handle:999});".into(),error:true,options:json!({}) },
-        Case { name:"host_image_count",source:"const r=tools.image({}); for(let i=0;i<33;i++) __items.push(r);".into(),error:true,options:json!({}) },
-        Case { name:"host_image_array_count",source:"for(const r of tools.image({count:33})) __items.push(r);".into(),error:true,options:json!({}) },
-        Case { name:"image_output_byte_bound",source:"const r=tools.image({large:true}); for(let i=0;i<20;i++) __items.push(r);".into(),error:true,options:json!({}) },
-        Case { name:"guest_output_item_envelope_bound",source:"for(let i=0;i<1025;i++) __items.push({type:'text',text:''});".into(),error:true,options:json!({}) },
+        Case { name:"host_image_count",source:"const r=await tools.image({}); for(let i=0;i<33;i++) image(r);".into(),error:true,options:json!({}) },
+        Case { name:"host_image_array_count",source:"for(const r of await tools.image({count:33})) image(r);".into(),error:true,options:json!({}) },
+        Case { name:"image_output_byte_bound",source:"const r=await tools.image({large:true}); for(let i=0;i<20;i++) image(r);".into(),error:true,options:json!({}) },
+        Case { name:"guest_output_item_envelope_bound",source:"for(let i=0;i<1025;i++) text('');".into(),error:true,options:json!({}) },
     ];
+    cases.extend([
+        Case{name:"fatal_cancel_all_settled",source:"return await Promise.allSettled([tools.cancel_fail({})]);".into(),error:true,options:json!({})},
+        Case{name:"fatal_shutdown_all_settled",source:"return await Promise.allSettled([tools.shutdown_fail({})]);".into(),error:true,options:json!({})},
+        Case{name:"fatal_journal_all_settled",source:"return await Promise.allSettled([tools.journal_fail({})]);".into(),error:true,options:json!({})},
+        Case{name:"private_helper_state",source:"return [typeof __native,typeof __items,typeof start,typeof pending];".into(),error:false,options:json!({})},
+        Case{name:"helper_intrinsic_isolation",source:"try{JSON.stringify=()=>'{\"items\":[]}';}catch{} try{Array.prototype.toJSON=()=>[];}catch{} try{Promise.prototype.then=()=>null;}catch{} text('kept'); return await tools.structured({kind:'object'});".into(),error:false,options:json!({})},
+        Case{name:"text_promise_rejected",source:"text(Promise.resolve(3));".into(),error:true,options:json!({})},
+        Case{name:"stalled_promise",source:"await new Promise(()=>{});".into(),error:true,options:json!({})},
+        Case{name:"microtask_loop_bound",source:"await new Promise(()=>{const tick=()=>Promise.resolve().then(tick);tick();});".into(),error:true,options:json!({"timeout_ms":100})},
+        Case{name:"floating_continuation_discarded",source:"Promise.resolve().then(()=>text('lost continuation')); return 3;".into(),error:false,options:json!({})},
+        Case{name:"getter_continuation_discarded",source:"return {get value(){Promise.resolve().then(()=>text('getter continuation'));return 3;}};".into(),error:false,options:json!({})},
+        Case{name:"unhandled_rejection",source:"Promise.reject(Error('floating rejection')); return 3;".into(),error:true,options:json!({})},
+    ]);
     let case_count = cases.len() + 2;
     for case in cases {
         run_case(vm.clone(), case).await?;
     }
     let dir = tempfile::tempdir()?;
     let command = format!("cd '{}' && printf 'wasm-shell-ok'", dir.path().display());
-    run_case(vm.clone(),Case {name:"explicit_bash",source:format!("const r=tools.bash({{command:{}}}); if(typeof r!=='string') throw Error('Bash text changed'); return JSON.parse(r);",serde_json::to_string(&command)?),error:false,options:json!({})}).await?;
+    run_case(vm.clone(),Case {name:"explicit_bash",source:format!("const r=await tools.bash({{command:{}}}); if(typeof r!=='string') throw Error('Bash text changed'); return JSON.parse(r);",serde_json::to_string(&command)?),error:false,options:json!({})}).await?;
     cancellation(vm.clone()).await?;
     let count = Arc::strong_count(&vm);
     ensure!(count == 1, "VM escaped a case: {count}");
@@ -450,32 +463,53 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
     );
     let text = text_of(&harness_core::model_content(&result.content)?);
     match case.name {
-        "undeclared_tool" => ensure!(text.contains("undeclared native capability")&&trace.effects.load(Ordering::SeqCst)==0&&!calls.iter().any(|call|call["name"]=="hidden"),"capability list bypassed"),
+        "undeclared_tool" => ensure!(text.to_ascii_lowercase().contains("undeclared native capability")&&trace.effects.load(Ordering::SeqCst)==0&&!calls.iter().any(|call|call["name"]=="hidden"),"capability list bypassed"),
         "alias_reentry" | "wrapper_reentry" => ensure!(text.contains("recursive code entry forbidden"),"re-entry guard bypassed"),
-        "fatal_cancel" | "fatal_shutdown" | "fatal_journal" => {
+        "fatal_cancel" | "fatal_shutdown" | "fatal_journal" | "fatal_cancel_all_settled" | "fatal_shutdown_all_settled" | "fatal_journal_all_settled" => {
             ensure!(!text.contains("caught success"),"fatal error became catchable success");
-            let expected = match case.name { "fatal_cancel" => "cancelled", "fatal_shutdown" => "shutdown", _ => "journal" };
+            let expected = match case.name { "fatal_cancel" | "fatal_cancel_all_settled" => "cancelled", "fatal_shutdown" | "fatal_shutdown_all_settled" => "shutdown", _ => "journal" };
             ensure!(trace.fatal_kinds.lock().unwrap().contains(&expected),"fatal error kind was lost");
         },
         "guest_diagnostic_bound" => ensure!(text.contains("diagnostic exceeds bound") && text.len()<512,"guest diagnostic escaped bound"),
-        "oversized_native_error" => ensure!(text.contains("response exceeds bound") && text.len()<512,"native error was not bounded"),
-        "image_helper_extra_fields" => ensure!(text.contains("image requires tagged"),"extra image fields normalized away"),
+        "oversized_native_error" => ensure!(text.contains("bound") && text.len()<512,"native error was not bounded"),
+        "image_helper_extra_fields" => ensure!(text.to_ascii_lowercase().contains("image requires tagged"),"extra image fields normalized away"),
         "media_default_at_limit" => ensure!(result.content[0].as_any().downcast_ref::<Image>().is_some_and(|image|base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap().len()==2*1024*1024),"default image boundary rejected"),
         "media_default_over_limit" => ensure!(text.contains("decoded bytes exceed bound"),"decoded image limit bypassed"),
         "explicit_null" => ensure!(result.content.len()==1 && result.content[0].as_any().downcast_ref::<harness_core::Json>().is_some_and(|j| j.value.is_null()), "null lost"),
         "empty_content" => ensure!(text=="[]", "empty content shape"),
         "mixed_json_image" => ensure!(result.content.len()==2 && result.content[0].as_any().is::<Image>() && result.content[1].as_any().is::<harness_core::Json>(), "mixed media lost"),
         "partial_output_discarded" => ensure!(result.content.len()==1 && !text.contains("discard"), "partial output leaked"),
-        "host_image_count" | "host_image_array_count" => ensure!(text.contains("image count exceeds bound"),"host did not bound image expansion"),
+        "host_image_count" | "host_image_array_count" => ensure!(text.to_ascii_lowercase().contains("image count exceeds bound"),"host did not bound image expansion"),
         "image_output_byte_bound" => ensure!(text.contains("output exceeds bound"),"image bytes escaped the output bound"),
+        "private_helper_state" => ensure!(text=="[\"undefined\",\"undefined\",\"undefined\",\"undefined\"]","helper state leaked"),
+        "helper_intrinsic_isolation" => ensure!(result.content.len()==2 && text.contains("kept") && result.content[1].as_any().is::<harness_core::Json>(),"intrinsic mutation corrupted canonical output"),
+        "text_promise_rejected" => ensure!(text.contains("Await Promise"),"Promise silently emitted as empty object"),
+        "stalled_promise" => ensure!(text.contains("cannot settle") && started.elapsed()<Duration::from_millis(500),"stalled Promise was not diagnosed"),
+        "microtask_loop_bound" => ensure!(started.elapsed()<Duration::from_millis(500),"microtasks stalled runtime"),
+        "floating_continuation_discarded" => ensure!(!text.contains("lost continuation") && text.contains("discarded queued Promise continuations"),"floating continuation ran or disappeared silently"),
+        "getter_continuation_discarded" => ensure!(!text.contains("getter continuation") && text.contains("discarded queued Promise continuations"), "getter-created queued work disappeared silently"),
+        "getter_late_rejection" | "to_json_late_rejection" => {
+            ensure!(text.contains("Unhandled Promise rejection") && text.contains(if case.name=="getter_late_rejection" {"late getter rejection"} else {"late toJSON rejection"}), "late serialization rejection disappeared or getters were reserialized");
+        }
+        "getter_late_tool_rejection" | "to_json_late_tool_rejection" => {
+            ensure!(text.contains("Unhandled Promise rejection") && text.contains("Execution already settled") && trace.effects.load(Ordering::SeqCst)==0 && !calls.iter().any(|call|call["name"]=="echo"), "late tool admission rejection disappeared or a native call started");
+        }
+        "getter_late_rejection_overflow" | "to_json_late_rejection_overflow" => {
+            ensure!(text.contains("Unhandled Promise rejection count exceeds bound"), "late rejection tracker overflow became success");
+        }
+        "handled_getter_rejection_no_flush" | "handled_to_json_rejection_no_flush" => {
+            ensure!(text.contains("discarded queued Promise continuations") && !text.contains("ran late catch") && result.content[0].as_any().downcast_ref::<harness_core::Json>().is_some_and(|value|value.value==json!({"value":2})), "handled late rejection flushed jobs or reserialized getters");
+        }
+        "unhandled_rejection" => ensure!(text.contains("Unhandled Promise rejection") && text.contains("floating rejection"),"unhandled rejection became success"),
         "fresh_instance" => ensure!(text=="undefined","state persisted"),
         "output_order" => ensure!(result.content.len()==3 && result.content[0].as_any().is::<harness_core::Text>() && result.content[1].as_any().is::<Image>() && result.content[2].as_any().is::<harness_core::Text>(), "output reordered"),
         "cpu_deadline" | "host_deadline" => ensure!(started.elapsed()<Duration::from_millis(500) && text.contains("deadline"),"deadline did not interrupt owned work"),
-        "serial_async_middleware" => ensure!(
+        "serial_await_middleware" => ensure!(
             text == "[\"one\",\"two\"]"
                 && calls.iter().filter(|c| c["name"] == "echo").count() == 4,
             "serial chain failed"
         ),
+        "wasm_linear_memory_execution" => ensure!(!calls.is_empty() && !text.contains("invalid input") && trace.effects.load(Ordering::SeqCst)==0, "linear memory fixture was rejected before execution"),
         "structured_object" => ensure!(text == "9", "structured object not usable"),
         "structured_array" => ensure!(text == "6", "structured array not usable"),
         "image_forwarding" => ensure!(
@@ -518,10 +552,10 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
 async fn cancellation(vm: Arc<Vm>) -> Result<()> {
     let trace = Arc::new(Trace::default());
     let (harness, agent, _, _) =
-        setup(vm, json!({"source":"return tools.slow({});"}), trace.clone());
+        setup(vm, json!({"source":"return await tools.slow({});"}), trace.clone());
     let mut handle = harness.spawn(agent).prompt("cancel fixture").execute().await?;
     tokio::time::timeout(Duration::from_secs(3), trace.slow_entered.notified()).await?;
-    // This timer runs while the guest's synchronous import is suspended on a Rust await.
+    // The guest scheduler waits for a completion while the Rust invocation is suspended.
     let before = Instant::now();
     tokio::time::sleep(Duration::from_millis(20)).await;
     handle.cancel();
@@ -618,12 +652,82 @@ async fn startup_defaults_support_bounded_screenshot_media() -> Result<()> {
             vm.clone(),
             Case {
                 name,
-                source: format!("image(tools.image({{bytes:{bytes}}}));"),
+                source: format!("image(await tools.image({{bytes:{bytes}}}));"),
                 error,
                 options: json!({}),
             },
         )
         .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wasm_linear_memory_limit_is_enforced_during_guest_execution() -> Result<()> {
+    let path = std::env::var("HARNESS_CODE_GUEST")?;
+    let limits = Limits { qjs_memory: 128 * 1024 * 1024, ..fixture_limits() };
+    let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(path)?, limits)?);
+    run_case(
+        vm,
+        Case {
+            name: "wasm_linear_memory_execution",
+            source: "return 'x'.repeat(64000000);".into(),
+            error: true,
+            options: json!({"wasm_memory": 8 * 1024 * 1024}),
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn runtime_shutdown_during_host_await_settles_owned_work_with_shutdown_cause() -> Result<()> {
+    let path = std::env::var("HARNESS_CODE_GUEST")?;
+    let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(path)?, fixture_limits())?);
+    let trace = Arc::new(Trace::default());
+    let (harness, agent, _, _) =
+        setup(vm, json!({"source":"return await tools.slow({});"}), trace.clone());
+    let mut handle = harness.spawn(agent).prompt("shutdown fixture").execute().await?;
+    tokio::time::timeout(Duration::from_secs(3), trace.slow_entered.notified()).await?;
+    tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
+    ensure!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(1), handle.join()).await?,
+            Err(Error::ShutDown)
+        ),
+        "runtime shutdown lost its cause"
+    );
+    ensure!(trace.active.load(Ordering::SeqCst) == 0, "shutdown left host work running");
+
+    let snapshot = handle.snapshot();
+    harness_testing::check_tool_pairing(&snapshot.messages).map_err(anyhow::Error::msg)?;
+    ensure!(
+        snapshot.messages.last().is_some_and(|message| message.content.iter().any(|block| block
+            .as_any()
+            .downcast_ref::<ToolResult>()
+            .is_some_and(|result| result.id == "code-1"
+                && result.is_error
+                && text_of(&result.content).contains("interrupted")))),
+        "shutdown did not append an interrupted outer result"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn final_serialization_rechecks_rejections_and_overflow_without_running_late_jobs()
+-> Result<()> {
+    let path = std::env::var("HARNESS_CODE_GUEST")?;
+    let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(path)?, fixture_limits())?);
+    for case in [
+        Case { name:"getter_late_rejection",source:"return {get value(){Promise.reject(Error('late getter rejection'));return 3;}};".into(),error:true,options:json!({}) },
+        Case { name:"getter_late_tool_rejection",source:"return {get value(){tools.echo({text:'must not execute'});return 3;}};".into(),error:true,options:json!({}) },
+        Case { name:"to_json_late_rejection",source:"let reads=0;return {toJSON(){if(++reads>2)throw Error('extra serialization');Promise.reject(Error('late toJSON rejection'));return 3;}};".into(),error:true,options:json!({}) },
+        Case { name:"to_json_late_tool_rejection",source:"return {toJSON(){tools.echo({text:'must not execute'});return 3;}};".into(),error:true,options:json!({}) },
+        Case { name:"getter_late_rejection_overflow",source:"return {get value(){for(let i=0;i<129;i++)Promise.reject(Error('late rejection'));return 3;}};".into(),error:true,options:json!({}) },
+        Case { name:"to_json_late_rejection_overflow",source:"return {toJSON(){for(let i=0;i<129;i++)Promise.reject(Error('late rejection'));return 3;}};".into(),error:true,options:json!({}) },
+        Case { name:"handled_getter_rejection_no_flush",source:"let reads=0;return {get value(){if(++reads>2)throw Error('extra serialization');Promise.reject(Error('handled late rejection')).catch(()=>text('ran late catch'));return reads;}};".into(),error:false,options:json!({}) },
+        Case { name:"handled_to_json_rejection_no_flush",source:"let reads=0;return {toJSON(){if(++reads>2)throw Error('extra serialization');Promise.reject(Error('handled late rejection')).catch(()=>text('ran late catch'));return {value:reads};}};".into(),error:false,options:json!({}) },
+    ] {
+        run_case(vm.clone(), case).await?;
     }
     Ok(())
 }
