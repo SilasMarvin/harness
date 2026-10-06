@@ -48,6 +48,19 @@ impl Middleware<ToolCall> for ValidateOutput {
                 "output of tool `{name}` failed validation: {reason}"
             )));
         }
+        if let Some(schema) = call.tools.get(&call.name).and_then(|tool| tool.output_schema()) {
+            let value = harness_core::programmatic_value(&out)?;
+            let validator = jsonschema::options()
+                .with_draft(jsonschema::Draft::Draft7)
+                .build(&schema)
+                .map_err(|e| Error::Tool(format!("invalid output schema: {e}")))?;
+            if !validator.is_valid(&value) {
+                return Err(Error::Tool(format!(
+                    "programmatic output of tool `{}` failed validation",
+                    call.name
+                )));
+            }
+        }
         Ok(out)
     }
 }

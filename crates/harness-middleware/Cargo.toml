@@ -16,6 +16,11 @@ jsonschema    = { workspace = true }
 tokio         = { workspace = true, features = ["macros", "time"] }
 
 [dev-dependencies]
+serde = { workspace = true }
+futures = { workspace = true }
+harness-anthropic = { workspace = true }
+harness-openai = { workspace = true }
+harness-tools = { workspace = true }
 hegel         = { workspace = true }
 harness-testing = { workspace = true }
 harness-policies = { workspace = true }

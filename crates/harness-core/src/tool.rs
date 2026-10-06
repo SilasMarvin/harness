@@ -17,6 +17,10 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     /// JSON Schema for the tool's input.
     fn schema(&self) -> Value;
+    /// Optional JSON Schema for the explicit programmatic projection.
+    fn output_schema(&self) -> Option<Value> {
+        None
+    }
     /// Run the tool. An error becomes an error result shown to the model.
     async fn call(&self, input: Value, cx: Cx) -> Result<Content>;
 }
@@ -36,6 +40,7 @@ impl ToolSet {
                 name: t.name().to_string(),
                 description: t.description().to_string(),
                 schema: t.schema(),
+                output_schema: t.output_schema(),
             })
             .collect();
         Self { inner: tools, specs }

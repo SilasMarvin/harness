@@ -337,6 +337,7 @@ fn tool_choice_required_serializes_as_any() {
     let req = Request {
         messages: vec![],
         tools: vec![ToolSpec {
+            output_schema: None,
             name: "search".into(),
             description: "Search the web.".into(),
             schema: json!({"type": "object"}),
@@ -1029,7 +1030,12 @@ fn extra_param_naming_a_provider_field_is_unsupported() {
 #[test]
 fn fields_lists_every_serialized_field() {
     let mut req = request(vec![Arc::new(Message::system("s")), Arc::new(Message::user("hi"))]);
-    req.tools.push(ToolSpec { name: "t".into(), description: "d".into(), schema: json!({}) });
+    req.tools.push(ToolSpec {
+        output_schema: None,
+        name: "t".into(),
+        description: "d".into(),
+        schema: json!({}),
+    });
     req.params = ModelParams {
         temperature: Some(0.5),
         tool_choice: Some(ToolChoice::Auto),

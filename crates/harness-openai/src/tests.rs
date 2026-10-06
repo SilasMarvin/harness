@@ -56,6 +56,7 @@ fn request(messages: Vec<Arc<Message>>) -> Request {
     Request {
         messages,
         tools: vec![ToolSpec {
+            output_schema: None,
             name: "echo".into(),
             description: "Echo the input.".into(),
             schema: json!({"type": "object"}),

@@ -56,7 +56,12 @@ async fn cached(cache: &Arc<Cache>, terminal: &Arc<Recorder>, request: Request) 
 fn tool_request(schema: serde_json::Value, params: ModelParams) -> Request {
     Request {
         messages: vec![user("go")],
-        tools: vec![ToolSpec { name: "t".into(), description: "d".into(), schema }],
+        tools: vec![ToolSpec {
+            output_schema: None,
+            name: "t".into(),
+            description: "d".into(),
+            schema,
+        }],
         params,
     }
 }

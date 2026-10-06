@@ -158,6 +158,8 @@ fn content_size(content: &Content) -> (usize, usize) {
         let any = block.as_any();
         if let Some(text) = any.downcast_ref::<Text>() {
             size.0 += text.text.chars().count();
+        } else if let Some(json) = any.downcast_ref::<harness_core::Json>() {
+            size.0 += json.value.to_string().chars().count();
         } else if let Some(thinking) = any.downcast_ref::<Thinking>() {
             size.0 += thinking.text.chars().count();
         } else if let Some(call) = any.downcast_ref::<ToolUse>() {

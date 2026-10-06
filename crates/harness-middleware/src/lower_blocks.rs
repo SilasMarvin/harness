@@ -19,7 +19,9 @@ type Lower = dyn Fn(&dyn Block) -> Option<Content> + Send + Sync;
 
 /// Rewrites the blocks of every outgoing request with a function: where it returns `Some`, the
 /// block is replaced by the returned blocks; where it returns `None`, the block is kept. The
-/// content of each [`ToolResult`] the function keeps is rewritten the same way.
+/// content of each [`ToolResult`] the function keeps is rewritten the same way. Canonical Json
+/// blocks require an explicit replacement (including an identity clone); otherwise the request
+/// fails before provider projection, so a legacy text-only redactor cannot miss JSON data.
 ///
 /// Use it to send custom block types to a provider that cannot represent them, for example a
 /// citation lowered to text. Only the request is rewritten; the history and journal keep the
@@ -37,16 +39,23 @@ impl LowerBlocks {
     /// Rewrite the blocks of every message in `request`. A message with nothing to rewrite is
     /// kept as the same `Arc`. For middleware that rewrites one request of several, such as a
     /// fallback sending a request to a provider that needs blocks lowered.
-    pub fn apply(&self, request: &mut Request) {
-        for message in &mut request.messages {
-            if let Some(content) = self.content(&message.content) {
-                *message = Arc::new(Message::new(message.role, content));
-            }
-        }
+    pub fn apply(&self, request: &mut Request) -> Result<()> {
+        let messages = request
+            .messages
+            .iter()
+            .map(|message| {
+                Ok(match self.content(&message.content)? {
+                    Some(content) => Arc::new(Message::new(message.role, content)),
+                    None => message.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        request.messages = messages;
+        Ok(())
     }
 
     /// `content` rewritten, or `None` if nothing in it changed.
-    fn content(&self, content: &[Box<dyn Block>]) -> Option<Content> {
+    fn content(&self, content: &[Box<dyn Block>]) -> Result<Option<Content>> {
         let mut changed = false;
         let mut out: Content = Vec::with_capacity(content.len());
         for block in content {
@@ -54,22 +63,26 @@ impl LowerBlocks {
                 out.extend(lowered);
                 changed = true;
             } else if let Some(result) = block.as_any().downcast_ref::<ToolResult>()
-                && let Some(inner) = self.content(&result.content)
+                && let Some(inner) = self.content(&result.content)?
             {
                 out.push(Box::new(ToolResult { content: inner, ..result.clone() }));
                 changed = true;
+            } else if block.as_any().is::<harness_core::Json>() {
+                return Err(harness_core::Error::Policy(
+                    "LowerBlocks requires an explicit mapping for a canonical Json block".into(),
+                ));
             } else {
                 out.push(block.clone_box());
             }
         }
-        changed.then_some(out)
+        Ok(changed.then_some(out))
     }
 }
 
 #[async_trait]
 impl Middleware<ModelCall> for LowerBlocks {
     async fn handle(&self, mut req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
-        self.apply(&mut req.request);
+        self.apply(&mut req.request)?;
         next.run(req).await
     }
 }

@@ -462,10 +462,14 @@ impl Session {
             let chain = self.tool_chain.clone();
             let invoke = ToolInvoke {
                 id: call.id.clone(),
+                parent_id: None,
                 name: call.name.clone(),
                 input: call.input.clone(),
                 tools: self.tools.clone(),
-                cx: self.cx.for_tool_use(&call.id),
+                cx: self
+                    .cx
+                    .for_tool_use(&call.id)
+                    .with_tool_invoker(chain.clone(), self.tools.clone()),
             };
             let task = join_set.spawn(async move {
                 let _permit = permit;

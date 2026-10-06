@@ -22,6 +22,33 @@ pub fn text_content(text: impl Into<String>) -> Content {
     vec![Box::new(Text { text: text.into() })]
 }
 
+/// Canonical JSON content from a serializable Rust value.
+pub fn json_content(value: impl Serialize) -> crate::Result<Content> {
+    let value = serde_json::to_value(value).map_err(|e| crate::Error::Tool(e.to_string()))?;
+    Ok(vec![Box::new(Json { value })])
+}
+
+/// A single block projects directly; zero or multiple blocks project to an ordered array.
+pub fn programmatic_value(content: &[Box<dyn Block>]) -> crate::Result<Value> {
+    match content {
+        [block] => block.to_json(),
+        blocks => blocks
+            .iter()
+            .map(|block| block.to_json())
+            .collect::<crate::Result<Vec<_>>>()
+            .map(Value::Array),
+    }
+}
+
+/// Derive provider display blocks without changing canonical content.
+pub fn model_content(content: &[Box<dyn Block>]) -> crate::Result<Content> {
+    let mut out = Vec::new();
+    for block in content {
+        out.extend(block.to_model_content()?);
+    }
+    Ok(out)
+}
+
 /// The concatenated text of `content`'s [`Text`] blocks.
 pub fn text_of(content: &[Box<dyn Block>]) -> String {
     let mut out = String::new();
@@ -73,6 +100,40 @@ pub trait Block: std::fmt::Debug + Send + Sync + 'static {
     fn as_any(&self) -> &dyn Any;
     /// A boxed deep copy of the block.
     fn clone_box(&self) -> Box<dyn Block>;
+    /// Explicit domain value for programmatic callers, distinct from journal serialization.
+    fn to_json(&self) -> crate::Result<Value> {
+        Err(crate::Error::Tool(format!(
+            "block `{}` has no programmatic projection",
+            self.typetag_name()
+        )))
+    }
+    /// Native display by default; providers still reject blocks they cannot represent.
+    fn to_model_content(&self) -> crate::Result<Content> {
+        Ok(vec![self.clone_box()])
+    }
+}
+
+/// One authoritative JSON value. Both display and programmatic results derive from it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Json {
+    /// Domain data, serialized once by the tool adapter.
+    pub value: Value,
+}
+
+#[typetag::serde(name = "json")]
+impl Block for Json {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn Block> {
+        Box::new(self.clone())
+    }
+    fn to_json(&self) -> crate::Result<Value> {
+        Ok(self.value.clone())
+    }
+    fn to_model_content(&self) -> crate::Result<Content> {
+        Ok(text_content(self.value.to_string()))
+    }
 }
 
 /// Plain text.
@@ -89,6 +150,9 @@ impl Block for Text {
     }
     fn clone_box(&self) -> Box<dyn Block> {
         Box::new(self.clone())
+    }
+    fn to_json(&self) -> crate::Result<Value> {
+        Ok(Value::String(self.text.clone()))
     }
 }
 
@@ -108,6 +172,9 @@ impl Block for Image {
     }
     fn clone_box(&self) -> Box<dyn Block> {
         Box::new(self.clone())
+    }
+    fn to_json(&self) -> crate::Result<Value> {
+        Ok(serde_json::json!({"type":"image", "media_type":self.media_type, "data":self.data}))
     }
 }
 

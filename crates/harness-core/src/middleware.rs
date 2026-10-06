@@ -14,7 +14,6 @@ use serde_json::Value;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::cancel::CancelScope;
-use crate::content::Content;
 use crate::content::Message;
 use crate::content::ToolUse;
 use crate::context::Cx;
@@ -230,17 +229,18 @@ impl Outcome {
 pub struct ToolCall;
 impl Operation for ToolCall {
     type In = ToolInvoke;
-    type Out = Content;
+    type Out = crate::content::Content;
 }
 
 /// A tool call. The terminal looks `name` up in `tools` and calls it with `input`; an unknown
 /// name is an error. Middleware sees every call, including ones naming no known tool.
 ///
-/// Middleware may rewrite every public field. The call id is read-only: the result is always paired
-/// with the tool use the model issued.
+/// Middleware may rewrite every public field. The read-only id identifies the model tool use for
+/// an outer call, or a unique host invocation for a nested call.
 #[derive(Clone)]
 pub struct ToolInvoke {
     pub(crate) id: String,
+    pub(crate) parent_id: Option<String>,
     /// The tool to call.
     pub name: String,
     /// The tool's arguments.
@@ -252,7 +252,11 @@ pub struct ToolInvoke {
 }
 
 impl ToolInvoke {
-    /// Id of the model's tool use this call answers.
+    /// Parent invocation for a host-initiated call; no synthetic model tool use is recorded.
+    pub fn parent_id(&self) -> Option<&str> {
+        self.parent_id.as_deref()
+    }
+    /// Id of this invocation; nested calls receive a fresh UUID.
     pub fn id(&self) -> &str {
         &self.id
     }

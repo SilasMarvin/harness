@@ -280,8 +280,10 @@ fn tool_arguments(input: &Value) -> String {
 
 fn tool_result_to_wire(b: &dyn Block) -> Result<wire::Message, ProviderError> {
     let tr = b.as_any().downcast_ref::<ToolResult>().ok_or_else(|| unsupported(b, "tool"))?;
-    let mut parts = Vec::with_capacity(tr.content.len());
-    for b in &tr.content {
+    let projected = harness_core::model_content(&tr.content)
+        .map_err(|e| ProviderError::unsupported(e.to_string()))?;
+    let mut parts = Vec::with_capacity(projected.len());
+    for b in &projected {
         parts.push(content_part(b.as_ref()).ok_or_else(|| unsupported(b.as_ref(), "tool result"))?);
     }
     // Chat Completions has no error flag on tool messages.

@@ -42,6 +42,8 @@ pub struct Cx {
     call: Option<Arc<CallState>>,
     /// The tool use this `Cx` was handed to a tool call for.
     tool_use: Option<Arc<str>>,
+    invoker: Option<Arc<ToolInvoker>>,
+    invocation_extensions: Extensions,
 }
 
 /// One model call: its id within the agent, and the attempts the model terminal has made at it.
@@ -100,6 +102,8 @@ impl Cx {
             }),
             call: None,
             tool_use: None,
+            invoker: None,
+            invocation_extensions: Extensions::default(),
         }
     }
 
@@ -107,12 +111,27 @@ impl Cx {
     pub(crate) fn for_call(&self) -> (Cx, u64) {
         let id = self.inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let call = Arc::new(CallState { id, attempts: AtomicU32::new(0) });
-        (Cx { inner: self.inner.clone(), call: Some(call), tool_use: None }, id)
+        (
+            Cx {
+                inner: self.inner.clone(),
+                call: Some(call),
+                tool_use: None,
+                invoker: self.invoker.clone(),
+                invocation_extensions: self.invocation_extensions.clone(),
+            },
+            id,
+        )
     }
 
     /// A `Cx` for the tool call answering tool use `id`.
     pub(crate) fn for_tool_use(&self, id: &str) -> Cx {
-        Cx { inner: self.inner.clone(), call: None, tool_use: Some(id.into()) }
+        Cx {
+            inner: self.inner.clone(),
+            call: None,
+            tool_use: Some(id.into()),
+            invoker: self.invoker.clone(),
+            invocation_extensions: self.invocation_extensions.clone(),
+        }
     }
 
     /// The id of the model call this `Cx` belongs to, as reported by its events, and its next
@@ -130,11 +149,56 @@ impl Cx {
         self.call.as_ref().map(|c| c.id)
     }
 
-    /// The id of the tool use this `Cx` was handed to a tool for; `None` outside a tool call. A
+    /// The invocation id this `Cx` was handed to a tool for; `None` outside a tool call. Outer
+    /// calls use the model tool-use id; nested calls have a fresh host id. A
     /// sub-agent spawned with this `Cx` records it in
     /// [`AgentSpawned::tool_use`](crate::AgentSpawned::tool_use).
     pub fn tool_use_id(&self) -> Option<&str> {
         self.tool_use.as_deref()
+    }
+
+    /// Add state to this invocation context and its nested calls, without changing runtime
+    /// extensions or other outer calls. Clones retain the state across task boundaries.
+    pub fn with_invocation_extension<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.invocation_extensions.insert(value);
+        self
+    }
+
+    /// State inherited from this invocation's callers.
+    pub fn invocation_extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.invocation_extensions.get::<T>()
+    }
+
+    pub(crate) fn with_tool_invoker(
+        mut self,
+        chain: crate::Next<crate::ToolCall>,
+        tools: Arc<crate::ToolSet>,
+    ) -> Self {
+        self.invoker = Some(Arc::new(ToolInvoker { chain, tools }));
+        self
+    }
+
+    /// Invoke a native tool through this agent's entire tool chain without acquiring the
+    /// outer dispatch permit or appending a fabricated model tool-use/result pair.
+    pub async fn invoke_tool(
+        &self,
+        name: &str,
+        input: serde_json::Value,
+    ) -> Result<crate::content::Content> {
+        let invoker = self
+            .invoker
+            .as_ref()
+            .ok_or_else(|| Error::Tool("no tool invoker in this context".into()))?;
+        let id = format!("host-{}", uuid::Uuid::new_v4());
+        let invoke = crate::ToolInvoke {
+            id: id.clone(),
+            parent_id: self.tool_use_id().map(str::to_owned),
+            name: name.into(),
+            input,
+            tools: invoker.tools.clone(),
+            cx: self.for_tool_use(&id),
+        };
+        invoker.chain.clone().run(invoke).await
     }
 
     /// This agent's id.
@@ -417,4 +481,9 @@ impl std::fmt::Debug for Cx {
             .field("turn", &self.turn())
             .finish()
     }
+}
+
+struct ToolInvoker {
+    chain: crate::Next<crate::ToolCall>,
+    tools: Arc<crate::ToolSet>,
 }

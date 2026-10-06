@@ -288,6 +288,9 @@ impl Default for ModelParams {
 /// A tool as described to the model.
 #[derive(Clone, Debug)]
 pub struct ToolSpec {
+    /// Optional schema for an explicit structured result; provider wire tools still use input
+    /// schemas.
+    pub output_schema: Option<Value>,
     /// The tool's name.
     pub name: String,
     /// What the tool does and when to use it.

@@ -634,12 +634,17 @@ name = "harness-middleware"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
+ "harness-anthropic",
  "harness-core",
+ "harness-openai",
  "harness-policies",
  "harness-testing",
+ "harness-tools",
  "hegeltest",
  "jsonschema",
  "parking_lot",
+ "serde",
  "serde_json",
  "tokio",
 ]

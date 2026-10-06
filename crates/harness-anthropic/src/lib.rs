@@ -285,8 +285,9 @@ fn block_to_wire(b: &dyn Block) -> Result<ContentBlock, ProviderError> {
     }
     let any = b.as_any();
     if let Some(tr) = any.downcast_ref::<ToolResult>() {
-        let content = tr
-            .content
+        let projected = harness_core::model_content(&tr.content)
+            .map_err(|e| ProviderError::unsupported(e.to_string()))?;
+        let content = projected
             .iter()
             .map(|b| {
                 media_to_wire(b.as_ref()).ok_or_else(|| unsupported(b.as_ref(), "tool result"))
