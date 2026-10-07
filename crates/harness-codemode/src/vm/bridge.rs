@@ -1,6 +1,38 @@
 use std::task::Poll;
 
-use super::*;
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
+use anyhow::ensure;
+use futures::FutureExt;
+use futures::StreamExt;
+use harness_core::Content;
+use harness_core::Error;
+use harness_core::programmatic_value;
+use serde_json::Value;
+use wasmtime::Caller;
+use wasmtime::Extern;
+use wasmtime::Linker;
+use wasmtime::Memory;
+
+use super::Completion;
+use super::HostState;
+use crate::output::BoundedBuffer;
+use crate::output::ByteCounter;
+use crate::output::bounded_message;
+
+fn memory(caller: &mut Caller<'_, HostState>) -> Result<Memory> {
+    caller
+        .get_export("memory")
+        .and_then(Extern::into_memory)
+        .ok_or_else(|| anyhow!("guest memory missing"))
+}
+fn read(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32, bound: usize) -> Result<String> {
+    ensure!(ptr >= 0 && len >= 0 && len as usize <= bound, "invalid or oversized guest input");
+    let mut bytes = vec![0u8; len as usize];
+    memory(caller)?.read(&*caller, ptr as usize, &mut bytes)?;
+    Ok(String::from_utf8(bytes)?)
+}
 
 pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
     linker.func_wrap_async(
