@@ -13,3 +13,6 @@ pub use edit_file::EditFileTool;
 pub use error::ToolError;
 pub use read_file::ReadFileTool;
 pub use sub_agent::TaskTool;
+
+#[cfg(unix)]
+pub mod local;
