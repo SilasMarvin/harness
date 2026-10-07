@@ -503,9 +503,7 @@ impl Session {
         }
 
         for cx in ownership {
-            if let Err(error) = cx.settle_owned_agents().await {
-                failures.push(error);
-            }
+            failures.extend(cx.settle_owned_agents().await);
         }
 
         let stopped = match self.cx.cancel_cause() {

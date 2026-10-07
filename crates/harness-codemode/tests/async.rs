@@ -433,3 +433,122 @@ async fn pending_argument_and_queued_completion_bounds_are_enforced() -> Result<
     ensure!(error, "total call bound escaped");
     Ok(())
 }
+
+#[tokio::test]
+async fn owned_child_journal_failure_takes_precedence_before_dispatch_cleanup() -> Result<()> {
+    struct FailChildFinish {
+        inner: Arc<MemoryJournal>,
+        child: Mutex<Option<harness_core::AgentId>>,
+    }
+    #[async_trait]
+    impl harness_core::Journal for FailChildFinish {
+        async fn append(
+            &self,
+            events: &[Arc<dyn harness_core::Event>],
+        ) -> harness_core::Result<()> {
+            if events.iter().any(|event| {
+                event.as_any().is::<harness_core::AgentFinished>()
+                    && event.agent() == *self.child.lock().unwrap()
+            }) {
+                return Err(Error::Journal("child finish failed".into()));
+            }
+            self.inner.append(events).await
+        }
+        fn load(
+            &self,
+            agent: harness_core::AgentId,
+        ) -> futures::stream::BoxStream<'static, harness_core::Result<harness_core::Record>>
+        {
+            self.inner.load(agent)
+        }
+        fn agents(
+            &self,
+        ) -> futures::stream::BoxStream<'static, harness_core::Result<harness_core::AgentId>>
+        {
+            self.inner.agents()
+        }
+    }
+    struct WaitForCancel;
+    #[async_trait]
+    impl Policy for WaitForCancel {
+        async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+            session.cx().cancel_token().cancelled().await;
+            Err(Error::Cancelled)
+        }
+    }
+    struct SpawnAndStop {
+        child: Agent,
+        journal: Arc<FailChildFinish>,
+        failure: Error,
+    }
+    #[async_trait]
+    impl Tool for SpawnAndStop {
+        fn name(&self) -> &str {
+            "spawn_and_stop"
+        }
+        fn description(&self) -> &str {
+            "Spawn an owned child and stop the native call."
+        }
+        fn schema(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn call(&self, _: Value, cx: Cx) -> harness_core::Result<Content> {
+            let child = cx.spawn(self.child.clone()).execute().await?;
+            *self.journal.child.lock().unwrap() = Some(child.id());
+            Err(self.failure.clone())
+        }
+    }
+    struct ObserveCodeResult(Arc<Mutex<Option<Error>>>);
+    #[async_trait]
+    impl Middleware<ToolCall> for ObserveCodeResult {
+        async fn handle(
+            &self,
+            call: ToolInvoke,
+            next: Next<ToolCall>,
+        ) -> harness_core::Result<Content> {
+            let is_code = call.name == "code";
+            let result = next.run(call).await;
+            if is_code {
+                *self.0.lock().unwrap() = result.as_ref().err().cloned();
+            }
+            result
+        }
+    }
+
+    let vm = vm()?;
+    for (failure, expected) in [
+        (Error::Cancelled, "child finish failed"),
+        (Error::ShutDown, "child finish failed"),
+        (Error::Journal("first native journal failure".into()), "first native journal failure"),
+    ] {
+        let journal =
+            Arc::new(FailChildFinish { inner: MemoryJournal::new(), child: Mutex::new(None) });
+        let observed = Arc::new(Mutex::new(None));
+        let harness = Harness::builder()
+            .journal(journal.clone())
+            .layer_tool(Arc::new(ObserveCodeResult(observed.clone())))
+            .build();
+        let child = Agent::new(ScriptedProvider::new([]), Arc::new(WaitForCancel));
+        let code =
+            CodeTool::new(vm.clone(), vec![Arc::new(SpawnAndStop { child, journal, failure })])?;
+        let agent = Agent::new(
+            ScriptedProvider::new([Step::tool_call(
+                "cleanup",
+                "code",
+                json!({"source":"await tools.spawn_and_stop({});"}),
+            )]),
+            Arc::new(Once),
+        )
+        .tool(Arc::new(code));
+        let mut handle = harness.spawn(agent).execute().await?;
+        let result = tokio::time::timeout(Duration::from_secs(5), handle.join()).await?;
+        tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
+        let observed = observed.lock().unwrap().clone();
+        ensure!(
+            matches!(&observed, Some(Error::Journal(message)) if message.contains(expected)),
+            "CodeTool masked the durable failure before dispatcher cleanup: {observed:?}"
+        );
+        ensure!(matches!(result, Err(Error::Journal(_))), "agent hid owned cleanup failure");
+    }
+    Ok(())
+}

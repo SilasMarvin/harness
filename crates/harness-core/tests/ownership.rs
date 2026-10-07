@@ -377,3 +377,101 @@ async fn dispatch_settles_scoped_children_after_aborting_a_custom_tool_call() {
     assert_eq!(finished[1], handle.id());
     bounded(harness.shutdown()).await;
 }
+
+struct FailChildFinish {
+    inner: Arc<MemoryJournal>,
+    child: std::sync::Mutex<Option<harness_core::AgentId>>,
+}
+
+#[async_trait]
+impl Journal for FailChildFinish {
+    async fn append(&self, events: &[Arc<dyn harness_core::Event>]) -> Result<()> {
+        let child = *self.child.lock().unwrap();
+        if events.iter().any(|event| {
+            event
+                .as_any()
+                .downcast_ref::<AgentFinished>()
+                .is_some_and(|finished| Some(finished.agent) == child)
+        }) {
+            return Err(Error::Journal("second child finish failed".into()));
+        }
+        self.inner.append(events).await
+    }
+
+    fn load(
+        &self,
+        agent: harness_core::AgentId,
+    ) -> futures::stream::BoxStream<'static, Result<Record>> {
+        self.inner.load(agent)
+    }
+
+    fn agents(&self) -> futures::stream::BoxStream<'static, Result<harness_core::AgentId>> {
+        self.inner.agents()
+    }
+}
+
+struct TwoOwnedChildren {
+    journal: Arc<FailChildFinish>,
+    ready: Arc<Notify>,
+    separate_scopes: bool,
+}
+
+#[async_trait]
+impl Tool for TwoOwnedChildren {
+    fn name(&self) -> &str {
+        "two_children"
+    }
+    fn description(&self) -> &str {
+        "Spawn two children and wait for shutdown."
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+        let (first, _owner) = cx.clone().with_owned_agents(2);
+        first.spawn(waiting(Arc::new(Notify::new()))).execute().await?;
+        let second = if self.separate_scopes { cx.with_owned_agents(1).0 } else { first };
+        let child = second.spawn(waiting(Arc::new(Notify::new()))).execute().await?;
+        *self.journal.child.lock().unwrap() = Some(child.id());
+        self.ready.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn dispatch_preserves_later_child_journal_failure_over_shutdown() {
+    for separate_scopes in [false, true] {
+        let journal = Arc::new(FailChildFinish {
+            inner: MemoryJournal::new(),
+            child: std::sync::Mutex::new(None),
+        });
+        let ready = Arc::new(Notify::new());
+        let harness = Harness::builder().journal(journal.clone()).build();
+        let provider = ScriptedProvider::new([
+            Step::tool_call("children", "two_children", json!({})),
+            Step::text("must not continue"),
+        ]);
+        let parent =
+            Agent::new(provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(TwoOwnedChildren {
+                journal: journal.clone(),
+                ready: ready.clone(),
+                separate_scopes,
+            }));
+        let mut handle = harness.spawn(parent).prompt("go").execute().await.unwrap();
+        bounded(ready.notified()).await;
+        bounded(harness.shutdown()).await;
+        let error = bounded(handle.join()).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Journal(message) if message.contains("second child finish failed")),
+            "a later durable failure must survive earlier shutdown: {error}"
+        );
+        assert_eq!(provider.calls(), 1);
+        let records = journal.inner.records();
+        let finished = records
+            .iter()
+            .filter_map(|record| record.event.as_any().downcast_ref::<AgentFinished>())
+            .find(|finished| finished.agent == handle.id())
+            .unwrap();
+        assert!(finished.error.as_ref().unwrap().contains("second child finish failed"));
+    }
+}

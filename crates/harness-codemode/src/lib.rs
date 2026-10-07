@@ -137,10 +137,16 @@ impl Tool for CodeTool {
             }
         };
         for outcome in owner.cancel_and_wait().await {
-            if let Err(error @ (Error::Journal(_) | Error::ShutDown)) = outcome
-                && !matches!(&result, Err(Error::Cancelled | Error::ShutDown | Error::Journal(_)))
-            {
-                result = Err(error);
+            match outcome {
+                Err(error @ Error::Journal(_)) if !matches!(&result, Err(Error::Journal(_))) => {
+                    result = Err(error);
+                }
+                Err(error @ Error::ShutDown)
+                    if !matches!(&result, Err(Error::ShutDown | Error::Journal(_))) =>
+                {
+                    result = Err(error);
+                }
+                _ => {}
             }
         }
         let cancelled = stats.cancelled.load(Ordering::SeqCst);

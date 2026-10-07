@@ -113,29 +113,12 @@ impl Cx {
     pub(crate) fn for_call(&self) -> (Cx, u64) {
         let id = self.inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let call = Arc::new(CallState { id, attempts: AtomicU32::new(0) });
-        (
-            Cx {
-                inner: self.inner.clone(),
-                call: Some(call),
-                tool_use: None,
-                invoker: self.invoker.clone(),
-                owned: self.owned.clone(),
-                invocation_extensions: self.invocation_extensions.clone(),
-            },
-            id,
-        )
+        (Cx { call: Some(call), tool_use: None, ..self.clone() }, id)
     }
 
     /// A `Cx` for the tool call answering tool use `id`.
     pub(crate) fn for_tool_use(&self, id: &str) -> Cx {
-        Cx {
-            inner: self.inner.clone(),
-            call: None,
-            tool_use: Some(id.into()),
-            invoker: self.invoker.clone(),
-            owned: self.owned.clone(),
-            invocation_extensions: self.invocation_extensions.clone(),
-        }
+        Cx { call: None, tool_use: Some(id.into()), ..self.clone() }
     }
 
     /// The id of the model call this `Cx` belongs to, as reported by its events, and its next
@@ -223,19 +206,17 @@ impl Cx {
         self
     }
 
-    pub(crate) async fn settle_owned_agents(&self) -> Result<()> {
+    pub(crate) async fn settle_owned_agents(&self) -> Vec<Error> {
         let owners = self.invoker.as_ref().map(|i| i.owned.lock().clone()).unwrap_or_default();
-        let mut fatal = None;
+        let mut failures = Vec::new();
         for owner in owners {
             for result in owner.cancel_and_wait().await {
-                if let Err(error @ (Error::Journal(_) | Error::ShutDown)) = result
-                    && fatal.is_none()
-                {
-                    fatal = Some(error);
+                if let Err(error @ (Error::Journal(_) | Error::ShutDown)) = result {
+                    failures.push(error);
                 }
             }
         }
-        fatal.map_or(Ok(()), Err)
+        failures
     }
 
     /// Invoke a native tool through this agent's entire tool chain without acquiring the

@@ -97,14 +97,19 @@ impl Tool for TaskTool {
             Ok(out)
         }
         .await;
-        for outcome in owner.cancel_and_wait().await {
-            if let Err(error @ (harness_core::Error::Journal(_) | harness_core::Error::ShutDown)) =
-                outcome
-            {
-                return Err(error);
+        let outcomes = owner.cancel_and_wait().await;
+        if matches!(result, Err(harness_core::Error::Journal(_))) {
+            return result;
+        }
+        let mut shutdown = false;
+        for outcome in outcomes {
+            match outcome {
+                Err(error @ harness_core::Error::Journal(_)) => return Err(error),
+                Err(harness_core::Error::ShutDown) => shutdown = true,
+                _ => {}
             }
         }
-        result
+        if shutdown { Err(harness_core::Error::ShutDown) } else { result }
     }
 }
 
@@ -502,6 +507,104 @@ mod tests {
     #[tokio::test]
     async fn dispatcher_abort_waits_for_child_paused_in_spawn_middleware() {
         paused_task_spawn_cleanup(true).await;
+    }
+
+    #[tokio::test]
+    async fn descendant_journal_failure_takes_precedence_over_child_shutdown() {
+        struct SpawnDescendant(Agent);
+        #[async_trait]
+        impl harness_core::Policy for SpawnDescendant {
+            async fn run(
+                &self,
+                session: harness_core::Session,
+            ) -> harness_core::Result<Arc<harness_core::Message>> {
+                session.cx().spawn(self.0.clone()).execute().await?;
+                Err(harness_core::Error::ShutDown)
+            }
+        }
+
+        let journal = harness_testing::MemoryJournal::new();
+        let harness = Harness::builder().journal(journal.clone()).build();
+        let mut events = harness.subscribe();
+        let stopped = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let _release = ReleaseChild(release.clone());
+        let descendant = Agent::new(
+            ScriptedProvider::new([]),
+            Arc::new(HeldCancellation { stopped: stopped.clone(), release: release.clone() }),
+        );
+        let child = Agent::new(ScriptedProvider::new([]), Arc::new(SpawnDescendant(descendant)));
+        let tool = TaskTool::new(child);
+        let cx = Cx::for_test(&harness);
+        let call = tokio::spawn(async move { tool.call(json!({"prompt":"delegate"}), cx).await });
+
+        let child_finish = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if let Some(finished) = event.as_any().downcast_ref::<harness_core::AgentFinished>()
+                {
+                    break finished.error.clone();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(child_finish, Some(harness_core::Error::ShutDown.to_string()));
+        tokio::time::timeout(std::time::Duration::from_secs(2), stopped.notified()).await.unwrap();
+        journal.fail_after(0);
+        release.notify_one();
+
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(2), call).await.unwrap().unwrap();
+        assert!(
+            matches!(result, Err(harness_core::Error::Journal(ref error)) if error.contains("injected failure")),
+            "a descendant's failed finish must outrank its parent's shutdown: {result:?}"
+        );
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn spawn_journal_failure_takes_precedence_over_owned_child_shutdown() {
+        struct ShutDown;
+        #[async_trait]
+        impl harness_core::Policy for ShutDown {
+            async fn run(
+                &self,
+                _: harness_core::Session,
+            ) -> harness_core::Result<Arc<harness_core::Message>> {
+                Err(harness_core::Error::ShutDown)
+            }
+        }
+
+        struct FailAfterSpawn;
+        #[async_trait]
+        impl Middleware<Spawn> for FailAfterSpawn {
+            async fn handle(
+                &self,
+                req: SpawnReq,
+                next: Next<Spawn>,
+            ) -> harness_core::Result<AgentHandle> {
+                let mut child = next.run(req).await?;
+                assert!(matches!(child.join().await, Err(harness_core::Error::ShutDown)));
+                Err(harness_core::Error::Journal("spawn middleware durable failure".into()))
+            }
+        }
+
+        let harness = Harness::builder().build();
+        let child = Agent::new(ScriptedProvider::new([]), Arc::new(ShutDown))
+            .layer_spawn(Arc::new(FailAfterSpawn));
+        let tool = TaskTool::new(child);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tool.call(json!({"prompt":"delegate"}), Cx::for_test(&harness)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(harness_core::Error::Journal(ref error)) if error == "spawn middleware durable failure"),
+            "child cleanup must preserve the primary journal failure: {result:?}"
+        );
+        harness.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
