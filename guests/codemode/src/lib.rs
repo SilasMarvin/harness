@@ -169,9 +169,8 @@ fn drive(
             // Serializing user values may itself queue jobs. Report them without running
             // more user code or reserializing getters in QuickJS.
             if !jobs_pending && rt.is_job_pending() {
-                let mut envelope: serde_json::Value =
+                let mut items: Vec<serde_json::Value> =
                     serde_json::from_str(&result).map_err(|e| e.to_string())?;
-                let items = envelope["items"].as_array_mut().ok_or("missing output items")?;
                 let max_blocks =
                     payload["max_blocks"].as_u64().ok_or("missing block limit")? as usize;
                 if items.len() >= max_blocks {
@@ -181,7 +180,7 @@ fn drive(
                 if serde_json::to_vec(&items).map_err(|e| e.to_string())?.len() > output_cap {
                     return Err("Output including discarded-job notice exceeds byte bound".into());
                 }
-                return serde_json::to_string(&envelope).map_err(|e| e.to_string());
+                return serde_json::to_string(&items).map_err(|e| e.to_string());
             }
             return Ok(result);
         }

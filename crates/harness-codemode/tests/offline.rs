@@ -740,3 +740,29 @@ async fn returned_json_snapshots_getters_and_to_json_once() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn output_cap_counts_content_bytes_without_transport_wrapping() -> Result<()> {
+    let path = std::env::var("HARNESS_CODE_GUEST")?;
+    let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(path)?, fixture_limits())?);
+    for (source, content) in [
+        ("", vec![]),
+        ("text('文\\n');", text_content("文\n")),
+        ("try {text('x'.repeat(1000));}catch {}text('文\\n');", text_content("文\n")),
+    ] {
+        let cap = serde_json::to_vec(&content)?.len();
+        for (output_cap, error) in [(cap, false), (cap - 1, true)] {
+            run_case(
+                vm.clone(),
+                Case {
+                    name: "output_boundary",
+                    source: source.into(),
+                    error,
+                    options: json!({"output_cap":output_cap}),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}

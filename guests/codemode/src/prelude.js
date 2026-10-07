@@ -72,10 +72,11 @@
     let images = 0;
     const append = (item) => {
         const encoded = serialize(item);
-        size += encoded.length + 1;
-        if (size > outputCap || items.length >= maxBlocks) throw new ErrorCtor('Guest output exceeds bound');
+        const nextSize = size + encoded.length + 1;
+        if (nextSize > outputCap || items.length >= maxBlocks) throw new ErrorCtor('Guest output exceeds bound');
         // Snapshot the validated JSON so getters and toJSON run only once.
         items.push(parse(encoded));
+        size = nextSize;
     };
     const text = freeze((value) => {
         if (value && typeof value.then === 'function') throw new ErrorCtor('Await Promise values before text()');
@@ -110,7 +111,7 @@
                 if (typeof value === 'string') text(value);
                 else append({ type: 'json', value });
             }
-            return stringify({ items });
+            return stringify(items);
         },
         describe
     });

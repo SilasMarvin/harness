@@ -341,7 +341,7 @@ impl Vm {
         let value: Value = serde_json::from_str(
             envelope["result"].as_str().ok_or_else(|| anyhow!("bad guest result"))?,
         )?;
-        let items = value["items"].as_array().ok_or_else(|| anyhow!("missing output items"))?;
+        let items = value.as_array().ok_or_else(|| anyhow!("missing output items"))?;
         ensure!(items.len() <= self.limits.max_blocks, "output item count exceeds bound");
         let mut content = Vec::new();
         let mut budget = OutputBudget::new(output_cap, &self.limits);
