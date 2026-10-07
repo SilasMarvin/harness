@@ -682,6 +682,7 @@ fn http_errors_are_classified_by_status() {
         (422, ProviderErrorKind::InvalidRequest, false),
         (500, ProviderErrorKind::Server, true),
         (503, ProviderErrorKind::Server, true),
+        (418, ProviderErrorKind::Other, false),
     ] {
         let err = http_error(status, r#"{"type":"error","error":{"type":"x","message":"m"}}"#);
         assert_eq!((err.kind, err.retryable(), err.status), (kind, retryable, Some(status)));
@@ -700,10 +701,10 @@ fn overloaded_error_body_is_overloaded_whatever_the_status() {
 
 #[test]
 fn http_error_body_is_truncated() {
-    let body = "é".repeat(harness_core::ProviderError::MAX_BODY_LEN);
+    let body = format!("  x{}  ", "é".repeat(crate::MAX_ERROR_BODY_LEN));
     let err = crate::http_error(400, &body);
-    assert!(err.message.len() < body.len(), "body must be truncated");
-    assert!(err.message.ends_with('…'));
+    let expected = format!("http 400: x{}…", "é".repeat(crate::MAX_ERROR_BODY_LEN / 2 - 1));
+    assert_eq!(err.message, expected);
 }
 
 // -----------------------------------------------------------------------------

@@ -22,6 +22,7 @@ use harness_core::Image;
 use harness_core::Message;
 use harness_core::Provider;
 use harness_core::ProviderError;
+use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Request;
 use harness_core::Role;
@@ -53,6 +54,7 @@ use crate::wire::ToolFunction;
 use crate::wire::ToolKind;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+const MAX_ERROR_BODY_LEN: usize = 2000;
 
 /// A [`Provider`] for the OpenAI Chat Completions API. Build one with [`OpenAI::builder`] or
 /// [`OpenAIBuilder::from_env`].
@@ -376,7 +378,7 @@ impl Provider for OpenAI {
                     .text()
                     .await
                     .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
-                yield ProviderEvent::Error(ProviderError::http(status, &body));
+                yield ProviderEvent::Error(http_error(status, &body));
                 return;
             }
             let parser = eventsource_stream::EventStream::new(response.bytes_stream());
@@ -396,6 +398,30 @@ fn sse_error<E: std::fmt::Display>(e: eventsource_stream::EventStreamError<E>) -
         }
         e => ProviderError::stream(format!("sse: {e}")),
     }
+}
+
+fn http_error(status: u16, body: &str) -> ProviderError {
+    let kind = match status {
+        429 => ProviderErrorKind::RateLimited,
+        529 => ProviderErrorKind::Overloaded,
+        401 | 403 => ProviderErrorKind::Auth,
+        400 | 404 | 413 | 422 => ProviderErrorKind::InvalidRequest,
+        500..=599 => ProviderErrorKind::Server,
+        _ => ProviderErrorKind::Other,
+    };
+    let message = format!("http {status}: {}", truncate_error_body(body.trim()));
+    ProviderError { status: Some(status), ..ProviderError::new(kind, message) }
+}
+
+fn truncate_error_body(body: &str) -> String {
+    if body.len() <= MAX_ERROR_BODY_LEN {
+        return body.to_string();
+    }
+    let mut end = MAX_ERROR_BODY_LEN;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &body[..end])
 }
 
 #[cfg(test)]

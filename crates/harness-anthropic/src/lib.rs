@@ -48,6 +48,7 @@ use crate::wire::ToolChoice as WireToolChoice;
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const MAX_ERROR_BODY_LEN: usize = 2000;
 
 /// A [`Provider`] for the Anthropic Messages API. Build one with [`Anthropic::builder`] or
 /// [`AnthropicBuilder::from_env`].
@@ -403,13 +404,33 @@ fn sse_error<E: std::fmt::Display>(e: eventsource_stream::EventStreamError<E>) -
 /// Classifies by status, except that an `overloaded_error` body is `Overloaded` whatever the
 /// status.
 fn http_error(status: u16, body: &str) -> ProviderError {
-    let err = ProviderError::http(status, body);
+    let kind = match status {
+        429 => ProviderErrorKind::RateLimited,
+        529 => ProviderErrorKind::Overloaded,
+        401 | 403 => ProviderErrorKind::Auth,
+        400 | 404 | 413 | 422 => ProviderErrorKind::InvalidRequest,
+        500..=599 => ProviderErrorKind::Server,
+        _ => ProviderErrorKind::Other,
+    };
+    let message = format!("http {status}: {}", truncate_error_body(body.trim()));
+    let err = ProviderError { status: Some(status), ..ProviderError::new(kind, message) };
     let error_type =
         serde_json::from_str::<wire::ErrorResponse>(body).ok().and_then(|r| r.error.kind);
     match error_type.as_deref() {
         Some("overloaded_error") => err.with_kind(ProviderErrorKind::Overloaded),
         _ => err,
     }
+}
+
+fn truncate_error_body(body: &str) -> String {
+    if body.len() <= MAX_ERROR_BODY_LEN {
+        return body.to_string();
+    }
+    let mut end = MAX_ERROR_BODY_LEN;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &body[..end])
 }
 
 #[cfg(test)]

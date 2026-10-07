@@ -133,7 +133,8 @@ impl ProviderErrorKind {
     }
 }
 
-/// A failed model call.
+/// A failed model call. Providers classify their protocol failures and choose the diagnostic
+/// detail; middleware can act on the resulting [`ProviderErrorKind`].
 #[derive(Clone, Debug)]
 pub struct ProviderError {
     /// What went wrong.
@@ -145,9 +146,6 @@ pub struct ProviderError {
 }
 
 impl ProviderError {
-    /// Response bodies embedded in messages are cut to this many bytes.
-    pub const MAX_BODY_LEN: usize = 2000;
-
     /// An error of `kind`.
     pub fn new(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
         Self { kind, status: None, message: message.into() }
@@ -174,21 +172,6 @@ impl ProviderError {
         Self::new(ProviderErrorKind::Transport, message)
     }
 
-    /// A non-success HTTP response, classified by status. `body` is truncated to
-    /// [`MAX_BODY_LEN`](Self::MAX_BODY_LEN).
-    pub fn http(status: u16, body: &str) -> Self {
-        let kind = match status {
-            429 => ProviderErrorKind::RateLimited,
-            529 => ProviderErrorKind::Overloaded,
-            401 | 403 => ProviderErrorKind::Auth,
-            400 | 404 | 413 | 422 => ProviderErrorKind::InvalidRequest,
-            500..=599 => ProviderErrorKind::Server,
-            _ => ProviderErrorKind::Other,
-        };
-        let message = format!("http {status}: {}", truncate(body.trim(), Self::MAX_BODY_LEN));
-        Self { status: Some(status), ..Self::new(kind, message) }
-    }
-
     /// The same error reclassified as `kind`.
     pub fn with_kind(self, kind: ProviderErrorKind) -> Self {
         Self { kind, ..self }
@@ -206,17 +189,6 @@ impl std::fmt::Display for ProviderError {
 }
 
 impl std::error::Error for ProviderError {}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
-}
 
 /// Token counts for one model call. `input_tokens` excludes tokens read from or written to the
 /// provider's prompt cache; those are counted separately.

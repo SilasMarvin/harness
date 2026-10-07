@@ -166,15 +166,7 @@ fn stream_error(error: &Value) -> ProviderError {
             _ => None,
         })
         .unwrap_or(ProviderErrorKind::Stream);
-    let mut detail = error.to_string();
-    if detail.len() > ProviderError::MAX_BODY_LEN {
-        let mut end = ProviderError::MAX_BODY_LEN;
-        while !detail.is_char_boundary(end) {
-            end -= 1;
-        }
-        detail.truncate(end);
-        detail.push('…');
-    }
+    let detail = crate::truncate_error_body(&error.to_string());
     ProviderError::new(kind, format!("in-stream error: {detail}"))
 }
 

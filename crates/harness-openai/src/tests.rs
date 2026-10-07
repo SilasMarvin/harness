@@ -762,6 +762,35 @@ async fn unsupported_request_errors_without_sending() {
     assert!(s.next().await.is_none());
 }
 
+#[test]
+fn http_errors_are_classified_by_status() {
+    for (status, kind, retryable) in [
+        (429, ProviderErrorKind::RateLimited, true),
+        (529, ProviderErrorKind::Overloaded, true),
+        (401, ProviderErrorKind::Auth, false),
+        (403, ProviderErrorKind::Auth, false),
+        (400, ProviderErrorKind::InvalidRequest, false),
+        (404, ProviderErrorKind::InvalidRequest, false),
+        (413, ProviderErrorKind::InvalidRequest, false),
+        (422, ProviderErrorKind::InvalidRequest, false),
+        (500, ProviderErrorKind::Server, true),
+        (503, ProviderErrorKind::Server, true),
+        (418, ProviderErrorKind::Other, false),
+    ] {
+        let err = crate::http_error(status, "  response body  ");
+        assert_eq!((err.kind, err.retryable(), err.status), (kind, retryable, Some(status)));
+        assert_eq!(err.message, format!("http {status}: response body"));
+    }
+}
+
+#[test]
+fn http_error_body_is_truncated() {
+    let body = format!("  x{}  ", "é".repeat(crate::MAX_ERROR_BODY_LEN));
+    let err = crate::http_error(400, &body);
+    let expected = format!("http 400: x{}…", "é".repeat(crate::MAX_ERROR_BODY_LEN / 2 - 1));
+    assert_eq!(err.message, expected);
+}
+
 #[tokio::test]
 async fn http_error_includes_status_and_response_body() {
     use harness_core::Provider;
@@ -860,6 +889,21 @@ async fn in_stream_error_code_takes_precedence_over_type() {
     let chunk = r#"{"error":{"message":"m","type":"server_error","code":"rate_limit_exceeded"}}"#;
     let err = assemble_result(vec![sse(chunk)]).await.unwrap_err();
     assert_eq!(err.kind, ProviderErrorKind::RateLimited);
+}
+
+#[tokio::test]
+async fn in_stream_error_body_is_truncated() {
+    let error = json!({
+        "code": "rate_limit_exceeded",
+        "message": "é".repeat(crate::MAX_ERROR_BODY_LEN),
+    });
+    let chunk = json!({"error": error}).to_string();
+    let err = assemble_result(vec![sse(&chunk)]).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::RateLimited);
+    let detail = err.message.strip_prefix("in-stream error: ").unwrap();
+    let prefix = detail.strip_suffix('…').unwrap();
+    assert!((crate::MAX_ERROR_BODY_LEN - 1..=crate::MAX_ERROR_BODY_LEN).contains(&prefix.len()));
+    assert!(error.to_string().starts_with(prefix));
 }
 
 #[test]
