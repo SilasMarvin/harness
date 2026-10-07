@@ -307,3 +307,18 @@ async fn sustained_stdout_and_stderr_are_both_drained() {
 fn spill_path(text: &str) -> &str {
     text.rsplit_once("Full output: ").unwrap().1.trim_end_matches(']')
 }
+
+#[test]
+fn fuzzy_edit_preserves_next_line_character_like_js_trim_end() {
+    let edits = vec![edit::Edit { old_text: "alpha\nomega".into(), new_text: "changed".into() }];
+    assert_eq!(
+        edit::apply("alpha\u{0085}\nomega", &edits, "fixture.txt").unwrap_err(),
+        "Could not find the exact text in fixture.txt. The old text must match exactly including all whitespace and newlines."
+    );
+    for whitespace in ['\u{000b}', '\u{00a0}', '\u{1680}', '\u{2028}', '\u{2029}', '\u{feff}'] {
+        assert_eq!(
+            edit::apply(&format!("alpha{whitespace}\nomega"), &edits, "fixture.txt").unwrap(),
+            "changed"
+        );
+    }
+}

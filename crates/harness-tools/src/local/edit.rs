@@ -14,11 +14,18 @@ pub struct Edit {
 fn lf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
+// ECMAScript WhiteSpace and LineTerminator, used by String.prototype.trimEnd.
+// Rust's Unicode White_Space additionally includes U+0085, which JS preserves.
+fn is_js_whitespace(c: char) -> bool {
+    matches!(c, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}'
+        | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}'
+        | '\u{205f}' | '\u{3000}' | '\u{feff}')
+}
 fn fuzzy(text: &str) -> String {
     let normalized: String = text.nfkc().collect();
     normalized
         .split('\n')
-        .map(|line| line.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
+        .map(|line| line.trim_end_matches(is_js_whitespace))
         .collect::<Vec<_>>()
         .join("\n")
         .chars()
