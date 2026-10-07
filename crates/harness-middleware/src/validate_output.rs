@@ -25,7 +25,8 @@ pub trait OutputValidator: Send + Sync {
 
 /// Checks each tool's output with an [`OutputValidator`]. Rejected output is replaced by an
 /// [`Error::Tool`] giving the validator's reason, so the model sees an error result instead of the
-/// output.
+/// output. If the tool declares an output schema, also validates its
+/// [`programmatic_value`](harness_core::programmatic_value) against that schema.
 pub struct ValidateOutput {
     validator: Arc<dyn OutputValidator>,
 }

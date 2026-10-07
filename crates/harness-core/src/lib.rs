@@ -2,11 +2,11 @@
 //!
 //! A [`Harness`] is the runtime. It spawns each [`Agent`] (a [`Provider`], a [`Policy`], its
 //! [`Tool`]s, and per-agent [`Middleware`]) and hands the policy a [`Session`], through which it
-//! calls the model, dispatches tool calls, and reads its inbox. Middleware wraps the spawn, model
-//! call, and tool call operations. The [`Journal`] durably records each agent's spawn, messages,
-//! and finish so it can be resumed; agents exchange [`Signal`]s by id through their inboxes; every
-//! [`Observer`] receives every [`Event`] without ever blocking an agent. Core holds no opinions:
-//! reference implementations live in other crates.
+//! calls the model, dispatches tool calls, and reads its inbox. Middleware wraps spawn, context
+//! preparation, model calls, and tool calls. The [`Journal`] durably records each agent's spawn,
+//! messages, and finish so it can be resumed; agents exchange [`Signal`]s by id through their
+//! inboxes; every [`Observer`] receives every [`Event`] without ever blocking an agent. Core holds
+//! no opinions: reference implementations live in other crates.
 //!
 //! See `docs/spec.md` in the repository for the layering, extension points, and guarantees.
 

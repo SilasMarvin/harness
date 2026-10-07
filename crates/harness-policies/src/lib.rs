@@ -13,9 +13,11 @@
 //! tool uses in it, whatever the stop reason. Then `MaxTokens`, `Refusal`, and `Other` fail with
 //! [`Error::UnexpectedStop`]; a reply with tool uses continues so the model sees their results;
 //! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` end the turn; and a
-//! `ToolUse` stop with no tool uses fails. Each reads a history it is spawned or resumed with
-//! through [`answered`] first, so a finished answer is not asked again and a failed one fails
-//! again. Custom policies can reuse [`run_until_end_turn`], [`next_action`], and [`answered`].
+//! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
+//! successful terminal tool before interpreting the stop reason. Each reads a history it is
+//! spawned or resumed with through [`answered`] first, so a finished answer is not asked again
+//! and a failed one fails again. Custom policies can reuse [`run_until_end_turn`], [`next_action`],
+//! and [`answered`].
 
 mod collaborative;
 mod service;

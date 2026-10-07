@@ -13,7 +13,7 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 | `Cx` | The agent's context, handed to its tools and to model and tool middleware: its id, lineage, cancel token, messaging, custom durable events, and spawning of sub-agents. |
 | `Provider` | A model API (Anthropic, OpenAI, or a scripted test provider). |
 | `Tool` | Something the model can call. |
-| Middleware | A layer around one of three operations: spawning an agent, calling the model, or calling a tool. |
+| Middleware | A layer around one of four operations: spawning an agent, preparing context, calling the model, or calling a tool. |
 | `Journal` | Durable storage of each agent's durable events: its spawn, every message in its history, custom events, and its finish. Agents are resumed from it. |
 | `Observer` | Receives every event (for logging, UIs, metrics). Can never slow an agent down. |
 
@@ -185,7 +185,7 @@ Every journal write here finishes before the agent moves on, and each is emitted
 
 ## Where middleware is applied
 
-There are three chains. Each is built from runtime-wide layers (`HarnessBuilder::layer_*`) followed by the agent's own layers (`Agent::layer_*`), ending in a terminal that core owns. Earlier layers run outside later ones, and runtime layers run outside agent layers.
+There are four chains: spawn, context, model call, and tool call. Each is built from runtime-wide layers (`HarnessBuilder::layer_*`) followed by the agent's own layers (`Agent::layer_*`), ending in a terminal that core owns. Earlier layers run outside later ones, and runtime layers run outside agent layers.
 
 ```mermaid
 flowchart LR
