@@ -285,11 +285,3 @@ pub struct ContextUpdateReq {
     /// The agent's context.
     pub cx: Cx,
 }
-
-pub(crate) struct ContextUpdateTerminal;
-#[async_trait]
-impl Terminal<ContextUpdate> for ContextUpdateTerminal {
-    async fn run(&self, input: ContextUpdateReq) -> Result<Vec<Arc<Message>>> {
-        Ok(input.messages)
-    }
-}

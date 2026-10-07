@@ -1,0 +1,141 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+
+use crate::content::Content;
+use crate::content::Message;
+use crate::content::Role;
+use crate::error::Error;
+use crate::error::Result;
+use crate::event::Event;
+use crate::event::ModelAttempt;
+use crate::event::ModelAttemptFailed;
+use crate::event::TextDelta;
+use crate::event::ThinkingDelta;
+use crate::middleware::ContextUpdate;
+use crate::middleware::ContextUpdateReq;
+use crate::middleware::ModelCall;
+use crate::middleware::ModelCallReq;
+use crate::middleware::Outcome;
+use crate::middleware::Terminal;
+use crate::middleware::ToolCall;
+use crate::middleware::ToolInvoke;
+use crate::provider::Delta;
+use crate::provider::Provider;
+use crate::provider::ProviderError;
+use crate::provider::ProviderEvent;
+use crate::provider::Request;
+use crate::provider::StopReason;
+
+pub(super) struct ModelCallTerminal;
+
+#[async_trait]
+impl Terminal<ModelCall> for ModelCallTerminal {
+    async fn run(&self, req: ModelCallReq) -> Result<Outcome> {
+        let ModelCallReq { request, provider, cx } = req;
+        let agent = cx.agent_id();
+        let (call, attempt) = cx.next_attempt();
+        let model = request.params.model.clone();
+        cx.telemetry(ModelAttempt { agent, call, attempt, model });
+        let events = cx.inner.events.clone();
+        let on_delta = move |delta: Delta| {
+            let event: Arc<dyn Event> = match delta {
+                Delta::Text(text) => Arc::new(TextDelta { agent, call, text }),
+                Delta::Thinking(text) => Arc::new(ThinkingDelta { agent, call, text }),
+            };
+            let _ = events.send(event);
+        };
+
+        let streamed = run_provider_stream(provider, request, cx.cancel_token(), on_delta).await;
+        let (content, stop, usage) = match streamed {
+            Err(e) if !matches!(e, Error::Cancelled) => {
+                let error = e.to_string();
+                cx.telemetry(ModelAttemptFailed { agent, call, attempt, error });
+                return Err(e);
+            }
+            other => other?,
+        };
+        let message = Arc::new(Message { role: Role::Assistant, content });
+        Ok(Outcome { message, stop, usage })
+    }
+}
+
+async fn run_provider_stream(
+    provider: Arc<dyn Provider>,
+    request: Request,
+    cancel: tokio_util::sync::CancellationToken,
+    mut on_delta: impl FnMut(Delta) + Send,
+) -> Result<(Content, StopReason, crate::provider::Usage)> {
+    let mut stream = provider.complete(request);
+    let mut final_content: Option<Content> = None;
+    let mut final_stop: Option<StopReason> = None;
+    let mut final_usage = crate::provider::Usage::default();
+    let mut errored: Option<ProviderError> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            next = stream.next() => {
+                let Some(ev) = next else { break };
+                match ev {
+                    ProviderEvent::Delta(delta) => on_delta(delta),
+                    ProviderEvent::Done { content, stop, usage } => {
+                        final_content = Some(content);
+                        final_stop = Some(stop);
+                        final_usage = usage;
+                    }
+                    ProviderEvent::Error(e) => errored = Some(e),
+                }
+            }
+        }
+    }
+
+    if let Some(err) = errored {
+        return Err(Error::Provider(err));
+    }
+    let content = final_content.unwrap_or_default();
+    let stop = final_stop.ok_or_else(|| ProviderError::stream("stream ended without Done"))?;
+    Ok((content, stop, final_usage))
+}
+
+pub(super) struct ToolCallTerminal;
+
+#[async_trait]
+impl Terminal<ToolCall> for ToolCallTerminal {
+    async fn run(&self, invoke: ToolInvoke) -> Result<crate::content::Content> {
+        if !invoke.input.is_object() {
+            return Err(Error::Tool(format!(
+                "invalid tool arguments: expected a JSON object, got: {}",
+                truncated_raw(&invoke.input)
+            )));
+        }
+        let tool = invoke
+            .tools
+            .get(&invoke.name)
+            .ok_or_else(|| Error::Tool(format!("unknown tool: {}", invoke.name)))?;
+        tool.call(invoke.input, invoke.cx).await
+    }
+}
+
+/// Raw text of a tool input for an error message, cut to a bounded length.
+fn truncated_raw(input: &serde_json::Value) -> String {
+    const MAX_CHARS: usize = 200;
+    let raw = match input {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match raw.char_indices().nth(MAX_CHARS) {
+        Some((cut, _)) => format!("{}...", &raw[..cut]),
+        None => raw,
+    }
+}
+
+pub(super) struct ContextUpdateTerminal;
+#[async_trait]
+impl Terminal<ContextUpdate> for ContextUpdateTerminal {
+    async fn run(&self, input: ContextUpdateReq) -> Result<Vec<Arc<Message>>> {
+        Ok(input.messages)
+    }
+}

@@ -179,7 +179,7 @@ impl Block for Image {
 }
 
 /// The model's request to call a tool. Every tool use must be answered by a [`ToolResult`] with
-/// the same `id` in the following tool message.
+/// the same `id` in the following tool messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolUse {
     /// Provider-assigned id pairing this use with its result.
@@ -339,7 +339,7 @@ pub enum Role {
     User,
     /// The model.
     Assistant,
-    /// Carries the `ToolResult`s answering the preceding assistant message's tool uses.
+    /// Carries `ToolResult`s answering the most recent assistant message's tool uses.
     Tool,
 }
 

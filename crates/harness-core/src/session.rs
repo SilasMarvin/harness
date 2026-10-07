@@ -3,7 +3,6 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use futures::FutureExt;
-use futures::StreamExt;
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
@@ -37,13 +36,10 @@ use crate::middleware::Next;
 use crate::middleware::Outcome;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolInvoke;
-use crate::provider::Delta;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
-use crate::provider::ProviderError;
-use crate::provider::ProviderEvent;
 use crate::provider::Request;
-use crate::provider::StopReason;
+use crate::runtime::panic_message;
 use crate::tool::ToolSet;
 
 /// An agent's running state, owned by its [`Policy`](crate::Policy): its history, model and tool
@@ -618,55 +614,6 @@ fn tool_error_text(e: Error) -> String {
     match e {
         Error::Tool(message) => message,
         other => other.to_string(),
-    }
-}
-
-pub(crate) async fn run_provider_stream(
-    provider: Arc<dyn Provider>,
-    request: Request,
-    cancel: tokio_util::sync::CancellationToken,
-    mut on_delta: impl FnMut(Delta) + Send,
-) -> Result<(Content, StopReason, crate::provider::Usage)> {
-    let mut stream = provider.complete(request);
-    let mut final_content: Option<Content> = None;
-    let mut final_stop: Option<StopReason> = None;
-    let mut final_usage = crate::provider::Usage::default();
-    let mut errored: Option<ProviderError> = None;
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            next = stream.next() => {
-                let Some(ev) = next else { break };
-                match ev {
-                    ProviderEvent::Delta(delta) => on_delta(delta),
-                    ProviderEvent::Done { content, stop, usage } => {
-                        final_content = Some(content);
-                        final_stop = Some(stop);
-                        final_usage = usage;
-                    }
-                    ProviderEvent::Error(e) => errored = Some(e),
-                }
-            }
-        }
-    }
-
-    if let Some(err) = errored {
-        return Err(Error::Provider(err));
-    }
-    let content = final_content.unwrap_or_default();
-    let stop = final_stop.ok_or_else(|| ProviderError::stream("stream ended without Done"))?;
-    Ok((content, stop, final_usage))
-}
-
-pub(crate) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = panic.downcast_ref::<&'static str>() {
-        (*s).to_string()
-    } else if let Some(s) = panic.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "tool panicked".to_string()
     }
 }
 
