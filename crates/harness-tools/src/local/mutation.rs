@@ -136,6 +136,6 @@ mod tests {
         release.send(()).unwrap();
         done.await.unwrap();
         let _next = tokio::time::timeout(Duration::from_secs(1), next).await.unwrap().unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "settled");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "settled");
     }
 }
