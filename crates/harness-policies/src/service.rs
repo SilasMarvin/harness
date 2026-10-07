@@ -56,10 +56,8 @@ impl Service {
 #[async_trait]
 impl Policy for Service {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let mut last_answer = session.last_assistant();
-        let pending =
-            !session.history().is_empty() && answered(&session).is_ok_and(|a| a.is_none());
-        if pending {
+        let mut last_answer = answered(&session)?;
+        if last_answer.is_none() && !session.history().is_empty() {
             last_answer = Some(self.serve(&mut session).await?);
         }
         loop {

@@ -221,3 +221,48 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_fails_if_that_turn_fai
     assert!(matches!(service.join().await, Err(harness_core::Error::Provider(_))));
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_resumed_service_preserves_the_saved_reply_stop() {
+    use harness_core::Error;
+    use harness_core::StopReason;
+
+    let harness = Harness::builder().journal(harness_testing::MemoryJournal::new()).build();
+    for stop in [
+        StopReason::EndTurn,
+        StopReason::StopSequence,
+        StopReason::MaxTokens,
+        StopReason::Refusal,
+        StopReason::Other("unknown".into()),
+        StopReason::ToolUse,
+    ] {
+        let provider = ScriptedProvider::new([Step::text("saved reply").stop(stop.clone())]);
+        let agent = Agent::new(provider, Arc::new(Service::new()));
+        let mut first = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        first.close();
+        let first_result = first.join().await;
+
+        let provider = ScriptedProvider::new([]);
+        let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+        let mut resumed = harness.spawn(agent).resume_from(first.id()).execute().await.unwrap();
+        resumed.close();
+        let resumed_result = resumed.join().await;
+        assert_eq!(provider.calls(), 0, "a saved reply must not be sampled again");
+        match stop {
+            StopReason::EndTurn | StopReason::StopSequence => {
+                assert_eq!(first_result.unwrap().text(), "saved reply");
+                assert_eq!(resumed_result.unwrap().text(), "saved reply");
+            }
+            stop => {
+                assert!(
+                    matches!(first_result, Err(Error::UnexpectedStop(ref got)) if *got == stop)
+                );
+                assert!(
+                    matches!(resumed_result, Err(Error::UnexpectedStop(ref got)) if *got == stop),
+                    "resuming must preserve the failed stop {stop:?}"
+                );
+            }
+        }
+    }
+    harness.shutdown().await;
+}
