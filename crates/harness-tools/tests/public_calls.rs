@@ -131,3 +131,21 @@ async fn public_call_cancellation_reaches_file_and_running_shell() {
     assert!(matches!(error, Error::Tool(ref text) if text == "started\n\nCommand aborted"));
     harness.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn public_read_finds_all_case_variants_of_screenshot_ampm() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let read = ReadFileTool::new(dir.path()).unwrap();
+    for suffix in ["AM", "PM", "am", "pm", "Am", "aM", "Pm", "pM"] {
+        let name = format!("Screenshot 10.30.00\u{202f}{suffix}.txt");
+        std::fs::write(dir.path().join(name), suffix).unwrap();
+        let output = read
+            .call(json!({"path": format!("Screenshot 10.30.00 {suffix}.txt")}), cx.clone())
+            .await
+            .unwrap();
+        assert_eq!(text_of(&output), suffix);
+    }
+    harness.shutdown().await;
+}

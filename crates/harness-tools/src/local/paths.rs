@@ -48,7 +48,11 @@ pub fn read_variant(path: PathBuf) -> PathBuf {
         .replace(" AM.", "\u{202f}AM.")
         .replace(" PM.", "\u{202f}PM.")
         .replace(" am.", "\u{202f}am.")
-        .replace(" pm.", "\u{202f}pm.");
+        .replace(" pm.", "\u{202f}pm.")
+        .replace(" Am.", "\u{202f}Am.")
+        .replace(" aM.", "\u{202f}aM.")
+        .replace(" Pm.", "\u{202f}Pm.")
+        .replace(" pM.", "\u{202f}pM.");
     let nfd: String = raw.nfd().collect();
     for candidate in [ampm, nfd.clone(), raw.replace('\'', "’"), nfd.replace('\'', "’")] {
         let candidate = PathBuf::from(candidate);
