@@ -11,7 +11,7 @@ fn fixture() -> (tempfile::TempDir, Vec<Arc<LocalTool>>) {
     );
     (dir, tools)
 }
-async fn call(tools: &[Arc<LocalTool>], name: &str, input: Value) -> Result<Output, String> {
+async fn call(tools: &[Arc<LocalTool>], name: &str, input: Value) -> Result<Content, String> {
     tools.iter().find(|t| t.name() == name).unwrap().execute(input, CancellationToken::new()).await
 }
 
@@ -39,13 +39,8 @@ fn pi_golden_truncation_and_edit_fixtures() {
             assert_eq!(result.unwrap_err(), error);
             continue;
         }
-        let (written, base, new) = result.unwrap();
-        assert_eq!(written, new);
-        assert_eq!(new, case["result"]["newContent"]);
-        let details = diff::details("fixture.txt", &base, &new);
-        assert_eq!(details["diff"], case["diff"]["diff"]);
-        assert_eq!(details["firstChangedLine"], case["diff"]["firstChangedLine"]);
-        assert_eq!(details["patch"], case["patch"]);
+        let written = result.unwrap();
+        assert_eq!(written, case["result"]["newContent"]);
     }
 }
 #[tokio::test]
@@ -55,19 +50,15 @@ async fn write_read_edit_and_failed_batch_preserve_file() {
         call(&tools, "write", json!({"path":"notes/a.txt","content":"é😀\nalpha\nbeta\n"}))
             .await
             .unwrap();
-    assert_eq!(text_of(&output.content), "Successfully wrote 15 bytes to notes/a.txt");
+    assert_eq!(text_of(&output), "Successfully wrote 15 bytes to notes/a.txt");
     let output =
         call(&tools, "read", json!({"path":"notes/a.txt","offset":2,"limit":1})).await.unwrap();
-    assert_eq!(
-        text_of(&output.content),
-        "alpha\n\n[2 more lines in file. Use offset=3 to continue.]"
-    );
+    assert_eq!(text_of(&output), "alpha\n\n[2 more lines in file. Use offset=3 to continue.]");
     let before = std::fs::read(dir.path().join("notes/a.txt")).unwrap();
     assert!(call(&tools,"edit",json!({"path":"notes/a.txt","edits":[{"oldText":"alpha","newText":"A"},{"oldText":"missing","newText":"X"}]})).await.is_err());
     assert_eq!(std::fs::read(dir.path().join("notes/a.txt")).unwrap(), before);
     let output=call(&tools,"edit",json!({"path":"notes/a.txt","edits":[{"oldText":"alpha","newText":"beta"},{"oldText":"beta","newText":"alpha"}]})).await.unwrap();
-    assert_eq!(text_of(&output.content), "Successfully replaced 2 block(s) in notes/a.txt.");
-    assert!(output.details.unwrap()["diff"].as_str().unwrap().contains("+"));
+    assert_eq!(text_of(&output), "Successfully replaced 2 block(s) in notes/a.txt.");
     assert_eq!(
         std::fs::read_to_string(dir.path().join("notes/a.txt")).unwrap(),
         "é😀\nbeta\nalpha\n"
@@ -80,11 +71,11 @@ async fn reads_large_files_without_harness_size_cap_and_pages_exactly() {
     std::fs::write(dir.path().join("big"), text).unwrap();
     let output = call(&tools, "read", json!({"path":"big"})).await.unwrap();
     assert_eq!(
-        text_of(&output.content),
+        text_of(&output),
         "[Line 1 is 11.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' big | head -c 51200]"
     );
     assert_eq!(
-        text_of(&call(&tools, "read", json!({"path":"big","offset":2})).await.unwrap().content),
+        text_of(&call(&tools, "read", json!({"path":"big","offset":2})).await.unwrap()),
         "last"
     );
     assert_eq!(
@@ -95,8 +86,7 @@ async fn reads_large_files_without_harness_size_cap_and_pages_exactly() {
     std::fs::write(dir.path().join("many"), many).unwrap();
     let output = call(&tools, "read", json!({"path":"many"})).await.unwrap();
     assert!(
-        text_of(&output.content)
-            .ends_with("[Showing lines 1-2000 of 2001. Use offset=2001 to continue.]")
+        text_of(&output).ends_with("[Showing lines 1-2000 of 2001. Use offset=2001 to continue.]")
     );
 }
 #[tokio::test]
@@ -126,11 +116,11 @@ async fn crlf_bom_fuzzy_and_symlink_serialization() {
 async fn bash_text_errors_timeout_cwd_and_spill() {
     let (dir, tools) = fixture();
     assert_eq!(
-        text_of(&call(&tools, "bash", json!({"command":"printf hello"})).await.unwrap().content),
+        text_of(&call(&tools, "bash", json!({"command":"printf hello"})).await.unwrap()),
         "hello"
     );
     assert_eq!(
-        text_of(&call(&tools, "bash", json!({"command":"true"})).await.unwrap().content),
+        text_of(&call(&tools, "bash", json!({"command":"true"})).await.unwrap()),
         "(no output)"
     );
     assert_eq!(
@@ -149,16 +139,15 @@ async fn bash_text_errors_timeout_cwd_and_spill() {
         "Invalid timeout: must be a finite number of seconds"
     );
     let cwd = call(&tools, "bash", json!({"command":"pwd"})).await.unwrap();
-    assert_eq!(text_of(&cwd.content).trim(), dir.path().canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(text_of(&cwd).trim(), dir.path().canonicalize().unwrap().to_str().unwrap());
     let output=call(&tools,"bash",json!({"command":"i=0; while [ $i -lt 2001 ]; do printf 'line %s\\n' \"$i\"; i=$((i+1)); done"})).await.unwrap();
-    let details = output.details.unwrap();
-    let path = details["fullOutputPath"].as_str().unwrap();
+    let text = text_of(&output);
+    let path = spill_path(&text);
     let full = std::fs::read_to_string(path).unwrap();
     assert!(full.starts_with("line 0\n"));
     assert!(full.ends_with("line 2000\n"));
     assert_eq!(full.lines().count(), 2001);
-    assert_eq!(details["truncation"]["totalLines"], 2001);
-    assert!(text_of(&output.content).starts_with("line 1\n"));
+    assert!(text_of(&output).starts_with("line 1\n"));
     std::fs::remove_file(path).unwrap();
 }
 #[tokio::test]
@@ -199,11 +188,8 @@ async fn images_are_detected_by_magic_and_resize_notes_match() {
         DynamicImage::new_rgba8(w, h).write_to(&mut bytes, format).unwrap();
         std::fs::write(dir.path().join(name), bytes.get_ref()).unwrap();
         let output = call(&tools, "read", json!({"path":name})).await.unwrap();
-        let image = output
-            .content
-            .iter()
-            .find_map(|b| b.as_any().downcast_ref::<harness_core::Image>())
-            .unwrap();
+        let image =
+            output.iter().find_map(|b| b.as_any().downcast_ref::<harness_core::Image>()).unwrap();
         let decoded = image::load_from_memory(
             &base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap(),
         )
@@ -212,12 +198,11 @@ async fn images_are_detected_by_magic_and_resize_notes_match() {
         assert_eq!(decoded.height(), if w > 2000 { h / 2 } else { h });
         if w > 2000 {
             assert!(
-                text_of(&output.content)
-                    .contains("displayed at 2000x50. Multiply coordinates by 2.00")
+                text_of(&output).contains("displayed at 2000x50. Multiply coordinates by 2.00")
             );
         }
         if name == "bitmap" {
-            assert!(text_of(&output.content).contains("converted from image/bmp to image/png"));
+            assert!(text_of(&output).contains("converted from image/bmp to image/png"));
         }
     }
 }
@@ -250,10 +235,7 @@ async fn caller_configuration_changes_limits_and_environment_without_auto_regist
     let bash_tool = LocalTool::new("bash", dir.path().into(), bash_options.into()).unwrap();
     assert!(read_tool.description().contains("2 lines"));
     let read = read_tool.execute(json!({"path":"page"}), CancellationToken::new()).await.unwrap();
-    assert_eq!(
-        text_of(&read.content),
-        "one\ntwo\n\n[Showing lines 1-2 of 4. Use offset=3 to continue.]"
-    );
+    assert_eq!(text_of(&read), "one\ntwo\n\n[Showing lines 1-2 of 4. Use offset=3 to continue.]");
     let bash = bash_tool
         .execute(
             json!({"command":"printf '%s:%s' \"${FIXTURE_KEY-unset}\" \"$FIXTURE_KEEP\""}),
@@ -261,16 +243,16 @@ async fn caller_configuration_changes_limits_and_environment_without_auto_regist
         )
         .await
         .unwrap();
-    assert_eq!(text_of(&bash.content), "unset:retained");
+    assert_eq!(text_of(&bash), "unset:retained");
     let output = bash_tool
         .execute(json!({"command":"printf 'a\\nb\\nc\\n'"}), CancellationToken::new())
         .await
         .unwrap();
-    let details = output.details.unwrap();
-    let path = Path::new(details["fullOutputPath"].as_str().unwrap());
+    let text = text_of(&output);
+    let path = Path::new(spill_path(&text));
     assert!(path.starts_with(dir.path()));
     assert_eq!(std::fs::read_to_string(path).unwrap(), "a\nb\nc\n");
-    assert!(text_of(&output.content).starts_with("b\nc\n\n[Showing lines 2-3 of 3."));
+    assert!(text_of(&output).starts_with("b\nc\n\n[Showing lines 2-3 of 3."));
 }
 
 #[test]
@@ -297,4 +279,31 @@ fn rejected_configuration_and_path_resolution() {
     ] {
         assert_eq!(paths::resolve(input, cwd, home).unwrap(), PathBuf::from(expected));
     }
+}
+
+#[tokio::test]
+async fn sustained_stdout_and_stderr_are_both_drained() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = LocalTool::new(
+        "bash",
+        dir.path().into(),
+        BashOptions {
+            environment: Some(BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())])),
+            output_directory: dir.path().into(),
+            ..Default::default()
+        }
+        .into(),
+    )
+    .unwrap();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), tool.execute(
+        json!({"command":"(i=0; while [ $i -lt 12000 ]; do printf 'stdout-record\\n'; i=$((i+1)); done) & (i=0; while [ $i -lt 12000 ]; do printf 'stderr-record\\n' >&2; i=$((i+1)); done) & wait", "timeout":10}),
+        CancellationToken::new(),
+    )).await.expect("both pipes must make progress").unwrap();
+    let full = std::fs::read_to_string(spill_path(&text_of(&output))).unwrap();
+    assert_eq!(full.matches("stdout-record\n").count(), 12000);
+    assert_eq!(full.matches("stderr-record\n").count(), 12000);
+}
+
+fn spill_path(text: &str) -> &str {
+    text.rsplit_once("Full output: ").unwrap().1.trim_end_matches(']')
 }

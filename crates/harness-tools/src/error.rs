@@ -38,8 +38,3 @@ impl From<ToolError> for harness_core::Error {
         harness_core::Error::Tool(e.to_string())
     }
 }
-
-/// Build a recoverable error from a JSON value.
-pub(crate) fn recoverable(value: Value) -> ToolError {
-    ToolError::Recoverable { value }
-}

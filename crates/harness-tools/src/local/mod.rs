@@ -21,7 +21,6 @@ use tokio_util::sync::CancellationToken;
 
 mod bash;
 
-mod diff;
 mod edit;
 mod images;
 pub(crate) mod options;
@@ -34,10 +33,6 @@ pub use options::OutputLimits;
 pub use options::ReadFileOptions;
 mod truncate;
 
-pub(crate) struct Output {
-    pub content: Content,
-    pub details: Option<Value>,
-}
 struct Shared {
     options: LocalToolOptions,
     cwd: PathBuf,
@@ -94,14 +89,12 @@ impl LocalTool {
             .replace("2000 lines", &format!("{} lines", limits.max_lines))
             .replace("50KB", &format!("{}KB", limits.max_bytes as f64 / 1024.0));
         let mut schema = def["schema"].clone();
-        if name == "bash" {
-            if let Some(timeout) = shared.options.bash.default_timeout {
-                let note =
-                    format!("Timeout in seconds (optional, default {})", timeout.as_secs_f64());
-                schema["properties"]["timeout"]["description"] = json!(note);
-                description
-                    .push_str(&format!(" Default timeout: {} seconds.", timeout.as_secs_f64()));
-            }
+        if name == "bash"
+            && let Some(timeout) = shared.options.bash.default_timeout
+        {
+            let note = format!("Timeout in seconds (optional, default {})", timeout.as_secs_f64());
+            schema["properties"]["timeout"]["description"] = json!(note);
+            description.push_str(&format!(" Default timeout: {} seconds.", timeout.as_secs_f64()));
         }
         Ok(Self { name: name.into(), description, schema, shared })
     }
@@ -152,10 +145,14 @@ fn aborted(cancel: &CancellationToken) -> Result<(), String> {
 }
 
 impl LocalTool {
-    pub async fn execute(&self, input: Value, cancel: CancellationToken) -> Result<Output, String> {
+    pub async fn execute(
+        &self,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> Result<Content, String> {
         if self.name == "bash" {
             let command = string(&input, "command")?;
-            let (text, details) = bash::run(
+            let text = bash::run(
                 command,
                 &self.shared.cwd,
                 &self.shared.environment,
@@ -165,7 +162,7 @@ impl LocalTool {
                 self.shared.options.output,
             )
             .await?;
-            return Ok(Output { content: text_content(text), details });
+            return Ok(text_content(text));
         }
         let input = if self.name == "edit" { edit::prepare(input) } else { input };
         let path = string(&input, "path")?.to_owned();
@@ -230,20 +227,17 @@ impl LocalTool {
                     if let Some(mime) = images::mime(&bytes) {
                         let content = images::read(&bytes, mime, &options.images);
                         aborted(&cancel)?;
-                        return Ok(Output { content, details: None });
+                        return Ok(content);
                     }
                     let text = String::from_utf8_lossy(&bytes);
-                    let (text, details) = truncate::read_page(
+                    let text = truncate::read_page(
                         &text,
                         &path,
                         number(&input, "offset")?,
                         number(&input, "limit")?,
                         options.output,
                     )?;
-                    Ok(Output {
-                        content: text_content(text),
-                        details: details.map(|t| json!({"truncation":t})),
-                    })
+                    Ok(text_content(text))
                 }
                 "write" => {
                     let content = string(&input, "content")?;
@@ -254,13 +248,10 @@ impl LocalTool {
                     std::fs::write(&absolute, content)
                         .map_err(|e| paths::io_error(&e, "open", &absolute))?;
                     aborted(&cancel)?;
-                    Ok(Output {
-                        content: text_content(format!(
-                            "Successfully wrote {} bytes to {path}",
-                            content.encode_utf16().count()
-                        )),
-                        details: None,
-                    })
+                    Ok(text_content(format!(
+                        "Successfully wrote {} bytes to {path}",
+                        content.encode_utf16().count()
+                    )))
                 }
                 "edit" => {
                     let edits: Vec<edit::Edit> = serde_json::from_value(
@@ -278,19 +269,15 @@ impl LocalTool {
                     let bytes = std::fs::read(&absolute)
                         .map_err(|e| paths::io_error(&e, "open", &absolute))?;
                     aborted(&cancel)?;
-                    let (final_text, old, new) =
-                        edit::apply(&String::from_utf8_lossy(&bytes), &edits, &path)?;
+                    let final_text = edit::apply(&String::from_utf8_lossy(&bytes), &edits, &path)?;
                     aborted(&cancel)?;
                     std::fs::write(&absolute, final_text)
                         .map_err(|e| paths::io_error(&e, "open", &absolute))?;
                     aborted(&cancel)?;
-                    Ok(Output {
-                        content: text_content(format!(
-                            "Successfully replaced {} block(s) in {path}.",
-                            edits.len()
-                        )),
-                        details: Some(diff::details(&path, &old, &new)),
-                    })
+                    Ok(text_content(format!(
+                        "Successfully replaced {} block(s) in {path}.",
+                        edits.len()
+                    )))
                 }
                 _ => Err("Unknown local tool".into()),
             }
@@ -339,10 +326,7 @@ impl Tool for LocalTool {
         self.schema.clone()
     }
     async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<Content> {
-        self.execute(input, cx.cancel_token())
-            .await
-            .map(|o| o.content)
-            .map_err(harness_core::Error::Tool)
+        self.execute(input, cx.cancel_token()).await.map_err(harness_core::Error::Tool)
     }
 }
 

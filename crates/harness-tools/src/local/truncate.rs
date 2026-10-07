@@ -43,8 +43,8 @@ pub fn truncate(text: &str, tail: bool, limits: OutputLimits) -> Truncation {
         output_bytes: text.len(),
         last_line_partial: false,
         first_line_exceeds_limit: false,
-        max_lines: max_lines,
-        max_bytes: max_bytes,
+        max_lines,
+        max_bytes,
     };
     if lines.len() <= max_lines && text.len() <= max_bytes {
         return result;
@@ -94,7 +94,7 @@ pub fn read_page(
     offset: Option<f64>,
     limit: Option<f64>,
     limits: OutputLimits,
-) -> Result<(String, Option<Truncation>), String> {
+) -> Result<String, String> {
     let max_bytes = limits.max_bytes;
     let lines: Vec<_> = text.split('\n').collect();
     let start = offset.filter(|n| *n != 0.0).map(|n| (n - 1.0).max(0.0)).unwrap_or(0.0);
@@ -143,6 +143,5 @@ pub fn read_page(
             end + 1.0
         ));
     }
-    let details = truncation.truncated.then_some(truncation);
-    Ok((output, details))
+    Ok(output)
 }

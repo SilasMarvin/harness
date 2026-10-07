@@ -6,8 +6,6 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde_json::Value;
-use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
@@ -133,7 +131,7 @@ impl Capture {
         self.file = Some((path, file));
         Ok(())
     }
-    fn finish(mut self) -> Result<(String, Option<Value>), String> {
+    fn finish(mut self) -> Result<String, String> {
         if !self.pending.is_empty() {
             let text = String::from_utf8_lossy(&self.pending).to_string();
             self.decoded(&text);
@@ -155,7 +153,7 @@ impl Capture {
             }
         }
         let mut text = t.content.clone();
-        let details = if t.truncated {
+        if t.truncated {
             let path = &self.file.as_ref().expect("spill exists").0;
             let end = t.total_lines;
             let start = end - t.output_lines + 1;
@@ -177,11 +175,8 @@ impl Capture {
             };
             text.push_str("\n\n");
             text.push_str(&notice);
-            Some(json!({"truncation":t,"fullOutputPath":path}))
-        } else {
-            None
-        };
-        Ok((text, details))
+        }
+        Ok(text)
     }
 }
 
@@ -193,7 +188,7 @@ pub async fn run(
     cancel: CancellationToken,
     options: &super::BashOptions,
     limits: super::OutputLimits,
-) -> Result<(String, Option<Value>), String> {
+) -> Result<String, String> {
     let timeout = timeout.or(options.default_timeout.map(|t| t.as_secs_f64()));
     if let Some(t) = timeout {
         if !t.is_finite() || t <= 0.0 {
@@ -268,7 +263,6 @@ pub async fn run(
             break;
         }
         tokio::select! {
-            biased;
             _=cancel.cancelled()=>{failure=Some("Command aborted".to_string());break;}
             _=&mut timer=>{failure=Some(format!("Command timed out after {} seconds",timeout.expect("timeout exists")));break;}
             read=stdout.read(&mut out),if out_open=>{let n=read.map_err(|e|e.to_string())?;if n==0{out_open=false;}else{capture.append(&out[..n])?;idle=tokio::time::Instant::now();}}
@@ -301,7 +295,7 @@ pub async fn run(
     } else {
         group.0 = None;
     }
-    let (mut text, details) = capture.finish()?;
+    let mut text = capture.finish()?;
     if let Some(error) = failure {
         if !text.is_empty() {
             text.push_str("\n\n");
@@ -317,7 +311,7 @@ pub async fn run(
     {
         return Err(format!("{text}\n\nCommand exited with code {code}"));
     }
-    Ok((text, details))
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -335,14 +329,11 @@ mod tests {
         for chunk in text.as_bytes().chunks(7) {
             capture.append(chunk).unwrap();
         }
-        let (_, details) = capture.finish().unwrap();
-        let details = details.unwrap();
+        let output = capture.finish().unwrap();
         let expected = truncate(&text, true, Default::default());
-        assert_eq!(details["truncation"], serde_json::to_value(expected).unwrap());
-        assert_eq!(
-            std::fs::read_to_string(details["fullOutputPath"].as_str().unwrap()).unwrap(),
-            text
-        );
+        assert!(output.starts_with(&expected.content));
+        let path = output.rsplit_once("Full output: ").unwrap().1.trim_end_matches(']');
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
     }
     #[test]
     fn single_long_line_keeps_utf8_suffix_and_reports_full_size() {
@@ -356,11 +347,8 @@ mod tests {
         for chunk in text.as_bytes().chunks(8191) {
             capture.append(chunk).unwrap();
         }
-        let (output, details) = capture.finish().unwrap();
+        let output = capture.finish().unwrap();
         assert!(output.contains("Showing last 50.0KB of line 1 (line is 312.5KB)."));
-        assert_eq!(
-            details.unwrap()["truncation"],
-            serde_json::to_value(truncate(&text, true, Default::default())).unwrap()
-        );
+        assert!(output.starts_with(&truncate(&text, true, Default::default()).content));
     }
 }

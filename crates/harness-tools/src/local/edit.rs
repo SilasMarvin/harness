@@ -55,7 +55,7 @@ pub fn prepare(mut input: Value) -> Value {
     input
 }
 
-pub fn apply(raw: &str, edits: &[Edit], path: &str) -> Result<(String, String, String), String> {
+pub fn apply(raw: &str, edits: &[Edit], path: &str) -> Result<String, String> {
     if edits.is_empty() {
         return Err(
             "Edit tool input is invalid. edits must contain at least one replacement.".into()
@@ -143,7 +143,9 @@ pub fn apply(raw: &str, edits: &[Edit], path: &str) -> Result<(String, String, S
             spans.push((offset, offset + line.len()));
             offset += line.len();
         }
-        let mut groups: Vec<(usize, usize, Vec<(usize, usize, usize, String)>)> = Vec::new();
+        type Replacement = (usize, usize, usize, String);
+        type ReplacementGroup = (usize, usize, Vec<Replacement>);
+        let mut groups: Vec<ReplacementGroup> = Vec::new();
         for m in &matches {
             let first = spans
                 .iter()
@@ -191,5 +193,5 @@ pub fn apply(raw: &str, edits: &[Edit], path: &str) -> Result<(String, String, S
     if bom {
         final_text.insert(0, '\u{feff}');
     }
-    Ok((final_text, original, new))
+    Ok(final_text)
 }

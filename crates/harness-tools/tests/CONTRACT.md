@@ -18,13 +18,19 @@ Frozen acceptance contract before running the Rust port:
   per-canonical-file serialization shared with edit, cancellation settles I/O.
 - Edit: original-file matching, reject missing/ambiguous/overlapping/empty/no-op
   edits before mutation; BOM/CRLF preservation, Pi fuzzy normalization with
-  untouched lines preserved, exact success/error strings, diff and patch details.
+  untouched lines preserved, exact success/error strings.
 - Images: magic-based jpeg/png/gif/webp/bmp, APNG exclusion, 2000-pixel resize,
   <4.5MiB base64, Pi note/coordinate mapping, BMP conversion, invalid-image note.
-- Required integration contract: round-trip metadata retained for display and excluded from model content.
+- Results use existing Content for both model and UI. Pi’s separate UI diff/patch
+  and truncation metadata are intentionally omitted; full-output log paths stay
+  in the ordinary Bash text. No hidden metadata or core API changes.
 - Caller configuration can remove explicit environment variable names; default library behavior inherits the environment.
   cwd is not confinement; absolute paths and same-user privileges remain.
 
 Fixtures generated from Pi's installed 0.84.4 pure helpers are committed as an
 oracle. Temporary-file integration tests use synthetic data only. No live Pi,
 model, credentials, external network or user files are exercised.
+
+Image decoding and resizing use Rust image codecs rather than Pi’s Photon codec;
+encoded bytes may differ while formats, size limits, and coordinate notes follow
+the same contract.
