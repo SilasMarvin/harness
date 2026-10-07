@@ -135,7 +135,7 @@ impl Drop for LiveReservation {
 /// events out to observers. Build one with [`Harness::builder`].
 pub struct Harness {
     pub(crate) shared: Arc<RuntimeShared>,
-    bus: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    bus: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     bus_stop: CancellationToken,
 }
 
@@ -189,7 +189,8 @@ impl Harness {
     /// drop the runtime's reference to the journal, so it can be reopened once no other code holds
     /// it. Then deliver every event already emitted to
     /// observers and wait for each observer to process its queue. Spawning afterwards fails with
-    /// [`Error::ShutDown`]. Idempotent.
+    /// [`Error::ShutDown`]. Idempotent and cancel-safe: concurrent or retried calls all wait for
+    /// the observer queues to drain.
     ///
     /// Waits without a timeout for admitted journal writes, every agent's policy to return and
     /// every observer to drain its queue. A policy must stop on cancellation; a journal append
@@ -204,9 +205,10 @@ impl Harness {
         self.shared.tasks.wait().await;
         self.shared.release_journal();
         self.bus_stop.cancel();
-        let bus = self.bus.lock().take();
-        if let Some(bus) = bus {
-            let _ = bus.await;
+        let mut bus = self.bus.lock().await;
+        if let Some(task) = bus.as_mut() {
+            let _ = task.await;
+            *bus = None;
         }
     }
 
@@ -365,7 +367,7 @@ impl HarnessBuilder {
             shutting_down: AtomicBool::new(false),
         });
 
-        Harness { shared, bus: parking_lot::Mutex::new(Some(bus)), bus_stop }
+        Harness { shared, bus: tokio::sync::Mutex::new(Some(bus)), bus_stop }
     }
 }
 

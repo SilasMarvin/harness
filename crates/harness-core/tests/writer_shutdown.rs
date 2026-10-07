@@ -152,6 +152,64 @@ async fn shutdown_waits_for_a_failed_canceled_spawn_append_without_emitting_even
     canceled_spawn_with_gated_append(true).await;
 }
 
+#[derive(Default)]
+struct GatedFinishObserver {
+    entered: Notify,
+    release: Notify,
+    finished: AtomicBool,
+}
+
+#[async_trait]
+impl Observer for GatedFinishObserver {
+    async fn observe(&self, event: &dyn Event) {
+        if event.as_any().is::<harness_core::AgentFinished>() {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.finished.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_or_concurrent_shutdown_waiters_wait_for_observers() {
+    for cancel_first in [true, false] {
+        let observer = Arc::new(GatedFinishObserver::default());
+        let harness = Harness::builder().observer(observer.clone()).build();
+        harness
+            .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(ImmediatelyDone)))
+            .execute()
+            .await
+            .unwrap()
+            .join()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), observer.entered.notified()).await.unwrap();
+        let mut first = Box::pin(harness.shutdown());
+        assert!(futures::poll!(&mut first).is_pending());
+        let first = if cancel_first {
+            drop(first);
+            None
+        } else {
+            Some(first)
+        };
+        let mut second = Box::pin(harness.shutdown());
+        let waiting = futures::poll!(&mut second).is_pending();
+        assert!(!observer.finished.load(Ordering::SeqCst));
+        observer.release.notify_one();
+        assert!(waiting, "every shutdown caller must wait for the observer to finish");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            if let Some(first) = first {
+                tokio::join!(first, second);
+            } else {
+                second.await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(observer.finished.load(Ordering::SeqCst));
+    }
+}
+
 struct PushUntilCancel(Arc<GatedJournal>);
 
 #[async_trait]
