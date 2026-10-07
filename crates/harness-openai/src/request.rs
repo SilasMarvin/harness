@@ -4,7 +4,6 @@ use harness_core::Block;
 use harness_core::Image;
 use harness_core::Message;
 use harness_core::ProviderError;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::Text;
 use harness_core::Thinking;
@@ -15,7 +14,6 @@ use harness_core::block_type;
 use serde_json::Map;
 use serde_json::Value;
 
-use crate::OpenAI;
 use crate::wire;
 use crate::wire::AssistantContent;
 use crate::wire::ContentPart;
@@ -24,51 +22,15 @@ use crate::wire::Mode;
 use crate::wire::Named;
 use crate::wire::NamedFunction;
 use crate::wire::NamedKind;
-use crate::wire::StreamOptions;
 use crate::wire::ToolCall;
 use crate::wire::ToolCallFunction;
 use crate::wire::ToolCallKind;
 use crate::wire::ToolChoice as WireToolChoice;
 use crate::wire::ToolContent;
-use crate::wire::ToolFunction;
-use crate::wire::ToolKind;
 
-impl OpenAI {
-    pub(crate) fn build_wire(&self, req: &Request) -> Result<wire::Request, ProviderError> {
-        let mut messages: Vec<wire::Message> = Vec::with_capacity(req.messages.len());
-        for m in &req.messages {
-            messages.extend(message_to_wire(m)?);
-        }
-        let tools: Vec<wire::Tool> = req
-            .tools
-            .iter()
-            .map(|t| wire::Tool {
-                kind: ToolKind::Function,
-                function: ToolFunction {
-                    name: t.name.clone(),
-                    description: t.description.clone(),
-                    parameters: t.schema.clone(),
-                },
-            })
-            .collect();
-        let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
-        let tool_choice = req.params.tool_choice.as_ref().map(wire_tool_choice);
-        Ok(wire::Request {
-            model,
-            messages,
-            tools,
-            stream: true,
-            stream_options: StreamOptions { include_usage: true },
-            temperature: req.params.temperature,
-            max_completion_tokens: req.params.max_tokens,
-            tool_choice,
-            stop: req.params.stop.clone(),
-            extra: extra_fields(&req.params.extra)?,
-        })
-    }
-}
-
-fn extra_fields(extra: &Map<String, Value>) -> Result<Map<String, Value>, ProviderError> {
+pub(super) fn extra_fields(
+    extra: &Map<String, Value>,
+) -> Result<Map<String, Value>, ProviderError> {
     if let Some(key) = extra.keys().find(|k| wire::Request::FIELDS.contains(&k.as_str())) {
         return Err(ProviderError::unsupported(format!(
             "ModelParams::extra key `{key}` names a field the OpenAI provider sets itself"
@@ -81,7 +43,7 @@ fn extra_fields(extra: &Map<String, Value>) -> Result<Map<String, Value>, Provid
 ///
 /// A tool message flattens to one OpenAI tool message per `ToolResult` block (OpenAI requires one
 /// tool message per `tool_call_id`). Every other role maps to a single OpenAI message.
-fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
+pub(super) fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
     match m.role {
         Role::Tool => m.content.iter().map(|b| tool_result_to_wire(b.as_ref())).collect(),
         Role::System => Ok(vec![wire::Message::System { content: text_parts(m, "system")? }]),
@@ -196,7 +158,7 @@ fn unsupported(b: &dyn Block, place: &str) -> ProviderError {
     ))
 }
 
-fn wire_tool_choice(c: &ToolChoice) -> WireToolChoice {
+pub(super) fn wire_tool_choice(c: &ToolChoice) -> WireToolChoice {
     match c {
         ToolChoice::Auto => WireToolChoice::Mode(Mode::Auto),
         ToolChoice::Required => WireToolChoice::Mode(Mode::Required),

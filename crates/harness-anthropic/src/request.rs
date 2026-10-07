@@ -7,7 +7,6 @@ use harness_core::Image;
 use harness_core::Message;
 use harness_core::ProviderError;
 use harness_core::RedactedThinking;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::Text;
 use harness_core::Thinking;
@@ -19,44 +18,14 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
-use crate::Anthropic;
 use crate::wire;
 use crate::wire::ContentBlock;
 use crate::wire::ImageSource;
 use crate::wire::ToolChoice as WireToolChoice;
 
-impl Anthropic {
-    pub(crate) fn build_wire(&self, req: &Request) -> Result<wire::Request, ProviderError> {
-        let (system, messages) = split_messages(&req.messages)?;
-        let tools = req
-            .tools
-            .iter()
-            .map(|t| wire::Tool {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                input_schema: t.schema.clone(),
-            })
-            .collect();
-        let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
-        let max_tokens = req.params.max_tokens.unwrap_or(self.default_max_tokens);
-        let tool_choice = req.params.tool_choice.as_ref().map(wire_tool_choice);
-
-        Ok(wire::Request {
-            model,
-            max_tokens,
-            system,
-            messages,
-            tools,
-            temperature: req.params.temperature,
-            stream: true,
-            tool_choice,
-            stop_sequences: req.params.stop.clone(),
-            extra: extra_fields(&req.params.extra)?,
-        })
-    }
-}
-
-fn extra_fields(extra: &Map<String, Value>) -> Result<Map<String, Value>, ProviderError> {
+pub(super) fn extra_fields(
+    extra: &Map<String, Value>,
+) -> Result<Map<String, Value>, ProviderError> {
     if let Some(key) = extra.keys().find(|k| wire::Request::FIELDS.contains(&k.as_str())) {
         return Err(ProviderError::unsupported(format!(
             "ModelParams::extra key `{key}` names a field the Anthropic provider sets itself"
@@ -70,7 +39,7 @@ fn extra_fields(extra: &Map<String, Value>) -> Result<Map<String, Value>, Provid
 /// the API has no tool role. Consecutive same-role messages are sent as they are; the API merges
 /// them into one turn. Assistant messages with no blocks are omitted, since the API rejects empty
 /// content.
-fn split_messages(
+pub(super) fn split_messages(
     messages: &[Arc<Message>],
 ) -> Result<(Option<String>, Vec<wire::Message>), ProviderError> {
     let mut system_chunks: Vec<String> = Vec::new();
@@ -160,7 +129,7 @@ fn unsupported(b: &dyn Block, place: &str) -> ProviderError {
     ))
 }
 
-fn wire_tool_choice(c: &ToolChoice) -> WireToolChoice {
+pub(super) fn wire_tool_choice(c: &ToolChoice) -> WireToolChoice {
     match c {
         ToolChoice::Auto => WireToolChoice::Auto,
         ToolChoice::Required => WireToolChoice::Any,

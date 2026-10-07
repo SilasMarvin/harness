@@ -25,7 +25,13 @@ use harness_core::ProviderEvent;
 use harness_core::Request;
 use reqwest::Client;
 
+use crate::request::extra_fields;
+use crate::request::message_to_wire;
+use crate::request::wire_tool_choice;
 use crate::streaming::assemble;
+use crate::wire::StreamOptions;
+use crate::wire::ToolFunction;
+use crate::wire::ToolKind;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const MAX_ERROR_BODY_LEN: usize = 2000;
@@ -63,6 +69,39 @@ impl OpenAI {
     /// A builder with nothing set.
     pub fn builder() -> OpenAIBuilder {
         OpenAIBuilder::default()
+    }
+
+    pub(crate) fn build_wire(&self, req: &Request) -> Result<wire::Request, ProviderError> {
+        let mut messages: Vec<wire::Message> = Vec::with_capacity(req.messages.len());
+        for m in &req.messages {
+            messages.extend(message_to_wire(m)?);
+        }
+        let tools: Vec<wire::Tool> = req
+            .tools
+            .iter()
+            .map(|t| wire::Tool {
+                kind: ToolKind::Function,
+                function: ToolFunction {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    parameters: t.schema.clone(),
+                },
+            })
+            .collect();
+        let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
+        let tool_choice = req.params.tool_choice.as_ref().map(wire_tool_choice);
+        Ok(wire::Request {
+            model,
+            messages,
+            tools,
+            stream: true,
+            stream_options: StreamOptions { include_usage: true },
+            temperature: req.params.temperature,
+            max_completion_tokens: req.params.max_tokens,
+            tool_choice,
+            stop: req.params.stop.clone(),
+            extra: extra_fields(&req.params.extra)?,
+        })
     }
 }
 

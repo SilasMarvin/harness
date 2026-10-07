@@ -25,6 +25,9 @@ use harness_core::ProviderEvent;
 use harness_core::Request;
 use reqwest::Client;
 
+use crate::request::extra_fields;
+use crate::request::split_messages;
+use crate::request::wire_tool_choice;
 use crate::streaming::assemble;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -68,6 +71,35 @@ impl Anthropic {
     /// A builder with nothing set.
     pub fn builder() -> AnthropicBuilder {
         AnthropicBuilder::default()
+    }
+
+    pub(crate) fn build_wire(&self, req: &Request) -> Result<wire::Request, ProviderError> {
+        let (system, messages) = split_messages(&req.messages)?;
+        let tools = req
+            .tools
+            .iter()
+            .map(|t| wire::Tool {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.schema.clone(),
+            })
+            .collect();
+        let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
+        let max_tokens = req.params.max_tokens.unwrap_or(self.default_max_tokens);
+        let tool_choice = req.params.tool_choice.as_ref().map(wire_tool_choice);
+
+        Ok(wire::Request {
+            model,
+            max_tokens,
+            system,
+            messages,
+            tools,
+            temperature: req.params.temperature,
+            stream: true,
+            tool_choice,
+            stop_sequences: req.params.stop.clone(),
+            extra: extra_fields(&req.params.extra)?,
+        })
     }
 }
 
