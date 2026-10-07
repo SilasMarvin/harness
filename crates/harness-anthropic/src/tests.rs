@@ -734,7 +734,6 @@ async fn done(
         match ev {
             ProviderEvent::Done { content, stop, usage } => return (content, stop, usage),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
-            ProviderEvent::Progress(_) => {}
             ProviderEvent::Delta(_) | ProviderEvent::Progress(_) => {}
         }
     }
