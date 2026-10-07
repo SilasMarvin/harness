@@ -71,9 +71,8 @@ impl Tool for TaskTool {
                 ToolError::InvalidArguments { message: "prompt must be non-empty".into() }.into()
             );
         }
-        let owner = cx.owned_agents(usize::MAX);
+        let (cx, owner) = cx.with_owned_agents(usize::MAX);
         let _cancel = CancelOwned(owner.clone());
-        let cx = cx.with_invocation_extension(owner.clone());
         let result: Result<Content, harness_core::Error> = async {
             let mut handle = cx
                 .spawn(self.agent.clone())

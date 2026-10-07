@@ -730,7 +730,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             writer.clone(),
         );
         if let Some(owned) = owned {
-            child_cx = child_cx.with_invocation_extension(owned);
+            child_cx = child_cx.inherit_owned_agents(owned);
         }
         let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();

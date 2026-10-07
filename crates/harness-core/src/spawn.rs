@@ -110,11 +110,7 @@ impl Spawner for crate::context::Cx {
             let scope =
                 if detached { self.inner.rt.root.clone() } else { self.inner.children.clone() };
             let tool_use = self.tool_use_id().map(str::to_string);
-            let owned = if detached {
-                None
-            } else {
-                self.invocation_extension::<crate::OwnedAgents>().cloned()
-            };
+            let owned = if detached { None } else { self.owned_agents().cloned() };
             let parent = Parent { lineage: self.child_lineage(), scope, tool_use, owned };
             run_spawn(&self.inner.rt, agent, seed, None, parent, inbox).await
         })

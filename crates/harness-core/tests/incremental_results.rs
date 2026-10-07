@@ -420,8 +420,7 @@ impl Tool for SpawnOwned {
         json!({"type":"object"})
     }
     async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
-        let owner = cx.owned_agents(1);
-        let cx = cx.with_invocation_extension(owner);
+        let (cx, _owner) = cx.with_owned_agents(1);
         let handle =
             cx.spawn(Agent::new(ScriptedProvider::new([]), self.0.clone())).execute().await?;
         drop(handle);

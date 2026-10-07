@@ -571,9 +571,8 @@ impl Tool for CodeTool {
         let qjs = number("qjs_memory", self.vm.limits.qjs_memory, self.vm.limits.qjs_memory)?;
         let wasm = number("wasm_memory", self.vm.limits.wasm_memory, self.vm.limits.wasm_memory)?;
         let cap = number("output_cap", self.vm.limits.output_bytes, self.vm.limits.output_bytes)?;
-        let owner = cx.owned_agents(self.vm.limits.max_calls as usize);
+        let (cx, owner) = cx.with_owned_agents(self.vm.limits.max_calls as usize);
         let _cancel = CancelOwned(owner.clone());
-        let cx = cx.with_invocation_extension(owner.clone());
         let cancel = cx.cancel_token();
         let cause = cx.clone();
         let stats = Arc::new(ExecutionStats::default());

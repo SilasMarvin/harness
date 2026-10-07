@@ -44,8 +44,10 @@ impl Drop for AgentLease {
     }
 }
 
-/// Opt-in bounded ownership of agents spawned by an invocation. Install it with
-/// Cx::with_invocation_extension. Non-detached descendants inherit it.
+/// A handle to agents owned by a context created with
+/// [`Cx::with_owned_agents`](crate::Cx::with_owned_agents).
+/// Non-detached descendants inherit the scope. Use [`cancel_and_wait`](Self::cancel_and_wait)
+/// to stop owned agents and observe every completion, including journal failures.
 #[derive(Clone)]
 pub struct OwnedAgents(Arc<Inner>);
 
@@ -64,8 +66,7 @@ struct State {
 }
 
 impl OwnedAgents {
-    /// Permit at most `max` retained agent leases and in-flight spawns.
-    pub fn new(max: usize) -> Self {
+    pub(crate) fn new(max: usize) -> Self {
         Self(Arc::new(Inner {
             max,
             parent: None,

@@ -43,6 +43,7 @@ pub struct Cx {
     /// The tool use this `Cx` was handed to a tool call for.
     tool_use: Option<Arc<str>>,
     invoker: Option<Arc<ToolInvoker>>,
+    owned: Option<crate::OwnedAgents>,
     invocation_extensions: Extensions,
 }
 
@@ -103,6 +104,7 @@ impl Cx {
             call: None,
             tool_use: None,
             invoker: None,
+            owned: None,
             invocation_extensions: Extensions::default(),
         }
     }
@@ -117,6 +119,7 @@ impl Cx {
                 call: Some(call),
                 tool_use: None,
                 invoker: self.invoker.clone(),
+                owned: self.owned.clone(),
                 invocation_extensions: self.invocation_extensions.clone(),
             },
             id,
@@ -130,6 +133,7 @@ impl Cx {
             call: None,
             tool_use: Some(id.into()),
             invoker: self.invoker.clone(),
+            owned: self.owned.clone(),
             invocation_extensions: self.invocation_extensions.clone(),
         }
     }
@@ -189,18 +193,34 @@ impl Cx {
         self
     }
 
-    /// Register ownership cleanup with this tool dispatch. Install the returned scope
-    /// with with_invocation_extension before spawning to attach ownership. An inherited
-    /// scope also owns these children. Outside dispatch the caller must cancel and wait.
-    pub fn owned_agents(&self, max: usize) -> crate::OwnedAgents {
+    /// Own agents spawned through the returned context, including non-detached descendants.
+    /// Use the returned handle to cancel and wait for them. At most `max` agent leases and
+    /// in-flight spawns may be retained; an inherited ownership scope also accounts for these
+    /// agents.
+    ///
+    /// During tool dispatch, registers cleanup so the dispatcher cancels and waits even when
+    /// the tool call is dropped. Outside dispatch, the caller must cancel and wait explicitly.
+    /// Detached agents remain outside this ownership scope.
+    pub fn with_owned_agents(mut self, max: usize) -> (Self, crate::OwnedAgents) {
         let owner = self
-            .invocation_extension::<crate::OwnedAgents>()
+            .owned
+            .as_ref()
             .map(|parent| parent.child(max))
             .unwrap_or_else(|| crate::OwnedAgents::new(max));
         if let Some(invoker) = &self.invoker {
             invoker.owned.lock().push(owner.clone());
         }
-        owner
+        self.owned = Some(owner.clone());
+        (self, owner)
+    }
+
+    pub(crate) fn owned_agents(&self) -> Option<&crate::OwnedAgents> {
+        self.owned.as_ref()
+    }
+
+    pub(crate) fn inherit_owned_agents(mut self, owner: crate::OwnedAgents) -> Self {
+        self.owned = Some(owner);
+        self
     }
 
     pub(crate) async fn settle_owned_agents(&self) -> Result<()> {
