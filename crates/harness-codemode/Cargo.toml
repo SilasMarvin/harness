@@ -24,3 +24,4 @@ harness-testing.workspace = true
 harness-tools.workspace = true
 tempfile.workspace = true
 harness-policies.workspace = true
+wasm-encoder = "=0.244.0"

@@ -801,6 +801,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "wasm-encoder",
  "wasmtime",
 ]
 

@@ -23,7 +23,7 @@ pub extern "C" fn allocate(len: usize) -> *mut u8 {
 }
 
 /// # Safety
-/// `ptr` must be an unreleased buffer returned by allocate/run, with its exact length.
+/// `ptr` must be an unreleased buffer returned by allocate/run_v1, with its exact length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn release(ptr: *mut u8, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
@@ -224,9 +224,11 @@ fn drive(
     }
 }
 
+/// Version 1 of the host–guest protocol, including imports, limits, and JSON envelopes.
+///
 /// # Safety
 /// `ptr..ptr+len` must contain a live source buffer allocated in this guest memory.
-#[unsafe(no_mangle)]
+#[unsafe(export_name = "run_v1")]
 pub unsafe extern "C" fn run(ptr: *const u8, len: usize, memory: usize, output_cap: usize) -> u64 {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     let outcome = match serde_json::from_slice::<serde_json::Value>(bytes) {

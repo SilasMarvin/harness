@@ -71,7 +71,11 @@ tests and doctests. Set that variable to use a matching prebuilt guest.
 parallelism, and `CARGO_NET_OFFLINE=true` permits builds from cached dependencies.
 
 `Vm::new(path)` and `Vm::from_bytes(bytes)` load an explicitly supplied guest; the
-host crate does not bundle or download it. Build and distribute the `.wasm` from
-the same repository revision as the host. Its maintained Rust/QuickJS source is
+host crate does not bundle or download it. VM construction validates the guest's
+imports, exported memory, and function signatures without executing guest code.
+The `run_v1` entry point identifies the wire protocol, including its JSON payloads
+and envelopes; incompatible artifacts fail during setup. Runtime resource limits
+and guest execution are checked on each call. Build and distribute the `.wasm`
+from the same repository revision as the host. Its maintained Rust/QuickJS source is
 in [`guests/codemode`](../../guests/codemode), with no npm dependencies. Generated
 WASM stays under Cargo's target directory.

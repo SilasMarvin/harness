@@ -40,12 +40,16 @@ use wasmtime::Caller;
 use wasmtime::Config;
 use wasmtime::Engine;
 use wasmtime::Extern;
+use wasmtime::ExternType;
+use wasmtime::FuncType;
+use wasmtime::InstancePre;
 use wasmtime::Linker;
 use wasmtime::Memory;
 use wasmtime::Module;
 use wasmtime::Store;
 use wasmtime::StoreLimits;
 use wasmtime::StoreLimitsBuilder;
+use wasmtime::ValType;
 struct HostState {
     cx: Cx,
     allowed: Vec<String>,
@@ -76,10 +80,9 @@ impl Drop for HostState {
         self.stats.discarded.fetch_add(self.ready.len(), Ordering::SeqCst);
     }
 }
-/// A compiled guest module, shared across calls with independent runtime state.
+/// A compiled and linked guest module, shared across calls with independent runtime state.
 pub struct Vm {
-    engine: Engine,
-    module: Module,
+    instance: InstancePre<HostState>,
     limits: Limits,
 }
 /// Startup resource policy. Per-call options may only lower these bounds.
@@ -230,8 +233,8 @@ impl Vm {
     pub fn new(path: &str) -> Result<Self> {
         Self::from_bytes(&std::fs::read(path)?)
     }
-    /// Compile an explicitly supplied portable guest artifact. Initialize outside the async
-    /// execution path; compilation is synchronous setup.
+    /// Compile and validate an explicitly supplied portable guest artifact. Initialize outside
+    /// the async execution path; compilation is synchronous setup and does not run guest code.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         Self::from_bytes_with_limits(bytes, Limits::default())
     }
@@ -242,16 +245,33 @@ impl Vm {
         config.consume_fuel(true).max_wasm_stack(limits.wasm_stack);
         let engine = Engine::new(&config)?;
         let module = Module::new(&engine, bytes)?;
-        let imports =
-            module.imports().map(|i| format!("{}.{}", i.module(), i.name())).collect::<Vec<_>>();
+        let mut linker = Linker::new(&engine);
+        linker.func_wrap("env", "__rquickjs_host_now_us", || -> f64 {
+            harness_core::now_millis() as f64 * 1000.0
+        })?;
+        bridge::install(&mut linker)?;
+        let instance = linker.instantiate_pre(&module)?;
+        for (name, params, results) in [
+            ("allocate", &[ValType::I32][..], &[ValType::I32][..]),
+            ("release", &[ValType::I32, ValType::I32][..], &[][..]),
+            (
+                "run_v1",
+                &[ValType::I32, ValType::I32, ValType::I32, ValType::I32][..],
+                &[ValType::I64][..],
+            ),
+        ] {
+            ensure!(
+                matches!(module.get_export(name), Some(ExternType::Func(actual))
+                    if FuncType::eq(&actual, &FuncType::new(&engine, params.iter().cloned(), results.iter().cloned()))),
+                "incompatible guest export: {name}"
+            );
+        }
         ensure!(
-            imports.len() == 3
-                && imports.iter().all(|s| s == "env.__rquickjs_host_now_us"
-                    || s == "harness.tool_start"
-                    || s == "harness.tool_next"),
-            "unexpected imports: {imports:?}"
+            matches!(module.get_export("memory"), Some(ExternType::Memory(memory))
+                if !memory.is_64() && !memory.is_shared()),
+            "guest requires exported unshared 32-bit memory"
         );
-        Ok(Self { engine, module, limits })
+        Ok(Self { instance, limits })
     }
     async fn execute(
         &self,
@@ -271,7 +291,7 @@ impl Vm {
         let deadline =
             Instant::now().checked_add(timeout).ok_or_else(|| anyhow!("deadline overflow"))?;
         let mut store = Store::new(
-            &self.engine,
+            self.instance.module().engine(),
             HostState {
                 cx,
                 allowed: names.to_vec(),
@@ -296,16 +316,11 @@ impl Vm {
         store.limiter(|state| &mut state.limits);
         store.set_fuel(self.limits.fuel)?;
         store.fuel_async_yield_interval(Some(self.limits.fuel_yield))?;
-        let mut linker = Linker::new(&self.engine);
-        linker.func_wrap("env", "__rquickjs_host_now_us", || -> f64 {
-            harness_core::now_millis() as f64 * 1000.0
-        })?;
-        bridge::install(&mut linker)?;
-        let instance = linker.instantiate_async(&mut store, &self.module).await?;
+        let instance = self.instance.instantiate_async(&mut store).await?;
         let mem = instance.get_memory(&mut store, "memory").ok_or_else(|| anyhow!("no memory"))?;
         let allocate = instance.get_typed_func::<i32, i32>(&mut store, "allocate")?;
         let release = instance.get_typed_func::<(i32, i32), ()>(&mut store, "release")?;
-        let run = instance.get_typed_func::<(i32, i32, i32, i32), i64>(&mut store, "run")?;
+        let run = instance.get_typed_func::<(i32, i32, i32, i32), i64>(&mut store, "run_v1")?;
         let ptr = allocate.call_async(&mut store, code.len() as i32).await?;
         mem.write(&mut store, ptr as usize, code.as_bytes())?;
         let packed = match run
