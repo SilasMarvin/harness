@@ -67,6 +67,8 @@ where
                     blocks[index] = Some(block);
                 }
                 StreamEvent::ContentBlockDelta { index, delta } => {
+                    let arguments_progress = matches!(&delta,
+                        ContentDelta::InputJsonDelta { partial_json } if !partial_json.is_empty());
                     match &delta {
                         ContentDelta::TextDelta { text } => {
                             yield ProviderEvent::Delta(Delta::Text(text.clone()));
@@ -85,6 +87,9 @@ where
                     if let Err(e) = slot.apply_delta(delta) {
                         yield ProviderEvent::Error(e);
                         return;
+                    }
+                    if arguments_progress {
+                        yield ProviderEvent::Progress(harness_core::ProviderProgress::ToolArguments);
                     }
                 }
                 StreamEvent::MessageDelta { delta, usage: msg_usage } => {
