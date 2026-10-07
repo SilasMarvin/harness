@@ -1,4 +1,4 @@
-// Ported from Pi 0.84.4; see LICENSE.pi and tests/CONTRACT.md.
+// Ported from Pi 0.84.4; see LICENSE.pi.
 use serde::Deserialize;
 use serde::Serialize;
 

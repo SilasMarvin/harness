@@ -66,6 +66,7 @@ pub fn read_variant(path: PathBuf) -> PathBuf {
 pub fn io_error(error: &std::io::Error, operation: &str, path: &Path) -> String {
     let (code, message) = match error.kind() {
         std::io::ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
+        std::io::ErrorKind::AlreadyExists => ("EEXIST", "file already exists"),
         std::io::ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
         std::io::ErrorKind::IsADirectory => ("EISDIR", "illegal operation on a directory"),
         std::io::ErrorKind::NotADirectory => ("ENOTDIR", "not a directory"),
@@ -73,4 +74,47 @@ pub fn io_error(error: &std::io::Error, operation: &str, path: &Path) -> String 
         _ => return format!("{error}, {operation} '{}'", path.display()),
     };
     format!("{code}: {message}, {operation} '{}'", path.display())
+}
+
+#[cfg(unix)]
+pub(super) fn access(path: &Path, write: bool) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mode = libc::R_OK | if write { libc::W_OK } else { 0 };
+    // SAFETY: path is NUL-terminated and access does not retain the pointer.
+    if unsafe { libc::access(path.as_ptr(), mode) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+#[cfg(not(unix))]
+pub(super) fn access(path: &Path, write: bool) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().read(true).write(write).open(path).map(|_| ())
+}
+
+pub(super) fn error_code(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "ENOENT",
+        std::io::ErrorKind::PermissionDenied => {
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::EPERM) {
+                return "EPERM";
+            }
+            "EACCES"
+        }
+        std::io::ErrorKind::NotADirectory => "ENOTDIR",
+        _ => "EIO",
+    }
+}
+
+pub(super) fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::IsADirectory {
+            "EISDIR: illegal operation on a directory, read".into()
+        } else {
+            io_error(&error, "open", path)
+        }
+    })
 }

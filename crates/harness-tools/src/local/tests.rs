@@ -223,16 +223,15 @@ async fn caller_configuration_changes_limits_and_environment_without_auto_regist
         ..Default::default()
     };
     let read_tool = LocalTool::new(
-        "read",
         dir.path().into(),
-        ReadFileOptions {
+        LocalToolOptions::Read(ReadFileOptions {
             output: OutputLimits { max_lines: 2, max_bytes: 100 },
             ..Default::default()
-        }
-        .into(),
+        }),
     )
     .unwrap();
-    let bash_tool = LocalTool::new("bash", dir.path().into(), bash_options.into()).unwrap();
+    let bash_tool =
+        LocalTool::new(dir.path().into(), LocalToolOptions::Bash(bash_options)).unwrap();
     assert!(read_tool.description().contains("2 lines"));
     let read = read_tool.execute(json!({"path":"page"}), CancellationToken::new()).await.unwrap();
     assert_eq!(text_of(&read), "one\ntwo\n\n[Showing lines 1-2 of 4. Use offset=3 to continue.]");
@@ -285,14 +284,12 @@ fn rejected_configuration_and_path_resolution() {
 async fn sustained_stdout_and_stderr_are_both_drained() {
     let dir = tempfile::tempdir().unwrap();
     let tool = LocalTool::new(
-        "bash",
         dir.path().into(),
-        BashOptions {
+        LocalToolOptions::Bash(BashOptions {
             environment: Some(BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())])),
             output_directory: dir.path().into(),
             ..Default::default()
-        }
-        .into(),
+        }),
     )
     .unwrap();
     let output = tokio::time::timeout(std::time::Duration::from_secs(15), tool.execute(

@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::FileOptions;
 use crate::ToolError;
 use crate::local::LocalTool;
+use crate::local::options::LocalToolOptions;
 
 pub struct EditFileTool {
     inner: LocalTool,
@@ -19,7 +20,7 @@ impl EditFileTool {
         Self::with_options(cwd, FileOptions::default())
     }
     pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, ToolError> {
-        LocalTool::new("edit", cwd.into(), options.into())
+        LocalTool::new(cwd.into(), LocalToolOptions::Edit(options))
             .map(|inner| Self { inner })
             .map_err(|message| ToolError::InvalidArguments { message })
     }

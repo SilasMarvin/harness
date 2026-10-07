@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::ReadFileOptions;
 use crate::ToolError;
 use crate::local::LocalTool;
+use crate::local::options::LocalToolOptions;
 
 pub struct ReadFileTool {
     inner: LocalTool,
@@ -22,7 +23,7 @@ impl ReadFileTool {
         cwd: impl Into<PathBuf>,
         options: ReadFileOptions,
     ) -> Result<Self, ToolError> {
-        LocalTool::new("read", cwd.into(), options.into())
+        LocalTool::new(cwd.into(), LocalToolOptions::Read(options))
             .map(|inner| Self { inner })
             .map_err(|message| ToolError::InvalidArguments { message })
     }

@@ -187,7 +187,6 @@ pub async fn run(
     timeout: Option<f64>,
     cancel: CancellationToken,
     options: &super::BashOptions,
-    limits: super::OutputLimits,
 ) -> Result<String, String> {
     let timeout = timeout.or(options.default_timeout.map(|t| t.as_secs_f64()));
     if let Some(t) = timeout {
@@ -218,6 +217,15 @@ pub async fn run(
         .as_ref()
         .map(|prefix| format!("{prefix}\n{command}"))
         .unwrap_or_else(|| command.to_owned());
+    let deadline = timeout
+        .map(|t| {
+            let duration = Duration::try_from_secs_f64(t)
+                .map_err(|_| "Invalid timeout: duration is not representable".to_string())?;
+            tokio::time::Instant::now()
+                .checked_add(duration)
+                .ok_or_else(|| "Invalid timeout: deadline is not representable".to_string())
+        })
+        .transpose()?;
     let mut process = tokio::process::Command::new(shell);
     process
         .args(["-c", &command])
@@ -237,19 +245,13 @@ pub async fn run(
     let mut out = [0u8; 8192];
     let mut err = [0u8; 8192];
     let (mut out_open, mut err_open) = (true, true);
-    let mut capture =
-        Capture { limits, directory: options.output_directory.clone(), ..Default::default() };
+    let mut capture = Capture {
+        limits: options.output,
+        directory: options.output_directory.clone(),
+        ..Default::default()
+    };
     let mut exited = None;
     let mut idle = tokio::time::Instant::now();
-    let deadline = timeout
-        .map(|t| {
-            let duration = Duration::try_from_secs_f64(t)
-                .map_err(|_| "Invalid timeout: duration is not representable".to_string())?;
-            tokio::time::Instant::now()
-                .checked_add(duration)
-                .ok_or_else(|| "Invalid timeout: deadline is not representable".to_string())
-        })
-        .transpose()?;
     let timer = async {
         match deadline {
             Some(d) => tokio::time::sleep_until(d).await,
@@ -263,12 +265,29 @@ pub async fn run(
             break;
         }
         tokio::select! {
-            _=cancel.cancelled()=>{failure=Some("Command aborted".to_string());break;}
-            _=&mut timer=>{failure=Some(format!("Command timed out after {} seconds",timeout.expect("timeout exists")));break;}
-            read=stdout.read(&mut out),if out_open=>{let n=read.map_err(|e|e.to_string())?;if n==0{out_open=false;}else{capture.append(&out[..n])?;idle=tokio::time::Instant::now();}}
-            read=stderr.read(&mut err),if err_open=>{let n=read.map_err(|e|e.to_string())?;if n==0{err_open=false;}else{capture.append(&err[..n])?;idle=tokio::time::Instant::now();}}
-            status=child.wait(),if exited.is_none()=>{exited=Some(status.map_err(|e|e.to_string())?.code());idle=tokio::time::Instant::now();}
-            _=tokio::time::sleep_until(idle+options.exit_drain_grace),if exited.is_some()=>{break;}
+            _ = cancel.cancelled() => {
+                failure = Some("Command aborted".to_string());
+                break;
+            }
+            _ = &mut timer => {
+                failure = Some(format!("Command timed out after {} seconds", timeout.expect("timeout exists")));
+                break;
+            }
+            read = stdout.read(&mut out), if out_open => {
+                let n = read.map_err(|e| e.to_string())?;
+                if n == 0 { out_open = false; }
+                else { capture.append(&out[..n])?; idle = tokio::time::Instant::now(); }
+            }
+            read = stderr.read(&mut err), if err_open => {
+                let n = read.map_err(|e| e.to_string())?;
+                if n == 0 { err_open = false; }
+                else { capture.append(&err[..n])?; idle = tokio::time::Instant::now(); }
+            }
+            status = child.wait(), if exited.is_none() => {
+                exited = Some(status.map_err(|e| e.to_string())?.code());
+                idle = tokio::time::Instant::now();
+            }
+            _ = tokio::time::sleep_until(idle + options.exit_drain_grace), if exited.is_some() => break,
         }
     }
     if failure.is_some() {

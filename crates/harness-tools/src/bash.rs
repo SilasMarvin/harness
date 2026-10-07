@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::BashOptions;
 use crate::ToolError;
 use crate::local::LocalTool;
+use crate::local::options::LocalToolOptions;
 
 pub struct BashTool {
     inner: LocalTool,
@@ -19,7 +20,7 @@ impl BashTool {
         Self::with_options(cwd, BashOptions::default())
     }
     pub fn with_options(cwd: impl Into<PathBuf>, options: BashOptions) -> Result<Self, ToolError> {
-        LocalTool::new("bash", cwd.into(), options.into())
+        LocalTool::new(cwd.into(), LocalToolOptions::Bash(options))
             .map(|inner| Self { inner })
             .map_err(|message| ToolError::InvalidArguments { message })
     }

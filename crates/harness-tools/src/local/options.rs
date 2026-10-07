@@ -75,56 +75,65 @@ pub struct ReadFileOptions {
     pub output: OutputLimits,
     pub images: ImageOptions,
 }
-#[derive(Clone, Debug, Default)]
-pub(crate) struct LocalToolOptions {
-    pub output: OutputLimits,
-    pub images: ImageOptions,
-    pub bash: BashOptions,
-    pub home: Option<PathBuf>,
-}
-impl From<FileOptions> for LocalToolOptions {
-    fn from(options: FileOptions) -> Self {
-        Self { home: options.home, ..Default::default() }
-    }
-}
-impl From<ReadFileOptions> for LocalToolOptions {
-    fn from(options: ReadFileOptions) -> Self {
-        Self {
-            home: options.files.home,
-            output: options.output,
-            images: options.images,
-            ..Default::default()
-        }
-    }
-}
-impl From<BashOptions> for LocalToolOptions {
-    fn from(options: BashOptions) -> Self {
-        Self { output: options.output, bash: options, ..Default::default() }
-    }
+#[derive(Clone, Debug)]
+pub(crate) enum LocalToolOptions {
+    Read(ReadFileOptions),
+    Write(FileOptions),
+    Edit(FileOptions),
+    Bash(BashOptions),
 }
 impl LocalToolOptions {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Read(_) => "read",
+            Self::Write(_) => "write",
+            Self::Edit(_) => "edit",
+            Self::Bash(_) => "bash",
+        }
+    }
+    pub(crate) fn files(&self) -> Option<&FileOptions> {
+        match self {
+            Self::Read(options) => Some(&options.files),
+            Self::Write(options) | Self::Edit(options) => Some(options),
+            Self::Bash(_) => None,
+        }
+    }
+    pub(crate) fn output(&self) -> OutputLimits {
+        match self {
+            Self::Read(options) => options.output,
+            Self::Bash(options) => options.output,
+            Self::Write(_) | Self::Edit(_) => OutputLimits::default(),
+        }
+    }
     pub(crate) fn validate(&self) -> Result<(), String> {
-        for limit in [self.output] {
-            if limit.max_lines == 0 || limit.max_bytes == 0 || limit.max_bytes > usize::MAX / 4 {
-                return Err("output limits must be positive and representable".into());
+        let output = self.output();
+        if output.max_lines == 0 || output.max_bytes == 0 || output.max_bytes > usize::MAX / 4 {
+            return Err("output limits must be positive and representable".into());
+        }
+        if let Self::Read(options) = self {
+            let images = &options.images;
+            if images.max_width == 0
+                || images.max_height == 0
+                || images.max_encoded_bytes == 0
+                || !(1..=100).contains(&images.jpeg_quality)
+            {
+                return Err(
+                    "image dimensions/byte limit must be positive and JPEG quality must be 1..=100"
+                        .into(),
+                );
             }
         }
-        if self.images.max_width == 0
-            || self.images.max_height == 0
-            || self.images.max_encoded_bytes == 0
-            || !(1..=100).contains(&self.images.jpeg_quality)
-        {
-            return Err(
-                "image dimensions/byte limit must be positive and JPEG quality must be 1..=100"
-                    .into(),
-            );
-        }
-        if self.bash.max_timeout.is_zero()
-            || self.bash.default_timeout.is_some_and(|t| t.is_zero() || t > self.bash.max_timeout)
-        {
-            return Err(
-                "default Bash timeout must be positive and no greater than max_timeout".into()
-            );
+        if let Self::Bash(options) = self {
+            if options.max_timeout.is_zero()
+                || options.default_timeout.is_some_and(|t| t.is_zero() || t > options.max_timeout)
+            {
+                return Err(
+                    "default Bash timeout must be positive and no greater than max_timeout".into(),
+                );
+            }
+            if std::time::Instant::now().checked_add(options.exit_drain_grace).is_none() {
+                return Err("Bash exit drain grace must be representable as a deadline".into());
+            }
         }
         Ok(())
     }

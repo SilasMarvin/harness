@@ -149,3 +149,95 @@ async fn public_read_finds_all_case_variants_of_screenshot_ampm() {
     }
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn missing_read_reports_the_access_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let read = ReadFileTool::new(dir.path()).unwrap();
+    let error = read.call(json!({"path":"missing"}), Cx::for_test(&harness)).await.unwrap_err();
+    let expected = format!(
+        "ENOENT: no such file or directory, access '{}'",
+        dir.path().join("missing").display()
+    );
+    assert!(matches!(error, Error::Tool(text) if text == expected));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabling_resize_preserves_native_image_bytes_without_decoding() {
+    use base64::Engine;
+    use harness_core::Image;
+    use harness_tools::ImageOptions;
+    let dir = tempfile::tempdir().unwrap();
+    // Magic identifies GIF, but these bytes cannot be decoded as an image.
+    let bytes = b"GIF89a";
+    std::fs::write(dir.path().join("image"), bytes).unwrap();
+    let harness = Harness::builder().build();
+    let read = ReadFileTool::with_options(
+        dir.path(),
+        ReadFileOptions {
+            images: ImageOptions { auto_resize: false, ..Default::default() },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let content = read.call(json!({"path":"image"}), Cx::for_test(&harness)).await.unwrap();
+    assert_eq!(text_of(&content), "Read image file [image/gif]");
+    let image = content[1].as_any().downcast_ref::<Image>().unwrap();
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap(), bytes);
+    harness.shutdown().await;
+}
+
+#[test]
+fn unrepresentable_drain_grace_is_rejected_before_spawning() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        BashTool::with_options(
+            dir.path(),
+            BashOptions { exit_drain_grace: Duration::MAX, ..Default::default() }
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn reading_a_directory_reports_the_read_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let error = ReadFileTool::new(dir.path())
+        .unwrap()
+        .call(json!({"path":"."}), Cx::for_test(&harness))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Tool(text) if text == "EISDIR: illegal operation on a directory, read")
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn unrepresentable_timeout_is_rejected_before_shell_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let bash = BashTool::with_options(
+        dir.path(),
+        BashOptions {
+            max_timeout: Duration::MAX,
+            shell: Some(dir.path().join("nonexistent-shell")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let error = bash
+        .call(
+            json!({"command":"true", "timeout": Duration::MAX.as_secs_f64()}),
+            Cx::for_test(&harness),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Tool(text) if text == "Invalid timeout: duration is not representable")
+    );
+    harness.shutdown().await;
+}

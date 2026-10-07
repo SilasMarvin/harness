@@ -88,6 +88,9 @@ fn encode(image: &DynamicImage, quality: Option<u8>) -> Result<Vec<u8>, image::I
 
 pub fn read(bytes: &[u8], mime: &str, options: &ImageOptions) -> Content {
     let processed = (|| -> Result<(Vec<u8>, String, Vec<String>), image::ImageError> {
+        if !options.auto_resize && mime != "image/bmp" {
+            return Ok((bytes.to_vec(), mime.into(), Vec::new()));
+        }
         let format = ImageFormat::from_mime_type(mime).expect("supported format");
         let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
         reader.no_limits();
