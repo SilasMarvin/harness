@@ -27,6 +27,7 @@ struct GatedJournal {
     inner: Arc<MemoryJournal>,
     armed: AtomicBool,
     fail: bool,
+    panic: AtomicBool,
     entered: Notify,
     release: Notify,
 }
@@ -51,6 +52,7 @@ impl GatedJournal {
             inner: MemoryJournal::new(),
             armed: AtomicBool::new(armed),
             fail,
+            panic: AtomicBool::new(false),
             entered: Notify::new(),
             release: Notify::new(),
         })
@@ -68,6 +70,7 @@ impl Journal for GatedJournal {
         }
         self.entered.notify_one();
         self.release.notified().await;
+        assert!(!self.panic.load(Ordering::SeqCst), "gated append panicked");
         if self.fail { Err(Error::Journal("gated append failed".into())) } else { Ok(()) }
     }
 
@@ -203,4 +206,82 @@ async fn failed_session_append_reports_journal_error_and_is_not_observed() {
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await.unwrap();
     assert_observed_matches_journal(&journal, &observed);
     assert_eq!(journal.inner.records().len(), 2);
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct CustomRecord(AgentId);
+
+#[typetag::serde(name = "writer_custom_record")]
+impl Event for CustomRecord {
+    fn agent(&self) -> Option<AgentId> {
+        Some(self.0)
+    }
+    fn durable(&self) -> bool {
+        true
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct DropRecord {
+    journal: Arc<GatedJournal>,
+    abandoned: Arc<Notify>,
+    append_after: bool,
+}
+
+#[async_trait]
+impl Policy for DropRecord {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        self.journal.armed.store(true, Ordering::SeqCst);
+        let mut record = Box::pin(session.cx().record(CustomRecord(session.cx().agent_id())));
+        tokio::select! {
+            _ = self.journal.entered.notified() => {},
+            result = &mut record => panic!("write settled before its gate: {result:?}"),
+        }
+        drop(record);
+        self.abandoned.notify_one();
+        if self.append_after {
+            session.push(Message::assistant("must not follow a failed record")).await?;
+        }
+        Ok(Arc::new(Message::assistant("done")))
+    }
+}
+
+#[tokio::test]
+async fn abandoned_custom_write_failure_reaches_later_appends_and_agent_finish() {
+    for panic in [false, true] {
+        for append_after in [false, true] {
+            let journal = GatedJournal::new(false, true);
+            journal.panic.store(panic, Ordering::SeqCst);
+            let _release = ReleaseOnDrop(journal.clone());
+            let observed = Arc::new(Observed::default());
+            let abandoned = Arc::new(Notify::new());
+            let harness =
+                Harness::builder().journal(journal.clone()).observer(observed.clone()).build();
+            let policy =
+                DropRecord { journal: journal.clone(), abandoned: abandoned.clone(), append_after };
+            let mut handle = harness
+                .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(policy)))
+                .execute()
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), abandoned.notified()).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(25), handle.join()).await.is_err());
+            journal.release.notify_one();
+            let result = tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap();
+            harness.shutdown().await;
+            assert!(
+                matches!(&result, Err(Error::Journal(message)) if message.contains("gated append")),
+                "{result:?}"
+            );
+            assert_observed_matches_journal(&journal, &observed);
+            let records = journal.inner.records();
+            assert_eq!(records.len(), 2, "failed record must block later history writes");
+            let finished =
+                records[1].event.as_any().downcast_ref::<harness_core::AgentFinished>().unwrap();
+            assert!(finished.message.is_none());
+            assert!(finished.error.as_ref().is_some_and(|error| error.contains("gated append")));
+        }
+    }
 }

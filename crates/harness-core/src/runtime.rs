@@ -143,13 +143,19 @@ impl Journal for Released {
 /// journal append through the hand-off to observers, so the journal and every observer see the
 /// agent's events in the same order even when its tools record concurrently.
 pub(crate) struct Writer {
-    /// The agent's `AgentFinished` has been written; nothing more is.
-    finished: Arc<tokio::sync::Mutex<bool>>,
+    state: Arc<tokio::sync::Mutex<WriteState>>,
+}
+
+#[derive(Default)]
+struct WriteState {
+    finished: bool,
+    /// Retained even when the caller abandons the shielded write.
+    failure: Option<Error>,
 }
 
 impl Writer {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { finished: Arc::new(tokio::sync::Mutex::new(false)) })
+        Arc::new(Self { state: Arc::new(tokio::sync::Mutex::new(WriteState::default())) })
     }
 
     /// Journal durable `events`, then emit them to observers. Fails with [`Error::Closed`] once
@@ -159,36 +165,77 @@ impl Writer {
         rt: &RuntimeShared,
         events: Vec<Arc<dyn Event>>,
     ) -> Result<()> {
-        self.write(rt, events, false).await
+        let state = self.state.clone().lock_owned().await;
+        if state.finished {
+            return Err(Error::Closed);
+        }
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        Self::write(rt, state, events).await
     }
 
     /// Record the agent's `AgentFinished`. Every later write fails with [`Error::Closed`], even if
     /// this one fails.
-    async fn finish(&self, rt: &RuntimeShared, finished: AgentFinished) -> Result<()> {
-        self.write(rt, vec![Arc::new(finished)], true).await
+    async fn finish(
+        &self,
+        rt: &RuntimeShared,
+        agent: AgentId,
+        cancel_cause: Option<CancelCause>,
+        result: Result<Arc<Message>>,
+    ) -> Result<Arc<Message>> {
+        let mut state = self.state.clone().lock_owned().await;
+        if state.finished {
+            return Err(Error::Closed);
+        }
+        state.finished = true;
+        let result = match (&state.failure, result) {
+            (Some(failure), Err(error)) if failure.to_string() != error.to_string() => {
+                Err(Error::Journal(format!("{failure} (the agent had failed: {error})")))
+            }
+            (Some(failure), _) => Err(failure.clone()),
+            (None, result) => result,
+        };
+        let message = result.as_ref().ok().cloned();
+        let error = result.as_ref().err().map(ToString::to_string);
+        let finished = AgentFinished { agent, message, error: error.clone(), cancel_cause };
+        match Self::write(rt, state, vec![Arc::new(finished)]).await {
+            Ok(()) => result,
+            Err(Error::Journal(e)) => Err(Error::Journal(match error {
+                Some(agent_error) => format!("{e} (the agent had failed: {agent_error})"),
+                None => e,
+            })),
+            Err(e) => Err(e),
+        }
     }
 
     async fn write(
-        &self,
         rt: &RuntimeShared,
+        mut state: tokio::sync::OwnedMutexGuard<WriteState>,
         events: Vec<Arc<dyn Event>>,
-        last: bool,
     ) -> Result<()> {
-        let mut finished = self.finished.clone().lock_owned().await;
-        if *finished {
-            return Err(Error::Closed);
-        }
-        *finished = last;
         let journal = rt.journal();
         let observers = rt.events.clone();
         // Runs to completion even if the caller is dropped, so an event that reaches the journal
         // always reaches observers too, and the lock is held until it has.
         let write = rt.tasks.spawn(async move {
-            let _finished = finished;
-            journal.append(&events).await.map_err(|e| match e {
-                Error::Journal(_) => e,
-                other => Error::Journal(other.to_string()),
-            })?;
+            let result = AssertUnwindSafe(async { journal.append(&events).await })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|panic| {
+                    Err(Error::Journal(format!(
+                        "journal write panicked: {}",
+                        panic_message(&panic)
+                    )))
+                })
+                .map_err(|e| match e {
+                    Error::Journal(_) => e,
+                    other => Error::Journal(other.to_string()),
+                });
+            if let Err(error) = result {
+                state.failure.get_or_insert_with(|| error.clone());
+                return Err(error);
+            }
             for ev in events {
                 let _ = observers.send(ev);
             }
@@ -748,7 +795,7 @@ impl Terminal<Spawn> for SpawnTerminal {
                     }
                     other => other,
                 };
-                let result = finish(&shared, &writer, child_id, cause, result).await;
+                let result = writer.finish(&shared, child_id, cause, result).await;
                 // Only now may the id be resumed: its `AgentFinished` precedes a resume's
                 // `AgentSpawned`.
                 drop(running);
@@ -783,27 +830,6 @@ impl Drop for AgentCompletion {
                 "agent task dropped before completion".into(),
             ))));
         }
-    }
-}
-
-/// Journal the agent's `AgentFinished`. A failed write replaces the agent's result.
-async fn finish(
-    shared: &RuntimeShared,
-    writer: &Writer,
-    agent: AgentId,
-    cancel_cause: Option<CancelCause>,
-    result: Result<Arc<Message>>,
-) -> Result<Arc<Message>> {
-    let message = result.as_ref().ok().cloned();
-    let error = result.as_ref().err().map(|e| e.to_string());
-    let finished = AgentFinished { agent, message, error: error.clone(), cancel_cause };
-    match writer.finish(shared, finished).await {
-        Ok(()) => result,
-        Err(Error::Journal(e)) => Err(Error::Journal(match error {
-            Some(agent_error) => format!("{e} (the agent had failed: {agent_error})"),
-            None => e,
-        })),
-        Err(e) => Err(e),
     }
 }
 

@@ -391,7 +391,8 @@ impl Cx {
     /// It takes its place in the agent's order: the journal and every observer see it in the same
     /// position relative to the agent's other durable events. Returns once it is journaled; a
     /// failed write is an [`Error::Journal`]. A write that has started completes even if this
-    /// future is dropped, as when a cancel aborts the calling tool.
+    /// future is dropped, as when a cancel aborts the calling tool. Its failure still fails
+    /// subsequent writes and the agent's finish, even if its caller no longer observes it.
     ///
     /// Fails with [`Error::InvalidEvent`] for a telemetry event, an event that does not belong to
     /// this agent, and the runtime's own durable events ([`AgentSpawned`], [`MessageAppended`],

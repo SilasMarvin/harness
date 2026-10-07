@@ -420,7 +420,13 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
             .execute()
             .await
             .unwrap();
-        assert!(matches!(h.join().await, Err(Error::Cancelled)));
+        let result = h.join().await;
+        match mode {
+            Failure::Pause => assert!(matches!(result, Err(Error::Cancelled))),
+            Failure::Before | Failure::After => {
+                assert!(matches!(result, Err(Error::Journal(_))), "{result:?}");
+            }
+        }
         let id = h.id();
         harness.shutdown().await;
         let harness = Harness::builder().journal(inner).build();
