@@ -8,6 +8,7 @@ use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Message;
 use harness_core::ModelParams;
+use harness_core::OwnedAgents;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::Text;
@@ -85,58 +86,71 @@ impl Tool for ReviewTool {
             );
         }
 
-        let policy: Arc<dyn Policy> = Arc::new(Collaborative::new().exit_on_tool("finish_review"));
+        let (cx, owner) = cx.with_owned_agents(usize::MAX);
+        let _cancel = CancelOwned(owner.clone());
+        let result: Result<Content, harness_core::Error> = async {
+            let policy: Arc<dyn Policy> = Arc::new(Collaborative::new().exit_on_tool("finish_review"));
 
-        // Each agent needs the other's address as a peer before either is spawned.
-        let m1 = cx.mailbox();
-        let m2 = cx.mailbox();
-        let a1 =
-            build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m2.address());
-        let a2 =
-            build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m1.address());
+            // Each agent needs the other's address as a peer before either is spawned.
+            let m1 = cx.mailbox();
+            let m2 = cx.mailbox();
+            let a1 =
+                build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m2.address());
+            let a2 =
+                build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m1.address());
 
-        // The kickoff goes into each agent's seed history. The agent
-        // loop's first call to the model sees it as the first user
-        // message. No inbox push is needed before spawn — the seed
-        // is set atomically with the task start, so there's no
-        // race between "agent drains" and "kickoff lands".
-        let ctx = repo_context::load();
-        let kickoff =
-            format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
-        let kickoff_msg = Arc::new(Message::user(kickoff));
+            // The seed makes the kickoff visible before either agent's first model call.
+            let ctx = repo_context::load();
+            let kickoff =
+                format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
+            let kickoff_msg = Arc::new(Message::user(kickoff));
 
-        let mut h1 = cx.spawn(a1).history(vec![kickoff_msg.clone()]).inbox(m1).execute().await?;
-        let mut h2 = cx.spawn(a2).history(vec![kickoff_msg.clone()]).inbox(m2).execute().await?;
+            let mut h1 = cx.spawn(a1).history(vec![kickoff_msg.clone()]).inbox(m1).execute().await?;
+            let mut h2 = cx.spawn(a2).history(vec![kickoff_msg.clone()]).inbox(m2).execute().await?;
 
-        // The Collaborative policy exits when the agent dispatches
-        // finish_review. Wait for both.
-        let m1_msg = h1
-            .join()
-            .await
-            .map_err(|e| ToolError::Execution { message: format!("m1 join: {e}") })?;
-        let m2_msg = h2
-            .join()
-            .await
-            .map_err(|e| ToolError::Execution { message: format!("m2 join: {e}") })?;
+            let (m1_msg, m2_msg) = tokio::try_join!(h1.join(), h2.join())?;
 
-        let s1 = extract_summary(&m1_msg);
-        let s2 = extract_summary(&m2_msg);
-        let body = match (s1, s2) {
-            (Some(a), Some(b)) => format!("--- Agent 1 ---\n{a}\n\n--- Agent 2 ---\n{b}"),
-            (Some(s), None) | (None, Some(s)) => {
-                format!("(only one agent called finish_review)\n\n{s}")
+            let s1 = extract_summary(&m1_msg);
+            let s2 = extract_summary(&m2_msg);
+            let body = match (s1, s2) {
+                (Some(a), Some(b)) => format!("--- Agent 1 ---\n{a}\n\n--- Agent 2 ---\n{b}"),
+                (Some(s), None) | (None, Some(s)) => {
+                    format!("(only one agent called finish_review)\n\n{s}")
+                }
+                (None, None) => {
+                    let diag = format!(
+                        "neither agent called finish_review.\n\nagent 1 last message: {}\n\nagent 2 last message: {}",
+                        describe_last(&m1_msg),
+                        describe_last(&m2_msg),
+                    );
+                    eprintln!("[review] {diag}");
+                    return Err(ToolError::Execution { message: diag }.into());
+                }
+            };
+            Ok(vec![Box::new(Text { text: body }) as Box<dyn Block>])
+        }
+        .await;
+        let outcomes = owner.cancel_and_wait().await;
+        if matches!(result, Err(harness_core::Error::Journal(_))) {
+            return result;
+        }
+        let mut shutdown = false;
+        for outcome in outcomes {
+            match outcome {
+                Err(error @ harness_core::Error::Journal(_)) => return Err(error),
+                Err(harness_core::Error::ShutDown) => shutdown = true,
+                _ => {}
             }
-            (None, None) => {
-                let diag = format!(
-                    "neither agent called finish_review.\n\nagent 1 last message: {}\n\nagent 2 last message: {}",
-                    describe_last(&m1_msg),
-                    describe_last(&m2_msg),
-                );
-                eprintln!("[review] {diag}");
-                return Err(ToolError::Execution { message: diag }.into());
-            }
-        };
-        Ok(vec![Box::new(Text { text: body }) as Box<dyn Block>])
+        }
+        if shutdown { Err(harness_core::Error::ShutDown) } else { result }
+    }
+}
+
+struct CancelOwned(OwnedAgents);
+
+impl Drop for CancelOwned {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -176,18 +190,32 @@ fn describe_last(msg: &Message) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use harness_core::AgentHandle;
+    use harness_core::AgentLease;
     use harness_core::Block;
     use harness_core::Content;
     use harness_core::Cx;
     use harness_core::Harness;
     use harness_core::Message;
+    use harness_core::Middleware;
+    use harness_core::Next;
     use harness_core::Role;
+    use harness_core::Session;
+    use harness_core::Spawn;
+    use harness_core::SpawnReq;
     use harness_core::Text;
     use harness_core::ToolUse;
     use harness_core::text_of;
+    use harness_testing::MemoryJournal;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
     use serde_json::json;
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -286,6 +314,111 @@ mod tests {
             tool.call(json!({ "task": "  " }), cx).await.expect_err("empty task must be rejected");
         assert!(err.to_string().contains("non-empty"));
         harness.shutdown().await;
+    }
+
+    struct PeerPolicy {
+        failure: Option<(Arc<Notify>, Arc<MemoryJournal>)>,
+    }
+
+    #[async_trait]
+    impl Policy for PeerPolicy {
+        async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+            if let Some((both_spawned, journal)) = &self.failure {
+                both_spawned.notified().await;
+                journal.fail_after(0);
+                return Err(harness_core::Error::Policy("peer failed".into()));
+            }
+            session.cx().cancel_token().cancelled().await;
+            Err(harness_core::Error::Cancelled)
+        }
+    }
+
+    struct ArrangePeers {
+        failed_peer: Option<usize>,
+        reject_second_spawn: bool,
+        spawned: AtomicUsize,
+        both_spawned: Arc<Notify>,
+        journal: Arc<MemoryJournal>,
+        leases: Mutex<Vec<AgentLease>>,
+    }
+
+    #[async_trait]
+    impl Middleware<Spawn> for ArrangePeers {
+        async fn handle(
+            &self,
+            mut req: SpawnReq,
+            next: Next<Spawn>,
+        ) -> harness_core::Result<AgentHandle> {
+            let peer = self.spawned.fetch_add(1, Ordering::SeqCst) + 1;
+            if peer == 2 && self.reject_second_spawn {
+                return Err(harness_core::Error::Policy("second peer spawn rejected".into()));
+            }
+            let failure = (self.failed_peer == Some(peer))
+                .then(|| (self.both_spawned.clone(), self.journal.clone()));
+            req.agent = Agent::new(ScriptedProvider::new([]), Arc::new(PeerPolicy { failure }));
+            let handle = next.run(req).await?;
+            self.leases.lock().unwrap().push(handle.lease());
+            if peer == 2 {
+                self.both_spawned.notify_one();
+            }
+            Ok(handle)
+        }
+    }
+
+    async fn review_failure(failed_peer: Option<usize>, reject_second_spawn: bool) {
+        let journal = MemoryJournal::new();
+        let peers = Arc::new(ArrangePeers {
+            failed_peer,
+            reject_second_spawn,
+            spawned: AtomicUsize::new(0),
+            both_spawned: Arc::new(Notify::new()),
+            journal: journal.clone(),
+            leases: Mutex::new(Vec::new()),
+        });
+        let harness = Harness::builder().journal(journal).layer_spawn(peers.clone()).build();
+        let tool = ReviewTool::new(ScriptedProvider::new([]), ModelParams::default(), "review");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            tool.call(json!({"task":"review failure fixture"}), Cx::for_test(&harness)),
+        )
+        .await;
+        let mut leases = std::mem::take(&mut *peers.leases.lock().unwrap());
+        let mut settled = true;
+        for lease in &mut leases {
+            settled &= tokio::time::timeout(Duration::from_millis(50), lease.wait()).await.is_ok();
+            lease.cancel();
+        }
+        for lease in &mut leases {
+            let _ = tokio::time::timeout(Duration::from_secs(2), lease.wait()).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await.unwrap();
+        if reject_second_spawn {
+            assert!(
+                matches!(&result, Ok(Err(harness_core::Error::Policy(error))) if error == "second peer spawn rejected"),
+                "the second spawn failure must be returned: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Ok(Err(harness_core::Error::Journal(error))) if error.contains("injected failure")),
+                "a failed peer journal must stay fatal: {result:?}"
+            );
+        }
+        assert!(settled, "review returned before its spawned peers finished");
+    }
+
+    #[tokio::test]
+    async fn first_peer_journal_failure_settles_the_other_peer() {
+        review_failure(Some(1), false).await;
+    }
+
+    #[tokio::test]
+    async fn second_peer_journal_failure_interrupts_the_first_peer_join() {
+        review_failure(Some(2), false).await;
+    }
+
+    #[tokio::test]
+    async fn second_peer_spawn_failure_settles_the_first_peer() {
+        review_failure(None, true).await;
     }
 
     #[test]
