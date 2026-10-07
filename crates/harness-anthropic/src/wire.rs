@@ -2,7 +2,7 @@
 //!
 //! These match the public Messages API surface (see <https://docs.anthropic.com/en/api/messages>).
 //! They are kept crate-private; the adapter converts between them and the harness-core
-//! `Content` / `Block` types in `lib.rs`.
+//! `Content` / `Block` types in `request.rs`.
 
 use serde::Deserialize;
 use serde::Serialize;
