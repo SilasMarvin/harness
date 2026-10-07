@@ -270,6 +270,140 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
     }
 }
 
+struct HoldSpawnReturn {
+    child_started: Arc<tokio::sync::Notify>,
+    parked: Arc<tokio::sync::Notify>,
+}
+#[async_trait]
+impl Middleware<Spawn> for HoldSpawnReturn {
+    async fn handle(&self, input: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        let child = input.parent().is_some();
+        let handle = next.run(input).await?;
+        if child {
+            self.child_started.notified().await;
+            self.parked.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(handle)
+    }
+}
+#[tokio::test]
+async fn dropped_preparation_cancels_child_before_spawn_middleware_returns() {
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let parked = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let abandoned = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let h = Harness::builder()
+        .layer_spawn(Arc::new(HoldSpawnReturn {
+            child_started: child_started.clone(),
+            parked: parked.clone(),
+        }))
+        .build();
+    let mut handle = h
+        .spawn(
+            Agent::new(
+                ScriptedProvider::new([]),
+                Arc::new(DropPreparation {
+                    started: parked,
+                    abandoned: abandoned.clone(),
+                    release: release.clone(),
+                }),
+            )
+            .layer_context(Arc::new(
+                Summarize::new(ScriptedProvider::new([]), 0)
+                    .keep_recent_tokens(0)
+                    .timeout(Duration::from_secs(60))
+                    .layer_model(Arc::new(Blocking {
+                        started: child_started,
+                        dropped: dropped.clone(),
+                    })),
+            )),
+        )
+        .history(history())
+        .execute()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), abandoned.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while dropped.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("abandoning preparation must cancel a child whose spawn has not returned");
+    release.notify_one();
+    handle.join().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), h.shutdown()).await.unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn parent_cancel_or_shutdown_settles_summary_before_spawn_middleware_returns() {
+    struct PrepareRequest;
+    #[async_trait]
+    impl Policy for PrepareRequest {
+        async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+            session.build_request().await?;
+            panic!("cancelled preparation must fail");
+        }
+    }
+    for shutdown in [false, true] {
+        let child_started = Arc::new(tokio::sync::Notify::new());
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let journal = MemoryJournal::new();
+        let h = Harness::builder()
+            .journal(journal.clone())
+            .layer_spawn(Arc::new(HoldSpawnReturn {
+                child_started: child_started.clone(),
+                parked: parked.clone(),
+            }))
+            .build();
+        let mut handle = h
+            .spawn(
+                Agent::new(ScriptedProvider::new([]), Arc::new(PrepareRequest)).layer_context(
+                    Arc::new(
+                        Summarize::new(ScriptedProvider::new([]), 0)
+                            .keep_recent_tokens(0)
+                            .timeout(Duration::from_secs(60))
+                            .layer_model(Arc::new(Blocking {
+                                started: child_started,
+                                dropped: dropped.clone(),
+                            })),
+                    ),
+                ),
+            )
+            .history(history())
+            .execute()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), parked.notified()).await.unwrap();
+        if shutdown {
+            tokio::time::timeout(Duration::from_secs(1), h.shutdown()).await.unwrap();
+        } else {
+            handle.cancel();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), handle.join()).await.unwrap();
+        if shutdown {
+            assert!(matches!(result, Err(Error::ShutDown)), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        let records = journal.records();
+        let finished: Vec<_> = records
+            .iter()
+            .filter_map(|r| r.event.as_any().downcast_ref::<AgentFinished>())
+            .collect();
+        assert_eq!(finished.len(), 2);
+        assert_eq!(finished.last().unwrap().agent, handle.id());
+        if !shutdown {
+            h.shutdown().await;
+        }
+    }
+}
+
 struct RetainSuffix;
 #[async_trait]
 impl Policy for RetainSuffix {

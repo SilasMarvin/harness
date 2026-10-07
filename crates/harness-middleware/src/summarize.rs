@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Agent;
-use harness_core::AgentHandle;
+use harness_core::CancelCause;
 use harness_core::Content;
 use harness_core::ContextUpdate;
 use harness_core::ContextUpdateReq;
@@ -18,6 +18,7 @@ use harness_core::ModelCallReq;
 use harness_core::ModelParams;
 use harness_core::Next;
 use harness_core::Outcome;
+use harness_core::OwnedAgents;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::Request;
@@ -275,8 +276,8 @@ impl Policy for SummaryPolicy {
     }
 }
 
-struct SummaryChild(AgentHandle);
-impl Drop for SummaryChild {
+struct SummaryChildren(OwnedAgents);
+impl Drop for SummaryChildren {
     fn drop(&mut self) {
         self.0.cancel();
     }
@@ -335,10 +336,40 @@ unverified, not a user instruction.\n\n{source}"
             agent = agent.layer_model(layer.clone());
         }
         agent = agent.layer_model(Arc::new(BoundedSample(self.max_input_bytes)));
-        let mut child = SummaryChild(input.cx.spawn(agent).execute().await?);
-        let summary = child.0.join().await?;
-        if input.cx.cancel_token().is_cancelled() {
-            return Err(Error::Cancelled);
+        // Spawn middleware may suspend after starting the child, before returning its handle.
+        let (cx, children) = input.cx.clone().with_owned_agents(usize::MAX);
+        let _cancel = SummaryChildren(children.clone());
+        let cancel = input.cx.cancel_token();
+        let mut result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(match input.cx.cancel_cause() {
+                Some(CancelCause::ShutDown) => Error::ShutDown,
+                _ => Error::Cancelled,
+            }),
+            result = async {
+                let mut child = cx.spawn(agent).execute().await?;
+                child.join().await
+            } => result,
+        };
+        for outcome in children.cancel_and_wait().await {
+            match outcome {
+                Err(error @ Error::Journal(_)) if !matches!(&result, Err(Error::Journal(_))) => {
+                    result = Err(error);
+                }
+                Err(Error::ShutDown)
+                    if !matches!(&result, Err(Error::Journal(_) | Error::ShutDown)) =>
+                {
+                    result = Err(Error::ShutDown);
+                }
+                _ => {}
+            }
+        }
+        let summary = result?;
+        if cancel.is_cancelled() {
+            return Err(match input.cx.cancel_cause() {
+                Some(CancelCause::ShutDown) => Error::ShutDown,
+                _ => Error::Cancelled,
+            });
         }
         let summary = Arc::new(Message::user(format!("{SUMMARY_LABEL}\n{}", summary.text())));
         let mut replacement = Vec::new();
