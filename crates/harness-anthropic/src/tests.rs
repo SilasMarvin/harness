@@ -1174,3 +1174,14 @@ fn split_reversed_results_preserve_ids_errors_and_canonical_json_media() {
         "wire conversion cannot mutate canonical history"
     );
 }
+
+#[test]
+fn canonical_json_null_is_preserved_on_the_wire() {
+    let req = request(vec![Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+        id: "t".into(),
+        content: harness_core::json_content(serde_json::Value::Null).unwrap(),
+        is_error: false,
+    })]))]);
+    let wire = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(wire["messages"][0]["content"][0]["content"][0]["text"], "null");
+}

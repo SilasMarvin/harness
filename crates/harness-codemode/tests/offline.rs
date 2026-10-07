@@ -73,7 +73,7 @@ impl Tool for FixtureTool {
         self.name
     }
     fn description(&self) -> &str {
-        "Harmless local feasibility fixture"
+        "Harmless local fixture"
     }
     fn schema(&self) -> Value {
         if self.name == "echo" {
@@ -365,7 +365,7 @@ fn setup(
     ] {
         native.push(Arc::new(FixtureTool { name, trace: trace.clone() }));
     }
-    let code = Arc::new(CodeTool::new(vm, &native).unwrap());
+    let code = Arc::new(CodeTool::new(vm, native).unwrap());
     *alias.lock().unwrap() = Arc::downgrade(&code);
     let agent = Agent::new(provider.clone(), Arc::new(RunOnce))
         .layer_tool(Arc::new(Observe(trace, "agent")))

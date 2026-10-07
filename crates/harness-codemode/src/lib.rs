@@ -1,3 +1,9 @@
+//! A composable JavaScript tool backed by QuickJS in WebAssembly.
+//!
+//! Construct a [`Vm`] from a matching guest artifact, then give [`CodeTool::new`] the
+//! native tool collection to expose through JavaScript. The code tool implements
+//! [`Tool`] and can be registered alongside ordinary tools.
+
 mod bridge;
 
 use std::collections::VecDeque;
@@ -26,6 +32,7 @@ use harness_core::OwnedAgents;
 use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolSet;
+use harness_core::ToolSpec;
 use harness_core::programmatic_value;
 use serde_json::Value;
 use serde_json::json;
@@ -69,32 +76,50 @@ impl Drop for HostState {
         self.stats.discarded.fetch_add(self.ready.len(), Ordering::SeqCst);
     }
 }
+/// A compiled guest module, shared across calls with independent runtime state.
 pub struct Vm {
     engine: Engine,
     module: Module,
-    pub imports: Vec<String>,
     limits: Limits,
 }
 /// Startup resource policy. Per-call options may only lower these bounds.
 #[derive(Clone, Debug)]
 pub struct Limits {
+    /// Maximum script execution time; owned child cleanup may take longer.
     pub timeout: Duration,
+    /// QuickJS heap limit in bytes.
     pub qjs_memory: usize,
+    /// WebAssembly linear memory limit in bytes.
     pub wasm_memory: usize,
+    /// QuickJS stack limit in bytes.
     pub qjs_stack: usize,
+    /// WebAssembly stack limit in bytes.
     pub wasm_stack: usize,
+    /// Maximum WebAssembly fuel consumed per call.
     pub fuel: u64,
+    /// Fuel interval between cooperative executor yields.
     pub fuel_yield: u64,
+    /// Maximum UTF-8 JavaScript source length.
     pub source_bytes: usize,
+    /// Maximum serialized native completion size in bytes.
     pub bridge_bytes: usize,
+    /// Maximum error diagnostic length in bytes; at least 64.
     pub diagnostic_bytes: usize,
+    /// Maximum serialized output size in bytes.
     pub output_bytes: usize,
+    /// Maximum decoded bytes per emitted image.
     pub image_decoded_bytes: usize,
+    /// Maximum emitted content blocks, including cleanup notices.
     pub max_blocks: usize,
+    /// Maximum emitted image blocks.
     pub max_images: usize,
+    /// Maximum native calls and retained child-agent leases per invocation.
     pub max_calls: u32,
+    /// Maximum outstanding native calls and queued results.
     pub max_pending: usize,
+    /// Maximum combined serialized argument and queued-result bytes.
     pub pending_bytes: usize,
+    /// Maximum QuickJS Promise jobs executed per invocation.
     pub max_jobs: usize,
 }
 impl Default for Limits {
@@ -201,6 +226,7 @@ fn read(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32, bound: usize) ->
     Ok(String::from_utf8(bytes)?)
 }
 impl Vm {
+    /// Read and compile a guest artifact during synchronous application setup.
     pub fn new(path: &str) -> Result<Self> {
         Self::from_bytes(&std::fs::read(path)?)
     }
@@ -225,7 +251,7 @@ impl Vm {
                     || s == "harness.tool_next"),
             "unexpected imports: {imports:?}"
         );
-        Ok(Self { engine, module, imports, limits })
+        Ok(Self { engine, module, limits })
     }
     async fn execute(
         &self,
@@ -443,19 +469,6 @@ fn bounded_message(args: std::fmt::Arguments<'_>, cap: usize) -> Result<String> 
         .map_err(|_| anyhow!("native error exceeds bridge bound"))?;
     Ok(String::from_utf8(message.bytes)?)
 }
-#[cfg(test)]
-fn error_envelope(error: &Error, cap: usize) -> Result<String> {
-    let message = bounded_message(format_args!("{error}"), cap)?;
-    #[derive(serde::Serialize)]
-    struct Envelope<'a> {
-        ok: bool,
-        error: &'a str,
-    }
-    let mut encoded = BoundedBuffer { bytes: Vec::new(), cap };
-    serde_json::to_writer(&mut encoded, &Envelope { ok: false, error: &message })
-        .map_err(|_| anyhow!("native error envelope exceeds bridge bound"))?;
-    Ok(String::from_utf8(encoded.bytes)?)
-}
 fn validated_image(value: &Value, limits: &Limits) -> Result<Image> {
     ensure!(
         value.as_object().is_some_and(|fields| fields.len() == 3) && value["type"] == "image",
@@ -488,10 +501,11 @@ pub struct CodeTool {
     names: Vec<String>,
 }
 impl CodeTool {
-    /// Retain `tools` for nested execution and derive their JavaScript declarations.
+    /// Own one native tool collection and derive its JavaScript declarations.
     /// Only this wrapper needs to be registered on the agent to expose them through JavaScript.
-    pub fn new(vm: Arc<Vm>, tools: &[Arc<dyn Tool>]) -> Result<Self> {
-        let names = tools.iter().map(|t| t.name().to_string()).collect::<Vec<_>>();
+    pub fn new(vm: Arc<Vm>, tools: Vec<Arc<dyn Tool>>) -> Result<Self> {
+        let tools = Arc::new(ToolSet::new(tools));
+        let names = tools.specs().iter().map(|tool| tool.name.clone()).collect::<Vec<_>>();
         ensure!(
             names.iter().all(|name| !name.is_empty() && name.len() <= 128),
             "invalid native tool name for bridge"
@@ -500,15 +514,9 @@ impl CodeTool {
         ensure!(unique.len() == names.len(), "duplicate native tool names");
         let description = format!(
             "Execute JavaScript with top-level await. Native tools return Promises; use await, chaining, Promise.all or Promise.allSettled. Use text(value), return value, image(taggedBase64Image). Independent host calls overlap through normal middleware. Top-level settlement cancels unawaited calls and reports discarded work. No Node, filesystem, process, network, timers, or persistent state. Completed host effects survive script errors.\n{}",
-            declarations(tools)
+            declarations(tools.specs())
         );
-        Ok(Self {
-            vm,
-            name: "code".into(),
-            tools: Arc::new(ToolSet::new(tools.to_vec())),
-            description,
-            names,
-        })
+        Ok(Self { vm, name: "code".into(), tools, description, names })
     }
 
     /// Name this wrapper independently of the native tools it contains.
@@ -642,7 +650,7 @@ impl Drop for CancelOwned {
     }
 }
 
-pub fn schema_type(schema: &Value) -> String {
+fn schema_type(schema: &Value) -> String {
     if let Some(choices) = schema["anyOf"].as_array() {
         return choices.iter().map(schema_type).collect::<Vec<_>>().join(" | ");
     }
@@ -686,17 +694,22 @@ pub fn schema_type(schema: &Value) -> String {
         _ => "unknown".into(),
     }
 }
-pub fn declarations(tools: &[Arc<dyn Tool>]) -> String {
+/// JavaScript signatures derived from a tool catalog. JSON Schema constraints still apply.
+fn declarations(tools: &[ToolSpec]) -> String {
     let mut result = "type NativeImage = { type: \"image\"; media_type: string; data: string };\ndeclare const tools: {\n".to_string();
     for tool in tools {
-        let output = tool.output_schema().map(|s| schema_type(&s)).unwrap_or(
+        let output = tool.output_schema.as_ref().map(schema_type).unwrap_or(
             "unknown /* singleton value or ordered mixed array; no output schema */".into(),
         );
+        result.push_str(&format!("  // Input JSON Schema: {}\n", tool.schema));
+        if let Some(schema) = &tool.output_schema {
+            result.push_str(&format!("  // Output JSON Schema: {schema}\n"));
+        }
         result.push_str(&format!(
             "  {}\n  {}(args: {}): Promise<{}>;\n",
-            doc_comment(tool.description()),
-            serde_json::to_string(tool.name()).unwrap(),
-            schema_type(&tool.schema()),
+            doc_comment(&tool.description),
+            serde_json::to_string(&tool.name).unwrap(),
+            schema_type(&tool.schema),
             output
         ));
     }
@@ -734,7 +747,8 @@ mod output_budget_tests {
                 unreachable!()
             }
         }
-        let actual = declarations(&[Arc::new(Documented)]);
+        let tools = ToolSet::new(vec![Arc::new(Documented)]);
+        let actual = declarations(tools.specs());
         assert!(actual.contains("Look up a local fixture. * / Safe comment"));
         assert!(actual.contains("/** Query options */"));
         assert!(actual.contains("/** The fixture label */"));
@@ -769,15 +783,11 @@ mod output_budget_tests {
         assert!(out.is_empty());
     }
     #[test]
-    fn native_error_formatting_and_escaping_are_bounded() {
+    fn native_error_formatting_is_bounded() {
         let oversized = Error::Tool("x".repeat(100_000));
-        assert!(error_envelope(&oversized, 64).is_err());
-        let escaped = Error::Tool("\"".repeat(40));
-        assert!(error_envelope(&escaped, 64).is_err());
+        assert!(bounded_message(format_args!("{oversized}"), 64).is_err());
         let ordinary = Error::Tool("fixture failed".into());
-        let encoded = error_envelope(&ordinary, 64).unwrap();
-        assert!(encoded.len() <= 64);
-        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["error"], ordinary.to_string());
+        assert_eq!(bounded_message(format_args!("{ordinary}"), 64).unwrap(), ordinary.to_string());
         let mut buffer = BoundedBuffer { bytes: Vec::new(), cap: 8 };
         assert!(std::fmt::write(&mut buffer, format_args!("{oversized}")).is_err());
         assert!(buffer.bytes.len() <= 8 && buffer.bytes.capacity() <= 8);

@@ -133,3 +133,42 @@ async fn tool_sanitization_is_consistent_before_programmatic_return_telemetry_an
     assert!(!seen.to_string().contains(SECRET));
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn model_redaction_changes_the_request_without_changing_canonical_history() {
+    let journal = MemoryJournal::new();
+    let provider =
+        ScriptedProvider::builder().tool_call("t", "native", json!({})).text("done").build();
+    let lower = harness_middleware::LowerBlocks::new(|block| {
+        block
+            .as_any()
+            .is::<harness_core::Json>()
+            .then(|| json_content(json!({"sensitive":"[redacted]"})).unwrap())
+    });
+    let harness = Harness::builder().journal(journal.clone()).layer_model(Arc::new(lower)).build();
+    let mut handle = harness
+        .spawn(
+            Agent::new(provider.clone(), Arc::new(harness_policies::Chat)).tool(Arc::new(Native)),
+        )
+        .prompt("offline")
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+    let requests = provider.requests();
+    let projected = &requests[1].messages.last().unwrap().content[0];
+    let result = projected.as_any().downcast_ref::<ToolResult>().unwrap();
+    assert_eq!(programmatic_value(&result.content).unwrap(), json!({"sensitive":"[redacted]"}));
+    let history = harness_core::project(journal.records());
+    let original = history
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|block| block.as_any().downcast_ref::<ToolResult>())
+        .unwrap();
+    assert_eq!(programmatic_value(&original.content).unwrap(), json!({"sensitive":SECRET}));
+    assert_eq!(
+        serde_json::to_value(&history).unwrap(),
+        serde_json::to_value(&handle.snapshot().messages).unwrap()
+    );
+}

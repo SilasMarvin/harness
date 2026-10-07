@@ -8,9 +8,10 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${PWD}/target}"
 mkdir -p "${CARGO_TARGET_DIR}"
 export CARGO_TARGET_DIR="$(cd "${CARGO_TARGET_DIR}" && pwd)"
 
-# QuickJS's C sources require a Clang build with the WebAssembly backend.
+# QuickJS requires WebAssembly-capable compiler and archive tools.
 export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
-cargo +1.95.0 build --locked --manifest-path guests/codemode/Cargo.toml \
+export AR_wasm32_unknown_unknown="${AR_wasm32_unknown_unknown:-llvm-ar}"
+cargo build --locked --manifest-path guests/codemode/Cargo.toml \
   --release --target wasm32-unknown-unknown "$@"
 
 echo "Guest: ${CARGO_TARGET_DIR}/wasm32-unknown-unknown/release/harness_codemode_guest.wasm" >&2

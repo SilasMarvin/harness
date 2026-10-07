@@ -1,3 +1,5 @@
 [toolchain]
-channel = "stable"
-profile = "default"
+channel = "1.95.0"
+profile = "minimal"
+components = ["clippy"]
+targets = ["wasm32-unknown-unknown"]

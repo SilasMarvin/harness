@@ -66,3 +66,65 @@ where
         json_content((self.call)(input, cx).await?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use harness_core::Agent;
+    use harness_core::Harness;
+    use harness_core::Json;
+    use harness_core::ToolResult;
+    use harness_core::programmatic_value;
+    use harness_middleware::OutputValidator;
+    use harness_middleware::ValidateOutput;
+    use harness_testing::ScriptedProvider;
+    use serde_json::json;
+
+    use super::*;
+
+    struct Accept;
+    #[async_trait]
+    impl OutputValidator for Accept {
+        async fn validate(
+            &self,
+            _: &harness_core::ToolInvoke,
+            _: &Content,
+        ) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+    #[derive(Serialize)]
+    struct Count {
+        count: u64,
+    }
+    #[tokio::test]
+    async fn typed_adapter_returns_one_canonical_block_through_normal_dispatch() {
+        let tool =
+            JsonTool::new("count", "typed", json!({"type": "object"}), |_: Value, _: Cx| async {
+                Ok(Count { count: 3 })
+            })
+            .with_output_schema(json!({
+                "type": "object",
+                "required": ["count"],
+                "properties": {"count": {"type": "integer"}},
+                "additionalProperties": false,
+            }));
+        let provider =
+            ScriptedProvider::builder().tool_call("t", "count", json!({})).text("done").build();
+        let h =
+            Harness::builder().layer_tool(Arc::new(ValidateOutput::new(Arc::new(Accept)))).build();
+        let agent =
+            Agent::new(provider.clone(), Arc::new(harness_policies::Chat)).tool(Arc::new(tool));
+        h.spawn(agent).prompt("offline").execute().await.unwrap().join().await.unwrap();
+        let req = provider.requests();
+        let result = req[1].messages.last().unwrap().content[0]
+            .as_any()
+            .downcast_ref::<ToolResult>()
+            .unwrap();
+        assert_eq!(result.content.len(), 1);
+        assert!(result.content[0].as_any().is::<Json>());
+        assert_eq!(programmatic_value(&result.content).unwrap(), json!({"count":3}));
+        h.shutdown().await;
+    }
+}

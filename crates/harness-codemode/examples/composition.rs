@@ -34,11 +34,19 @@ async fn main() -> Result<()> {
     let vm = Arc::new(Vm::from_bytes(&std::fs::read(std::env::var("HARNESS_CODE_GUEST")?)?)?);
     let numbers: Arc<dyn Tool> = Arc::new(
         JsonTool::new(
-            "lookup",
+            "double",
             "Double a fixture number",
             json!({"type":"object","properties":{"value":{"type":"integer"}},"required":["value"]}),
             |input: serde_json::Value, _cx| async move {
-                Ok(json!({"value":input["value"].as_i64().unwrap() * 2}))
+                let value = input["value"]
+                    .as_i64()
+                    .and_then(|value| value.checked_mul(2))
+                    .ok_or_else(|| {
+                        harness_core::Error::Tool(
+                            "value must be an integer whose double fits in i64".into(),
+                        )
+                    })?;
+                Ok(json!({"value":value}))
             },
         )
         .with_output_schema(
@@ -47,31 +55,35 @@ async fn main() -> Result<()> {
     );
     let strings: Arc<dyn Tool> = Arc::new(
         JsonTool::new(
-            "lookup",
+            "uppercase",
             "Uppercase fixture text",
             json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
             |input: serde_json::Value, _cx| async move {
-                Ok(json!({"value":input["value"].as_str().unwrap().to_uppercase()}))
+                let value = input["value"]
+                    .as_str()
+                    .ok_or_else(|| harness_core::Error::Tool("value must be a string".into()))?;
+                Ok(json!({"value":value.to_uppercase()}))
             },
         )
         .with_output_schema(
             json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
         ),
     );
-    let number_code = Arc::new(CodeTool::new(vm.clone(), &[numbers])?.with_name("number_code")?);
-    let text_code = Arc::new(CodeTool::new(vm, &[strings])?.with_name("text_code")?);
+    let tools: Vec<Arc<dyn Tool>> = vec![numbers, strings];
+    let code = Arc::new(CodeTool::new(vm, tools)?);
 
     let provider = ScriptedProvider::new([
         Step::tool_calls([
             (
-                "numbers",
-                "number_code",
-                json!({"source":"return (await Promise.all([tools.lookup({value:2}),tools.lookup({value:3})])).map(r=>r.value);"}),
-            ),
-            (
-                "strings",
-                "text_code",
-                json!({"source":"return (await tools.lookup({value:'hello'})).value;"}),
+                "combined",
+                "code",
+                json!({"source": r#"
+                    const [number, upper] = await Promise.all([
+                        tools.double({value: 3}),
+                        tools.uppercase({value: 'hello'}),
+                    ]);
+                    return {number: number.value, text: upper.value};
+                "#}),
             ),
             ("ordinary", "echo", json!({"text":"normal tool"})),
         ]),
@@ -84,19 +96,30 @@ async fn main() -> Result<()> {
         .layer_tool(Arc::new(ValidateOutput::new(Arc::new(Check))))
         .build();
     let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat))
-        .tool(number_code)
-        .tool(text_code)
+        .tool(code)
         .tool(Arc::new(EchoTool));
     let mut handle =
         harness.spawn(agent).prompt("Run harmless composition fixtures").execute().await?;
     let outcome = handle.join().await;
     harness.shutdown().await;
     outcome?;
-    let advertised =
-        provider.requests()[0].tools.iter().map(|spec| spec.name.clone()).collect::<Vec<_>>();
-    let results = harness_core::project(journal.records()).iter().flat_map(|message| &message.content)
+    let advertised = provider.requests()[0]
+        .tools
+        .iter()
+        .map(|spec| json!({"name":spec.name,"description":spec.description}))
+        .collect::<Vec<_>>();
+    let messages = harness_core::project(journal.records());
+    let results = messages
+        .iter()
+        .flat_map(|message| &message.content)
         .filter_map(|block| block.as_any().downcast_ref::<ToolResult>())
-        .map(|result| Ok(json!({"id":result.id,"error":result.is_error,"value":harness_core::programmatic_value(&result.content)?})))
+        .map(|result| {
+            Ok(json!({
+                "id": result.id,
+                "error": result.is_error,
+                "value": harness_core::programmatic_value(&result.content)?,
+            }))
+        })
         .collect::<harness_core::Result<Vec<_>>>()?;
     println!(
         "{}",

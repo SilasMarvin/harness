@@ -140,7 +140,7 @@ fn setup(
         .build();
     let provider =
         ScriptedProvider::new([Step::tool_call("async-code", "code", json!({"source":source}))]);
-    let code = Arc::new(CodeTool::new(vm, &tools).unwrap());
+    let code = Arc::new(CodeTool::new(vm, tools).unwrap());
     let agent = Agent::new(provider.clone(), Arc::new(Once))
         .layer_tool(Arc::new(Audit(trace, "agent")))
         .tool(code);

@@ -4,7 +4,12 @@ monorepo_root = true
 config_roots = ["crates/*"]
 
 [tools]
-rust = "stable"
+rust = [
+  { version = "1.95.0", profile = "minimal", components = ["clippy"], targets = ["wasm32-unknown-unknown"] },
+  { version = "nightly-2026-09-12", profile = "minimal", components = ["rustfmt"] },
+]
+"conda:clang" = "20.1.3"
+"conda:llvm-tools" = "20.1.3"
 
 [settings]
 experimental = true

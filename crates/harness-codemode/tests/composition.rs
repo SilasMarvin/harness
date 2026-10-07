@@ -189,7 +189,7 @@ fn native(
     Arc::new(ValueTool { name, instance, integer, trace: trace.clone(), barrier })
 }
 fn wrapper(vm: &Arc<Vm>, name: &str, tools: &[Arc<dyn Tool>]) -> Result<Arc<dyn Tool>> {
-    Ok(Arc::new(CodeTool::new(vm.clone(), tools)?.with_name(name)?))
+    Ok(Arc::new(CodeTool::new(vm.clone(), tools.to_vec())?.with_name(name)?))
 }
 fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> Harness {
     let mut builder = Harness::builder()
@@ -264,22 +264,23 @@ async fn execute(
 }
 
 #[tokio::test]
-async fn wrapper_only_retains_native_instances_and_does_not_reserve_code_name() -> Result<()> {
+async fn one_collection_drives_description_execution_and_native_ownership() -> Result<()> {
     let vm = vm()?;
     let trace = Arc::new(Trace::default());
-    let native = native("code", "private", true, &trace, None);
-    let weak = Arc::downgrade(&native);
-    let code = wrapper(&vm, "code", std::slice::from_ref(&native))?;
-    drop(native);
+    let first = native("code", "private", true, &trace, None);
+    let second = native("lookup", "other", false, &trace, None);
+    let weak = Arc::downgrade(&first);
+    let tools: Vec<Arc<dyn Tool>> = vec![first, second];
+    let code = Arc::new(CodeTool::new(vm, tools)?);
     ensure!(weak.upgrade().is_some(), "wrapper did not retain its native tool");
     let provider = ScriptedProvider::new([Step::tool_call(
         "outer",
         "code",
-        json!({"source":"return (await tools.code({value:7})).value;"}),
+        json!({"source":"const [a,b] = await Promise.all([tools.code({value:7}), tools.lookup({value:'ok'})]); return [Object.keys(tools),a.value,b.value];"}),
     )]);
     let (message, _) = execute(&trace, &provider, vec![code], false).await?;
     ensure!(
-        values(&message)? == vec![("outer".into(), false, json!(7))],
+        values(&message)? == vec![("outer".into(), false, json!([["code", "lookup"], 7, "ok"]))],
         "native code name was rejected"
     );
     ensure!(
@@ -289,6 +290,14 @@ async fn wrapper_only_retains_native_instances_and_does_not_reserve_code_name() 
     let requests = provider.requests();
     let advertised = &requests[0].tools[0].description;
     ensure!(advertised.contains("/** private */"), "native code documentation was omitted");
+    ensure!(
+        advertised.contains("/** other */") && advertised.contains("\"lookup\"(args:"),
+        "second tool is missing from the model catalog"
+    );
+    ensure!(
+        advertised.lines().filter(|line| line.trim_start().starts_with('"')).count() == 2,
+        "description advertises a different catalog"
+    );
     let signature = advertised
         .lines()
         .find(|line| line.trim_start().starts_with("\"code\"(args: "))
@@ -523,12 +532,15 @@ fn construction_rejects_duplicate_capabilities_and_invalid_wrapper_names() -> Re
     let vm = vm()?;
     let tool: Arc<dyn Tool> = Arc::new(EchoTool);
     ensure!(
-        CodeTool::new(vm.clone(), &[tool.clone(), tool]).is_err(),
+        CodeTool::new(vm.clone(), vec![tool.clone(), tool]).is_err(),
         "duplicate capabilities accepted"
     );
-    ensure!(CodeTool::new(vm.clone(), &[])?.with_name("").is_err(), "empty wrapper name accepted");
     ensure!(
-        CodeTool::new(vm, &[])?.with_name("x".repeat(129)).is_err(),
+        CodeTool::new(vm.clone(), vec![])?.with_name("").is_err(),
+        "empty wrapper name accepted"
+    );
+    ensure!(
+        CodeTool::new(vm, vec![])?.with_name("x".repeat(129)).is_err(),
         "oversized wrapper name accepted"
     );
     Ok(())
