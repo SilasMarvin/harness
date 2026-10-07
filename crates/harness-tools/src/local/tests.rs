@@ -226,28 +226,35 @@ async fn images_are_detected_by_magic_and_resize_notes_match() {
 async fn caller_configuration_changes_limits_and_environment_without_auto_registration() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("page"), "one\ntwo\nthree\nfour").unwrap();
-    let options = LocalToolOptions {
-        read_output: OutputLimits { max_lines: 2, max_bytes: 100 },
-        bash_output: OutputLimits { max_lines: 2, max_bytes: 100 },
+    let bash_options = BashOptions {
+        output: OutputLimits { max_lines: 2, max_bytes: 100 },
         environment: Some(BTreeMap::from([
             ("PATH".into(), "/usr/bin:/bin".into()),
             ("FIXTURE_KEY".into(), "synthetic-value".into()),
             ("FIXTURE_KEEP".into(), "retained".into()),
         ])),
         remove_env: vec!["FIXTURE_KEY".into()],
-        bash: BashOptions { output_directory: dir.path().to_path_buf(), ..Default::default() },
+        output_directory: dir.path().to_path_buf(),
         ..Default::default()
     };
-    let tools = LocalTools::with_options(dir.path(), options).unwrap();
-    assert!(tools.read().description().contains("2 lines"));
-    let read =
-        tools.read().execute(json!({"path":"page"}), CancellationToken::new()).await.unwrap();
+    let read_tool = LocalTool::new(
+        "read",
+        dir.path().into(),
+        ReadFileOptions {
+            output: OutputLimits { max_lines: 2, max_bytes: 100 },
+            ..Default::default()
+        }
+        .into(),
+    )
+    .unwrap();
+    let bash_tool = LocalTool::new("bash", dir.path().into(), bash_options.into()).unwrap();
+    assert!(read_tool.description().contains("2 lines"));
+    let read = read_tool.execute(json!({"path":"page"}), CancellationToken::new()).await.unwrap();
     assert_eq!(
         text_of(&read.content),
         "one\ntwo\n\n[Showing lines 1-2 of 4. Use offset=3 to continue.]"
     );
-    let bash = tools
-        .bash()
+    let bash = bash_tool
         .execute(
             json!({"command":"printf '%s:%s' \"${FIXTURE_KEY-unset}\" \"$FIXTURE_KEEP\""}),
             CancellationToken::new(),
@@ -255,8 +262,7 @@ async fn caller_configuration_changes_limits_and_environment_without_auto_regist
         .await
         .unwrap();
     assert_eq!(text_of(&bash.content), "unset:retained");
-    let output = tools
-        .bash()
+    let output = bash_tool
         .execute(json!({"command":"printf 'a\\nb\\nc\\n'"}), CancellationToken::new())
         .await
         .unwrap();
@@ -269,12 +275,12 @@ async fn caller_configuration_changes_limits_and_environment_without_auto_regist
 
 #[test]
 fn rejected_configuration_and_path_resolution() {
-    assert!(LocalTools::new("relative").is_err());
+    assert!(crate::ReadFileTool::new("relative").is_err());
     assert!(
-        LocalTools::with_options(
+        crate::ReadFileTool::with_options(
             "/fixture",
-            LocalToolOptions {
-                read_output: OutputLimits { max_lines: 0, max_bytes: 1 },
+            ReadFileOptions {
+                output: OutputLimits { max_lines: 0, max_bytes: 1 },
                 ..Default::default()
             }
         )

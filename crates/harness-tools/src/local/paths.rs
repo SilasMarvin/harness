@@ -60,13 +60,12 @@ pub fn read_variant(path: PathBuf) -> PathBuf {
 }
 
 pub fn io_error(error: &std::io::Error, operation: &str, path: &Path) -> String {
-    let (code, message) = match error.raw_os_error() {
-        Some(libc::ENOENT) => ("ENOENT", "no such file or directory"),
-        Some(libc::EACCES) => ("EACCES", "permission denied"),
-        Some(libc::EPERM) => ("EPERM", "operation not permitted"),
-        Some(libc::EISDIR) => ("EISDIR", "illegal operation on a directory"),
-        Some(libc::ENOTDIR) => ("ENOTDIR", "not a directory"),
-        Some(libc::ENOSPC) => ("ENOSPC", "no space left on device"),
+    let (code, message) = match error.kind() {
+        std::io::ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
+        std::io::ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
+        std::io::ErrorKind::IsADirectory => ("EISDIR", "illegal operation on a directory"),
+        std::io::ErrorKind::NotADirectory => ("ENOTDIR", "not a directory"),
+        std::io::ErrorKind::StorageFull => ("ENOSPC", "no space left on device"),
         _ => return format!("{error}, {operation} '{}'", path.display()),
     };
     format!("{code}: {message}, {operation} '{}'", path.display())

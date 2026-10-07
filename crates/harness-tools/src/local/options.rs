@@ -36,6 +36,11 @@ impl Default for ImageOptions {
 }
 #[derive(Clone, Debug)]
 pub struct BashOptions {
+    pub output: OutputLimits,
+    /// None inherits the environment when this tool is constructed.
+    pub environment: Option<BTreeMap<OsString, OsString>>,
+    /// Explicit environment names removed before execution; not a filesystem boundary.
+    pub remove_env: Vec<OsString>,
     pub shell: Option<PathBuf>,
     pub default_timeout: Option<Duration>,
     pub max_timeout: Duration,
@@ -46,6 +51,9 @@ pub struct BashOptions {
 impl Default for BashOptions {
     fn default() -> Self {
         Self {
+            output: OutputLimits::default(),
+            environment: None,
+            remove_env: Vec::new(),
             shell: None,
             default_timeout: None,
             max_timeout: Duration::from_millis(2_147_483_647),
@@ -55,23 +63,48 @@ impl Default for BashOptions {
         }
     }
 }
-/// Caller-selected execution settings. No tools are registered automatically.
+/// File path expansion settings shared by read, write, and edit.
 #[derive(Clone, Debug, Default)]
-pub struct LocalToolOptions {
-    pub read_output: OutputLimits,
-    pub bash_output: OutputLimits,
-    pub images: ImageOptions,
-    pub bash: BashOptions,
-    /// None inherits the environment when the tool set is constructed.
-    pub environment: Option<BTreeMap<OsString, OsString>>,
-    /// Explicit names removed from the selected environment; this does not restrict file access.
-    pub remove_env: Vec<OsString>,
+pub struct FileOptions {
     /// Directory used to expand `~`; defaults to the process home directory.
     pub home: Option<PathBuf>,
 }
+#[derive(Clone, Debug, Default)]
+pub struct ReadFileOptions {
+    pub files: FileOptions,
+    pub output: OutputLimits,
+    pub images: ImageOptions,
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalToolOptions {
+    pub output: OutputLimits,
+    pub images: ImageOptions,
+    pub bash: BashOptions,
+    pub home: Option<PathBuf>,
+}
+impl From<FileOptions> for LocalToolOptions {
+    fn from(options: FileOptions) -> Self {
+        Self { home: options.home, ..Default::default() }
+    }
+}
+impl From<ReadFileOptions> for LocalToolOptions {
+    fn from(options: ReadFileOptions) -> Self {
+        Self {
+            home: options.files.home,
+            output: options.output,
+            images: options.images,
+            ..Default::default()
+        }
+    }
+}
+impl From<BashOptions> for LocalToolOptions {
+    fn from(options: BashOptions) -> Self {
+        Self { output: options.output, bash: options, ..Default::default() }
+    }
+}
 impl LocalToolOptions {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        for limit in [self.read_output, self.bash_output] {
+        for limit in [self.output] {
             if limit.max_lines == 0 || limit.max_bytes == 0 || limit.max_bytes > usize::MAX / 4 {
                 return Err("output limits must be positive and representable".into());
             }

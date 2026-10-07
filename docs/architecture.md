@@ -70,7 +70,7 @@ flowchart LR
         direction TB
         providers["harness-anthropic, harness-openai<br/>Providers"]
         policies["harness-policies<br/>Chat, Service, Collaborative"]
-        tools["harness-tools<br/>read_file, edit_file, bash, task"]
+        tools["harness-tools<br/>read, write, edit, bash, task"]
         mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
         jsonl["harness-journal-jsonl<br/>Journal"]
     end
@@ -222,7 +222,7 @@ let harness = Harness::builder()
     .build();
 
 let agent = Agent::new(provider, Arc::new(Chat))
-    .tool(Arc::new(ReadFileTool))
+    .tool(Arc::new(ReadFileTool::new(std::env::current_dir()?)?))
     .layer_model(Arc::new(TurnLimit::new(16)))              // only this agent's model calls
     .layer_tool(Arc::new(Approval::new(approver)));         // only this agent's tool calls
 

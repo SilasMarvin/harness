@@ -24,15 +24,17 @@ mod bash;
 mod diff;
 mod edit;
 mod images;
-mod options;
+pub(crate) mod options;
 mod paths;
 pub use options::BashOptions;
+pub use options::FileOptions;
 pub use options::ImageOptions;
-pub use options::LocalToolOptions;
+use options::LocalToolOptions;
 pub use options::OutputLimits;
+pub use options::ReadFileOptions;
 mod truncate;
 
-pub struct Output {
+pub(crate) struct Output {
     pub content: Content,
     pub details: Option<Value>,
 }
@@ -53,27 +55,16 @@ fn mutation_queues() -> &'static MutationQueues {
     QUEUES.get_or_init(MutationQueues::default)
 }
 
-pub struct LocalTool {
+pub(crate) struct LocalTool {
     name: String,
     description: String,
     schema: Value,
     shared: Arc<Shared>,
 }
 
-/// A shared working directory and file mutation queue for explicitly selected local tools.
-pub struct LocalTools {
-    tools: Vec<Arc<LocalTool>>,
-}
-impl LocalTools {
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, String> {
-        Self::with_options(cwd, LocalToolOptions::default())
-    }
-    pub fn with_options(
-        cwd: impl Into<PathBuf>,
-        options: LocalToolOptions,
-    ) -> Result<Self, String> {
+impl LocalTool {
+    pub(crate) fn new(name: &str, cwd: PathBuf, options: LocalToolOptions) -> Result<Self, String> {
         options.validate()?;
-        let cwd = cwd.into();
         if !cwd.is_absolute() {
             return Err("local tool working directory must be absolute".into());
         }
@@ -82,57 +73,37 @@ impl LocalTools {
             .clone()
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| cwd.clone());
-        let mut environment =
-            options.environment.clone().unwrap_or_else(|| std::env::vars_os().collect());
-        for name in &options.remove_env {
+        let mut environment = if name == "bash" {
+            options.bash.environment.clone().unwrap_or_else(|| std::env::vars_os().collect())
+        } else {
+            BTreeMap::new()
+        };
+        for name in &options.bash.remove_env {
             environment.remove(name);
         }
         let shared = Arc::new(Shared { cwd, home, environment, options });
         let definitions: Vec<Value> =
-            serde_json::from_str(include_str!("pi-schemas.json")).expect("embedded Pi schemas");
-        let tools = definitions
-            .into_iter()
-            .map(|def| {
-                let name = def["name"].as_str().expect("name").to_owned();
-                let mut description = def["description"].as_str().expect("description").to_owned();
-                let limits = if name == "bash" {
-                    shared.options.bash_output
-                } else {
-                    shared.options.read_output
-                };
-                description = description
-                    .replace("2000 lines", &format!("{} lines", limits.max_lines))
-                    .replace("50KB", &format!("{}KB", limits.max_bytes as f64 / 1024.0));
-                let mut schema = def["schema"].clone();
-                if name == "bash" {
-                    if let Some(timeout) = shared.options.bash.default_timeout {
-                        let text = format!(
-                            "Timeout in seconds (optional, default {})",
-                            timeout.as_secs_f64()
-                        );
-                        schema["properties"]["timeout"]["description"] = json!(text);
-                        description = description.replace(
-                            "no default timeout",
-                            &format!("default {} seconds", timeout.as_secs_f64()),
-                        );
-                    }
-                }
-                Arc::new(LocalTool { name, description, schema, shared: shared.clone() })
-            })
-            .collect();
-        Ok(Self { tools })
-    }
-    pub fn read(&self) -> Arc<LocalTool> {
-        self.tools[0].clone()
-    }
-    pub fn write(&self) -> Arc<LocalTool> {
-        self.tools[1].clone()
-    }
-    pub fn edit(&self) -> Arc<LocalTool> {
-        self.tools[2].clone()
-    }
-    pub fn bash(&self) -> Arc<LocalTool> {
-        self.tools[3].clone()
+            serde_json::from_str(include_str!("pi-schemas.json")).expect("embedded tool schemas");
+        let def =
+            definitions.into_iter().find(|def| def["name"] == name).expect("builtin tool name");
+        let limits = shared.options.output;
+        let mut description = def["description"]
+            .as_str()
+            .expect("description")
+            .to_owned()
+            .replace("2000 lines", &format!("{} lines", limits.max_lines))
+            .replace("50KB", &format!("{}KB", limits.max_bytes as f64 / 1024.0));
+        let mut schema = def["schema"].clone();
+        if name == "bash" {
+            if let Some(timeout) = shared.options.bash.default_timeout {
+                let note =
+                    format!("Timeout in seconds (optional, default {})", timeout.as_secs_f64());
+                schema["properties"]["timeout"]["description"] = json!(note);
+                description
+                    .push_str(&format!(" Default timeout: {} seconds.", timeout.as_secs_f64()));
+            }
+        }
+        Ok(Self { name: name.into(), description, schema, shared })
     }
 }
 #[cfg(test)]
@@ -141,12 +112,26 @@ fn with_environment(
     home: PathBuf,
     environment: BTreeMap<OsString, OsString>,
 ) -> Vec<Arc<LocalTool>> {
-    LocalTools::with_options(
-        cwd,
-        LocalToolOptions { home: Some(home), environment: Some(environment), ..Default::default() },
-    )
-    .unwrap()
-    .tools
+    ["read", "write", "edit", "bash"]
+        .into_iter()
+        .map(|name| {
+            Arc::new(
+                LocalTool::new(
+                    name,
+                    cwd.clone(),
+                    LocalToolOptions {
+                        home: Some(home.clone()),
+                        bash: BashOptions {
+                            environment: Some(environment.clone()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        })
+        .collect()
 }
 fn string<'a>(input: &'a Value, name: &str) -> Result<&'a str, String> {
     input
@@ -177,7 +162,7 @@ impl LocalTool {
                 number(&input, "timeout")?,
                 cancel,
                 &self.shared.options.bash,
-                self.shared.options.bash_output,
+                self.shared.options.output,
             )
             .await?;
             return Ok(Output { content: text_content(text), details });
@@ -191,7 +176,12 @@ impl LocalTool {
             let registration = mutation_queues().registration.lock().await;
             let key = match tokio::fs::canonicalize(&absolute).await {
                 Ok(p) => p,
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     absolute.clone()
                 }
                 Err(e) => return Err(paths::io_error(&e, "realpath", &absolute)),
@@ -248,7 +238,7 @@ impl LocalTool {
                         &path,
                         number(&input, "offset")?,
                         number(&input, "limit")?,
-                        options.read_output,
+                        options.output,
                     )?;
                     Ok(Output {
                         content: text_content(text),
@@ -308,6 +298,7 @@ impl LocalTool {
         work.await.map_err(|e| e.to_string())?
     }
 }
+#[cfg(unix)]
 fn access_edit(absolute: &Path, path: &str) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(absolute.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -324,6 +315,17 @@ fn access_edit(absolute: &Path, path: &str) -> Result<(), String> {
         _ => "EIO",
     };
     Err(format!("Could not edit file: {path}. Error code: {code}."))
+}
+#[cfg(not(unix))]
+fn access_edit(absolute: &Path, path: &str) -> Result<(), String> {
+    std::fs::OpenOptions::new().read(true).write(true).open(absolute).map(|_| ()).map_err(|e| {
+        let code = match e.kind() {
+            std::io::ErrorKind::NotFound => "ENOENT",
+            std::io::ErrorKind::PermissionDenied => "EACCES",
+            _ => "EIO",
+        };
+        format!("Could not edit file: {path}. Error code: {code}.")
+    })
 }
 #[async_trait]
 impl Tool for LocalTool {
@@ -344,5 +346,5 @@ impl Tool for LocalTool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

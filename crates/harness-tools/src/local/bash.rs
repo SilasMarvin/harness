@@ -19,9 +19,23 @@ struct Group(Option<u32>);
 impl Group {
     fn kill(&mut self) {
         if let Some(pid) = self.0.take() {
+            #[cfg(unix)]
             // SAFETY: negative pid targets the dedicated child process group.
             unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
+                if libc::kill(-(pid as i32), libc::SIGKILL) != 0 {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+            #[cfg(windows)]
+            {
+                let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+                let _ =
+                    std::process::Command::new(PathBuf::from(root).join("System32/taskkill.exe"))
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
             }
         }
     }
@@ -209,7 +223,8 @@ pub async fn run(
         .as_ref()
         .map(|prefix| format!("{prefix}\n{command}"))
         .unwrap_or_else(|| command.to_owned());
-    let mut child = tokio::process::Command::new(shell)
+    let mut process = tokio::process::Command::new(shell);
+    process
         .args(["-c", &command])
         .current_dir(cwd)
         .env_clear()
@@ -217,10 +232,10 @@ pub async fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process.spawn().map_err(|e| e.to_string())?;
     let mut group = Group(child.id());
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
