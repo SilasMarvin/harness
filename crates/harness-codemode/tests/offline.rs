@@ -460,6 +460,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
     );
     let text = text_of(&harness_core::model_content(&result.content)?);
     match case.name {
+        "getter_snapshot" | "to_json_snapshot" => ensure!(text == "{\"value\":1}", "returned value was serialized more than once: {text}"),
         "undeclared_tool" => ensure!(text.to_ascii_lowercase().contains("undeclared native capability")&&trace.effects.load(Ordering::SeqCst)==0&&!calls.iter().any(|call|call["name"]=="hidden"),"capability list bypassed"),
         "alias_reentry" | "wrapper_reentry" => ensure!(text.contains("recursive code entry forbidden"),"re-entry guard bypassed"),
         "fatal_cancel" | "fatal_shutdown" | "fatal_journal" | "fatal_cancel_all_settled" | "fatal_shutdown_all_settled" | "fatal_journal_all_settled" => {
@@ -495,7 +496,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
             ensure!(text.contains("Unhandled Promise rejection count exceeds bound"), "late rejection tracker overflow became success");
         }
         "handled_getter_rejection_no_flush" | "handled_to_json_rejection_no_flush" => {
-            ensure!(text.contains("discarded queued Promise continuations") && !text.contains("ran late catch") && result.content[0].as_any().downcast_ref::<harness_core::Json>().is_some_and(|value|value.value==json!({"value":2})), "handled late rejection flushed jobs or reserialized getters");
+            ensure!(text.contains("discarded queued Promise continuations") && !text.contains("ran late catch") && result.content[0].as_any().downcast_ref::<harness_core::Json>().is_some_and(|value|value.value==json!({"value":1})), "handled late rejection flushed jobs or reserialized getters");
         }
         "unhandled_rejection" => ensure!(text.contains("Unhandled Promise rejection") && text.contains("floating rejection"),"unhandled rejection became success"),
         "fresh_instance" => ensure!(text=="undefined","state persisted"),
@@ -713,6 +714,29 @@ async fn final_serialization_rechecks_rejections_and_overflow_without_running_la
         Case { name:"handled_to_json_rejection_no_flush",source:"let reads=0;return {toJSON(){if(++reads>2)throw Error('extra serialization');Promise.reject(Error('handled late rejection')).catch(()=>text('ran late catch'));return {value:reads};}};".into(),error:false,options:json!({}) },
     ] {
         run_case(vm.clone(), case).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn returned_json_snapshots_getters_and_to_json_once() -> Result<()> {
+    let path = std::env::var("HARNESS_CODE_GUEST")?;
+    let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(path)?, fixture_limits())?);
+    for (name, source) in [
+        (
+            "getter_snapshot",
+            "let reads=0; return {get value(){return ++reads===1 ? 1 : Promise.resolve(2);}};",
+        ),
+        (
+            "to_json_snapshot",
+            "let reads=0; return {toJSON(){if(++reads>1)throw Error('serialized twice');return {value:reads};}};",
+        ),
+    ] {
+        run_case(
+            vm.clone(),
+            Case { name, source: source.into(), error: false, options: json!({}) },
+        )
+        .await?;
     }
     Ok(())
 }

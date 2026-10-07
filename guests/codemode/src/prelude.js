@@ -74,7 +74,8 @@
         const encoded = serialize(item);
         size += encoded.length + 1;
         if (size > outputCap || items.length >= maxBlocks) throw new ErrorCtor('Guest output exceeds bound');
-        items.push(item);
+        // Snapshot the validated JSON so getters and toJSON run only once.
+        items.push(parse(encoded));
     };
     const text = freeze((value) => {
         if (value && typeof value.then === 'function') throw new ErrorCtor('Await Promise values before text()');
