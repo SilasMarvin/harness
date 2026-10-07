@@ -1,4 +1,4 @@
-(function (start, namesJson, outputCap, maxBlocks, maxImages) {
+(function (start, isPromise, contentBytes, namesJson, outputCap, maxBlocks, maxImages) {
     'use strict';
     const parse = JSON.parse;
     const stringify = JSON.stringify;
@@ -45,7 +45,7 @@
         catch { return 'The script threw a value that cannot be described'; }
     };
     const serialize = (value) => stringify(value, (_key, item) => {
-        if (item && typeof item.then === 'function') throw new ErrorCtor('Await Promise values before emitting or passing arguments');
+        if (isPromise(item)) throw new ErrorCtor('Await Promise values before emitting or passing arguments');
         return item;
     });
     const callTool = freeze((name, args) => new PromiseCtor((resolve, reject) => {
@@ -68,29 +68,32 @@
     for (const name of parse(namesJson)) tools[name] = freeze((args) => callTool(name, args));
     freeze(tools);
     const items = [];
-    let size = 0;
+    let size = 2;
     let images = 0;
     const append = (item) => {
         const encoded = serialize(item);
-        const nextSize = size + encoded.length + 1;
+        const nextSize = size + contentBytes(encoded) + (items.length === 0 ? 0 : 1);
         if (nextSize > outputCap || items.length >= maxBlocks) throw new ErrorCtor('Guest output exceeds bound');
         // Snapshot the validated JSON so getters and toJSON run only once.
         items.push(parse(encoded));
         size = nextSize;
     };
     const text = freeze((value) => {
-        if (value && typeof value.then === 'function') throw new ErrorCtor('Await Promise values before text()');
+        if (isPromise(value)) throw new ErrorCtor('Await Promise values before text()');
         const result = typeof value === 'string' ? value : serialize(value);
         if (result === undefined) throw new ErrorCtor('Undefined output');
         append({ type: 'text', text: result });
     });
     const image = freeze((result) => {
-        if (!result || keys(result).length !== 3 || !['type', 'media_type', 'data'].every(k => own(result, k))
-            || result.type !== 'image' || typeof result.media_type !== 'string' || typeof result.data !== 'string') {
+        if (!result || keys(result).length !== 3 || !['type', 'media_type', 'data'].every(k => own(result, k))) {
+            throw new ErrorCtor('Image requires tagged base64 object');
+        }
+        const { type, media_type, data } = result;
+        if (type !== 'image' || typeof media_type !== 'string' || typeof data !== 'string') {
             throw new ErrorCtor('Image requires tagged base64 object');
         }
         if (images >= maxImages) throw new ErrorCtor('Image count exceeds bound');
-        append({ type: 'image', media_type: result.media_type, data: result.data });
+        append({ type: 'image', media_type, data });
         images++;
     });
     return freeze({

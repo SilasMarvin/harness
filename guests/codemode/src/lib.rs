@@ -106,11 +106,22 @@ fn drive(
             unsafe { tool_start(name.as_ptr(), name.len(), input.as_ptr(), input.len()) }
         })
         .map_err(|e| e.to_string())?;
+        let is_promise = Function::new(cx.clone(), |value: Value<'_>| value.is_promise())
+            .map_err(|e| e.to_string())?;
+        let content_bytes = Function::new(cx.clone(), |encoded: String| {
+            let item: serde_json::Value = serde_json::from_str(&encoded).map_err(|error| {
+                rquickjs::Error::new_from_js_message("string", "JSON", error.to_string())
+            })?;
+            Ok::<_, rquickjs::Error>(item.to_string().len())
+        })
+        .map_err(|e| e.to_string())?;
         let factory =
             cx.eval::<Function, _>(include_str!("prelude.js")).map_err(|e| e.to_string())?;
         let api: Object = factory
             .call((
                 start,
+                is_promise,
+                content_bytes,
                 payload["names"].to_string(),
                 output_cap,
                 payload["max_blocks"].as_u64().ok_or("missing block limit")? as usize,
@@ -166,11 +177,12 @@ fn drive(
                 let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
                 check_rejections(&cx, &api, rejected, rejection_overflow)
             })?;
+            // Use the host's content encoding without evaluating user values again.
+            let mut items: Vec<serde_json::Value> =
+                serde_json::from_str(&result).map_err(|e| e.to_string())?;
             // Serializing user values may itself queue jobs. Report them without running
             // more user code or reserializing getters in QuickJS.
             if !jobs_pending && rt.is_job_pending() {
-                let mut items: Vec<serde_json::Value> =
-                    serde_json::from_str(&result).map_err(|e| e.to_string())?;
                 let max_blocks =
                     payload["max_blocks"].as_u64().ok_or("missing block limit")? as usize;
                 if items.len() >= max_blocks {
@@ -180,9 +192,8 @@ fn drive(
                 if serde_json::to_vec(&items).map_err(|e| e.to_string())?.len() > output_cap {
                     return Err("Output including discarded-job notice exceeds byte bound".into());
                 }
-                return serde_json::to_string(&items).map_err(|e| e.to_string());
             }
-            return Ok(result);
+            return serde_json::to_string(&items).map_err(|e| e.to_string());
         }
         if rt.is_job_pending() {
             jobs += 1;

@@ -30,13 +30,15 @@ A single canonical `Json` result becomes its JSON value; `Text` stays a string,
 including text that looks like JSON. Zero or multiple blocks become an ordered
 array. Return a value, emit `text(value)`, or explicitly emit native images with
 `image(result)`. Custom blocks need a `Block::to_json` projection.
-Returned JSON is serialized once, including getters and `toJSON`. The output byte
-limit applies to the serialized content array, excluding the guest transport envelope.
+Returned JSON getters and `toJSON` run once to produce a validated snapshot. The output byte
+limit applies to the canonical serialized content array, excluding the guest transport
+envelope. A rejected emission leaves the remaining output budget available.
 
 Top-level settlement cancels unfinished native calls and reports discarded
 work. Owned child agents are cancelled and awaited, including after outer
 cancellation. Completed native effects survive script errors. Nested code-tool
-execution is rejected. `Limits` bounds execution time, memory, fuel, calls and
+execution is rejected. Durable child failures take precedence over cancellation
+during cleanup. `Limits` bounds execution time, memory, fuel, calls and
 output; call arguments may lower those limits. Child cleanup can extend beyond
 the script deadline. Native futures progress at bridge polling points.
 

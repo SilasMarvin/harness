@@ -461,6 +461,11 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
     let text = text_of(&harness_core::model_content(&result.content)?);
     match case.name {
         "getter_snapshot" | "to_json_snapshot" => ensure!(text == "{\"value\":1}", "returned value was serialized more than once: {text}"),
+        "nested_then_getter_snapshot" => ensure!(text == "{\"nested\":{\"then\":1}}", "Promise validation reread a JSON getter: {text}"),
+        "text_then_getter_snapshot" => ensure!(text == "{\"then\":1}", "text validation reread a JSON getter: {text}"),
+        "argument_then_getter_snapshot" => ensure!(text == "1", "argument validation reread a JSON getter: {text}"),
+        "image_getter_snapshot" => ensure!(result.content.len() == 2 && result.content[0].as_any().is::<Image>() && result.content[1].as_any().downcast_ref::<harness_core::Json>().is_some_and(|value| value.value == json!({"type":1,"media":1,"data":1})), "image fields were evaluated more than once"),
+        "unawaited_promise_value" => ensure!(text.contains("Await Promise"), "Promise was emitted or passed as an empty object: {text}"),
         "undeclared_tool" => ensure!(text.to_ascii_lowercase().contains("undeclared native capability")&&trace.effects.load(Ordering::SeqCst)==0&&!calls.iter().any(|call|call["name"]=="hidden"),"capability list bypassed"),
         "alias_reentry" | "wrapper_reentry" => ensure!(text.contains("recursive code entry forbidden"),"re-entry guard bypassed"),
         "fatal_cancel" | "fatal_shutdown" | "fatal_journal" | "fatal_cancel_all_settled" | "fatal_shutdown_all_settled" | "fatal_journal_all_settled" => {
@@ -731,10 +736,50 @@ async fn returned_json_snapshots_getters_and_to_json_once() -> Result<()> {
             "to_json_snapshot",
             "let reads=0; return {toJSON(){if(++reads>1)throw Error('serialized twice');return {value:reads};}};",
         ),
+        (
+            "nested_then_getter_snapshot",
+            "let reads=0;return {nested:{get then(){if(++reads>1)throw Error('then getter read twice');return reads;}}};",
+        ),
+        (
+            "text_then_getter_snapshot",
+            "let reads=0;text({get then(){if(++reads>1)throw Error('then getter read twice');return reads;}});",
+        ),
+        (
+            "argument_then_getter_snapshot",
+            "let reads=0;await tools.structured({get then(){if(++reads>1)throw Error('then getter read twice');return reads;}});return reads;",
+        ),
+        (
+            "image_getter_snapshot",
+            "const item=await tools.image({});const reads={type:0,media:0,data:0};image({get type(){if(++reads.type>1)throw Error('type read twice');return item.type;},get media_type(){if(++reads.media>1)throw Error('media read twice');return item.media_type;},get data(){if(++reads.data>1)throw Error('data read twice');return item.data;}});return reads;",
+        ),
     ] {
         run_case(
             vm.clone(),
             Case { name, source: source.into(), error: false, options: json!({}) },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unawaited_promises_are_rejected_in_output_and_native_arguments() -> Result<()> {
+    let path = std::env::var("HARNESS_CODE_GUEST")?;
+    let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(path)?, fixture_limits())?);
+    for source in [
+        "text(Promise.resolve(3));",
+        "text({nested:Promise.resolve(3)});",
+        "return {nested:Promise.resolve(3)};",
+        "await tools.structured({nested:Promise.resolve(3)});",
+    ] {
+        run_case(
+            vm.clone(),
+            Case {
+                name: "unawaited_promise_value",
+                source: source.into(),
+                error: true,
+                options: json!({}),
+            },
         )
         .await?;
     }
@@ -764,5 +809,58 @@ async fn output_cap_counts_content_bytes_without_transport_wrapping() -> Result<
             .await?;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn output_emissions_reject_exact_byte_overflow_without_spending_budget() -> Result<()> {
+    let path = std::env::var("HARNESS_CODE_GUEST")?;
+    let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(path)?, fixture_limits())?);
+    let code = CodeTool::new(vm, vec![])?;
+    let harness = Harness::builder().build();
+    for rejected in ["xxx", "文", "🦀"] {
+        for prefix in [None, Some("before")] {
+            let mut expected = prefix.map(text_content).unwrap_or_default();
+            expected.extend(text_content("ok"));
+            let cap = serde_json::to_vec(&expected)?.len();
+            let source = format!(
+                "{}try {{text({});}} catch {{}} text('ok');",
+                prefix.map(|text| format!("text({});", json!(text))).unwrap_or_default(),
+                json!(rejected),
+            );
+            let content = code
+                .call(json!({"source":source,"output_cap":cap}), Cx::for_test(&harness))
+                .await?;
+            ensure!(
+                serde_json::to_value(&content)? == serde_json::to_value(&expected)?,
+                "rejected emission consumed output budget: {rejected:?}, {prefix:?}"
+            );
+        }
+    }
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn output_cap_uses_canonical_json_number_bytes() -> Result<()> {
+    let path = std::env::var("HARNESS_CODE_GUEST")?;
+    let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(path)?, fixture_limits())?);
+    let code = CodeTool::new(vm, vec![])?;
+    let harness = Harness::builder().build();
+    for number in [1e-6, 1e-7, 1e20, 1e21] {
+        let expected = harness_core::json_content(number)?;
+        let cap = serde_json::to_vec(&expected)?.len();
+        let source = format!("return {number};");
+        let content =
+            code.call(json!({"source":source,"output_cap":cap}), Cx::for_test(&harness)).await?;
+        ensure!(
+            serde_json::to_value(&content)? == serde_json::to_value(&expected)?,
+            "canonical numeric output changed"
+        );
+        let result =
+            code.call(json!({"source":source,"output_cap":cap - 1}), Cx::for_test(&harness)).await;
+        ensure!(result.is_err(), "canonical numeric output exceeded its byte cap");
+    }
+    harness.shutdown().await;
     Ok(())
 }
