@@ -19,11 +19,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 pub(crate) use writer::Writer;
 
-use crate::cancel::CancelCause;
 use crate::cancel::CancelScope;
 use crate::config::RuntimeConfig;
 use crate::content::Content;
-use crate::context::Cx;
 use crate::context::Extensions;
 use crate::error::Error;
 use crate::error::Result;
@@ -197,9 +195,10 @@ impl Harness {
     /// every observer to drain its queue. A policy must stop on cancellation; a journal append
     /// or [`Observer::observe`] that never returns blocks shutdown.
     ///
-    /// Shutdown is not a cancel: an agent it stops reports [`CancelCause::ShutDown`] from
-    /// [`Cx::cancel_cause`] and finishes with [`Error::ShutDown`] where it would have finished
-    /// with [`Error::Cancelled`].
+    /// Shutdown is not a cancel: an agent it stops reports
+    /// [`CancelCause::ShutDown`](crate::CancelCause::ShutDown) from
+    /// [`Cx::cancel_cause`](crate::Cx::cancel_cause) and finishes with [`Error::ShutDown`] where
+    /// it would have finished with [`Error::Cancelled`].
     pub async fn shutdown(&self) {
         self.stop_agents();
         self.shared.tasks.wait().await;
