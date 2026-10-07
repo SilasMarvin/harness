@@ -13,7 +13,6 @@ use base64::Engine as _;
 use harness_codemode::CodeTool;
 use harness_codemode::Limits;
 use harness_codemode::Vm;
-use harness_codemode::declarations;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::Cx;
@@ -241,28 +240,13 @@ struct Case {
     options: Value,
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn offline_spike_fixtures() -> Result<()> {
-    let path = std::env::var("HARNESS_CODE_GUEST").map_err(|_| anyhow!("set HARNESS_CODE_GUEST to the explicitly rebuilt async guest artifact; run spike/run-async.sh"))?;
-    let started = Instant::now();
+async fn offline_runtime_fixtures() -> Result<()> {
+    let path = std::env::var("HARNESS_CODE_GUEST").map_err(|_| {
+        anyhow!(
+            "set HARNESS_CODE_GUEST to the guest built by mise run build-guest, or run mise test"
+        )
+    })?;
     let vm = Arc::new(Vm::from_bytes_with_limits(&std::fs::read(&path)?, fixture_limits())?);
-    println!(
-        "{}",
-        json!({"kind":"module","imports":vm.imports,"compile_ms":started.elapsed().as_millis(),"wasm_bytes":std::fs::metadata(&path)?.len()})
-    );
-    let (_, decl_agent, _, _) =
-        setup(vm.clone(), json!({"source":"return 0;"}), Arc::new(Trace::default()));
-    let declarations = declarations(decl_agent.tools());
-    if let Ok(dir) = std::env::var("HARNESS_SPIKE_EVIDENCE") {
-        std::fs::write(
-            std::path::Path::new(&dir).join("function-declarations.d.ts"),
-            &declarations,
-        )?;
-    }
-    println!(
-        "{}",
-        json!({"kind":"declarations","source":"native input/output schemas","text":declarations})
-    );
-    drop(decl_agent);
     let mut cases = vec![
         Case{name:"undeclared_tool",source:"await callTool('hidden',{});".into(),error:true,options:json!({})},
         Case{name:"wrapper_reentry",source:"await tools.wrapper({source:'return 1;'});".into(),error:true,options:json!({})},
@@ -328,7 +312,6 @@ async fn offline_spike_fixtures() -> Result<()> {
         Case{name:"getter_continuation_discarded",source:"return {get value(){Promise.resolve().then(()=>text('getter continuation'));return 3;}};".into(),error:false,options:json!({})},
         Case{name:"unhandled_rejection",source:"Promise.reject(Error('floating rejection')); return 3;".into(),error:true,options:json!({})},
     ]);
-    let case_count = cases.len() + 2;
     for case in cases {
         run_case(vm.clone(), case).await?;
     }
@@ -338,10 +321,6 @@ async fn offline_spike_fixtures() -> Result<()> {
     cancellation(vm.clone()).await?;
     let count = Arc::strong_count(&vm);
     ensure!(count == 1, "VM escaped a case: {count}");
-    println!(
-        "{}",
-        json!({"kind":"complete","cases":case_count,"vm_owners":count,"host_workers":2,"max_tool_concurrency":1})
-    );
     Ok(())
 }
 fn setup(
@@ -408,7 +387,6 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "fatal_journal" | "fatal_journal_all_settled" => Some("journal"),
         _ => None,
     };
-    let agent_error = joined.as_ref().err().map(ToString::to_string);
     let message = match joined {
         Ok(message) => {
             ensure!(expected_fatal.is_none(), "fatal native error became agent success");
@@ -562,10 +540,6 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         }
         _ => {}
     }
-    println!(
-        "{}",
-        json!({"case":case.name,"pass":true,"elapsed_ms":started.elapsed().as_millis(),"is_error":result.is_error,"result":text,"trace":*calls,"active_after":0,"effects":trace.effects.load(Ordering::SeqCst),"agent_error":agent_error})
-    );
     Ok(())
 }
 async fn cancellation(vm: Arc<Vm>) -> Result<()> {
@@ -575,7 +549,6 @@ async fn cancellation(vm: Arc<Vm>) -> Result<()> {
     let mut handle = harness.spawn(agent).prompt("cancel fixture").execute().await?;
     tokio::time::timeout(Duration::from_secs(3), trace.slow_entered.notified()).await?;
     // The guest scheduler waits for a completion while the Rust invocation is suspended.
-    let before = Instant::now();
     tokio::time::sleep(Duration::from_millis(20)).await;
     handle.cancel();
     let result = tokio::time::timeout(Duration::from_secs(2), handle.join()).await?;
@@ -590,10 +563,6 @@ async fn cancellation(vm: Arc<Vm>) -> Result<()> {
     );
     harness.shutdown().await;
     ensure!(trace.active.load(Ordering::SeqCst) == 0, "cancel left active work");
-    println!(
-        "{}",
-        json!({"case":"cancel_host_await","pass":true,"elapsed_ms":before.elapsed().as_millis(),"active_after":0,"outer_result_settled":true})
-    );
     Ok(())
 }
 

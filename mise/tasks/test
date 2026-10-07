@@ -5,11 +5,16 @@ set -euo pipefail
 REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "${REPO_ROOT}"
 
-echo "==> cargo test --workspace --all-targets" >&2
-cargo test --workspace --all-targets
+if [[ -z "${HARNESS_CODE_GUEST:-}" ]]; then
+  bash mise/tasks/build-guest
+  export HARNESS_CODE_GUEST="${CARGO_TARGET_DIR:-${PWD}/target}/wasm32-unknown-unknown/release/harness_codemode_guest.wasm"
+fi
+
+echo "==> cargo test --locked --workspace --all-targets" >&2
+cargo test --locked --workspace --all-targets
 
 # `--all-targets` skips doctests.
-echo "==> cargo test --workspace --doc" >&2
-cargo test --workspace --doc
+echo "==> cargo test --locked --workspace --doc" >&2
+cargo test --locked --workspace --doc
 
 echo "==> all tests passed" >&2

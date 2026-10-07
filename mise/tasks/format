@@ -9,5 +9,6 @@ cd "${REPO_ROOT}"
 # though the project's dev toolchain is stable.
 echo "==> cargo +nightly fmt --all" >&2
 cargo +nightly fmt --all
+cargo +nightly fmt --manifest-path guests/codemode/Cargo.toml
 
 echo "==> formatted" >&2

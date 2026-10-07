@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+#MISE description="Build the QuickJS WebAssembly runtime for harness-codemode"
+set -euo pipefail
+
+REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+cd "${REPO_ROOT}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${PWD}/target}"
+mkdir -p "${CARGO_TARGET_DIR}"
+export CARGO_TARGET_DIR="$(cd "${CARGO_TARGET_DIR}" && pwd)"
+
+# QuickJS's C sources require a Clang build with the WebAssembly backend.
+export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
+cargo +1.95.0 build --locked --manifest-path guests/codemode/Cargo.toml \
+  --release --target wasm32-unknown-unknown "$@"
+
+echo "Guest: ${CARGO_TARGET_DIR}/wasm32-unknown-unknown/release/harness_codemode_guest.wasm" >&2

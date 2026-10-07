@@ -30,3 +30,8 @@ log.txt
 secrets/
 # Hegel property-test example database
 .hegel/
+
+# Local experiments and validation output
+/spike/
+/spikes/
+/evidence/

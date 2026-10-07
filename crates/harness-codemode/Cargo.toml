@@ -3,6 +3,10 @@ name = "harness-codemode"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Composable JavaScript tools backed by an asynchronous WebAssembly runtime"
+readme = "README.md"
+include = ["src/**", "tests/**", "examples/**", "README.md"]
 rust-version = "1.91"
 [dependencies]
 anyhow.workspace = true

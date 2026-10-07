@@ -1,7 +1,0 @@
-{
-  "raw_sha256": "2cb8ba574f3493d6ba107e17c7ac7a456f9a8b3f2e1fa63c91ee2aead9097f97",
-  "normalized_sha256": "ecffc0569ba3d65f10826fb9206507d7343b1945157032458ffdb3093dba9d5d",
-  "raw_preserved_at_commit": "d74f09ade6416a7670adf39ef475df13c30a60ca",
-  "raw_path": "spike/evidence/incremental-results/runtime/function-declarations.d.ts",
-  "normalization": "Remove trailing horizontal whitespace from generated declaration comment lines only; runtime declaration generator unchanged."
-}

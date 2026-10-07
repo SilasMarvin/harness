@@ -59,15 +59,11 @@ owned cleanup can extend beyond the script deadline. No WASI, Node, filesystem,
 network, process or timer globals are installed. Bash is a supplied native
 capability, not an ambient guest API.
 
-## Migration
+## Guest runtime and build
 
-Keep `CodeTool::new(vm, &tools)`. Remove `OnlyCode` model/tool middleware: that
-type is removed. Native tools no longer need registration merely to work inside
-JavaScript. Register them separately only when direct model access is desired.
-Use `with_name` for multiple wrappers. Previously names were resolved against
-the agent's registry even when a different instance was supplied to the wrapper;
-the supplied instance is now authoritative. Historical spike review/evidence
-documents describe the earlier gate-based wiring.
+The [crate README](../crates/harness-codemode/README.md) explains the QuickJS
+runtime source and the reproducible guest build. `Vm` loads explicitly supplied
+WASM bytes; applications build and ship the matching guest with their code.
 
 ## Offline example
 
@@ -77,6 +73,7 @@ demonstrates Promise results, and prints advertised tools and canonical results.
 It makes no live model calls or external writes.
 
 ```sh
-HARNESS_CODE_GUEST="$PWD/spike/artifacts/harness_async_guest.wasm" \
-  cargo run --locked --offline -j2 -p harness-codemode --example composition
+mise run build-guest
+HARNESS_CODE_GUEST="${CARGO_TARGET_DIR:-$PWD/target}/wasm32-unknown-unknown/release/harness_codemode_guest.wasm" \
+  cargo run --locked -p harness-codemode --example composition
 ```
