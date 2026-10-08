@@ -65,14 +65,14 @@ pub struct Summarize {
 
 impl Summarize {
     /// Keep this many recent messages, extending boundaries when needed. Defaults to a 128 KiB
-    /// serialized-message input bound, 8 KiB text summary, 2,048 output tokens and 30-second
+    /// serialized-message input bound, 8 KiB text summary, 32,768 output tokens and 30-second
     /// sample.
     pub fn new(provider: Arc<dyn Provider>, keep_recent: usize) -> Self {
         Self {
             provider,
             keep_recent,
             trigger_estimated_tokens: None,
-            params: ModelParams { max_tokens: Some(2048), ..Default::default() },
+            params: ModelParams { max_tokens: Some(32_768), ..Default::default() },
             max_input_bytes: 128 * 1024,
             max_summary_bytes: 8 * 1024,
             timeout: Duration::from_secs(30),
@@ -88,7 +88,8 @@ impl Summarize {
         self
     }
 
-    /// Summarizer model settings. Tools are disabled and output tokens are capped at 2,048.
+    /// Summarizer model settings. The requested positive output-token budget is preserved; tools
+    /// are disabled.
     pub fn params(mut self, params: ModelParams) -> Self {
         self.params = params;
         self
@@ -175,8 +176,11 @@ impl Middleware<ModelCall> for BoundedSample {
             return Err(Error::Policy("summary request must be tool-free".into()));
         }
         input.request.params.tool_choice = Some(ToolChoice::None);
-        input.request.params.max_tokens =
-            Some(input.request.params.max_tokens.unwrap_or(2048).clamp(1, 2048));
+        let max_tokens = input.request.params.max_tokens.unwrap_or(32_768);
+        if max_tokens == 0 {
+            return Err(Error::Policy("summary max_tokens must be positive".into()));
+        }
+        input.request.params.max_tokens = Some(max_tokens);
         input_size(&input.request.messages, self.0)?;
         next.run(input).await
     }
@@ -231,10 +235,10 @@ impl Middleware<ContextUpdate> for Summarize {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         let messages = &input.messages;
-        if let Some(min) = self.trigger_estimated_tokens {
-            if estimate_text_tokens(messages)? < min {
-                return next.run(input).await;
-            }
+        if let Some(min) = self.trigger_estimated_tokens
+            && estimate_text_tokens(messages)? < min
+        {
+            return next.run(input).await;
         }
         let mut start = messages.len().saturating_sub(self.keep_recent.max(1));
         if let Some(user) = messages.iter().rposition(|m| m.role == Role::User) {
