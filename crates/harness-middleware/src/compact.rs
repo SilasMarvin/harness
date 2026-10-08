@@ -138,7 +138,7 @@ impl Compact {
                     )))])?
                         - 1
                 };
-                if retained + marker + 1 <= max {
+                if retained + marker < max {
                     break;
                 }
                 if keep[i] && !required[i] {
