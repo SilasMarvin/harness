@@ -43,6 +43,7 @@ async fn main() -> Result<()> {
             ProviderEvent::Delta(Delta::Text(t)) => text.push_str(&t),
             ProviderEvent::Delta(Delta::Thinking(_)) => {}
             ProviderEvent::Done { content, stop, usage } => done = Some((content, stop, usage)),
+            ProviderEvent::Progress(_) => {}
             ProviderEvent::Error(e) => anyhow::bail!("provider error: {e}"),
         }
     }
