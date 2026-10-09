@@ -28,6 +28,7 @@ struct Args {
 
 /// An unconfined batch editor. All edits are validated before atomic replacement.
 /// Matching normalizes line endings and falls back to Unicode/whitespace normalization.
+/// File replacement follows the same contract as [`crate::WriteFileTool`].
 pub struct EditFileTool {
     cwd: PathBuf,
     options: FileOptions,
