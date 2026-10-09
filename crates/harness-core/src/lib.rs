@@ -110,6 +110,7 @@ pub use provider::Provider;
 pub use provider::ProviderError;
 pub use provider::ProviderErrorKind;
 pub use provider::ProviderEvent;
+pub use provider::ProviderProgress;
 pub use provider::Request;
 pub use provider::StopReason;
 pub use provider::ToolChoice;

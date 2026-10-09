@@ -601,6 +601,7 @@ pub(crate) async fn run_provider_stream(
                 let Some(ev) = next else { break };
                 match ev {
                     ProviderEvent::Delta(delta) => on_delta(delta),
+                    ProviderEvent::Progress(_) => {},
                     ProviderEvent::Done { content, stop, usage } => {
                         final_content = Some(content);
                         final_stop = Some(stop);

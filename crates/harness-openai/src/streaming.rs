@@ -93,6 +93,9 @@ where
                     }
                     if let Some(args) = tc.function.arguments {
                         entry.2.push_str(&args);
+                        if !args.is_empty() {
+                            yield ProviderEvent::Progress(harness_core::ProviderProgress::ToolArguments);
+                        }
                     }
                 }
             }

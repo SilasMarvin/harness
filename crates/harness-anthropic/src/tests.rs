@@ -493,6 +493,7 @@ async fn assembler_streams_thinking_deltas_and_captures_signature() {
             ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
             ProviderEvent::Done { content, .. } => done = Some(content),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
+            ProviderEvent::Progress(_) => {}
         }
     }
     assert_eq!(thinking_deltas, ["Hmm", ", maybe"]);
@@ -719,7 +720,7 @@ async fn stream_error(
         match ev {
             ProviderEvent::Error(e) => return e,
             ProviderEvent::Done { .. } => panic!("expected an error, got Done"),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Progress(_) => {}
         }
     }
     panic!("stream ended without an error");
@@ -733,7 +734,7 @@ async fn done(
         match ev {
             ProviderEvent::Done { content, stop, usage } => return (content, stop, usage),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Progress(_) => {}
         }
     }
     panic!("stream ended without Done");
@@ -862,8 +863,9 @@ async fn assembler_errors_on_delta_that_does_not_match_its_block() {
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
         ),
     ];
-    let err = stream_error(assemble(sse_stream(events))).await;
-    assert_eq!(err.kind, ProviderErrorKind::Stream);
+    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    assert_eq!(received.len(), 1);
+    assert!(matches!(&received[0], ProviderEvent::Error(e) if e.kind == ProviderErrorKind::Stream));
 }
 
 #[tokio::test]
@@ -972,6 +974,26 @@ fn tool_use_events(start: serde_json::Value, partial_json: &str) -> Vec<eventsou
     let mut events = vec![sse(MESSAGE_START), sse(&start.to_string()), sse(&delta.to_string())];
     events.extend(stop_events("tool_use").into_iter().skip(1));
     events
+}
+
+#[tokio::test]
+async fn tool_argument_progress_is_nonempty_payload_free_and_not_a_keepalive() {
+    let start = json!({"type":"tool_use","id":"t","name":"echo","input":{}});
+    let mut events = tool_use_events(start, "{}");
+    events.insert(2, sse(r#"{"type":"ping"}"#));
+    events.insert(3, sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}"#));
+    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    assert_eq!(
+        received
+            .iter()
+            .filter(|e| matches!(
+                e,
+                ProviderEvent::Progress(harness_core::ProviderProgress::ToolArguments)
+            ))
+            .count(),
+        1
+    );
+    assert!(matches!(received.last(), Some(ProviderEvent::Done { .. })));
 }
 
 #[tokio::test]
