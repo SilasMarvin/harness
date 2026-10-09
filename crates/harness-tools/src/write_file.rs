@@ -48,14 +48,14 @@ impl Tool for WriteFileTool {
     }
 
     fn description(&self) -> &str {
-        "Create or replace a UTF-8 file. Relative file_path values resolve against the configured working directory; absolute paths are allowed. Creates missing parent directories. Writes through a sibling temporary file and atomic rename, following existing symlinks. Returns the path and UTF-8 byte count. Changes by these file tools are serialized within the process; external writers are not coordinated."
+        "Create or replace a UTF-8 file with the complete supplied content, within the configured size limit (10 MiB by default). Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path and UTF-8 byte count. External writers are not coordinated."
     }
 
     fn schema(&self) -> Value {
         json!({
             "type":"object", "additionalProperties":false,
             "properties":{
-                "file_path":{"type":"string", "description":"Absolute or working-directory-relative file path."},
+                "file_path":{"type":"string", "description":"File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion."},
                 "content":{"type":"string", "description":"Complete UTF-8 file contents."}
             },
             "required":["file_path", "content"]

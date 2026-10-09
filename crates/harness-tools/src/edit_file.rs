@@ -17,7 +17,7 @@ use crate::text_edits::Edit;
 use crate::text_edits::apply_edits;
 
 // Descriptions and batch matching are adapted from Pi; see THIRD_PARTY_NOTICES.
-const DESCRIPTION: &str = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.";
+const DESCRIPTION: &str = "Apply targeted replacements to one UTF-8 file. Match every oldText against a unique, non-overlapping region of the original file; all edits are validated before one atomic replacement. Combine changes to the same block; keep distant changes separate. Original and resulting files must fit the configured size limit (10 MiB by default).";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +63,7 @@ impl Tool for EditFileTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file to edit (absolute or relative to the configured working directory)",
+                    "description": "File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.",
                 },
                 "edits": {
                     "type": "array",
@@ -76,11 +76,11 @@ impl Tool for EditFileTool {
                             "oldText": {
                                 "type": "string",
                                 "minLength": 1,
-                                "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.",
+                                "description": "Text to replace, copied exactly from the original file. Must identify one unique region without overlapping another edit.",
                             },
                             "newText": {
                                 "type": "string",
-                                "description": "Replacement text for this targeted edit.",
+                                "description": "Replacement text; use an empty string to delete the matched text.",
                             },
                         },
                         "required": ["oldText", "newText"],

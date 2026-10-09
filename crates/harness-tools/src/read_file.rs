@@ -18,7 +18,7 @@ use crate::error::ToolError;
 use crate::error::recoverable;
 
 // Description adapted from Pi; see THIRD_PARTY_NOTICES.
-const DESCRIPTION: &str = "Read the contents of a regular UTF-8 text file. Returns text with one-based line numbers; offset is zero-based. Output is truncated to the configured line or byte limit (2000 lines or 64 KiB by default, whichever is hit first), plus a continuation footer. Use offset/limit for large files. If a line is partially returned, its omitted text cannot be retrieved by advancing offset.";
+const DESCRIPTION: &str = "Read the contents of a regular UTF-8 text file within the configured file-size limit (10 MiB by default). Returns text with one-based line numbers; offset is zero-based. Output is truncated to the configured line or byte limit (2000 lines or 64 KiB by default, whichever is hit first), plus a continuation footer. Use offset/limit for large files. If a line is partially returned, its omitted text cannot be retrieved by advancing offset.";
 
 #[cfg(test)]
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -104,7 +104,7 @@ impl Tool for ReadFileTool {
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "Path to the file to read (absolute or relative to the configured working directory)",
+                    "description": "File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.",
                 },
                 "offset": {
                     "type": "integer",
