@@ -17,14 +17,10 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ToolError;
 use crate::error::recoverable;
 
-const DESCRIPTION: &str = r#"Read a UTF-8 text file by absolute path. Returns line-numbered contents (`<line>→<content>`).
+// Description adapted from Pi; see THIRD_PARTY_NOTICES.
+const DESCRIPTION: &str = "Read the contents of a regular UTF-8 text file within the configured file-size limit (10 MiB by default). Returns text with one-based line numbers; offset is zero-based. Output is truncated to the configured line or byte limit (2000 lines or 64 KiB by default, whichever is hit first), plus a continuation footer. Use offset/limit for large files. If a line is partially returned, its omitted text cannot be retrieved by advancing offset.";
 
-`offset` (0-indexed lines) and `limit` paginate large files; default reads up to 2000 lines from line 0. Total rendered output is hard-capped at 64 KiB. If a single line is too long to fit in the remaining budget, the prefix-of-line that fits is shown followed by `… [line truncated, output cap hit]` and the page ends there — the tail of that line is unreachable via this tool. The footer also reports the cap. Most lines are NOT truncated; the per-line cut only fires when a single line genuinely overflows the byte budget.
-
-Binary files are rejected. Max file size is 10 MiB.
-
-Validation errors: `path_not_absolute`, `file_not_found`, `is_directory`, `file_too_large`, `not_utf8`, `invalid_offset`."#;
-
+#[cfg(test)]
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_LIMIT: usize = 2000;
@@ -33,6 +29,7 @@ const DEFAULT_LIMIT: usize = 2000;
 const LINE_TRUNCATED_SUFFIX: &str = "… [line truncated, output cap hit]";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Args {
     file_path: PathBuf,
     #[serde(default)]
@@ -43,7 +40,52 @@ struct Args {
 
 /// The `read_file` tool. Reads any file the host process can read, unconfined, with its
 /// authority.
-pub struct ReadFileTool;
+pub struct ReadFileTool {
+    cwd: PathBuf,
+    options: ReadFileOptions,
+}
+
+/// File and rendered text limits for [`ReadFileTool`].
+#[derive(Clone, Debug)]
+pub struct ReadFileOptions {
+    /// Maximum source file size.
+    pub files: crate::FileOptions,
+    /// Maximum lines per page. Defaults to 2000.
+    pub max_lines: usize,
+    /// Maximum rendered line bytes, excluding the continuation footer (at most 256 bytes).
+    pub max_output_bytes: usize,
+}
+
+impl Default for ReadFileOptions {
+    fn default() -> Self {
+        Self {
+            files: crate::FileOptions::default(),
+            max_lines: DEFAULT_LIMIT,
+            max_output_bytes: MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+impl ReadFileTool {
+    /// Creates an unconfined reader with default limits and an absolute working directory.
+    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, ToolError> {
+        Self::with_options(cwd, ReadFileOptions::default())
+    }
+
+    /// Creates a reader with explicit resource limits.
+    pub fn with_options(
+        cwd: impl Into<PathBuf>,
+        options: ReadFileOptions,
+    ) -> Result<Self, ToolError> {
+        options.files.validate()?;
+        if options.max_lines == 0 || options.max_output_bytes < 128 {
+            return Err(crate::filesystem::invalid(
+                "max_lines must be positive and max_output_bytes at least 128",
+            ));
+        }
+        Ok(Self { cwd: crate::filesystem::working_directory(cwd.into())?, options })
+    }
+}
 
 #[async_trait]
 impl Tool for ReadFileTool {
@@ -58,23 +100,24 @@ impl Tool for ReadFileTool {
     fn schema(&self) -> Value {
         json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "Absolute path to the file to read.",
+                    "description": "File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.",
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
                     "default": 0,
-                    "description": "0-indexed line number to start from.",
+                    "description": "Line number to start reading from (0-indexed)",
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": DEFAULT_LIMIT,
-                    "default": DEFAULT_LIMIT,
-                    "description": "Maximum number of lines to return.",
+                    "maximum": self.options.max_lines,
+                    "default": self.options.max_lines,
+                    "description": "Maximum number of lines to read",
                 },
             },
             "required": ["file_path"],
@@ -84,66 +127,58 @@ impl Tool for ReadFileTool {
     async fn call(&self, input: Value, cx: Cx) -> Result<Content, harness_core::Error> {
         let Args { file_path, offset, limit } = serde_json::from_value(input)
             .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
-        let limit = limit.unwrap_or(DEFAULT_LIMIT);
-        if limit == 0 || limit > DEFAULT_LIMIT {
-            return Err(ToolError::InvalidArguments {
-                message: format!("limit must be in 1..={DEFAULT_LIMIT}, got {limit}"),
-            }
+        let limit = limit.unwrap_or(self.options.max_lines);
+        if limit == 0 || limit > self.options.max_lines {
+            return Err(crate::filesystem::invalid(format!(
+                "limit must be in 1..={}",
+                self.options.max_lines
+            ))
             .into());
         }
-        read_file(&file_path, offset, limit, cx.cancel_token()).await.map_err(Into::into)
+        read_file_with_options(
+            crate::filesystem::resolve_path(&self.cwd, &file_path)?,
+            offset,
+            limit,
+            cx.cancel_token(),
+            self.options.clone(),
+        )
+        .await
+        .map_err(Into::into)
     }
 }
 
+#[cfg(test)]
 async fn read_file(
     path: &std::path::Path,
     offset: usize,
     limit: usize,
-    _cancel: CancellationToken,
+    cancel: CancellationToken,
+) -> Result<Content, ToolError> {
+    read_file_with_options(path.into(), offset, limit, cancel, ReadFileOptions::default()).await
+}
+
+async fn read_file_with_options(
+    path: PathBuf,
+    offset: usize,
+    limit: usize,
+    cancel: CancellationToken,
+    options: ReadFileOptions,
 ) -> Result<Content, ToolError> {
     if !path.is_absolute() {
-        return Err(recoverable(json!({
-            "kind": "path_not_absolute",
-            "path": path.display().to_string(),
-        })));
+        return Err(recoverable(
+            json!({"kind":"path_not_absolute", "path":path.display().to_string()}),
+        ));
     }
-    let metadata = match tokio::fs::metadata(path).await {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(recoverable(json!({
-                "kind": "file_not_found",
-                "path": path.display().to_string(),
-            })));
-        }
-        Err(e) => {
-            return Err(ToolError::Execution { message: format!("stat {}: {e}", path.display()) });
-        }
-    };
-    if metadata.is_dir() {
-        return Err(recoverable(json!({
-            "kind": "is_directory",
-            "path": path.display().to_string(),
-        })));
-    }
-    if metadata.len() > MAX_FILE_BYTES {
-        return Err(recoverable(json!({
-            "kind": "file_too_large",
-            "path": path.display().to_string(),
-            "size_bytes": metadata.len(),
-            "max_bytes": MAX_FILE_BYTES,
-        })));
-    }
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|e| ToolError::Execution { message: format!("read {}: {e}", path.display()) })?;
-    let contents = std::str::from_utf8(&bytes).map_err(|_| {
-        recoverable(json!({
-            "kind": "not_utf8",
-            "path": path.display().to_string(),
-        }))
-    })?;
-    let page = format_page(contents, offset, limit, path)?;
-    Ok(vec![Box::new(Text { text: page }) as Box<dyn Block>])
+    crate::filesystem::check_cancel(&cancel)?;
+    tokio::task::spawn_blocking(move || {
+        crate::filesystem::check_cancel(&cancel)?;
+        let contents = crate::filesystem::read_text(&path, options.files.max_file_bytes)?;
+        crate::filesystem::check_cancel(&cancel)?;
+        let page = format_page(&contents, offset, limit, &path, options.max_output_bytes)?;
+        Ok(vec![Box::new(Text { text: page }) as Box<dyn Block>])
+    })
+    .await
+    .map_err(|e| ToolError::Execution { message: format!("read worker: {e}") })?
 }
 
 fn format_page(
@@ -151,6 +186,7 @@ fn format_page(
     offset: usize,
     limit: usize,
     path: &std::path::Path,
+    max_output_bytes: usize,
 ) -> Result<String, ToolError> {
     let lines: Vec<&str> = split_lines(contents);
     let line_count = lines.len();
@@ -162,14 +198,14 @@ fn format_page(
             "line_count": line_count,
         })));
     }
-    let nominal_end = (offset + limit).min(line_count);
+    let nominal_end = offset.saturating_add(limit).min(line_count);
     let mut out = String::new();
     let mut actual_end = offset;
     let mut byte_capped = false;
     for raw in &lines[offset..nominal_end] {
         let lineno = actual_end + 1;
         let line_len = formatted_line_len(lineno, raw);
-        let remaining = MAX_OUTPUT_BYTES.saturating_sub(out.len());
+        let remaining = max_output_bytes.saturating_sub(out.len());
         if line_len > remaining {
             // Line doesn't fit in the remaining byte budget. Emit a
             // partial line (prefix-of-line + truncation marker) if
@@ -190,7 +226,7 @@ fn format_page(
     } else if byte_capped {
         writeln!(
             &mut out,
-            "(showing lines {}–{actual_end} of {line_count}; output cap of {MAX_OUTPUT_BYTES} bytes hit — pass offset to continue)",
+            "(showing lines {}–{actual_end} of {line_count}; output cap of {max_output_bytes} bytes hit — pass offset to continue)",
             offset + 1,
         )
     } else if actual_end < line_count {

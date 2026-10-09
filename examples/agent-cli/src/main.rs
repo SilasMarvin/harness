@@ -1,5 +1,5 @@
 //! Minimal agent CLI: takes one prompt, runs an agent equipped with
-//! read_file, edit_file, bash, and task tools, prints the final
+//! read_file, write_file, edit, bash, and task tools, prints the final
 //! assistant text. No flags, no streaming UI, no interactive loop —
 //! just one prompt in, one response out.
 //!
@@ -24,6 +24,7 @@ use harness_tools::BashTool;
 use harness_tools::EditFileTool;
 use harness_tools::ReadFileTool;
 use harness_tools::TaskTool;
+use harness_tools::WriteFileTool;
 
 mod observer;
 use observer::print_observer;
@@ -38,19 +39,22 @@ async fn main() -> Result<()> {
     );
 
     let params = ModelParams::default();
+    let cwd = std::env::current_dir()?;
 
     let sub = Agent::new(provider.clone(), Arc::new(Chat))
         .params(params.clone())
-        .tool(Arc::new(ReadFileTool))
-        .tool(Arc::new(EditFileTool))
-        .tool(Arc::new(BashTool));
+        .tool(Arc::new(ReadFileTool::new(&cwd)?))
+        .tool(Arc::new(EditFileTool::new(&cwd)?))
+        .tool(Arc::new(WriteFileTool::new(&cwd)?))
+        .tool(Arc::new(BashTool::new(&cwd)?));
     let task = Arc::new(TaskTool::new(sub));
 
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
         .params(params)
-        .tool(Arc::new(ReadFileTool))
-        .tool(Arc::new(EditFileTool))
-        .tool(Arc::new(BashTool))
+        .tool(Arc::new(ReadFileTool::new(&cwd)?))
+        .tool(Arc::new(EditFileTool::new(&cwd)?))
+        .tool(Arc::new(WriteFileTool::new(&cwd)?))
+        .tool(Arc::new(BashTool::new(&cwd)?))
         .tool(task);
 
     let harness = Harness::builder().observer(print_observer("")).build();

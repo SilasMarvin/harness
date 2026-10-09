@@ -1,6 +1,8 @@
-//! `bash`: run a shell command. Stateless between calls; the working directory is inherited from
-//! the host process.
+//! `bash`: run independent shell commands in an explicit working directory.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -20,11 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ToolError;
 
-const DESCRIPTION: &str = r#"Run a bash command. Captures stdout and stderr separately along with the exit code. Each call is independent — shell state (variables, cwd) does not persist between calls. Chain with `&&` or `;` inside a single command when you need sequential steps. stdin is closed.
-
-Output cap: 32 KiB each on stdout and stderr; excess is truncated with a `… [output truncated]` notice. If you need more, refine the command (head/tail/grep before piping back).
-
-Default timeout 120 s, max 600 s. On timeout the command and any background processes it started are killed, partial output is returned, and `timed_out` is true. Background processes still running when the command exits are left running, and their output after that point is not captured."#;
+// Description adapted from Pi; see THIRD_PARTY_NOTICES.
+const DESCRIPTION: &str = "Execute a bash command in the configured working directory. Calls are independent and stdin is closed. Returns stdout and stderr as separate fields in JSON text, with exit status, timeout status, and truncation flags. Output is truncated to the first configured number of bytes per stream (32 KiB by default). Excess output is discarded; full output is not saved. Optionally provide timeout_ms in milliseconds; otherwise the configured default applies.";
 
 const MAX_STREAM_BYTES: usize = 32 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -32,6 +31,7 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 const STREAM_TRUNCATED_SUFFIX: &str = "\n… [output truncated]\n";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Args {
     command: String,
     #[serde(default)]
@@ -39,8 +39,68 @@ struct Args {
 }
 
 /// The `bash` tool. Runs each command with `bash -c`, unconfined, with the host process's
-/// authority.
-pub struct BashTool;
+/// authority. On Unix, timeout or cancellation kills the process group; other platforms kill
+/// only the child. Background jobs surviving normal shell exit are left running.
+pub struct BashTool {
+    cwd: PathBuf,
+    options: BashOptions,
+    environment: BTreeMap<OsString, OsString>,
+}
+
+/// Execution limits and environment for [`BashTool`].
+#[derive(Clone, Debug)]
+pub struct BashOptions {
+    /// Captured bytes per stream, excluding the truncation notice. Defaults to 32 KiB.
+    pub max_output_bytes: usize,
+    /// Default timeout in milliseconds. Defaults to 120000.
+    pub default_timeout_ms: u64,
+    /// Largest accepted timeout in milliseconds. Defaults to 600000.
+    pub max_timeout_ms: u64,
+    /// Complete environment. None snapshots the host environment at construction.
+    pub environment: Option<BTreeMap<OsString, OsString>>,
+    /// Names removed from the selected environment.
+    pub remove_env: Vec<OsString>,
+}
+
+impl Default for BashOptions {
+    fn default() -> Self {
+        Self {
+            max_output_bytes: MAX_STREAM_BYTES,
+            default_timeout_ms: DEFAULT_TIMEOUT_MS,
+            max_timeout_ms: MAX_TIMEOUT_MS,
+            environment: None,
+            remove_env: Vec::new(),
+        }
+    }
+}
+
+impl BashTool {
+    /// Creates an unconfined shell tool with default limits.
+    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, ToolError> {
+        Self::with_options(cwd, BashOptions::default())
+    }
+
+    /// Creates a shell tool with an absolute working directory and explicit execution limits.
+    pub fn with_options(cwd: impl Into<PathBuf>, options: BashOptions) -> Result<Self, ToolError> {
+        if options.max_output_bytes == 0
+            || options.default_timeout_ms == 0
+            || options.default_timeout_ms > options.max_timeout_ms
+            || std::time::Instant::now()
+                .checked_add(Duration::from_millis(options.max_timeout_ms))
+                .is_none()
+        {
+            return Err(crate::filesystem::invalid(
+                "output limit and timeouts must be positive; default timeout must not exceed a representable maximum",
+            ));
+        }
+        let mut environment =
+            options.environment.clone().unwrap_or_else(|| std::env::vars_os().collect());
+        for name in &options.remove_env {
+            environment.remove(name);
+        }
+        Ok(Self { cwd: crate::filesystem::working_directory(cwd.into())?, options, environment })
+    }
+}
 
 #[async_trait]
 impl Tool for BashTool {
@@ -55,17 +115,18 @@ impl Tool for BashTool {
     fn schema(&self) -> Value {
         json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to execute via `bash -c`.",
+                    "description": "Shell command to execute",
                 },
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": MAX_TIMEOUT_MS,
-                    "default": DEFAULT_TIMEOUT_MS,
-                    "description": "Hard timeout in milliseconds. Default 120000 (2 min); max 600000 (10 min).",
+                    "maximum": self.options.max_timeout_ms,
+                    "default": self.options.default_timeout_ms,
+                    "description": "Timeout in milliseconds (optional; uses the default shown in this schema)",
                 },
             },
             "required": ["command"],
@@ -75,14 +136,15 @@ impl Tool for BashTool {
     async fn call(&self, input: Value, cx: Cx) -> Result<Content, harness_core::Error> {
         let Args { command, timeout_ms } = serde_json::from_value(input)
             .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
-        let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
-            return Err(ToolError::InvalidArguments {
-                message: format!("timeout_ms must be in 1..={MAX_TIMEOUT_MS}, got {timeout_ms}",),
-            }
+        let timeout_ms = timeout_ms.unwrap_or(self.options.default_timeout_ms);
+        if timeout_ms == 0 || timeout_ms > self.options.max_timeout_ms {
+            return Err(crate::filesystem::invalid(format!(
+                "timeout_ms must be in 1..={}",
+                self.options.max_timeout_ms
+            ))
             .into());
         }
-        run_bash(&command, Duration::from_millis(timeout_ms), cx.cancel_token())
+        run_bash_with_options(&command, Duration::from_millis(timeout_ms), cx.cancel_token(), self)
             .await
             .map_err(Into::into)
     }
@@ -98,14 +160,32 @@ enum Outcome {
 /// inherited the pipes can hold them open indefinitely, so EOF is not waited for beyond this.
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
+#[cfg(all(test, unix))]
 async fn run_bash(
     command: &str,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Content, ToolError> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let cwd =
+        std::env::current_dir().map_err(|e| ToolError::Execution { message: e.to_string() })?;
+    run_bash_with_options(command, timeout, cancel, &BashTool::new(cwd)?).await
+}
+
+async fn run_bash_with_options(
+    command: &str,
+    timeout: Duration,
+    cancel: CancellationToken,
+    tool: &BashTool,
+) -> Result<Content, ToolError> {
+    crate::filesystem::check_cancel(&cancel)?;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| crate::filesystem::invalid("timeout cannot be represented as a deadline"))?;
     let mut cmd = tokio::process::Command::new("bash");
-    cmd.arg("-c")
+    cmd.current_dir(&tool.cwd)
+        .env_clear()
+        .envs(&tool.environment)
+        .arg("-c")
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -127,8 +207,8 @@ async fn run_bash(
     let stdout_capture = Arc::new(Mutex::new(Capture::default()));
     let stderr_capture = Arc::new(Mutex::new(Capture::default()));
     let mut readers = tokio::task::JoinSet::new();
-    readers.spawn(read_capped(stdout, stdout_capture.clone()));
-    readers.spawn(read_capped(stderr, stderr_capture.clone()));
+    readers.spawn(read_capped(stdout, stdout_capture.clone(), tool.options.max_output_bytes));
+    readers.spawn(read_capped(stderr, stderr_capture.clone(), tool.options.max_output_bytes));
 
     let outcome = tokio::select! {
         wait = child.wait() => match wait {
@@ -263,7 +343,7 @@ fn take_capture(capture: &Mutex<Capture>, stream: &str) -> Result<(String, bool)
 }
 
 /// Reads into `capture` as data arrives so partial output survives the reader being aborted.
-async fn read_capped<R>(mut reader: R, capture: Arc<Mutex<Capture>>)
+async fn read_capped<R>(mut reader: R, capture: Arc<Mutex<Capture>>, max_bytes: usize)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -279,7 +359,7 @@ where
         };
         let mut capture = capture.lock().expect("capture lock poisoned");
         // Past the cap, keep reading and discarding so the child never blocks on a full pipe.
-        let room = MAX_STREAM_BYTES.saturating_sub(capture.bytes.len());
+        let room = max_bytes.saturating_sub(capture.bytes.len());
         if n > room {
             capture.truncated = true;
         }
@@ -295,7 +375,7 @@ fn decode_stream(bytes: Vec<u8>, truncated: bool) -> String {
     s
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::Instant;
 

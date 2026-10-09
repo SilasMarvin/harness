@@ -1,0 +1,385 @@
+//! Public file and shell tool contracts.
+use harness_core::Cx;
+use harness_core::Harness;
+use harness_core::Tool;
+use harness_core::text_of;
+use harness_tools::BashOptions;
+use harness_tools::BashTool;
+use harness_tools::EditFileTool;
+use harness_tools::FileOptions;
+use harness_tools::ReadFileOptions;
+use harness_tools::ReadFileTool;
+use harness_tools::WriteFileTool;
+use serde_json::Value;
+use serde_json::json;
+
+fn structured(content: &harness_core::Content) -> Value {
+    serde_json::from_str(&text_of(content)).unwrap()
+}
+
+#[tokio::test]
+async fn relative_paths_round_trip_utf8_with_exact_editing_and_paging() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let write = WriteFileTool::new(dir.path()).unwrap();
+    let edit = EditFileTool::new(dir.path()).unwrap();
+    let read = ReadFileTool::with_options(
+        dir.path(),
+        ReadFileOptions { max_lines: 1, ..Default::default() },
+    )
+    .unwrap();
+    let contents = "α\r\nsecond\r\n";
+    let out = write
+        .call(json!({"file_path":"nested/file", "content":contents}), cx.clone())
+        .await
+        .unwrap();
+    assert_eq!(structured(&out)["bytes_written"], contents.len());
+    edit.call(
+        json!({"path":"nested/file", "edits":[{"oldText":"second", "newText":"二"}]}),
+        cx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join("nested/file")).unwrap(), "α\r\n二\r\n");
+    let page = read.call(json!({"file_path":"nested/file", "offset":1}), cx).await.unwrap();
+    assert!(text_of(&page).contains("     2→二\n"));
+    assert_eq!(read.schema()["properties"]["limit"]["maximum"], 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_limits_reject_growth_without_modifying_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let options = FileOptions { max_file_bytes: 4 };
+    let write = WriteFileTool::with_options(dir.path(), options.clone()).unwrap();
+    let edit = EditFileTool::with_options(dir.path(), options).unwrap();
+    write.call(json!({"file_path":"file", "content":"xx"}), cx.clone()).await.unwrap();
+    assert!(write.call(json!({"file_path":"file", "content":"12345"}), cx.clone()).await.is_err());
+    assert!(
+        edit.call(
+            json!({"path":"file", "edits":[{"oldText":"xx", "newText":"12345"}]}),
+            cx.clone()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(dir.path().join("file")).unwrap(), "xx");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_calls_do_not_write_or_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    cx.cancel_token().cancel();
+    let write = WriteFileTool::new(dir.path()).unwrap();
+    let error =
+        write.call(json!({"file_path":"nested/no", "content":"x"}), cx.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    assert!(!dir.path().join("nested").exists());
+    let bash = BashTool::new(dir.path()).unwrap();
+    assert!(bash.call(json!({"command":"touch spawned"}), cx).await.is_err());
+    assert!(!dir.path().join("spawned").exists());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn public_schemas_and_parsers_reject_unknown_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let tools: Vec<(Box<dyn Tool>, Value)> = vec![
+        (
+            Box::new(ReadFileTool::new(dir.path()).unwrap()),
+            json!({"file_path":"x", "unknown":true}),
+        ),
+        (
+            Box::new(WriteFileTool::new(dir.path()).unwrap()),
+            json!({"file_path":"x", "content":"x", "unknown":true}),
+        ),
+        (
+            Box::new(EditFileTool::new(dir.path()).unwrap()),
+            json!({"path":"x", "edits":[{"oldText":"a", "newText":"b"}], "unknown":true}),
+        ),
+        (Box::new(BashTool::new(dir.path()).unwrap()), json!({"command":"true", "unknown":true})),
+    ];
+    for (tool, input) in tools {
+        assert_eq!(tool.schema()["additionalProperties"], false);
+        assert!(
+            tool.call(input, cx.clone()).await.unwrap_err().to_string().contains("unknown field")
+        );
+    }
+    assert!(!dir.path().join("x").exists());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn binary_and_oversized_reads_fail_and_output_limits_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    std::fs::write(dir.path().join("binary"), [255]).unwrap();
+    std::fs::write(dir.path().join("text"), "🦀".repeat(500)).unwrap();
+    let read = ReadFileTool::with_options(
+        dir.path(),
+        ReadFileOptions { max_output_bytes: 128, ..Default::default() },
+    )
+    .unwrap();
+    assert!(
+        read.call(json!({"file_path":"binary"}), cx.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not_utf8")
+    );
+    let out = read.call(json!({"file_path":"text"}), cx.clone()).await.unwrap();
+    assert!(text_of(&out).contains("line truncated"));
+    assert!(text_of(&out).len() <= 128 + 256);
+    let small = ReadFileTool::with_options(
+        dir.path(),
+        ReadFileOptions { files: FileOptions { max_file_bytes: 4 }, ..Default::default() },
+    )
+    .unwrap();
+    assert!(
+        small
+            .call(json!({"file_path":"text"}), cx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("file_too_large")
+    );
+    harness.shutdown().await;
+}
+
+#[test]
+fn invalid_configuration_fails_at_construction() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(ReadFileTool::new("relative").is_err());
+    assert!(BashTool::new(dir.path().join("absent")).is_err());
+    assert!(WriteFileTool::with_options(dir.path(), FileOptions { max_file_bytes: 0 }).is_err());
+    assert!(
+        ReadFileTool::with_options(
+            dir.path(),
+            ReadFileOptions { max_lines: 0, ..Default::default() }
+        )
+        .is_err()
+    );
+    assert!(
+        ReadFileTool::with_options(
+            dir.path(),
+            ReadFileOptions { max_output_bytes: 0, ..Default::default() }
+        )
+        .is_err()
+    );
+    assert!(
+        BashTool::with_options(dir.path(), BashOptions { max_timeout_ms: 1, ..Default::default() })
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_uses_explicit_environment_directory_and_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let bash = BashTool::with_options(
+        dir.path(),
+        BashOptions {
+            max_output_bytes: 4,
+            environment: Some(
+                [
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("KEEP".into(), "keep".into()),
+                    ("REMOVE".into(), "secret".into()),
+                ]
+                .into(),
+            ),
+            remove_env: vec!["REMOVE".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let out = bash.call(json!({"command":"test -z \"$REMOVE\" && printf %s \"$KEEP\" > result; printf abcdef; printf ghijkl >&2"}), Cx::for_test(&harness)).await.unwrap();
+    let result = structured(&out);
+    assert!(result["stdout"].as_str().unwrap().starts_with("abcd\n"));
+    assert!(result["stderr"].as_str().unwrap().starts_with("ghij\n"));
+    assert_eq!(result["stdout_truncated"], true);
+    assert_eq!(result["stderr_truncated"], true);
+    assert_eq!(std::fs::read_to_string(dir.path().join("result")).unwrap(), "keep");
+    harness.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_edits_and_writes_preserve_target_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let path = dir.path().join("target");
+    std::fs::write(&path, "before").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    symlink(&path, dir.path().join("link")).unwrap();
+    EditFileTool::new(dir.path())
+        .unwrap()
+        .call(
+            json!({"path":"link", "edits":[{"oldText":"before", "newText":"edited"}]}),
+            cx.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
+    WriteFileTool::new(dir.path())
+        .unwrap()
+        .call(json!({"file_path":"link", "content":"written"}), cx)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "written");
+    assert!(std::fs::symlink_metadata(dir.path().join("link")).unwrap().is_symlink());
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    harness.shutdown().await;
+}
+
+// APFS rejects non-UTF-8 filenames; Linux filesystems support this case.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn non_utf8_working_directory_does_not_panic_after_write() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join(std::ffi::OsString::from_vec(vec![0xff]));
+    std::fs::create_dir(&cwd).unwrap();
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let out = WriteFileTool::new(&cwd)
+        .unwrap()
+        .call(json!({"file_path":"file", "content":"abc"}), cx.clone())
+        .await
+        .unwrap();
+    assert_eq!(structured(&out)["bytes_written"], 3);
+    let error =
+        ReadFileTool::new(&cwd).unwrap().call(json!({"file_path":"absent"}), cx).await.unwrap_err();
+    assert!(error.to_string().contains("file_not_found"));
+    harness.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_read_and_edit_fail_without_blocking_other_mutations() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is a NUL-terminated name within the temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let read = ReadFileTool::new(dir.path()).unwrap();
+    let edit = EditFileTool::new(dir.path()).unwrap();
+    // A writer releases an accidentally blocking open, keeping regressions from hanging shutdown.
+    let release_path = fifo.clone();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let release = std::thread::spawn(move || {
+        use std::os::unix::fs::OpenOptionsExt;
+        if finish_rx.recv_timeout(std::time::Duration::from_secs(1)).is_err() {
+            let _unblock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&release_path)
+                .unwrap();
+            let _ = finish_rx.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    });
+    let started = std::time::Instant::now();
+    let error = read.call(json!({"file_path":"fifo"}), cx.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("not_regular_file"));
+    let error = edit
+        .call(json!({"path":"fifo", "edits":[{"oldText":"a", "newText":"b"}]}), cx.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not_regular_file"));
+    WriteFileTool::new(dir.path())
+        .unwrap()
+        .call(json!({"file_path":"file", "content":"x"}), cx)
+        .await
+        .unwrap();
+    finish_tx.send(()).unwrap();
+    release.join().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn edit_batch_contract_and_failures_leave_original_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let edit = EditFileTool::new(dir.path()).unwrap();
+    assert_eq!(edit.name(), "edit");
+    assert_eq!(edit.schema()["required"], json!(["path", "edits"]));
+    for batch in [
+        json!([]),
+        json!([{"oldText":"a", "newText":"A"}, {"oldText":"missing", "newText":"B"}]),
+        json!([{"oldText":"ab", "newText":"A"}, {"oldText":"bc", "newText":"B"}]),
+        json!([{"oldText":"a", "newText":"A"}, {"oldText":"a", "newText":"B"}]),
+        json!([{"oldText":"", "newText":"A"}]),
+        json!([{"oldText":"abc", "newText":"abc"}]),
+        json!([{"oldText":"a", "newText":"A", "replace_all":true}]),
+    ] {
+        std::fs::write(&path, "abc").unwrap();
+        assert!(edit.call(json!({"path":"file", "edits":batch}), cx.clone()).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    assert!(
+        edit.call(json!({"file_path":"file", "old_string":"a", "new_string":"A"}), cx.clone())
+            .await
+            .is_err()
+    );
+    let out = edit.call(json!({"path":"file", "edits":[{"oldText":"a", "newText":"c"},{"oldText":"c", "newText":"a"}]}), cx.clone()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "cba");
+    assert!(text_of(&out).contains("Successfully replaced 2 block(s)"));
+    cx.cancel_token().cancel();
+    assert!(
+        edit.call(json!({"path":"file", "edits":[{"oldText":"c", "newText":"C"}]}), cx)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "cba");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn edit_rejects_missing_nonregular_binary_and_oversized_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("directory")).unwrap();
+    std::fs::write(dir.path().join("binary"), [255]).unwrap();
+    std::fs::write(dir.path().join("large"), "abcde").unwrap();
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let edit = EditFileTool::with_options(dir.path(), FileOptions { max_file_bytes: 4 }).unwrap();
+    for (path, kind) in [
+        ("missing", "file_not_found"),
+        ("directory", "is_directory"),
+        ("binary", "not_utf8"),
+        ("large", "file_too_large"),
+    ] {
+        let error = edit
+            .call(json!({"path":path,"edits":[{"oldText":"a","newText":"b"}]}), cx.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(kind), "{error}");
+    }
+    assert_eq!(std::fs::read(dir.path().join("binary")).unwrap(), [255]);
+    assert_eq!(std::fs::read_to_string(dir.path().join("large")).unwrap(), "abcde");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    harness.shutdown().await;
+}

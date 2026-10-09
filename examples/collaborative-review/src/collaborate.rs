@@ -91,9 +91,9 @@ impl Tool for ReviewTool {
         let m1 = cx.mailbox();
         let m2 = cx.mailbox();
         let a1 =
-            build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m2.address());
+            build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m2.address())?;
         let a2 =
-            build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m1.address());
+            build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m1.address())?;
 
         // The kickoff goes into each agent's seed history. The agent
         // loop's first call to the model sees it as the first user
@@ -145,13 +145,15 @@ fn build_agent(
     policy: Arc<dyn Policy>,
     params: ModelParams,
     peer_addr: Address,
-) -> Agent {
-    Agent::new(provider, policy)
+) -> Result<Agent, ToolError> {
+    let cwd =
+        std::env::current_dir().map_err(|e| ToolError::Execution { message: e.to_string() })?;
+    Ok(Agent::new(provider, policy)
         .params(params)
         .tool(Arc::new(BroadcastTool::new(vec![peer_addr])))
         .tool(Arc::new(FinishReviewTool))
-        .tool(Arc::new(ReadFileTool))
-        .tool(Arc::new(BashTool))
+        .tool(Arc::new(ReadFileTool::new(&cwd)?))
+        .tool(Arc::new(BashTool::new(&cwd)?)))
 }
 
 /// `s` cut to its first 200 characters, marked with `…` when cut.
