@@ -1,5 +1,5 @@
 //! Minimal agent CLI: takes one prompt, runs an agent equipped with
-//! read, write, edit, bash, and task tools, prints the final
+//! read_file, write_file, edit_file, bash, and task tools, prints the final
 //! assistant text. No flags, no streaming UI, no interactive loop —
 //! just one prompt in, one response out.
 //!

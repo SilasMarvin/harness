@@ -5,13 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Reference tool implementations (read, write, edit, bash, task) for the harness runtime."
+include = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml"]
+description = "Reference tool implementations (read_file, write_file, edit_file, bash, task) for the harness runtime."
 
 [dependencies]
-base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-unicode-normalization = "0.1"
-url = "2"
 harness-core  = { workspace = true }
 tokio         = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util    = { workspace = true }

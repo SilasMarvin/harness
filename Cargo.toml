@@ -11,12 +11,12 @@ repository = "https://github.com/SilasMarvin/harness"
 rust-version = "1.89"
 
 [workspace.dependencies]
-harness-core        = { path = "crates/harness-core" }
-harness-testing     = { path = "crates/harness-testing" }
+harness-core        = { path = "crates/harness-core", version = "0.1.0" }
+harness-testing     = { path = "crates/harness-testing", version = "0.1.0" }
 harness-anthropic   = { path = "crates/harness-anthropic" }
 harness-openai      = { path = "crates/harness-openai" }
-harness-middleware  = { path = "crates/harness-middleware" }
-harness-policies    = { path = "crates/harness-policies" }
+harness-middleware  = { path = "crates/harness-middleware", version = "0.1.0" }
+harness-policies    = { path = "crates/harness-policies", version = "0.1.0" }
 harness-journal-jsonl = { path = "crates/harness-journal-jsonl" }
 harness-journal-sqlite = { path = "crates/harness-journal-sqlite" }
 harness-tools       = { path = "crates/harness-tools" }
