@@ -5,7 +5,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use tokio_util::sync::CancellationToken;
-mod acl;
 
 use crate::ToolError;
 use crate::error::recoverable;
@@ -196,28 +195,17 @@ pub(crate) fn atomic_write(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(io_error("stat", &target, e)),
     };
-    let original_acl = metadata.as_ref().map(|_| acl::Snapshot::read(&target)).transpose()?;
     let parent = target.parent().ok_or_else(|| invalid("file path must have a parent"))?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".harness-")
         .tempfile_in(parent)
         .map_err(|e| io_error("create temporary", parent, e))?;
     let result = (|| {
-        let created_metadata =
-            temporary.as_file().metadata().map_err(|e| io_error("stat", temporary.path(), e))?;
-        let final_acl = match original_acl {
-            Some(acl) => acl,
-            // New files retain the directory's creation-time ACL policy.
-            None => acl::Snapshot::read(temporary.path())?,
-        };
-        acl::make_private(temporary.path())?;
         temporary.write_all(bytes).map_err(|e| io_error("write", temporary.path(), e))?;
-        preserve_metadata(
-            temporary.as_file(),
-            metadata.as_ref().unwrap_or(&created_metadata),
-            &final_acl,
-            temporary.path(),
-        )?;
+        if let Some(metadata) = metadata.as_ref() {
+            // TODO: Preserve ACLs when replacing existing files.
+            preserve_metadata(temporary.as_file(), metadata, temporary.path())?;
+        }
         temporary.as_file().sync_all().map_err(|e| io_error("sync", temporary.path(), e))?;
         check_cancel(cancel)
     })();
@@ -246,7 +234,6 @@ pub(crate) fn atomic_write(
 fn preserve_metadata(
     file: &std::fs::File,
     original: &std::fs::Metadata,
-    acl: &acl::Snapshot,
     path: &Path,
 ) -> Result<(), ToolError> {
     #[cfg(unix)]
@@ -262,8 +249,6 @@ fn preserve_metadata(
             }
         }
     }
-    // Install the ACL before its mask bits could become ordinary group permissions.
-    acl.apply(path)?;
     file.set_permissions(original.permissions()).map_err(|e| io_error("permissions", path, e))?;
     #[cfg(unix)]
     {
@@ -279,7 +264,6 @@ fn preserve_metadata(
             })));
         }
     }
-    acl.verify(path)?;
     Ok(())
 }
 
@@ -381,77 +365,6 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn replacement_preserves_extended_acl_and_cancellation_keeps_original() {
-        use exacl::AclEntry;
-        use exacl::Perm;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file");
-        std::fs::write(&path, "before").unwrap();
-        #[cfg(target_os = "linux")]
-        let entries = vec![
-            AclEntry::allow_user("", Perm::READ | Perm::WRITE, None),
-            AclEntry::allow_user("3000", Perm::READ, None),
-            AclEntry::allow_group("", Perm::empty(), None),
-            AclEntry::allow_mask(Perm::READ, None),
-            AclEntry::allow_other(Perm::empty(), None),
-        ];
-        #[cfg(target_os = "macos")]
-        let entries =
-            vec![AclEntry::allow_user("FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000BB8", Perm::READ, None)];
-        exacl::setfacl(&[&path], &entries, None).unwrap();
-        let original = exacl::getfacl(&path, None).unwrap();
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        assert!(atomic_write(&path, b"cancelled", &cancel).is_err());
-        assert_eq!(exacl::getfacl(&path, None).unwrap(), original);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
-        atomic_write(&path, b"after", &CancellationToken::new()).unwrap();
-        assert_eq!(exacl::getfacl(&path, None).unwrap(), original);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn inherited_acl_is_only_kept_for_new_files() {
-        use exacl::AclEntry;
-        use exacl::Perm;
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("existing");
-        std::fs::write(&existing, "before").unwrap();
-        let original = exacl::getfacl(&existing, None).unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            let mut entries = exacl::from_mode(0o750);
-            for entry in &mut entries {
-                entry.flags |= exacl::Flag::DEFAULT;
-            }
-            entries.push(AclEntry::allow_user("3000", Perm::READ, exacl::Flag::DEFAULT));
-            exacl::setfacl(&[dir.path()], &entries, exacl::AclOption::DEFAULT_ACL).unwrap();
-        }
-        #[cfg(target_os = "macos")]
-        exacl::setfacl(
-            &[dir.path()],
-            &[AclEntry::allow_user(
-                "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000BB8",
-                Perm::READ,
-                exacl::Flag::FILE_INHERIT,
-            )],
-            None,
-        )
-        .unwrap();
-        let sample = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-        let inherited = exacl::getfacl(sample.path(), None).unwrap();
-        assert_ne!(inherited, original);
-        atomic_write(&existing, b"after", &CancellationToken::new()).unwrap();
-        assert_eq!(exacl::getfacl(&existing, None).unwrap(), original);
-        let new = dir.path().join("new");
-        atomic_write(&new, b"new", &CancellationToken::new()).unwrap();
-        assert_eq!(exacl::getfacl(&new, None).unwrap(), inherited);
     }
 
     #[cfg(target_os = "linux")]

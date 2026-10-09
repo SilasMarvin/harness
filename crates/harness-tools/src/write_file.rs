@@ -17,14 +17,12 @@ use crate::filesystem;
 /// The `write_file` tool. Runs unconfined with the host process's authority.
 /// Creates missing parents and atomically replaces regular files, following symlinks.
 /// Existing targets must allow writing; Unix set-ID files are rejected. Unix owner/group/mode
-/// and Linux/macOS ACLs are preserved; other hard links retain the old contents.
-/// Other-platform ACLs, xattrs and security labels are not preserved. External writers,
-/// pathname changes and account-name changes are not coordinated.
-/// Cancellation is checked before replacement; blocking I/O cannot be interrupted.
-/// Precommit errors preserve the original; cleanup failure or termination may leave a temp.
-/// Success follows replacement without further fallible work; power-loss durability is not
-/// promised. Linux needs the libacl development package and runtime `libacl.so.1`; macOS uses
-/// system APIs. exacl's host-based linking requires a workaround for Linux/macOS cross-compilation.
+/// are preserved; other hard links retain the old contents. ACLs, xattrs and security labels
+/// are not preserved, so replacement may change who can access the file.
+/// External writers and pathname changes are not coordinated. Cancellation is checked before
+/// replacement; blocking I/O cannot be interrupted. Precommit errors preserve the original,
+/// but cleanup failure or termination may leave a temporary file. Success follows replacement
+/// without further fallible work; power-loss durability is not promised.
 pub struct WriteFileTool {
     cwd: PathBuf,
     options: FileOptions,

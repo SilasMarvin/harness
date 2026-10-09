@@ -22,9 +22,6 @@ tempfile      = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc          = { workspace = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-exacl = { version = "0.13.0", default-features = false }
-
 [dev-dependencies]
 tokio         = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "test-util", "time"] }
 harness-testing = { workspace = true }
