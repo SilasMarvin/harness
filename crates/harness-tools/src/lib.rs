@@ -2,11 +2,27 @@
 //! callers choose and register them explicitly. Literal paths may be absolute or relative to the
 //! configured cwd; Windows drive-relative and root-relative paths are rejected.
 //!
-//! Edits and writes follow symlinks and replace files atomically. Unix owner, group, and mode
-//! are preserved or replacement fails; ACLs and extended attributes are not copied. Other hard
-//! links keep the old contents. Mutations are serialized within this process, not across external
-//! writers. Cancellation is checked before replacement; blocking filesystem calls cannot stop.
-//! Atomic visibility does not guarantee persistence across power loss.
+//! Edits and writes follow existing symlinks and replace regular files atomically. Existing
+//! targets must permit a non-truncating write-open; Unix setuid/setgid targets are rejected.
+//! Unix owner, group, and mode are preserved or replacement fails. Linux and macOS ACLs are
+//! restored and verified, including removal of unintended inherited ACL entries. New files
+//! retain their creation-time ACL and Unix mode (0600 subject to umask). Other hard links keep
+//! the old contents. Extended attributes, security labels, and ACLs on other platforms are not
+//! preserved. These tools are unsuitable where those attributes must survive replacement.
+//!
+//! Mutations are serialized within this process. External writers, directory changes and
+//! account-name remapping are not coordinated; ACL operations and publication use paths.
+//! Cancellation is checked before publication, and blocking filesystem calls cannot stop.
+//! Before publication, ordinary failures leave the original intact; cleanup failures or process
+//! termination may leave a temporary file. After publication success is returned without further
+//! fallible work. The file is synced before replacement, but the parent directory is not synced:
+//! atomic visibility does not promise persistence across power loss.
+//!
+//! On Linux, building requires the system `libacl` linker library (commonly `libacl1-dev` or
+//! `libacl-devel`); deployed binaries require `libacl.so.1`. Default ACL bindings are bundled, so
+//! bindgen and Clang are not required. macOS uses system ACL APIs. The exacl 0.13 build script
+//! selects native linking by host OS; cross-compilation between macOS and Linux requires a
+//! dependency workaround or upstream fix and is not covered by these native-platform checks.
 //!
 //! ```
 //! use harness_tools::ReadFileOptions;

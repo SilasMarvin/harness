@@ -5,7 +5,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
+mod acl;
 
 use crate::ToolError;
 use crate::error::recoverable;
@@ -160,40 +160,93 @@ pub(crate) fn atomic_write(
         Err(e) => return Err(io_error("stat", path, e)),
     };
     let metadata = match std::fs::metadata(&target) {
-        Ok(metadata) if metadata.is_file() => Some(metadata),
+        Ok(metadata) if metadata.is_file() => {
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.custom_flags(libc::O_NONBLOCK);
+            }
+            // Directory replacement authority alone must not bypass write authorization.
+            let file = open.open(&target).map_err(|e| io_error("open for writing", &target, e))?;
+            let metadata = file.metadata().map_err(|e| io_error("stat", &target, e))?;
+            if !metadata.is_file() {
+                return Err(recoverable(serde_json::json!({
+                    "kind": "not_regular_file", "path": path.display().to_string(),
+                })));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.mode() & 0o6000 != 0 {
+                    return Err(recoverable(serde_json::json!({
+                        "kind": "unsupported_file_mode", "path": path.display().to_string(),
+                        "message": "editing setuid or setgid files is not supported",
+                    })));
+                }
+            }
+            Some(metadata)
+        }
         Ok(_) => {
-            return Err(recoverable(
-                serde_json::json!({"kind":"not_regular_file", "path":path.display().to_string()}),
-            ));
+            return Err(recoverable(serde_json::json!({
+                "kind": "not_regular_file", "path": path.display().to_string(),
+            })));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(io_error("stat", &target, e)),
     };
+    let original_acl = metadata.as_ref().map(|_| acl::Snapshot::read(&target)).transpose()?;
     let parent = target.parent().ok_or_else(|| invalid("file path must have a parent"))?;
-    let temporary = parent.join(format!(".harness-{}.tmp", Uuid::new_v4()));
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".harness-")
+        .tempfile_in(parent)
+        .map_err(|e| io_error("create temporary", parent, e))?;
+    let result = (|| {
+        let created_metadata =
+            temporary.as_file().metadata().map_err(|e| io_error("stat", temporary.path(), e))?;
+        let final_acl = match original_acl {
+            Some(acl) => acl,
+            // New files retain the directory's creation-time ACL policy.
+            None => acl::Snapshot::read(temporary.path())?,
+        };
+        acl::make_private(temporary.path())?;
+        temporary.write_all(bytes).map_err(|e| io_error("write", temporary.path(), e))?;
+        preserve_metadata(
+            temporary.as_file(),
+            metadata.as_ref().unwrap_or(&created_metadata),
+            &final_acl,
+            temporary.path(),
+        )?;
+        temporary.as_file().sync_all().map_err(|e| io_error("sync", temporary.path(), e))?;
+        check_cancel(cancel)
+    })();
+    if let Err(error) = result {
+        // Cleanup failures are reported while the destination is still unchanged.
+        return match temporary.close() {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(ToolError::Execution {
+                message: format!("{error}; temporary cleanup failed: {cleanup}"),
+            }),
+        };
     }
-    let mut file = open.open(&temporary).map_err(|e| io_error("create", &temporary, e))?;
-    let cleanup = TemporaryFile(temporary);
-    file.write_all(bytes).map_err(|e| io_error("write", &cleanup.0, e))?;
-    if let Some(metadata) = metadata {
-        preserve_metadata(&file, &metadata, &cleanup.0)?;
-    }
-    file.sync_all().map_err(|e| io_error("sync", &cleanup.0, e))?;
-    drop(file);
-    check_cancel(cancel)?;
-    std::fs::rename(&cleanup.0, &target).map_err(|e| io_error("rename", &target, e))?;
+    temporary.persist(&target).map_err(|error| {
+        let failure = io_error("replace", &target, error.error);
+        match error.file.close() {
+            Ok(()) => failure,
+            Err(cleanup) => ToolError::Execution {
+                message: format!("{failure}; temporary cleanup failed: {cleanup}"),
+            },
+        }
+    })?;
+    // No fallible operation follows publication; directory durability is not promised.
     Ok(())
 }
 
 fn preserve_metadata(
     file: &std::fs::File,
     original: &std::fs::Metadata,
+    acl: &acl::Snapshot,
     path: &Path,
 ) -> Result<(), ToolError> {
     #[cfg(unix)]
@@ -202,7 +255,6 @@ fn preserve_metadata(
         use std::os::unix::fs::MetadataExt;
         let current = file.metadata().map_err(|e| io_error("stat", path, e))?;
         if current.uid() != original.uid() || current.gid() != original.gid() {
-            // chown may clear set-ID bits, so restore ownership before applying the mode.
             // SAFETY: file owns a live descriptor and the IDs came from filesystem metadata.
             let result = unsafe { libc::fchown(file.as_raw_fd(), original.uid(), original.gid()) };
             if result != 0 {
@@ -210,6 +262,8 @@ fn preserve_metadata(
             }
         }
     }
+    // Install the ACL before its mask bits could become ordinary group permissions.
+    acl.apply(path)?;
     file.set_permissions(original.permissions()).map_err(|e| io_error("permissions", path, e))?;
     #[cfg(unix)]
     {
@@ -225,26 +279,8 @@ fn preserve_metadata(
             })));
         }
     }
+    acl.verify(path)?;
     Ok(())
-}
-
-struct TemporaryFile(PathBuf);
-impl Drop for TemporaryFile {
-    fn drop(&mut self) {
-        let removed = std::fs::remove_file(&self.0);
-        #[cfg(windows)]
-        if removed.is_err() {
-            // Some Windows filesystems cannot delete a readonly file directly.
-            if let Ok(metadata) = std::fs::metadata(&self.0) {
-                let mut permissions = metadata.permissions();
-                permissions.set_readonly(false);
-                let _ = std::fs::set_permissions(&self.0, permissions);
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = removed;
-    }
 }
 
 #[cfg(test)]
@@ -269,19 +305,6 @@ mod tests {
         for path in [r"D:\absolute", r"\\server\share\file"] {
             assert_eq!(resolve_path(cwd, Path::new(path)).unwrap(), Path::new(path));
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn cleans_up_readonly_temporary_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("temporary");
-        std::fs::write(&path, b"private").unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        drop(TemporaryFile(path.clone()));
-        assert!(!path.exists());
     }
 
     #[cfg(unix)]
@@ -322,7 +345,7 @@ mod tests {
         let path = dir.path().join("file");
         let link = dir.path().join("hard-link");
         std::fs::write(&path, "before").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2640)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         std::fs::hard_link(&path, &link).unwrap();
         let before = std::fs::metadata(&path).unwrap();
         atomic_write(&path, b"after", &CancellationToken::new()).unwrap();
@@ -334,6 +357,101 @@ mod tests {
         assert_ne!(after.ino(), before.ino());
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "before");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_id_targets_are_rejected_without_changing_contents_or_mode() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        for mode in [0o4755, 0o2755] {
+            std::fs::write(&path, "before").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let before = std::fs::metadata(&path).unwrap();
+            assert!(
+                atomic_write(&path, b"after", &CancellationToken::new())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported_file_mode")
+            );
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn replacement_preserves_extended_acl_and_cancellation_keeps_original() {
+        use exacl::AclEntry;
+        use exacl::Perm;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "before").unwrap();
+        #[cfg(target_os = "linux")]
+        let entries = vec![
+            AclEntry::allow_user("", Perm::READ | Perm::WRITE, None),
+            AclEntry::allow_user("3000", Perm::READ, None),
+            AclEntry::allow_group("", Perm::empty(), None),
+            AclEntry::allow_mask(Perm::READ, None),
+            AclEntry::allow_other(Perm::empty(), None),
+        ];
+        #[cfg(target_os = "macos")]
+        let entries =
+            vec![AclEntry::allow_user("FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000BB8", Perm::READ, None)];
+        exacl::setfacl(&[&path], &entries, None).unwrap();
+        let original = exacl::getfacl(&path, None).unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(atomic_write(&path, b"cancelled", &cancel).is_err());
+        assert_eq!(exacl::getfacl(&path, None).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+        atomic_write(&path, b"after", &CancellationToken::new()).unwrap();
+        assert_eq!(exacl::getfacl(&path, None).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn inherited_acl_is_only_kept_for_new_files() {
+        use exacl::AclEntry;
+        use exacl::Perm;
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        std::fs::write(&existing, "before").unwrap();
+        let original = exacl::getfacl(&existing, None).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let mut entries = exacl::from_mode(0o750);
+            for entry in &mut entries {
+                entry.flags |= exacl::Flag::DEFAULT;
+            }
+            entries.push(AclEntry::allow_user("3000", Perm::READ, exacl::Flag::DEFAULT));
+            exacl::setfacl(&[dir.path()], &entries, exacl::AclOption::DEFAULT_ACL).unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        exacl::setfacl(
+            &[dir.path()],
+            &[AclEntry::allow_user(
+                "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000BB8",
+                Perm::READ,
+                exacl::Flag::FILE_INHERIT,
+            )],
+            None,
+        )
+        .unwrap();
+        let sample = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let inherited = exacl::getfacl(sample.path(), None).unwrap();
+        assert_ne!(inherited, original);
+        atomic_write(&existing, b"after", &CancellationToken::new()).unwrap();
+        assert_eq!(exacl::getfacl(&existing, None).unwrap(), original);
+        let new = dir.path().join("new");
+        atomic_write(&new, b"new", &CancellationToken::new()).unwrap();
+        assert_eq!(exacl::getfacl(&new, None).unwrap(), inherited);
     }
 
     #[cfg(target_os = "linux")]
@@ -353,12 +471,12 @@ mod tests {
         let path = dir.path().join("file");
         std::fs::write(&path, "before").unwrap();
         chown(&path, Some(12345), Some(12345)).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         atomic_write(&path, b"after", &CancellationToken::new()).unwrap();
         let metadata = std::fs::metadata(&path).unwrap();
         assert_eq!(
             (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
-            (12345, 12345, 0o640)
+            (12345, 12345, 0o666)
         );
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "filesystem::tests::ownership_failure_child", "--nocapture"])
@@ -371,6 +489,48 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), metadata.ino());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writable_directory_does_not_override_target_write_denial() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "before").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "filesystem::tests::write_denial_child", "--nocapture"])
+            .env("HARNESS_WRITE_DENIAL_TEST_DIR", dir.path());
+        // SAFETY: querying the effective UID has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            child.uid(65534).gid(65534);
+        }
+        assert!(child.status().unwrap().success());
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_denial_child() {
+        let Some(dir) = std::env::var_os("HARNESS_WRITE_DENIAL_TEST_DIR") else {
+            return;
+        };
+        // SAFETY: querying the effective UID has no preconditions.
+        assert_ne!(unsafe { libc::geteuid() }, 0);
+        let dir = PathBuf::from(dir);
+        tempfile::NamedTempFile::new_in(&dir).unwrap().close().unwrap();
+        let error =
+            atomic_write(&dir.join("file"), b"after", &CancellationToken::new()).unwrap_err();
+        assert!(error.to_string().contains("open"), "{error}");
     }
 
     #[cfg(target_os = "linux")]
