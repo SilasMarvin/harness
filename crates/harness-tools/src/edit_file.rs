@@ -99,7 +99,7 @@ impl Tool for EditFileTool {
         let Args { file_path, old_string, new_string, replace_all } = serde_json::from_value(input)
             .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
         edit_file_with_options(
-            self.cwd.join(file_path),
+            crate::filesystem::resolve_path(&self.cwd, &file_path)?,
             old_string,
             new_string,
             replace_all,

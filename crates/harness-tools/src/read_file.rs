@@ -135,7 +135,7 @@ impl Tool for ReadFileTool {
             .into());
         }
         read_file_with_options(
-            self.cwd.join(file_path),
+            crate::filesystem::resolve_path(&self.cwd, &file_path)?,
             offset,
             limit,
             cx.cancel_token(),

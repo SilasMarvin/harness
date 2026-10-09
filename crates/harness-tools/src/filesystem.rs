@@ -47,6 +47,22 @@ pub(crate) fn working_directory(path: PathBuf) -> Result<PathBuf, ToolError> {
     std::fs::canonicalize(&path).map_err(|e| io_error("resolve", &path, e))
 }
 
+/// Windows drive-relative and root-relative paths depend on ambient state rather than the
+/// configured cwd.
+pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> Result<PathBuf, ToolError> {
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    if path.has_root()
+        || path.components().any(|component| matches!(component, std::path::Component::Prefix(_)))
+    {
+        return Err(invalid(
+            "file path must be fully absolute or relative to the working directory",
+        ));
+    }
+    Ok(cwd.join(path))
+}
+
 pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), ToolError> {
     if cancel.is_cancelled() {
         Err(ToolError::Cancelled { reason: "cancelled".into() })
@@ -56,6 +72,13 @@ pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), ToolError> 
 }
 
 pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, ToolError> {
+    // Windows cannot open a directory with the ordinary read-only file flags.
+    #[cfg(windows)]
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(recoverable(serde_json::json!({
+            "kind":"is_directory", "path":path.display().to_string(),
+        })));
+    }
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
@@ -172,13 +195,58 @@ pub(crate) fn atomic_write(
 struct TemporaryFile(PathBuf);
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let removed = std::fs::remove_file(&self.0);
+        #[cfg(windows)]
+        if removed.is_err() {
+            // Some Windows filesystems cannot delete a readonly file directly.
+            if let Ok(metadata) = std::fs::metadata(&self.0) {
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.0, permissions);
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = removed;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_relative_and_absolute_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(resolve_path(&cwd, Path::new("nested/file")).unwrap(), cwd.join("nested/file"));
+        let absolute = cwd.join("elsewhere");
+        assert_eq!(resolve_path(&cwd, &absolute).unwrap(), absolute);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_ambient_windows_paths() {
+        let cwd = Path::new(r"C:\workspace");
+        for path in [r"C:relative", r"D:", r"\rooted"] {
+            assert!(resolve_path(cwd, Path::new(path)).is_err(), "{path}");
+        }
+        for path in [r"D:\absolute", r"\\server\share\file"] {
+            assert_eq!(resolve_path(cwd, Path::new(path)).unwrap(), Path::new(path));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleans_up_readonly_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("temporary");
+        std::fs::write(&path, b"private").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        drop(TemporaryFile(path.clone()));
+        assert!(!path.exists());
+    }
 
     #[cfg(unix)]
     #[test]

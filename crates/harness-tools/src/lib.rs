@@ -3,13 +3,14 @@
 //! process; confining them is the caller's job. Cancellation arrives through the call's `Cx`.
 //!
 //! File paths are literal, absolute or relative to the working directory passed at construction.
-//! No tools are registered automatically. Files must be regular UTF-8 text; image processing
-//! belongs in a caller-supplied tool. Writes and edits are serialized within this process and
-//! replace files atomically, following existing symlinks. Replacement preserves permissions,
-//! but changes the inode and does not preserve ownership, ACLs, or extended attributes.
-//! Filesystem calls already in progress cannot be interrupted; cancellation is checked before
-//! committing a replacement. External writers are not coordinated. Atomic visibility does not
-//! promise persistence across power loss. New files have owner-only permissions on Unix.
+//! Windows drive-relative and root-relative paths are rejected; use a full absolute path or an
+//! ordinary relative path. No tools are registered automatically. Files must be regular UTF-8 text;
+//! image processing belongs in a caller-supplied tool. Writes and edits are serialized within this
+//! process and replace files atomically, following existing symlinks. Replacement preserves
+//! permissions, but changes the inode and does not preserve ownership, ACLs, or extended
+//! attributes. Filesystem calls already in progress cannot be interrupted; cancellation is checked
+//! before committing a replacement. External writers are not coordinated. Atomic visibility does
+//! not promise persistence across power loss. New files have owner-only permissions on Unix.
 //!
 //! ```
 //! use harness_tools::ReadFileOptions;

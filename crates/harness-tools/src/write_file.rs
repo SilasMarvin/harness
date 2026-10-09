@@ -68,7 +68,7 @@ impl Tool for WriteFileTool {
     async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<Content> {
         let Args { file_path, content } =
             serde_json::from_value(input).map_err(|e| filesystem::invalid(e.to_string()))?;
-        let path = self.cwd.join(file_path);
+        let path = filesystem::resolve_path(&self.cwd, &file_path)?;
         filesystem::check_size(&path, content.len(), self.options.max_file_bytes)?;
         filesystem::mutate(cx.cancel_token(), move |cancel| {
             let parent =
