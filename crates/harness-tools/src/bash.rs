@@ -22,7 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ToolError;
 
-const DESCRIPTION: &str = "Run a bash command in the configured working directory with closed stdin. Calls are independent. Returns JSON text containing exit_code, timed_out, stdout, stderr, and truncation flags. Each stream has a configurable byte cap; excess output is drained and discarded. On Unix timeout, cancellation, or dropping a running call kills its process group. Other platforms kill only the child. Background jobs remaining after normal shell exit are left running; their output is drained briefly.";
+// Description adapted from Pi; see THIRD_PARTY_NOTICES.
+const DESCRIPTION: &str = "Execute a bash command in the configured working directory. Calls are independent and stdin is closed. Returns stdout and stderr as separate fields in JSON text, with exit status, timeout status, and truncation flags. Output is truncated to the first configured number of bytes per stream (32 KiB by default). Excess output is discarded; full output is not saved. Optionally provide timeout_ms in milliseconds; otherwise the configured default applies.";
 
 const MAX_STREAM_BYTES: usize = 32 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -38,7 +39,8 @@ struct Args {
 }
 
 /// The `bash` tool. Runs each command with `bash -c`, unconfined, with the host process's
-/// authority.
+/// authority. On Unix, timeout or cancellation kills the process group; other platforms kill
+/// only the child. Background jobs surviving normal shell exit are left running.
 pub struct BashTool {
     cwd: PathBuf,
     options: BashOptions,
@@ -117,14 +119,14 @@ impl Tool for BashTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to execute via `bash -c`.",
+                    "description": "Shell command to execute",
                 },
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": self.options.max_timeout_ms,
                     "default": self.options.default_timeout_ms,
-                    "description": "Hard timeout in milliseconds.",
+                    "description": "Timeout in milliseconds (optional; uses the default shown in this schema)",
                 },
             },
             "required": ["command"],

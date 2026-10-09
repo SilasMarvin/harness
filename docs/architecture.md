@@ -70,7 +70,7 @@ flowchart LR
         direction TB
         providers["harness-anthropic, harness-openai<br/>Providers"]
         policies["harness-policies<br/>Chat, Service, Collaborative"]
-        tools["harness-tools<br/>read_file, write_file, edit_file, bash, task"]
+        tools["harness-tools<br/>read_file, write_file, edit, bash, task"]
         mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
         jsonl["harness-journal-jsonl<br/>Journal"]
     end

@@ -15,10 +15,7 @@ use crate::ToolError;
 use crate::filesystem;
 
 /// The `write_file` tool. Runs unconfined with the host process's authority.
-///
-/// Missing parent directories are created. Existing symlinks are followed and file permissions
-/// are preserved. Atomic replacement changes the inode, so other hard links keep their old data.
-/// Ownership, extended attributes, and ACLs are not preserved by replacement.
+/// Missing parent directories are created; see the crate's file replacement contract.
 pub struct WriteFileTool {
     cwd: PathBuf,
     options: FileOptions,

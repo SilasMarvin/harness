@@ -182,13 +182,49 @@ pub(crate) fn atomic_write(
     let cleanup = TemporaryFile(temporary);
     file.write_all(bytes).map_err(|e| io_error("write", &cleanup.0, e))?;
     if let Some(metadata) = metadata {
-        file.set_permissions(metadata.permissions())
-            .map_err(|e| io_error("permissions", &cleanup.0, e))?;
+        preserve_metadata(&file, &metadata, &cleanup.0)?;
     }
     file.sync_all().map_err(|e| io_error("sync", &cleanup.0, e))?;
     drop(file);
     check_cancel(cancel)?;
     std::fs::rename(&cleanup.0, &target).map_err(|e| io_error("rename", &target, e))?;
+    Ok(())
+}
+
+fn preserve_metadata(
+    file: &std::fs::File,
+    original: &std::fs::Metadata,
+    path: &Path,
+) -> Result<(), ToolError> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let current = file.metadata().map_err(|e| io_error("stat", path, e))?;
+        if current.uid() != original.uid() || current.gid() != original.gid() {
+            // chown may clear set-ID bits, so restore ownership before applying the mode.
+            // SAFETY: file owns a live descriptor and the IDs came from filesystem metadata.
+            let result = unsafe { libc::fchown(file.as_raw_fd(), original.uid(), original.gid()) };
+            if result != 0 {
+                return Err(io_error("preserve ownership", path, std::io::Error::last_os_error()));
+            }
+        }
+    }
+    file.set_permissions(original.permissions()).map_err(|e| io_error("permissions", path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let actual = file.metadata().map_err(|e| io_error("stat", path, e))?;
+        if actual.uid() != original.uid()
+            || actual.gid() != original.gid()
+            || actual.mode() & 0o7777 != original.mode() & 0o7777
+        {
+            return Err(recoverable(serde_json::json!({
+                "kind": "metadata_not_preserved",
+                "path": path.display().to_string(),
+            })));
+        }
+    }
     Ok(())
 }
 
@@ -254,6 +290,104 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let path = PathBuf::from(std::ffi::OsString::from_vec(vec![0xff]));
         assert!(check_size(&path, 2, 1).unwrap_err().to_string().contains("file_too_large"));
+    }
+
+    #[test]
+    fn cancelled_replacement_keeps_original_and_removes_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "before").unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(atomic_write(&path, b"after", &cancel), Err(ToolError::Cancelled { .. })));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn invalid_targets_fail_without_creating_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        assert!(atomic_write(dir.path(), b"x", &cancel).is_err());
+        assert!(atomic_write(&dir.path().join("missing/file"), b"x", &cancel).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_owner_group_mode_but_not_hard_link_identity() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let link = dir.path().join("hard-link");
+        std::fs::write(&path, "before").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2640)).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        atomic_write(&path, b"after", &CancellationToken::new()).unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (after.uid(), after.gid(), after.mode() & 0o7777),
+            (before.uid(), before.gid(), before.mode() & 0o7777)
+        );
+        assert_ne!(after.ino(), before.ino());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "before");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn privileged_owner_restoration_and_unprivileged_failure() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::chown;
+        use std::os::unix::process::CommandExt;
+        // Restoring a different owner requires root; skip where unavailable.
+        // SAFETY: querying the effective UID has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "before").unwrap();
+        chown(&path, Some(12345), Some(12345)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        atomic_write(&path, b"after", &CancellationToken::new()).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+            (12345, 12345, 0o640)
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "filesystem::tests::ownership_failure_child", "--nocapture"])
+            .env("HARNESS_OWNERSHIP_TEST_DIR", dir.path())
+            .uid(65534)
+            .gid(65534)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), metadata.ino());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ownership_failure_child() {
+        let Some(dir) = std::env::var_os("HARNESS_OWNERSHIP_TEST_DIR") else {
+            return;
+        };
+        // SAFETY: querying the effective UID has no preconditions.
+        assert_eq!(unsafe { libc::geteuid() }, 65534);
+        let error = atomic_write(
+            &PathBuf::from(dir).join("file"),
+            b"forbidden replacement",
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("preserve ownership"), "{error}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

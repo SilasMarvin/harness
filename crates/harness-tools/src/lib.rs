@@ -1,16 +1,12 @@
-//! Reference tools for harness-core: [`ReadFileTool`], [`EditFileTool`], [`WriteFileTool`],
-//! [`BashTool`], and [`TaskTool`]. Every tool runs unconfined, with the authority of the host
-//! process; confining them is the caller's job. Cancellation arrives through the call's `Cx`.
+//! Reference file, shell, and task tools. Tools run unconfined with the host's authority;
+//! callers choose and register them explicitly. Literal paths may be absolute or relative to the
+//! configured cwd; Windows drive-relative and root-relative paths are rejected.
 //!
-//! File paths are literal, absolute or relative to the working directory passed at construction.
-//! Windows drive-relative and root-relative paths are rejected; use a full absolute path or an
-//! ordinary relative path. No tools are registered automatically. Files must be regular UTF-8 text;
-//! image processing belongs in a caller-supplied tool. Writes and edits are serialized within this
-//! process and replace files atomically, following existing symlinks. Replacement preserves
-//! permissions, but changes the inode and does not preserve ownership, ACLs, or extended
-//! attributes. Filesystem calls already in progress cannot be interrupted; cancellation is checked
-//! before committing a replacement. External writers are not coordinated. Atomic visibility does
-//! not promise persistence across power loss. New files have owner-only permissions on Unix.
+//! Edits and writes follow symlinks and replace files atomically. Unix owner, group, and mode
+//! are preserved or replacement fails; ACLs and extended attributes are not copied. Other hard
+//! links keep the old contents. Mutations are serialized within this process, not across external
+//! writers. Cancellation is checked before replacement; blocking filesystem calls cannot stop.
+//! Atomic visibility does not guarantee persistence across power loss.
 //!
 //! ```
 //! use harness_tools::ReadFileOptions;
@@ -42,3 +38,4 @@ pub use sub_agent::TaskTool;
 pub use write_file::WriteFileTool;
 
 mod filesystem;
+mod text_edits;

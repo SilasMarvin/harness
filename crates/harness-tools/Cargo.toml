@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-include = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml"]
-description = "Reference tool implementations (read_file, write_file, edit_file, bash, task) for the harness runtime."
+include = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "THIRD_PARTY_NOTICES"]
+description = "Reference tool implementations (read_file, write_file, edit, bash, task) for the harness runtime."
 
 [dependencies]
 harness-core  = { workspace = true }
@@ -16,6 +16,7 @@ async-trait   = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }
 thiserror     = { workspace = true }
+unicode-normalization = "0.1.25"
 uuid          = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
