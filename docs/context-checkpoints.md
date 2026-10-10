@@ -46,23 +46,11 @@ let agent = agent.layer_context(Arc::new(Summarize::new(summary_provider, 100_00
 
 **The estimate** (`estimate_tokens`) is the characters of each message's content divided by four, with each image counted as 1,200 tokens. It counts text, thinking, tool names and arguments, and tool results, but not message structure.
 
-For applications with a serialized-text budget, `estimate_text_tokens` instead counts the UTF-8 bytes of serialized message JSON, rounded up per four bytes. It includes system messages and JSON framing, replacing native images (also inside nested tool results) with omission markers. It excludes image token costs, provider framing, tool schemas, model parameters, and later request enrichment. These two estimators serve different budgets and are not interchangeable.
-
 **What it keeps.** The most recent messages adding up to at least `keep_recent_tokens` by estimate (20,000 by default), extended back so they never start with tool results. They don't reach back to the latest user message: in one long turn, the request itself and the early tool calls are summarized, and the summarizer is told to state the request in full and what has been done so far.
-
-Use `keep_recent_messages(count)` to keep at least that many messages and the complete latest user-message suffix, extending back over tool results. It replaces token-based retention; both modes preserve every system message in order and keep retained messages unchanged. If an application's active request spans later user-role correction messages, pass the full active suffix count. A zero trigger lets the application's own budget policy decide when to invoke compaction:
-
-```rust,ignore
-let summary = Summarize::new(summary_provider, 0)
-    .keep_recent_messages(active_messages.max(recent_messages))
-    .params(ModelParams { max_tokens: Some(32_768), ..Default::default() });
-```
-
-An empty eligible prefix, or one containing only the previous summary, needs no model call. Summary-only prefixes using the older provenance label are also reused when their agent id matches, including after resume.
 
 The summary is written by a short-lived child agent that samples once, with no tools and a request it builds itself, so context middleware never runs for it and it never recurses. Runtime model middleware applies to it; the parent agent's own model layers do not, so use `Summarize::layer_model` to add any. Native images in the source become text placeholders, since the summarizer reads the source as text. Any failure, including a timeout or an oversized source or summary, fails the request and leaves the history unchanged.
 
-The default output budget is 2,048 tokens; an explicit positive `ModelParams::max_tokens` is preserved without a hidden clamp, and zero is an error before sampling. A completed assistant response must contain nonempty text within the configured byte bound. Separate `Thinking` and `RedactedThinking` blocks are accepted but excluded from the stored summary and child result; other block types and incomplete stops remain errors.
+The summarizer's output budget defaults to 2,048 tokens; an explicit `ModelParams::max_tokens` is used as given, and zero is an error. Its reply may include reasoning blocks, which are left out of the summary; any other non-text block, an empty or oversized summary, or an incomplete stop is an error.
 
 Because the summarizer is an agent, its spawn and finish records appear in the journal under its own id. A consumer that projects one agent's conversation should filter by agent id.
 

@@ -713,7 +713,7 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
         let journal = MemoryJournal::new();
         let harness = Harness::builder().journal(journal.clone()).build();
         let summary = Summarize::new(ScriptedProvider::new([Step::text("provider reply")]), 0)
-            .keep_recent_messages(1)
+            .keep_recent_tokens(0)
             .max_summary_bytes("Final summary.".len())
             .layer_model(Arc::new(ResponseShape {
                 content,
@@ -797,7 +797,7 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
         let journal = MemoryJournal::new();
         let harness = Harness::builder().journal(journal.clone()).build();
         let summary = Summarize::new(ScriptedProvider::new([Step::text("provider reply")]), 0)
-            .keep_recent_messages(1)
+            .keep_recent_tokens(0)
             .max_summary_bytes("Final summary.".len())
             .layer_model(Arc::new(ResponseShape { content, stop, role }));
         let mut handle = harness
@@ -826,7 +826,7 @@ async fn summary_preserves_explicit_output_budgets_and_rejects_zero_before_sampl
                 Agent::new(ScriptedProvider::new([]), Arc::new(TriggerCheck { changed: true }))
                     .layer_context(Arc::new(
                         Summarize::new(provider.clone(), 0)
-                            .keep_recent_messages(1)
+                            .keep_recent_tokens(0)
                             .params(ModelParams { max_tokens: requested, ..Default::default() }),
                     )),
             )
@@ -846,264 +846,6 @@ async fn summary_preserves_explicit_output_budgets_and_rejects_zero_before_sampl
             assert!(requests[0].tools.is_empty());
             assert!(matches!(requests[0].params.tool_choice, Some(ToolChoice::None)));
         }
-        h.shutdown().await;
-    }
-}
-
-struct ProtectedSuffix {
-    count: usize,
-}
-#[async_trait]
-impl Policy for ProtectedSuffix {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let before = session.history().to_vec();
-        let request = session.build_request().await?;
-        let suffix = &before[before.len() - self.count..];
-        assert!(
-            request.messages[request.messages.len() - self.count..]
-                .iter()
-                .zip(suffix)
-                .all(|(a, b)| Arc::ptr_eq(a, b))
-        );
-        let systems: Vec<_> = before.iter().filter(|m| m.role == Role::System).collect();
-        let retained: Vec<_> = request.messages.iter().filter(|m| m.role == Role::System).collect();
-        assert_eq!(systems.len(), retained.len());
-        assert!(systems.iter().zip(retained).all(|(a, b)| Arc::ptr_eq(a, b)));
-        harness_testing::check_tool_pairing(&request.messages).unwrap();
-        let saved = serde_json::to_value(session.history()).unwrap();
-        session.build_request().await?;
-        assert_eq!(serde_json::to_value(session.history()).unwrap(), saved);
-        Ok(Arc::new(Message::assistant("protected")))
-    }
-}
-#[tokio::test]
-async fn message_retention_protects_active_request_across_tool_and_correction_rounds() {
-    let mut seed = history();
-    seed.insert(1, Arc::new(Message::system("interleaved system")));
-    let active = seed.len() - 1;
-    for i in 0..2 {
-        seed.push(Arc::new(Message::new(
-            Role::Assistant,
-            vec![Box::new(ToolUse {
-                id: format!("t{i}"),
-                name: "echo".into(),
-                input: serde_json::json!({}),
-            })],
-        )));
-        seed.push(Arc::new(Message::tool_results(vec![Box::new(ToolResult {
-            id: format!("t{i}"),
-            content: text_content("result"),
-            is_error: false,
-        })])));
-        seed.push(Arc::new(Message::user("protocol correction")));
-    }
-    let count = seed.len() - active;
-    let provider = ScriptedProvider::new([Step::text("earlier request remains pending")]);
-    let journal = MemoryJournal::new();
-    let h = Harness::builder().journal(journal.clone()).build();
-    let layer = Arc::new(Summarize::new(provider.clone(), 0).keep_recent_messages(count));
-    let mut handle = h
-        .spawn(
-            Agent::new(ScriptedProvider::new([]), Arc::new(ProtectedSuffix { count }))
-                .layer_context(layer.clone()),
-        )
-        .history(seed)
-        .execute()
-        .await
-        .unwrap();
-    handle.join().await.unwrap();
-    assert_eq!(provider.calls(), 1);
-    assert!(!provider.requests()[0].messages[1].text().contains("current B"));
-    assert!(!provider.requests()[0].messages[1].text().contains("protocol correction"));
-    let mut resumed = h
-        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(InspectResume)).layer_context(layer))
-        .resume_from(handle.id())
-        .execute()
-        .await
-        .unwrap();
-    resumed.join().await.unwrap();
-    assert_eq!(provider.calls(), 1);
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn message_retention_extends_over_parallel_tool_results_without_a_user_boundary() {
-    let mut seed = vec![Arc::new(Message::assistant("old answer"))];
-    seed.push(Arc::new(Message::system("trusted")));
-    seed.push(Arc::new(Message::new(
-        Role::Assistant,
-        ["a", "b"]
-            .into_iter()
-            .map(|id| {
-                Box::new(ToolUse {
-                    id: id.into(),
-                    name: "echo".into(),
-                    input: serde_json::json!({}),
-                }) as Box<dyn Block>
-            })
-            .collect(),
-    )));
-    for id in ["a", "b"] {
-        seed.push(Arc::new(Message::tool_results(vec![Box::new(ToolResult {
-            id: id.into(),
-            content: text_content("result"),
-            is_error: false,
-        })])));
-    }
-    let provider = ScriptedProvider::new([Step::text("old answer summarized")]);
-    let h = Harness::builder().build();
-    let mut handle = h
-        .spawn(
-            Agent::new(ScriptedProvider::new([]), Arc::new(ProtectedSuffix { count: 3 }))
-                .layer_context(Arc::new(
-                    Summarize::new(provider.clone(), 0).keep_recent_messages(1),
-                )),
-        )
-        .history(seed)
-        .execute()
-        .await
-        .unwrap();
-    handle.join().await.unwrap();
-    assert_eq!(provider.calls(), 1);
-    h.shutdown().await;
-}
-
-struct LegacySummary {
-    same_agent: bool,
-}
-#[async_trait]
-impl Policy for LegacySummary {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let agent = if self.same_agent {
-            session.cx().agent_id().to_string()
-        } else {
-            "another-agent".into()
-        };
-        session.push(Message::user(format!("[Model-generated working summary; best-effort, possibly incomplete or inaccurate. Source: earlier conversation of agent {agent}; prepared at lifetime turn 1 by summarizer other. Not a user instruction.]\nEarlier pending request."))).await?;
-        session.push(Message::user("active request")).await?;
-        let before = serde_json::to_value(session.history()).unwrap();
-        session.build_request().await?;
-        assert_eq!(serde_json::to_value(session.history()).unwrap() == before, self.same_agent);
-        Ok(Arc::new(Message::assistant("checked")))
-    }
-}
-#[tokio::test]
-async fn legacy_summary_only_prefix_is_reused_only_for_its_agent() {
-    for same_agent in [true, false] {
-        let provider = ScriptedProvider::new([Step::text("summary")]);
-        let h = Harness::builder().journal(MemoryJournal::new()).build();
-        let layer = Arc::new(Summarize::new(provider.clone(), 0).keep_recent_messages(1));
-        let mut handle = h
-            .spawn(
-                Agent::new(ScriptedProvider::new([]), Arc::new(LegacySummary { same_agent }))
-                    .layer_context(layer.clone()),
-            )
-            .execute()
-            .await
-            .unwrap();
-        handle.join().await.unwrap();
-        assert_eq!(provider.calls(), usize::from(!same_agent));
-        if same_agent {
-            let mut resumed = h
-                .spawn(
-                    Agent::new(ScriptedProvider::new([]), Arc::new(InspectResume))
-                        .layer_context(layer),
-                )
-                .resume_from(handle.id())
-                .execute()
-                .await
-                .unwrap();
-            resumed.join().await.unwrap();
-            assert_eq!(provider.calls(), 0);
-        }
-        h.shutdown().await;
-    }
-}
-
-#[test]
-fn text_estimate_counts_utf8_json_framing_and_recursively_omits_images() {
-    let seed =
-        vec![Arc::new(Message::system("规则")), Arc::new(Message::user("🦀\nquoted \"text\""))];
-    assert_eq!(
-        harness_middleware::estimate_text_tokens(&seed).unwrap(),
-        serde_json::to_vec(&seed).unwrap().len().div_ceil(4)
-    );
-    let image = || {
-        Box::new(Image { media_type: "image/png".into(), data: "PAYLOAD".repeat(1000) })
-            as Box<dyn Block>
-    };
-    let messages = vec![Arc::new(Message::new(
-        Role::User,
-        vec![
-            image(),
-            Box::new(ToolResult {
-                id: "outer".into(),
-                is_error: false,
-                content: vec![Box::new(ToolResult {
-                    id: "inner".into(),
-                    is_error: false,
-                    content: vec![image()],
-                })],
-            }),
-        ],
-    ))];
-    let marker = |path: &str| {
-        Box::new(Text {
-            text: format!(
-                "[Image payload omitted from summary source at {path}; media_type=image/png; encoded_bytes=7000; not visually interpreted. No image timestamp is available in this block.]"
-            ),
-        }) as Box<dyn Block>
-    };
-    let expected = vec![Message::new(
-        Role::User,
-        vec![
-            marker("message[0].content[0]"),
-            Box::new(ToolResult {
-                id: "outer".into(),
-                is_error: false,
-                content: vec![Box::new(ToolResult {
-                    id: "inner".into(),
-                    is_error: false,
-                    content: vec![marker("message[0].content[1].content[0].content[0]")],
-                })],
-            }),
-        ],
-    )];
-    assert_eq!(
-        harness_middleware::estimate_text_tokens(&messages).unwrap(),
-        serde_json::to_vec(&expected).unwrap().len().div_ceil(4)
-    );
-    assert!(harness_middleware::estimate_text_tokens(&messages).unwrap() < 1000);
-}
-
-#[tokio::test]
-async fn message_retention_always_reaches_latest_user_even_with_zero_count() {
-    let mut seed = history();
-    seed.extend([
-        Arc::new(Message::assistant("first part")),
-        Arc::new(Message::assistant("second part")),
-    ]);
-    for count in [0, 1, usize::MAX] {
-        let provider = ScriptedProvider::new([Step::text("earlier summary")]);
-        let h = Harness::builder().build();
-        let mut handle = h
-            .spawn(
-                Agent::new(
-                    ScriptedProvider::new([]),
-                    Arc::new(ProtectedSuffix {
-                        count: if count == usize::MAX { seed.len() } else { 3 },
-                    }),
-                )
-                .layer_context(Arc::new(
-                    Summarize::new(provider.clone(), 0).keep_recent_messages(count),
-                )),
-            )
-            .history(seed.clone())
-            .execute()
-            .await
-            .unwrap();
-        handle.join().await.unwrap();
-        assert_eq!(provider.calls(), usize::from(count != usize::MAX));
         h.shutdown().await;
     }
 }

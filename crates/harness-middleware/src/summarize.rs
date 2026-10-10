@@ -59,11 +59,9 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 /// whatever the request added to the history, such as a system prompt or tool schemas.
 ///
 /// The kept messages are the most recent ones adding up to at least `keep_recent_tokens` by
-/// estimate, and never start with tool results. By default they do not reach back to the latest
-/// user message: in a long turn, the request itself and the early tool calls are summarized, and
-/// the summarizer is told to state that request in full. Use
-/// [`keep_recent_messages`](Self::keep_recent_messages) to protect a complete active suffix
-/// instead.
+/// estimate, and never start with tool results. They do not reach back to the latest user
+/// message: in a long turn, the request itself and the early tool calls are summarized, and the
+/// summarizer is told to state that request in full.
 ///
 /// The summary is written by a short-lived child agent that samples once with no tools. Runtime
 /// model middleware applies to it, but context middleware does not, so it never recurses; add
@@ -73,7 +71,7 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 pub struct Summarize {
     provider: Arc<dyn Provider>,
     trigger_tokens: usize,
-    retention: Retention,
+    keep_recent_tokens: usize,
     params: ModelParams,
     max_input_bytes: usize,
     max_summary_bytes: usize,
@@ -81,20 +79,15 @@ pub struct Summarize {
     model_layers: Vec<Arc<dyn Middleware<ModelCall>>>,
 }
 
-enum Retention {
-    Tokens(usize),
-    Messages(usize),
-}
-
 impl Summarize {
     /// Summarize once the history reaches `trigger_tokens`. Defaults: keep about 20,000 tokens of
     /// recent messages, no bound on the source, an 8 KiB summary bound, at most 2,048 output
-    /// tokens, and a 30-second timeout. A zero trigger lets the caller decide when to compact.
+    /// tokens, and a 30-second timeout.
     pub fn new(provider: Arc<dyn Provider>, trigger_tokens: usize) -> Self {
         Self {
             provider,
             trigger_tokens,
-            retention: Retention::Tokens(20_000),
+            keep_recent_tokens: 20_000,
             params: ModelParams { max_tokens: Some(2048), ..Default::default() },
             max_input_bytes: usize::MAX,
             max_summary_bytes: 8 * 1024,
@@ -104,25 +97,14 @@ impl Summarize {
     }
 
     /// Keep the most recent messages adding up to at least `tokens` by [`estimate_tokens`], and
-    /// always at least the last message. Replaces any message-count retention setting.
+    /// always at least the last message.
     pub fn keep_recent_tokens(mut self, tokens: usize) -> Self {
-        self.retention = Retention::Tokens(tokens);
+        self.keep_recent_tokens = tokens;
         self
     }
 
-    /// Keep at least `count` recent messages and the complete latest user-message suffix,
-    /// extending back over tool results. Always keeps at least the last message. Replaces
-    /// token-based retention; all system messages remain unchanged in either mode.
-    ///
-    /// Callers with a longer active unit can protect it by passing its full message count.
-    /// Use a zero trigger in [`new`](Self::new) when the caller already decides when to compact.
-    pub fn keep_recent_messages(mut self, count: usize) -> Self {
-        self.retention = Retention::Messages(count);
-        self
-    }
-
-    /// Summarizer model settings. Tools are disabled; positive output-token budgets are
-    /// preserved. An unset budget defaults to 2,048; zero is rejected before sampling.
+    /// Summarizer model settings. Tools are disabled. An unset output budget defaults to 2,048
+    /// tokens, and a zero budget is rejected before sampling.
     pub fn params(mut self, params: ModelParams) -> Self {
         self.params = params;
         self
@@ -207,19 +189,6 @@ fn context_tokens(input: &ContextUpdateReq) -> usize {
         )
     });
     measured.unwrap_or_else(|| estimate_tokens(messages))
-}
-
-/// Approximate text-context cost: serialized message JSON UTF-8 bytes, rounded up per four
-/// bytes. Native image payloads are replaced with omission metadata, including images nested in
-/// tool results. Includes system messages and JSON framing, but excludes native image token costs,
-/// provider framing, tool schemas, model parameters and later request enrichment. This is a
-/// repeatable heuristic for a trigger, never an exact token count or context-window guarantee.
-pub fn estimate_text_tokens(messages: &[Arc<Message>]) -> Result<usize> {
-    let source = source_messages(messages);
-    let bytes = serde_json::to_vec(&source)
-        .map_err(|e| Error::Policy(format!("cannot estimate summary context: {e}")))?
-        .len();
-    Ok(bytes.div_ceil(4))
 }
 
 fn source_messages(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
@@ -310,6 +279,7 @@ impl Policy for SummaryPolicy {
         if text.trim().is_empty() || text.len() > self.max_summary_bytes {
             return Err(Error::Policy("summary is empty or exceeds its byte bound".into()));
         }
+        // Reasoning stays out of the summary.
         Ok(Arc::new(Message::assistant(text)))
     }
 }
@@ -329,40 +299,25 @@ impl Middleware<ContextUpdate> for Summarize {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         let messages = &input.messages;
-        if self.trigger_tokens > 0 && context_tokens(&input) < self.trigger_tokens {
+        if context_tokens(&input) < self.trigger_tokens {
             return next.run(input).await;
         }
-        let mut start = match self.retention {
-            Retention::Tokens(tokens) => {
-                let mut start = messages.len().saturating_sub(1);
-                let mut kept = messages.last().map_or(0, |m| message_tokens(m));
-                while start > 0 && kept < tokens {
-                    start -= 1;
-                    kept += message_tokens(&messages[start]);
-                }
-                start
-            }
-            Retention::Messages(count) => {
-                let start = messages.len().saturating_sub(count.max(1));
-                messages.iter().rposition(|m| m.role == Role::User).map_or(start, |u| start.min(u))
-            }
-        };
+        let mut start = messages.len().saturating_sub(1);
+        let mut kept = messages.last().map_or(0, |m| message_tokens(m));
+        while start > 0 && kept < self.keep_recent_tokens {
+            start -= 1;
+            kept += message_tokens(&messages[start]);
+        }
         while start > 0 && messages[start].role == Role::Tool {
             start -= 1;
         }
         let older: Vec<_> =
             messages[..start].iter().filter(|m| m.role != Role::System).cloned().collect();
-        let prior_label = format!(
-            "[Model-generated working summary; best-effort, possibly incomplete or inaccurate. \
-Source: earlier conversation of agent {}; ",
-            input.cx.agent_id()
-        );
         // With nothing new to summarize, re-summarizing the last summary would only make it drift.
         if older.is_empty()
             || (older.len() == 1
                 && older[0].role == Role::User
-                && (older[0].text().starts_with(SUMMARY_LABEL)
-                    || older[0].text().starts_with(&prior_label)))
+                && older[0].text().starts_with(SUMMARY_LABEL))
         {
             return next.run(input).await;
         }
