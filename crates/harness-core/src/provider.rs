@@ -89,8 +89,8 @@ pub enum Delta {
 pub enum ProviderEvent {
     /// Streaming progress.
     Delta(Delta),
-    /// Meaningful response progress not represented by a text or reasoning delta.
-    /// This travels through the consumed provider stream, not best-effort telemetry.
+    /// Progress that carries no content, so a consumer can tell a slow reply from a stalled one.
+    /// Core ignores it.
     Progress(ProviderProgress),
     /// The complete reply.
     Done {
@@ -105,10 +105,10 @@ pub enum ProviderEvent {
     Error(ProviderError),
 }
 
-/// Payload-free response progress. Keepalives and empty deltas are not progress.
+/// What a [`ProviderEvent::Progress`] reports. Keepalives and empty fragments are not progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderProgress {
-    /// A nonempty tool-argument fragment was received and accepted by the assembler.
+    /// A non-empty piece of a tool call's arguments arrived.
     ToolArguments,
 }
 
