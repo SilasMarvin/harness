@@ -588,6 +588,16 @@ fn tool_message_is_sent_with_user_role() {
 }
 
 #[test]
+fn json_tool_result_is_sent_as_its_json_text() {
+    let json = harness_core::Json { value: json!({"sum": 5}) };
+    let req = request(vec![tool_result("c1", vec![Box::new(json)])]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    let content = &v["messages"][0]["content"][0]["content"][0];
+    assert_eq!(content["type"], "text");
+    assert_eq!(content["text"], r#"{"sum":5}"#);
+}
+
+#[test]
 fn consecutive_user_role_messages_are_sent_unmerged() {
     let req = request(vec![
         tool_result("c1", vec![Box::new(Text { text: "ok".into() })]),

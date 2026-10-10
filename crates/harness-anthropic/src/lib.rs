@@ -21,6 +21,7 @@ use futures::stream::BoxStream;
 use futures::stream::StreamExt;
 use harness_core::Block;
 use harness_core::Image;
+use harness_core::Json;
 use harness_core::Message;
 use harness_core::Provider;
 use harness_core::ProviderError;
@@ -318,11 +319,13 @@ fn tool_input_to_wire(input: &Value) -> Value {
     }
 }
 
-/// Text and image: the only blocks a `tool_result` may contain.
+/// Text, JSON (as its text) and images: the blocks a `tool_result` may contain.
 fn media_to_wire(b: &dyn Block) -> Option<ContentBlock> {
     let any = b.as_any();
     if let Some(t) = any.downcast_ref::<Text>() {
         Some(ContentBlock::Text { text: t.text.clone() })
+    } else if let Some(json) = any.downcast_ref::<Json>() {
+        Some(ContentBlock::Text { text: json.value.to_string() })
     } else {
         any.downcast_ref::<Image>().map(|img| ContentBlock::Image {
             source: ImageSource::Base64 {

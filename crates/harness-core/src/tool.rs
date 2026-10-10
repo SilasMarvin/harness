@@ -17,6 +17,12 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     /// JSON Schema for the tool's input.
     fn schema(&self) -> Value;
+    /// JSON Schema for the value a successful call returns as one [`Json`](crate::Json) block,
+    /// for programs that call the tool and read that value. `None`, the default, promises
+    /// nothing about the result.
+    fn output_schema(&self) -> Option<Value> {
+        None
+    }
     /// Run the tool. An error becomes an error result shown to the model.
     async fn call(&self, input: Value, cx: Cx) -> Result<Content>;
 }

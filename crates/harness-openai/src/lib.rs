@@ -19,6 +19,7 @@ use futures::stream::BoxStream;
 use futures::stream::StreamExt;
 use harness_core::Block;
 use harness_core::Image;
+use harness_core::Json;
 use harness_core::Message;
 use harness_core::Provider;
 use harness_core::ProviderError;
@@ -326,11 +327,15 @@ fn text_parts(m: &Message, place: &str) -> Result<Vec<ContentPart>, ProviderErro
 
 fn content_part(b: &dyn Block) -> Option<ContentPart> {
     let any = b.as_any();
-    any.downcast_ref::<Text>().map(|t| ContentPart::Text { text: t.text.clone() }).or_else(|| {
+    if let Some(t) = any.downcast_ref::<Text>() {
+        Some(ContentPart::Text { text: t.text.clone() })
+    } else if let Some(json) = any.downcast_ref::<Json>() {
+        Some(ContentPart::Text { text: json.value.to_string() })
+    } else {
         any.downcast_ref::<Image>().map(|img| ContentPart::ImageUrl {
             image_url: ImageUrlRef { url: format!("data:{};base64,{}", img.media_type, img.data) },
         })
-    })
+    }
 }
 
 fn unsupported(b: &dyn Block, place: &str) -> ProviderError {

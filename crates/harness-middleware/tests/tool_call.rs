@@ -113,6 +113,90 @@ async fn schema_validation_leaves_unknown_tools_to_the_terminal() {
     assert!(text.contains("unknown tool: ghost"), "got: {text}");
 }
 
+/// Returns its value as JSON, or as text when it has none, declaring an object with an integer
+/// `n`.
+struct Declared(Option<Value>);
+
+#[async_trait]
+impl Tool for Declared {
+    fn name(&self) -> &str {
+        "declared"
+    }
+    fn description(&self) -> &str {
+        "Return a fixed result."
+    }
+    fn schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> Option<Value> {
+        Some(json!({"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}))
+    }
+    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<Content> {
+        match &self.0 {
+            Some(value) => Ok(harness_core::json_content(value).unwrap()),
+            None => Ok(harness_core::text_content(r#"{"n": 1}"#)),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_validation_checks_a_declared_output() {
+    let cases = [
+        (Some(json!({"n": 1})), None),
+        (Some(json!({"n": "one"})), Some("does not match its output schema")),
+        (None, Some("is not the one JSON block")),
+    ];
+    for (content, error) in cases {
+        let (text, is_error) = run_one_call(
+            vec![Arc::new(Declared(content))],
+            Arc::new(SchemaValidation::new()),
+            "declared",
+            json!({}),
+        )
+        .await;
+        match error {
+            None => assert!(!is_error, "got: {text}"),
+            Some(error) => assert!(is_error && text.contains(error), "got: {text}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_output_schema_fails_the_call_before_the_tool_runs() {
+    #[derive(Default)]
+    struct BadOutput(AtomicUsize);
+    #[async_trait]
+    impl Tool for BadOutput {
+        fn name(&self) -> &str {
+            "bad_output"
+        }
+        fn description(&self) -> &str {
+            "A tool whose output schema is invalid."
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn output_schema(&self) -> Option<Value> {
+            Some(json!({"type": 42}))
+        }
+        async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<Content> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(harness_core::text_content("ran"))
+        }
+    }
+
+    let tool = Arc::new(BadOutput::default());
+    let (text, is_error) = run_one_call(
+        vec![tool.clone()],
+        Arc::new(SchemaValidation::new()),
+        "bad_output",
+        json!({}),
+    )
+    .await;
+    assert!(is_error && text.contains("invalid output schema"), "got: {text}");
+    assert_eq!(tool.0.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_validation_fails_calls_to_a_tool_with_an_invalid_schema() {
     struct BadSchema;
@@ -140,7 +224,7 @@ async fn schema_validation_fails_calls_to_a_tool_with_an_invalid_schema() {
     )
     .await;
     assert!(is_error);
-    assert!(text.contains("invalid schema"), "got: {text}");
+    assert!(text.contains("invalid input schema"), "got: {text}");
 }
 
 struct AllowOnly(&'static str);

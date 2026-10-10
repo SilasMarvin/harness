@@ -49,6 +49,17 @@ fn blocks_round_trip() {
     let v = serde_json::to_value(t.as_ref()).unwrap();
     assert_eq!(v["type"], "tool_result");
     assert_eq!(v["is_error"], false);
+
+    let t = harness_core::json_content(json!({"sum": 5})).unwrap().remove(0);
+    let v = serde_json::to_value(t.as_ref()).unwrap();
+    assert_eq!(v, json!({"type": "json", "value": {"sum": 5}}));
+    let back: Box<dyn harness_core::Block> = serde_json::from_value(v).unwrap();
+    assert_eq!(
+        back.as_any().downcast_ref::<harness_core::Json>().unwrap().value,
+        json!({"sum": 5})
+    );
+    let pairs = std::collections::HashMap::from([((1, 2), "pair")]);
+    assert!(harness_core::json_content(pairs).is_err(), "JSON object keys are strings");
 }
 
 #[test]
