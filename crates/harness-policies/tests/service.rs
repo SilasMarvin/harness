@@ -221,3 +221,74 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_fails_if_that_turn_fai
     assert!(matches!(service.join().await, Err(harness_core::Error::Provider(_))));
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
+    use harness_core::StopReason;
+
+    let harness = Harness::builder().journal(harness_testing::MemoryJournal::new()).build();
+    for stop in [
+        StopReason::EndTurn,
+        StopReason::StopSequence,
+        StopReason::MaxTokens,
+        StopReason::Refusal,
+        StopReason::Other("unknown".into()),
+        StopReason::ToolUse,
+    ] {
+        let provider = ScriptedProvider::new([Step::text("saved reply").stop(stop.clone())]);
+        let agent = Agent::new(provider, Arc::new(Service::new()));
+        let mut first = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        first.close();
+        let first_result = first.join().await;
+
+        let provider = ScriptedProvider::new([]);
+        let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+        let mut resumed = harness.spawn(agent).resume_from(first.id()).execute().await.unwrap();
+        resumed.close();
+        let resumed_result = resumed.join().await;
+        assert_eq!(provider.calls(), 0, "a saved reply must not be sampled again");
+        match stop {
+            StopReason::EndTurn | StopReason::StopSequence => {
+                assert_eq!(first_result.unwrap().text(), "saved reply");
+                assert_eq!(resumed_result.unwrap().text(), "saved reply");
+            }
+            stop => {
+                assert!(
+                    matches!(first_result, Err(harness_core::Error::UnexpectedStop(ref got)) if *got == stop)
+                );
+                assert_eq!(resumed_result.unwrap().text(), "", "the short reply is not an answer");
+            }
+        }
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery() {
+    use harness_core::StopReason;
+
+    let harness = Harness::builder().journal(harness_testing::MemoryJournal::new()).build();
+    let provider = ScriptedProvider::new([Step::text("cut short").stop(StopReason::MaxTokens)]);
+    let mut first =
+        harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await.unwrap();
+    let failed =
+        harness.endpoint().request(&first.address(), text("one"), Duration::from_secs(3)).await;
+    assert!(matches!(failed, Err(harness_core::Error::ErrorReply(_))));
+    first.close();
+    first.join().await.unwrap();
+
+    let provider = ScriptedProvider::new([Step::text("two answered")]);
+    let mut resumed = harness
+        .spawn(Agent::new(provider.clone(), Arc::new(Service::new())))
+        .resume_from(first.id())
+        .execute()
+        .await
+        .unwrap();
+    let reply =
+        harness.endpoint().request(&resumed.address(), text("two"), Duration::from_secs(3)).await;
+    assert_eq!(harness_core::text_of(reply.unwrap().content()), "two answered");
+    resumed.close();
+    assert_eq!(resumed.join().await.unwrap().text(), "two answered");
+    assert_eq!(provider.calls(), 1);
+    harness.shutdown().await;
+}

@@ -88,9 +88,8 @@ impl Spawner for Harness {
                         return Err(Error::Journal(format!("no journal records for agent {id}")));
                     }
                     let lineage = first_lineage(&records);
-                    let (history, last_reply, turn) = resume_context(&records, id)?;
-                    let repair = interrupted_results(id, &history)?.map(Arc::new);
-                    (Some(Resume { history, repair, last_reply, turn }), Some(mailbox), lineage)
+                    let resume = resume_context(&records, id)?;
+                    (Some(resume), Some(mailbox), lineage)
                 }
             };
             let parent = Parent { lineage, scope: self.shared.root.clone(), tool_use: None };
@@ -141,13 +140,10 @@ fn first_lineage(records: &[Record]) -> Lineage {
         .unwrap_or_default()
 }
 
-/// The history, latest reply and turn count to resume from. Only model context: custom policy
-/// events remain available through `Journal::load`. A restored reply does not measure the
+/// The history, latest reply, turn count and repair to resume from. Only model context: custom
+/// policy events remain available through `Journal::load`. A restored reply does not measure the
 /// history, since nothing records what request produced it.
-fn resume_context(
-    records: &[Record],
-    agent: AgentId,
-) -> Result<(Vec<Arc<Message>>, Option<LastReply>, u32)> {
+fn resume_context(records: &[Record], agent: AgentId) -> Result<Resume> {
     let mut history = Vec::new();
     let mut last_reply = None;
     let mut turn = 0_u32;
@@ -197,7 +193,8 @@ fn resume_context(
             history = checkpoint.messages.clone();
         }
     }
-    Ok((history, last_reply, turn))
+    let repair = interrupted_results(agent, &history)?.map(Arc::new);
+    Ok(Resume { history, repair, last_reply, turn })
 }
 
 fn restored_reply(

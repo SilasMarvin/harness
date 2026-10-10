@@ -425,47 +425,49 @@ fn results_of(message: &Message) -> Vec<&ToolResult> {
     message.content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolResult>()).collect()
 }
 
-/// Every assistant message's tool uses are answered, in call order, by exactly the results of the
-/// tool message right after it, and no tool result appears anywhere else. With
-/// `allow_unanswered_tail`, the last message may be an assistant message whose tool uses are
-/// unanswered.
+/// Consecutive tool messages answer their assistant's calls exactly once by ID. A failed
+/// journal may leave only the final batch partially answered.
 fn check_pairing(
     messages: &[Arc<Message>],
     allow_unanswered_tail: bool,
 ) -> std::result::Result<(), String> {
+    let mut pending = Vec::new();
     for (i, message) in messages.iter().enumerate() {
+        if !pending.is_empty() && message.role != Role::Tool {
+            return Err(format!("message {i} follows unanswered calls {pending:?}"));
+        }
+        for call in message.tool_uses() {
+            if message.role != Role::Assistant || pending.contains(&call.id.as_str()) {
+                return Err(format!("message {i} has a misplaced or duplicate call {}", call.id));
+            }
+            pending.push(call.id.as_str());
+        }
         let results = results_of(message);
         if message.role == Role::Tool {
-            let previous = i.checked_sub(1).map(|p| &messages[p]);
-            let asked: Vec<&str> = previous
-                .filter(|p| p.role == Role::Assistant)
-                .map(|p| p.tool_uses().iter().map(|u| u.id.as_str()).collect())
-                .unwrap_or_default();
-            let answered: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
-            if answered != asked || results.len() != message.content.len() {
-                return Err(format!("tool message {i} answers {answered:?}, expected {asked:?}"));
+            if results.is_empty() || results.len() != message.content.len() {
+                return Err(format!("tool message {i} contains non-result or empty content"));
+            }
+            for result in results {
+                let Some(index) = pending.iter().position(|id| *id == result.id) else {
+                    return Err(format!(
+                        "tool message {i} has orphaned or duplicate result {}",
+                        result.id
+                    ));
+                };
+                pending.remove(index);
             }
         } else if !results.is_empty() {
             return Err(format!("message {i} ({:?}) holds tool results", message.role));
         }
-        if !message.tool_uses().is_empty() {
-            match messages.get(i + 1) {
-                Some(next) if next.role == Role::Tool => {}
-                None if allow_unanswered_tail => {}
-                _ => {
-                    return Err(format!(
-                        "message {i}'s tool uses are not answered by message {}",
-                        i + 1
-                    ));
-                }
-            }
-        }
+    }
+    if !pending.is_empty() && !allow_unanswered_tail {
+        return Err(format!("history ends with unanswered calls {pending:?}"));
     }
     Ok(())
 }
 
 /// Each tool result reads as its tool returns it, or is an error result that the runtime wrote:
-/// `cancelled` in `cancelled_at` (the tool message of the dispatch a cancel stopped),
+/// `cancelled` in the batch ending at `cancelled_at` (the dispatch a cancel stopped),
 /// `interrupted` where a shutdown stopped a dispatch or in a resume's repair, or a journal error
 /// when the journal failed.
 fn check_results(
@@ -473,12 +475,20 @@ fn check_results(
     cancelled_at: Option<usize>,
     journal_failed: bool,
 ) -> std::result::Result<(), String> {
+    let cancelled_batch = cancelled_at.map(|last| {
+        let first = messages[..last].iter().rposition(|m| m.role == Role::Assistant).unwrap() + 1;
+        first..=last
+    });
     for (i, message) in messages.iter().enumerate().filter(|(_, m)| m.role == Role::Tool) {
-        let uses = messages[i - 1].tool_uses();
-        for (result, tool_use) in results_of(message).into_iter().zip(uses) {
+        let assistant = messages[..i].iter().rev().find(|m| m.role == Role::Assistant).unwrap();
+        let uses = assistant.tool_uses();
+        for result in results_of(message) {
+            let tool_use = uses.iter().find(|call| call.id == result.id).expect("paired result");
             let text = text_of(&result.content);
             let ok = match (text.as_str(), result.is_error) {
-                ("cancelled", true) => cancelled_at == Some(i),
+                ("cancelled", true) => {
+                    cancelled_batch.as_ref().is_some_and(|range| range.contains(&i))
+                }
                 ("interrupted", true) => true,
                 (t, true) if t.starts_with("journal error") => {
                     journal_failed && ToolKind::named(&tool_use.name) == ToolKind::Record
@@ -530,10 +540,18 @@ fn check_checkpoints(events: &[Arc<dyn Event>]) -> std::result::Result<Vec<Strin
 
 /// The tool message a resume appends for tool uses left unanswered at the end of `history`.
 fn repair(history: &[Arc<Message>]) -> Option<Message> {
-    let last = history.last().filter(|m| !m.tool_uses().is_empty())?;
-    let results = last
-        .tool_uses()
-        .iter()
+    let last = history.iter().rposition(|message| message.role == Role::Assistant)?;
+    let mut pending = history[last].tool_uses();
+    for message in &history[last + 1..] {
+        for result in results_of(message) {
+            pending.retain(|call| call.id != result.id);
+        }
+    }
+    if pending.is_empty() {
+        return None;
+    }
+    let results = pending
+        .into_iter()
         .map(|u| {
             let text: Box<dyn harness_core::Block> = Box::new(Text { text: "interrupted".into() });
             Box::new(ToolResult { id: u.id.clone(), content: vec![text], is_error: true }) as _

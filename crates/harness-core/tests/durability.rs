@@ -141,6 +141,7 @@ async fn durable_events_are_journaled_in_order_and_telemetry_is_not() {
             "message_appended:user",
             "message_appended:assistant",
             "message_appended:tool",
+            "message_appended:tool",
             "message_appended:assistant",
             "agent_finished",
         ]
@@ -245,9 +246,10 @@ async fn observers_see_each_agents_events_in_order() {
             "tool_call_requested",
             "tool_call_requested",
             "model_call_completed",
-            "tool_call_completed",
+            "message_appended:tool",
             "tool_call_completed",
             "message_appended:tool",
+            "tool_call_completed",
             "model_call_started",
             "model_attempt",
             "message_appended:assistant",
@@ -332,10 +334,8 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
     let results: Vec<(String, String, bool)> = history
-        .last()
-        .unwrap()
-        .content
         .iter()
+        .flat_map(|message| &message.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
         .map(|r| (r.id.clone(), text_of(&r.content), r.is_error))
         .collect();
@@ -352,7 +352,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
         harness.spawn(tool_agent(provider.clone())).resume_from(id).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "resumed");
     let first = &provider.requests()[0].messages;
-    assert_eq!(first.len(), 3, "user, tool uses, tool results");
+    assert_eq!(first.len(), 4, "user, tool uses, two individual results");
     check_tool_pairing(first).unwrap();
     harness.shutdown().await;
 }
@@ -381,10 +381,8 @@ async fn cancel_before_a_call_starts_still_answers_it() {
     );
     check_tool_pairing(&history).unwrap();
     let results: Vec<(String, String)> = history
-        .last()
-        .unwrap()
-        .content
         .iter()
+        .flat_map(|message| &message.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
         .map(|r| (r.id.clone(), text_of(&r.content)))
         .collect();
