@@ -1,9 +1,7 @@
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Weak;
 
-use futures::FutureExt;
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
@@ -35,12 +33,11 @@ use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
 use crate::middleware::Outcome;
-use crate::middleware::ToolCall;
 use crate::middleware::ToolInvoke;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::provider::Request;
-use crate::runtime::panic_message;
+use crate::runtime::run_tool_chain;
 use crate::tool::ToolSet;
 
 /// An agent's running state, owned by its [`Policy`](crate::Policy): its history, model and tool
@@ -62,7 +59,6 @@ pub struct Session {
     pub(crate) tools: Arc<ToolSet>,
     pub(crate) context_chain: Next<ContextUpdate>,
     pub(crate) model_chain: Next<ModelCall>,
-    pub(crate) tool_chain: Next<ToolCall>,
     pub(crate) history: Vec<Arc<Message>>,
     pub(crate) inbox: Inbox,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
@@ -473,10 +469,11 @@ impl Session {
             }
             while next_call < calls.len() && join_set.len() < concurrency {
                 let call = &calls[next_call];
-                let chain = self.tool_chain.clone();
+                let chain = self.cx.inner.tool_chain.clone();
                 let (cx, scope) = self.cx.for_tool_use(&call.id).scoped();
                 let invoke = ToolInvoke {
                     id: call.id.clone(),
+                    depth: 0,
                     name: call.name.clone(),
                     input: call.input.clone(),
                     tools: self.tools.clone(),
@@ -487,12 +484,7 @@ impl Session {
                     let result = tokio::select! {
                         biased;
                         _ = stop.cancelled() => Err(Error::Cancelled),
-                        result = AssertUnwindSafe(chain.run(invoke)).catch_unwind() => match result {
-                            Ok(result) => result,
-                            Err(panic) => {
-                                Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic))))
-                            }
-                        },
+                        result = run_tool_chain(chain, invoke) => result,
                     };
                     scope.close().await;
                     result

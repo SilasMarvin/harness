@@ -29,11 +29,17 @@ use crate::mailbox::Endpoint;
 use crate::mailbox::InboxShared;
 use crate::mailbox::Mailbox;
 use crate::mailbox::Signal;
+use crate::middleware::Next;
+use crate::middleware::ToolCall;
+use crate::middleware::ToolInvoke;
+use crate::middleware::compose;
 use crate::runtime::Agent;
 use crate::runtime::RuntimeShared;
 use crate::runtime::Writer;
+use crate::runtime::run_tool_chain;
 use crate::scope::CallScope;
 use crate::scope::SpawnScope;
+use crate::tool::ToolSet;
 
 /// An agent's view of the runtime, shared by its policy, middleware, and tools: its identity,
 /// cancellation, messaging, events, extensions, and sub-agent spawning. Cheap to clone.
@@ -47,6 +53,8 @@ pub struct Cx {
     /// The scope of the call this `Cx` was handed to, if it has one; otherwise sub-agents join
     /// the agent's own.
     spawn_scope: Option<SpawnScope>,
+    /// The [`depth`](ToolInvoke::depth) of the tool call this `Cx` was handed to; 0 outside one.
+    tool_depth: u32,
 }
 
 /// One model call: its id within the agent, and the attempts the model terminal has made at it.
@@ -71,6 +79,8 @@ pub(crate) struct CxInner {
     calls: AtomicU64,
     pub(crate) inbox: Arc<InboxShared>,
     pub(crate) writer: Writer,
+    /// The agent's tool chain, which its tool calls and [`invoke_tool`](Cx::invoke_tool) run.
+    pub(crate) tool_chain: Next<ToolCall>,
     /// The registration of a [`for_test`](Cx::for_test) `Cx`, released with its last clone.
     _endpoint: Option<Endpoint>,
 }
@@ -85,7 +95,7 @@ impl Cx {
         scope: CancelScope,
         runtime: Arc<RuntimeShared>,
         inbox: Arc<InboxShared>,
-        writer: Writer,
+        tool_chain: Next<ToolCall>,
     ) -> Self {
         Self {
             inner: Arc::new(CxInner {
@@ -100,12 +110,14 @@ impl Cx {
                 calls: AtomicU64::new(0),
                 rt: runtime,
                 inbox,
-                writer,
+                writer: Writer::new(),
+                tool_chain,
                 _endpoint: None,
             }),
             call: None,
             tool_use: None,
             spawn_scope: None,
+            tool_depth: 0,
         }
     }
 
@@ -113,12 +125,14 @@ impl Cx {
     pub(crate) fn for_call(&self) -> (Cx, u64) {
         let id = self.inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let call = Arc::new(CallState { id, attempts: AtomicU32::new(0) });
-        (Cx { inner: self.inner.clone(), call: Some(call), tool_use: None, spawn_scope: None }, id)
+        let cx = Cx { call: Some(call), tool_use: None, spawn_scope: None, ..self.clone() };
+        (Cx { tool_depth: 0, ..cx }, id)
     }
 
     /// A `Cx` for the tool call answering tool use `id`.
     pub(crate) fn for_tool_use(&self, id: &str) -> Cx {
-        Cx { inner: self.inner.clone(), call: None, tool_use: Some(id.into()), spawn_scope: None }
+        let cx = Cx { call: None, tool_use: Some(id.into()), spawn_scope: None, ..self.clone() };
+        Cx { tool_depth: 0, ..cx }
     }
 
     /// This `Cx` with a scope of its own for the sub-agents spawned through it, inside the
@@ -303,7 +317,7 @@ impl Cx {
     /// It takes its place in the agent's order: the journal and every observer see it in the same
     /// position relative to the agent's other durable events. Returns once it is journaled; a
     /// failed write is an [`Error::Journal`]. A write that has started completes even if this
-    /// future is dropped, as when a cancel aborts the calling tool.
+    /// future is dropped, as when a cancel stops the calling tool.
     ///
     /// Fails with [`Error::InvalidEvent`] for a telemetry event, an event that does not belong to
     /// this agent, and the runtime's own durable events ([`AgentSpawned`], [`MessageAppended`],
@@ -355,6 +369,47 @@ impl Cx {
         &self.inner.extensions
     }
 
+    /// Call the tool `name` from `tools` with `input` through this agent's tool chain, as a tool
+    /// answering the model is called, and return its result, so a tool can call other tools.
+    /// Tool middleware sees the call, with a fresh [`id`](ToolInvoke::id) and a
+    /// [`depth`](ToolInvoke::depth) one more than this `Cx`'s; its `Cx` keeps this one's
+    /// [`tool_use_id`](Self::tool_use_id). The call is not part of the history: nothing is
+    /// appended or journaled for it, and no tool-call events are sent.
+    ///
+    /// As for any tool call, a panic becomes an [`Error::Tool`] and sub-agents the tool spawns end
+    /// with the call. Fails with [`Error::Cancelled`] as soon as the agent is cancelled or the call
+    /// this `Cx` belongs to ends, and that call waits for the returned future to finish or be
+    /// dropped, even when it runs on a task of its own.
+    pub async fn invoke_tool(
+        &self,
+        tools: Arc<ToolSet>,
+        name: &str,
+        input: serde_json::Value,
+    ) -> Result<Content> {
+        let cancel = self.spawn_scope().cancel_scope().token();
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let _caller_open = self.spawn_scope().hold();
+        let cx = Cx { call: None, tool_depth: self.tool_depth + 1, ..self.clone() };
+        let (cx, scope) = cx.scoped();
+        let invoke = ToolInvoke {
+            id: format!("invoke-{}", uuid::Uuid::new_v4()),
+            depth: cx.tool_depth,
+            name: name.to_string(),
+            input,
+            tools,
+            cx,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            result = run_tool_chain(self.inner.tool_chain.clone(), invoke) => result,
+        };
+        scope.close().await;
+        result
+    }
+
     /// Begin spawning a sub-agent of this agent: its lineage is this agent's
     /// [`lineage`](Self::lineage) with this agent prepended, and its cancel token is a child of
     /// this agent's.
@@ -389,7 +444,8 @@ impl Cx {
         let endpoint = Endpoint::new(shared.router.clone());
         let (id, inbox) = (endpoint.id(), endpoint.shared().clone());
         let scope = shared.root.child();
-        let mut cx = Self::for_agent(id, Lineage::root(), 0, scope, shared, inbox, Writer::new());
+        let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
+        let mut cx = Self::for_agent(id, Lineage::root(), 0, scope, shared, inbox, tool_chain);
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx
     }

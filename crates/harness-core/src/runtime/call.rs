@@ -1,8 +1,11 @@
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::StreamExt;
 
+use super::panic_message;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
@@ -17,6 +20,7 @@ use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
 use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
+use crate::middleware::Next;
 use crate::middleware::Outcome;
 use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
@@ -99,6 +103,14 @@ async fn run_provider_stream(
     let content = final_content.unwrap_or_default();
     let stop = final_stop.ok_or_else(|| ProviderError::stream("stream ended without Done"))?;
     Ok((content, stop, final_usage))
+}
+
+/// Run a tool call through `chain`, turning a panic into an [`Error::Tool`].
+pub(crate) async fn run_tool_chain(chain: Next<ToolCall>, invoke: ToolInvoke) -> Result<Content> {
+    match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
+        Ok(result) => result,
+        Err(panic) => Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic)))),
+    }
 }
 
 pub(super) struct ToolCallTerminal;
