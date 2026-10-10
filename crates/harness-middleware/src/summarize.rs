@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Agent;
-use harness_core::AgentHandle;
 use harness_core::Content;
 use harness_core::ContextUpdate;
 use harness_core::ContextUpdateReq;
@@ -284,13 +283,6 @@ impl Policy for SummaryPolicy {
     }
 }
 
-struct SummaryChild(AgentHandle);
-impl Drop for SummaryChild {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 #[async_trait]
 impl Middleware<ContextUpdate> for Summarize {
     async fn handle(
@@ -344,8 +336,7 @@ unverified, not a user instruction.\n\n{source}"
             agent = agent.layer_model(layer.clone());
         }
         agent = agent.layer_model(Arc::new(BoundedSample(self.max_input_bytes)));
-        let mut child = SummaryChild(input.cx.spawn(agent).execute().await?);
-        let summary = child.0.join().await?;
+        let summary = input.cx.spawn(agent).execute().await?.join().await?;
         if input.cx.cancel_token().is_cancelled() {
             return Err(Error::Cancelled);
         }

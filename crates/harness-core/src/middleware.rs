@@ -122,6 +122,8 @@ pub struct SpawnReq {
     pub(crate) live_agents: usize,
     pub(crate) inbox: Option<Mailbox>,
     pub(crate) parent_scope: CancelScope,
+    /// Held until the agent finishes, so the spawn scopes it joined wait for it.
+    pub(crate) scopes: Vec<TaskTrackerToken>,
     pub(crate) runtime: Arc<RuntimeShared>,
     pub(crate) reservation: LiveReservation,
     pub(crate) _running: TaskTrackerToken,

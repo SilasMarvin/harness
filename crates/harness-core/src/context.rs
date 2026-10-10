@@ -32,6 +32,8 @@ use crate::mailbox::Signal;
 use crate::runtime::Agent;
 use crate::runtime::RuntimeShared;
 use crate::runtime::Writer;
+use crate::scope::CallScope;
+use crate::scope::SpawnScope;
 
 /// An agent's view of the runtime, shared by its policy, middleware, and tools: its identity,
 /// cancellation, messaging, events, extensions, and sub-agent spawning. Cheap to clone.
@@ -42,6 +44,9 @@ pub struct Cx {
     call: Option<Arc<CallState>>,
     /// The tool use this `Cx` was handed to a tool call for.
     tool_use: Option<Arc<str>>,
+    /// The scope of the call this `Cx` was handed to, if it has one; otherwise sub-agents join
+    /// the agent's own.
+    spawn_scope: Option<SpawnScope>,
 }
 
 /// One model call: its id within the agent, and the attempts the model terminal has made at it.
@@ -54,8 +59,8 @@ pub(crate) struct CxInner {
     pub(crate) agent_id: AgentId,
     pub(crate) lineage: Lineage,
     pub(crate) scope: CancelScope,
-    /// The scope of the sub-agents it spawns, cancelled when it finishes.
-    pub(crate) children: CancelScope,
+    /// The sub-agents it spawns, cancelled and waited for when it finishes.
+    pub(crate) children: SpawnScope,
     /// Fixed the first time it is read after the agent is cancelled.
     pub(crate) cause: OnceLock<CancelCause>,
     pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
@@ -86,7 +91,7 @@ impl Cx {
             inner: Arc::new(CxInner {
                 agent_id,
                 lineage,
-                children: scope.child(),
+                children: SpawnScope::new(scope.child()),
                 scope,
                 cause: OnceLock::new(),
                 events: runtime.events.clone(),
@@ -100,6 +105,7 @@ impl Cx {
             }),
             call: None,
             tool_use: None,
+            spawn_scope: None,
         }
     }
 
@@ -107,12 +113,25 @@ impl Cx {
     pub(crate) fn for_call(&self) -> (Cx, u64) {
         let id = self.inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let call = Arc::new(CallState { id, attempts: AtomicU32::new(0) });
-        (Cx { inner: self.inner.clone(), call: Some(call), tool_use: None }, id)
+        (Cx { inner: self.inner.clone(), call: Some(call), tool_use: None, spawn_scope: None }, id)
     }
 
     /// A `Cx` for the tool call answering tool use `id`.
     pub(crate) fn for_tool_use(&self, id: &str) -> Cx {
-        Cx { inner: self.inner.clone(), call: None, tool_use: Some(id.into()) }
+        Cx { inner: self.inner.clone(), call: None, tool_use: Some(id.into()), spawn_scope: None }
+    }
+
+    /// This `Cx` with a scope of its own for the sub-agents spawned through it, inside the
+    /// current one. The returned guard closes it.
+    pub(crate) fn scoped(mut self) -> (Cx, CallScope) {
+        let scope = self.spawn_scope().child();
+        self.spawn_scope = Some(scope.clone());
+        (self, CallScope::new(scope))
+    }
+
+    /// The scope sub-agents spawned through this `Cx` join unless detached.
+    pub(crate) fn spawn_scope(&self) -> &SpawnScope {
+        self.spawn_scope.as_ref().unwrap_or(&self.inner.children)
     }
 
     /// The id of the model call this `Cx` belongs to, as reported by its events, and its next
@@ -339,6 +358,16 @@ impl Cx {
     /// Begin spawning a sub-agent of this agent: its lineage is this agent's
     /// [`lineage`](Self::lineage) with this agent prepended, and its cancel token is a child of
     /// this agent's.
+    ///
+    /// The sub-agent belongs to the call this `Cx` was handed to: a tool call, model call or
+    /// context update. When that call ends, the sub-agent is cancelled, and the call's result
+    /// waits until it has finished. Spawned through the agent's own `Cx`, as a policy does, or
+    /// with [`outlive_call`](crate::SpawnBuilder::outlive_call), it belongs to the agent, which
+    /// cancels it and waits for it when it finishes. A
+    /// [`detached`](crate::SpawnBuilder::detached) one belongs to neither. Spawning into a call or
+    /// agent that has ended fails with [`Error::Cancelled`], or [`Error::ShutDown`] if the
+    /// runtime's shutdown ended it.
+    ///
     /// Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt) or [`history`](crate::SpawnBuilder::history), then
     /// [`execute`](crate::SpawnBuilder::execute) it.

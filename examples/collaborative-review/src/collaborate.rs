@@ -108,16 +108,20 @@ impl Tool for ReviewTool {
         let mut h1 = cx.spawn(a1).history(vec![kickoff_msg.clone()]).inbox(m1).execute().await?;
         let mut h2 = cx.spawn(a2).history(vec![kickoff_msg.clone()]).inbox(m2).execute().await?;
 
-        // The Collaborative policy exits when the agent dispatches
-        // finish_review. Wait for both.
-        let m1_msg = h1
-            .join()
-            .await
-            .map_err(|e| ToolError::Execution { message: format!("m1 join: {e}") })?;
-        let m2_msg = h2
-            .join()
-            .await
-            .map_err(|e| ToolError::Execution { message: format!("m2 join: {e}") })?;
+        // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
+        // if either fails, this call returns, which cancels the other.
+        let (m1_msg, m2_msg) = tokio::try_join!(
+            async {
+                h1.join()
+                    .await
+                    .map_err(|e| ToolError::Execution { message: format!("m1 join: {e}") })
+            },
+            async {
+                h2.join()
+                    .await
+                    .map_err(|e| ToolError::Execution { message: format!("m2 join: {e}") })
+            },
+        )?;
 
         let s1 = extract_summary(&m1_msg);
         let s2 = extract_summary(&m2_msg);

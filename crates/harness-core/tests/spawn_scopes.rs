@@ -1,0 +1,592 @@
+//! Sub-agents spawned during a call end with the call; an agent finishes after its sub-agents.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use common::ToolLoop;
+use harness_core::*;
+use harness_testing::MemoryJournal;
+use harness_testing::ScriptedProvider;
+use harness_testing::Step;
+use serde_json::Value;
+use serde_json::json;
+use tokio::sync::Notify;
+
+/// Runs until cancelled, then takes a moment to stop, so a parent that does not wait for it
+/// finishes first.
+struct Linger(Arc<Notify>);
+
+#[async_trait]
+impl Policy for Linger {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        self.0.notify_one();
+        session.cx().cancel_token().cancelled().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Err(Error::Cancelled)
+    }
+}
+
+fn linger(started: &Arc<Notify>) -> Agent {
+    Agent::new(ScriptedProvider::new([]), Arc::new(Linger(started.clone())))
+}
+
+/// Spawns a lingering sub-agent and returns without joining it, then optionally never returns.
+struct SpawnTool {
+    started: Arc<Notify>,
+    detached: bool,
+    hang: bool,
+    spawned: Arc<Mutex<Option<AgentId>>>,
+}
+
+impl SpawnTool {
+    fn new(detached: bool, hang: bool) -> Self {
+        Self {
+            started: Arc::new(Notify::new()),
+            detached,
+            hang,
+            spawned: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for SpawnTool {
+    fn name(&self) -> &str {
+        "spawn"
+    }
+    fn description(&self) -> &str {
+        "Spawn a sub-agent."
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+        let mut spawn = cx.spawn(linger(&self.started));
+        if self.detached {
+            spawn = spawn.detached();
+        }
+        let handle = spawn.execute().await?;
+        *self.spawned.lock().unwrap() = Some(handle.id());
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        Ok(text_content("spawned"))
+    }
+}
+
+/// The sequence number of `agent`'s `AgentFinished`.
+fn finished_at(records: &[Record], agent: AgentId) -> Option<u64> {
+    records.iter().find_map(|r| {
+        r.event.as_any().downcast_ref::<AgentFinished>().filter(|f| f.agent == agent).map(|_| r.seq)
+    })
+}
+
+/// The sequence number of the first message `agent` appended with `role` after its spawn seed.
+fn appended_at(records: &[Record], agent: AgentId, role: Role) -> u64 {
+    records
+        .iter()
+        .find_map(|r| {
+            r.event
+                .as_any()
+                .downcast_ref::<MessageAppended>()
+                .filter(|m| m.agent == agent && m.message.role == role)
+                .map(|_| r.seq)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_calls_sub_agents_are_cancelled_and_waited_for_before_its_result_is_appended() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let tool = Arc::new(SpawnTool::new(false, false));
+    let provider = ScriptedProvider::new([
+        Step::tool_calls(vec![("c1", "spawn", json!({}))]),
+        Step::text("done"),
+    ]);
+    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    harness.shutdown().await;
+
+    let records = journal.records();
+    let child = tool.spawned.lock().unwrap().unwrap();
+    let child_finished = finished_at(&records, child).expect("the child finished");
+    assert!(child_finished < appended_at(&records, handle.id(), Role::Tool));
+    let finish = records.iter().find_map(|r| r.event.as_any().downcast_ref::<AgentFinished>());
+    assert_eq!(finish.unwrap().cancel_cause, Some(CancelCause::Cancelled));
+}
+
+#[tokio::test]
+async fn a_detached_sub_agent_outlives_the_call_and_its_parent() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let tool = Arc::new(SpawnTool::new(true, false));
+    let provider = ScriptedProvider::new([
+        Step::tool_calls(vec![("c1", "spawn", json!({}))]),
+        Step::text("done"),
+    ]);
+    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+
+    let child = tool.spawned.lock().unwrap().unwrap();
+    assert!(finished_at(&journal.records(), handle.id()).is_some());
+    assert!(finished_at(&journal.records(), child).is_none(), "the detached child still runs");
+    harness.shutdown().await;
+    assert!(finished_at(&journal.records(), child).is_some());
+}
+
+#[tokio::test]
+async fn a_stopped_calls_sub_agents_finish_before_its_cancelled_result() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let tool = Arc::new(SpawnTool::new(false, true));
+    let provider = ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]);
+    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), tool.started.notified()).await.unwrap();
+    handle.cancel();
+    assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+    harness.shutdown().await;
+
+    let records = journal.records();
+    let child = tool.spawned.lock().unwrap().unwrap();
+    let child_finished = finished_at(&records, child).unwrap();
+    assert!(child_finished < appended_at(&records, handle.id(), Role::Tool));
+    let history = project(records);
+    let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
+    assert_eq!(text_of(&result.unwrap().content), "cancelled");
+}
+
+/// Once cancelled, says so and takes a while to stop.
+struct SlowStop(Arc<Notify>);
+
+#[async_trait]
+impl Policy for SlowStop {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        session.cx().cancel_token().cancelled().await;
+        self.0.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Err(Error::Cancelled)
+    }
+}
+
+/// Spawns a slow-stopping sub-agent and returns.
+struct SpawnSlowStop(Arc<Notify>);
+
+#[async_trait]
+impl Tool for SpawnSlowStop {
+    fn name(&self) -> &str {
+        "spawn"
+    }
+    fn description(&self) -> &str {
+        "Spawn a sub-agent."
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+        let child = Agent::new(ScriptedProvider::new([]), Arc::new(SlowStop(self.0.clone())));
+        cx.spawn(child).execute().await?;
+        Ok(text_content("committed"))
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_returned_keeps_its_result_when_cancelled_while_its_sub_agents_stop() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let stopping = Arc::new(Notify::new());
+    let provider = ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]);
+    let agent =
+        Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnSlowStop(stopping.clone())));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), stopping.notified()).await.unwrap();
+    handle.cancel();
+    assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+    harness.shutdown().await;
+
+    let history = project(journal.records());
+    let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
+    assert_eq!(text_of(&result.unwrap().content), "committed");
+}
+
+/// Dispatches under a timeout that expires while the call is still running, then waits for the
+/// call's sub-agent to be cancelled.
+struct RaceDispatch {
+    cancelled: Arc<Notify>,
+}
+
+#[async_trait]
+impl Policy for RaceDispatch {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        session.call(request).await?;
+        let raced = tokio::time::timeout(Duration::from_millis(50), session.dispatch()).await;
+        assert!(raced.is_err(), "the call never returns");
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), self.cancelled.notified());
+        assert!(cancelled.await.is_ok(), "dropping dispatch cancels the call's sub-agent");
+        Ok(Arc::new(Message::assistant("raced")))
+    }
+}
+
+/// Signals once cancelled, then stops.
+struct NoticeCancel(Arc<Notify>);
+
+#[async_trait]
+impl Policy for NoticeCancel {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        session.cx().cancel_token().cancelled().await;
+        self.0.notify_one();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Err(Error::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn dropping_dispatch_cancels_its_calls_sub_agents_and_the_agent_finishes_after_them() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let cancelled = Arc::new(Notify::new());
+    let tool = Arc::new(SpawnTool::new(false, true));
+    let spawn_noticing =
+        Arc::new(SpawnNoticing { cancelled: cancelled.clone(), inner: tool.clone() });
+    let provider = ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]);
+    let agent = Agent::new(provider, Arc::new(RaceDispatch { cancelled })).tool(spawn_noticing);
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "raced");
+    harness.shutdown().await;
+
+    let records = journal.records();
+    let child = tool.spawned.lock().unwrap().unwrap();
+    assert!(finished_at(&records, child).unwrap() < finished_at(&records, handle.id()).unwrap());
+}
+
+/// [`SpawnTool`] whose sub-agent signals its cancel.
+struct SpawnNoticing {
+    cancelled: Arc<Notify>,
+    inner: Arc<SpawnTool>,
+}
+
+#[async_trait]
+impl Tool for SpawnNoticing {
+    fn name(&self) -> &str {
+        "spawn"
+    }
+    fn description(&self) -> &str {
+        "Spawn a sub-agent."
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+        let agent =
+            Agent::new(ScriptedProvider::new([]), Arc::new(NoticeCancel(self.cancelled.clone())));
+        let handle = cx.spawn(agent).execute().await?;
+        *self.inner.spawned.lock().unwrap() = Some(handle.id());
+        std::future::pending().await
+    }
+}
+
+/// Spawns a lingering sub-agent and finishes without joining it.
+struct SpawnAndFinish(Arc<Notify>);
+
+#[async_trait]
+impl Policy for SpawnAndFinish {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        let handle = session.cx().spawn(linger(&self.0)).execute().await?;
+        Ok(Arc::new(Message::assistant(handle.id().to_string())))
+    }
+}
+
+#[tokio::test]
+async fn an_agent_finishes_only_after_its_sub_agents() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let agent =
+        Agent::new(ScriptedProvider::new([]), Arc::new(SpawnAndFinish(Arc::new(Notify::new()))));
+    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let child = handle.join().await.unwrap().text();
+    harness.shutdown().await;
+
+    let records = journal.records();
+    let child = finished_at(&records, child.parse().unwrap()).unwrap();
+    assert!(child < finished_at(&records, handle.id()).unwrap());
+}
+
+/// Keeps its `Cx` after returning.
+struct KeepCx(Arc<Mutex<Option<Cx>>>);
+
+#[async_trait]
+impl Tool for KeepCx {
+    fn name(&self) -> &str {
+        "keep"
+    }
+    fn description(&self) -> &str {
+        "Keep the call's context."
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+        *self.0.lock().unwrap() = Some(cx);
+        Ok(text_content("kept"))
+    }
+}
+
+#[tokio::test]
+async fn spawning_through_a_finished_calls_context_fails() {
+    let harness = Harness::builder().build();
+    let kept = Arc::new(Mutex::new(None));
+    let provider = ScriptedProvider::new([
+        Step::tool_calls(vec![("c1", "keep", json!({}))]),
+        Step::text("done"),
+    ]);
+    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(KeepCx(kept.clone())));
+    harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
+
+    let cx = kept.lock().unwrap().take().unwrap();
+    let spawned = cx.spawn(linger(&Arc::new(Notify::new()))).execute().await;
+    assert!(matches!(spawned, Err(Error::Cancelled)));
+    let detached = cx.spawn(linger(&Arc::new(Notify::new()))).detached().execute().await;
+    assert!(detached.is_ok(), "a detached spawn joins no call");
+    harness.shutdown().await;
+}
+
+/// Spawns a lingering sub-agent from model middleware and leaves it running.
+struct SpawnInModelCall(Arc<Mutex<Option<AgentId>>>);
+
+#[async_trait]
+impl Middleware<ModelCall> for SpawnInModelCall {
+    async fn handle(&self, input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        let handle = input.cx.spawn(linger(&Arc::new(Notify::new()))).execute().await?;
+        *self.0.lock().unwrap() = Some(handle.id());
+        next.run(input).await
+    }
+}
+
+/// Spawns a lingering sub-agent from context middleware and leaves it running.
+struct SpawnInContextUpdate(Arc<Mutex<Option<AgentId>>>);
+
+#[async_trait]
+impl Middleware<ContextUpdate> for SpawnInContextUpdate {
+    async fn handle(
+        &self,
+        input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        let handle = input.cx.spawn(linger(&Arc::new(Notify::new()))).execute().await?;
+        *self.0.lock().unwrap() = Some(handle.id());
+        next.run(input).await
+    }
+}
+
+#[tokio::test]
+async fn sub_agents_of_model_and_context_middleware_end_with_their_call() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let (model_child, context_child) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+    let agent = Agent::new(ScriptedProvider::new([Step::text("done")]), Arc::new(ToolLoop))
+        .layer_model(Arc::new(SpawnInModelCall(model_child.clone())))
+        .layer_context(Arc::new(SpawnInContextUpdate(context_child.clone())));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+
+    let records = journal.records();
+    let reply = appended_at(&records, handle.id(), Role::Assistant);
+    let model_child = finished_at(&records, model_child.lock().unwrap().unwrap()).unwrap();
+    let context_child = finished_at(&records, context_child.lock().unwrap().unwrap()).unwrap();
+    assert!(model_child < reply, "the model call waits for its sub-agent");
+    assert!(context_child < model_child, "the context update ends before the model call starts");
+}
+
+/// Spawns a lingering sub-agent that outlives the call, and returns.
+struct SpawnForAgent(Arc<Mutex<Option<AgentId>>>);
+
+#[async_trait]
+impl Tool for SpawnForAgent {
+    fn name(&self) -> &str {
+        "helper"
+    }
+    fn description(&self) -> &str {
+        "Start a helper."
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+        let handle = cx.spawn(linger(&Arc::new(Notify::new()))).outlive_call().execute().await?;
+        *self.0.lock().unwrap() = Some(handle.id());
+        Ok(text_content("started"))
+    }
+}
+
+#[tokio::test]
+async fn a_sub_agent_that_outlives_its_call_ends_with_the_agent() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let spawned = Arc::new(Mutex::new(None));
+    let provider = ScriptedProvider::new([
+        Step::tool_calls(vec![("c1", "helper", json!({}))]),
+        Step::text("done"),
+    ]);
+    let agent =
+        Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnForAgent(spawned.clone())));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+
+    let records = journal.records();
+    let child = finished_at(&records, spawned.lock().unwrap().unwrap()).unwrap();
+    assert!(child > appended_at(&records, handle.id(), Role::Tool), "it outlived the call");
+    assert!(child < finished_at(&records, handle.id()).unwrap(), "the agent waited for it");
+}
+
+#[tokio::test]
+async fn shutdown_during_a_call_stops_its_sub_agents_as_shut_down() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let tool = Arc::new(SpawnTool::new(false, true));
+    let provider = ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]);
+    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), tool.started.notified()).await.unwrap();
+    harness.shutdown().await;
+    assert!(matches!(handle.join().await, Err(Error::ShutDown)));
+
+    let child = tool.spawned.lock().unwrap().unwrap();
+    let cause = journal.records().iter().find_map(|r| {
+        let finished = r.event.as_any().downcast_ref::<AgentFinished>()?;
+        (finished.agent == child).then_some(finished.cancel_cause)
+    });
+    assert_eq!(cause, Some(Some(CancelCause::ShutDown)));
+}
+
+#[tokio::test]
+async fn a_spawn_into_a_call_that_ended_before_shutdown_reads_cancelled() {
+    let harness = Harness::builder().build();
+    let kept = Arc::new(Mutex::new(None));
+    let provider = ScriptedProvider::new([
+        Step::tool_calls(vec![("c1", "keep", json!({}))]),
+        Step::text("done"),
+    ]);
+    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(KeepCx(kept.clone())));
+    harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
+    harness.shutdown().await;
+
+    let cx = kept.lock().unwrap().take().unwrap();
+    let spawned = cx.spawn(linger(&Arc::new(Notify::new()))).execute().await;
+    assert!(matches!(spawned, Err(Error::Cancelled)), "the call ended, not the runtime");
+}
+
+/// Spawns, through its call's context, a sub-agent whose own tool spawns a lingering one, and
+/// joins it.
+struct SpawnNested(Arc<Mutex<Vec<AgentId>>>);
+
+#[async_trait]
+impl Tool for SpawnNested {
+    fn name(&self) -> &str {
+        "nested"
+    }
+    fn description(&self) -> &str {
+        "Spawn a sub-agent that spawns another."
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+        let inner = Arc::new(SpawnTool::new(false, false));
+        let provider = ScriptedProvider::new([
+            Step::tool_calls(vec![("g1", "spawn", json!({}))]),
+            Step::text("child done"),
+        ]);
+        let child = Agent::new(provider, Arc::new(ToolLoop)).tool(inner.clone());
+        let mut handle = cx.spawn(child).execute().await?;
+        handle.join().await?;
+        let grandchild = inner.spawned.lock().unwrap().unwrap();
+        self.0.lock().unwrap().extend([handle.id(), grandchild]);
+        Ok(text_content("nested"))
+    }
+}
+
+#[tokio::test]
+async fn a_call_waits_for_sub_agents_at_every_depth() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let provider = ScriptedProvider::new([
+        Step::tool_calls(vec![("c1", "nested", json!({}))]),
+        Step::text("done"),
+    ]);
+    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnNested(ids.clone())));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+
+    let records = journal.records();
+    let ids = ids.lock().unwrap().clone();
+    let (child, grandchild) =
+        (finished_at(&records, ids[0]).unwrap(), finished_at(&records, ids[1]).unwrap());
+    assert!(grandchild < child && child < appended_at(&records, handle.id(), Role::Tool));
+}
+
+/// Leaves a task spawning sub-agents through its context as fast as it can, and returns.
+struct SpawnInBackground(Arc<Mutex<Vec<AgentId>>>);
+
+#[async_trait]
+impl Tool for SpawnInBackground {
+    fn name(&self) -> &str {
+        "flood"
+    }
+    fn description(&self) -> &str {
+        "Keep spawning after returning."
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+        let ids = self.0.clone();
+        tokio::spawn(async move {
+            while let Ok(handle) = cx.spawn(linger(&Arc::new(Notify::new()))).execute().await {
+                ids.lock().unwrap().push(handle.id());
+            }
+        });
+        while self.0.lock().unwrap().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+        Ok(text_content("flooding"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_sub_agent_admitted_before_a_call_closes_finishes_before_its_result() {
+    for _ in 0..20 {
+        let journal = MemoryJournal::new();
+        let harness = Harness::builder().journal(journal.clone()).build();
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let provider = ScriptedProvider::new([
+            Step::tool_calls(vec![("c1", "flood", json!({}))]),
+            Step::text("done"),
+        ]);
+        let agent =
+            Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnInBackground(ids.clone())));
+        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        handle.join().await.unwrap();
+        harness.shutdown().await;
+
+        let records = journal.records();
+        let result = appended_at(&records, handle.id(), Role::Tool);
+        for id in ids.lock().unwrap().iter() {
+            assert!(
+                finished_at(&records, *id).is_some_and(|seq| seq < result),
+                "{id} outlived the call"
+            );
+        }
+    }
+}

@@ -29,6 +29,7 @@ mod policy;
 mod provider;
 mod router;
 mod runtime;
+mod scope;
 mod session;
 mod spawn;
 mod tool;

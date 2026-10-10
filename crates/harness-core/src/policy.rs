@@ -13,6 +13,9 @@ use crate::session::Session;
 pub trait Policy: Send + Sync {
     /// Run the agent to completion. The returned message is the agent's result, handed to
     /// [`AgentHandle::join`](crate::AgentHandle::join).
+    ///
+    /// Once the agent is cancelled ([`Cx::cancel_token`](crate::Cx::cancel_token)), return
+    /// promptly: the call or agent that spawned it, and the runtime's shutdown, wait for it.
     async fn run(&self, session: Session) -> Result<Arc<Message>>;
 
     /// The name recorded in [`AgentSpawned::policy`](crate::AgentSpawned::policy). Defaults to
