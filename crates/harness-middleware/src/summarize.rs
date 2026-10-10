@@ -20,6 +20,7 @@ use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Provider;
+use harness_core::RedactedThinking;
 use harness_core::Request;
 use harness_core::Result;
 use harness_core::Role;
@@ -102,7 +103,8 @@ impl Summarize {
         self
     }
 
-    /// Summarizer model settings. Tools are disabled and output tokens are capped at 2,048.
+    /// Summarizer model settings. Tools are disabled. An unset output budget defaults to 2,048
+    /// tokens, and a zero budget is rejected before sampling.
     pub fn params(mut self, params: ModelParams) -> Self {
         self.params = params;
         self
@@ -233,8 +235,11 @@ impl Middleware<ModelCall> for BoundedSample {
             return Err(Error::Policy("summary request must be tool-free".into()));
         }
         input.request.params.tool_choice = Some(ToolChoice::None);
-        input.request.params.max_tokens =
-            Some(input.request.params.max_tokens.unwrap_or(2048).clamp(1, 2048));
+        let max_tokens = input.request.params.max_tokens.unwrap_or(2048);
+        if max_tokens == 0 {
+            return Err(Error::Policy("summary max_tokens must be positive".into()));
+        }
+        input.request.params.max_tokens = Some(max_tokens);
         input_size(&input.request.messages, self.0)?;
         next.run(input).await
     }
@@ -261,15 +266,21 @@ impl Policy for SummaryPolicy {
             return Err(Error::UnexpectedStop(outcome.stop));
         }
         if outcome.message.role != Role::Assistant
-            || outcome.message.content.iter().any(|b| !b.as_any().is::<Text>())
+            || outcome.message.content.iter().any(|b| {
+                let block = b.as_any();
+                !block.is::<Text>() && !block.is::<Thinking>() && !block.is::<RedactedThinking>()
+            })
         {
-            return Err(Error::Policy("summary must contain only assistant text".into()));
+            return Err(Error::Policy(
+                "summary must contain assistant text with only optional reasoning".into(),
+            ));
         }
         let text = outcome.message.text();
         if text.trim().is_empty() || text.len() > self.max_summary_bytes {
             return Err(Error::Policy("summary is empty or exceeds its byte bound".into()));
         }
-        Ok(outcome.message)
+        // Reasoning stays out of the summary.
+        Ok(Arc::new(Message::assistant(text)))
     }
 }
 

@@ -89,6 +89,9 @@ pub enum Delta {
 pub enum ProviderEvent {
     /// Streaming progress.
     Delta(Delta),
+    /// Progress that carries no content, so a consumer can tell a slow reply from a stalled one.
+    /// Core ignores it.
+    Progress(ProviderProgress),
     /// The complete reply.
     Done {
         /// The reply's blocks.
@@ -100,6 +103,13 @@ pub enum ProviderEvent {
     },
     /// The call failed.
     Error(ProviderError),
+}
+
+/// What a [`ProviderEvent::Progress`] reports. Keepalives and empty fragments are not progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderProgress {
+    /// A non-empty piece of a tool call's arguments arrived.
+    ToolArguments,
 }
 
 /// What went wrong in a [`ProviderError`].

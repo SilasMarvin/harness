@@ -659,3 +659,193 @@ async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_h
         h.shutdown().await;
     }
 }
+
+struct ResponseShape {
+    content: Content,
+    stop: StopReason,
+    role: Role,
+}
+#[async_trait]
+impl Middleware<ModelCall> for ResponseShape {
+    async fn handle(&self, input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        let mut outcome = next.run(input).await?;
+        outcome.message = Arc::new(Message::new(self.role, clone_content(&self.content)));
+        outcome.stop = self.stop.clone();
+        Ok(outcome)
+    }
+}
+struct AcceptReasonedSummary;
+#[async_trait]
+impl Policy for AcceptReasonedSummary {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        let summary = &request.messages[0];
+        assert_eq!(summary.role, Role::User);
+        assert!(summary.text().ends_with("Final summary."));
+        assert!(!summary.text().contains("PRIVATE_REASONING"));
+        assert!(!summary.text().contains("OPAQUE_REASONING"));
+        assert!(summary.content.iter().all(|b| b.as_any().is::<Text>()));
+        Ok(Arc::new(Message::assistant("accepted")))
+    }
+}
+#[tokio::test]
+async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
+    let thinking = || {
+        Box::new(Thinking {
+            text: "PRIVATE_REASONING".repeat(100),
+            signature: Some("opaque-signature".into()),
+        }) as Box<dyn Block>
+    };
+    let redacted =
+        || Box::new(RedactedThinking { data: "OPAQUE_REASONING".repeat(100) }) as Box<dyn Block>;
+    let text = || Box::new(Text { text: "Final summary.".into() }) as Box<dyn Block>;
+    let cases: Vec<Content> = vec![
+        vec![thinking(), text()],
+        vec![redacted(), text()],
+        vec![
+            thinking(),
+            Box::new(Text { text: "Final ".into() }),
+            redacted(),
+            Box::new(Text { text: "summary.".into() }),
+        ],
+    ];
+    for content in cases {
+        let journal = MemoryJournal::new();
+        let harness = Harness::builder().journal(journal.clone()).build();
+        let summary = Summarize::new(ScriptedProvider::new([Step::text("provider reply")]), 0)
+            .keep_recent_tokens(0)
+            .max_summary_bytes("Final summary.".len())
+            .layer_model(Arc::new(ResponseShape {
+                content,
+                stop: StopReason::EndTurn,
+                role: Role::Assistant,
+            }));
+        let mut handle = harness
+            .spawn(
+                Agent::new(ScriptedProvider::new([]), Arc::new(AcceptReasonedSummary))
+                    .layer_context(Arc::new(summary)),
+            )
+            .history(history())
+            .execute()
+            .await
+            .unwrap();
+        handle.join().await.unwrap();
+        let records = journal.records();
+        assert_eq!(
+            records.iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count(),
+            1
+        );
+        let result = records
+            .iter()
+            .filter_map(|r| r.event.as_any().downcast_ref::<AgentFinished>())
+            .find(|event| event.agent != handle.id())
+            .unwrap()
+            .message
+            .as_ref()
+            .unwrap();
+        assert_eq!(result.text(), "Final summary.");
+        assert_eq!(result.content.len(), 1);
+        assert!(result.content[0].as_any().is::<Text>());
+        harness.shutdown().await;
+    }
+}
+#[tokio::test]
+async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
+    let thinking = || {
+        Box::new(Thinking { text: "PRIVATE_REASONING".into(), signature: None }) as Box<dyn Block>
+    };
+    let text = || Box::new(Text { text: "Final summary.".into() }) as Box<dyn Block>;
+    let cases: Vec<(Content, StopReason, Role)> = vec![
+        (vec![thinking()], StopReason::EndTurn, Role::Assistant),
+        (
+            vec![thinking(), Box::new(Text { text: "  ".into() })],
+            StopReason::EndTurn,
+            Role::Assistant,
+        ),
+        (vec![thinking(), text()], StopReason::MaxTokens, Role::Assistant),
+        (vec![thinking(), text()], StopReason::Refusal, Role::Assistant),
+        (vec![thinking(), text()], StopReason::EndTurn, Role::User),
+        (
+            vec![
+                thinking(),
+                text(),
+                Box::new(ToolUse {
+                    id: "x".into(),
+                    name: "never execute".into(),
+                    input: serde_json::json!({}),
+                }),
+            ],
+            StopReason::EndTurn,
+            Role::Assistant,
+        ),
+        (
+            vec![
+                thinking(),
+                text(),
+                Box::new(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+            ],
+            StopReason::EndTurn,
+            Role::Assistant,
+        ),
+        (
+            vec![thinking(), Box::new(Text { text: "Final summary. too large".into() })],
+            StopReason::EndTurn,
+            Role::Assistant,
+        ),
+    ];
+    for (content, stop, role) in cases {
+        let journal = MemoryJournal::new();
+        let harness = Harness::builder().journal(journal.clone()).build();
+        let summary = Summarize::new(ScriptedProvider::new([Step::text("provider reply")]), 0)
+            .keep_recent_tokens(0)
+            .max_summary_bytes("Final summary.".len())
+            .layer_model(Arc::new(ResponseShape { content, stop, role }));
+        let mut handle = harness
+            .spawn(
+                Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
+                    .layer_context(Arc::new(summary)),
+            )
+            .history(history())
+            .execute()
+            .await
+            .unwrap();
+        handle.join().await.unwrap();
+        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ContextCheckpoint>()));
+        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ToolCallRequested>()));
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn summary_preserves_explicit_output_budgets_and_rejects_zero_before_sampling() {
+    for requested in [None, Some(8192), Some(32_768), Some(65_536), Some(0)] {
+        let provider = ScriptedProvider::new([Step::text("old request pending")]);
+        let h = Harness::builder().build();
+        let mut handle = h
+            .spawn(
+                Agent::new(ScriptedProvider::new([]), Arc::new(TriggerCheck { changed: true }))
+                    .layer_context(Arc::new(
+                        Summarize::new(provider.clone(), 0)
+                            .keep_recent_tokens(0)
+                            .params(ModelParams { max_tokens: requested, ..Default::default() }),
+                    )),
+            )
+            .history(history())
+            .execute()
+            .await
+            .unwrap();
+        let result = handle.join().await;
+        if requested == Some(0) {
+            assert!(matches!(result, Err(Error::Policy(_))));
+            assert_eq!(provider.calls(), 0);
+        } else {
+            result.unwrap();
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].params.max_tokens, Some(requested.unwrap_or(2048)));
+            assert!(requests[0].tools.is_empty());
+            assert!(matches!(requests[0].params.tool_choice, Some(ToolChoice::None)));
+        }
+        h.shutdown().await;
+    }
+}

@@ -73,6 +73,31 @@ fn sse(data: &str) -> eventsource_stream::Event {
     }
 }
 
+#[tokio::test]
+async fn tool_argument_fragments_report_only_nonempty_progress() {
+    let events = vec![
+        sse(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t","function":{"name":"echo","arguments":""}}]}}]}"#,
+        ),
+        sse(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ),
+        sse("[DONE]"),
+    ];
+    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    assert_eq!(
+        received
+            .iter()
+            .filter(|e| matches!(
+                e,
+                ProviderEvent::Progress(harness_core::ProviderProgress::ToolArguments)
+            ))
+            .count(),
+        1
+    );
+    assert!(matches!(received.last(), Some(ProviderEvent::Done { .. })));
+}
+
 fn sse_stream(
     events: Vec<eventsource_stream::Event>,
 ) -> impl futures::Stream<Item = Result<eventsource_stream::Event, harness_core::ProviderError>> {
@@ -515,6 +540,7 @@ async fn assembler_streams_reasoning_and_puts_thinking_first() {
             ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
             ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
+            ProviderEvent::Progress(_) => {}
         }
     }
     assert_eq!(thinking_deltas, ["Let me ", "think."]);
@@ -915,6 +941,7 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
             ProviderEvent::Delta(Delta::Thinking(t)) => panic!("unexpected thinking: {t}"),
             ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
+            ProviderEvent::Progress(_) => {}
         }
     }
     let (content, stop) = done.expect("Done event");
@@ -951,7 +978,7 @@ async fn assemble_result_from(
         match ev {
             ProviderEvent::Done { stop, .. } => return Ok(stop),
             ProviderEvent::Error(e) => return Err(e),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Progress(_) => {}
         }
     }
     panic!("stream ended without Done or Error");
@@ -984,7 +1011,7 @@ async fn assembled_tool_input(
                 return Ok(tu.input.clone());
             }
             ProviderEvent::Error(e) => return Err(e),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Progress(_) => {}
         }
     }
     panic!("stream ended without Done or Error");
