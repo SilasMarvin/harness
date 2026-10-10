@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "examples/*"]
-exclude = ["examples/playground"]
+exclude = ["examples/playground", "guests/codemode"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,6 +20,7 @@ harness-policies    = { path = "crates/harness-policies", version = "0.1.0" }
 harness-journal-jsonl = { path = "crates/harness-journal-jsonl" }
 harness-journal-sqlite = { path = "crates/harness-journal-sqlite" }
 harness-tools       = { path = "crates/harness-tools" }
+harness-codemode    = { path = "crates/harness-codemode" }
 
 tokio         = "1.52"
 tokio-util    = { version = "0.7", features = ["rt"] }
@@ -39,3 +40,16 @@ parking_lot   = "0.12"
 tempfile      = "3"
 libc          = "0.2"
 hegel         = { package = "hegeltest", version = "=0.47.4" }
+base64        = "0.22"
+wasmtime      = { version = "42", default-features = false, features = ["async", "cranelift", "runtime", "std", "anyhow"] }
+
+# harness-codemode compiles its guest whenever a Vm is built, which an unoptimized Cranelift makes
+# slow in tests and debug builds.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3

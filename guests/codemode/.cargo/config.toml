@@ -1,0 +1,3 @@
+# The host caps the QuickJS stack below this, since wasm32 has no guard page to stop an overflow.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=1048576"]
