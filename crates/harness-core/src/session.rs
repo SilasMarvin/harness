@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use futures::FutureExt;
 use futures::StreamExt;
@@ -74,8 +75,8 @@ pub struct Session {
     pub(crate) last_reply: Option<LastReply>,
     /// Replies [`sample`](Self::sample) drew from a request holding the whole history, with the
     /// history's length then, so [`commit`](Self::commit) can tell whether their usage measures
-    /// it. Cleared by every append.
-    pub(crate) measured_samples: std::sync::Mutex<Vec<(Arc<Message>, usize)>>,
+    /// it. Cleared by every change to the history; weak, so discarded samples are not kept alive.
+    pub(crate) measured_samples: std::sync::Mutex<Vec<(Weak<Message>, usize)>>,
     /// An append is being journaled. Still set when a session method is called, it means an
     /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
@@ -160,12 +161,16 @@ impl Session {
         };
         self.appending = true;
         self.cx.inner.writer.record(&self.cx.inner.rt, vec![Arc::new(event)]).await?;
-        if let Some(reply) = &mut self.last_reply {
-            if ends_with_reply {
-                reply.outcome.message = replacement.last().expect("validated non-empty").clone();
-            }
+        // A resume restores the reply only from a checkpoint ending in it, so a live session keeps
+        // it on the same terms.
+        if ends_with_reply {
+            let reply = self.last_reply.as_mut().expect("the history ends with it");
+            reply.outcome.message = replacement.last().expect("validated non-empty").clone();
             reply.measures_context = false;
+        } else {
+            self.last_reply = None;
         }
+        self.measured_samples.lock().expect("measured samples").clear();
         self.history = replacement;
         self.appending = false;
         self.publish_snapshot();
@@ -267,8 +272,9 @@ impl Session {
     }
 
     /// The latest reply that [`call`](Self::call) or [`commit`](Self::commit) appended, in this run
-    /// or, for a resumed agent, before it, even when other messages have followed it. An
-    /// assistant message added with [`push`](Self::push) is not a reply. When the reply's message
+    /// or, for a resumed agent, before it, even when other messages have followed it. A context
+    /// checkpoint whose replacement does not end in the reply clears it. An assistant message
+    /// added with [`push`](Self::push) is not a reply. When the reply's message
     /// is the history's last message, its stop reason tells a policy resuming an agent a finished
     /// answer from one cut short.
     pub fn last_reply(&self) -> Option<&LastReply> {
@@ -345,12 +351,10 @@ impl Session {
     /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses.
     pub async fn commit(&mut self, outcome: &Outcome) -> Result<()> {
         self.check_answered()?;
-        let measured = self
-            .measured_samples
-            .lock()
-            .expect("measured samples")
-            .iter()
-            .any(|(m, len)| Arc::ptr_eq(m, &outcome.message) && *len == self.history.len());
+        let measured =
+            self.measured_samples.lock().expect("measured samples").iter().any(|(m, len)| {
+                Weak::as_ptr(m) == Arc::as_ptr(&outcome.message) && *len == self.history.len()
+            });
         self.append_reply(outcome, measured).await
     }
 
@@ -392,7 +396,8 @@ impl Session {
         self.ended(call, None, &result);
         if let (Ok(outcome), Some(len)) = (&result, measured) {
             let mut samples = self.measured_samples.lock().expect("measured samples");
-            samples.push((outcome.message.clone(), len));
+            samples.retain(|(m, _)| m.strong_count() > 0);
+            samples.push((Arc::downgrade(&outcome.message), len));
         }
         result
     }
@@ -631,8 +636,11 @@ pub(crate) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Whether `request` holds every message of `history`, as the same messages and in order, with
-/// anything else around them.
+/// anything else around them. An empty history is never held: the request is then all additions.
 fn holds_history(request: &Request, history: &[Arc<Message>]) -> bool {
+    if history.is_empty() {
+        return false;
+    }
     let mut remaining = history.iter().peekable();
     for message in &request.messages {
         if remaining.peek().is_some_and(|h| Arc::ptr_eq(h, message)) {

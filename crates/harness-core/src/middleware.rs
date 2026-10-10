@@ -209,13 +209,15 @@ pub struct Outcome {
 #[derive(Clone)]
 pub struct LastReply {
     /// The reply, why the model stopped, and the usage of the call that produced it. A context
-    /// checkpoint may since have rewritten the message or removed it from the history.
+    /// checkpoint may since have rewritten the message.
     pub outcome: Outcome,
     /// Whether `outcome.usage` measures the current history: the request that produced the reply
     /// held every message of the history before it, as the same messages and in order, its usage
     /// is not zero, and no checkpoint or resume has happened since. Its input and output tokens
     /// are then the size of the history through the reply, plus whatever the request added, such
-    /// as an injected system prompt, retrieved context, or tool schemas.
+    /// as an injected system prompt, retrieved context, or tool schemas. Output tokens can also
+    /// count reasoning the provider does not return in the message, so the count can overstate
+    /// the history.
     pub measures_context: bool,
 }
 

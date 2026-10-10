@@ -73,11 +73,32 @@ impl Policy for Measure {
         let reply = session.last_reply().unwrap().outcome.message.clone();
         assert!(!Arc::ptr_eq(session.history().last().unwrap(), &reply));
 
-        // A checkpoint ends the measurement but keeps the reply.
+        // A sample whose history was checkpointed before its commit does not, even when the
+        // checkpoint kept the history's length.
+        let request = session.build_request().await?;
+        let outcome = session.sample(request).await?;
+        let mut replacement = session.history().to_vec();
+        replacement[0] = Arc::new(Message::user("summary"));
+        session.checkpoint_context(replacement).await?;
+        session.commit(&outcome).await?;
+        assert!(!measures(&session));
+
+        // A checkpoint ending in the reply ends the measurement but keeps the reply.
+        session.push(Message::user("tenth")).await?;
+        let request = session.build_request().await?;
+        session.call(request).await?;
+        assert!(measures(&session));
+        let reply = session.last_reply().unwrap().outcome.message.clone();
         let replacement = session.history()[session.history().len() - 2..].to_vec();
         session.checkpoint_context(replacement).await?;
         assert!(!measures(&session));
         assert!(Arc::ptr_eq(&session.last_reply().unwrap().outcome.message, &reply));
+
+        // A checkpoint not ending in it clears it, as a resume from that checkpoint would.
+        session.push(Message::user("eleventh")).await?;
+        let replacement = session.history()[session.history().len() - 2..].to_vec();
+        session.checkpoint_context(replacement).await?;
+        assert!(session.last_reply().is_none());
         Ok(reply)
     }
 }
@@ -92,6 +113,8 @@ async fn usage_measures_the_history_only_when_the_request_held_it() {
         Step::text("five").usage(usage(500)),
         Step::text("six").usage(Usage::default()),
         Step::text("seven").usage(usage(700)),
+        Step::text("eight").usage(usage(800)),
+        Step::text("nine").usage(usage(900)),
     ]);
     let harness = Harness::builder().build();
     let mut handle = harness
@@ -158,4 +181,30 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
         handle.join().await.unwrap();
         harness.shutdown().await;
     }
+}
+
+struct SampleFromNothing;
+#[async_trait]
+impl Policy for SampleFromNothing {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        assert!(session.history().is_empty());
+        let request = Request {
+            messages: vec![Arc::new(Message::user("not in the history"))],
+            ..session.build_request().await?
+        };
+        let outcome = session.sample(request).await?;
+        session.commit(&outcome).await?;
+        assert!(!measures(&session), "an empty history is not measured by a request around it");
+        Ok(outcome.message)
+    }
+}
+
+#[tokio::test]
+async fn a_request_does_not_measure_an_empty_history() {
+    let provider = ScriptedProvider::new([Step::text("answer").usage(usage(100))]);
+    let harness = Harness::builder().build();
+    let mut handle =
+        harness.spawn(Agent::new(provider, Arc::new(SampleFromNothing))).execute().await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
 }
