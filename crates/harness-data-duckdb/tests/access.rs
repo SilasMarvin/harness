@@ -344,3 +344,57 @@ async fn dropped_future_interrupts_running_sql() {
     assert!(operation.await.unwrap_err().is_cancelled());
     tokio::time::timeout(Duration::from_secs(5), access.shutdown()).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires preinstalled extensions in HARNESS_DUCKDB_EXTENSION_DIR"]
+async fn failed_statement_keeps_original_error_after_rollback() {
+    let root = tempfile::tempdir().unwrap();
+    let access = DataAccess::initialize(config(&root), &[INITIAL]).await.unwrap();
+    let result = access
+        .with_connection(|db| {
+            db.execute_batch("BEGIN; INSERT INTO history.main.facts VALUES (1, 'rollback')")?;
+            db.execute_batch("INSERT INTO history.main.nonexistent VALUES (1)")?;
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(Error::DuckDb(_))), "{result:?}");
+    let count = access
+        .with_connection(|db| {
+            Ok(db.query_row("SELECT count(*) FROM history.main.facts", [], |row| {
+                row.get::<_, i64>(0)
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    access.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires preinstalled extensions in HARNESS_DUCKDB_EXTENSION_DIR"]
+async fn scratch_settings_bound_spill_inside_configured_directory() {
+    for cap in [1_u64, 512] {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config(&root);
+        config.memory_limit_bytes = std::num::NonZeroU64::new(32 * 1024 * 1024).unwrap();
+        config.max_temp_directory_bytes = std::num::NonZeroU64::new(cap * 1024 * 1024).unwrap();
+        let scratch = config.scratch_directory.clone();
+        let access = DataAccess::initialize(config, &[]).await.unwrap();
+        access.with_connection(move |db| {
+            let settings: (i64, String, String, String) = db.query_row("SELECT current_setting('threads'), current_setting('memory_limit'), current_setting('temp_directory'), current_setting('max_temp_directory_size')", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
+            assert_eq!(settings.0, 2);
+            assert_eq!(settings.1, "32.0 MiB");
+            assert_eq!(settings.2, scratch.to_str().unwrap());
+            assert_eq!(settings.3, format!("{cap}.0 MiB"));
+            let result = db.query_row("SELECT sum(i) FROM (SELECT i FROM range(1000000) t(i) ORDER BY hash(i))", [], |row| row.get::<_, i64>(0));
+            if cap == 1 {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("max_temp_directory_size"), "{error}");
+            } else { assert_eq!(result?, 499999500000); }
+            let bytes: u64 = std::fs::read_dir(&scratch)?.map(|entry| entry.unwrap().metadata().unwrap().len()).sum();
+            assert!(bytes <= cap * 1024 * 1024, "spill exceeded bound: {bytes}");
+            Ok(())
+        }).await.unwrap();
+        access.shutdown().await;
+    }
+}

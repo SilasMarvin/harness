@@ -16,6 +16,8 @@ pub struct Config {
     pub(crate) extensions: PathBuf,
     pub threads: NonZeroUsize,
     pub memory_limit_bytes: NonZeroU64,
+    pub scratch_directory: PathBuf,
+    pub max_temp_directory_bytes: NonZeroU64,
 }
 
 impl Config {
@@ -33,12 +35,15 @@ impl Config {
                 "generation must be 1–128 ASCII letters, digits, '-' or '_'".into(),
             ));
         }
+        let root = existing_directory(root.as_ref())?;
         Ok(Self {
-            root: existing_directory(root.as_ref())?,
+            scratch_directory: root.join("scratch"),
+            root,
             generation,
             extensions: existing_directory(extensions.as_ref())?,
             threads: NonZeroUsize::new(2).unwrap(),
             memory_limit_bytes: NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+            max_temp_directory_bytes: NonZeroU64::new(512 * 1024 * 1024).unwrap(),
         })
     }
 
@@ -57,6 +62,9 @@ impl Config {
     pub(crate) fn validate(&self) -> Result<()> {
         existing_directory(&self.root)?;
         existing_directory(&self.extensions)?;
+        if !self.scratch_directory.is_absolute() {
+            return Err(Error::Configuration("absolute scratch directory required".into()));
+        }
         Ok(())
     }
 }

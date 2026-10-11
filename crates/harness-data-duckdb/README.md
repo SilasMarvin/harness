@@ -42,6 +42,7 @@ configured-existing-generation-root/
   catalog.sqlite                  # DuckLake metadata
   parquet/                        # DuckLake-managed files
   lance/                          # Lance namespace
+  scratch/                        # bounded disposable DuckDB spill
 ```
 
 `initialize` is the only new-generation path. It requires its owned paths to be
@@ -66,6 +67,12 @@ unapplied. It never applies migrations. Use `open` only for an explicit schema
 migration operation under the logical writer's coordination. This distinction
 controls startup schema changes; native connection closures in both modes retain
 their trusted SQL authority.
+
+Engine defaults are two threads, 256 MiB memory, and 512 MiB scratch spill under
+`<root>/scratch`. Configure `threads`, `memory_limit_bytes`, `scratch_directory`, and
+`max_temp_directory_bytes` before opening. Scratch requires an absolute writable
+path and contains disposable engine files, never authoritative records. DuckDB
+limits do not account for every allocation in loaded extensions.
 
 All factories require Tokio and perform initialization in `spawn_blocking`.
 Await the factory result: dropping a factory future does not cancel its native
@@ -115,7 +122,9 @@ Closures are trusted, synchronous, and unconfined: they have ordinary native
 DuckDB SQL and filesystem/network authority. The crate does not classify SQL or
 make native access safe for an untrusted remote endpoint. Do not retain a
 transaction across an async or network operation. An unfinished transaction is
-rolled back and reported as `UnfinishedTransaction`. The pinned Rust driver's
+rolled back. An operation error is preserved after successful cleanup; an otherwise
+successful closure reports `UnfinishedTransaction`. If cleanup also fails, both
+errors are retained in `Cleanup`. The pinned Rust driver's
 `is_autocommit()` is a constant, so cleanup probes transaction state with `BEGIN`
 and then executes `ROLLBACK` before releasing the operation connection.
 

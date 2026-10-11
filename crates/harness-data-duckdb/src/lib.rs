@@ -35,6 +35,8 @@ pub enum Error {
     Cancelled,
     #[error("operation left an unfinished transaction; it was rolled back")]
     UnfinishedTransaction,
+    #[error("operation failed: {operation}; transaction cleanup failed: {cleanup}")]
+    Cleanup { operation: Box<Error>, cleanup: duckdb::Error },
     #[error(transparent)]
     DuckDb(#[from] duckdb::Error),
     #[error(transparent)]
@@ -140,8 +142,15 @@ impl DataAccess {
                 // duckdb 1.10505.0 reports autocommit as a constant. BEGIN probes the
                 // real transaction state; either branch ends with an explicit rollback.
                 let clean = connection.execute_batch("BEGIN TRANSACTION").is_ok();
-                connection.execute_batch("ROLLBACK")?;
-                if clean { result } else { Err(Error::UnfinishedTransaction) }
+                match (result, connection.execute_batch("ROLLBACK")) {
+                    (Err(operation), Err(cleanup)) => {
+                        Err(Error::Cleanup { operation: Box::new(operation), cleanup })
+                    }
+                    (Err(operation), Ok(())) => Err(operation),
+                    (Ok(_), Err(cleanup)) => Err(cleanup.into()),
+                    (Ok(value), Ok(())) if clean => Ok(value),
+                    (Ok(_), Ok(())) => Err(Error::UnfinishedTransaction),
+                }
             };
             cancellation.interrupt.lock().take();
             drop(connection);

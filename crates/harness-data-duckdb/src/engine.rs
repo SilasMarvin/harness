@@ -51,6 +51,13 @@ pub(crate) fn open(
         .with("threads", config.threads.to_string())?
         .with("memory_limit", format!("{}B", config.memory_limit_bytes))?
         .with(
+            "temp_directory",
+            config
+                .scratch_directory
+                .to_str()
+                .ok_or_else(|| Error::Configuration("UTF-8 paths required".into()))?,
+        )?
+        .with(
             "extension_directory",
             config
                 .extensions
@@ -58,6 +65,11 @@ pub(crate) fn open(
                 .ok_or_else(|| Error::Configuration("UTF-8 paths required".into()))?,
         )?;
     let mut connection = Connection::open_in_memory_with_flags(settings)?;
+    // SET updates the pinned engine's spill manager, unlike the native open option.
+    connection.execute_batch(&format!(
+        "SET max_temp_directory_size = '{}B'",
+        config.max_temp_directory_bytes
+    ))?;
     let version: String = connection.query_row("SELECT version()", [], |row| row.get(0))?;
     if version != ENGINE_VERSION {
         return Err(Error::Compatibility(format!("expected {ENGINE_VERSION}, loaded {version}")));
@@ -96,6 +108,7 @@ pub(crate) fn open(
         fs::create_dir(&parquet)?;
         fs::create_dir(&lance)?;
     }
+    fs::create_dir_all(&config.scratch_directory)?;
     connection.execute_batch(&format!(
         "ATTACH {} AS history (DATA_PATH {}, CREATE_IF_NOT_EXISTS {}, AUTOMATIC_MIGRATION false, OVERRIDE_DATA_PATH false)",
         literal(&format!("ducklake:sqlite:{}", catalog.to_str().ok_or_else(|| Error::Configuration("UTF-8 paths required".into()))?)),
