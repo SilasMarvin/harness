@@ -1,0 +1,19 @@
+[package]
+name = "harness-data-duckdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Optional native DuckDB access with explicit local generations and drained shutdown."
+
+[dependencies]
+duckdb = "=1.10505.0"
+tokio = { workspace = true, features = ["rt", "sync"] }
+parking_lot.workspace = true
+thiserror.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

@@ -19,6 +19,7 @@ harness-middleware  = { path = "crates/harness-middleware", version = "0.1.0" }
 harness-policies    = { path = "crates/harness-policies", version = "0.1.0" }
 harness-journal-jsonl = { path = "crates/harness-journal-jsonl" }
 harness-journal-sqlite = { path = "crates/harness-journal-sqlite" }
+harness-data-duckdb = { path = "crates/harness-data-duckdb" }
 harness-tools       = { path = "crates/harness-tools" }
 
 tokio         = "1.52"
