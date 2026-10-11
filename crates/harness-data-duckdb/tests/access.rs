@@ -48,7 +48,9 @@ async fn unavailable_extensions_do_not_initialize_storage() {
     let extensions = tempfile::tempdir().unwrap();
     let config = Config::new(root.path(), "test", extensions.path()).unwrap();
     assert!(matches!(DataAccess::initialize(config, &[]).await, Err(Error::Compatibility(_))));
-    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    assert!(!root.path().join("catalog.sqlite").exists());
+    assert!(!root.path().join("harness-data-generation").exists());
+    assert_eq!(std::fs::read_dir(root.path().join("scratch")).unwrap().count(), 0);
 }
 
 #[tokio::test]
@@ -384,17 +386,50 @@ async fn scratch_settings_bound_spill_inside_configured_directory() {
             let settings: (i64, String, String, String) = db.query_row("SELECT current_setting('threads'), current_setting('memory_limit'), current_setting('temp_directory'), current_setting('max_temp_directory_size')", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
             assert_eq!(settings.0, 2);
             assert_eq!(settings.1, "32.0 MiB");
-            assert_eq!(settings.2, scratch.to_str().unwrap());
+            assert_eq!(std::path::Path::new(&settings.2).parent(), Some(scratch.as_path()));
             assert_eq!(settings.3, format!("{cap}.0 MiB"));
             let result = db.query_row("SELECT sum(i) FROM (SELECT i FROM range(1000000) t(i) ORDER BY hash(i))", [], |row| row.get::<_, i64>(0));
             if cap == 1 {
                 let error = result.unwrap_err();
                 assert!(error.to_string().contains("max_temp_directory_size"), "{error}");
             } else { assert_eq!(result?, 499999500000); }
-            let bytes: u64 = std::fs::read_dir(&scratch)?.map(|entry| entry.unwrap().metadata().unwrap().len()).sum();
+            let bytes: u64 = std::fs::read_dir(&settings.2)?.map(|entry| entry.unwrap().metadata().unwrap().len()).sum();
             assert!(bytes <= cap * 1024 * 1024, "spill exceeded bound: {bytes}");
             Ok(())
         }).await.unwrap();
         access.shutdown().await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires preinstalled extensions in HARNESS_DUCKDB_EXTENSION_DIR"]
+async fn independent_engines_isolate_scratch_and_teardown() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(&root);
+    let first = DataAccess::initialize(config.clone(), &[]).await.unwrap();
+    let second = DataAccess::open_current(config.clone(), &[]).await.unwrap();
+    let scratch = |db: &mut harness_data_duckdb::duckdb::Connection| {
+        Ok(std::path::PathBuf::from(db.query_row(
+            "SELECT current_setting('temp_directory')",
+            [],
+            |row| row.get::<_, String>(0),
+        )?))
+    };
+    let first_path = first.with_connection(scratch).await.unwrap();
+    let second_path = second.with_connection(scratch).await.unwrap();
+    assert_ne!(first_path, second_path);
+    assert_eq!(first_path.parent(), Some(config.scratch_directory.as_path()));
+    assert_eq!(second_path.parent(), Some(config.scratch_directory.as_path()));
+    let retained = first_path.join("duckdb_temp_probe.tmp");
+    std::fs::write(&retained, b"first engine").unwrap();
+    second.shutdown().await;
+    assert!(!second_path.exists());
+    assert_eq!(std::fs::read(&retained).unwrap(), b"first engine");
+    let value = first
+        .with_connection(|db| Ok(db.query_row("SELECT 42", [], |row| row.get::<_, i64>(0))?))
+        .await
+        .unwrap();
+    assert_eq!(value, 42);
+    first.shutdown().await;
+    assert!(!first_path.exists());
 }

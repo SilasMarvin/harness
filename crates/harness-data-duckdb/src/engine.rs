@@ -19,11 +19,17 @@ const INITIALIZING: &str = ".harness-data-initializing";
 const EXTENSIONS: [(&str, &str); 3] =
     [("sqlite_scanner", "f79b1db"), ("ducklake", "d8a1881e"), ("lance", "2f167ea")];
 
+pub(crate) struct Engine {
+    pub connection: Connection,
+    // DuckDB uses fixed spill filenames and cleans its entire temporary directory.
+    _scratch: tempfile::TempDir,
+}
+
 pub(crate) fn open(
     config: &Config,
     migrations: &[OwnedMigration],
     mode: OpenMode,
-) -> Result<Connection> {
+) -> Result<Engine> {
     let initialize = mode == OpenMode::Initialize;
     config.validate()?;
     let catalog = config.root.join("catalog.sqlite");
@@ -46,14 +52,17 @@ pub(crate) fn open(
         }
     }
 
+    fs::create_dir_all(&config.scratch_directory)?;
+    let scratch =
+        tempfile::Builder::new().prefix("engine-").tempdir_in(&config.scratch_directory)?;
     let settings = duckdb::Config::default()
         .enable_autoload_extension(false)?
         .with("threads", config.threads.to_string())?
         .with("memory_limit", format!("{}B", config.memory_limit_bytes))?
         .with(
             "temp_directory",
-            config
-                .scratch_directory
+            scratch
+                .path()
                 .to_str()
                 .ok_or_else(|| Error::Configuration("UTF-8 paths required".into()))?,
         )?
@@ -108,7 +117,6 @@ pub(crate) fn open(
         fs::create_dir(&parquet)?;
         fs::create_dir(&lance)?;
     }
-    fs::create_dir_all(&config.scratch_directory)?;
     connection.execute_batch(&format!(
         "ATTACH {} AS history (DATA_PATH {}, CREATE_IF_NOT_EXISTS {}, AUTOMATIC_MIGRATION false, OVERRIDE_DATA_PATH false)",
         literal(&format!("ducklake:sqlite:{}", catalog.to_str().ok_or_else(|| Error::Configuration("UTF-8 paths required".into()))?)),
@@ -124,5 +132,5 @@ pub(crate) fn open(
         fs::remove_file(&reservation)?;
         fs::File::open(&config.root)?.sync_all()?;
     }
-    Ok(connection)
+    Ok(Engine { connection, _scratch: scratch })
 }

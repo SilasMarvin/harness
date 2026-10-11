@@ -71,7 +71,10 @@ their trusted SQL authority.
 Engine defaults are two threads, 256 MiB memory, and 512 MiB scratch spill under
 `<root>/scratch`. Configure `threads`, `memory_limit_bytes`, `scratch_directory`, and
 `max_temp_directory_bytes` before opening. Scratch requires an absolute writable
-path and contains disposable engine files, never authoritative records. DuckDB
+path; each engine owns a separate temporary subdirectory until shutdown. This
+avoids collisions between independent engines and confines teardown to their own
+spill files. Startup failure may leave the empty scratch parent. Scratch contains
+disposable engine files, never authoritative records. DuckDB
 limits do not account for every allocation in loaded extensions.
 
 All factories require Tokio and perform initialization in `spawn_blocking`.

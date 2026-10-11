@@ -60,7 +60,7 @@ struct State {
 }
 
 struct Inner {
-    owner: Mutex<Option<Connection>>,
+    owner: Mutex<Option<engine::Engine>>,
     gate: Arc<Semaphore>,
     state: Mutex<State>,
     drained: Notify,
@@ -132,8 +132,14 @@ impl DataAccess {
         let mut guard = CancelOnDrop { cancellation: cancellation.clone(), armed: true };
         let result = tokio::task::spawn_blocking(move || {
             let admission = admission;
-            let mut connection =
-                admission.inner.owner.lock().as_ref().ok_or(Error::ShutDown)?.try_clone()?;
+            let mut connection = admission
+                .inner
+                .owner
+                .lock()
+                .as_ref()
+                .ok_or(Error::ShutDown)?
+                .connection
+                .try_clone()?;
             *cancellation.interrupt.lock() = Some(connection.interrupt_handle());
             let result = if cancellation.cancelled.load(Ordering::Acquire) {
                 Err(Error::Cancelled)
