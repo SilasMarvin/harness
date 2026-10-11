@@ -5,9 +5,11 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use async_trait::async_trait;
 use harness_codemode::CodeTool;
 use harness_codemode::Vm;
 use harness_core::Agent;
+use harness_core::Cx;
 use harness_core::Harness;
 use harness_core::Json;
 use harness_core::Text;
@@ -16,51 +18,61 @@ use harness_core::ToolResult;
 use harness_middleware::SchemaValidation;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
-use harness_tools::JsonTool;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 struct Number {
     value: i64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 struct Words {
     value: String,
 }
 
+struct Double;
+
+#[async_trait]
+impl Tool for Double {
+    type Input = Number;
+    type Output = Number;
+    fn name(&self) -> &str {
+        "double"
+    }
+    fn description(&self) -> &str {
+        "Double a number."
+    }
+    async fn call(&self, input: Number, _cx: Cx) -> harness_core::Result<Number> {
+        let value = input.value.checked_mul(2).ok_or_else(|| {
+            harness_core::Error::Tool("the double does not fit in 64 bits".into())
+        })?;
+        Ok(Number { value })
+    }
+}
+
+struct Shout;
+
+#[async_trait]
+impl Tool for Shout {
+    type Input = Words;
+    type Output = Words;
+    fn name(&self) -> &str {
+        "shout"
+    }
+    fn description(&self) -> &str {
+        "Uppercase some text."
+    }
+    async fn call(&self, input: Words, _cx: Cx) -> harness_core::Result<Words> {
+        Ok(Words { value: input.value.to_uppercase() })
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let double: Arc<dyn Tool> = Arc::new(
-        JsonTool::new(
-            "double",
-            "Double a number.",
-            json!({"type":"object","properties":{"value":{"type":"integer"}},"required":["value"]}),
-            |input: Number, _cx| async move {
-                let value = input.value.checked_mul(2).ok_or_else(|| {
-                    harness_core::Error::Tool("the double does not fit in 64 bits".into())
-                })?;
-                Ok(json!({"value": value}))
-            },
-        )
-        .output_schema(
-            json!({"type":"object","properties":{"value":{"type":"integer"}},"required":["value"]}),
-        ),
-    );
-    let shout: Arc<dyn Tool> = Arc::new(
-        JsonTool::new(
-            "shout",
-            "Uppercase some text.",
-            json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
-            |input: Words, _cx| async move { Ok(Words { value: input.value.to_uppercase() }) },
-        )
-        .output_schema(
-            json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
-        ),
-    );
-    let code = CodeTool::new(Arc::new(Vm::new()?), vec![double, shout])?;
+    let code = CodeTool::new(Arc::new(Vm::new()?), vec![Arc::new(Double), Arc::new(Shout)])?;
 
     let provider = ScriptedProvider::new([
         Step::tool_call(

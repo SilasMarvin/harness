@@ -37,8 +37,9 @@ use harness_core::Tool;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use harness_core::Usage;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::Value;
-use serde_json::json;
 use tokio::sync::broadcast;
 
 /// One scripted model response.
@@ -237,21 +238,21 @@ impl ScriptBuilder {
     }
 }
 
-/// Tool named `echo` whose schema requires a string `text`. Returns `echoed: {text}`.
+/// Tool named `echo` that takes a string `text` and returns `echoed: {text}`.
 pub struct EchoTool;
 
-impl EchoTool {
-    pub fn schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {"text": {"type": "string"}},
-            "required": ["text"]
-        })
-    }
+/// [`EchoTool`]'s input.
+#[derive(Deserialize, JsonSchema)]
+pub struct EchoInput {
+    /// The text to echo.
+    pub text: String,
 }
 
 #[async_trait]
 impl Tool for EchoTool {
+    type Input = EchoInput;
+    type Output = String;
+
     fn name(&self) -> &str {
         "echo"
     }
@@ -260,13 +261,8 @@ impl Tool for EchoTool {
         "Echo the given text back."
     }
 
-    fn schema(&self) -> Value {
-        Self::schema()
-    }
-
-    async fn call(&self, input: Value, _cx: Cx) -> harness_core::Result<Content> {
-        let text = input.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        Ok(vec![Box::new(Text { text: format!("echoed: {text}") })])
+    async fn call(&self, input: EchoInput, _cx: Cx) -> harness_core::Result<String> {
+        Ok(format!("echoed: {}", input.text))
     }
 }
 
@@ -466,7 +462,11 @@ mod tests {
         let content = ids
             .iter()
             .map(|id| {
-                Box::new(ToolUse { id: (*id).into(), name: "t".into(), input: json!({}) }) as _
+                Box::new(ToolUse {
+                    id: (*id).into(),
+                    name: "t".into(),
+                    input: serde_json::json!({}),
+                }) as _
             })
             .collect();
         Arc::new(Message { role: harness_core::Role::Assistant, content })

@@ -13,6 +13,7 @@ harness-core  = { workspace = true }
 tokio         = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util    = { workspace = true }
 async-trait   = { workspace = true }
+schemars      = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }
 thiserror     = { workspace = true }

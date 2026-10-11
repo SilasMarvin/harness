@@ -4,11 +4,10 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use harness_core::Block;
-use harness_core::Content;
 use harness_core::Cx;
-use harness_core::Text;
 use harness_core::Tool;
+use harness_core::schema_for;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -28,14 +27,19 @@ const DEFAULT_LIMIT: usize = 2000;
 /// budget; the page ends after the partial line.
 const LINE_TRUNCATED_SUFFIX: &str = "… [line truncated, output cap hit]";
 
-#[derive(Debug, Deserialize)]
+/// What `read_file` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Args {
-    file_path: PathBuf,
+pub struct ReadFileInput {
+    /// File path, absolute or relative to the configured working directory. Used literally; no ~
+    /// or environment-variable expansion.
+    pub file_path: PathBuf,
+    /// Line number to start reading from (0-indexed)
     #[serde(default)]
-    offset: usize,
+    pub offset: usize,
+    /// Maximum number of lines to read
     #[serde(default)]
-    limit: Option<usize>,
+    pub limit: Option<usize>,
 }
 
 /// The `read_file` tool. Reads any file the host process can read, unconfined, with its
@@ -89,6 +93,9 @@ impl ReadFileTool {
 
 #[async_trait]
 impl Tool for ReadFileTool {
+    type Input = ReadFileInput;
+    type Output = String;
+
     fn name(&self) -> &str {
         "read_file"
     }
@@ -98,35 +105,13 @@ impl Tool for ReadFileTool {
     }
 
     fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "file_path": {
-                    "type": "string",
-                    "description": "File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.",
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "default": 0,
-                    "description": "Line number to start reading from (0-indexed)",
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": self.options.max_lines,
-                    "default": self.options.max_lines,
-                    "description": "Maximum number of lines to read",
-                },
-            },
-            "required": ["file_path"],
-        })
+        let max = self.options.max_lines;
+        let limit = json!({"type": "integer", "minimum": 1, "maximum": max, "default": max});
+        crate::refine(schema_for::<ReadFileInput>(), "limit", limit)
     }
 
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content, harness_core::Error> {
-        let Args { file_path, offset, limit } = serde_json::from_value(input)
-            .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
+    async fn call(&self, input: ReadFileInput, cx: Cx) -> harness_core::Result<String> {
+        let ReadFileInput { file_path, offset, limit } = input;
         let limit = limit.unwrap_or(self.options.max_lines);
         if limit == 0 || limit > self.options.max_lines {
             return Err(crate::filesystem::invalid(format!(
@@ -153,7 +138,7 @@ async fn read_file(
     offset: usize,
     limit: usize,
     cancel: CancellationToken,
-) -> Result<Content, ToolError> {
+) -> Result<String, ToolError> {
     read_file_with_options(path.into(), offset, limit, cancel, ReadFileOptions::default()).await
 }
 
@@ -163,7 +148,7 @@ async fn read_file_with_options(
     limit: usize,
     cancel: CancellationToken,
     options: ReadFileOptions,
-) -> Result<Content, ToolError> {
+) -> Result<String, ToolError> {
     if !path.is_absolute() {
         return Err(recoverable(
             json!({"kind":"path_not_absolute", "path":path.display().to_string()}),
@@ -174,8 +159,7 @@ async fn read_file_with_options(
         crate::filesystem::check_cancel(&cancel)?;
         let contents = crate::filesystem::read_text(&path, options.files.max_file_bytes)?;
         crate::filesystem::check_cancel(&cancel)?;
-        let page = format_page(&contents, offset, limit, &path, options.max_output_bytes)?;
-        Ok(vec![Box::new(Text { text: page }) as Box<dyn Block>])
+        format_page(&contents, offset, limit, &path, options.max_output_bytes)
     })
     .await
     .map_err(|e| ToolError::Execution { message: format!("read worker: {e}") })?
@@ -304,14 +288,13 @@ fn split_lines(contents: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use harness_core::Content;
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
 
-    async fn call(args: Value) -> Result<Content, ToolError> {
-        let Args { file_path, offset, limit } = serde_json::from_value(args)
+    async fn call(args: Value) -> Result<String, ToolError> {
+        let ReadFileInput { file_path, offset, limit } = serde_json::from_value(args)
             .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
         let limit = limit.unwrap_or(DEFAULT_LIMIT);
         if limit == 0 || limit > DEFAULT_LIMIT {
@@ -322,16 +305,6 @@ mod tests {
         read_file(&file_path, offset, limit, CancellationToken::new()).await
     }
 
-    fn text_of(out: Content) -> String {
-        let mut s = String::new();
-        for b in out {
-            if let Some(t) = b.as_any().downcast_ref::<Text>() {
-                s.push_str(&t.text);
-            }
-        }
-        s
-    }
-
     #[tokio::test]
     async fn formats_small_file_with_line_numbers() {
         let dir = TempDir::new().expect("tempdir");
@@ -339,7 +312,7 @@ mod tests {
         tokio::fs::write(&path, "alpha\nbeta\n").await.expect("write");
 
         let out = call(json!({ "file_path": path })).await.expect("read");
-        let body = text_of(out);
+        let body = out;
         assert!(body.contains("     1→alpha\n"), "body: {body}");
         assert!(body.contains("     2→beta\n"), "body: {body}");
         assert!(body.trim_end().ends_with("(showing lines 1–2 of 2)"));
@@ -353,7 +326,7 @@ mod tests {
         tokio::fs::write(&path, body).await.expect("write");
 
         let out = call(json!({ "file_path": path, "offset": 5, "limit": 3 })).await.expect("read");
-        let rendered = text_of(out);
+        let rendered = out;
         assert!(rendered.contains("     6→line6"));
         assert!(rendered.contains("     8→line8"));
         assert!(!rendered.contains("line9"));
@@ -459,7 +432,7 @@ mod tests {
         let out = call(json!({ "file_path": path, "offset": 3 }))
             .await
             .expect("offset==line_count is valid");
-        let body = text_of(out);
+        let body = out;
         assert!(body.contains("(showing 0 lines from offset 3 of 3)"));
     }
 
@@ -472,7 +445,7 @@ mod tests {
         tokio::fs::write(&path, format!("{long_line}\n")).await.expect("write");
 
         let out = call(json!({ "file_path": path })).await.expect("read");
-        let body = text_of(out);
+        let body = out;
         assert!(
             body.contains(&long_line),
             "expected the full 5000-x line intact, got: {}…",
@@ -490,7 +463,7 @@ mod tests {
         tokio::fs::write(&path, format!("{giant_line}\n")).await.expect("write");
 
         let out = call(json!({ "file_path": path })).await.expect("read");
-        let body = text_of(out);
+        let body = out;
         // Body should contain the line prefix + a long run of `y`s
         // (the partial-line content) + the marker + the cap footer.
         // The long `y` run checks that the slicer emits the partial
@@ -551,7 +524,7 @@ mod tests {
         tokio::fs::write(&path, body).await.expect("write");
 
         let out = call(json!({ "file_path": path, "limit": DEFAULT_LIMIT })).await.expect("read");
-        let body = text_of(out);
+        let body = out;
         assert!(
             body.contains("output cap of"),
             "expected output-cap footer, got: {}",
@@ -582,7 +555,7 @@ mod tests {
         tokio::fs::write(&path, "alpha\r\nbeta\r\n").await.expect("write");
 
         let out = call(json!({ "file_path": path })).await.expect("read");
-        let body = text_of(out);
+        let body = out;
         assert!(body.contains("     1→alpha\n"));
         assert!(body.contains("     2→beta\n"));
         assert!(!body.contains('\r'), "no carriage returns in rendered body");

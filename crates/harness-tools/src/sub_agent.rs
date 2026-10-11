@@ -2,22 +2,21 @@
 
 use async_trait::async_trait;
 use harness_core::Agent;
-use harness_core::Block;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Text;
 use harness_core::Tool;
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
-use serde_json::json;
 
 use crate::error::ToolError;
 
 const DESCRIPTION: &str = r#"Delegate a task to a sub-agent and return the text of its final response. Pass a self-contained task description as `prompt`. The sub-agent's tools, model, and instructions were fixed when this tool was configured and may differ from yours."#;
 
-#[derive(Debug, Deserialize)]
-struct Args {
-    prompt: String,
+/// What `task` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskInput {
+    /// What the sub-agent should do.
+    pub prompt: String,
 }
 
 /// The `task` tool: each call spawns a copy of `agent` as a sub-agent of the caller, prompts it
@@ -35,21 +34,11 @@ impl TaskTool {
     }
 }
 
-pub(crate) fn task_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "prompt": {
-                "type": "string",
-                "description": "What the sub-agent should do.",
-            },
-        },
-        "required": ["prompt"],
-    })
-}
-
 #[async_trait]
 impl Tool for TaskTool {
+    type Input = TaskInput;
+    type Output = String;
+
     fn name(&self) -> &str {
         "task"
     }
@@ -58,13 +47,8 @@ impl Tool for TaskTool {
         DESCRIPTION
     }
 
-    fn schema(&self) -> Value {
-        task_schema()
-    }
-
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content, harness_core::Error> {
-        let Args { prompt } = serde_json::from_value(input)
-            .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
+    async fn call(&self, input: TaskInput, cx: Cx) -> harness_core::Result<String> {
+        let TaskInput { prompt } = input;
         if prompt.trim().is_empty() {
             return Err(
                 ToolError::InvalidArguments { message: "prompt must be non-empty".into() }.into()
@@ -78,18 +62,18 @@ impl Tool for TaskTool {
             .map_err(|e| sub_agent_error("could not be spawned", e))?;
         let message = handle.join().await.map_err(|e| sub_agent_error("failed", e))?;
 
-        let mut out: Content = Vec::new();
-        for block in &message.content {
-            if let Some(t) = block.as_any().downcast_ref::<Text>() {
-                out.push(Box::new(t.clone()) as Box<dyn Block>);
-            }
-        }
-        if out.is_empty() {
+        let texts: Vec<&str> = message
+            .content
+            .iter()
+            .filter_map(|block| block.as_any().downcast_ref::<Text>())
+            .map(|text| text.text.as_str())
+            .collect();
+        if texts.is_empty() {
             return Err(
                 ToolError::Execution { message: "sub-agent returned no content".into() }.into()
             );
         }
-        Ok(out)
+        Ok(texts.join("\n"))
     }
 }
 
@@ -110,6 +94,7 @@ mod tests {
     use async_trait::async_trait;
     use harness_core::AgentHandle;
     use harness_core::Cx;
+    use harness_core::DynTool;
     use harness_core::Harness;
     use harness_core::Middleware;
     use harness_core::ModelCall;
@@ -130,14 +115,14 @@ mod tests {
     fn task_tool_is_named_task() {
         let provider = ScriptedProvider::new([]);
         let agent = Agent::new(provider, Arc::new(Chat));
-        assert_eq!(TaskTool::new(agent).name(), "task");
+        assert_eq!(DynTool::name(&TaskTool::new(agent)), "task");
     }
 
     #[test]
     fn task_schema_requires_prompt() {
         let provider = ScriptedProvider::new([]);
         let agent = Agent::new(provider, Arc::new(Chat));
-        let schema = TaskTool::new(agent).schema();
+        let schema = DynTool::schema(&TaskTool::new(agent));
         let required: Vec<&str> = schema["required"]
             .as_array()
             .expect("required array")
@@ -311,7 +296,8 @@ mod tests {
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let out = tool.call(json!({ "prompt": "do the thing" }), cx).await.expect("task call");
+        let out =
+            DynTool::call(&tool, json!({ "prompt": "do the thing" }), cx).await.expect("task call");
         assert_eq!(text_of(&out), "sub-agent reply");
         harness.shutdown().await;
     }
@@ -324,8 +310,9 @@ mod tests {
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let err =
-            tool.call(json!({ "prompt": "x" }), cx).await.expect_err("provider error must surface");
+        let err = DynTool::call(&tool, json!({ "prompt": "x" }), cx)
+            .await
+            .expect_err("provider error must surface");
         let msg = err.to_string();
         assert!(msg.contains("sub-agent failed"), "the failure must name the sub-agent: {msg}");
         assert!(msg.contains("upstream 503"), "expected provider error message, got: {msg}");
@@ -340,7 +327,8 @@ mod tests {
         let budget = Arc::new(harness_middleware::Budget::new().max_depth(0));
         let harness = Harness::builder().layer_spawn(budget).build();
         let cx = Cx::for_test(&harness);
-        let err = tool.call(json!({ "prompt": "x" }), cx).await.expect_err("spawn must fail");
+        let err =
+            DynTool::call(&tool, json!({ "prompt": "x" }), cx).await.expect_err("spawn must fail");
         let msg = err.to_string();
         assert!(msg.contains("sub-agent could not be spawned"), "got: {msg}");
         assert!(msg.contains("depth"), "the cause must be kept: {msg}");
@@ -355,7 +343,8 @@ mod tests {
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let err = tool.call(json!({}), cx).await.expect_err("missing prompt must be rejected");
+        let err =
+            DynTool::call(&tool, json!({}), cx).await.expect_err("missing prompt must be rejected");
         let msg = err.to_string();
         assert!(
             msg.contains("missing field") || msg.contains("prompt"),
@@ -372,8 +361,7 @@ mod tests {
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let err = tool
-            .call(json!({ "prompt": "   " }), cx)
+        let err = DynTool::call(&tool, json!({ "prompt": "   " }), cx)
             .await
             .expect_err("whitespace-only prompt must be rejected");
         assert!(err.to_string().contains("non-empty"));

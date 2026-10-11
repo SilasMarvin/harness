@@ -1,6 +1,7 @@
 //! Batch matching adapted from Pi's edit-diff.ts; see THIRD_PARTY_NOTICES.
 use std::ops::Range;
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use unicode_normalization::UnicodeNormalization;
@@ -8,11 +9,16 @@ use unicode_normalization::UnicodeNormalization;
 use crate::ToolError;
 use crate::error::recoverable;
 
-#[derive(Deserialize)]
+/// One replacement in an `edit` call.
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Edit {
-    old_text: String,
-    new_text: String,
+pub struct Edit {
+    /// Text to replace, copied exactly from the original file. Must identify one unique region
+    /// without overlapping another edit.
+    #[schemars(length(min = 1))]
+    pub old_text: String,
+    /// Replacement text; use an empty string to delete the matched text.
+    pub new_text: String,
 }
 
 struct Replacement<'a> {

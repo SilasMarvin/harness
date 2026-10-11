@@ -16,6 +16,7 @@ use harness_codemode::Vm;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Message;
@@ -24,7 +25,6 @@ use harness_core::Next;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
-use harness_core::Tool;
 use harness_core::ToolCall;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
@@ -107,7 +107,7 @@ struct ValueTool {
     barrier: Option<Arc<Barrier>>,
 }
 #[async_trait]
-impl Tool for ValueTool {
+impl DynTool for ValueTool {
     fn name(&self) -> &str {
         self.name
     }
@@ -141,7 +141,7 @@ impl Tool for ValueTool {
 /// A tool a script may call, which middleware renames before it runs.
 struct Renamed(&'static str);
 #[async_trait]
-impl Tool for Renamed {
+impl DynTool for Renamed {
     fn name(&self) -> &str {
         self.0
     }
@@ -180,10 +180,10 @@ fn native(
     integer: bool,
     trace: &Arc<Trace>,
     barrier: Option<Arc<Barrier>>,
-) -> Arc<dyn Tool> {
+) -> Arc<dyn DynTool> {
     Arc::new(ValueTool { name, instance, integer, trace: trace.clone(), barrier })
 }
-fn wrapper(vm: &Arc<Vm>, name: &str, tools: &[Arc<dyn Tool>]) -> Result<Arc<dyn Tool>> {
+fn wrapper(vm: &Arc<Vm>, name: &str, tools: &[Arc<dyn DynTool>]) -> Result<Arc<dyn DynTool>> {
     Ok(Arc::new(CodeTool::new(vm.clone(), tools.to_vec())?.with_name(name)?))
 }
 fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> Harness {
@@ -203,7 +203,11 @@ fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> H
         .layer_tool(Arc::new(ValidateOutput::new(Arc::new(Check))))
         .build()
 }
-fn agent(provider: &Arc<ScriptedProvider>, trace: &Arc<Trace>, tools: Vec<Arc<dyn Tool>>) -> Agent {
+fn agent(
+    provider: &Arc<ScriptedProvider>,
+    trace: &Arc<Trace>,
+    tools: Vec<Arc<dyn DynTool>>,
+) -> Agent {
     let mut agent = Agent::new(provider.clone(), Arc::new(Batch))
         .layer_tool(Arc::new(Audit(trace.clone(), "agent")));
     for tool in tools {
@@ -224,7 +228,7 @@ fn values(message: &Message) -> Result<Vec<(String, bool, Value)>> {
 async fn execute(
     trace: &Arc<Trace>,
     provider: &Arc<ScriptedProvider>,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<dyn DynTool>>,
     rewrite: bool,
 ) -> Result<(Arc<Message>, Arc<MemoryJournal>)> {
     let journal = MemoryJournal::new();
@@ -263,7 +267,7 @@ async fn one_collection_drives_description_execution_and_native_ownership() -> R
     let first = native("code", "private", true, &trace, None);
     let second = native("lookup", "other", false, &trace, None);
     let weak = Arc::downgrade(&first);
-    let tools: Vec<Arc<dyn Tool>> = vec![first, second];
+    let tools: Vec<Arc<dyn DynTool>> = vec![first, second];
     let code = Arc::new(CodeTool::new(vm, tools)?);
     ensure!(weak.upgrade().is_some(), "wrapper did not retain its native tool");
     let provider = ScriptedProvider::new([Step::tool_call(
@@ -405,7 +409,7 @@ async fn middleware_renames_resolve_in_the_code_tools_own_tools() -> Result<()> 
     let trace = Arc::new(Trace::default());
     let private = vec![
         native("lookup", "private", true, &trace, None),
-        Arc::new(Renamed("redirect")) as Arc<dyn Tool>,
+        Arc::new(Renamed("redirect")) as Arc<dyn DynTool>,
         Arc::new(Renamed("escape")),
     ];
     let code = wrapper(&vm, "scoped_code", &private)?;
@@ -514,7 +518,7 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
 #[test]
 fn construction_rejects_duplicate_capabilities_and_invalid_wrapper_names() -> Result<()> {
     let vm = vm()?;
-    let tool: Arc<dyn Tool> = Arc::new(EchoTool);
+    let tool: Arc<dyn DynTool> = Arc::new(EchoTool);
     ensure!(
         CodeTool::new(vm.clone(), vec![tool.clone(), tool]).is_err(),
         "duplicate capabilities accepted"

@@ -54,7 +54,7 @@ impl SpawnTool {
 }
 
 #[async_trait]
-impl Tool for SpawnTool {
+impl DynTool for SpawnTool {
     fn name(&self) -> &str {
         "spawn"
     }
@@ -180,7 +180,7 @@ impl Policy for SlowStop {
 struct SpawnSlowStop(Arc<Notify>);
 
 #[async_trait]
-impl Tool for SpawnSlowStop {
+impl DynTool for SpawnSlowStop {
     fn name(&self) -> &str {
         "spawn"
     }
@@ -274,7 +274,7 @@ struct SpawnNoticing {
 }
 
 #[async_trait]
-impl Tool for SpawnNoticing {
+impl DynTool for SpawnNoticing {
     fn name(&self) -> &str {
         "spawn"
     }
@@ -323,7 +323,7 @@ async fn an_agent_finishes_only_after_its_sub_agents() {
 struct KeepCx(Arc<Mutex<Option<Cx>>>);
 
 #[async_trait]
-impl Tool for KeepCx {
+impl DynTool for KeepCx {
     fn name(&self) -> &str {
         "keep"
     }
@@ -410,7 +410,7 @@ async fn sub_agents_of_model_and_context_middleware_end_with_their_call() {
 struct SpawnForAgent(Arc<Mutex<Option<AgentId>>>);
 
 #[async_trait]
-impl Tool for SpawnForAgent {
+impl DynTool for SpawnForAgent {
     fn name(&self) -> &str {
         "helper"
     }
@@ -490,7 +490,7 @@ async fn a_spawn_into_a_call_that_ended_before_shutdown_reads_cancelled() {
 struct SpawnNested(Arc<Mutex<Vec<AgentId>>>);
 
 #[async_trait]
-impl Tool for SpawnNested {
+impl DynTool for SpawnNested {
     fn name(&self) -> &str {
         "nested"
     }
@@ -540,7 +540,7 @@ async fn a_call_waits_for_sub_agents_at_every_depth() {
 struct SpawnInBackground(Arc<Mutex<Vec<AgentId>>>);
 
 #[async_trait]
-impl Tool for SpawnInBackground {
+impl DynTool for SpawnInBackground {
     fn name(&self) -> &str {
         "flood"
     }

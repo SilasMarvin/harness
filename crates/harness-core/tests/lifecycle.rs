@@ -199,7 +199,7 @@ struct SpawnTool {
 }
 
 #[async_trait]
-impl harness_core::Tool for SpawnTool {
+impl harness_core::DynTool for SpawnTool {
     fn name(&self) -> &str {
         "spawn"
     }
@@ -303,7 +303,7 @@ async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
 struct StopsOnCancel;
 
 #[async_trait]
-impl harness_core::Tool for StopsOnCancel {
+impl harness_core::DynTool for StopsOnCancel {
     fn name(&self) -> &str {
         "wait"
     }

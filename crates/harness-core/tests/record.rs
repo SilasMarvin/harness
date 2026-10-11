@@ -18,6 +18,7 @@ use harness_core::AgentId;
 use harness_core::AgentSpawned;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
@@ -32,7 +33,6 @@ use harness_core::Record;
 use harness_core::Result;
 use harness_core::Session;
 use harness_core::Text;
-use harness_core::Tool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -64,7 +64,7 @@ impl Event for Checkpoint {
 struct CheckpointTool;
 
 #[async_trait]
-impl Tool for CheckpointTool {
+impl DynTool for CheckpointTool {
     fn name(&self) -> &str {
         "checkpoint"
     }
@@ -300,7 +300,7 @@ impl Journal for StoresThenStalls {
 struct ArmThenRecord(Arc<StoresThenStalls>);
 
 #[async_trait]
-impl Tool for ArmThenRecord {
+impl DynTool for ArmThenRecord {
     fn name(&self) -> &str {
         "checkpoint"
     }

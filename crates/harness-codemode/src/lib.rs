@@ -23,7 +23,7 @@ use declarations::declarations;
 pub use error::Error;
 use harness_core::Content;
 use harness_core::Cx;
-use harness_core::Tool;
+use harness_core::DynTool;
 use harness_core::ToolSet;
 pub use limits::Limits;
 use serde_json::Value;
@@ -52,7 +52,7 @@ pub struct CodeTool {
 impl CodeTool {
     /// A code tool over `tools`. Fails if two tools share a name or a name is empty or longer
     /// than 128 bytes.
-    pub fn new(vm: Arc<Vm>, tools: Vec<Arc<dyn Tool>>) -> Result<Self, Error> {
+    pub fn new(vm: Arc<Vm>, tools: Vec<Arc<dyn DynTool>>) -> Result<Self, Error> {
         let names = tools.iter().map(|tool| tool.name().to_string()).collect::<Vec<_>>();
         let mut seen = HashSet::new();
         for name in &names {
@@ -91,7 +91,7 @@ fn check_name(name: &str) -> Result<(), Error> {
 }
 
 #[async_trait]
-impl Tool for CodeTool {
+impl DynTool for CodeTool {
     fn name(&self) -> &str {
         &self.name
     }

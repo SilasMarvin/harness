@@ -14,6 +14,7 @@ use harness_core::AgentId;
 use harness_core::AgentSpawned;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
@@ -27,7 +28,6 @@ use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::RuntimeConfig;
-use harness_core::Tool;
 use harness_core::ToolCall;
 use harness_core::ToolCallCompleted;
 use harness_core::ToolInvoke;
@@ -51,7 +51,7 @@ struct GatedCalls {
 }
 
 #[async_trait]
-impl Tool for GatedCalls {
+impl DynTool for GatedCalls {
     fn name(&self) -> &str {
         "controlled"
     }
@@ -364,7 +364,7 @@ impl Journal for FailingToolAppend {
 struct Pending;
 
 #[async_trait]
-impl Tool for Pending {
+impl DynTool for Pending {
     fn name(&self) -> &str {
         "pending"
     }
@@ -566,7 +566,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
 struct StoppedByShutdown;
 
 #[async_trait]
-impl Tool for StoppedByShutdown {
+impl DynTool for StoppedByShutdown {
     fn name(&self) -> &str {
         "stopped"
     }
@@ -630,7 +630,7 @@ struct Gated {
 }
 
 #[async_trait]
-impl Tool for Gated {
+impl DynTool for Gated {
     fn name(&self) -> &str {
         "gated"
     }

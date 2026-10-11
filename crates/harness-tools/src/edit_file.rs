@@ -2,13 +2,10 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Tool;
-use harness_core::text_content;
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
-use serde_json::json;
 
 use crate::FileOptions;
 use crate::ToolError;
@@ -19,11 +16,18 @@ use crate::text_edits::apply_edits;
 // Descriptions and batch matching are adapted from Pi; see THIRD_PARTY_NOTICES.
 const DESCRIPTION: &str = "Apply targeted replacements to one UTF-8 file. Match every oldText against a unique, non-overlapping region of the original file; all edits are validated before one atomic replacement. Combine changes to the same block; keep distant changes separate. Original and resulting files must fit the configured size limit (10 MiB by default).";
 
-#[derive(Deserialize)]
+/// What `edit` takes.
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Args {
-    path: PathBuf,
-    edits: Vec<Edit>,
+pub struct EditFileInput {
+    /// File path, absolute or relative to the configured working directory. Used literally; no ~
+    /// or environment-variable expansion.
+    pub path: PathBuf,
+    /// One or more targeted replacements. Each edit is matched against the original file, not
+    /// incrementally. Do not include overlapping or nested edits. If two changes touch the same
+    /// block or nearby lines, merge them into one edit instead.
+    #[schemars(length(min = 1))]
+    pub edits: Vec<Edit>,
 }
 
 /// An unconfined batch editor. All edits are validated before atomic replacement.
@@ -49,6 +53,9 @@ impl EditFileTool {
 
 #[async_trait]
 impl Tool for EditFileTool {
+    type Input = EditFileInput;
+    type Output = String;
+
     fn name(&self) -> &str {
         "edit"
     }
@@ -57,44 +64,8 @@ impl Tool for EditFileTool {
         DESCRIPTION
     }
 
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.",
-                },
-                "edits": {
-                    "type": "array",
-                    "minItems": 1,
-                    "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": {
-                            "oldText": {
-                                "type": "string",
-                                "minLength": 1,
-                                "description": "Text to replace, copied exactly from the original file. Must identify one unique region without overlapping another edit.",
-                            },
-                            "newText": {
-                                "type": "string",
-                                "description": "Replacement text; use an empty string to delete the matched text.",
-                            },
-                        },
-                        "required": ["oldText", "newText"],
-                    },
-                },
-            },
-            "required": ["path", "edits"],
-        })
-    }
-
-    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<Content> {
-        let Args { path, edits } =
-            serde_json::from_value(input).map_err(|e| filesystem::invalid(e.to_string()))?;
+    async fn call(&self, input: EditFileInput, cx: Cx) -> harness_core::Result<String> {
+        let EditFileInput { path, edits } = input;
         if edits.is_empty() {
             return Err(filesystem::invalid("edits must contain at least one replacement").into());
         }
@@ -106,11 +77,7 @@ impl Tool for EditFileTool {
             let updated = apply_edits(&contents, &edits, max_bytes)?;
             filesystem::check_cancel(&cancel)?;
             filesystem::atomic_write(&path, updated.as_bytes(), &cancel)?;
-            Ok(text_content(format!(
-                "Successfully replaced {} block(s) in {}.",
-                edits.len(),
-                path.display(),
-            )))
+            Ok(format!("Successfully replaced {} block(s) in {}.", edits.len(), path.display()))
         })
         .await
         .map_err(Into::into)

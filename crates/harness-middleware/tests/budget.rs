@@ -7,12 +7,12 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Limit;
 use harness_core::Role;
 use harness_core::Text;
-use harness_core::Tool;
 use harness_core::ToolResult;
 use harness_core::Usage;
 use harness_core::text_of;
@@ -205,7 +205,7 @@ async fn max_depth_zero_rejects_a_root_agent() {
 struct SpawnChild;
 
 #[async_trait]
-impl Tool for SpawnChild {
+impl DynTool for SpawnChild {
     fn name(&self) -> &str {
         "spawn_child"
     }

@@ -1,21 +1,20 @@
 use async_trait::async_trait;
-use harness_core::Block;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Message;
 use harness_core::Role;
-use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolUse;
 use harness_tools::ToolError;
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
-use serde_json::json;
 
 pub struct FinishReviewTool;
 
 #[async_trait]
 impl Tool for FinishReviewTool {
+    type Input = FinishArgs;
+    type Output = String;
+
     fn name(&self) -> &str {
         "finish_review"
     }
@@ -24,34 +23,21 @@ impl Tool for FinishReviewTool {
         "End your turn and return your final review summary."
     }
 
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "summary": {
-                    "type": "string",
-                    "description": "Your final review summary.",
-                },
-            },
-            "required": ["summary"],
-        })
-    }
-
-    async fn call(&self, input: Value, _cx: Cx) -> Result<Content, harness_core::Error> {
-        let FinishArgs { summary } = serde_json::from_value(input)
-            .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
+    async fn call(&self, input: FinishArgs, _cx: Cx) -> harness_core::Result<String> {
+        let FinishArgs { summary } = input;
         if summary.trim().is_empty() {
             return Err(ToolError::InvalidArguments {
                 message: "summary must be non-empty".into(),
             }
             .into());
         }
-        Ok(vec![Box::new(Text { text: format!("review complete: {summary}") }) as Box<dyn Block>])
+        Ok(format!("review complete: {summary}"))
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct FinishArgs {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FinishArgs {
+    /// Your final review summary.
     summary: String,
 }
 

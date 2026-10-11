@@ -11,6 +11,7 @@ use harness_core::Json;
 use harness_core::Middleware;
 use harness_core::Next;
 use harness_core::Result;
+use harness_core::Text;
 use harness_core::ToolCall;
 use harness_core::ToolInvoke;
 use jsonschema::Validator;
@@ -22,9 +23,10 @@ use serde_json::Value;
 /// the JSON Pointer of the offending value (`/` for the whole input). A tool whose schema does not
 /// compile fails every call. Calls naming no known tool pass through untouched.
 ///
-/// For a tool that declares an [`output_schema`](harness_core::Tool::output_schema), a successful
-/// call must return one [`Json`] block whose value matches it; anything else fails with
-/// [`Error::Tool`], listing the violations the same way.
+/// For a tool that declares an [`output_schema`](harness_core::DynTool::output_schema), a
+/// successful call must return one [`Json`] block whose value matches it, or one [`Text`] block
+/// whose text, as a JSON string, does; anything else fails with [`Error::Tool`], listing the
+/// violations the same way.
 ///
 /// Validators are compiled on first use and cached by tool name. The cached entry is recompiled
 /// if a tool of the same name reports a different schema, so one instance can be shared by agents
@@ -98,17 +100,22 @@ impl Middleware<ToolCall> for SchemaValidation {
             return Ok(content);
         };
         let value = match content.as_slice() {
-            [block] => block.as_any().downcast_ref::<Json>().map(|json| &json.value),
+            [block] => {
+                let any = block.as_any();
+                any.downcast_ref::<Json>()
+                    .map(|json| json.value.clone())
+                    .or_else(|| any.downcast_ref::<Text>().map(|t| Value::String(t.text.clone())))
+            }
             _ => None,
         };
         // The tool has already run, so these are its faults, not the caller's to retry.
         let Some(value) = value else {
             return Err(Error::Tool(format!(
-                "tool `{name}` ran, but its result is not the one JSON block its output schema \
-                 declares; this is a bug in the tool"
+                "tool `{name}` ran, but its result is not the one text or JSON block its output \
+                 schema declares; this is a bug in the tool"
             )));
         };
-        if let Some(errors) = violations(&output, value) {
+        if let Some(errors) = violations(&output, &value) {
             return Err(Error::Tool(format!(
                 "tool `{name}` ran, but its result does not match its output schema; this is a \
                  bug in the tool:\n{errors}"

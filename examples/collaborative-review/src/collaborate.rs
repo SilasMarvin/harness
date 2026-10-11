@@ -3,22 +3,18 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Agent;
-use harness_core::Block;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::Policy;
 use harness_core::Provider;
-use harness_core::Text;
 use harness_core::Tool;
 use harness_policies::Collaborative;
 use harness_tools::BashTool;
 use harness_tools::ReadFileTool;
 use harness_tools::ToolError;
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
-use serde_json::json;
 
 use crate::broadcast::BroadcastTool;
 use crate::finish_review::FinishReviewTool;
@@ -48,13 +44,17 @@ impl ReviewTool {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ReviewArgs {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReviewArgs {
+    /// What the agents should work on.
     task: String,
 }
 
 #[async_trait]
 impl Tool for ReviewTool {
+    type Input = ReviewArgs;
+    type Output = String;
+
     fn name(&self) -> &str {
         "review"
     }
@@ -63,22 +63,8 @@ impl Tool for ReviewTool {
         "Launch two collaborating sub-agents and return their joined summaries."
     }
 
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "task": {
-                    "type": "string",
-                    "description": "What the agents should work on.",
-                },
-            },
-            "required": ["task"],
-        })
-    }
-
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content, harness_core::Error> {
-        let ReviewArgs { task } = serde_json::from_value(input)
-            .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
+    async fn call(&self, input: ReviewArgs, cx: Cx) -> harness_core::Result<String> {
+        let ReviewArgs { task } = input;
         if task.trim().is_empty() {
             return Err(
                 ToolError::InvalidArguments { message: "task must be non-empty".into() }.into()
@@ -140,7 +126,7 @@ impl Tool for ReviewTool {
                 return Err(ToolError::Execution { message: diag }.into());
             }
         };
-        Ok(vec![Box::new(Text { text: body }) as Box<dyn Block>])
+        Ok(body)
     }
 }
 
@@ -273,7 +259,9 @@ mod tests {
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
         let out =
-            tool.call(json!({ "task": "design the review API" }), cx).await.expect("review call");
+            harness_core::DynTool::call(&tool, json!({ "task": "design the review API" }), cx)
+                .await
+                .expect("review call");
         let text = text_of(&out);
         assert!(text.contains("summary 1"), "got: {text}");
         assert!(text.contains("summary 2"), "got: {text}");
@@ -288,8 +276,9 @@ mod tests {
         let tool = ReviewTool::new(provider, ModelParams::default(), DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let err =
-            tool.call(json!({ "task": "  " }), cx).await.expect_err("empty task must be rejected");
+        let err = harness_core::DynTool::call(&tool, json!({ "task": "  " }), cx)
+            .await
+            .expect_err("empty task must be rejected");
         assert!(err.to_string().contains("non-empty"));
         harness.shutdown().await;
     }

@@ -26,6 +26,7 @@ use harness_core::AgentSpawned;
 use harness_core::CancelCause;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
@@ -42,7 +43,6 @@ use harness_core::Session;
 use harness_core::Signal;
 use harness_core::StopReason;
 use harness_core::Text;
-use harness_core::Tool;
 use harness_core::ToolResult;
 use harness_core::text_of;
 use harness_testing::MemoryJournal;
@@ -336,7 +336,7 @@ struct PlanTool {
 }
 
 #[async_trait]
-impl Tool for PlanTool {
+impl DynTool for PlanTool {
     fn name(&self) -> &str {
         self.kind.name()
     }

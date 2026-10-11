@@ -12,7 +12,8 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
 | `Cx` | The agent's context, handed to its tools and to model and tool middleware: its id, lineage, cancel token, messaging, custom durable events, and spawning of sub-agents. |
 | `Provider` | A model API (Anthropic, OpenAI, or a scripted test provider). |
-| `Tool` | Something the model can call. |
+| `Tool` | Something the model can call, over Rust types: its input and output schemas are derived from them. |
+| `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time, such as code mode or a remote tool. |
 | Middleware | A layer around one of three operations: spawning an agent, calling the model, or calling a tool. |
 | `Journal` | Durable storage of each agent's durable events: its spawn, every message in its history, custom events, and its finish. Agents are resumed from it. |
 | `Observer` | Receives every event (for logging, UIs, metrics). Can never slow an agent down. |
@@ -70,7 +71,7 @@ flowchart LR
         direction TB
         providers["harness-anthropic, harness-openai<br/>Providers"]
         policies["harness-policies<br/>Chat, Service, Collaborative"]
-        tools["harness-tools<br/>read_file, write_file, edit, bash, task, JsonTool"]
+        tools["harness-tools<br/>read_file, write_file, edit, bash, task"]
         codemode["harness-codemode<br/>CodeTool: model-written JavaScript over tools"]
         mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
         jsonl["harness-journal-jsonl<br/>Journal"]

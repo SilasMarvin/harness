@@ -1,7 +1,7 @@
 //! Public file and shell tool contracts.
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Harness;
-use harness_core::Tool;
 use harness_core::text_of;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
@@ -14,7 +14,7 @@ use serde_json::Value;
 use serde_json::json;
 
 fn structured(content: &harness_core::Content) -> Value {
-    serde_json::from_str(&text_of(content)).unwrap()
+    content[0].as_any().downcast_ref::<harness_core::Json>().unwrap().value.clone()
 }
 
 #[tokio::test]
@@ -93,7 +93,7 @@ async fn public_schemas_and_parsers_reject_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
     let harness = Harness::builder().build();
     let cx = Cx::for_test(&harness);
-    let tools: Vec<(Box<dyn Tool>, Value)> = vec![
+    let tools: Vec<(Box<dyn DynTool>, Value)> = vec![
         (
             Box::new(ReadFileTool::new(dir.path()).unwrap()),
             json!({"file_path":"x", "unknown":true}),

@@ -42,7 +42,7 @@ pub fn event_kind(ev: &dyn Event) -> &'static str {
 pub struct PanicTool;
 
 #[async_trait::async_trait]
-impl harness_core::Tool for PanicTool {
+impl harness_core::DynTool for PanicTool {
     fn name(&self) -> &str {
         "boom"
     }
@@ -66,7 +66,7 @@ pub struct SlowTool {
 }
 
 #[async_trait::async_trait]
-impl harness_core::Tool for SlowTool {
+impl harness_core::DynTool for SlowTool {
     fn name(&self) -> &str {
         "slow"
     }

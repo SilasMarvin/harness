@@ -19,6 +19,7 @@ use harness_codemode::Vm;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Image;
@@ -27,7 +28,6 @@ use harness_core::Middleware;
 use harness_core::Next;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
-use harness_core::Tool;
 use harness_core::ToolCall;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
@@ -71,7 +71,7 @@ struct FixtureTool {
     trace: Arc<Trace>,
 }
 #[async_trait]
-impl Tool for FixtureTool {
+impl DynTool for FixtureTool {
     fn name(&self) -> &str {
         self.name
     }
@@ -285,7 +285,7 @@ async fn offline_runtime_fixtures() -> Result<()> {
     }
     let dir = tempfile::tempdir()?;
     let command = format!("cd '{}' && printf 'wasm-shell-ok'", dir.path().display());
-    run_case(vm.clone(),Case {name:"explicit_bash",source:format!("const r=await tools.bash({{command:{}}}); if(typeof r!=='string') throw Error('Bash text changed'); return JSON.parse(r);",serde_json::to_string(&command)?),error:false,options:json!({})}).await?;
+    run_case(vm.clone(),Case {name:"explicit_bash",source:format!("const r=await tools.bash({{command:{}}}); if(typeof r!=='object') throw Error('bash did not return an object'); return r;",serde_json::to_string(&command)?),error:false,options:json!({})}).await?;
     cancellation(vm.clone()).await?;
     let count = Arc::strong_count(&vm);
     ensure!(count == 1, "VM escaped a case: {count}");
@@ -310,7 +310,7 @@ fn setup(
         .layer_tool(Arc::new(ValidateOutput::new(Arc::new(OutputCheck))))
         .build();
     let provider = ScriptedProvider::new([Step::tool_call("code-1", "code", input)]);
-    let mut native: Vec<Arc<dyn Tool>> =
+    let mut native: Vec<Arc<dyn DynTool>> =
         vec![Arc::new(harness_tools::BashTool::new(std::env::temp_dir()).unwrap())];
     for name in [
         "echo",
@@ -811,7 +811,7 @@ async fn invalid_inputs_are_reported_as_such() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn results_a_program_never_read_are_reported() -> Result<()> {
     let trace = Arc::new(Trace::default());
-    let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(FixtureTool { name: "echo", trace })];
+    let tools: Vec<Arc<dyn DynTool>> = vec![Arc::new(FixtureTool { name: "echo", trace })];
     let code = CodeTool::new(Arc::new(Vm::with_limits(fixture_limits())?), tools)?;
     let harness = Harness::builder().build();
     let source =

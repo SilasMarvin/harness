@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use harness_core::Tool;
+use harness_core::DynTool;
 use serde_json::Value;
 
 fn schema_type(schema: &Value) -> String {
-    if let Some(choices) = schema["anyOf"].as_array() {
+    if let Some(choices) = schema["anyOf"].as_array().or(schema["oneOf"].as_array()) {
         return choices.iter().map(schema_type).collect::<Vec<_>>().join(" | ");
     }
     if let Some(value) = schema.get("const") {
@@ -17,6 +17,14 @@ fn schema_type(schema: &Value) -> String {
     }
     if schema.get("$ref").is_some() || schema.get("allOf").is_some() {
         return "unknown".into();
+    }
+    if let Some(types) = schema["type"].as_array() {
+        let each = |kind: &Value| {
+            let mut one = schema.clone();
+            one["type"] = kind.clone();
+            schema_type(&one)
+        };
+        return types.iter().map(each).collect::<Vec<_>>().join(" | ");
     }
     match schema["type"].as_str() {
         Some("string") => "string".into(),
@@ -51,7 +59,7 @@ fn schema_type(schema: &Value) -> String {
 }
 /// TypeScript declarations of `tools` for the model, with each tool's description and full
 /// schemas, since the types alone drop constraints.
-pub(crate) fn declarations(tools: &[Arc<dyn Tool>]) -> String {
+pub(crate) fn declarations(tools: &[Arc<dyn DynTool>]) -> String {
     let mut result = "type NativeImage = { type: \"image\"; media_type: string; data: string };\ndeclare const tools: {\n".to_string();
     for tool in tools {
         let (schema, output_schema) = (tool.schema(), tool.output_schema());
@@ -88,17 +96,25 @@ mod tests {
     use async_trait::async_trait;
     use harness_core::Content;
     use harness_core::Cx;
-    use harness_core::Tool;
+    use harness_core::DynTool;
     use serde_json::Value;
     use serde_json::json;
 
     use super::declarations;
+    use super::schema_type;
+
+    #[test]
+    fn type_lists_and_one_of_become_unions() {
+        assert_eq!(schema_type(&json!({"type": ["integer", "null"]})), "number | null");
+        let either = json!({"oneOf": [{"const": "a"}, {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}]});
+        assert_eq!(schema_type(&either), r#""a" | { "n": number }"#);
+    }
 
     #[test]
     fn declarations_retain_tool_and_nested_property_documentation() {
         struct Documented;
         #[async_trait]
-        impl Tool for Documented {
+        impl DynTool for Documented {
             fn name(&self) -> &str {
                 "documented"
             }

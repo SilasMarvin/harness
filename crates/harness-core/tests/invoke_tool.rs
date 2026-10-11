@@ -19,7 +19,7 @@ use serde_json::json;
 struct Program(Arc<ToolSet>);
 
 #[async_trait]
-impl Tool for Program {
+impl DynTool for Program {
     fn name(&self) -> &str {
         "program"
     }
@@ -145,7 +145,7 @@ impl Policy for Wait {
 struct SpawnWaiting(Arc<Mutex<Option<AgentId>>>);
 
 #[async_trait]
-impl Tool for SpawnWaiting {
+impl DynTool for SpawnWaiting {
     fn name(&self) -> &str {
         "spawn"
     }
@@ -201,7 +201,7 @@ async fn a_nested_calls_sub_agents_record_the_model_tool_use_and_end_with_the_ca
 struct Misbehave(Arc<tokio::sync::Notify>);
 
 #[async_trait]
-impl Tool for Misbehave {
+impl DynTool for Misbehave {
     fn name(&self) -> &str {
         "misbehave"
     }
@@ -227,7 +227,7 @@ impl Tool for Misbehave {
 struct Report(Arc<ToolSet>);
 
 #[async_trait]
-impl Tool for Report {
+impl DynTool for Report {
     fn name(&self) -> &str {
         "report"
     }
@@ -305,7 +305,7 @@ impl Drop for Blocking {
 }
 
 #[async_trait]
-impl Tool for SlowDrop {
+impl DynTool for SlowDrop {
     fn name(&self) -> &str {
         "slow_drop"
     }
@@ -333,7 +333,7 @@ struct Background {
 }
 
 #[async_trait]
-impl Tool for Background {
+impl DynTool for Background {
     fn name(&self) -> &str {
         "background"
     }

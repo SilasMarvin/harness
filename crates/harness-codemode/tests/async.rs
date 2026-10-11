@@ -16,6 +16,7 @@ use harness_codemode::Vm;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Message;
@@ -27,7 +28,6 @@ use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
-use harness_core::Tool;
 use harness_core::ToolCall;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
@@ -118,7 +118,7 @@ fn vm() -> Result<Arc<Vm>> {
 fn setup(
     vm: Arc<Vm>,
     source: &str,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<dyn DynTool>>,
     trace: Arc<Trace>,
 ) -> (Harness, Agent, Arc<MemoryJournal>, Arc<ScriptedProvider>) {
     let journal = MemoryJournal::new();
@@ -144,7 +144,7 @@ fn setup(
 async fn execute(
     vm: Arc<Vm>,
     source: &str,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<dyn DynTool>>,
     trace: Arc<Trace>,
 ) -> Result<(Content, bool)> {
     let (harness, agent, journal, provider) = setup(vm, source, tools, trace.clone());
@@ -204,7 +204,7 @@ struct Local {
     second: Arc<Notify>,
 }
 #[async_trait]
-impl Tool for Local {
+impl DynTool for Local {
     fn name(&self) -> &str {
         self.name
     }
@@ -254,7 +254,7 @@ impl Tool for Local {
         }
     }
 }
-fn local(names: &[&'static str], trace: Arc<Trace>) -> Vec<Arc<dyn Tool>> {
+fn local(names: &[&'static str], trace: Arc<Trace>) -> Vec<Arc<dyn DynTool>> {
     let barrier = Arc::new(Barrier::new(2));
     let second = Arc::new(Notify::new());
     names
@@ -265,7 +265,7 @@ fn local(names: &[&'static str], trace: Arc<Trace>) -> Vec<Arc<dyn Tool>> {
                 trace: trace.clone(),
                 barrier: barrier.clone(),
                 second: second.clone(),
-            }) as Arc<dyn Tool>
+            }) as Arc<dyn DynTool>
         })
         .collect()
 }
@@ -336,7 +336,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
         Arc::new(harness_policies::Chat),
     )
     .layer_model(Arc::new(ChildModel(trace.clone(), Some(Arc::new(Barrier::new(2))))));
-    let task: Arc<dyn Tool> = Arc::new(harness_tools::TaskTool::new(child));
+    let task: Arc<dyn DynTool> = Arc::new(harness_tools::TaskTool::new(child));
     let (content, error) = execute(
         vm.clone(),
         "return await Promise.all([tools.task({prompt:'first'}),tools.task({prompt:'second'})]);",
@@ -468,7 +468,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
         spawned: Mutex<Option<harness_core::AgentId>>,
     }
     #[async_trait]
-    impl Tool for SpawnAndReturn {
+    impl DynTool for SpawnAndReturn {
         fn name(&self) -> &str {
             "spawn_and_return"
         }
@@ -529,7 +529,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
 async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
     struct Nap(Arc<Mutex<Option<std::time::Instant>>>);
     #[async_trait]
-    impl Tool for Nap {
+    impl DynTool for Nap {
         fn name(&self) -> &str {
             "nap"
         }

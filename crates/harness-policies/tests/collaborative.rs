@@ -6,11 +6,11 @@ use harness_core::Address;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Signal;
 use harness_core::Text;
-use harness_core::Tool;
 use harness_policies::Collaborative;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -23,7 +23,7 @@ struct InterruptSelf {
 }
 
 #[async_trait]
-impl Tool for InterruptSelf {
+impl DynTool for InterruptSelf {
     fn name(&self) -> &str {
         "interrupt_self"
     }
@@ -109,7 +109,7 @@ async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
 struct Submit;
 
 #[async_trait]
-impl Tool for Submit {
+impl DynTool for Submit {
     fn name(&self) -> &str {
         "submit"
     }
@@ -149,7 +149,7 @@ struct GatedSibling {
 }
 
 #[async_trait]
-impl Tool for GatedSibling {
+impl DynTool for GatedSibling {
     fn name(&self) -> &str {
         "sibling"
     }
