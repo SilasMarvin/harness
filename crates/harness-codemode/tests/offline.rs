@@ -17,7 +17,6 @@ use harness_codemode::CodeTool;
 use harness_codemode::Limits;
 use harness_codemode::Vm;
 use harness_core::Agent;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -29,9 +28,11 @@ use harness_core::Next;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
+use harness_core::ToolError;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolSet;
+use harness_core::ToolValue;
 use harness_core::text_content;
 use harness_core::text_of;
 use harness_middleware::Approval;
@@ -85,41 +86,48 @@ impl DynTool for FixtureTool {
             json!({"type":"object"})
         }
     }
-    fn output_schema(&self) -> Option<Value> {
+    fn output_schema(&self) -> Value {
         match self.name {
-            "structured" => Some(
-                json!({"anyOf":[{"type":"object","required":["value","tags"],"properties":{"value":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},{"type":"array","items":{"type":"integer"}}]}),
-            ),
-            "image" => Some(<Image as harness_core::ToolOutput>::schema()),
-            _ => None,
+            "structured" => {
+                json!({"anyOf":[{"type":"object","required":["value","tags"],"properties":{"value":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},{"type":"array","items":{"type":"integer"}}]})
+            }
+            "image" => <Image as harness_core::ToolOutput>::schema(),
+            "null" => json!({"type": "null"}),
+            "empty" => json!({"type": "array", "maxItems": 0}),
+            "mixed" => {
+                json!({"type": "array", "items": [{"type": "object"}, <Image as harness_core::ToolOutput>::schema()]})
+            }
+            _ => json!({"type": "string"}),
         }
     }
-    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<Content> {
+    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         match self.name {
             "echo" => {
                 self.trace.effects.fetch_add(1, Ordering::SeqCst);
-                Ok(text_content(input["text"].as_str().unwrap_or_default()))
+                Ok(ToolValue::text(input["text"].as_str().unwrap_or_default()))
             }
             "hidden" => {
                 self.trace.effects.fetch_add(1, Ordering::SeqCst);
-                Ok(text_content("hidden executed"))
+                Ok(ToolValue::text("hidden executed"))
             }
             "missing" => cx.invoke_tool(Arc::new(ToolSet::new(vec![])), "absent", input).await,
-            "cancel_fail" => Err(Error::Cancelled),
-            "shutdown_fail" => Err(Error::ShutDown),
-            "huge_error" => Err(Error::Tool("x".repeat(100_000))),
-            "journal_fail" => Err(Error::Journal("synthetic journal failure".into())),
-            "deny" => Err(Error::Tool("denied tool was executed".into())),
-            "fail" => Err(Error::Tool("fixture failed".into())),
+            "cancel_fail" => Err(Error::Cancelled.into()),
+            "shutdown_fail" => Err(Error::ShutDown.into()),
+            "huge_error" => Err(ToolError::message("x".repeat(100_000))),
+            "journal_fail" => Err(Error::Journal("synthetic journal failure".into()).into()),
+            "deny" => Err(ToolError::message("denied tool was executed")),
+            "fail" => Err(ToolError::message("fixture failed")),
+            "fail_json" => Err(ToolError::Failed(ToolValue::Json(
+                json!({"kind": "file_not_found", "path": "/x"}),
+            ))),
             "slow" => {
                 let _active = Active::new(self.trace.clone());
                 self.trace.slow_entered.notify_one();
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                Ok(text_content("slow completed"))
+                Ok(ToolValue::text("slow completed"))
             }
-            "large" => Ok(text_content("x".repeat(100_000))),
+            "large" => Ok(ToolValue::text("x".repeat(100_000))),
             "image" => {
-                let count = input["count"].as_u64().unwrap_or(1).min(40);
                 let data = if let Some(size) = input["bytes"].as_u64() {
                     let size = (size as usize).clamp(8, 2 * 1024 * 1024 + 1);
                     base64::engine::general_purpose::STANDARD
@@ -130,12 +138,7 @@ impl DynTool for FixtureTool {
                 } else {
                     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=".into()
                 };
-                Ok((0..count)
-                    .map(|_| {
-                        Box::new(Image { media_type: "image/png".into(), data: data.clone() })
-                            as Box<dyn harness_core::Block>
-                    })
-                    .collect())
+                Ok(Image { media_type: "image/png".into(), data }.into())
             }
             "structured" => common::json(if input["kind"] == "array" {
                 json!([1, 2, 3])
@@ -145,13 +148,12 @@ impl DynTool for FixtureTool {
                 json!({"value":7,"tags":["a","b"]})
             }),
             "null" => common::json(Value::Null),
-            "empty" => Ok(vec![]),
-            "mixed" => {
-                let mut content = common::json(json!({"count":3}))?;
-                content.push(Box::new(Image { media_type: "image/png".into(), data: PNG.into() }));
-                Ok(content)
-            }
-            _ => Err(Error::Tool("unknown fixture".into())),
+            "empty" => Ok(ToolValue::Parts(Vec::new())),
+            "mixed" => Ok(ToolValue::Parts(vec![
+                harness_core::Part::Json(json!({"count":3})),
+                Image { media_type: "image/png".into(), data: PNG.into() }.into(),
+            ])),
+            _ => Err(ToolError::message("unknown fixture")),
         }
     }
 }
@@ -162,8 +164,8 @@ impl Middleware<ToolCall> for Observe {
         &self,
         invoke: ToolInvoke,
         next: Next<ToolCall>,
-    ) -> harness_core::Result<Content> {
-        self.0.calls.lock().map_err(|e| Error::Tool(e.to_string()))?.push(json!({"layer":self.1,"name":invoke.name,"agent":invoke.cx.agent_id().to_string(),"call_id":invoke.id(),"parent_id":common::parent(&invoke),"cx_id":invoke.cx.tool_use_id(),"input":invoke.input}));
+    ) -> harness_core::Result<ToolValue, ToolError> {
+        self.0.calls.lock().map_err(|e| ToolError::message(e.to_string()))?.push(json!({"layer":self.1,"name":invoke.name,"agent":invoke.cx.agent_id().to_string(),"call_id":invoke.id(),"parent_id":common::parent(&invoke),"cx_id":invoke.cx.tool_use_id(),"input":invoke.input}));
         tokio::time::sleep(Duration::from_millis(1)).await;
         next.run(invoke).await
     }
@@ -181,7 +183,7 @@ impl OutputValidator for OutputCheck {
     async fn validate(
         &self,
         _invoke: &ToolInvoke,
-        _output: &Content,
+        _output: &ToolValue,
     ) -> std::result::Result<(), String> {
         Ok(())
     }
@@ -229,8 +231,8 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case{name:"image_helper_extra_fields",source:"image({...tools.image({}),extra:true});".into(),error:true,options:json!({})},
         Case{name:"caught_journal",source:"try{await tools.journal_fail({});}catch(e){return 'caught success';}".into(),error:false,options:json!({})},
         Case { name:"explicit_null",source:"return await tools.null({});".into(),error:false,options:json!({}) },
-        Case { name:"empty_content",source:"const r=await tools.empty({}); return typeof r + ':' + r.length;".into(),error:false,options:json!({}) },
-        Case { name:"mixed_json_image",source:"await tools.mixed({});".into(),error:true,options:json!({}) },
+        Case { name:"empty_content",source:"return (await tools.empty({})).length;".into(),error:false,options:json!({}) },
+        Case { name:"mixed_json_image",source:"const r=await tools.mixed({}); image(r[1]); return r[0].count;".into(),error:false,options:json!({}) },
         Case { name:"image_bad_base64",source:"image({type:'image',media_type:'image/png',data:'!invalid!'});".into(),error:true,options:json!({}) },
         Case { name:"image_declared_type_ignored",source:"const r=await tools.image({}); r.media_type='image/svg+xml'; image(r);".into(),error:false,options:json!({}) },
         Case { name:"image_mime_signature_mismatch",source:"const r=await tools.image({}); r.media_type='image/jpeg'; image(r);".into(),error:false,options:json!({}) },
@@ -284,8 +286,14 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case{name:"long_tool_name",source:"try{await callTool('x'.repeat(200),{});}catch(e){return e.message;}".into(),error:false,options:json!({})},
         Case{name:"heap_exhaustion",source:"return 'x'.repeat(30e6).length;".into(),error:true,options:json!({})},
         Case{name:"unhandled_rejection",source:"Promise.reject(Error('floating rejection')); return 3;".into(),error:true,options:json!({})},
-        Case{name:"untyped_json_is_text",source:"const r = await tools.null({}); return typeof r + ':' + r;".into(),error:false,options:json!({})},
+        Case{name:"null_value",source:"return (await tools.null({})) === null;".into(),error:false,options:json!({})},
         Case{name:"timeout_keeps_output",source:"text('before'); console.log('logged'); await tools.slow({});".into(),error:true,options:json!({"timeout_ms":100})},
+        Case{name:"exit_in_to_json",source:"text('kept'); return {toJSON(){ exit(); }};".into(),error:false,options:json!({})},
+        Case{name:"exit_after_caught_exit_in_to_json",source:"return {toJSON(){ try{exit()}catch{}; return 'after'; }};".into(),error:false,options:json!({})},
+        Case{name:"exit_in_error_getter",source:"const e=new Error('x'); Object.defineProperty(e,'message',{get(){exit()}}); throw e;".into(),error:false,options:json!({})},
+        Case{name:"undescribable_throw",source:"throw Object.create(null);".into(),error:true,options:json!({})},
+        Case{name:"stack_read_once",source:"const e=new Error('m'); Object.defineProperty(e,'stack',{get(){ text('injected'); return 'S'}}); throw e;".into(),error:true,options:json!({})},
+        Case{name:"failure_value",source:"try { await tools.fail_json({}); } catch (e) { return [e.message, e.value.kind]; }".into(),error:false,options:json!({})},
         Case{name:"console_output",source:"console.log('a', 1, {b:2}, [3]); text('t'); console.error(new TypeError('e')); console.warn(undefined, null); return 'r';".into(),error:false,options:json!({})},
         Case{name:"console_in_failure",source:"console.info('before'); throw Error('boom');".into(),error:true,options:json!({})},
         Case{name:"text_primitives",source:"text(undefined); text(null); text(5); text('s'); return true;".into(),error:false,options:json!({})},
@@ -331,6 +339,7 @@ fn setup(
         "deny",
         "slow",
         "fail",
+        "fail_json",
         "large",
         "image",
         "structured",
@@ -345,7 +354,7 @@ fn setup(
     ] {
         native.push(Arc::new(FixtureTool { name, trace: trace.clone() }));
     }
-    let code = Arc::new(CodeTool::new(vm, native).unwrap());
+    let code = Arc::new(common::code_tool(vm, native).build().unwrap());
     let agent = Agent::new(provider.clone(), Arc::new(RunOnce))
         .layer_tool(Arc::new(Observe(trace, "agent")))
         .tool(code);
@@ -422,7 +431,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "undeclared_tool" => ensure!(text.contains("unknown tool: hidden")&&trace.effects.load(Ordering::SeqCst)==0&&!calls.iter().any(|call|call["name"]=="hidden"),"capability list bypassed"),
         "caught_cancel" | "caught_shutdown" | "caught_journal" => ensure!(text == "caught success", "a tool's error was not the script's to catch: {text}"),
         "settled_cancel" | "settled_shutdown" | "settled_journal" => ensure!(text == "[\"rejected\"]", "a tool's error did not reject its call: {text}"),
-        "limits_are_not_inputs" => ensure!(text.contains("invalid input"), "the model set a limit: {text}"),
+        "limits_are_not_inputs" => ensure!(text.contains("qjs_memory"), "the model set a limit: {text}"),
         "guest_diagnostic_bound" => ensure!(text.starts_with("Error: xxx") && text.ends_with("(truncated)") && text.len()<=4096,"guest diagnostic escaped bound: {text}"),
         "oversized_native_error" => ensure!(text.contains("xxx") && text.ends_with("(truncated)") && text.len()<=4096,"native error was not bounded: {text}"),
         "image_helper_extra_fields" => ensure!(text.contains("image() takes"),"an unawaited image was accepted: {text}"),
@@ -430,9 +439,9 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "media_default_at_limit" => ensure!(result.content.iter().find_map(|b| b.as_any().downcast_ref::<Image>()).is_some_and(|image|base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap().len()==2*1024*1024),"default image boundary rejected"),
         "media_default_over_limit" => ensure!(text.contains("the image exceeds the image size limit"),"decoded image limit bypassed"),
         "explicit_null" => ensure!(text=="null", "null lost: {text}"),
-        "empty_content" => ensure!(text=="string:0", "empty content shape: {text}"),
-        "mixed_json_image" => ensure!(text.contains("the tool returned a `image` block, which a script receives only from a tool that declares an output schema"), "an image reached a script as text: {text}"),
-        "partial_output_kept" => ensure!(text.starts_with("[An image the script output; a failed script's result shows no images.]\nkept\n") && text.contains("\nScript error:\nError: later failure"), "partial output lost: {text}"),
+        "empty_content" => ensure!(text == "0", "an empty list did not reach the script as an empty array: {text}"),
+        "mixed_json_image" => ensure!(text == "3" && result.content.iter().any(|b| b.as_any().is::<Image>()), "a list did not reach the script as an array: {text}"),
+        "partial_output_kept" => ensure!(result.content.iter().any(|b| b.as_any().is::<Image>()) && text.starts_with("kept\nScript error:\nError: later failure"), "partial output lost: {text}"),
         "host_image_count" => ensure!(text.contains("the output has as many images as it may"),"host did not bound image expansion"),
         "image_output_byte_bound" => ensure!(text.contains("the output exceeds the output limit"),"image bytes escaped the output bound"),
         "private_helper_state" => ensure!(text=="[\"undefined\",\"undefined\",\"undefined\",\"undefined\"]","helper state leaked"),
@@ -459,8 +468,14 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "heap_exhaustion" => ensure!(text.contains("out of memory") && !text.contains("backtrace") && text.len()<512, "heap exhaustion was not reported plainly: {text}"),
         "unhandled_rejection" => ensure!(text.contains("Unhandled Promise rejection") && text.contains("floating rejection"),"unhandled rejection became success"),
         "fresh_instance" => ensure!(text=="undefined","state persisted"),
-        "untyped_json_is_text" => ensure!(text=="string:null", "an untyped tool's JSON reached the script as a value: {text}"),
+        "null_value" => ensure!(text=="true", "a null result did not reach the script as null: {text}"),
         "timeout_keeps_output" => ensure!(text=="before\n<console_output>\nlogged\n</console_output>\nCode mode: cancelled 1 unfinished tool calls and discarded 0 unread results.\nScript error:\nthe program ran past its 100 ms timeout", "a timed-out run lost its output: {text}"),
+        "exit_in_to_json" => ensure!(text == "kept", "exit() while serializing the return value failed the run: {text}"),
+        "exit_after_caught_exit_in_to_json" => ensure!(text.is_empty(), "exit() while serializing the return value failed the run: {text}"),
+        "exit_in_error_getter" => ensure!(text.is_empty(), "exit() while describing an error failed the run: {text}"),
+        "undescribable_throw" => ensure!(text.contains("[object Object]"), "a value without toString was not described: {text}"),
+        "stack_read_once" => ensure!(text.matches("injected").count() == 1, "the stack was read more than once: {text}"),
+        "failure_value" => ensure!(text == r#"["{\"kind\":\"file_not_found\",\"path\":\"/x\"}","file_not_found"]"#, "a failure's value did not reach the script: {text}"),
         "console_output" => ensure!(text=="==> text 1/2 <==\nt\n==> text 2/2 <==\nr\n<console_output>\na 1 {\"b\":2} [3]\nTypeError: e\nundefined null\n</console_output>", "console output: {text}"),
         "console_in_failure" => ensure!(text.starts_with("<console_output>\nbefore\n</console_output>\nScript error:\nError: boom"), "console output lost on failure: {text}"),
         "text_primitives" => ensure!(text=="==> text 1/5 <==\nundefined\n==> text 2/5 <==\nnull\n==> text 3/5 <==\n5\n==> text 4/5 <==\ns\n==> text 5/5 <==\ntrue", "primitives: {text}"),
@@ -728,7 +743,7 @@ async fn unawaited_promises_are_rejected_in_output_and_native_arguments() -> Res
 /// A code tool with no tools whose output is capped at `cap` bytes.
 fn capped(cap: usize) -> Result<CodeTool> {
     let vm = Vm::with_limits(Limits { output_bytes: cap, ..fixture_limits() })?;
-    Ok(CodeTool::new(Arc::new(vm), vec![])?)
+    Ok(common::code_tool(Arc::new(vm), vec![]).build()?)
 }
 
 #[tokio::test]
@@ -802,7 +817,7 @@ async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
         (Limits::MAX_QJS_STACK, "call stack exhausted"),
     ] {
         let limits = Limits { qjs_stack, ..fixture_limits() };
-        let code = CodeTool::new(Arc::new(Vm::with_limits(limits)?), vec![])?;
+        let code = common::code_tool(Arc::new(Vm::with_limits(limits)?), vec![]).build()?;
         let source = "function f(n){return n===0?0:1+f(n-1);} return f(1e7);";
         let error = code.call(json!({"source": source}), Cx::for_test(&harness)).await.unwrap_err();
         let error = error.to_string();
@@ -816,16 +831,17 @@ async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
 
 #[tokio::test]
 async fn invalid_inputs_are_reported_as_such() -> Result<()> {
-    let code = CodeTool::new(Arc::new(Vm::with_limits(fixture_limits())?), vec![])?;
+    let code = common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), vec![]).build()?;
     let harness = Harness::builder().build();
     for (input, expected) in [
-        (json!({"source": 7}), "`source` is not a string"),
+        (json!({"source": 7}), "invalid type: integer `7`, expected a string"),
         (json!({"source": "return 1;", "timeout_ms": 0}), "`timeout_ms` is not an integer"),
-        (json!({"source": "return 1;", "timeout_ms": 1.5}), "`timeout_ms` is not an integer"),
+        (json!({"source": "return 1;", "timeout_ms": 1.5}), "invalid type: floating point"),
         (json!({"source": "return 1;", "timeout_ms": 600_001}), "from 1 to 600000"),
+        (json!({"source": "return 1;", "qjs_memory": 1}), "unknown field `qjs_memory`"),
     ] {
         let error = code.call(input, Cx::for_test(&harness)).await.unwrap_err().to_string();
-        ensure!(error.contains("invalid input") && error.contains(expected), "{error}");
+        ensure!(error.contains("invalid arguments") && error.contains(expected), "{error}");
     }
     harness.shutdown().await;
     Ok(())
@@ -835,7 +851,7 @@ async fn invalid_inputs_are_reported_as_such() -> Result<()> {
 async fn results_a_program_never_read_are_reported() -> Result<()> {
     let trace = Arc::new(Trace::default());
     let tools: Vec<Arc<dyn DynTool>> = vec![Arc::new(FixtureTool { name: "echo", trace })];
-    let code = CodeTool::new(Arc::new(Vm::with_limits(fixture_limits())?), tools)?;
+    let code = common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), tools).build()?;
     let harness = Harness::builder().build();
     let source =
         "tools.echo({text:'unread'}); const t=Date.now(); while(Date.now()-t<100){} return 1;";
@@ -851,7 +867,8 @@ async fn results_a_program_never_read_are_reported() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runs_sharing_a_vm_do_not_share_state() -> Result<()> {
-    let code = Arc::new(CodeTool::new(Arc::new(Vm::with_limits(fixture_limits())?), vec![])?);
+    let code =
+        Arc::new(common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), vec![]).build()?);
     let harness = Harness::builder().build();
     let run = |n: u32| {
         let (code, cx) = (code.clone(), Cx::for_test(&harness));
@@ -861,5 +878,26 @@ async fn runs_sharing_a_vm_do_not_share_state() -> Result<()> {
     let (a, b) = tokio::join!(run(3), run(4));
     ensure!(common::body(&a?) == "3" && common::body(&b?) == "4", "runs shared a global");
     harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_item_limit_is_named_when_reached() -> Result<()> {
+    let vm = Vm::with_limits(Limits { max_blocks: 4, max_images: 4, ..fixture_limits() })?;
+    let code = common::code_tool(Arc::new(vm), vec![]).build()?;
+    let harness = Harness::builder().build();
+    let source = "try { for (let i = 0; i < 10; i++) console.log(i); } catch (e) { exit(); }";
+    let error = DynTool::call(&code, json!({"source": source}), Cx::for_test(&harness)).await;
+    harness.shutdown().await;
+    ensure!(error.is_ok(), "{:?}", error.err());
+    let source = "for (let i = 0; i < 10; i++) console.log(i);";
+    let harness = Harness::builder().build();
+    let error = DynTool::call(&code, json!({"source": source}), Cx::for_test(&harness)).await;
+    harness.shutdown().await;
+    let text = error.err().map(|e| e.to_string()).unwrap_or_default();
+    ensure!(
+        text.contains("the output has as many items as it may"),
+        "the item limit was misnamed: {text}"
+    );
     Ok(())
 }

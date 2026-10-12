@@ -11,10 +11,8 @@ use anyhow::Result;
 use anyhow::ensure;
 use async_trait::async_trait;
 use common::returned;
-use harness_codemode::CodeTool;
 use harness_codemode::Vm;
 use harness_core::Agent;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -26,8 +24,10 @@ use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolCall;
+use harness_core::ToolError;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
+use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
 use harness_middleware::OutputValidator;
@@ -60,7 +60,7 @@ impl Middleware<ToolCall> for Audit {
         &self,
         invoke: ToolInvoke,
         next: Next<ToolCall>,
-    ) -> harness_core::Result<Content> {
+    ) -> harness_core::Result<ToolValue, ToolError> {
         self.0.calls.lock().unwrap().push(json!({
             "layer": self.1, "name": invoke.name, "id": invoke.id(), "parent": common::parent(&invoke),
             "agent": invoke.cx.agent_id().to_string(), "cx_id": invoke.cx.tool_use_id(),
@@ -72,7 +72,7 @@ impl Middleware<ToolCall> for Audit {
 struct Check;
 #[async_trait]
 impl OutputValidator for Check {
-    async fn validate(&self, _: &ToolInvoke, _: &Content) -> std::result::Result<(), String> {
+    async fn validate(&self, _: &ToolInvoke, _: &ToolValue) -> std::result::Result<(), String> {
         Ok(())
     }
 }
@@ -119,12 +119,12 @@ impl DynTool for ValueTool {
             "properties":{"value":{"type":if self.integer {"integer"} else {"string"}},
                 "bad_output":{"type":"boolean"},"deny":{"type":"boolean"},"hold":{"type":"boolean"}}})
     }
-    fn output_schema(&self) -> Option<Value> {
-        Some(json!({"type":"object","required":["instance","value"],"additionalProperties":false,
+    fn output_schema(&self) -> Value {
+        json!({"type":"object","required":["instance","value"],"additionalProperties":false,
             "properties":{"instance":{"const":self.instance},
-                "value":{"type":if self.integer {"integer"} else {"string"}}}}))
+                "value":{"type":if self.integer {"integer"} else {"string"}}}})
     }
-    async fn call(&self, input: Value, _: Cx) -> harness_core::Result<Content> {
+    async fn call(&self, input: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
         self.trace.active.fetch_add(1, Ordering::SeqCst);
         let _active = Active(self.trace.clone());
         self.trace.hits.lock().unwrap().push(self.instance.into());
@@ -151,8 +151,11 @@ impl DynTool for Renamed {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<Content> {
-        Err(Error::Tool("a renamed call ran under its old name".into()))
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        Err(ToolError::message("a renamed call ran under its old name"))
     }
 }
 struct Rewrite;
@@ -162,7 +165,7 @@ impl Middleware<ToolCall> for Rewrite {
         &self,
         mut invoke: ToolInvoke,
         next: Next<ToolCall>,
-    ) -> harness_core::Result<Content> {
+    ) -> harness_core::Result<ToolValue, ToolError> {
         match invoke.name.as_str() {
             "redirect" => invoke.name = "lookup".into(),
             "escape" => invoke.name = "echo".into(),
@@ -184,7 +187,7 @@ fn native(
     Arc::new(ValueTool { name, instance, integer, trace: trace.clone(), barrier })
 }
 fn wrapper(vm: &Arc<Vm>, name: &str, tools: &[Arc<dyn DynTool>]) -> Result<Arc<dyn DynTool>> {
-    Ok(Arc::new(CodeTool::new(vm.clone(), tools.to_vec())?.with_name(name)?))
+    Ok(Arc::new(common::code_tool(vm.clone(), tools.to_vec()).name(name).build()?))
 }
 fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> Harness {
     let mut builder = Harness::builder()
@@ -268,7 +271,7 @@ async fn one_collection_drives_description_execution_and_native_ownership() -> R
     let second = native("lookup", "other", false, &trace, None);
     let weak = Arc::downgrade(&first);
     let tools: Vec<Arc<dyn DynTool>> = vec![first, second];
-    let code = Arc::new(CodeTool::new(vm, tools)?);
+    let code = Arc::new(common::code_tool(vm, tools).build()?);
     ensure!(weak.upgrade().is_some(), "wrapper did not retain its native tool");
     let provider = ScriptedProvider::new([Step::tool_call(
         "outer",
@@ -420,7 +423,7 @@ async fn middleware_renames_resolve_in_the_code_tools_own_tools() -> Result<()> 
         "outer",
         "scoped_code",
         json!({"source":
-        "const b=JSON.parse(await tools.redirect({value:2})); const errors=await Promise.allSettled([tools.escape({text:'escape'}),callTool('echo',{text:'escape'})]); return [b.instance,...errors.map(r=>r.reason.message)];"}),
+        "const b=await tools.redirect({value:2}); const errors=await Promise.allSettled([tools.escape({text:'escape'}),callTool('echo',{text:'escape'})]); return [b.instance,...errors.map(r=>r.reason.message)];"}),
     )]);
     let (message, _) = execute(
         &trace,
@@ -448,31 +451,24 @@ async fn middleware_renames_resolve_in_the_code_tools_own_tools() -> Result<()> 
 }
 
 #[tokio::test]
-async fn a_code_tool_can_run_another_code_tool() -> Result<()> {
+async fn a_code_tool_runs_only_when_the_model_calls_it() -> Result<()> {
     let vm = vm()?;
     let trace = Arc::new(Trace::default());
-    let inner = wrapper(&vm, "arbitrary_name", &[native("lookup", "inner", true, &trace, None)])?;
+    let inner = wrapper(&vm, "inner_code", &[native("lookup", "inner", true, &trace, None)])?;
     let outer = wrapper(&vm, "outer_code", &[inner])?;
     let provider = ScriptedProvider::new([Step::tool_call(
         "outer",
         "outer_code",
-        json!({"source":"return await tools.arbitrary_name({source:'return (await tools.lookup({value:1})).value + 1;'});"}),
+        json!({"source":"try { await tools.inner_code({source:'return 1;'}); } catch (e) { return e.message; }"}),
     )]);
     let (message, _) = execute(&trace, &provider, vec![outer], false).await?;
-    // A code tool declares no output schema, so the outer program receives the inner one's
-    // result as text.
     let actual = values(&message)?;
     ensure!(
-        actual[0].2.as_str().is_some_and(
-            |text| text.starts_with("Script completed\n") && text.ends_with("\nOutput:\n2")
-        ),
-        "nested program failed: {actual:?}"
+        actual[0].2.as_str().is_some_and(|text| text
+            .contains("`inner_code` is a code tool, which runs only when the model calls it")),
+        "a code tool ran inside another's program: {actual:?}"
     );
-    let calls = trace.calls.lock().unwrap();
-    ensure!(
-        calls.iter().filter(|call| call["layer"] == "runtime").all(|call| call["cx_id"] == "outer"),
-        "nested calls lost the model's tool use"
-    );
+    ensure!(trace.hits.lock().unwrap().is_empty(), "the inner program ran");
     Ok(())
 }
 
@@ -531,16 +527,56 @@ fn construction_rejects_duplicate_capabilities_and_invalid_wrapper_names() -> Re
     let vm = vm()?;
     let tool: Arc<dyn DynTool> = Arc::new(EchoTool);
     ensure!(
-        CodeTool::new(vm.clone(), vec![tool.clone(), tool]).is_err(),
+        common::code_tool(vm.clone(), vec![tool.clone(), tool]).build().is_err(),
         "duplicate capabilities accepted"
     );
     ensure!(
-        CodeTool::new(vm.clone(), vec![])?.with_name("").is_err(),
+        common::code_tool(vm.clone(), vec![]).name("").build().is_err(),
         "empty wrapper name accepted"
     );
     ensure!(
-        CodeTool::new(vm, vec![])?.with_name("x".repeat(129)).is_err(),
+        common::code_tool(vm, vec![]).name("x".repeat(129)).build().is_err(),
         "oversized wrapper name accepted"
     );
+    Ok(())
+}
+
+#[test]
+fn a_code_tool_built_into_another_is_refused() -> Result<()> {
+    let vm = vm()?;
+    let inner = Arc::new(harness_codemode::CodeTool::builder(vm.clone()).name("inner").build()?);
+    let error = harness_codemode::CodeTool::builder(vm).tool(inner).build().err().unwrap();
+    ensure!(
+        matches!(&error, harness_codemode::Error::CodeTool(name) if name == "inner"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// Runs a program with the code tool it holds, as a policy can, and answers with the result.
+struct RunsCode(Arc<harness_core::ToolSet>);
+
+#[async_trait]
+impl Policy for RunsCode {
+    async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+        let source = json!({"source": "return await tools.echo({text: 'from a policy'});"});
+        let value = session
+            .cx()
+            .invoke_tool(self.0.clone(), "code", source)
+            .await
+            .map_err(|e| Error::Policy(e.to_string()))?;
+        Ok(Arc::new(Message::new(harness_core::Role::Assistant, value.into_content())))
+    }
+}
+
+#[tokio::test]
+async fn a_policy_can_run_a_code_tool() -> Result<()> {
+    let code = harness_codemode::CodeTool::builder(vm()?).tool(Arc::new(EchoTool)).build()?;
+    let tools = Arc::new(harness_core::ToolSet::new(vec![Arc::new(code)]));
+    let harness = Harness::builder().build();
+    let agent = Agent::new(ScriptedProvider::new([]), Arc::new(RunsCode(tools)));
+    let answer = harness.spawn(agent).execute().await?.join().await?;
+    harness.shutdown().await;
+    ensure!(answer.text().ends_with("echoed: from a policy"), "{}", answer.text());
     Ok(())
 }

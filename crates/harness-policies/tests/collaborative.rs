@@ -4,13 +4,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Agent;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Signal;
 use harness_core::Text;
+use harness_core::ToolError;
+use harness_core::ToolValue;
 use harness_policies::Collaborative;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -33,9 +34,12 @@ impl DynTool for InterruptSelf {
     fn schema(&self) -> Value {
         json!({"type": "object"})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         self.addr.send(Signal::Interrupt).await?;
-        Ok(vec![Box::new(Text { text: "interrupt sent".into() })])
+        Ok(ToolValue::text("interrupt sent"))
     }
 }
 
@@ -119,11 +123,14 @@ impl DynTool for Submit {
     fn schema(&self) -> Value {
         json!({"type": "object"})
     }
-    async fn call(&self, input: Value, _cx: Cx) -> harness_core::Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         if input["ok"] == json!(true) {
-            Ok(vec![Box::new(Text { text: "accepted".into() })])
+            Ok(ToolValue::text("accepted"))
         } else {
-            Err(harness_core::Error::Tool("rejected".into()))
+            Err(ToolError::message("rejected"))
         }
     }
 }
@@ -159,10 +166,13 @@ impl DynTool for GatedSibling {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
         self.entered.notify_one();
         self.release.notified().await;
-        Ok(harness_core::text_content("sibling result"))
+        Ok(ToolValue::text("sibling result"))
     }
 }
 

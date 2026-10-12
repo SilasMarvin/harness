@@ -24,7 +24,6 @@ use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::AgentSpawned;
 use harness_core::CancelCause;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -43,7 +42,9 @@ use harness_core::Session;
 use harness_core::Signal;
 use harness_core::StopReason;
 use harness_core::Text;
+use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolValue;
 use harness_core::text_of;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -346,7 +347,10 @@ impl DynTool for PlanTool {
     fn schema(&self) -> Value {
         json!({"type": "object"})
     }
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let tag = input["tag"].as_str().expect("a tag").to_string();
         match self.probe.due(|at| *at == StopAt::InTool(tag.clone())) {
             Some(StopKind::Cancel) => cx.cancel(),
@@ -355,7 +359,7 @@ impl DynTool for PlanTool {
         }
         let text = match self.kind {
             ToolKind::Ok => "ok",
-            ToolKind::Fail => return Err(Error::Tool("failed".into())),
+            ToolKind::Fail => return Err(ToolError::message("failed")),
             ToolKind::Wait => {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 "waited"
@@ -366,7 +370,7 @@ impl DynTool for PlanTool {
                 "recorded"
             }
         };
-        Ok(vec![Box::new(Text { text: text.into() })])
+        Ok(ToolValue::text(text))
     }
 }
 

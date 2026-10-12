@@ -123,7 +123,6 @@ fn can_serve_past(e: &Error) -> bool {
             | Error::UnexpectedStop(_)
             | Error::BudgetExceeded { .. }
             | Error::Policy(_)
-            | Error::Tool(_)
             | Error::UnansweredToolUses(_)
     )
 }

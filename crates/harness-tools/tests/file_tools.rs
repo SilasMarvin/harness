@@ -2,7 +2,6 @@
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Harness;
-use harness_core::text_of;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use harness_tools::EditFileTool;
@@ -13,8 +12,8 @@ use harness_tools::WriteFileTool;
 use serde_json::Value;
 use serde_json::json;
 
-fn structured(content: &harness_core::Content) -> Value {
-    content[0].as_any().downcast_ref::<harness_core::Json>().unwrap().value.clone()
+fn structured(value: &harness_core::ToolValue) -> Value {
+    value.to_json().unwrap()
 }
 
 #[tokio::test]
@@ -43,7 +42,7 @@ async fn relative_paths_round_trip_utf8_with_exact_editing_and_paging() {
     .unwrap();
     assert_eq!(std::fs::read_to_string(dir.path().join("nested/file")).unwrap(), "α\r\n二\r\n");
     let page = read.call(json!({"file_path":"nested/file", "offset":1}), cx).await.unwrap();
-    assert!(text_of(&page).contains("     2→二\n"));
+    assert!(page.to_string().contains("     2→二\n"));
     assert_eq!(read.schema()["properties"]["limit"]["maximum"], 1);
     harness.shutdown().await;
 }
@@ -138,8 +137,8 @@ async fn binary_and_oversized_reads_fail_and_output_limits_apply() {
             .contains("not_utf8")
     );
     let out = read.call(json!({"file_path":"text"}), cx.clone()).await.unwrap();
-    assert!(text_of(&out).contains("line truncated"));
-    assert!(text_of(&out).len() <= 128 + 256);
+    assert!(out.to_string().contains("line truncated"));
+    assert!(out.to_string().len() <= 128 + 256);
     let small = ReadFileTool::with_options(
         dir.path(),
         ReadFileOptions { files: FileOptions { max_file_bytes: 4 }, ..Default::default() },
@@ -346,7 +345,7 @@ async fn edit_batch_contract_and_failures_leave_original_untouched() {
     );
     let out = edit.call(json!({"path":"file", "edits":[{"oldText":"a", "newText":"c"},{"oldText":"c", "newText":"a"}]}), cx.clone()).await.unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "cba");
-    assert!(text_of(&out).contains("Successfully replaced 2 block(s)"));
+    assert!(out.to_string().contains("Successfully replaced 2 block(s)"));
     cx.cancel_token().cancel();
     assert!(
         edit.call(json!({"path":"file", "edits":[{"oldText":"c", "newText":"C"}]}), cx)

@@ -3,8 +3,9 @@ use harness_core::Cx;
 use harness_core::Message;
 use harness_core::Role;
 use harness_core::Tool;
+use harness_core::ToolError;
 use harness_core::ToolUse;
-use harness_tools::ToolError;
+use harness_tools::Error as ToolsError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -23,10 +24,10 @@ impl Tool for FinishReviewTool {
         "End your turn and return your final review summary."
     }
 
-    async fn call(&self, input: FinishArgs, _cx: Cx) -> harness_core::Result<String> {
+    async fn call(&self, input: FinishArgs, _cx: Cx) -> harness_core::Result<String, ToolError> {
         let FinishArgs { summary } = input;
         if summary.trim().is_empty() {
-            return Err(ToolError::InvalidArguments {
+            return Err(ToolsError::InvalidArguments {
                 message: "summary must be non-empty".into(),
             }
             .into());

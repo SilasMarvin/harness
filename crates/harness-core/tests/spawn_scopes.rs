@@ -64,7 +64,10 @@ impl DynTool for SpawnTool {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let mut spawn = cx.spawn(linger(&self.started));
         if self.detached {
             spawn = spawn.detached();
@@ -74,7 +77,7 @@ impl DynTool for SpawnTool {
         if self.hang {
             std::future::pending::<()>().await;
         }
-        Ok(text_content("spawned"))
+        Ok(ToolValue::text("spawned"))
     }
 }
 
@@ -190,10 +193,13 @@ impl DynTool for SpawnSlowStop {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let child = Agent::new(ScriptedProvider::new([]), Arc::new(SlowStop(self.0.clone())));
         cx.spawn(child).execute().await?;
-        Ok(text_content("committed"))
+        Ok(ToolValue::text("committed"))
     }
 }
 
@@ -284,7 +290,10 @@ impl DynTool for SpawnNoticing {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let agent =
             Agent::new(ScriptedProvider::new([]), Arc::new(NoticeCancel(self.cancelled.clone())));
         let handle = cx.spawn(agent).execute().await?;
@@ -333,9 +342,12 @@ impl DynTool for KeepCx {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         *self.0.lock().unwrap() = Some(cx);
-        Ok(text_content("kept"))
+        Ok(ToolValue::text("kept"))
     }
 }
 
@@ -420,10 +432,13 @@ impl DynTool for SpawnForAgent {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let handle = cx.spawn(linger(&Arc::new(Notify::new()))).outlive_call().execute().await?;
         *self.0.lock().unwrap() = Some(handle.id());
-        Ok(text_content("started"))
+        Ok(ToolValue::text("started"))
     }
 }
 
@@ -500,7 +515,10 @@ impl DynTool for SpawnNested {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let inner = Arc::new(SpawnTool::new(false, false));
         let provider = ScriptedProvider::new([
             Step::tool_calls(vec![("g1", "spawn", json!({}))]),
@@ -511,7 +529,7 @@ impl DynTool for SpawnNested {
         handle.join().await?;
         let grandchild = inner.spawned.lock().unwrap().unwrap();
         self.0.lock().unwrap().extend([handle.id(), grandchild]);
-        Ok(text_content("nested"))
+        Ok(ToolValue::text("nested"))
     }
 }
 
@@ -550,7 +568,10 @@ impl DynTool for SpawnInBackground {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let ids = self.0.clone();
         tokio::spawn(async move {
             while let Ok(handle) = cx.spawn(linger(&Arc::new(Notify::new()))).execute().await {
@@ -560,7 +581,7 @@ impl DynTool for SpawnInBackground {
         while self.0.lock().unwrap().len() < 3 {
             tokio::task::yield_now().await;
         }
-        Ok(text_content("flooding"))
+        Ok(ToolValue::text("flooding"))
     }
 }
 

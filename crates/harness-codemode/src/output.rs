@@ -1,28 +1,32 @@
 use std::time::Duration;
 
-use anyhow::Result;
-use anyhow::anyhow;
-use anyhow::bail;
-use anyhow::ensure;
 use base64::Engine as _;
 use harness_core::Block;
-use harness_core::Content;
 use harness_core::Image;
-use harness_core::Json;
+use harness_core::Part;
 use harness_core::Text;
-use harness_core::block_type;
 use serde_json::Value;
-use serde_json::json;
 
 use crate::Limits;
 
 /// What a run has output so far: the items its program added with `text`, `image` and `return`,
 /// its `console` lines, and the host's notices, which the limits leave out.
 pub(crate) struct Output {
-    items: Content,
+    items: Vec<Part>,
     console: Vec<String>,
     notices: Vec<String>,
     budget: OutputBudget,
+}
+
+/// Which limit refused an item.
+#[derive(Debug)]
+pub(crate) enum Refused {
+    /// The output's bytes.
+    Bytes,
+    /// Its items: `text`, `image` and `console` calls and the return value.
+    Items,
+    /// Its images.
+    Images,
 }
 
 impl Output {
@@ -35,17 +39,26 @@ impl Output {
         }
     }
 
-    /// Add a text or image item, if it fits the limits.
-    pub(crate) fn add(&mut self, block: Box<dyn Block>) -> Result<()> {
-        self.budget.charge(block.as_ref())?;
-        self.items.push(block);
+    /// Add a text item, if it fits the limits.
+    pub(crate) fn add_text(&mut self, text: String) -> Result<(), Refused> {
+        let block = Text { text };
+        self.budget.charge(&block)?;
+        self.items.push(Part::Json(Value::String(block.text)));
+        Ok(())
+    }
+
+    /// Add an image, if it fits the limits.
+    pub(crate) fn add_image(&mut self, image: Image) -> Result<(), Refused> {
+        self.budget.charge(&image)?;
+        self.items.push(image.into());
         Ok(())
     }
 
     /// Add a `console` line, if it fits the limits.
-    pub(crate) fn log(&mut self, line: String) -> Result<()> {
-        self.budget.charge(&Text { text: line.clone() })?;
-        self.console.push(line);
+    pub(crate) fn log(&mut self, line: String) -> Result<(), Refused> {
+        let block = Text { text: line };
+        self.budget.charge(&block)?;
+        self.console.push(block.text);
         Ok(())
     }
 
@@ -61,7 +74,7 @@ impl Output {
         self.budget.images
     }
 
-    pub(crate) fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
         self.budget.finish()
     }
 
@@ -69,73 +82,54 @@ impl Output {
     /// order, its `console` lines, the host's notices and, if it failed, `error`. Providers run
     /// adjacent text blocks together, so they are joined into one, and with several text items
     /// each is numbered.
-    pub(crate) fn render(self, elapsed: Duration, error: Option<&str>) -> Content {
+    pub(crate) fn render(self, elapsed: Duration, error: Option<&str>) -> Vec<Part> {
         let status = if error.is_none() { "Script completed" } else { "Script failed" };
         let header = format!("{status}\nWall time {:.1} seconds\nOutput:\n", elapsed.as_secs_f64());
-        let mut blocks: Content = vec![Box::new(Text { text: header })];
-        let texts = self.items.iter().filter(|item| item.as_any().is::<Text>()).count();
+        let mut parts = vec![Part::text(header)];
+        let texts = self.items.iter().filter(|item| matches!(item, Part::Json(_))).count();
         let mut index = 0;
         for item in self.items {
-            match item.as_any().downcast_ref::<Text>() {
-                Some(Text { text }) if texts > 1 => {
+            match item {
+                Part::Json(Value::String(text)) if texts > 1 => {
                     index += 1;
-                    let text = format!("==> text {index}/{texts} <==\n{text}");
-                    blocks.push(Box::new(Text { text }));
+                    parts.push(Part::text(format!("==> text {index}/{texts} <==\n{text}")));
                 }
-                _ => blocks.push(item),
+                item => parts.push(item),
             }
         }
         if !self.console.is_empty() {
-            let text = format!("<console_output>\n{}\n</console_output>", self.console.join("\n"));
-            blocks.push(Box::new(Text { text }));
+            let console = self.console.join("\n");
+            parts.push(Part::text(format!("<console_output>\n{console}\n</console_output>")));
         }
-        for text in self.notices {
-            blocks.push(Box::new(Text { text }));
-        }
+        parts.extend(self.notices.into_iter().map(Part::text));
         if let Some(error) = error {
-            blocks.push(Box::new(Text { text: format!("Script error:\n{error}") }));
+            parts.push(Part::text(format!("Script error:\n{error}")));
         }
-        joined(blocks)
+        joined(parts)
     }
 }
 
-/// `blocks` with each run of adjacent text blocks joined into one, each part on its own line.
-fn joined(blocks: Content) -> Content {
-    let mut joined: Content = Vec::new();
+/// `parts` with each run of adjacent text joined into one, each piece on its own line.
+fn joined(parts: Vec<Part>) -> Vec<Part> {
+    let mut joined = Vec::new();
     let mut run: Option<String> = None;
-    for block in blocks {
-        match (block.as_any().downcast_ref::<Text>(), &mut run) {
-            (Some(next), Some(text)) => {
+    for part in parts {
+        match (part, &mut run) {
+            (Part::Json(Value::String(next)), Some(text)) => {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
-                text.push_str(&next.text);
+                text.push_str(&next);
             }
-            (Some(next), None) => run = Some(next.text.clone()),
-            (None, _) => {
-                if let Some(text) = run.take() {
-                    joined.push(Box::new(Text { text }));
-                }
-                joined.push(block);
+            (Part::Json(Value::String(next)), None) => run = Some(next),
+            (part, _) => {
+                joined.extend(run.take().map(Part::text));
+                joined.push(part);
             }
         }
     }
-    if let Some(text) = run {
-        joined.push(Box::new(Text { text }));
-    }
+    joined.extend(run.map(Part::text));
     joined
-}
-
-/// `content` as one string, for an error result, which holds only text.
-pub(crate) fn as_text(content: &[Box<dyn Block>]) -> String {
-    let parts: Vec<&str> = content
-        .iter()
-        .map(|block| match block.as_any().downcast_ref::<Text>() {
-            Some(text) => text.text.trim_end_matches('\n'),
-            None => "[An image the script output; a failed script's result shows no images.]",
-        })
-        .collect();
-    parts.join("\n")
 }
 
 /// The output a run may still produce: bytes of its serialized content, items and images.
@@ -158,67 +152,30 @@ impl OutputBudget {
             max_images: limits.max_images,
         }
     }
-    fn finish(&self) -> Result<()> {
-        ensure!(self.bytes <= self.cap, "emitted content exceeds output bound");
+    fn finish(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.bytes <= self.cap, "emitted content exceeds output bound");
         Ok(())
     }
-    fn charge(&mut self, block: &dyn Block) -> Result<()> {
-        ensure!(self.blocks < self.max_blocks, "output item count exceeds bound");
+    fn charge(&mut self, block: &dyn Block) -> Result<(), Refused> {
+        if self.blocks >= self.max_blocks {
+            return Err(Refused::Items);
+        }
         let image = usize::from(block.as_any().is::<Image>());
-        ensure!(self.images + image <= self.max_images, "image count exceeds bound");
+        if self.images + image > self.max_images {
+            return Err(Refused::Images);
+        }
         let comma = usize::from(self.blocks > 0);
-        ensure!(self.bytes + comma <= self.cap, "emitted content exceeds output bound");
+        if self.bytes + comma > self.cap {
+            return Err(Refused::Bytes);
+        }
         let mut counter =
             crate::bounded::ByteCounter { remaining: self.cap - self.bytes - comma, written: 0 };
-        serde_json::to_writer(&mut counter, block)
-            .map_err(|_| anyhow!("emitted content exceeds output bound"))?;
+        serde_json::to_writer(&mut counter, block).map_err(|_| Refused::Bytes)?;
         self.bytes += comma + counter.written;
         self.blocks += 1;
         self.images += image;
         Ok(())
     }
-}
-
-/// A tool result as the script sees it: one block as its value, any other number as an array of
-/// them. Text is a string, JSON its value, and an image `{type: "image", media_type, data}`.
-pub(crate) fn script_value(content: &[Box<dyn Block>]) -> Result<Value> {
-    fn value(block: &dyn Block) -> Result<Value> {
-        let any = block.as_any();
-        if let Some(text) = any.downcast_ref::<Text>() {
-            Ok(Value::String(text.text.clone()))
-        } else if let Some(json) = any.downcast_ref::<Json>() {
-            Ok(json.value.clone())
-        } else if let Some(image) = any.downcast_ref::<Image>() {
-            Ok(json!({"type": "image", "media_type": image.media_type, "data": image.data}))
-        } else {
-            bail!("a `{}` block cannot be passed to a script", block_type(block))
-        }
-    }
-    match content {
-        [block] => value(block.as_ref()),
-        blocks => blocks.iter().map(|b| value(b.as_ref())).collect::<Result<_>>().map(Value::Array),
-    }
-}
-
-/// The result of a tool without an output schema as the script sees it: its text blocks, and its
-/// JSON blocks as JSON, one per line.
-pub(crate) fn script_text(content: &[Box<dyn Block>]) -> Result<Value> {
-    let mut parts = Vec::with_capacity(content.len());
-    for block in content {
-        let any = block.as_any();
-        if let Some(text) = any.downcast_ref::<Text>() {
-            parts.push(text.text.clone());
-        } else if let Some(json) = any.downcast_ref::<Json>() {
-            parts.push(json.value.to_string());
-        } else {
-            bail!(
-                "the tool returned a `{}` block, which a script receives only from a tool that \
-                 declares an output schema",
-                block_type(block.as_ref())
-            )
-        }
-    }
-    Ok(Value::String(parts.join("\n")))
 }
 
 /// Why an image cannot be output.
@@ -298,32 +255,30 @@ mod tests {
 
     use base64::Engine as _;
     use harness_core::Block;
-    use harness_core::Content;
     use harness_core::Image;
+    use harness_core::Part;
     use harness_core::Text;
+    use serde_json::Value;
     use serde_json::json;
 
     use super::ImageError;
     use super::Output;
     use super::OutputBudget;
+    use super::Refused;
     use super::validated_image;
     use crate::Limits;
-
-    fn text(text: &str) -> Box<dyn Block> {
-        Box::new(Text { text: text.into() })
-    }
 
     fn png() -> String {
         base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nrest")
     }
 
-    /// Each block of `content`, text as itself and an image as `<image>`.
-    fn shown(content: &Content) -> Vec<String> {
-        content
+    /// Each item of a result, text as itself and an image as `<image>`.
+    fn shown(items: &[Part]) -> Vec<String> {
+        items
             .iter()
-            .map(|block| match block.as_any().downcast_ref::<Text>() {
-                Some(text) => text.text.clone(),
-                None => "<image>".into(),
+            .map(|item| match item {
+                Part::Json(Value::String(text)) => text.clone(),
+                _ => "<image>".into(),
             })
             .collect()
     }
@@ -338,11 +293,11 @@ mod tests {
     fn items_and_console_lines_share_the_item_limit() {
         let mut output = Output::new(&Limits::default());
         for _ in 0..512 {
-            output.add(text("")).unwrap();
+            output.add_text(String::new()).unwrap();
             output.log(String::new()).unwrap();
         }
-        assert!(output.add(text("")).unwrap_err().to_string().contains("item count"));
-        assert!(output.log(String::new()).unwrap_err().to_string().contains("item count"));
+        assert!(matches!(output.add_text(String::new()), Err(Refused::Items)));
+        assert!(matches!(output.log(String::new()), Err(Refused::Items)));
     }
 
     #[test]
@@ -350,10 +305,10 @@ mod tests {
         let block = Text { text: "\n文".into() };
         let cap = serde_json::to_vec(&vec![&block as &dyn Block]).unwrap().len();
         let limits = Limits { output_bytes: cap, ..Default::default() };
-        Output::new(&limits).add(text("\n文")).unwrap();
+        Output::new(&limits).add_text("\n文".into()).unwrap();
         let limits = Limits { output_bytes: cap - 1, ..Default::default() };
         let mut output = Output::new(&limits);
-        assert!(output.add(text("\n文")).is_err());
+        assert!(matches!(output.add_text("\n文".into()), Err(Refused::Bytes)));
         assert!(output.items.is_empty());
     }
 
@@ -361,9 +316,9 @@ mod tests {
     fn the_result_has_a_header_numbered_text_items_and_console_lines_last() {
         let mut output = Output::new(&Limits::default());
         output.log("first log".into()).unwrap();
-        output.add(text("one")).unwrap();
-        output.add(Box::new(Image { media_type: "image/png".into(), data: png() })).unwrap();
-        output.add(text("two\n")).unwrap();
+        output.add_text("one".into()).unwrap();
+        output.add_image(Image { media_type: "image/png".into(), data: png() }).unwrap();
+        output.add_text("two\n".into()).unwrap();
         output.log("second log".into()).unwrap();
         output.notice("A notice.");
         output.notice("A notice.");
@@ -381,7 +336,7 @@ mod tests {
     #[test]
     fn a_failed_script_keeps_its_output_and_ends_with_the_error() {
         let mut output = Output::new(&Limits::default());
-        output.add(text("partial")).unwrap();
+        output.add_text("partial".into()).unwrap();
         let content = output.render(Duration::ZERO, Some("Error: boom"));
         assert_eq!(
             shown(&content),

@@ -12,7 +12,7 @@ pub mod write_file;
 pub use bash::BashOptions;
 pub use bash::BashTool;
 pub use edit_file::EditFileTool;
-pub use error::ToolError;
+pub use error::Error;
 pub use filesystem::FileOptions;
 pub use read_file::ReadFileOptions;
 pub use read_file::ReadFileTool;

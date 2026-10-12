@@ -7,12 +7,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_codemode::CodeTool;
 use harness_codemode::Vm;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Image;
 use harness_core::Tool;
+use harness_core::ToolError;
 use harness_core::ToolOutput;
+use harness_core::ToolValue;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -103,12 +104,16 @@ impl Tool for Typed {
     fn description(&self) -> &str {
         "Take every shape."
     }
-    async fn call(&self, _input: Everything, _cx: Cx) -> harness_core::Result<Vec<Shape>> {
+    async fn call(
+        &self,
+        _input: Everything,
+        _cx: Cx,
+    ) -> harness_core::Result<Vec<Shape>, ToolError> {
         Ok(Vec::new())
     }
 }
 
-/// A tool with hand-written schemas.
+/// A tool with hand-written schemas; its output is a string unless given.
 struct Raw(&'static str, Value, Option<Value>);
 
 #[async_trait]
@@ -122,10 +127,10 @@ impl DynTool for Raw {
     fn schema(&self) -> Value {
         self.1.clone()
     }
-    fn output_schema(&self) -> Option<Value> {
-        self.2.clone()
+    fn output_schema(&self) -> Value {
+        self.2.clone().unwrap_or_else(|| json!({"type": "string"}))
     }
-    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<Content> {
+    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
         unreachable!()
     }
 }
@@ -199,7 +204,11 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
 
 /// The description a code tool over `tools` shows the model.
 fn description(tools: Vec<Arc<dyn DynTool>>) -> String {
-    let code = CodeTool::new(Arc::new(Vm::new().unwrap()), tools).unwrap();
+    let code = tools
+        .into_iter()
+        .fold(CodeTool::builder(Arc::new(Vm::new().unwrap())), |code, tool| code.dyn_tool(tool))
+        .build()
+        .unwrap();
     DynTool::description(&code).to_string()
 }
 

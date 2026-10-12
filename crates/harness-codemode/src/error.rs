@@ -10,6 +10,9 @@ pub enum Error {
     /// Two tools share a name.
     #[error("two tools are named `{0}`")]
     DuplicateTool(String),
+    /// A tool is a code tool, which runs only when the model calls it.
+    #[error("`{0}` is a code tool, which a program cannot call")]
+    CodeTool(String),
     /// The guest does not compile, or lacks the imports, exports or memory the host expects.
     #[error("invalid guest: {0}")]
     Guest(String),

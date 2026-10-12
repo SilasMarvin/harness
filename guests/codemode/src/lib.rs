@@ -137,22 +137,26 @@ fn drive(
     })?;
     let mut jobs = 0;
     let mut response = vec![0u8; bridge_bytes];
-    loop {
-        // After exit(), the program has ended, however much of it is left to unwind.
-        let exited = context.with(|cx| {
+    // After exit(), the program has ended, however much of it is left to unwind.
+    let exited = || {
+        context.with(|cx| {
             let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
             api.get::<_, Function>("exited")
                 .and_then(|exited| exited.call::<_, bool>(()))
                 .map_err(|e| describe(&cx, &api, e))
-        })?;
-        if exited {
+        })
+    };
+    // A failure that exit() caused, by unwinding user code the host ran, ends the run instead.
+    let unless_exited = |error: String| if exited()? { Ok(()) } else { Err(error) };
+    loop {
+        if exited()? {
             return Ok(());
         }
         if *rejection_overflow.borrow() {
             return Err("Unhandled Promise rejection count exceeds bound".into());
         }
         let jobs_pending = rt.is_job_pending();
-        let completed = context.with(|cx| {
+        let completed = match context.with(|cx| {
             let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
             let main = main.clone().restore(&cx).map_err(|e| e.to_string())?;
             match main.state() {
@@ -174,13 +178,19 @@ fn drive(
                         .map_err(|e| describe(&cx, &api, e))
                 }
             }
-        })?;
+        }) {
+            Ok(completed) => completed,
+            Err(error) => return unless_exited(error),
+        };
         if completed.is_some() {
             // Getters and toJSON can reject Promises while the return value is serialized.
-            context.with(|cx| {
+            let rejections = context.with(|cx| {
                 let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
                 check_rejections(&cx, &api, rejected, rejection_overflow)
-            })?;
+            });
+            if let Err(error) = rejections {
+                return unless_exited(error);
+            }
             // Serializing it may also queue jobs, which are reported without running more code.
             if !jobs_pending && rt.is_job_pending() {
                 discard_jobs();

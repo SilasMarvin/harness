@@ -7,6 +7,7 @@ use thiserror::Error;
 use crate::id::AgentId;
 use crate::provider::ProviderError;
 use crate::provider::StopReason;
+use crate::tool::ToolValue;
 
 /// Every error harness-core and its extensions report. Cheap to clone.
 #[derive(Clone, Debug, Error)]
@@ -102,10 +103,6 @@ pub enum Error {
     #[error("the request was withdrawn before the reply arrived")]
     RequestWithdrawn,
 
-    /// A tool call failed. The message alone is shown to the model as the tool's error result.
-    #[error("tool error: {0}")]
-    Tool(String),
-
     /// For extensions (journals, tools) doing I/O.
     #[error("io error: {0}")]
     Io(Arc<std::io::Error>),
@@ -158,5 +155,77 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-/// `Result` with [`Error`](enum@Error).
-pub type Result<T> = std::result::Result<T, Error>;
+/// `Result` with [`Error`](enum@Error), unless another error is given.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// How a tool call failed: the tool failed, and says so to the model, or the call was stopped.
+#[derive(Clone, Debug)]
+pub enum ToolError {
+    /// The tool failed. The model sees this value as the call's error result, and a program that
+    /// made the call receives it as the error's `value`.
+    Failed(ToolValue),
+    /// The call was stopped before it finished. If its agent was cancelled or the harness shut
+    /// down, the call gets the result the stop writes; otherwise the model sees what stopped it.
+    Stopped(Stop),
+}
+
+/// What stopped a tool call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// The agent, or the call the tool ran under, was cancelled.
+    Cancelled,
+    /// The harness shut down.
+    ShutDown,
+}
+
+impl ToolError {
+    /// A failure the model sees as `text`.
+    pub fn message(text: impl Into<String>) -> Self {
+        ToolError::Failed(ToolValue::text(text))
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ToolError::Failed(value) => value.fmt(f),
+            ToolError::Stopped(stop) => Error::from(*stop).fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+/// A cancellation or shutdown stops the call; any other error fails it with its message. A
+/// journal failure needs nothing more: the agent's writer keeps it, refuses every later write, and
+/// the agent finishes with it.
+impl From<Error> for ToolError {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Cancelled => ToolError::Stopped(Stop::Cancelled),
+            Error::ShutDown => ToolError::Stopped(Stop::ShutDown),
+            e => ToolError::message(e.to_string()),
+        }
+    }
+}
+
+impl From<Stop> for Error {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Cancelled => Error::Cancelled,
+            Stop::ShutDown => Error::ShutDown,
+        }
+    }
+}
+
+impl From<std::io::Error> for ToolError {
+    fn from(e: std::io::Error) -> Self {
+        ToolError::message(e.to_string())
+    }
+}
+
+impl From<serde_json::Error> for ToolError {
+    fn from(e: serde_json::Error) -> Self {
+        ToolError::message(e.to_string())
+    }
+}

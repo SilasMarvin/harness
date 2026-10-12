@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use harness_core::Cx;
 use harness_core::Tool;
+use harness_core::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::Error;
 use crate::FileOptions;
-use crate::ToolError;
 use crate::filesystem;
 
 /// The `write_file` tool. Runs unconfined with the host process's authority.
@@ -28,12 +29,12 @@ pub struct WriteFileTool {
 
 impl WriteFileTool {
     /// Creates a writer with an absolute working directory and a 10 MiB file limit.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, ToolError> {
+    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, Error> {
         Self::with_options(cwd, FileOptions::default())
     }
 
     /// Creates a writer with explicit file limits.
-    pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, ToolError> {
+    pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, Error> {
         options.validate()?;
         Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options })
     }
@@ -72,7 +73,7 @@ impl Tool for WriteFileTool {
         "Create or replace a UTF-8 file with the complete supplied content, within the configured size limit (10 MiB by default). Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path and UTF-8 byte count. External writers are not coordinated."
     }
 
-    async fn call(&self, input: WriteFileInput, cx: Cx) -> harness_core::Result<WriteFileOutput> {
+    async fn call(&self, input: WriteFileInput, cx: Cx) -> Result<WriteFileOutput, ToolError> {
         let WriteFileInput { file_path, content } = input;
         let path = filesystem::resolve_path(&self.cwd, &file_path)?;
         filesystem::check_size(&path, content.len(), self.options.max_file_bytes)?;

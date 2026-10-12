@@ -34,6 +34,7 @@ use harness_core::Request;
 use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::Tool;
+use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use harness_core::Usage;
@@ -261,7 +262,7 @@ impl Tool for EchoTool {
         "Echo the given text back."
     }
 
-    async fn call(&self, input: EchoInput, _cx: Cx) -> harness_core::Result<String> {
+    async fn call(&self, input: EchoInput, _cx: Cx) -> harness_core::Result<String, ToolError> {
         Ok(format!("echoed: {}", input.text))
     }
 }

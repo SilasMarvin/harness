@@ -85,8 +85,9 @@ const RESERVED: &[&str] = &[
 const INTRO: &str = "Run JavaScript that calls other tools. `source` runs as the body of an \
 async function in a QuickJS sandbox, so top-level `await` and `return` work. There is no file \
 system, network, timers, or state between runs.
-- `await tools.<name>(args)` resolves to the result its declaration gives, and rejects with an \
-Error when the call fails; a tool whose name is not an identifier is `tools[\"name\"]`. Run \
+- `await tools.<name>(args)` resolves to the result its declaration gives. When the call fails it \
+rejects with an Error whose message says why and whose `value`, if set, is the tool's failure \
+value. A tool whose name is not an identifier is `tools[\"name\"]`. Run \
 independent calls at once with `Promise.all` or `Promise.allSettled`. Calls still running when the \
 script ends are cancelled. Calls that finished keep their effects even if the script fails.";
 
@@ -123,13 +124,11 @@ pub(crate) fn description(tools: &[Arc<dyn DynTool>]) -> String {
 fn section(tool: &dyn DynTool, aliases: &mut Aliases) -> String {
     let prefix = pascal_case(tool.name());
     let input = input_type(tool, &prefix, aliases);
-    let output = match tool.output_schema() {
-        // A tool without an output schema resolves to its text.
-        None => "string".into(),
-        Some(schema) if schema == <Image as ToolOutput>::schema() => "NativeImage".into(),
-        Some(schema) => {
-            Printer::new(&schema, tool.name(), "output", &prefix, aliases, true).render()
-        }
+    let schema = tool.output_schema();
+    let output = if schema == <Image as ToolOutput>::schema() {
+        "NativeImage".into()
+    } else {
+        Printer::new(&schema, tool.name(), "output", &prefix, aliases, true).render()
     };
     let mut declaration = String::new();
     for name in std::mem::take(&mut aliases.created) {
@@ -549,17 +548,18 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use harness_core::Content;
     use harness_core::Cx;
     use harness_core::DynTool;
     use harness_core::Image;
+    use harness_core::ToolError;
     use harness_core::ToolOutput;
+    use harness_core::ToolValue;
     use serde_json::Value;
     use serde_json::json;
 
     use super::description;
 
-    /// A tool with the given name and schemas.
+    /// A tool with the given name, input schema, and output schema, a string's by default.
     struct Schemas(&'static str, Value, Option<Value>);
 
     #[async_trait]
@@ -573,10 +573,10 @@ mod tests {
         fn schema(&self) -> Value {
             self.1.clone()
         }
-        fn output_schema(&self) -> Option<Value> {
-            self.2.clone()
+        fn output_schema(&self) -> Value {
+            self.2.clone().unwrap_or_else(|| json!({"type": "string"}))
         }
-        async fn call(&self, _: Value, _: Cx) -> harness_core::Result<Content> {
+        async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
             unreachable!()
         }
     }
@@ -637,16 +637,9 @@ declare const tools: {
     }
 
     #[test]
-    fn a_tool_without_an_output_schema_resolves_to_text_and_an_image_to_a_native_image() {
+    fn an_image_result_is_a_native_image() {
         let input = json!({"type": "object", "properties": {}});
-        let actual = declare_all(vec![
-            ("plain", input.clone(), None),
-            ("shot", input, Some(<Image as ToolOutput>::schema())),
-        ]);
-        assert!(
-            actual.contains("plain(args: Record<string, unknown>): Promise<string>;"),
-            "{actual}"
-        );
+        let actual = declare("shot", input, Some(<Image as ToolOutput>::schema()));
         assert!(
             actual.contains("shot(args: Record<string, unknown>): Promise<NativeImage>;"),
             "{actual}"

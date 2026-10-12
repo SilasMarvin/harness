@@ -5,15 +5,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Agent;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Limit;
 use harness_core::Role;
-use harness_core::Text;
+use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolValue;
 use harness_core::Usage;
 use harness_core::text_of;
 use harness_middleware::Budget;
@@ -215,11 +215,14 @@ impl DynTool for SpawnChild {
     fn schema(&self) -> Value {
         json!({"type": "object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let child =
             Agent::new(ScriptedProvider::builder().text("child done").build(), Arc::new(Chat));
         let reply = cx.spawn(child).prompt("go").execute().await?.join().await?;
-        Ok(vec![Box::new(Text { text: reply.text() })])
+        Ok(ToolValue::text(reply.text()))
     }
 }
 

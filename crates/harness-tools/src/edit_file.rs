@@ -4,11 +4,12 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use harness_core::Cx;
 use harness_core::Tool;
+use harness_core::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::Error;
 use crate::FileOptions;
-use crate::ToolError;
 use crate::filesystem;
 use crate::text_edits::Edit;
 use crate::text_edits::apply_edits;
@@ -40,12 +41,12 @@ pub struct EditFileTool {
 
 impl EditFileTool {
     /// Creates an editor with an absolute working directory and a 10 MiB file limit.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, ToolError> {
+    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, Error> {
         Self::with_options(cwd, FileOptions::default())
     }
 
     /// Creates an editor with an absolute working directory and explicit file limits.
-    pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, ToolError> {
+    pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, Error> {
         options.validate()?;
         Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options })
     }
@@ -64,7 +65,7 @@ impl Tool for EditFileTool {
         DESCRIPTION
     }
 
-    async fn call(&self, input: EditFileInput, cx: Cx) -> harness_core::Result<String> {
+    async fn call(&self, input: EditFileInput, cx: Cx) -> Result<String, ToolError> {
         let EditFileInput { path, edits } = input;
         if edits.is_empty() {
             return Err(filesystem::invalid("edits must contain at least one replacement").into());

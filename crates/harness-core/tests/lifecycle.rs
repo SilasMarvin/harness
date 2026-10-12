@@ -22,7 +22,9 @@ use harness_core::Role;
 use harness_core::Session;
 use harness_core::Signal;
 use harness_core::Text;
+use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolValue;
 use harness_core::text_of;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -209,11 +211,14 @@ impl harness_core::DynTool for SpawnTool {
     fn schema(&self) -> serde_json::Value {
         json!({"type": "object"})
     }
-    async fn call(&self, _input: serde_json::Value, cx: Cx) -> Result<harness_core::Content> {
+    fn output_schema(&self) -> serde_json::Value {
+        json!({})
+    }
+    async fn call(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let spawn = cx.spawn(idle());
         let spawn = if self.detached { spawn.detached() } else { spawn };
         let child = spawn.execute().await?;
-        Ok(harness_core::text_content(child.id().to_string()))
+        Ok(ToolValue::text(child.id().to_string()))
     }
 }
 
@@ -313,9 +318,12 @@ impl harness_core::DynTool for StopsOnCancel {
     fn schema(&self) -> serde_json::Value {
         json!({"type": "object"})
     }
-    async fn call(&self, _input: serde_json::Value, cx: Cx) -> Result<harness_core::Content> {
+    fn output_schema(&self) -> serde_json::Value {
+        json!({})
+    }
+    async fn call(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
         cx.cancel_token().cancelled().await;
-        Err(Error::Cancelled)
+        Err(Error::Cancelled.into())
     }
 }
 

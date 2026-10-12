@@ -14,6 +14,7 @@ use harness_core::Harness;
 use harness_core::Json;
 use harness_core::Text;
 use harness_core::Tool;
+use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_middleware::SchemaValidation;
 use harness_testing::ScriptedProvider;
@@ -45,10 +46,11 @@ impl Tool for Double {
     fn description(&self) -> &str {
         "Double a number."
     }
-    async fn call(&self, input: Number, _cx: Cx) -> harness_core::Result<Number> {
-        let value = input.value.checked_mul(2).ok_or_else(|| {
-            harness_core::Error::Tool("the double does not fit in 64 bits".into())
-        })?;
+    async fn call(&self, input: Number, _cx: Cx) -> Result<Number, ToolError> {
+        let value = input
+            .value
+            .checked_mul(2)
+            .ok_or_else(|| ToolError::message("the double does not fit in 64 bits"))?;
         Ok(Number { value })
     }
 }
@@ -65,14 +67,17 @@ impl Tool for Shout {
     fn description(&self) -> &str {
         "Uppercase some text."
     }
-    async fn call(&self, input: Words, _cx: Cx) -> harness_core::Result<Words> {
+    async fn call(&self, input: Words, _cx: Cx) -> Result<Words, ToolError> {
         Ok(Words { value: input.value.to_uppercase() })
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let code = CodeTool::new(Arc::new(Vm::new()?), vec![Arc::new(Double), Arc::new(Shout)])?;
+    let code = CodeTool::builder(Arc::new(Vm::new()?))
+        .tool(Arc::new(Double))
+        .tool(Arc::new(Shout))
+        .build()?;
 
     let provider = ScriptedProvider::new([
         Step::tool_call(

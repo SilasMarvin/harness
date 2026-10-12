@@ -1,9 +1,8 @@
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::ensure;
-use harness_core::Content;
-use harness_core::Error;
-use harness_core::Text;
+use harness_core::ToolError;
+use harness_core::ToolValue;
 use serde_json::Value;
 use wasmtime::Caller;
 use wasmtime::Extern;
@@ -17,8 +16,7 @@ use crate::bounded::BoundedBuffer;
 use crate::bounded::ByteCounter;
 use crate::bounded::truncated;
 use crate::output::ImageError;
-use crate::output::script_text;
-use crate::output::script_value;
+use crate::output::Refused;
 use crate::output::validated_image;
 
 /// Added to the output, at most once, when the program returned with Promise continuations still
@@ -130,12 +128,11 @@ fn start(caller: &mut Caller<'_, HostState>, name: (i32, i32), input: (i32, i32)
     state.calls += 1;
     state.argument_bytes += argument_bytes;
     let id = state.calls;
-    let textual = state.textual.contains(&name);
     let (cx, tools) = (state.cx.clone(), state.tools.clone());
     let mut pending = state.pending.try_lock().expect("one host call runs at a time");
     pending.spawn(async move {
         let result = cx.invoke_tool(tools, &name, input).await;
-        Completion { id, argument_bytes, textual, result }
+        Completion { id, argument_bytes, result }
     });
     Ok(id as i32)
 }
@@ -169,21 +166,23 @@ fn emit(caller: &mut Caller<'_, HostState>, kind: i32, ptr: i32, len: i32) -> Re
         value => value.to_string(),
     };
     let added = match kind {
-        0 | 2 => output.add(Box::new(Text { text: text(value) })),
+        0 | 2 => output.add_text(text(value)),
         4 => output.log(text(value)),
-        1 => {
-            if output.images() >= state.config.max_images {
-                return Ok(-2);
-            }
-            match validated_image(&value, &state.config) {
-                Ok(image) => output.add(Box::new(image)),
-                Err(ImageError::Invalid) => return Ok(-3),
-                Err(ImageError::TooLarge) => return Ok(-5),
-            }
-        }
+        // Counted before decoding, so a program over the limit cannot make the host decode more.
+        1 if output.images() >= state.config.max_images => return Ok(-2),
+        1 => match validated_image(&value, &state.config) {
+            Ok(image) => output.add_image(image),
+            Err(ImageError::Invalid) => return Ok(-3),
+            Err(ImageError::TooLarge) => return Ok(-5),
+        },
         _ => return Ok(-4),
     };
-    Ok(if added.is_ok() { 0 } else { -1 })
+    Ok(match added {
+        Ok(()) => 0,
+        Err(Refused::Bytes) => -1,
+        Err(Refused::Images) => -2,
+        Err(Refused::Items) => -6,
+    })
 }
 
 fn host_error(caller: &Caller<'_, HostState>, error: anyhow::Error) -> wasmtime::Error {
@@ -194,19 +193,18 @@ fn host_error(caller: &Caller<'_, HostState>, error: anyhow::Error) -> wasmtime:
 /// Encode a finished call's result for the guest. A result too large for the bridge, or that a
 /// program cannot receive, is delivered as an error instead.
 fn deliver(state: &mut HostState, completion: Completion) -> Result<Vec<u8>> {
-    let Completion { id, argument_bytes, textual, result } = completion;
+    let Completion { id, argument_bytes, result } = completion;
     state.argument_bytes -= argument_bytes;
     let (cap, diagnostics) = (state.config.bridge_bytes, state.config.diagnostic_bytes);
-    encode(id, textual, result, cap, diagnostics).or_else(|error| {
+    encode(id, result, cap, diagnostics).or_else(|error| {
         let message = truncated(format_args!("{error:#}"), diagnostics);
-        encode(id, textual, Err(Error::Tool(message)), cap, diagnostics)
+        encode(id, Err(ToolError::message(message)), cap, diagnostics)
     })
 }
 
 fn encode(
     id: u32,
-    textual: bool,
-    result: harness_core::Result<Content>,
+    result: Result<ToolValue, ToolError>,
     cap: usize,
     diagnostics: usize,
 ) -> Result<Vec<u8>> {
@@ -221,20 +219,36 @@ fn encode(
         id: u32,
         ok: bool,
         error: &'a str,
+        value: Value,
     }
     let mut encoded = BoundedBuffer { bytes: Vec::new(), cap };
     match result {
-        Ok(content) => {
-            let mut counter = ByteCounter { remaining: cap, written: 0 };
-            serde_json::to_writer(&mut counter, &content)
+        Ok(value) => {
+            let value =
+                value.to_json().map_err(|e| anyhow!("the tool's result is not JSON: {e}"))?;
+            // The envelope around the value takes at most 64 bytes.
+            let mut counter = ByteCounter { remaining: cap.saturating_sub(64), written: 0 };
+            serde_json::to_writer(&mut counter, &value)
                 .map_err(|_| anyhow!("the tool's result exceeds the bridge limit"))?;
-            let value = if textual { script_text(&content)? } else { script_value(&content)? };
             let envelope = Success { id, ok: true, value };
             serde_json::to_writer(&mut encoded, &envelope)?;
         }
         Err(error) => {
             let message = truncated(format_args!("{error}"), cap.min(diagnostics));
-            serde_json::to_writer(&mut encoded, &Failure { id, ok: false, error: &message })?;
+            // A failure's value goes with its message when the bridge has room for both.
+            let value = match &error {
+                ToolError::Failed(value) => value.to_json().unwrap_or(Value::Null),
+                ToolError::Stopped(_) => Value::Null,
+            };
+            let room = cap.saturating_sub(message.len() * 6 + 64);
+            let mut counter = ByteCounter { remaining: room, written: 0 };
+            let value = if serde_json::to_writer(&mut counter, &value).is_ok() {
+                value
+            } else {
+                Value::Null
+            };
+            let failure = Failure { id, ok: false, error: &message, value };
+            serde_json::to_writer(&mut encoded, &failure)?;
         }
     }
     Ok(encoded.bytes)

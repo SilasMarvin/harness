@@ -13,7 +13,6 @@ use common::ToolLoop;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Harness;
@@ -28,10 +27,11 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::Spawn;
 use harness_core::SpawnReq;
-use harness_core::Text;
 use harness_core::ToolCall;
+use harness_core::ToolError;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
+use harness_core::ToolValue;
 use harness_core::project;
 use harness_core::text_of;
 use harness_testing::EchoTool;
@@ -137,7 +137,6 @@ async fn tool_panic_isolated() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_error_surfaces_as_is_error_result() {
     use async_trait::async_trait;
-    use harness_core::Content;
     use harness_core::Cx;
     use harness_core::DynTool;
     use harness_core::Result;
@@ -154,8 +153,11 @@ async fn tool_error_surfaces_as_is_error_result() {
         fn schema(&self) -> serde_json::Value {
             json!({"type": "object"})
         }
-        async fn call(&self, _: serde_json::Value, _: Cx) -> Result<Content> {
-            Err(harness_core::Error::Tool("oops".into()))
+        fn output_schema(&self) -> serde_json::Value {
+            json!({})
+        }
+        async fn call(&self, _: serde_json::Value, _: Cx) -> Result<ToolValue, ToolError> {
+            Err(ToolError::message("oops"))
         }
     }
 
@@ -191,8 +193,11 @@ impl DynTool for Strict {
     fn schema(&self) -> serde_json::Value {
         json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}})
     }
-    async fn call(&self, input: serde_json::Value, _cx: Cx) -> Result<Content> {
-        Ok(harness_core::text_content(input.to_string()))
+    fn output_schema(&self) -> serde_json::Value {
+        json!({})
+    }
+    async fn call(&self, input: serde_json::Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+        Ok(ToolValue::text(input.to_string()))
     }
 }
 
@@ -386,13 +391,17 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
     struct AliasAndAnswer;
     #[async_trait]
     impl Middleware<ToolCall> for AliasAndAnswer {
-        async fn handle(&self, mut invoke: ToolInvoke, next: Next<ToolCall>) -> Result<Content> {
+        async fn handle(
+            &self,
+            mut invoke: ToolInvoke,
+            next: Next<ToolCall>,
+        ) -> Result<ToolValue, ToolError> {
             match invoke.name.as_str() {
                 "say" => {
                     invoke.name = "echo".into();
                     next.run(invoke).await
                 }
-                "clock" => Ok(vec![Box::new(Text { text: "noon".into() })]),
+                "clock" => Ok(ToolValue::text("noon")),
                 _ => next.run(invoke).await,
             }
         }
@@ -447,9 +456,12 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
         fn schema(&self) -> serde_json::Value {
             json!({"type": "object"})
         }
-        async fn call(&self, _: serde_json::Value, cx: Cx) -> Result<Content> {
+        fn output_schema(&self) -> serde_json::Value {
+            json!({})
+        }
+        async fn call(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
             let greeting = cx.get::<Greeting>().map_or("missing", |g| g.0);
-            Ok(vec![Box::new(Text { text: greeting.into() })])
+            Ok(ToolValue::text(greeting))
         }
     }
 
@@ -466,9 +478,12 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
         fn schema(&self) -> serde_json::Value {
             json!({"type": "object"})
         }
-        async fn call(&self, _: serde_json::Value, cx: Cx) -> Result<Content> {
+        fn output_schema(&self) -> serde_json::Value {
+            json!({})
+        }
+        async fn call(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
             let msg = cx.spawn(self.0.clone()).prompt("go").execute().await?.join().await?;
-            Ok(vec![Box::new(Text { text: msg.text() })])
+            Ok(ToolValue::text(msg.text()))
         }
     }
 

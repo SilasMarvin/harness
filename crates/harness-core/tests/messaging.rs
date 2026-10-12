@@ -68,7 +68,9 @@ impl Policy for Requester {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let reply = session.cx().request(&self.to, text("ping"), Duration::MAX).await?;
         if session.try_signal().is_some() {
-            return Err(Error::Tool("the reply must not enter the requester's inbox".into()));
+            return Err(harness_core::Error::Policy(
+                "the reply must not enter the requester's inbox".into(),
+            ));
         }
         let from = reply.from().expect("replies are attributed");
         Ok(Arc::new(Message::assistant(format!("{from}|{}", text_of(reply.content())))))
@@ -150,7 +152,7 @@ impl Policy for SelfRequester {
         let request =
             tokio::spawn(async move { cx.request(&me, text("ping"), Duration::MAX).await });
         let Signal::Deliver(d) = session.next_signal().await? else {
-            return Err(Error::Tool("expected the request".into()));
+            return Err(harness_core::Error::Policy("expected the request".into()));
         };
         session.cx().reply(&d, text(&format!("re: {}", text_of(d.content())))).await?;
         let reply = request.await.expect("the request task")?;

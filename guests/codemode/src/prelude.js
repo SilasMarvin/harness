@@ -5,6 +5,7 @@
     const create = Object.create;
     const freeze = Object.freeze;
     const own = Function.call.bind(Object.prototype.hasOwnProperty);
+    const tag = Function.call.bind(Object.prototype.toString);
     const ErrorCtor = Error;
     const PromiseCtor = Promise;
     const StringCtor = String;
@@ -40,13 +41,19 @@
     }
 
     // The error's type and message, and where it was thrown; line numbers match the program's.
+    // Each property is read once, so a getter's side effects happen at most once.
     const describe = (error) => {
         try {
-            if (typeof error?.message !== 'string') return StringCtor(error);
-            const name = typeof error.name === 'string' ? error.name : 'Error';
-            const stack = typeof error.stack === 'string' ? error.stack.trimEnd() : '';
-            return stack ? `${name}: ${error.message}\n${stack}` : `${name}: ${error.message}`;
-        } catch { return 'The program threw a value that cannot be described'; }
+            const message = error?.message;
+            if (typeof message !== 'string') return StringCtor(error);
+            const name = error.name;
+            const stack = error.stack;
+            const label = typeof name === 'string' ? name : 'Error';
+            const trace = typeof stack === 'string' ? stack.trimEnd() : '';
+            return trace ? `${label}: ${message}\n${trace}` : `${label}: ${message}`;
+        } catch {
+            try { return tag(error); } catch { return 'The program threw a value that cannot be described'; }
+        }
     };
     const serialize = (value) => stringify(value, (_key, item) => {
         if (isPromise(item)) throw new ErrorCtor('Await Promise values before emitting or passing arguments');
@@ -78,7 +85,8 @@
         '-2': 'the output has as many images as it may',
         '-3': 'image() takes a NativeImage, an image block {type: "image", data, mimeType}, a base64 data: URL, or {image_url} holding one, of PNG, JPEG, GIF or WebP data',
         '-4': 'the output is not valid JSON',
-        '-5': 'the image exceeds the image size limit'
+        '-5': 'the image exceeds the image size limit',
+        '-6': 'the output has as many items as it may'
     };
     // Thrown by exit() to unwind the program, which has already ended.
     const EXIT = freeze(create(null));
@@ -125,8 +133,14 @@
             const entry = get(response.id);
             if (!entry) throw new ErrorCtor('Unknown native completion id');
             remove(response.id);
-            if (response.ok) entry.resolve(response.value);
-            else entry.reject(new ErrorCtor(response.error));
+            if (response.ok) {
+                entry.resolve(response.value);
+            } else {
+                // The failure's message, and its value when the bridge had room for it.
+                const error = new ErrorCtor(response.error);
+                if (response.value !== null) error.value = response.value;
+                entry.reject(error);
+            }
         },
         pending() { return pending.size; },
         finish(value) {

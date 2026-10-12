@@ -4,7 +4,8 @@ use harness_core::Block;
 use harness_core::Cx;
 use harness_core::Text;
 use harness_core::Tool;
-use harness_tools::ToolError;
+use harness_core::ToolError;
+use harness_tools::Error as ToolsError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -40,10 +41,10 @@ impl Tool for BroadcastTool {
         "Send a message to every peer. With wait_for_response, blocks until at least one peer replies."
     }
 
-    async fn call(&self, input: BroadcastArgs, cx: Cx) -> harness_core::Result<String> {
+    async fn call(&self, input: BroadcastArgs, cx: Cx) -> harness_core::Result<String, ToolError> {
         let BroadcastArgs { content, wait_for_response } = input;
         if content.trim().is_empty() {
-            return Err(ToolError::InvalidArguments {
+            return Err(ToolsError::InvalidArguments {
                 message: "content must be non-empty".into(),
             }
             .into());

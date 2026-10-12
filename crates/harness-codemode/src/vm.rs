@@ -1,6 +1,5 @@
 mod bridge;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -11,9 +10,12 @@ use anyhow::anyhow;
 use anyhow::bail;
 use anyhow::ensure;
 use harness_core::CancelCause;
-use harness_core::Content;
 use harness_core::Cx;
+use harness_core::Part;
+use harness_core::Stop;
+use harness_core::ToolError;
 use harness_core::ToolSet;
+use harness_core::ToolValue;
 use serde_json::Value;
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -33,7 +35,6 @@ use crate::Error;
 use crate::Limits;
 use crate::bounded::truncated;
 use crate::output::Output;
-use crate::output::as_text;
 
 /// The QuickJS guest `mise run build-guest` builds from `guests/codemode`.
 const GUEST: &[u8] = include_bytes!("../guest.wasm");
@@ -50,8 +51,6 @@ struct HostState {
     /// at a time, so the lock is never contended.
     pending: Calls,
     argument_bytes: usize,
-    /// The tools without an output schema, whose results a program receives as text.
-    textual: Arc<HashSet<String>>,
     /// What the program has output so far. [`Vm::run`] shares it, so a run that fails or times
     /// out keeps it.
     output: Arc<Mutex<Output>>,
@@ -62,9 +61,7 @@ type Calls = Arc<tokio::sync::Mutex<JoinSet<Completion>>>;
 struct Completion {
     id: u32,
     argument_bytes: usize,
-    /// Whether the program receives the result as text.
-    textual: bool,
-    result: harness_core::Result<Content>,
+    result: Result<ToolValue, ToolError>,
 }
 
 /// The compiled QuickJS guest and its [`Limits`], shared by every run. Each run gets a fresh
@@ -100,30 +97,27 @@ impl Vm {
     }
 
     /// Run `source` over `tools`, of which the program may call those in `names`, for at most
-    /// `timeout`, and receives the results of those in `textual` as text. When the run ends, the
-    /// tool calls it left running are cancelled and the result says how many. A run that fails
-    /// keeps its output, in a tool error.
+    /// `timeout`. When the run ends, the tool calls it left running are cancelled and the result
+    /// says how many. A run that fails keeps its output, in a failed call.
     pub(crate) async fn run(
         &self,
         source: &str,
         names: &[String],
-        textual: &Arc<HashSet<String>>,
         tools: &Arc<ToolSet>,
         cx: Cx,
         timeout: Duration,
-    ) -> harness_core::Result<Content> {
+    ) -> Result<Vec<Part>, ToolError> {
         let started = Instant::now();
         let cancel = cx.cancel_token();
         let calls = Calls::default();
         let output = Arc::new(Mutex::new(Output::new(&self.limits)));
-        let execute =
-            self.execute(source, names, textual, tools, cx.clone(), calls.clone(), output.clone());
+        let execute = self.execute(source, names, tools, cx.clone(), calls.clone(), output.clone());
         let failure = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(match cx.cancel_cause() {
-                Some(CancelCause::ShutDown) => harness_core::Error::ShutDown,
-                _ => harness_core::Error::Cancelled,
-            }),
+            _ = cancel.cancelled() => Err(ToolError::Stopped(match cx.cancel_cause() {
+                Some(CancelCause::ShutDown) => Stop::ShutDown,
+                _ => Stop::Cancelled,
+            })),
             result = tokio::time::timeout(timeout, execute) => Ok(match result {
                 Err(_) => Some(format!("the program ran past its {} ms timeout", timeout.as_millis())),
                 Ok(Err(error)) => Some(format!("{error:#}")),
@@ -152,19 +146,17 @@ impl Vm {
         }
         let error =
             failure.map(|error| truncated(format_args!("{error}"), self.limits.diagnostic_bytes));
-        let content = output.render(started.elapsed(), error.as_deref());
+        let items = output.render(started.elapsed(), error.as_deref());
         match error {
-            None => Ok(content),
-            Some(_) => Err(harness_core::Error::Tool(as_text(&content))),
+            None => Ok(items),
+            Some(_) => Err(ToolError::Failed(ToolValue::Parts(items))),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
         code: &str,
         names: &[String],
-        textual: &Arc<HashSet<String>>,
         tools: &Arc<ToolSet>,
         cx: Cx,
         calls: Calls,
@@ -194,7 +186,6 @@ impl Vm {
                 config: limits.clone(),
                 pending: calls,
                 argument_bytes: 0,
-                textual: textual.clone(),
                 output,
             },
         );

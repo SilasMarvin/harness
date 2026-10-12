@@ -5,10 +5,11 @@ use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Text;
 use harness_core::Tool;
+use harness_core::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::error::ToolError;
+use crate::error::Error;
 
 const DESCRIPTION: &str = r#"Delegate a task to a sub-agent and return the text of its final response. Pass a self-contained task description as `prompt`. The sub-agent's tools, model, and instructions were fixed when this tool was configured and may differ from yours."#;
 
@@ -47,11 +48,11 @@ impl Tool for TaskTool {
         DESCRIPTION
     }
 
-    async fn call(&self, input: TaskInput, cx: Cx) -> harness_core::Result<String> {
+    async fn call(&self, input: TaskInput, cx: Cx) -> Result<String, ToolError> {
         let TaskInput { prompt } = input;
         if prompt.trim().is_empty() {
             return Err(
-                ToolError::InvalidArguments { message: "prompt must be non-empty".into() }.into()
+                Error::InvalidArguments { message: "prompt must be non-empty".into() }.into()
             );
         }
         let mut handle = cx
@@ -69,9 +70,7 @@ impl Tool for TaskTool {
             .map(|text| text.text.as_str())
             .collect();
         if texts.is_empty() {
-            return Err(
-                ToolError::Execution { message: "sub-agent returned no content".into() }.into()
-            );
+            return Err(Error::Execution { message: "sub-agent returned no content".into() }.into());
         }
         Ok(texts.join("\n"))
     }
@@ -79,10 +78,10 @@ impl Tool for TaskTool {
 
 /// Cancellation and shutdown pass through unchanged; any other error is reported as the
 /// sub-agent's.
-fn sub_agent_error(what: &str, e: harness_core::Error) -> harness_core::Error {
+fn sub_agent_error(what: &str, e: harness_core::Error) -> ToolError {
     match e {
-        harness_core::Error::Cancelled | harness_core::Error::ShutDown => e,
-        e => ToolError::Execution { message: format!("sub-agent {what}: {e}") }.into(),
+        harness_core::Error::Cancelled | harness_core::Error::ShutDown => e.into(),
+        e => Error::Execution { message: format!("sub-agent {what}: {e}") }.into(),
     }
 }
 
@@ -103,7 +102,6 @@ mod tests {
     use harness_core::Outcome;
     use harness_core::Spawn;
     use harness_core::SpawnReq;
-    use harness_core::text_of;
     use harness_policies::Chat;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
@@ -298,7 +296,7 @@ mod tests {
         let cx = Cx::for_test(&harness);
         let out =
             DynTool::call(&tool, json!({ "prompt": "do the thing" }), cx).await.expect("task call");
-        assert_eq!(text_of(&out), "sub-agent reply");
+        assert_eq!(out.to_string(), "sub-agent reply");
         harness.shutdown().await;
     }
 
