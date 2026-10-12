@@ -16,6 +16,7 @@ use harness_core::Request;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::Text;
+use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::text_of;
 use harness_policies::Action;
@@ -157,7 +158,10 @@ async fn prompt_and_schema_bytes_are_stable_across_order_and_body_changes() {
         first.tools[0].schema,
         json!({
             "type": "object",
-            "properties": {"name": {"type": "string"}},
+            "properties": {"name": {
+                "type": "string",
+                "description": "The skill's exact name, as the system prompt lists it."
+            }},
             "required": ["name"],
             "additionalProperties": false
         })
@@ -171,19 +175,23 @@ async fn reader_returns_exact_bodies_and_rejects_unknown_or_invalid_arguments() 
     let agent = catalog(false, REVIEW).attach(Agent::new(provider, Arc::new(Chat)), "").unwrap();
     let reader = agent.tools()[0].clone();
     let cx = Cx::for_test(&harness);
-    assert_eq!(text_of(&reader.call(json!({"name": "review"}), cx.clone()).await.unwrap()), REVIEW);
     assert_eq!(
-        text_of(&reader.call(json!({"name": "release-notes"}), cx.clone()).await.unwrap()),
+        reader.call(json!({"name": "review"}), cx.clone()).await.unwrap().to_string(),
+        REVIEW
+    );
+    assert_eq!(
+        reader.call(json!({"name": "release-notes"}), cx.clone()).await.unwrap().to_string(),
         NOTES
     );
     for invalid in
         [json!({}), json!({"name": 42}), json!({"name": "review", "extra": true}), json!("review")]
     {
-        assert!(matches!(reader.call(invalid, cx.clone()).await,
-            Err(harness_core::Error::Tool(message)) if message.starts_with("invalid read_skill arguments:")));
+        let error = reader.call(invalid, cx.clone()).await.unwrap_err();
+        assert!(matches!(error, ToolError::Failed(_)), "{error:?}");
+        assert!(error.to_string().starts_with("invalid arguments:"), "{error}");
     }
-    assert!(matches!(reader.call(json!({"name": "Review"}), cx).await,
-        Err(harness_core::Error::Tool(message)) if message == "unknown skill: Review"));
+    let error = reader.call(json!({"name": "Review"}), cx).await.unwrap_err();
+    assert!(matches!(&error, ToolError::Failed(_)) && error.to_string() == "unknown skill: Review");
     harness.shutdown().await;
 }
 

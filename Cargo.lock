@@ -920,6 +920,7 @@ dependencies = [
  "harness-policies",
  "harness-testing",
  "harness-tools",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror",

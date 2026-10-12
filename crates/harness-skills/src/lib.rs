@@ -36,14 +36,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_core::Agent;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Tool;
-use harness_core::text_content;
+use harness_core::ToolError;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value;
-use serde_json::json;
 
 const READ_SKILL: &str = "read_skill";
 
@@ -167,14 +165,19 @@ impl Skills {
 
 struct ReadSkill(Skills);
 
-#[derive(Deserialize)]
+/// What `read_skill` takes.
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadSkillInput {
+    /// The skill's exact name, as the system prompt lists it.
     name: String,
 }
 
 #[async_trait]
 impl Tool for ReadSkill {
+    type Input = ReadSkillInput;
+    type Output = String;
+
     fn name(&self) -> &str {
         READ_SKILL
     }
@@ -183,23 +186,10 @@ impl Tool for ReadSkill {
         "Load the full instructions for an available skill by its exact name."
     }
 
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"],
-            "additionalProperties": false
-        })
-    }
-
-    async fn call(&self, input: Value, _cx: Cx) -> harness_core::Result<Content> {
-        let input: ReadSkillInput = serde_json::from_value(input).map_err(|error| {
-            harness_core::Error::Tool(format!("invalid read_skill arguments: {error}"))
-        })?;
-        let skill =
-            self.0.catalog.by_name.get(&input.name).ok_or_else(|| {
-                harness_core::Error::Tool(format!("unknown skill: {}", input.name))
-            })?;
-        Ok(text_content(skill.prompt.clone()))
+    async fn call(&self, input: ReadSkillInput, _cx: Cx) -> Result<String, ToolError> {
+        match self.0.catalog.by_name.get(&input.name) {
+            Some(skill) => Ok(skill.prompt.clone()),
+            None => Err(ToolError::message(format!("unknown skill: {}", input.name))),
+        }
     }
 }
