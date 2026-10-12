@@ -233,6 +233,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         let (child_id, inbox, router) = mailbox.into_parts();
         let running = Running { id: child_id, inbox: inbox.shared().clone(), router };
         let live = req.reservation;
+        let scopes = req.scopes;
         let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
 
         let is_resumed = req.resumed.is_some();
@@ -313,7 +314,7 @@ impl Terminal<Spawn> for SpawnTerminal {
                 running.inbox.close();
                 let cause = agent_cx.cancel_cause();
                 // Sub-agents never outlive their parent.
-                agent_cx.inner.children.cancel();
+                agent_cx.inner.children.close().await;
                 let result = match result {
                     Err(Error::Cancelled) if cause == Some(CancelCause::ShutDown) => {
                         Err(Error::ShutDown)
@@ -325,6 +326,7 @@ impl Terminal<Spawn> for SpawnTerminal {
                 // `AgentSpawned`.
                 drop(running);
                 drop(live);
+                drop(scopes);
                 result
             }
         });

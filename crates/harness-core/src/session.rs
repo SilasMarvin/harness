@@ -220,18 +220,23 @@ impl Session {
     /// [`checkpoint_context`](Self::checkpoint_context), so the request reflects any compaction.
     /// With no context layers it changes nothing.
     ///
-    /// Call it outside any timeout or race: dropping it while the checkpoint is being written has
-    /// the same effect as dropping `checkpoint_context`. A middleware error leaves the history
-    /// unchanged. Fails with [`Error::UnansweredToolUses`] while tool uses are unanswered.
+    /// Sub-agents the context middleware spawned are cancelled once the chain returns, and this
+    /// waits for them. Call it outside any timeout or race: dropping it while the checkpoint is
+    /// being written has the same effect as dropping `checkpoint_context`. A middleware error
+    /// leaves the history unchanged. Fails with [`Error::UnansweredToolUses`] while tool uses are
+    /// unanswered.
     pub async fn build_request(&mut self) -> Result<Request> {
         self.check_consistent()?;
         self.check_answered()?;
+        let (cx, scope) = self.cx.clone().scoped();
         let input = ContextUpdateReq {
             messages: self.history.clone(),
             last_reply: self.last_reply.clone(),
-            cx: self.cx.clone(),
+            cx,
         };
-        let replacement = self.context_chain.clone().run(input).await?;
+        let replacement = self.context_chain.clone().run(input).await;
+        scope.close().await;
+        let replacement = replacement?;
         if replacement.len() != self.history.len()
             || !replacement.iter().zip(&self.history).all(|(a, b)| Arc::ptr_eq(a, b))
         {
@@ -416,27 +421,35 @@ impl Session {
     }
 
     /// Runs the model chain with `cx`, failing with [`Error::Cancelled`] as soon as the agent is
-    /// cancelled, whatever the middleware is waiting on.
+    /// cancelled, whatever the middleware is waiting on. Sub-agents the middleware spawned are
+    /// cancelled and waited for before it returns.
     async fn run_model_chain(&self, request: Request, cx: Cx) -> Result<Outcome> {
         let cancel = self.cx.cancel_token();
+        let (cx, scope) = cx.scoped();
         let req = ModelCallReq { request, provider: self.provider.clone(), cx };
-        tokio::select! {
+        let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
             outcome = self.model_chain.clone().run(req) => outcome,
-        }
+        };
+        scope.close().await;
+        outcome
     }
 
     /// Answer the [unanswered tool uses](Self::unanswered_tool_uses): run them concurrently
     /// through the tool chain, at most [`RuntimeConfig::max_tool_concurrency`] at a time, and
     /// append each call's result as its own tool message as soon as the call finishes, failed
-    /// calls included. Does nothing when every tool use is answered.
+    /// calls included. Sub-agents a call spawned are cancelled when it returns, and its result
+    /// waits until they have finished. Does nothing when every tool use is answered.
     ///
-    /// If the agent is cancelled meanwhile, in-flight calls are aborted and each call without a
-    /// result gets an error result reading `cancelled`, or `interrupted` when the runtime is
-    /// shutting down, then this returns [`Error::Cancelled`]. If appending a result fails, the
-    /// calls still running are aborted and this returns the [`Error::Journal`]; resuming the agent
-    /// answers the calls its journal left unanswered with `interrupted`.
+    /// If the agent is cancelled meanwhile, in-flight calls are stopped, calls that had already
+    /// finished keep their results, and each call without a result gets an error result reading
+    /// `cancelled`, or `interrupted` when the runtime is shutting down; then this returns
+    /// [`Error::Cancelled`]. If appending a result fails, the calls still running are stopped and
+    /// this returns the [`Error::Journal`]; resuming the agent answers the calls its journal left
+    /// unanswered with `interrupted`. Either way, the sub-agents of every call have finished when
+    /// this returns. Dropping this future aborts the calls, but then their sub-agents are only
+    /// cancelled; the agent waits for them when it finishes.
     pub async fn dispatch(&mut self) -> Result<()> {
         self.check_consistent()?;
         let calls = self.unanswered_tool_uses();
@@ -444,6 +457,10 @@ impl Session {
             return Ok(());
         }
         let cancel = self.cx.cancel_token();
+        // Stops the tool chains when the agent is cancelled or a result cannot be appended. A
+        // stopped task still closes its call's scope, and a call that finished keeps its result
+        // while its sub-agents close.
+        let stop = cancel.child_token();
         let concurrency = self.config.max_tool_concurrency.get();
         let mut join_set: JoinSet<Result<Content>> = JoinSet::new();
         let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
@@ -457,20 +474,28 @@ impl Session {
             while next_call < calls.len() && join_set.len() < concurrency {
                 let call = &calls[next_call];
                 let chain = self.tool_chain.clone();
+                let (cx, scope) = self.cx.for_tool_use(&call.id).scoped();
                 let invoke = ToolInvoke {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     input: call.input.clone(),
                     tools: self.tools.clone(),
-                    cx: self.cx.for_tool_use(&call.id),
+                    cx,
                 };
+                let stop = stop.clone();
                 let task = join_set.spawn(async move {
-                    match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
-                        Ok(result) => result,
-                        Err(panic) => {
-                            Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic))))
-                        }
-                    }
+                    let result = tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => Err(Error::Cancelled),
+                        result = AssertUnwindSafe(chain.run(invoke)).catch_unwind() => match result {
+                            Ok(result) => result,
+                            Err(panic) => {
+                                Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic))))
+                            }
+                        },
+                    };
+                    scope.close().await;
+                    result
                 });
                 call_of_task.insert(task.id(), next_call);
                 next_call += 1;
@@ -486,11 +511,10 @@ impl Session {
             }
         };
 
-        // Abort what is still running and wait for it, so no tool outlives this call.
-        join_set.abort_all();
+        // Stop what is still running and wait for it, so no tool outlives this call.
+        stop.cancel();
         while let Some(joined) = join_set.join_next_with_id().await {
             if failure.is_none()
-                && !matches!(&joined, Err(e) if e.is_cancelled())
                 && let Err(e) =
                     self.record_result(&calls, &call_of_task, &mut answered, joined).await
             {
@@ -531,7 +555,7 @@ impl Session {
         let index = call_of_task[&task];
         let (content, is_error) = match result {
             // A tool that stopped because the agent was cancelled or the runtime shut down gets the
-            // result the cancel writes, as an aborted one does.
+            // result the cancel writes, as a stopped one does.
             Err(Error::Cancelled | Error::ShutDown) if self.cx.cancel_token().is_cancelled() => {
                 return Ok(());
             }
