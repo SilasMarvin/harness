@@ -14,8 +14,7 @@ use serde_json::json;
 
 use crate::Limits;
 
-/// The output a run may still produce: bytes of its serialized content, blocks and images. The
-/// guest bounds its output too; this holds whatever the guest returns.
+/// The output a run may still produce: bytes of its serialized content, blocks and images.
 pub(crate) struct OutputBudget {
     bytes: usize,
     blocks: usize,
@@ -38,6 +37,10 @@ impl OutputBudget {
     pub(crate) fn finish(&self) -> Result<()> {
         ensure!(self.bytes <= self.cap, "emitted content exceeds output bound");
         Ok(())
+    }
+    /// The images appended so far.
+    pub(crate) fn images(&self) -> usize {
+        self.images
     }
     pub(crate) fn append(&mut self, content: &mut Content, block: &dyn Block) -> Result<()> {
         ensure!(self.blocks < self.max_blocks, "output item count exceeds bound");
@@ -77,21 +80,38 @@ pub(crate) fn script_value(content: &[Box<dyn Block>]) -> Result<Value> {
     }
 }
 
-pub(crate) fn validated_image(value: &Value, limits: &Limits) -> Result<Image> {
+/// Why an image cannot be output.
+pub(crate) enum ImageError {
+    /// It is not a tagged image of base64 PNG, JPEG, GIF or WebP data.
+    Invalid,
+    /// It exceeds the image size limit.
+    TooLarge,
+}
+
+/// `value` as an image within `limits`.
+pub(crate) fn validated_image(value: &Value, limits: &Limits) -> Result<Image, ImageError> {
+    let encoded = value["data"].as_str().map_or(0, str::len);
+    if limits.image_encoded_bytes().is_none_or(|bound| encoded > bound) {
+        return Err(ImageError::TooLarge);
+    }
+    let image = checked_image(value).map_err(|_| ImageError::Invalid)?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(&image.data).map(|b| b.len());
+    if decoded.is_ok_and(|len| len > limits.image_decoded_bytes) {
+        return Err(ImageError::TooLarge);
+    }
+    Ok(image)
+}
+
+fn checked_image(value: &Value) -> Result<Image> {
     ensure!(
         value.as_object().is_some_and(|fields| fields.len() == 3) && value["type"] == "image",
         "invalid image tag or fields"
     );
     let media_type = value["media_type"].as_str().ok_or_else(|| anyhow!("invalid image MIME"))?;
     let data = value["data"].as_str().ok_or_else(|| anyhow!("invalid base64 data"))?;
-    ensure!(
-        limits.image_encoded_bytes().is_some_and(|bound| data.len() <= bound),
-        "image encoded bytes exceed bound"
-    );
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|_| anyhow!("invalid image base64"))?;
-    ensure!(bytes.len() <= limits.image_decoded_bytes, "image decoded bytes exceed bound");
     let matches = match media_type {
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),

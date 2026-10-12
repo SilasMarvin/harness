@@ -24,7 +24,7 @@ struct Guest {
 impl Default for Guest {
     fn default() -> Self {
         Self {
-            run_export: Some(("run_v1", 2)),
+            run_export: Some(("run_v2", 2)),
             memory: Some(MemoryType {
                 minimum: 1,
                 maximum: Some(1),
@@ -43,11 +43,12 @@ impl Guest {
         let mut types = TypeSection::new();
         types.ty().function([ValType::I32], [ValType::I32]);
         types.ty().function([ValType::I32; 2], []);
-        types.ty().function([ValType::I32; 4], [ValType::I64]);
+        types.ty().function([ValType::I32; 3], [ValType::I64]);
         types.ty().function([], []);
         types.ty().function([], [ValType::F64]);
         types.ty().function([ValType::I32; 4], [ValType::I32]);
         types.ty().function([ValType::I32; 2], [ValType::I32]);
+        types.ty().function([ValType::I32; 3], [ValType::I32]);
         module.section(&types);
 
         let offset = self.imports.len() as u32;
@@ -103,6 +104,7 @@ fn setup_validates_without_running_guest_start() {
             ("env", "__rquickjs_host_now_us", 4),
             ("harness", "tool_start", 5),
             ("harness", "tool_next", 6),
+            ("harness", "emit", 7),
         ],
         ..Default::default()
     };
@@ -111,9 +113,9 @@ fn setup_validates_without_running_guest_start() {
 
 #[test]
 fn setup_rejects_missing_stale_or_mistyped_entrypoint() {
-    for run_export in [None, Some(("run", 2)), Some(("run_v1", 0))] {
+    for run_export in [None, Some(("run", 2)), Some(("run_v1", 2)), Some(("run_v2", 0))] {
         let error = Guest { run_export, ..Default::default() }.rejection();
-        assert!(error.contains("run_v1"), "{error}");
+        assert!(error.contains("run_v2"), "{error}");
     }
 }
 
@@ -138,6 +140,7 @@ fn setup_rejects_unknown_or_mistyped_imports() {
         ("env", "__rquickjs_host_now_us", 3),
         ("harness", "tool_start", 2),
         ("harness", "tool_next", 1),
+        ("harness", "emit", 5),
     ] {
         let error = Guest { imports: vec![import], ..Default::default() }.rejection();
         assert!(error.contains(import.1), "{error}");

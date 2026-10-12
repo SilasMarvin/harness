@@ -1,8 +1,11 @@
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::ensure;
+use harness_core::Block;
 use harness_core::Content;
 use harness_core::Error;
+use harness_core::Json;
+use harness_core::Text;
 use serde_json::Value;
 use wasmtime::Caller;
 use wasmtime::Extern;
@@ -15,7 +18,14 @@ use crate::MAX_NAME_BYTES;
 use crate::bounded::BoundedBuffer;
 use crate::bounded::ByteCounter;
 use crate::bounded::truncated;
+use crate::output::ImageError;
 use crate::output::script_value;
+use crate::output::validated_image;
+
+/// Added to the output, at most once, when the program returned with Promise continuations still
+/// queued, which never run.
+const DISCARDED_JOBS: &str =
+    "Code mode: discarded queued Promise continuations after top-level settlement.";
 
 fn memory(caller: &mut Caller<'_, HostState>) -> Result<Memory> {
     caller
@@ -33,8 +43,16 @@ fn read(caller: &mut Caller<'_, HostState>, ptr: i32, len: usize) -> Result<Stri
 
 /// Link the guest's `harness` imports: `tool_start` begins a tool call and returns its id, or a
 /// negative code the prelude names; `tool_next` waits for the next finished call and writes its
-/// result into the guest's buffer. A failure of either is a fault in the guest and ends the run.
+/// result into the guest's buffer; `emit` adds to the output, or returns a negative code. A
+/// failure of any is a fault in the guest and ends the run.
 pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
+    linker.func_wrap(
+        "harness",
+        "emit",
+        |mut caller: Caller<'_, HostState>, kind: i32, ptr: i32, len: i32| {
+            emit(&mut caller, kind, ptr, len).map_err(|error| host_error(&caller, error))
+        },
+    )?;
     linker.func_wrap_async(
         "harness",
         "tool_start",
@@ -120,6 +138,50 @@ fn start(caller: &mut Caller<'_, HostState>, name: (i32, i32), input: (i32, i32)
         Completion { id, argument_bytes, result }
     });
     Ok(id as i32)
+}
+
+/// Add the `kind` of output at `ptr..ptr + len` in guest memory: text (0), an image (1) or the
+/// program's return value (2), each as JSON, or the notice of discarded Promise continuations (3).
+/// Output beyond the limits is refused with a negative code, without reading it.
+fn emit(caller: &mut Caller<'_, HostState>, kind: i32, ptr: i32, len: i32) -> Result<i32> {
+    ensure!(ptr >= 0 && len >= 0, "invalid guest pointer");
+    if kind == 3 {
+        let state = caller.data_mut();
+        if !state.discarded_jobs {
+            state.discarded_jobs = true;
+            state.output.push(Box::new(Text { text: DISCARDED_JOBS.into() }));
+        }
+        return Ok(0);
+    }
+    // JSON escaping only lengthens a value, so a payload longer than the limit cannot fit.
+    if len as usize > caller.data().config.output_bytes {
+        return Ok(-1);
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&read(caller, ptr, len as usize)?) else {
+        return Ok(-4);
+    };
+    let block: Box<dyn Block> = match (kind, value) {
+        (0 | 2, Value::String(text)) => Box::new(Text { text }),
+        (0, value) => Box::new(Text { text: value.to_string() }),
+        (2, value) => Box::new(Json { value }),
+        (1, value) => {
+            let state = caller.data();
+            if state.budget.images() >= state.config.max_images {
+                return Ok(-2);
+            }
+            match validated_image(&value, &state.config) {
+                Ok(image) => Box::new(image) as Box<dyn Block>,
+                Err(ImageError::Invalid) => return Ok(-3),
+                Err(ImageError::TooLarge) => return Ok(-5),
+            }
+        }
+        _ => return Ok(-4),
+    };
+    let state = caller.data_mut();
+    Ok(match state.budget.append(&mut state.output, block.as_ref()) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    })
 }
 
 fn host_error(caller: &Caller<'_, HostState>, error: anyhow::Error) -> wasmtime::Error {

@@ -31,7 +31,6 @@ use crate::Error;
 use crate::Limits;
 use crate::bounded::truncated;
 use crate::output::OutputBudget;
-use crate::output::validated_image;
 
 /// The QuickJS guest `mise run build-guest` builds from `guests/codemode`.
 const GUEST: &[u8] = include_bytes!("../guest.wasm");
@@ -48,6 +47,11 @@ struct HostState {
     /// at a time, so the lock is never contended.
     pending: Calls,
     argument_bytes: usize,
+    /// What the program has output so far, within `budget`.
+    output: Content,
+    budget: OutputBudget,
+    /// Whether the notice of discarded Promise continuations has been added.
+    discarded_jobs: bool,
 }
 
 type Calls = Arc<tokio::sync::Mutex<JoinSet<Completion>>>;
@@ -164,7 +168,7 @@ impl Vm {
         ensure!(code.len() <= limits.source_bytes, "the program exceeds the source limit");
         let payload = json!({"source":code,"names":names,"bridge_bytes":limits.bridge_bytes,
             "diagnostic_bytes":limits.diagnostic_bytes,"qjs_stack":limits.qjs_stack,
-            "max_blocks":limits.max_blocks,"max_images":limits.max_images,"max_jobs":limits.max_jobs})
+            "max_jobs":limits.max_jobs})
         .to_string();
         ensure!(payload.len() <= i32::MAX as usize, "guest payload exceeds ABI bound");
         let mut store = Store::new(
@@ -184,6 +188,9 @@ impl Vm {
                 config: limits.clone(),
                 pending: calls,
                 argument_bytes: 0,
+                output: Vec::new(),
+                budget: OutputBudget::new(limits.output_bytes, limits),
+                discarded_jobs: false,
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -193,11 +200,10 @@ impl Vm {
         let mem = instance.get_memory(&mut store, "memory").ok_or_else(|| anyhow!("no memory"))?;
         let allocate = instance.get_typed_func::<i32, i32>(&mut store, "allocate")?;
         let release = instance.get_typed_func::<(i32, i32), ()>(&mut store, "release")?;
-        let run = instance.get_typed_func::<(i32, i32, i32, i32), i64>(&mut store, "run_v1")?;
+        let run = instance.get_typed_func::<(i32, i32, i32), i64>(&mut store, "run_v2")?;
         let ptr = allocate.call_async(&mut store, payload.len() as i32).await?;
         mem.write(&mut store, ptr as usize, payload.as_bytes())?;
-        let args =
-            (ptr, payload.len() as i32, limits.qjs_memory as i32, limits.output_bytes as i32);
+        let args = (ptr, payload.len() as i32, limits.qjs_memory as i32);
         let packed = run.call_async(&mut store, args).await.map_err(|error| match error
             .downcast_ref::<wasmtime::Trap>(
         ) {
@@ -218,37 +224,9 @@ impl Vm {
         if envelope["ok"] != true {
             bail!("{}", envelope["error"].as_str().unwrap_or("invalid guest error"));
         }
-        let value: Value = serde_json::from_str(
-            envelope["result"].as_str().ok_or_else(|| anyhow!("bad guest result"))?,
-        )?;
-        let items = value.as_array().ok_or_else(|| anyhow!("missing output items"))?;
-        ensure!(items.len() <= limits.max_blocks, "output item count exceeds bound");
-        let mut content = Vec::new();
-        let mut budget = OutputBudget::new(limits.output_bytes, limits);
-        for item in items {
-            match item["type"].as_str() {
-                Some("text") => {
-                    let text = item["text"].as_str().ok_or_else(|| anyhow!("invalid text item"))?;
-                    budget.append(&mut content, &Text { text: text.into() })?;
-                }
-                Some("json") => {
-                    ensure!(
-                        item.as_object().is_some_and(|fields| fields.len() == 2),
-                        "invalid JSON item"
-                    );
-                    let value =
-                        item.get("value").ok_or_else(|| anyhow!("missing JSON value"))?.clone();
-                    budget.append(&mut content, &harness_core::Json { value })?;
-                }
-                Some("image") => {
-                    let block = validated_image(item, limits)?;
-                    budget.append(&mut content, &block)?;
-                }
-                _ => bail!("unknown output item"),
-            }
-        }
-        budget.finish()?;
-        Ok(content)
+        let state = store.data_mut();
+        state.budget.finish()?;
+        Ok(std::mem::take(&mut state.output))
     }
 }
 
@@ -269,11 +247,7 @@ fn compile(bytes: &[u8], limits: &Limits) -> anyhow::Result<InstancePre<HostStat
     for (name, params, results) in [
         ("allocate", &[ValType::I32][..], &[ValType::I32][..]),
         ("release", &[ValType::I32, ValType::I32][..], &[][..]),
-        (
-            "run_v1",
-            &[ValType::I32, ValType::I32, ValType::I32, ValType::I32][..],
-            &[ValType::I64][..],
-        ),
+        ("run_v2", &[ValType::I32, ValType::I32, ValType::I32][..], &[ValType::I64][..]),
     ] {
         ensure!(
             matches!(module.get_export(name), Some(ExternType::Func(actual))

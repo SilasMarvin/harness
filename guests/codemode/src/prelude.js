@@ -1,10 +1,9 @@
-(function (start, isPromise, contentBytes, namesJson, outputCap, maxBlocks, maxImages) {
+(function (start, emit, isPromise, namesJson) {
     'use strict';
     const parse = JSON.parse;
     const stringify = JSON.stringify;
     const create = Object.create;
     const freeze = Object.freeze;
-    const keys = Object.keys;
     const own = Function.call.bind(Object.prototype.hasOwnProperty);
     const ErrorCtor = Error;
     const PromiseCtor = Promise;
@@ -74,35 +73,25 @@
     const tools = create(null);
     for (const name of parse(namesJson)) tools[name] = freeze((args) => callTool(name, args));
     freeze(tools);
-    const items = [];
-    let size = 2;
-    let images = 0;
-    const append = (item) => {
-        const encoded = serialize(item);
-        const nextSize = size + contentBytes(encoded) + (items.length === 0 ? 0 : 1);
-        if (nextSize > outputCap || items.length >= maxBlocks) throw new ErrorCtor('Guest output exceeds bound');
-        // Snapshot the validated JSON so getters and toJSON run only once.
-        items.push(parse(encoded));
-        size = nextSize;
+    const emitErrors = {
+        '-1': 'the output exceeds the output limit',
+        '-2': 'the output has as many images as it may',
+        '-3': 'an image must be {type: "image", media_type, data} with base64 PNG, JPEG, GIF or WebP data',
+        '-4': 'the output is not valid JSON',
+        '-5': 'the image exceeds the image size limit'
+    };
+    // Kinds: text (0), an image (1), the return value (2).
+    const output = (kind, value) => {
+        const encoded = serialize(value);
+        if (encoded === undefined) throw new ErrorCtor('Undefined output');
+        const code = emit(kind, encoded);
+        if (code < 0) throw new ErrorCtor(emitErrors[code] || 'the output could not be added');
     };
     const text = freeze((value) => {
         if (isPromise(value)) throw new ErrorCtor('Await Promise values before text()');
-        const result = typeof value === 'string' ? value : serialize(value);
-        if (result === undefined) throw new ErrorCtor('Undefined output');
-        append({ type: 'text', text: result });
+        output(0, value);
     });
-    const image = freeze((result) => {
-        if (!result || keys(result).length !== 3 || !['type', 'media_type', 'data'].every(k => own(result, k))) {
-            throw new ErrorCtor('Image requires tagged base64 object');
-        }
-        const { type, media_type, data } = result;
-        if (type !== 'image' || typeof media_type !== 'string' || typeof data !== 'string') {
-            throw new ErrorCtor('Image requires tagged base64 object');
-        }
-        if (images >= maxImages) throw new ErrorCtor('Image count exceeds bound');
-        append({ type: 'image', media_type, data });
-        images++;
-    });
+    const image = freeze((result) => output(1, result));
     return freeze({
         run(fn) { return fn(tools, callTool, text, image); },
         settle(wire) {
@@ -114,14 +103,9 @@
             else entry.reject(new ErrorCtor(response.error));
         },
         pending() { return pending.size; },
-        discarded_jobs(notice) { text(notice); },
         finish(value) {
             finished = true;
-            if (value !== undefined) {
-                if (typeof value === 'string') text(value);
-                else append({ type: 'json', value });
-            }
-            return stringify(items);
+            if (value !== undefined) output(2, value);
         },
         describe
     });

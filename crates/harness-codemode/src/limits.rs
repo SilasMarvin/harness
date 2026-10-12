@@ -33,13 +33,12 @@ pub struct Limits {
     pub bridge_bytes: usize,
     /// Maximum length of an error message in bytes, at least 64; longer ones are cut.
     pub diagnostic_bytes: usize,
-    /// Maximum serialized size of a run's output in bytes, not counting the host's notice of
-    /// calls the run left running.
+    /// Maximum serialized size of a run's output in bytes, not counting the host's notices of
+    /// calls the run left running and of Promise continuations it discarded.
     pub output_bytes: usize,
     /// Maximum decoded bytes per emitted image.
     pub image_decoded_bytes: usize,
-    /// Maximum content blocks a run outputs, not counting the host's notice of calls it left
-    /// running.
+    /// Maximum content blocks a run outputs, not counting the host's notices.
     pub max_blocks: usize,
     /// Maximum images a run outputs.
     pub max_images: usize,
@@ -123,11 +122,19 @@ impl Limits {
         check(image + 256 <= self.bridge_bytes, "the bridge holds the largest image")?;
         let envelope =
             self.envelope_bytes().ok_or(Error::Limits("output size overflows".into()))?;
-        // The guest's linear memory holds the QuickJS heap, its result buffer, and the output it
-        // builds, with room for the program's source and the runtime itself.
-        let used = [self.qjs_memory, self.bridge_bytes, envelope, 2 * self.source_bytes, 4 << 20]
-            .into_iter()
-            .try_fold(0usize, usize::checked_add);
+        // The guest's linear memory holds the QuickJS heap, its result buffer, the serialized
+        // output it hands the host and its envelope, with room for the program's source and the
+        // runtime itself.
+        let used = [
+            self.qjs_memory,
+            self.bridge_bytes,
+            self.output_bytes,
+            envelope,
+            2 * self.source_bytes,
+            4 << 20,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add);
         check(
             used.is_some_and(|used| used <= self.wasm_memory),
             "the QuickJS heap, bridge and output fit in WebAssembly memory",
@@ -138,14 +145,10 @@ impl Limits {
         self.image_decoded_bytes.checked_add(2)?.checked_div(3)?.checked_mul(4)
     }
 
-    /// The largest envelope the guest returns: its output or an error, either of which JSON may
-    /// escape to six bytes a byte.
+    /// The largest envelope the guest returns: an error, which JSON may escape to six bytes a
+    /// byte.
     pub(crate) fn envelope_bytes(&self) -> Option<usize> {
-        self.output_bytes
-            .max(self.diagnostic_bytes)
-            .checked_mul(6)?
-            .checked_add(256)
-            .filter(|n| *n <= i32::MAX as usize)
+        self.diagnostic_bytes.checked_mul(6)?.checked_add(256).filter(|n| *n <= i32::MAX as usize)
     }
 }
 
