@@ -4,13 +4,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Agent;
-use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Signal;
 use harness_core::Text;
-use harness_core::Tool;
+use harness_core::ToolError;
+use harness_core::ToolValue;
 use harness_policies::Collaborative;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -23,7 +24,7 @@ struct InterruptSelf {
 }
 
 #[async_trait]
-impl Tool for InterruptSelf {
+impl DynTool for InterruptSelf {
     fn name(&self) -> &str {
         "interrupt_self"
     }
@@ -33,9 +34,12 @@ impl Tool for InterruptSelf {
     fn schema(&self) -> Value {
         json!({"type": "object"})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         self.addr.send(Signal::Interrupt).await?;
-        Ok(vec![Box::new(Text { text: "interrupt sent".into() })])
+        Ok(ToolValue::text("interrupt sent"))
     }
 }
 
@@ -109,7 +113,7 @@ async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
 struct Submit;
 
 #[async_trait]
-impl Tool for Submit {
+impl DynTool for Submit {
     fn name(&self) -> &str {
         "submit"
     }
@@ -119,11 +123,14 @@ impl Tool for Submit {
     fn schema(&self) -> Value {
         json!({"type": "object"})
     }
-    async fn call(&self, input: Value, _cx: Cx) -> harness_core::Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         if input["ok"] == json!(true) {
-            Ok(vec![Box::new(Text { text: "accepted".into() })])
+            Ok(ToolValue::text("accepted"))
         } else {
-            Err(harness_core::Error::Tool("rejected".into()))
+            Err(ToolError::message("rejected"))
         }
     }
 }
@@ -149,7 +156,7 @@ struct GatedSibling {
 }
 
 #[async_trait]
-impl Tool for GatedSibling {
+impl DynTool for GatedSibling {
     fn name(&self) -> &str {
         "sibling"
     }
@@ -159,10 +166,13 @@ impl Tool for GatedSibling {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
         self.entered.notify_one();
         self.release.notified().await;
-        Ok(harness_core::text_content("sibling result"))
+        Ok(ToolValue::text("sibling result"))
     }
 }
 

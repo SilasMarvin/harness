@@ -19,7 +19,7 @@ use serde_json::json;
 struct Program(Arc<ToolSet>);
 
 #[async_trait]
-impl Tool for Program {
+impl DynTool for Program {
     fn name(&self) -> &str {
         "program"
     }
@@ -29,7 +29,10 @@ impl Tool for Program {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let name = input["tool"].as_str().unwrap_or_default();
         cx.invoke_tool(self.0.clone(), name, input["input"].clone()).await
     }
@@ -51,7 +54,11 @@ struct Calls(Mutex<Vec<Call>>);
 
 #[async_trait]
 impl Middleware<ToolCall> for Calls {
-    async fn handle(&self, invoke: ToolInvoke, next: Next<ToolCall>) -> Result<Content> {
+    async fn handle(
+        &self,
+        invoke: ToolInvoke,
+        next: Next<ToolCall>,
+    ) -> harness_core::Result<ToolValue, ToolError> {
         let call = Call {
             id: invoke.id().to_string(),
             depth: invoke.depth(),
@@ -145,7 +152,7 @@ impl Policy for Wait {
 struct SpawnWaiting(Arc<Mutex<Option<AgentId>>>);
 
 #[async_trait]
-impl Tool for SpawnWaiting {
+impl DynTool for SpawnWaiting {
     fn name(&self) -> &str {
         "spawn"
     }
@@ -155,10 +162,13 @@ impl Tool for SpawnWaiting {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let handle = cx.spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Wait))).execute();
         *self.0.lock().unwrap() = Some(handle.await?.id());
-        Ok(text_content("spawned"))
+        Ok(ToolValue::text("spawned"))
     }
 }
 
@@ -201,7 +211,7 @@ async fn a_nested_calls_sub_agents_record_the_model_tool_use_and_end_with_the_ca
 struct Misbehave(Arc<tokio::sync::Notify>);
 
 #[async_trait]
-impl Tool for Misbehave {
+impl DynTool for Misbehave {
     fn name(&self) -> &str {
         "misbehave"
     }
@@ -211,10 +221,13 @@ impl Tool for Misbehave {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, input: Value, _cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         match input["how"].as_str() {
             Some("panic") => panic!("nested panic"),
-            Some("fail") => Err(Error::Tool("nested failure".into())),
+            Some("fail") => Err(ToolError::message("nested failure")),
             _ => {
                 self.0.notify_one();
                 std::future::pending().await
@@ -227,7 +240,7 @@ impl Tool for Misbehave {
 struct Report(Arc<ToolSet>);
 
 #[async_trait]
-impl Tool for Report {
+impl DynTool for Report {
     fn name(&self) -> &str {
         "report"
     }
@@ -237,11 +250,14 @@ impl Tool for Report {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         match cx.invoke_tool(self.0.clone(), "misbehave", input).await {
-            Ok(_) => Ok(text_content("ok")),
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(e) => Ok(text_content(format!("nested: {e}"))),
+            Ok(_) => Ok(ToolValue::text("ok")),
+            Err(stopped @ ToolError::Stopped(_)) => Err(stopped),
+            Err(e) => Ok(ToolValue::text(format!("nested: {e}"))),
         }
     }
 }
@@ -272,8 +288,8 @@ async fn a_nested_panic_or_error_reaches_the_calling_tool_and_not_the_history() 
     assert_eq!(
         results,
         [
-            ("c1".into(), "nested: tool error: tool panicked: nested panic".into()),
-            ("c2".into(), "nested: tool error: nested failure".into())
+            ("c1".into(), "nested: tool panicked: nested panic".into()),
+            ("c2".into(), "nested: nested failure".into())
         ]
     );
 }
@@ -305,7 +321,7 @@ impl Drop for Blocking {
 }
 
 #[async_trait]
-impl Tool for SlowDrop {
+impl DynTool for SlowDrop {
     fn name(&self) -> &str {
         "slow_drop"
     }
@@ -315,7 +331,10 @@ impl Tool for SlowDrop {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let _blocking = Blocking;
         self.0.notify_one();
         std::future::pending().await
@@ -333,7 +352,7 @@ struct Background {
 }
 
 #[async_trait]
-impl Tool for Background {
+impl DynTool for Background {
     fn name(&self) -> &str {
         "background"
     }
@@ -343,17 +362,20 @@ impl Tool for Background {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let (tools, journal, ended) =
             (self.tools.clone(), self.journal.clone(), self.ended.clone());
         tokio::spawn(async move {
             let result = cx.invoke_tool(tools, "slow_drop", json!({})).await;
             let appended = project(journal.records()).iter().any(|m| m.role == Role::Tool);
-            let cancelled = matches!(result, Err(Error::Cancelled));
+            let cancelled = matches!(result, Err(ToolError::Stopped(Stop::Cancelled)));
             *ended.lock().unwrap() = Some((appended, cancelled));
         });
         self.entered.notified().await;
-        Ok(text_content("returned"))
+        Ok(ToolValue::text("returned"))
     }
 }
 
@@ -386,9 +408,12 @@ struct PolicyCalls(Arc<ToolSet>);
 #[async_trait]
 impl Policy for PolicyCalls {
     async fn run(&self, session: Session) -> Result<Arc<Message>> {
-        let content =
-            session.cx().invoke_tool(self.0.clone(), "echo", json!({"text": "policy"})).await?;
-        Ok(Arc::new(Message::new(Role::Assistant, content)))
+        let content = session
+            .cx()
+            .invoke_tool(self.0.clone(), "echo", json!({"text": "policy"}))
+            .await
+            .map_err(|e| Error::Policy(e.to_string()))?;
+        Ok(Arc::new(Message::new(Role::Assistant, content.into_content())))
     }
 }
 
@@ -403,5 +428,5 @@ async fn a_policy_can_call_a_tool_through_the_tool_chain() {
     harness.shutdown().await;
     assert_eq!(answer.text(), "echoed: policy");
     let calls = calls.0.lock().unwrap().clone();
-    assert_eq!((calls[0].depth, calls[0].tool_use.clone()), (1, None), "serving no tool use");
+    assert_eq!((calls[0].depth, calls[0].tool_use.clone()), (0, None), "made by no tool");
 }

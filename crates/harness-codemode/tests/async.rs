@@ -9,13 +9,13 @@ use std::time::Duration;
 use anyhow::Result;
 use anyhow::ensure;
 use async_trait::async_trait;
-use common::value_of;
-use harness_codemode::CodeTool;
+use common::returned;
 use harness_codemode::Limits;
 use harness_codemode::Vm;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Message;
@@ -27,10 +27,11 @@ use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
-use harness_core::Tool;
 use harness_core::ToolCall;
+use harness_core::ToolError;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
+use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
 use harness_middleware::OutputValidator;
@@ -74,7 +75,7 @@ impl Middleware<ToolCall> for Audit {
         &self,
         call: ToolInvoke,
         next: Next<ToolCall>,
-    ) -> harness_core::Result<Content> {
+    ) -> harness_core::Result<ToolValue, ToolError> {
         self.0.calls.lock().unwrap().push(json!({"layer":self.1,"name":call.name,"id":call.id(),"parent":common::parent(&call),"agent":call.cx.agent_id().to_string(),"cx_id":call.cx.tool_use_id(),"input":call.input}));
         next.run(call).await
     }
@@ -89,7 +90,7 @@ impl Approver for Gate {
 struct Check;
 #[async_trait]
 impl OutputValidator for Check {
-    async fn validate(&self, _: &ToolInvoke, _: &Content) -> std::result::Result<(), String> {
+    async fn validate(&self, _: &ToolInvoke, _: &ToolValue) -> std::result::Result<(), String> {
         Ok(())
     }
 }
@@ -118,7 +119,7 @@ fn vm() -> Result<Arc<Vm>> {
 fn setup(
     vm: Arc<Vm>,
     source: &str,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<dyn DynTool>>,
     trace: Arc<Trace>,
 ) -> (Harness, Agent, Arc<MemoryJournal>, Arc<ScriptedProvider>) {
     let journal = MemoryJournal::new();
@@ -135,7 +136,7 @@ fn setup(
         .build();
     let provider =
         ScriptedProvider::new([Step::tool_call("async-code", "code", json!({"source":source}))]);
-    let code = Arc::new(CodeTool::new(vm, tools).unwrap());
+    let code = Arc::new(common::code_tool(vm, tools).build().unwrap());
     let agent = Agent::new(provider.clone(), Arc::new(Once))
         .layer_tool(Arc::new(Audit(trace, "agent")))
         .tool(code);
@@ -144,7 +145,7 @@ fn setup(
 async fn execute(
     vm: Arc<Vm>,
     source: &str,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<dyn DynTool>>,
     trace: Arc<Trace>,
 ) -> Result<(Content, bool)> {
     let (harness, agent, journal, provider) = setup(vm, source, tools, trace.clone());
@@ -204,7 +205,7 @@ struct Local {
     second: Arc<Notify>,
 }
 #[async_trait]
-impl Tool for Local {
+impl DynTool for Local {
     fn name(&self) -> &str {
         self.name
     }
@@ -218,12 +219,16 @@ impl Tool for Local {
             json!({"type":"object","required":["label"],"properties":{"label":{"type":"string","description":"Which result this caller owns."}},"additionalProperties":false})
         }
     }
-    fn output_schema(&self) -> Option<Value> {
-        matches!(self.name,"rendezvous"|"fast"|"bad_output").then(||json!({"type":"object","required":["label"],"properties":{"label":{"type":"string"}},"additionalProperties":false}))
+    fn output_schema(&self) -> Value {
+        if matches!(self.name, "rendezvous" | "fast" | "bad_output") {
+            json!({"type":"object","required":["label"],"properties":{"label":{"type":"string"}},"additionalProperties":false})
+        } else {
+            json!({})
+        }
     }
-    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<Content> {
+    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         if cx.tool_use_id() != Some("async-code") {
-            return Err(Error::Tool("native Cx lost the model's tool use".into()));
+            return Err(ToolError::message("native Cx lost the model's tool use"));
         }
         let _active = Active::new(self.trace.clone());
         match self.name {
@@ -247,14 +252,14 @@ impl Tool for Local {
             "bad_output" => common::json(json!({"label":7})),
             "wait_child" => {
                 self.trace.child_started.notified().await;
-                Ok(harness_core::text_content("child started"))
+                Ok(ToolValue::text("child started"))
             }
-            "deny" => Err(Error::Tool("denied capability executed".into())),
+            "deny" => Err(ToolError::message("denied capability executed")),
             _ => common::json(json!({"label":input["label"]})),
         }
     }
 }
-fn local(names: &[&'static str], trace: Arc<Trace>) -> Vec<Arc<dyn Tool>> {
+fn local(names: &[&'static str], trace: Arc<Trace>) -> Vec<Arc<dyn DynTool>> {
     let barrier = Arc::new(Barrier::new(2));
     let second = Arc::new(Notify::new());
     names
@@ -265,7 +270,7 @@ fn local(names: &[&'static str], trace: Arc<Trace>) -> Vec<Arc<dyn Tool>> {
                 trace: trace.clone(),
                 barrier: barrier.clone(),
                 second: second.clone(),
-            }) as Arc<dyn Tool>
+            }) as Arc<dyn DynTool>
         })
         .collect()
 }
@@ -277,7 +282,7 @@ async fn real_native_overlap_out_of_order_completion_and_async_contract() -> Res
     let tools = local(&["rendezvous"], trace.clone());
     let (content,error)=execute(vm.clone(),"return (await Promise.all([tools.rendezvous({label:'one'}),tools.rendezvous({label:'two'})])).map(r=>r.label);",tools,trace.clone()).await?;
     ensure!(
-        !error && value_of(&content) == json!(["one", "two"]),
+        !error && returned(&content) == json!(["one", "two"]),
         "Promise.all result mapping failed"
     );
     ensure!(
@@ -298,7 +303,7 @@ async fn real_native_overlap_out_of_order_completion_and_async_contract() -> Res
         )
         .await?;
         ensure!(!error, "a rejected call failed the program");
-        let value = value_of(&content);
+        let value = returned(&content);
         ensure!(
             value == json!("chain")
                 || value == json!(["fulfilled", "rejected", "rejected", "rejected"]),
@@ -336,7 +341,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
         Arc::new(harness_policies::Chat),
     )
     .layer_model(Arc::new(ChildModel(trace.clone(), Some(Arc::new(Barrier::new(2))))));
-    let task: Arc<dyn Tool> = Arc::new(harness_tools::TaskTool::new(child));
+    let task: Arc<dyn DynTool> = Arc::new(harness_tools::TaskTool::new(child));
     let (content, error) = execute(
         vm.clone(),
         "return await Promise.all([tools.task({prompt:'first'}),tools.task({prompt:'second'})]);",
@@ -345,7 +350,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     )
     .await?;
     ensure!(
-        !error && value_of(&content) == json!(["child done", "child done"]),
+        !error && returned(&content) == json!(["child done", "child done"]),
         "TaskTool Promise.all failed"
     );
     {
@@ -443,11 +448,13 @@ async fn a_run_that_fills_its_output_still_reports_the_calls_it_left_running() -
         trace,
     )
     .await?;
-    ensure!(!error && content.len() == 5, "the full output was not kept");
+    let text = common::body(&content);
+    ensure!(!error && text.matches("<==\nx").count() == 4, "the full output was not kept: {text}");
     ensure!(
-        harness_core::text_of(&content[4..])
-            == "Code mode: cancelled 1 unfinished tool calls and discarded 0 unread results.",
-        "the notice is missing or miscounted"
+        text.ends_with(
+            "\nCode mode: cancelled 1 unfinished tool calls and discarded 0 unread results."
+        ),
+        "the notice is missing or miscounted: {text}"
     );
     Ok(())
 }
@@ -468,7 +475,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
         spawned: Mutex<Option<harness_core::AgentId>>,
     }
     #[async_trait]
-    impl Tool for SpawnAndReturn {
+    impl DynTool for SpawnAndReturn {
         fn name(&self) -> &str {
             "spawn_and_return"
         }
@@ -478,10 +485,13 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
         fn schema(&self) -> Value {
             json!({"type":"object"})
         }
-        async fn call(&self, _: Value, cx: Cx) -> harness_core::Result<Content> {
+        fn output_schema(&self) -> Value {
+            json!({})
+        }
+        async fn call(&self, _: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
             let child = cx.spawn(self.child.clone()).execute().await?;
             *self.spawned.lock().unwrap() = Some(child.id());
-            Ok(harness_core::text_content("spawned"))
+            Ok(ToolValue::text("spawned"))
         }
     }
 
@@ -490,7 +500,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
     let harness = Harness::builder().journal(journal.clone()).build();
     let child = Agent::new(ScriptedProvider::new([]), Arc::new(WaitForCancel));
     let tool = Arc::new(SpawnAndReturn { child, spawned: Mutex::new(None) });
-    let code = CodeTool::new(vm, vec![tool.clone()])?;
+    let code = common::code_tool(vm, vec![tool.clone()]).build()?;
     let agent = Agent::new(
         ScriptedProvider::new([Step::tool_call(
             "spawning",
@@ -529,7 +539,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
 async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
     struct Nap(Arc<Mutex<Option<std::time::Instant>>>);
     #[async_trait]
-    impl Tool for Nap {
+    impl DynTool for Nap {
         fn name(&self) -> &str {
             "nap"
         }
@@ -539,22 +549,25 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
         fn schema(&self) -> Value {
             json!({"type":"object"})
         }
-        async fn call(&self, _: Value, _: Cx) -> harness_core::Result<Content> {
+        fn output_schema(&self) -> Value {
+            json!({})
+        }
+        async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
             tokio::time::sleep(Duration::from_millis(50)).await;
             *self.0.lock().unwrap() = Some(std::time::Instant::now());
-            Ok(harness_core::text_content("rested"))
+            Ok(ToolValue::text("rested"))
         }
     }
 
     let finished = Arc::new(Mutex::new(None));
-    let code = CodeTool::new(vm()?, vec![Arc::new(Nap(finished.clone()))])?;
+    let code = common::code_tool(vm()?, vec![Arc::new(Nap(finished.clone()))]).build()?;
     let harness = Harness::builder().build();
     let started = std::time::Instant::now();
     let source =
         "const nap=tools.nap({}); const t=Date.now(); while(Date.now()-t<300){} return await nap;";
     let content = code.call(json!({"source": source}), Cx::for_test(&harness)).await?;
     harness.shutdown().await;
-    ensure!(value_of(&content) == json!("rested"), "unexpected result");
+    ensure!(returned(&content) == json!("rested"), "unexpected result");
     let finished = finished.lock().unwrap().expect("the tool ran") - started;
     ensure!(
         finished < Duration::from_millis(250),

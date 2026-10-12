@@ -14,11 +14,12 @@ use serde_json::Value;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::cancel::CancelScope;
-use crate::content::Content;
 use crate::content::Message;
 use crate::content::ToolUse;
 use crate::context::Cx;
+use crate::error::Error;
 use crate::error::Result;
+use crate::error::ToolError;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::mailbox::Mailbox;
@@ -31,13 +32,16 @@ use crate::runtime::AgentHandle;
 use crate::runtime::LiveReservation;
 use crate::runtime::RuntimeShared;
 use crate::tool::ToolSet;
+use crate::tool::ToolValue;
 
-/// An intercepted operation, naming its input and output.
+/// An intercepted operation, naming its input, its output, and how it fails.
 pub trait Operation: Send + Sync + 'static {
     /// What a middleware receives.
     type In: Send + 'static;
     /// What the operation produces.
     type Out: Send + 'static;
+    /// How the operation fails: [`Error`](enum@crate::Error), except for a [`ToolCall`].
+    type Error: Send + 'static;
 }
 
 /// A layer around an [`Operation`]. Layer it on a [`Harness`](crate::HarnessBuilder) to wrap
@@ -46,14 +50,14 @@ pub trait Operation: Send + Sync + 'static {
 #[async_trait]
 pub trait Middleware<Op: Operation>: Send + Sync {
     /// Handle `input`, usually by calling `next` with it, possibly rewritten.
-    async fn handle(&self, input: Op::In, next: Next<Op>) -> Result<Op::Out>;
+    async fn handle(&self, input: Op::In, next: Next<Op>) -> Result<Op::Out, Op::Error>;
 }
 
 /// The innermost step of a chain: the operation itself.
 #[async_trait]
 pub trait Terminal<Op: Operation>: Send + Sync {
     /// Perform the operation.
-    async fn run(&self, input: Op::In) -> Result<Op::Out>;
+    async fn run(&self, input: Op::In) -> Result<Op::Out, Op::Error>;
 }
 
 /// The remainder of a middleware chain. Cheap to clone, so a middleware can retry by running a
@@ -77,7 +81,7 @@ impl<Op: Operation> Next<Op> {
     }
 
     /// Run the rest of the chain on `input`.
-    pub async fn run(self, input: Op::In) -> Result<Op::Out> {
+    pub async fn run(self, input: Op::In) -> Result<Op::Out, Op::Error> {
         match self.chain.get(self.index).cloned() {
             Some(head) => {
                 let next = Next { index: self.index + 1, ..self };
@@ -102,6 +106,7 @@ pub struct Spawn;
 impl Operation for Spawn {
     type In = SpawnReq;
     type Out = AgentHandle;
+    type Error = Error;
 }
 
 /// A spawn. Middleware may rewrite `agent` and `seed`; the other facts are read-only, because the
@@ -177,6 +182,7 @@ pub struct ModelCall;
 impl Operation for ModelCall {
     type In = ModelCallReq;
     type Out = Outcome;
+    type Error = Error;
 }
 
 /// A model call. The terminal streams `request` through `provider`; middleware may replace
@@ -234,18 +240,18 @@ impl Outcome {
 pub struct ToolCall;
 impl Operation for ToolCall {
     type In = ToolInvoke;
-    type Out = Content;
+    type Out = ToolValue;
+    type Error = ToolError;
 }
 
 /// A tool call. The terminal looks `name` up in `tools` and calls it with `input`; an unknown
-/// name is an error. Middleware sees every call, including ones naming no known tool.
+/// name fails the call. Middleware sees every call, including ones naming no known tool.
 ///
 /// Middleware may rewrite every public field. The call id is read-only: the result of a call
 /// answering the model is always paired with the tool use the model issued.
 #[derive(Clone)]
 pub struct ToolInvoke {
     pub(crate) id: String,
-    pub(crate) depth: u32,
     /// The tool to call.
     pub name: String,
     /// The tool's arguments.
@@ -263,11 +269,11 @@ impl ToolInvoke {
         &self.id
     }
 
-    /// How deep this call is in calls made by other tools: 0 for a call that answers the model,
-    /// and one more than its caller's for a call made with [`Cx::invoke_tool`]. The model's tool
-    /// use a nested call serves, if any, is its `cx`'s [`tool_use_id`](Cx::tool_use_id).
+    /// How many tool calls this one is nested in, which is its `cx`'s
+    /// [`tool_depth`](Cx::tool_depth). The model's tool use a nested call serves is its `cx`'s
+    /// [`tool_use_id`](Cx::tool_use_id).
     pub fn depth(&self) -> u32 {
-        self.depth
+        self.cx.tool_depth()
     }
 }
 
@@ -279,6 +285,7 @@ pub struct ContextUpdate;
 impl Operation for ContextUpdate {
     type In = ContextUpdateReq;
     type Out = Vec<Arc<Message>>;
+    type Error = Error;
 }
 
 /// The history to rewrite. Changing it changes the agent's history durably, so a layer decides

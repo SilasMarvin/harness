@@ -9,13 +9,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_core::Content;
 use harness_core::Event;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Session;
 use harness_core::StopReason;
-use harness_core::Text;
+use harness_core::ToolError;
+use harness_core::ToolValue;
 use serde_json::json;
 
 /// Calls the model and dispatches tool calls until the model ends its turn.
@@ -42,7 +42,7 @@ pub fn event_kind(ev: &dyn Event) -> &'static str {
 pub struct PanicTool;
 
 #[async_trait::async_trait]
-impl harness_core::Tool for PanicTool {
+impl harness_core::DynTool for PanicTool {
     fn name(&self) -> &str {
         "boom"
     }
@@ -52,11 +52,14 @@ impl harness_core::Tool for PanicTool {
     fn schema(&self) -> serde_json::Value {
         json!({"type": "object"})
     }
+    fn output_schema(&self) -> serde_json::Value {
+        json!({})
+    }
     async fn call(
         &self,
         _input: serde_json::Value,
         _cx: harness_core::Cx,
-    ) -> harness_core::Result<Content> {
+    ) -> harness_core::Result<ToolValue, ToolError> {
         panic!("intentional panic for test");
     }
 }
@@ -66,7 +69,7 @@ pub struct SlowTool {
 }
 
 #[async_trait::async_trait]
-impl harness_core::Tool for SlowTool {
+impl harness_core::DynTool for SlowTool {
     fn name(&self) -> &str {
         "slow"
     }
@@ -76,12 +79,15 @@ impl harness_core::Tool for SlowTool {
     fn schema(&self) -> serde_json::Value {
         json!({"type": "object"})
     }
+    fn output_schema(&self) -> serde_json::Value {
+        json!({})
+    }
     async fn call(
         &self,
         _input: serde_json::Value,
         _cx: harness_core::Cx,
-    ) -> harness_core::Result<Content> {
+    ) -> harness_core::Result<ToolValue, ToolError> {
         tokio::time::sleep(self.delay).await;
-        Ok(vec![Box::new(Text { text: "done".into() })])
+        Ok(ToolValue::text("done"))
     }
 }

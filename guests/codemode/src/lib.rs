@@ -15,7 +15,13 @@ use rquickjs::promise::PromiseState;
 unsafe extern "C" {
     fn tool_start(name: *const u8, name_len: usize, input: *const u8, input_len: usize) -> i32;
     fn tool_next(output: *mut u8, capacity: usize) -> i32;
+    fn emit(kind: i32, payload: *const u8, payload_len: usize) -> i32;
 }
+
+/// The `emit` kind that adds the host's notice that queued Promise continuations were discarded.
+/// The prelude emits the other kinds: text (0), an image (1), the return value (2) and a
+/// `console` line (4).
+const EMIT_DISCARDED_JOBS: i32 = 3;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn allocate(len: usize) -> *mut u8 {
@@ -23,15 +29,11 @@ pub extern "C" fn allocate(len: usize) -> *mut u8 {
 }
 
 /// # Safety
-/// `ptr` must be an unreleased buffer returned by allocate/run_v1, with its exact length.
+/// `ptr` must be an unreleased buffer returned by allocate/run_v3, with its exact length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn release(ptr: *mut u8, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
 }
-
-/// Reported when the script returns with Promise continuations still queued, which never run.
-const DISCARDED_JOBS: &str =
-    "Code mode: discarded queued Promise continuations after top-level settlement.";
 
 type SavedValue = Persistent<Value<'static>>;
 type Rejections = Rc<RefCell<Vec<(SavedValue, SavedValue)>>>;
@@ -64,11 +66,12 @@ fn check_rejections<'js>(
     Ok(())
 }
 
-fn evaluate(
-    payload: &serde_json::Value,
-    memory: usize,
-    output_cap: usize,
-) -> Result<String, String> {
+/// Report that Promise continuations still queued when the program returned will never run.
+fn discard_jobs() {
+    unsafe { emit(EMIT_DISCARDED_JOBS, std::ptr::null(), 0) };
+}
+
+fn evaluate(payload: &serde_json::Value, memory: usize) -> Result<(), String> {
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_max_stack_size(payload["qjs_stack"].as_u64().ok_or("missing stack limit")? as usize);
     rt.set_memory_limit(memory);
@@ -88,7 +91,7 @@ fn evaluate(
             entries.push((promise, Persistent::save(&cx, reason)));
         }
     })));
-    let outcome = drive(&rt, &context, payload, output_cap, &rejected, &rejection_overflow);
+    let outcome = drive(&rt, &context, payload, &rejected, &rejection_overflow);
     rt.set_host_promise_rejection_tracker(None);
     rejected.borrow_mut().clear();
     outcome
@@ -98,10 +101,9 @@ fn drive(
     rt: &Runtime,
     context: &Context,
     payload: &serde_json::Value,
-    output_cap: usize,
     rejected: &Rejections,
     rejection_overflow: &Rc<RefCell<bool>>,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let bridge_bytes = payload["bridge_bytes"].as_u64().ok_or("missing bridge limit")? as usize;
     let max_jobs = payload["max_jobs"].as_u64().ok_or("missing job limit")? as usize;
     let source = payload["source"].as_str().ok_or("missing source")?;
@@ -110,32 +112,21 @@ fn drive(
             unsafe { tool_start(name.as_ptr(), name.len(), input.as_ptr(), input.len()) }
         })
         .map_err(|e| e.to_string())?;
-        let is_promise = Function::new(cx.clone(), |value: Value<'_>| value.is_promise())
-            .map_err(|e| e.to_string())?;
-        let content_bytes = Function::new(cx.clone(), |encoded: String| {
-            let item: serde_json::Value = serde_json::from_str(&encoded).map_err(|error| {
-                rquickjs::Error::new_from_js_message("string", "JSON", error.to_string())
-            })?;
-            Ok::<_, rquickjs::Error>(item.to_string().len())
+        let emit = Function::new(cx.clone(), |kind: i32, payload: String| -> i32 {
+            unsafe { emit(kind, payload.as_ptr(), payload.len()) }
         })
         .map_err(|e| e.to_string())?;
+        let is_promise = Function::new(cx.clone(), |value: Value<'_>| value.is_promise())
+            .map_err(|e| e.to_string())?;
         let factory =
             cx.eval::<Function, _>(include_str!("prelude.js")).map_err(|e| e.to_string())?;
         let api: Object = factory
-            .call((
-                start,
-                is_promise,
-                content_bytes,
-                payload["names"].to_string(),
-                output_cap,
-                payload["max_blocks"].as_u64().ok_or("missing block limit")? as usize,
-                payload["max_images"].as_u64().ok_or("missing image limit")? as usize,
-            ))
+            .call((start, emit, is_promise, payload["names"].to_string()))
             .map_err(|e| e.to_string())?;
         // A separate eval gives user code no lexical access to the helper closure.
         let function = cx
             .eval::<Function, _>(format!(
-                "(async function(tools,callTool,text,image){{\"use strict\";{source}\n}})"
+                "(async function(tools,callTool,text,image,console,exit){{\"use strict\";{source}\n}})"
             ))
             .map_err(|e| describe(&cx, &api, e))?;
         let main: Promise = api
@@ -146,12 +137,26 @@ fn drive(
     })?;
     let mut jobs = 0;
     let mut response = vec![0u8; bridge_bytes];
+    // After exit(), the program has ended, however much of it is left to unwind.
+    let exited = || {
+        context.with(|cx| {
+            let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
+            api.get::<_, Function>("exited")
+                .and_then(|exited| exited.call::<_, bool>(()))
+                .map_err(|e| describe(&cx, &api, e))
+        })
+    };
+    // A failure that exit() caused, by unwinding user code the host ran, ends the run instead.
+    let unless_exited = |error: String| if exited()? { Ok(()) } else { Err(error) };
     loop {
+        if exited()? {
+            return Ok(());
+        }
         if *rejection_overflow.borrow() {
             return Err("Unhandled Promise rejection count exceeds bound".into());
         }
         let jobs_pending = rt.is_job_pending();
-        let completed = context.with(|cx| {
+        let completed = match context.with(|cx| {
             let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
             let main = main.clone().restore(&cx).map_err(|e| e.to_string())?;
             match main.state() {
@@ -165,40 +170,32 @@ fn drive(
                     let value =
                         main.result::<Value>().unwrap().map_err(|e| describe(&cx, &api, e))?;
                     if jobs_pending {
-                        api.get::<_, Function>("discarded_jobs")
-                            .and_then(|notice| notice.call::<_, ()>((DISCARDED_JOBS,)))
-                            .map_err(|e| describe(&cx, &api, e))?;
+                        discard_jobs();
                     }
                     api.get::<_, Function>("finish")
-                        .and_then(|finish| finish.call::<_, String>((value,)))
+                        .and_then(|finish| finish.call::<_, ()>((value,)))
                         .map(Some)
                         .map_err(|e| describe(&cx, &api, e))
                 }
             }
-        })?;
-        if let Some(result) = completed {
-            // Getters and toJSON can reject Promises while output is serialized.
-            context.with(|cx| {
+        }) {
+            Ok(completed) => completed,
+            Err(error) => return unless_exited(error),
+        };
+        if completed.is_some() {
+            // Getters and toJSON can reject Promises while the return value is serialized.
+            let rejections = context.with(|cx| {
                 let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
                 check_rejections(&cx, &api, rejected, rejection_overflow)
-            })?;
-            // Use the host's content encoding without evaluating user values again.
-            let mut items: Vec<serde_json::Value> =
-                serde_json::from_str(&result).map_err(|e| e.to_string())?;
-            // Serializing user values may itself queue jobs. Report them without running
-            // more user code or reserializing getters in QuickJS.
-            if !jobs_pending && rt.is_job_pending() {
-                let max_blocks =
-                    payload["max_blocks"].as_u64().ok_or("missing block limit")? as usize;
-                if items.len() >= max_blocks {
-                    return Err("Output including discarded-job notice exceeds block bound".into());
-                }
-                items.push(serde_json::json!({"type":"text","text":DISCARDED_JOBS}));
-                if serde_json::to_vec(&items).map_err(|e| e.to_string())?.len() > output_cap {
-                    return Err("Output including discarded-job notice exceeds byte bound".into());
-                }
+            });
+            if let Err(error) = rejections {
+                return unless_exited(error);
             }
-            return serde_json::to_string(&items).map_err(|e| e.to_string());
+            // Serializing it may also queue jobs, which are reported without running more code.
+            if !jobs_pending && rt.is_job_pending() {
+                discard_jobs();
+            }
+            return Ok(());
         }
         if rt.is_job_pending() {
             jobs += 1;
@@ -256,19 +253,18 @@ fn truncated(mut text: String, cap: usize) -> String {
     text
 }
 
-/// Version 1 of the host–guest protocol, including imports, limits, and JSON envelopes.
+/// Version 3 of the host–guest protocol: its imports, its payload, and its JSON envelope. The
+/// output reaches the host through `emit` as the program runs, so the envelope says only whether
+/// the run succeeded.
 ///
 /// # Safety
 /// `ptr..ptr+len` must contain a live source buffer allocated in this guest memory.
-#[unsafe(export_name = "run_v1")]
-pub unsafe extern "C" fn run(ptr: *const u8, len: usize, memory: usize, output_cap: usize) -> u64 {
+#[unsafe(export_name = "run_v3")]
+pub unsafe extern "C" fn run(ptr: *const u8, len: usize, memory: usize) -> u64 {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     let outcome = match serde_json::from_slice::<serde_json::Value>(bytes) {
-        Ok(payload) => match evaluate(&payload, memory, output_cap) {
-            Ok(result) if result.len() <= output_cap => {
-                serde_json::json!({"ok":true,"result":result})
-            }
-            Ok(_) => serde_json::json!({"ok":false,"error":"guest output exceeds bound"}),
+        Ok(payload) => match evaluate(&payload, memory) {
+            Ok(()) => serde_json::json!({"ok":true}),
             Err(error) => {
                 let cap = payload["diagnostic_bytes"].as_u64().unwrap_or(0) as usize;
                 serde_json::json!({"ok":false,"error":truncated(error, cap)})

@@ -1,11 +1,11 @@
-(function (start, isPromise, contentBytes, namesJson, outputCap, maxBlocks, maxImages) {
+(function (start, emit, isPromise, namesJson) {
     'use strict';
     const parse = JSON.parse;
     const stringify = JSON.stringify;
     const create = Object.create;
     const freeze = Object.freeze;
-    const keys = Object.keys;
     const own = Function.call.bind(Object.prototype.hasOwnProperty);
+    const tag = Function.call.bind(Object.prototype.toString);
     const ErrorCtor = Error;
     const PromiseCtor = Promise;
     const StringCtor = String;
@@ -41,13 +41,19 @@
     }
 
     // The error's type and message, and where it was thrown; line numbers match the program's.
+    // Each property is read once, so a getter's side effects happen at most once.
     const describe = (error) => {
         try {
-            if (typeof error?.message !== 'string') return StringCtor(error);
-            const name = typeof error.name === 'string' ? error.name : 'Error';
-            const stack = typeof error.stack === 'string' ? error.stack.trimEnd() : '';
-            return stack ? `${name}: ${error.message}\n${stack}` : `${name}: ${error.message}`;
-        } catch { return 'The program threw a value that cannot be described'; }
+            const message = error?.message;
+            if (typeof message !== 'string') return StringCtor(error);
+            const name = error.name;
+            const stack = error.stack;
+            const label = typeof name === 'string' ? name : 'Error';
+            const trace = typeof stack === 'string' ? stack.trimEnd() : '';
+            return trace ? `${label}: ${message}\n${trace}` : `${label}: ${message}`;
+        } catch {
+            try { return tag(error); } catch { return 'The program threw a value that cannot be described'; }
+        }
     };
     const serialize = (value) => stringify(value, (_key, item) => {
         if (isPromise(item)) throw new ErrorCtor('Await Promise values before emitting or passing arguments');
@@ -74,55 +80,74 @@
     const tools = create(null);
     for (const name of parse(namesJson)) tools[name] = freeze((args) => callTool(name, args));
     freeze(tools);
-    const items = [];
-    let size = 2;
-    let images = 0;
-    const append = (item) => {
-        const encoded = serialize(item);
-        const nextSize = size + contentBytes(encoded) + (items.length === 0 ? 0 : 1);
-        if (nextSize > outputCap || items.length >= maxBlocks) throw new ErrorCtor('Guest output exceeds bound');
-        // Snapshot the validated JSON so getters and toJSON run only once.
-        items.push(parse(encoded));
-        size = nextSize;
+    const emitErrors = {
+        '-1': 'the output exceeds the output limit',
+        '-2': 'the output has as many images as it may',
+        '-3': 'image() takes a NativeImage, an image block {type: "image", data, mimeType}, a base64 data: URL, or {image_url} holding one, of PNG, JPEG, GIF or WebP data',
+        '-4': 'the output is not valid JSON',
+        '-5': 'the image exceeds the image size limit',
+        '-6': 'the output has as many items as it may'
     };
-    const text = freeze((value) => {
-        if (isPromise(value)) throw new ErrorCtor('Await Promise values before text()');
-        const result = typeof value === 'string' ? value : serialize(value);
-        if (result === undefined) throw new ErrorCtor('Undefined output');
-        append({ type: 'text', text: result });
+    // Thrown by exit() to unwind the program, which has already ended.
+    const EXIT = freeze(create(null));
+    let exited = false;
+    // Kinds: text (0), an image (1), the return value (2), a console line (4); each as JSON.
+    const output = (kind, encoded) => {
+        if (exited) throw EXIT;
+        const code = emit(kind, encoded);
+        if (code < 0) throw new ErrorCtor(emitErrors[code] || 'the output could not be added');
+    };
+    // Strings as they are, other primitives as their string form, everything else as JSON.
+    const render = (value) => {
+        if (typeof value === 'string') return value;
+        if (isPromise(value)) throw new ErrorCtor('Await Promise values before adding them to the output');
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return StringCtor(value);
+        const json = serialize(value);
+        return json === undefined ? StringCtor(value) : json;
+    };
+    const format = (value) => {
+        try {
+            if (value instanceof ErrorCtor) return `${value.name}: ${value.message}`;
+            return render(value);
+        } catch {
+            try { return StringCtor(value); } catch { return '[a value that cannot be printed]'; }
+        }
+    };
+    const text = freeze((value) => output(0, stringify(render(value))));
+    const image = freeze((value) => {
+        const encoded = serialize(value);
+        if (encoded === undefined) throw new ErrorCtor(emitErrors['-3']);
+        output(1, encoded);
     });
-    const image = freeze((result) => {
-        if (!result || keys(result).length !== 3 || !['type', 'media_type', 'data'].every(k => own(result, k))) {
-            throw new ErrorCtor('Image requires tagged base64 object');
-        }
-        const { type, media_type, data } = result;
-        if (type !== 'image' || typeof media_type !== 'string' || typeof data !== 'string') {
-            throw new ErrorCtor('Image requires tagged base64 object');
-        }
-        if (images >= maxImages) throw new ErrorCtor('Image count exceeds bound');
-        append({ type: 'image', media_type, data });
-        images++;
+    const log = (...values) => output(4, stringify(values.map(format).join(' ')));
+    const console = freeze({ log, info: log, warn: log, error: log, debug: log });
+    const exit = freeze(() => {
+        exited = true;
+        finished = true;
+        throw EXIT;
     });
     return freeze({
-        run(fn) { return fn(tools, callTool, text, image); },
+        run(fn) { return fn(tools, callTool, text, image, console, exit); },
         settle(wire) {
             const response = parse(wire);
             const entry = get(response.id);
             if (!entry) throw new ErrorCtor('Unknown native completion id');
             remove(response.id);
-            if (response.ok) entry.resolve(response.value);
-            else entry.reject(new ErrorCtor(response.error));
+            if (response.ok) {
+                entry.resolve(response.value);
+            } else {
+                // The failure's message, and its value when the bridge had room for it.
+                const error = new ErrorCtor(response.error);
+                if (response.value !== null) error.value = response.value;
+                entry.reject(error);
+            }
         },
         pending() { return pending.size; },
-        discarded_jobs(notice) { text(notice); },
         finish(value) {
             finished = true;
-            if (value !== undefined) {
-                if (typeof value === 'string') text(value);
-                else append({ type: 'json', value });
-            }
-            return stringify(items);
+            if (value !== undefined) output(2, stringify(render(value)));
         },
+        exited() { return exited; },
         describe
     });
 })

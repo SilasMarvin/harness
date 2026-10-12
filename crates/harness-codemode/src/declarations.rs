@@ -1,84 +1,546 @@
-//! The TypeScript a code tool describes its tools with.
+//! The description a code tool gives the model: how scripts run, the globals they have, and each
+//! tool as a TypeScript declaration generated from its JSON Schemas (draft 7, with the keywords
+//! common to later drafts). Property descriptions, and constraints TypeScript cannot express such
+//! as bounds and patterns, become `//` comments above the properties.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
-use harness_core::Tool;
+use harness_core::DynTool;
+use harness_core::Image;
+use harness_core::ToolOutput;
 use serde_json::Value;
 
-fn schema_type(schema: &Value) -> String {
-    if let Some(choices) = schema["anyOf"].as_array() {
-        return choices.iter().map(schema_type).collect::<Vec<_>>().join(" | ");
+/// Deeper schemas are declared `unknown`, so a pathological schema cannot blow up the
+/// description.
+const MAX_DEPTH: usize = 32;
+
+/// The longest argument type, in characters with its aliases, before it is written without
+/// constraint tags, and then as `unknown`.
+const MAX_INPUT_CHARS: usize = 16_000;
+
+/// The longest constraint tag; longer ones, such as large defaults and long patterns, are left
+/// out.
+const MAX_TAG_CHARS: usize = 80;
+
+/// Keywords shown as constraint tags, in this order. Of the bounds, only the tightest of a
+/// property and its non-null variant is shown.
+const TAGS: &[&str] = &[
+    "minimum",
+    "exclusiveMinimum",
+    "maximum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "format",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+];
+const LOWER_BOUNDS: &[&str] =
+    &["minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties"];
+const UPPER_BOUNDS: &[&str] =
+    &["maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties"];
+
+/// Names an alias never takes: the declarations' own, and the TypeScript globals a type may use.
+const RESERVED: &[&str] = &[
+    "NativeImage",
+    "Array",
+    "ArrayLike",
+    "Awaited",
+    "BigInt",
+    "Boolean",
+    "Date",
+    "Error",
+    "Exclude",
+    "Extract",
+    "Function",
+    "JSON",
+    "Map",
+    "Math",
+    "NonNullable",
+    "Number",
+    "Object",
+    "Omit",
+    "Partial",
+    "Pick",
+    "Promise",
+    "PromiseLike",
+    "Readonly",
+    "Record",
+    "RegExp",
+    "Required",
+    "ReturnType",
+    "Set",
+    "String",
+    "Symbol",
+    "WeakMap",
+    "WeakSet",
+];
+
+const INTRO: &str = "Run JavaScript that calls other tools. `source` runs as the body of an \
+async function in a QuickJS sandbox, so top-level `await` and `return` work. There is no file \
+system, network, timers, or state between runs.
+- `await tools.<name>(args)` resolves to the result its declaration gives. When the call fails it \
+rejects with an Error whose message says why and whose `value`, if set, is the tool's failure \
+value. A tool whose name is not an identifier is `tools[\"name\"]`. Run \
+independent calls at once with `Promise.all` or `Promise.allSettled`. Calls still running when the \
+script ends are cancelled. Calls that finished keep their effects even if the script fails.";
+
+const GLOBALS: &str = "Globals:
+- `text(value)`, `image(image)`, `console.log(...)`, and top-level `return` add output; `exit()` \
+ends the script. Strings are added as they are, other values as JSON. With several text items, \
+each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one \
+`<console_output>` block.
+- `image()` takes a `NativeImage` such as tools return, an image block \
+`{ type: \"image\", data, mimeType }`, a base64 `data:` URL, or `{ image_url }` holding one. The \
+data must be a PNG, JPEG, GIF, or WebP image.
+- `callTool(name, args)` is `tools[name](args)`.
+
+```ts
+type NativeImage = { type: \"image\"; media_type: string; data: string };
+```";
+
+/// What a code tool over `tools` tells the model: how scripts run, their globals, and a section
+/// for each tool.
+pub(crate) fn description(tools: &[Arc<dyn DynTool>]) -> String {
+    let mut aliases = Aliases::default();
+    let mut description = format!("{INTRO}\n\n{GLOBALS}");
+    if !tools.is_empty() {
+        description.push_str("\n\nNested tools:");
     }
-    if let Some(value) = schema.get("const") {
-        return value.to_string();
-    }
-    if let Some(choices) = schema["enum"].as_array() {
-        return choices.iter().map(Value::to_string).collect::<Vec<_>>().join(" | ");
-    }
-    if schema.get("$ref").is_some() || schema.get("allOf").is_some() {
-        return "unknown".into();
-    }
-    match schema["type"].as_str() {
-        Some("string") => "string".into(),
-        Some("integer" | "number") => "number".into(),
-        Some("boolean") => "boolean".into(),
-        Some("null") => "null".into(),
-        Some("array") => format!("Array<{}>", schema_type(&schema["items"])),
-        Some("object") => {
-            let Some(properties) = schema["properties"].as_object() else {
-                return "Record<string, unknown>".into();
-            };
-            let fields = properties
-                .iter()
-                .map(|(name, property)| {
-                    let required = schema["required"]
-                        .as_array()
-                        .is_some_and(|names| names.iter().any(|n| n == name));
-                    format!(
-                        "{}{}{}: {}",
-                        property["description"].as_str().map(doc_comment).unwrap_or_default(),
-                        serde_json::to_string(name).unwrap_or_default(),
-                        if required { "" } else { "?" },
-                        schema_type(property)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            format!("{{ {fields} }}")
-        }
-        _ => "unknown".into(),
-    }
-}
-/// TypeScript declarations of `tools` for the model, with each tool's description and full
-/// schemas, since the types alone drop constraints.
-pub(crate) fn declarations(tools: &[Arc<dyn Tool>]) -> String {
-    let mut result = "type NativeImage = { type: \"image\"; media_type: string; data: string };\ndeclare const tools: {\n".to_string();
     for tool in tools {
-        let (schema, output_schema) = (tool.schema(), tool.output_schema());
-        let output = output_schema
-            .as_ref()
-            .map(schema_type)
-            .unwrap_or("unknown /* one value, or an array of several; no output schema */".into());
-        result.push_str(&format!("  // Input JSON Schema: {schema}\n"));
-        if let Some(schema) = &output_schema {
-            result.push_str(&format!("  // Output JSON Schema: {schema}\n"));
-        }
-        result.push_str(&format!(
-            "  {}\n  {}(args: {}): Promise<{}>;\n",
-            doc_comment(tool.description()).trim_end(),
-            serde_json::to_string(tool.name()).unwrap(),
-            schema_type(&schema),
-            output
-        ));
+        description.push_str("\n\n");
+        description.push_str(&section(tool.as_ref(), &mut aliases));
     }
-    result.push_str("};\ndeclare function callTool(name: string, args: unknown): Promise<unknown>;\ndeclare function text(value: unknown): void;\ndeclare function image(result: NativeImage): void;\n");
-    result
+    description
 }
-fn doc_comment(description: &str) -> String {
-    format!(
-        "/** {} */ ",
-        description.split_whitespace().collect::<Vec<_>>().join(" ").replace("*/", "* /")
-    )
+
+/// A tool's heading, its description, and its declaration with the aliases it uses.
+fn section(tool: &dyn DynTool, aliases: &mut Aliases) -> String {
+    let prefix = pascal_case(tool.name());
+    let input = input_type(tool, &prefix, aliases);
+    let schema = tool.output_schema();
+    let output = if schema == <Image as ToolOutput>::schema() {
+        "NativeImage".into()
+    } else {
+        Printer::new(&schema, tool.name(), "output", &prefix, aliases, true).render()
+    };
+    let mut declaration = String::new();
+    for name in std::mem::take(&mut aliases.created) {
+        let body = aliases.bodies[&name].as_deref().unwrap_or("unknown");
+        let _ = writeln!(declaration, "type {name} = {body};");
+    }
+    let _ = write!(
+        declaration,
+        "declare const tools: {{\n  {}(args: {input}): Promise<{output}>;\n}};",
+        property_name(tool.name())
+    );
+    format!("### `{}`\n{}\n\n```ts\n{declaration}\n```", tool.name(), tool.description().trim())
+}
+
+/// The type of a tool's arguments: with constraint tags if it fits [`MAX_INPUT_CHARS`], without
+/// them if that fits, and `unknown` otherwise.
+fn input_type(tool: &dyn DynTool, prefix: &str, aliases: &mut Aliases) -> String {
+    let schema = tool.schema();
+    for tags in [true, false] {
+        let before = aliases.clone();
+        let ty = Printer::new(&schema, tool.name(), "input", prefix, aliases, tags).render();
+        let added = aliases.created[before.created.len()..].iter();
+        let size = ty.len()
+            + added.map(|name| aliases.bodies[name].as_ref().map_or(0, String::len)).sum::<usize>();
+        if size <= MAX_INPUT_CHARS {
+            return ty;
+        }
+        *aliases = before;
+    }
+    "unknown".into()
+}
+
+/// The type aliases of every tool's definitions.
+#[derive(Clone, Default)]
+struct Aliases {
+    /// Each alias's name, by the schema it was found in and the reference to it.
+    names: HashMap<(String, String), String>,
+    /// Each alias's body by name, `None` while it is being rendered.
+    bodies: HashMap<String, Option<String>>,
+    /// The aliases not yet declared, in the order they were created.
+    created: Vec<String>,
+}
+
+impl Aliases {
+    /// A name starting with `base` that no alias or reserved name has.
+    fn unique(&self, base: &str) -> String {
+        let base = match base.chars().next() {
+            None => "Type".to_string(),
+            Some(c) if c.is_ascii_digit() => format!("T{base}"),
+            Some(_) => base.to_string(),
+        };
+        let taken = |name: &str| self.bodies.contains_key(name) || RESERVED.contains(&name);
+        let mut name = base.clone();
+        let mut n = 2;
+        while taken(&name) {
+            name = format!("{base}{n}");
+            n += 1;
+        }
+        name
+    }
+}
+
+/// Renders one schema of a tool, adding the definitions it refers to to `aliases`.
+struct Printer<'a> {
+    /// The schema `$ref`s resolve against.
+    root: &'a Value,
+    /// Identifies `root` among every tool's schemas, so equal references in two schemas are told
+    /// apart.
+    scope: String,
+    /// Starts the names of this tool's aliases.
+    prefix: &'a str,
+    aliases: &'a mut Aliases,
+    /// Whether property comments include constraint tags.
+    tags: bool,
+}
+
+impl<'a> Printer<'a> {
+    fn new(
+        root: &'a Value,
+        tool: &str,
+        which: &str,
+        prefix: &'a str,
+        aliases: &'a mut Aliases,
+        tags: bool,
+    ) -> Self {
+        Self { root, scope: format!("{tool}\0{which}"), prefix, aliases, tags }
+    }
+
+    /// The type of the whole schema, as a tool's argument or result.
+    fn render(&mut self) -> String {
+        let root = self.root;
+        self.ty(root, 1, 0)
+    }
+
+    /// The TypeScript type of `schema`, written at nesting `indent`.
+    fn ty(&mut self, schema: &Value, indent: usize, depth: usize) -> String {
+        let Some(fields) = schema.as_object() else {
+            return if schema == &Value::Bool(false) { "never".into() } else { "unknown".into() };
+        };
+        if depth > MAX_DEPTH {
+            return "unknown".into();
+        }
+        let ty = if let Some(reference) = fields.get("$ref").and_then(Value::as_str) {
+            self.reference(reference)
+        } else if let Some(all) = fields.get("allOf").and_then(Value::as_array) {
+            self.join(all, " & ", indent, depth)
+        } else if let Some(any) =
+            fields.get("anyOf").or(fields.get("oneOf")).and_then(Value::as_array)
+        {
+            self.join(any, " | ", indent, depth)
+        } else if let Some(value) = fields.get("const") {
+            value.to_string()
+        } else if let Some(values) = fields.get("enum").and_then(Value::as_array) {
+            match values.as_slice() {
+                [] => "never".into(),
+                values => values.iter().map(Value::to_string).collect::<Vec<_>>().join(" | "),
+            }
+        } else if let Some(kinds) = fields.get("type").and_then(Value::as_array) {
+            let kinds: Vec<String> = kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|kind| self.of_type(kind, schema, indent, depth))
+                .collect();
+            if kinds.is_empty() { "unknown".into() } else { kinds.join(" | ") }
+        } else if let Some(kind) = fields.get("type").and_then(Value::as_str) {
+            self.of_type(kind, schema, indent, depth)
+        } else if fields.contains_key("properties") {
+            self.object(schema, indent, depth)
+        } else {
+            "unknown".into()
+        };
+        if fields.get("nullable") == Some(&Value::Bool(true)) { format!("{ty} | null") } else { ty }
+    }
+
+    fn of_type(&mut self, kind: &str, schema: &Value, indent: usize, depth: usize) -> String {
+        match kind {
+            "string" => "string".into(),
+            "integer" | "number" => "number".into(),
+            "boolean" => "boolean".into(),
+            "null" => "null".into(),
+            "array" => self.array(schema, indent, depth),
+            "object" => self.object(schema, indent, depth),
+            _ => "unknown".into(),
+        }
+    }
+
+    fn join(&mut self, schemas: &[Value], separator: &str, indent: usize, depth: usize) -> String {
+        let types: Vec<String> = schemas
+            .iter()
+            .map(|schema| {
+                let ty = self.ty(schema, indent, depth + 1);
+                if separator == " & " && ty.contains(" | ") { format!("({ty})") } else { ty }
+            })
+            .collect();
+        if types.is_empty() { "unknown".into() } else { types.join(separator) }
+    }
+
+    fn array(&mut self, schema: &Value, indent: usize, depth: usize) -> String {
+        match schema.get("prefixItems").or(schema.get("items")) {
+            Some(Value::Array(items)) => {
+                let items: Vec<String> =
+                    items.iter().map(|item| self.ty(item, indent, depth + 1)).collect();
+                format!("[{}]", items.join(", "))
+            }
+            Some(items) => format!("Array<{}>", self.ty(items, indent, depth + 1)),
+            None => "Array<unknown>".into(),
+        }
+    }
+
+    /// An object type: on one line when no property has a comment, and otherwise one property
+    /// per line, each below its comment.
+    fn object(&mut self, schema: &Value, indent: usize, depth: usize) -> String {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        let extra = schema.get("additionalProperties");
+        let Some(properties) = properties.filter(|p| !p.is_empty()) else {
+            return match extra {
+                Some(Value::Bool(false)) => "{}".into(),
+                Some(extra @ Value::Object(_)) => {
+                    format!("Record<string, {}>", self.ty(extra, indent, depth + 1))
+                }
+                _ => "Record<string, unknown>".into(),
+            };
+        };
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|names| names.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let mut members = Vec::new();
+        for (name, property) in properties {
+            let optional = if required.contains(&name.as_str()) { "" } else { "?" };
+            let ty = self.ty(property, indent + 1, depth + 1);
+            let member = format!("{}{optional}: {ty};", property_name(name));
+            members.push((self.comment(property), member));
+        }
+        if matches!(extra, Some(Value::Object(_))) {
+            // Every property must fit an index signature, so it cannot be narrower.
+            members.push((Vec::new(), "[key: string]: unknown;".into()));
+        }
+        if members.iter().all(|(comment, member)| comment.is_empty() && !member.contains('\n')) {
+            let members: Vec<&str> = members.iter().map(|(_, member)| member.as_str()).collect();
+            return format!("{{ {} }}", members.join(" "));
+        }
+        let pad = "  ".repeat(indent + 1);
+        let mut body = String::from("{\n");
+        for (comment, member) in members {
+            for line in comment {
+                let _ = writeln!(body, "{pad}// {line}");
+            }
+            let _ = writeln!(body, "{pad}{member}");
+        }
+        let _ = write!(body, "{}}}", "  ".repeat(indent));
+        body
+    }
+
+    /// The lines of a property's comment: its description, then its constraint tags.
+    fn comment(&self, property: &Value) -> Vec<String> {
+        let description = property.get("description").and_then(Value::as_str).unwrap_or_default();
+        let mut lines: Vec<String> = description
+            .split(is_line_terminator)
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(String::from)
+            .collect();
+        let tags = if self.tags { tags(property) } else { String::new() };
+        if !tags.is_empty() {
+            lines.push(tags);
+        }
+        lines
+    }
+
+    /// The alias for the definition `reference` points to, rendering it the first time. Only
+    /// references within the schema resolve.
+    fn reference(&mut self, reference: &str) -> String {
+        let key = (self.scope.clone(), reference.to_string());
+        if let Some(name) = self.aliases.names.get(&key) {
+            return name.clone();
+        }
+        let Some(pointer) = reference.strip_prefix('#').and_then(percent_decoded) else {
+            return "unknown".into();
+        };
+        let root = self.root;
+        let Some(target) = root.pointer(&pointer) else {
+            return "unknown".into();
+        };
+        let last = pointer.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("Root");
+        let name = self.aliases.unique(&format!("{}{}", self.prefix, pascal_case(last)));
+        self.aliases.names.insert(key, name.clone());
+        self.aliases.bodies.insert(name.clone(), None);
+        self.aliases.created.push(name.clone());
+        // Each alias is rendered once, so its body starts at depth 0 wherever it is first used.
+        let body = self.ty(target, 0, 0);
+        self.aliases.bodies.insert(name.clone(), Some(body));
+        name
+    }
+}
+
+/// The constraints of a property its type cannot express, as tags such as
+/// `@integer @minimum 1 @maximum 100 @default 20`, or nothing.
+fn tags(property: &Value) -> String {
+    let Some(fields) = property.as_object() else { return String::new() };
+    // An optional field, such as an `Option<u32>`, keeps its constraints in its non-null variant,
+    // and they hold together with the property's own.
+    let variants = fields.get("anyOf").or(fields.get("oneOf")).and_then(Value::as_array);
+    let non_null: Vec<&Value> = variants
+        .into_iter()
+        .flatten()
+        .filter(|variant| variant.get("type").and_then(Value::as_str) != Some("null"))
+        .collect();
+    let mut schemas = vec![property];
+    if let [variant] = non_null[..] {
+        schemas.push(variant);
+    }
+    let mut tags = Vec::new();
+    let integer = |schema: &&Value| match &schema["type"] {
+        Value::String(kind) => kind == "integer",
+        Value::Array(kinds) => kinds.iter().any(|kind| kind == "integer"),
+        _ => false,
+    };
+    if schemas.iter().any(integer) {
+        tags.push("@integer".to_string());
+    }
+    // A tuple's type already gives its length.
+    let tuple = schemas.iter().any(|schema| {
+        schema.get("prefixItems").is_some() || schema.get("items").is_some_and(Value::is_array)
+    });
+    for keyword in TAGS {
+        if tuple && matches!(*keyword, "minItems" | "maxItems") {
+            continue;
+        }
+        let values: Vec<&Value> =
+            schemas.iter().filter_map(|schema| bound(schema, keyword)).collect();
+        let tightest = |pick: fn(f64, f64) -> bool| {
+            values.iter().copied().filter(|v| v.is_number()).reduce(|best, v| {
+                if pick(v.as_f64().unwrap_or(0.0), best.as_f64().unwrap_or(0.0)) { v } else { best }
+            })
+        };
+        let shown = if LOWER_BOUNDS.contains(keyword) {
+            tightest(|a, b| a > b).into_iter().collect()
+        } else if UPPER_BOUNDS.contains(keyword) {
+            tightest(|a, b| a < b).into_iter().collect()
+        } else {
+            let mut unique: Vec<&Value> = Vec::new();
+            for value in values {
+                if !unique.contains(&value) {
+                    unique.push(value);
+                }
+            }
+            unique
+        };
+        for value in shown {
+            let value = match value {
+                Value::String(text) => text.clone(),
+                Value::Number(number) => number.to_string(),
+                _ => continue,
+            };
+            // Numeric formats such as `uint32` repeat what `@integer` and the type say.
+            if *keyword == "format" && is_numeric_format(&value) {
+                continue;
+            }
+            tags.push(format!("@{keyword} {value}"));
+        }
+    }
+    if schemas.iter().any(|schema| schema["uniqueItems"] == true) {
+        tags.push("@uniqueItems".into());
+    }
+    if let Some(default) = fields.get("default").filter(|value| !value.is_null()) {
+        tags.push(format!("@default {default}"));
+    }
+    if fields.get("deprecated") == Some(&Value::Bool(true)) {
+        tags.push("@deprecated".into());
+    }
+    let tags: Vec<String> =
+        tags.into_iter()
+            .filter(|tag| tag.chars().count() <= MAX_TAG_CHARS)
+            .map(|tag| {
+                tag.chars()
+                    .map(|c| {
+                        if is_line_terminator(c) {
+                            format!("\\u{:04x}", c as u32)
+                        } else {
+                            c.into()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+    tags.join(" ")
+}
+
+/// The value of `keyword` in `schema`, reading draft 4's boolean `exclusiveMinimum` and
+/// `exclusiveMaximum` as making `minimum` and `maximum` exclusive.
+fn bound<'v>(schema: &'v Value, keyword: &str) -> Option<&'v Value> {
+    let exclusive = |flag: &str| schema[flag] == true;
+    match keyword {
+        "minimum" if exclusive("exclusiveMinimum") => None,
+        "maximum" if exclusive("exclusiveMaximum") => None,
+        "exclusiveMinimum" if exclusive(keyword) => schema.get("minimum"),
+        "exclusiveMaximum" if exclusive(keyword) => schema.get("maximum"),
+        _ => schema.get(keyword),
+    }
+}
+
+fn is_numeric_format(format: &str) -> bool {
+    ["int", "uint", "float", "double"].iter().any(|prefix| format.starts_with(prefix))
+}
+
+/// Whether `c` ends a `//` comment.
+fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// `fragment` with its percent-escapes decoded, as a JSON Pointer in a URI fragment is written, or
+/// `None` if they are malformed or decode to invalid UTF-8.
+fn percent_decoded(fragment: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(fragment.len());
+    let mut rest = fragment.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%' {
+            let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// `name` as written in a TypeScript object type: bare when it is an identifier, quoted otherwise.
+fn property_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let identifier = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if identifier { name.into() } else { Value::String(name.into()).to_string() }
+}
+
+/// `name` in PascalCase, keeping only ASCII letters and digits, for alias names.
+fn pascal_case(name: &str) -> String {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .into_iter()
+                .chain(chars)
+                .collect::<String>()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -86,39 +548,356 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use harness_core::Content;
     use harness_core::Cx;
-    use harness_core::Tool;
+    use harness_core::DynTool;
+    use harness_core::Image;
+    use harness_core::ToolError;
+    use harness_core::ToolOutput;
+    use harness_core::ToolValue;
     use serde_json::Value;
     use serde_json::json;
 
-    use super::declarations;
+    use super::description;
+
+    /// A tool with the given name, input schema, and output schema, a string's by default.
+    struct Schemas(&'static str, Value, Option<Value>);
+
+    #[async_trait]
+    impl DynTool for Schemas {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "Look up a fixture.\n"
+        }
+        fn schema(&self) -> Value {
+            self.1.clone()
+        }
+        fn output_schema(&self) -> Value {
+            self.2.clone().unwrap_or_else(|| json!({"type": "string"}))
+        }
+        async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+            unreachable!()
+        }
+    }
+
+    fn declare(name: &'static str, input: Value, output: Option<Value>) -> String {
+        description(&[Arc::new(Schemas(name, input, output))])
+    }
+
+    fn declare_all(tools: Vec<(&'static str, Value, Option<Value>)>) -> String {
+        let tools: Vec<Arc<dyn DynTool>> = tools
+            .into_iter()
+            .map(|(name, input, output)| Arc::new(Schemas(name, input, output)) as Arc<dyn DynTool>)
+            .collect();
+        description(&tools)
+    }
+
+    /// An object schema with one required property `p` of `property`, and `definitions`.
+    fn with(property: Value, definitions: Value) -> Value {
+        json!({"type": "object", "required": ["p"], "properties": {"p": property}, "definitions": definitions})
+    }
 
     #[test]
-    fn declarations_retain_tool_and_nested_property_documentation() {
-        struct Documented;
-        #[async_trait]
-        impl Tool for Documented {
-            fn name(&self) -> &str {
-                "documented"
-            }
-            fn description(&self) -> &str {
-                "Look up a local fixture. */ Safe comment"
-            }
-            fn schema(&self) -> Value {
-                json!({"type":"object","required":["query"],"properties":{"query":{"type":"object","description":"Query options","properties":{"label":{"type":"string","description":"The fixture label"}}}}})
-            }
-            fn output_schema(&self) -> Option<Value> {
-                Some(json!({"type":"array","items":{"type":"integer"}}))
-            }
-            async fn call(&self, _: Value, _: Cx) -> harness_core::Result<Content> {
-                unreachable!()
-            }
+    fn each_tool_has_a_section_with_its_description_and_declaration() {
+        let input = json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string", "description": "What to find.", "minLength": 1},
+                "limit": {"type": ["integer", "null"], "format": "uint32", "minimum": 1, "maximum": 50, "default": 10},
+                "my-flag": {"type": "boolean"},
+            },
+        });
+        let actual =
+            declare("search", input, Some(json!({"type": "array", "items": {"type": "string"}})));
+        let expected = r#"
+
+Nested tools:
+
+### `search`
+Look up a fixture.
+
+```ts
+declare const tools: {
+  search(args: {
+    // What to find.
+    // @minLength 1
+    query: string;
+    // @integer @minimum 1 @maximum 50 @default 10
+    limit?: number | null;
+    "my-flag"?: boolean;
+  }): Promise<Array<string>>;
+};
+```"#;
+        assert!(actual.ends_with(expected), "{actual}");
+        assert!(actual.starts_with("Run JavaScript that calls other tools."), "{actual}");
+        assert!(actual.contains("\n\nGlobals:\n- `text(value)`"), "{actual}");
+        assert!(!description(&[]).contains("Nested tools"));
+    }
+
+    #[test]
+    fn an_image_result_is_a_native_image() {
+        let input = json!({"type": "object", "properties": {}});
+        let actual = declare("shot", input, Some(<Image as ToolOutput>::schema()));
+        assert!(
+            actual.contains("shot(args: Record<string, unknown>): Promise<NativeImage>;"),
+            "{actual}"
+        );
+    }
+
+    #[test]
+    fn unions_intersections_literals_and_tuples() {
+        let input = json!({
+            "type": "object",
+            "required": ["mode", "pair", "both"],
+            "properties": {
+                "mode": {"oneOf": [{"const": "fast"}, {"enum": ["slow", 3]}]},
+                "pair": {"type": "array", "items": [{"type": "string"}, {"type": "number"}]},
+                "both": {"allOf": [{"anyOf": [{"type": "string"}, {"type": "null"}]}, {"nullable": true, "type": "string"}]},
+                "map": {"type": "object", "additionalProperties": {"type": "integer"}},
+                "closed": {"type": "object", "additionalProperties": false},
+            },
+        });
+        let actual = declare("t", input, None);
+        let expected = r#"t(args: { mode: "fast" | "slow" | 3; pair: [string, number]; both: (string | null) & (string | null); map?: Record<string, number>; closed?: {}; }): Promise<string>;"#;
+        assert!(actual.contains(expected), "{actual}");
+    }
+
+    #[test]
+    fn definitions_become_aliases_even_when_recursive() {
+        let input = json!({
+            "type": "object",
+            "required": ["root"],
+            "properties": {"root": {"$ref": "#/definitions/node"}},
+            "definitions": {
+                "node": {
+                    "type": "object",
+                    "required": ["children"],
+                    "properties": {"children": {"type": "array", "items": {"$ref": "#/definitions/node"}}},
+                },
+            },
+        });
+        let actual = declare("tree-walk", input, None);
+        let expected = "```ts\ntype TreeWalkNode = { children: Array<TreeWalkNode>; };\n\
+                        declare const tools: {\n  \"tree-walk\"(args: { root: TreeWalkNode; }): Promise<string>;\n};\n```";
+        assert!(actual.contains(expected), "{actual}");
+    }
+
+    #[test]
+    fn an_unresolvable_or_too_deep_schema_is_unknown() {
+        let mut deep = json!({"type": "string"});
+        for _ in 0..40 {
+            deep = json!({"type": "array", "items": deep});
         }
-        let actual = declarations(&[Arc::new(Documented)]);
-        assert!(actual.contains("Look up a local fixture. * / Safe comment"));
-        assert!(actual.contains("/** Query options */"));
-        assert!(actual.contains("/** The fixture label */"));
-        assert!(actual.contains("Promise<Array<number>>"));
+        let input = json!({"type": "object", "properties": {"far": {"$ref": "other.json#/x"}, "deep": deep}});
+        let actual = declare("t", input, None);
+        assert!(actual.contains("far?: unknown;") && actual.contains("Array<unknown>"), "{actual}");
+    }
+
+    #[test]
+    fn definitions_whose_names_collide_get_numbered_aliases() {
+        let input = json!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {"a": {"$ref": "#/definitions/foo-bar"}, "b": {"$ref": "#/$defs/fooBar"}},
+            "definitions": {"foo-bar": {"type": "string"}},
+            "$defs": {"fooBar": {"type": "number"}},
+        });
+        let actual = declare("t", input, None);
+        assert!(actual.contains("type TFooBar = string;\ntype TFooBar2 = number;\n"), "{actual}");
+        assert!(actual.contains("{ a: TFooBar; b: TFooBar2; }"), "{actual}");
+    }
+
+    #[test]
+    fn each_schema_of_each_tool_has_its_own_aliases_declared_in_its_section() {
+        let string =
+            with(json!({"$ref": "#/definitions/node"}), json!({"node": {"type": "string"}}));
+        let number =
+            with(json!({"$ref": "#/definitions/node"}), json!({"node": {"type": "number"}}));
+        let actual = declare_all(vec![
+            ("a-b", string.clone(), Some(number.clone())),
+            ("aB", number, Some(string)),
+        ]);
+        for expected in [
+            "type ABNode = string;\ntype ABNode2 = number;\ndeclare const tools: {\n  \"a-b\"(args: { p: ABNode; }): Promise<{ p: ABNode2; }>;",
+            "type ABNode3 = number;\ntype ABNode4 = string;\ndeclare const tools: {\n  aB(args: { p: ABNode3; }): Promise<{ p: ABNode4; }>;",
+        ] {
+            assert!(actual.contains(expected), "missing {expected:?} in {actual}");
+        }
+    }
+
+    #[test]
+    fn alias_names_are_identifiers_that_shadow_nothing() {
+        let definitions = json!({"image": {"type": "string"}, "---": {"type": "boolean"}});
+        let input = json!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {"a": {"$ref": "#/definitions/image"}, "b": {"$ref": "#/definitions/---"}},
+            "definitions": definitions,
+        });
+        let actual = declare_all(vec![("native", input.clone(), None), ("3d", input, None)]);
+        for expected in [
+            "type NativeImage2 = string;",
+            "type Native = boolean;",
+            "type T3dImage = string;",
+            "type T3d = boolean;",
+        ] {
+            assert!(actual.contains(expected), "missing {expected:?} in {actual}");
+        }
+        let input = with(json!({"$ref": "#/definitions/x"}), json!({"x": {"type": "string"}}));
+        assert!(declare("-", input, None).contains("type X = string;"));
+        let input = with(json!({"$ref": "#/definitions/-"}), json!({"-": {"type": "string"}}));
+        assert!(declare("-", input, None).contains("type Type = string;"));
+    }
+
+    #[test]
+    fn references_to_the_root_and_percent_encoded_names_resolve() {
+        let input = json!({
+            "type": "object",
+            "properties": {"self": {"$ref": "#"}, "spaced": {"$ref": "#/definitions/a%20b"}},
+            "definitions": {"a b": {"type": "integer"}},
+        });
+        let actual = declare("t", input, None);
+        assert!(actual.contains("type TRoot = { self?: TRoot; spaced?: TAB; };"), "{actual}");
+        assert!(actual.contains("type TAB = number;"), "{actual}");
+        for broken in ["#/definitions/a%2", "#/definitions/%ff", "#/missing"] {
+            let input = json!({"type": "object", "properties": {"x": {"$ref": broken}}});
+            assert!(declare("t", input, None).contains("x?: unknown;"), "{broken}");
+        }
+    }
+
+    #[test]
+    fn empty_and_boolean_schemas_have_types() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "none": {"enum": []},
+                "kinds": {"type": []},
+                "anything": true,
+                "nothing": false,
+                "bare": {},
+                "list": {"type": "array"},
+                "open": {"type": "object"},
+                "no_choices": {"anyOf": []},
+            },
+        });
+        let actual = declare("t", input, None);
+        for expected in [
+            "none?: never;",
+            "kinds?: unknown;",
+            "anything?: unknown;",
+            "nothing?: never;",
+            "bare?: unknown;",
+            "list?: Array<unknown>;",
+            "open?: Record<string, unknown>;",
+            "no_choices?: unknown;",
+        ] {
+            assert!(actual.contains(expected), "missing {expected:?} in {actual}");
+        }
+    }
+
+    #[test]
+    fn objects_with_comments_are_written_one_property_per_line_indented_by_depth() {
+        let input = json!({
+            "type": "object",
+            "required": ["outer"],
+            "properties": {
+                "outer": {
+                    "type": "object",
+                    "required": ["rows"],
+                    "properties": {
+                        "rows": {"type": "array", "items": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string", "description": "The row."}}}},
+                        "flat": {"type": "object", "properties": {"x": {"type": "string"}}},
+                    },
+                    "additionalProperties": {"type": "string"},
+                },
+            },
+        });
+        let expected = "  t(args: {
+    outer: {
+      rows: Array<{
+        // The row.
+        id: string;
+      }>;
+      flat?: { x?: string; };
+      [key: string]: unknown;
+    };
+  }): Promise<string>;
+";
+        let actual = declare("t", input, None);
+        assert!(actual.contains(expected), "{actual}");
+    }
+
+    #[test]
+    fn descriptions_keep_their_lines_and_constraints_become_tags() {
+        let long = "x".repeat(80);
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "n": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "multipleOf": 0.5},
+                "s": {"type": "string", "pattern": "a\nb", "format": "date-time", "maxLength": 9},
+                "a": {"type": "array", "items": {}, "minItems": 1, "maxItems": 2, "uniqueItems": true},
+                "o": {"type": "object", "minProperties": 1, "maxProperties": 3, "default": {"k": "v"}},
+                "d": {"type": "string", "deprecated": true, "description": "Old.\n\n  Use s.\u{2028}Really. */"},
+                "old": {"type": "integer", "minimum": 1, "exclusiveMinimum": true, "maximum": 9, "exclusiveMaximum": true},
+                "opt": {"anyOf": [{"type": "integer", "minimum": 5, "maximum": 10}, {"type": "null"}], "minimum": 3, "maximum": 20, "default": null},
+                "long": {"type": "string", "pattern": long, "default": "ok"},
+                "pair": {"type": "array", "items": [{"type": "string"}, {"type": "number"}], "minItems": 2, "maxItems": 2},
+            },
+        });
+        let actual = declare("t", input, None);
+        for expected in [
+            "    // @exclusiveMinimum 0 @exclusiveMaximum 1 @multipleOf 0.5\n    n?: number;",
+            "    // @maxLength 9 @pattern a\\u000ab @format date-time\n    s?: string;",
+            "    // @minItems 1 @maxItems 2 @uniqueItems\n    a?: Array<unknown>;",
+            "    // @minProperties 1 @maxProperties 3 @default {\"k\":\"v\"}\n    o?: Record<string, unknown>;",
+            "    // Old.\n    // Use s.\n    // Really. */\n    // @deprecated\n    d?: string;",
+            "    // @integer @exclusiveMinimum 1 @exclusiveMaximum 9\n    old?: number;",
+            "    // @integer @minimum 5 @maximum 10\n    opt?: number | null;",
+            "    // @default \"ok\"\n    long?: string;\n    pair?: [string, number];",
+        ] {
+            assert!(actual.contains(expected), "missing {expected:?} in {actual}");
+        }
+    }
+
+    #[test]
+    fn a_definition_first_used_deep_down_is_declared_in_full() {
+        let mut deep = json!({"$ref": "#/definitions/leaf"});
+        for _ in 0..30 {
+            deep = json!({"type": "array", "items": deep});
+        }
+        let leaf = json!({"type": "object", "required": ["value"], "properties": {"value": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}}});
+        let input = json!({"type": "object", "properties": {"deep": deep, "shallow": {"$ref": "#/definitions/leaf"}}, "definitions": {"leaf": leaf}});
+        let actual = declare("t", input, None);
+        assert!(actual.contains("type TLeaf = { value: Array<Array<string>>; };"), "{actual}");
+        assert!(actual.contains("shallow?: TLeaf;"), "{actual}");
+    }
+
+    #[test]
+    fn a_large_argument_type_drops_its_tags_and_then_becomes_unknown() {
+        let property = |pattern: &str| json!({"type": "string", "pattern": pattern});
+        let tagged: serde_json::Map<String, Value> =
+            (0..400).map(|i| (format!("p{i}"), property(&"x".repeat(30)))).collect();
+        let actual = declare("t", json!({"type": "object", "properties": tagged}), None);
+        assert!(actual.contains("{ p0?: string; p1?: string;") && !actual.contains("@pattern"));
+
+        let definition = json!({"type": "object", "properties": {"p": {"type": "string"}}});
+        let huge: serde_json::Map<String, Value> = (0..2000)
+            .map(|i| (format!("property{i}"), json!({"$ref": "#/definitions/d"})))
+            .collect();
+        let input = json!({"type": "object", "properties": huge, "definitions": {"d": definition}});
+        let actual = declare_all(vec![
+            ("big", input, None),
+            (
+                "next",
+                with(json!({"$ref": "#/definitions/d"}), json!({"d": {"type": "string"}})),
+                None,
+            ),
+        ]);
+        assert!(actual.contains("big(args: unknown): Promise<string>;"), "{actual}");
+        // The aliases of the rejected attempts are neither declared nor take names.
+        assert!(!actual.contains("type BigD"), "{actual}");
+        assert!(actual.contains("type NextD = string;"), "{actual}");
     }
 }

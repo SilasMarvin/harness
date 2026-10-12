@@ -54,7 +54,7 @@ impl SpawnTool {
 }
 
 #[async_trait]
-impl Tool for SpawnTool {
+impl DynTool for SpawnTool {
     fn name(&self) -> &str {
         "spawn"
     }
@@ -64,7 +64,10 @@ impl Tool for SpawnTool {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let mut spawn = cx.spawn(linger(&self.started));
         if self.detached {
             spawn = spawn.detached();
@@ -74,7 +77,7 @@ impl Tool for SpawnTool {
         if self.hang {
             std::future::pending::<()>().await;
         }
-        Ok(text_content("spawned"))
+        Ok(ToolValue::text("spawned"))
     }
 }
 
@@ -180,7 +183,7 @@ impl Policy for SlowStop {
 struct SpawnSlowStop(Arc<Notify>);
 
 #[async_trait]
-impl Tool for SpawnSlowStop {
+impl DynTool for SpawnSlowStop {
     fn name(&self) -> &str {
         "spawn"
     }
@@ -190,10 +193,13 @@ impl Tool for SpawnSlowStop {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let child = Agent::new(ScriptedProvider::new([]), Arc::new(SlowStop(self.0.clone())));
         cx.spawn(child).execute().await?;
-        Ok(text_content("committed"))
+        Ok(ToolValue::text("committed"))
     }
 }
 
@@ -274,7 +280,7 @@ struct SpawnNoticing {
 }
 
 #[async_trait]
-impl Tool for SpawnNoticing {
+impl DynTool for SpawnNoticing {
     fn name(&self) -> &str {
         "spawn"
     }
@@ -284,7 +290,10 @@ impl Tool for SpawnNoticing {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let agent =
             Agent::new(ScriptedProvider::new([]), Arc::new(NoticeCancel(self.cancelled.clone())));
         let handle = cx.spawn(agent).execute().await?;
@@ -323,7 +332,7 @@ async fn an_agent_finishes_only_after_its_sub_agents() {
 struct KeepCx(Arc<Mutex<Option<Cx>>>);
 
 #[async_trait]
-impl Tool for KeepCx {
+impl DynTool for KeepCx {
     fn name(&self) -> &str {
         "keep"
     }
@@ -333,9 +342,12 @@ impl Tool for KeepCx {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         *self.0.lock().unwrap() = Some(cx);
-        Ok(text_content("kept"))
+        Ok(ToolValue::text("kept"))
     }
 }
 
@@ -410,7 +422,7 @@ async fn sub_agents_of_model_and_context_middleware_end_with_their_call() {
 struct SpawnForAgent(Arc<Mutex<Option<AgentId>>>);
 
 #[async_trait]
-impl Tool for SpawnForAgent {
+impl DynTool for SpawnForAgent {
     fn name(&self) -> &str {
         "helper"
     }
@@ -420,10 +432,13 @@ impl Tool for SpawnForAgent {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let handle = cx.spawn(linger(&Arc::new(Notify::new()))).outlive_call().execute().await?;
         *self.0.lock().unwrap() = Some(handle.id());
-        Ok(text_content("started"))
+        Ok(ToolValue::text("started"))
     }
 }
 
@@ -490,7 +505,7 @@ async fn a_spawn_into_a_call_that_ended_before_shutdown_reads_cancelled() {
 struct SpawnNested(Arc<Mutex<Vec<AgentId>>>);
 
 #[async_trait]
-impl Tool for SpawnNested {
+impl DynTool for SpawnNested {
     fn name(&self) -> &str {
         "nested"
     }
@@ -500,7 +515,10 @@ impl Tool for SpawnNested {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let inner = Arc::new(SpawnTool::new(false, false));
         let provider = ScriptedProvider::new([
             Step::tool_calls(vec![("g1", "spawn", json!({}))]),
@@ -511,7 +529,7 @@ impl Tool for SpawnNested {
         handle.join().await?;
         let grandchild = inner.spawned.lock().unwrap().unwrap();
         self.0.lock().unwrap().extend([handle.id(), grandchild]);
-        Ok(text_content("nested"))
+        Ok(ToolValue::text("nested"))
     }
 }
 
@@ -540,7 +558,7 @@ async fn a_call_waits_for_sub_agents_at_every_depth() {
 struct SpawnInBackground(Arc<Mutex<Vec<AgentId>>>);
 
 #[async_trait]
-impl Tool for SpawnInBackground {
+impl DynTool for SpawnInBackground {
     fn name(&self) -> &str {
         "flood"
     }
@@ -550,7 +568,10 @@ impl Tool for SpawnInBackground {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let ids = self.0.clone();
         tokio::spawn(async move {
             while let Ok(handle) = cx.spawn(linger(&Arc::new(Notify::new()))).execute().await {
@@ -560,7 +581,7 @@ impl Tool for SpawnInBackground {
         while self.0.lock().unwrap().len() < 3 {
             tokio::task::yield_now().await;
         }
-        Ok(text_content("flooding"))
+        Ok(ToolValue::text("flooding"))
     }
 }
 

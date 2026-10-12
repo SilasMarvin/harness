@@ -3,22 +3,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Agent;
-use harness_core::Block;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::Policy;
 use harness_core::Provider;
-use harness_core::Text;
 use harness_core::Tool;
+use harness_core::ToolError;
 use harness_policies::Collaborative;
 use harness_tools::BashTool;
+use harness_tools::Error as ToolsError;
 use harness_tools::ReadFileTool;
-use harness_tools::ToolError;
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
-use serde_json::json;
 
 use crate::broadcast::BroadcastTool;
 use crate::finish_review::FinishReviewTool;
@@ -48,13 +45,17 @@ impl ReviewTool {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ReviewArgs {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReviewArgs {
+    /// What the agents should work on.
     task: String,
 }
 
 #[async_trait]
 impl Tool for ReviewTool {
+    type Input = ReviewArgs;
+    type Output = String;
+
     fn name(&self) -> &str {
         "review"
     }
@@ -63,25 +64,11 @@ impl Tool for ReviewTool {
         "Launch two collaborating sub-agents and return their joined summaries."
     }
 
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "task": {
-                    "type": "string",
-                    "description": "What the agents should work on.",
-                },
-            },
-            "required": ["task"],
-        })
-    }
-
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content, harness_core::Error> {
-        let ReviewArgs { task } = serde_json::from_value(input)
-            .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
+    async fn call(&self, input: ReviewArgs, cx: Cx) -> harness_core::Result<String, ToolError> {
+        let ReviewArgs { task } = input;
         if task.trim().is_empty() {
             return Err(
-                ToolError::InvalidArguments { message: "task must be non-empty".into() }.into()
+                ToolsError::InvalidArguments { message: "task must be non-empty".into() }.into()
             );
         }
 
@@ -114,12 +101,12 @@ impl Tool for ReviewTool {
             async {
                 h1.join()
                     .await
-                    .map_err(|e| ToolError::Execution { message: format!("m1 join: {e}") })
+                    .map_err(|e| ToolsError::Execution { message: format!("m1 join: {e}") })
             },
             async {
                 h2.join()
                     .await
-                    .map_err(|e| ToolError::Execution { message: format!("m2 join: {e}") })
+                    .map_err(|e| ToolsError::Execution { message: format!("m2 join: {e}") })
             },
         )?;
 
@@ -137,10 +124,10 @@ impl Tool for ReviewTool {
                     describe_last(&m2_msg),
                 );
                 eprintln!("[review] {diag}");
-                return Err(ToolError::Execution { message: diag }.into());
+                return Err(ToolsError::Execution { message: diag }.into());
             }
         };
-        Ok(vec![Box::new(Text { text: body }) as Box<dyn Block>])
+        Ok(body)
     }
 }
 
@@ -149,9 +136,9 @@ fn build_agent(
     policy: Arc<dyn Policy>,
     params: ModelParams,
     peer_addr: Address,
-) -> Result<Agent, ToolError> {
+) -> Result<Agent, ToolsError> {
     let cwd =
-        std::env::current_dir().map_err(|e| ToolError::Execution { message: e.to_string() })?;
+        std::env::current_dir().map_err(|e| ToolsError::Execution { message: e.to_string() })?;
     Ok(Agent::new(provider, policy)
         .params(params)
         .tool(Arc::new(BroadcastTool::new(vec![peer_addr])))
@@ -190,7 +177,6 @@ mod tests {
     use harness_core::Role;
     use harness_core::Text;
     use harness_core::ToolUse;
-    use harness_core::text_of;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
     use serde_json::json;
@@ -273,8 +259,10 @@ mod tests {
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
         let out =
-            tool.call(json!({ "task": "design the review API" }), cx).await.expect("review call");
-        let text = text_of(&out);
+            harness_core::DynTool::call(&tool, json!({ "task": "design the review API" }), cx)
+                .await
+                .expect("review call");
+        let text = out.to_string();
         assert!(text.contains("summary 1"), "got: {text}");
         assert!(text.contains("summary 2"), "got: {text}");
         assert!(text.contains("--- Agent 1 ---"), "got: {text}");
@@ -288,8 +276,9 @@ mod tests {
         let tool = ReviewTool::new(provider, ModelParams::default(), DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let err =
-            tool.call(json!({ "task": "  " }), cx).await.expect_err("empty task must be rejected");
+        let err = harness_core::DynTool::call(&tool, json!({ "task": "  " }), cx)
+            .await
+            .expect_err("empty task must be rejected");
         assert!(err.to_string().contains("non-empty"));
         harness.shutdown().await;
     }

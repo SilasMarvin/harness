@@ -43,7 +43,7 @@ use crate::tool::ToolSet;
 pub struct Agent {
     pub(crate) provider: Arc<dyn Provider>,
     pub(crate) instructions: Option<String>,
-    pub(crate) tools: Vec<Arc<dyn crate::tool::Tool>>,
+    pub(crate) tools: Vec<Arc<dyn crate::tool::DynTool>>,
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
     context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
@@ -77,13 +77,13 @@ impl Agent {
     }
 
     /// Give the agent `tool`.
-    pub fn tool(mut self, tool: Arc<dyn crate::tool::Tool>) -> Self {
+    pub fn tool(mut self, tool: Arc<dyn crate::tool::DynTool>) -> Self {
         self.tools.push(tool);
         self
     }
 
     /// The agent's tools.
-    pub fn tools(&self) -> &[Arc<dyn crate::tool::Tool>] {
+    pub fn tools(&self) -> &[Arc<dyn crate::tool::DynTool>] {
         &self.tools
     }
 

@@ -1,17 +1,21 @@
 mod bridge;
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use anyhow::anyhow;
 use anyhow::bail;
 use anyhow::ensure;
 use harness_core::CancelCause;
-use harness_core::Content;
 use harness_core::Cx;
-use harness_core::Text;
+use harness_core::Part;
+use harness_core::Stop;
+use harness_core::ToolError;
 use harness_core::ToolSet;
+use harness_core::ToolValue;
 use serde_json::Value;
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -30,8 +34,7 @@ use wasmtime::ValType;
 use crate::Error;
 use crate::Limits;
 use crate::bounded::truncated;
-use crate::output::OutputBudget;
-use crate::output::validated_image;
+use crate::output::Output;
 
 /// The QuickJS guest `mise run build-guest` builds from `guests/codemode`.
 const GUEST: &[u8] = include_bytes!("../guest.wasm");
@@ -48,6 +51,9 @@ struct HostState {
     /// at a time, so the lock is never contended.
     pending: Calls,
     argument_bytes: usize,
+    /// What the program has output so far. [`Vm::run`] shares it, so a run that fails or times
+    /// out keeps it.
+    output: Arc<Mutex<Output>>,
 }
 
 type Calls = Arc<tokio::sync::Mutex<JoinSet<Completion>>>;
@@ -55,7 +61,7 @@ type Calls = Arc<tokio::sync::Mutex<JoinSet<Completion>>>;
 struct Completion {
     id: u32,
     argument_bytes: usize,
-    result: harness_core::Result<Content>,
+    result: Result<ToolValue, ToolError>,
 }
 
 /// The compiled QuickJS guest and its [`Limits`], shared by every run. Each run gets a fresh
@@ -92,7 +98,7 @@ impl Vm {
 
     /// Run `source` over `tools`, of which the program may call those in `names`, for at most
     /// `timeout`. When the run ends, the tool calls it left running are cancelled and the result
-    /// says how many.
+    /// says how many. A run that fails keeps its output, in a failed call.
     pub(crate) async fn run(
         &self,
         source: &str,
@@ -100,23 +106,23 @@ impl Vm {
         tools: &Arc<ToolSet>,
         cx: Cx,
         timeout: Duration,
-    ) -> harness_core::Result<Content> {
+    ) -> Result<Vec<Part>, ToolError> {
+        let started = Instant::now();
         let cancel = cx.cancel_token();
         let calls = Calls::default();
-        let execute = self.execute(source, names, tools, cx.clone(), calls.clone());
-        let mut result = tokio::select! {
+        let output = Arc::new(Mutex::new(Output::new(&self.limits)));
+        let execute = self.execute(source, names, tools, cx.clone(), calls.clone(), output.clone());
+        let failure = tokio::select! {
             biased;
-            _ = cancel.cancelled() => match cx.cancel_cause() {
-                Some(CancelCause::ShutDown) => Err(harness_core::Error::ShutDown),
-                _ => Err(harness_core::Error::Cancelled),
-            },
-            result = tokio::time::timeout(timeout, execute) => match result {
-                Err(_) => Err(self.error(format_args!(
-                    "the program ran past its {} ms timeout",
-                    timeout.as_millis()
-                ))),
-                Ok(result) => result.map_err(|error| self.error(format_args!("{error:#}"))),
-            },
+            _ = cancel.cancelled() => Err(ToolError::Stopped(match cx.cancel_cause() {
+                Some(CancelCause::ShutDown) => Stop::ShutDown,
+                _ => Stop::Cancelled,
+            })),
+            result = tokio::time::timeout(timeout, execute) => Ok(match result {
+                Err(_) => Some(format!("the program ran past its {} ms timeout", timeout.as_millis())),
+                Ok(Err(error)) => Some(format!("{error:#}")),
+                Ok(Ok(())) => None,
+            }),
         };
         let mut calls = calls.lock().await;
         calls.abort_all();
@@ -127,29 +133,24 @@ impl Vm {
                 _ => unread += 1,
             }
         }
+        let failure = failure?;
+        let mut output = std::mem::replace(
+            &mut *output.lock().expect("no run panics holding its output"),
+            Output::new(&self.limits),
+        );
         if unfinished + unread > 0 {
-            let notice = format!(
+            output.notice(&format!(
                 "Code mode: cancelled {unfinished} unfinished tool calls and discarded {unread} \
                  unread results."
-            );
-            match &mut result {
-                // The notice is a short, fixed sentence, so the output limits leave it out rather
-                // than make a run that filled them fail.
-                Ok(content) => content.push(Box::new(Text { text: notice })),
-                Err(harness_core::Error::Tool(message)) => {
-                    *message = truncated(
-                        format_args!("{message}; {notice}"),
-                        self.limits.diagnostic_bytes,
-                    );
-                }
-                Err(_) => {}
-            }
+            ));
         }
-        result
-    }
-
-    fn error(&self, message: std::fmt::Arguments<'_>) -> harness_core::Error {
-        harness_core::Error::Tool(truncated(message, self.limits.diagnostic_bytes))
+        let error =
+            failure.map(|error| truncated(format_args!("{error}"), self.limits.diagnostic_bytes));
+        let items = output.render(started.elapsed(), error.as_deref());
+        match error {
+            None => Ok(items),
+            Some(_) => Err(ToolError::Failed(ToolValue::Parts(items))),
+        }
     }
 
     async fn execute(
@@ -159,12 +160,13 @@ impl Vm {
         tools: &Arc<ToolSet>,
         cx: Cx,
         calls: Calls,
-    ) -> anyhow::Result<Content> {
+        output: Arc<Mutex<Output>>,
+    ) -> anyhow::Result<()> {
         let limits = &self.limits;
         ensure!(code.len() <= limits.source_bytes, "the program exceeds the source limit");
         let payload = json!({"source":code,"names":names,"bridge_bytes":limits.bridge_bytes,
             "diagnostic_bytes":limits.diagnostic_bytes,"qjs_stack":limits.qjs_stack,
-            "max_blocks":limits.max_blocks,"max_images":limits.max_images,"max_jobs":limits.max_jobs})
+            "max_jobs":limits.max_jobs})
         .to_string();
         ensure!(payload.len() <= i32::MAX as usize, "guest payload exceeds ABI bound");
         let mut store = Store::new(
@@ -184,6 +186,7 @@ impl Vm {
                 config: limits.clone(),
                 pending: calls,
                 argument_bytes: 0,
+                output,
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -193,11 +196,10 @@ impl Vm {
         let mem = instance.get_memory(&mut store, "memory").ok_or_else(|| anyhow!("no memory"))?;
         let allocate = instance.get_typed_func::<i32, i32>(&mut store, "allocate")?;
         let release = instance.get_typed_func::<(i32, i32), ()>(&mut store, "release")?;
-        let run = instance.get_typed_func::<(i32, i32, i32, i32), i64>(&mut store, "run_v1")?;
+        let run = instance.get_typed_func::<(i32, i32, i32), i64>(&mut store, "run_v3")?;
         let ptr = allocate.call_async(&mut store, payload.len() as i32).await?;
         mem.write(&mut store, ptr as usize, payload.as_bytes())?;
-        let args =
-            (ptr, payload.len() as i32, limits.qjs_memory as i32, limits.output_bytes as i32);
+        let args = (ptr, payload.len() as i32, limits.qjs_memory as i32);
         let packed = run.call_async(&mut store, args).await.map_err(|error| match error
             .downcast_ref::<wasmtime::Trap>(
         ) {
@@ -218,37 +220,7 @@ impl Vm {
         if envelope["ok"] != true {
             bail!("{}", envelope["error"].as_str().unwrap_or("invalid guest error"));
         }
-        let value: Value = serde_json::from_str(
-            envelope["result"].as_str().ok_or_else(|| anyhow!("bad guest result"))?,
-        )?;
-        let items = value.as_array().ok_or_else(|| anyhow!("missing output items"))?;
-        ensure!(items.len() <= limits.max_blocks, "output item count exceeds bound");
-        let mut content = Vec::new();
-        let mut budget = OutputBudget::new(limits.output_bytes, limits);
-        for item in items {
-            match item["type"].as_str() {
-                Some("text") => {
-                    let text = item["text"].as_str().ok_or_else(|| anyhow!("invalid text item"))?;
-                    budget.append(&mut content, &Text { text: text.into() })?;
-                }
-                Some("json") => {
-                    ensure!(
-                        item.as_object().is_some_and(|fields| fields.len() == 2),
-                        "invalid JSON item"
-                    );
-                    let value =
-                        item.get("value").ok_or_else(|| anyhow!("missing JSON value"))?.clone();
-                    budget.append(&mut content, &harness_core::Json { value })?;
-                }
-                Some("image") => {
-                    let block = validated_image(item, limits)?;
-                    budget.append(&mut content, &block)?;
-                }
-                _ => bail!("unknown output item"),
-            }
-        }
-        budget.finish()?;
-        Ok(content)
+        store.data().output.lock().expect("no run panics holding its output").check()
     }
 }
 
@@ -269,11 +241,7 @@ fn compile(bytes: &[u8], limits: &Limits) -> anyhow::Result<InstancePre<HostStat
     for (name, params, results) in [
         ("allocate", &[ValType::I32][..], &[ValType::I32][..]),
         ("release", &[ValType::I32, ValType::I32][..], &[][..]),
-        (
-            "run_v1",
-            &[ValType::I32, ValType::I32, ValType::I32, ValType::I32][..],
-            &[ValType::I64][..],
-        ),
+        ("run_v3", &[ValType::I32, ValType::I32, ValType::I32][..], &[ValType::I64][..]),
     ] {
         ensure!(
             matches!(module.get_export(name), Some(ExternType::Func(actual))

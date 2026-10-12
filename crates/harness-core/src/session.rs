@@ -15,9 +15,11 @@ use crate::content::Text;
 use crate::content::ToolResult;
 use crate::content::ToolUse;
 use crate::content::clone_content;
+use crate::content::text_content;
 use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::ToolError;
 use crate::event::MessageAppended;
 use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
@@ -39,6 +41,7 @@ use crate::provider::Provider;
 use crate::provider::Request;
 use crate::runtime::run_tool_chain;
 use crate::tool::ToolSet;
+use crate::tool::ToolValue;
 
 /// An agent's running state, owned by its [`Policy`](crate::Policy): its history, model and tool
 /// chains, and inbox.
@@ -458,7 +461,7 @@ impl Session {
         // while its sub-agents close.
         let stop = cancel.child_token();
         let concurrency = self.config.max_tool_concurrency.get();
-        let mut join_set: JoinSet<Result<Content>> = JoinSet::new();
+        let mut join_set: JoinSet<Result<ToolValue, ToolError>> = JoinSet::new();
         let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
         let mut answered = vec![false; calls.len()];
         let mut next_call = 0;
@@ -473,7 +476,6 @@ impl Session {
                 let (cx, scope) = self.cx.for_tool_use(&call.id).scoped();
                 let invoke = ToolInvoke {
                     id: call.id.clone(),
-                    depth: 0,
                     name: call.name.clone(),
                     input: call.input.clone(),
                     tools: self.tools.clone(),
@@ -483,7 +485,7 @@ impl Session {
                 let task = join_set.spawn(async move {
                     let result = tokio::select! {
                         biased;
-                        _ = stop.cancelled() => Err(Error::Cancelled),
+                        _ = stop.cancelled() => Err(Error::Cancelled.into()),
                         result = run_tool_chain(chain, invoke) => result,
                     };
                     scope.close().await;
@@ -538,21 +540,22 @@ impl Session {
         calls: &[ToolUse],
         call_of_task: &HashMap<tokio::task::Id, usize>,
         answered: &mut [bool],
-        joined: std::result::Result<(tokio::task::Id, Result<Content>), JoinError>,
+        joined: std::result::Result<(tokio::task::Id, Result<ToolValue, ToolError>), JoinError>,
     ) -> Result<()> {
         let (task, result) = match joined {
             Ok((task, result)) => (task, result),
-            Err(e) => (e.id(), Err(Error::Tool(format!("tool task failed: {e}")))),
+            Err(e) => (e.id(), Err(ToolError::message(format!("tool task failed: {e}")))),
         };
         let index = call_of_task[&task];
         let (content, is_error) = match result {
             // A tool that stopped because the agent was cancelled or the runtime shut down gets the
             // result the cancel writes, as a stopped one does.
-            Err(Error::Cancelled | Error::ShutDown) if self.cx.cancel_token().is_cancelled() => {
+            Err(ToolError::Stopped(_)) if self.cx.cancel_token().is_cancelled() => {
                 return Ok(());
             }
-            Ok(content) => (content, false),
-            Err(e) => (vec![Box::new(Text { text: tool_error_text(e) }) as Box<_>], true),
+            Ok(value) => (value.into_content(), false),
+            Err(ToolError::Failed(value)) => (value.into_content(), true),
+            Err(error @ ToolError::Stopped(_)) => (text_content(error.to_string()), true),
         };
         self.append_tool_result(&calls[index], content, is_error).await?;
         answered[index] = true;
@@ -593,15 +596,6 @@ impl Session {
     /// Next queued signal, without waiting.
     pub fn try_signal(&mut self) -> Option<Signal> {
         self.inbox.try_recv()
-    }
-}
-
-/// What the model is shown for a failed tool call: an [`Error::Tool`]'s message as written, and
-/// any other error's full description.
-fn tool_error_text(e: Error) -> String {
-    match e {
-        Error::Tool(message) => message,
-        other => other.to_string(),
     }
 }
 

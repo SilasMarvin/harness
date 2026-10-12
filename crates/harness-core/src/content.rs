@@ -99,7 +99,7 @@ impl Block for Text {
 }
 
 /// An inline image.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     /// MIME type, such as `image/png`.
     pub media_type: String,

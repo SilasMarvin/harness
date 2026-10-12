@@ -11,6 +11,7 @@ use crate::content::Message;
 use crate::content::Role;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::ToolError;
 use crate::event::Event;
 use crate::event::ModelAttempt;
 use crate::event::ModelAttemptFailed;
@@ -31,6 +32,7 @@ use crate::provider::ProviderError;
 use crate::provider::ProviderEvent;
 use crate::provider::Request;
 use crate::provider::StopReason;
+use crate::tool::ToolValue;
 
 pub(super) struct ModelCallTerminal;
 
@@ -105,11 +107,14 @@ async fn run_provider_stream(
     Ok((content, stop, final_usage))
 }
 
-/// Run a tool call through `chain`, turning a panic into an [`Error::Tool`].
-pub(crate) async fn run_tool_chain(chain: Next<ToolCall>, invoke: ToolInvoke) -> Result<Content> {
+/// Run a tool call through `chain`, turning a panic into a failed call.
+pub(crate) async fn run_tool_chain(
+    chain: Next<ToolCall>,
+    invoke: ToolInvoke,
+) -> Result<ToolValue, ToolError> {
     match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
         Ok(result) => result,
-        Err(panic) => Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic)))),
+        Err(panic) => Err(ToolError::message(format!("tool panicked: {}", panic_message(&panic)))),
     }
 }
 
@@ -117,9 +122,9 @@ pub(super) struct ToolCallTerminal;
 
 #[async_trait]
 impl Terminal<ToolCall> for ToolCallTerminal {
-    async fn run(&self, invoke: ToolInvoke) -> Result<crate::content::Content> {
+    async fn run(&self, invoke: ToolInvoke) -> Result<ToolValue, ToolError> {
         if !invoke.input.is_object() {
-            return Err(Error::Tool(format!(
+            return Err(ToolError::message(format!(
                 "invalid tool arguments: expected a JSON object, got: {}",
                 truncated_raw(&invoke.input)
             )));
@@ -127,7 +132,7 @@ impl Terminal<ToolCall> for ToolCallTerminal {
         let tool = invoke
             .tools
             .get(&invoke.name)
-            .ok_or_else(|| Error::Tool(format!("unknown tool: {}", invoke.name)))?;
+            .ok_or_else(|| ToolError::message(format!("unknown tool: {}", invoke.name)))?;
         tool.call(invoke.input, invoke.cx).await
     }
 }
