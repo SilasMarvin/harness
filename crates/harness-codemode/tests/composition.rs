@@ -288,23 +288,26 @@ async fn one_collection_drives_description_execution_and_native_ownership() -> R
     let advertised = &requests[0].tools[0].description;
     ensure!(advertised.contains("/** private */"), "native code documentation was omitted");
     ensure!(
-        advertised.contains("/** other */") && advertised.contains("\"lookup\"(args:"),
+        advertised.contains("/** other */") && advertised.contains("  lookup(args:"),
         "second tool is missing from the model catalog"
     );
-    ensure!(
-        advertised.lines().filter(|line| line.trim_start().starts_with('"')).count() == 2,
-        "description advertises a different catalog"
-    );
-    let signature = advertised
+    let members = advertised
         .lines()
-        .find(|line| line.trim_start().starts_with("\"code\"(args: "))
+        .filter(|line| {
+            line.starts_with("  ") && !line.starts_with("   ") && line.contains("(args: ")
+        })
+        .count();
+    ensure!(members == 2, "description advertises a different catalog");
+    let start = advertised
+        .find("  code(args: ")
         .ok_or_else(|| anyhow::anyhow!("native code declaration was omitted"))?;
-    let (input, output) = signature
+    let (input, output) = advertised[start..]
         .split_once("): Promise<")
         .ok_or_else(|| anyhow::anyhow!("native code Promise result type was omitted"))?;
-    ensure!(input.contains("\"value\": number"), "native code input type was omitted");
+    let output = output.split_once(">;\n").map_or(output, |(output, _)| output);
+    ensure!(input.contains("value: number"), "native code input type was omitted");
     ensure!(
-        output.contains("\"instance\": \"private\"") && output.contains("\"value\": number"),
+        output.contains("instance: \"private\"") && output.contains("value: number"),
         "native code structured output type was omitted"
     );
     ensure!(weak.upgrade().is_none(), "native references survived wrapper teardown");

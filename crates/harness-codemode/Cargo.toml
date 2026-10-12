@@ -31,4 +31,3 @@ harness-tools      = { workspace = true }
 tempfile           = { workspace = true }
 wasm-encoder       = "0.244"
 schemars           = { workspace = true }
-async-trait        = { workspace = true }
