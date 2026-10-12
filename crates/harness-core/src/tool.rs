@@ -27,7 +27,8 @@ pub trait Tool: Send + Sync {
     async fn call(&self, input: Value, cx: Cx) -> Result<Content>;
 }
 
-/// An agent's tools, looked up by name.
+/// Tools looked up by name: an agent's, or any set passed to
+/// [`Cx::invoke_tool`](crate::Cx::invoke_tool).
 pub struct ToolSet {
     inner: Vec<Arc<dyn Tool>>,
     specs: Vec<ToolSpec>,

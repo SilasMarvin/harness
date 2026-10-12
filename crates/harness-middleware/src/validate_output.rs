@@ -11,11 +11,12 @@ use harness_core::Result;
 use harness_core::ToolCall;
 use harness_core::ToolInvoke;
 
-/// Decides whether a tool's output may reach the model.
+/// Decides whether a tool's output may reach its caller: the model, or the tool that made the
+/// call with [`Cx::invoke_tool`](harness_core::Cx::invoke_tool).
 #[async_trait]
 pub trait OutputValidator: Send + Sync {
-    /// `Ok` if `output` of the call `invoke` may reach the model; otherwise the reason it may not,
-    /// which the model is shown.
+    /// `Ok` if `output` of the call `invoke` may reach its caller; otherwise the reason it may
+    /// not, which the caller is shown.
     async fn validate(
         &self,
         invoke: &ToolInvoke,

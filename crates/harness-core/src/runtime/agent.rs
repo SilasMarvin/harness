@@ -6,7 +6,6 @@ use futures::FutureExt;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::Writer;
 use super::call::ContextUpdateTerminal;
 use super::panic_message;
 use crate::cancel::CancelCause;
@@ -250,7 +249,6 @@ impl Terminal<Spawn> for SpawnTerminal {
             .unwrap_or(0)
             .checked_add(added_turns)
             .ok_or_else(|| Error::InvalidSpawn("turn counter exhausted".into()))?;
-        let writer = Writer::new();
         let child_cx = Cx::for_agent(
             child_id,
             req.lineage.clone(),
@@ -258,8 +256,9 @@ impl Terminal<Spawn> for SpawnTerminal {
             scope.clone(),
             shared.clone(),
             inbox.shared().clone(),
-            writer.clone(),
+            compose(&shared.tool_mw, &tool_mw, shared.tool_terminal.clone()),
         );
+        let writer = child_cx.inner.writer.clone();
         let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();
 
@@ -292,7 +291,6 @@ impl Terminal<Spawn> for SpawnTerminal {
                 Arc::new(ContextUpdateTerminal),
             ),
             model_chain: compose(&shared.model_mw, &model_mw, shared.model_terminal.clone()),
-            tool_chain: compose(&shared.tool_mw, &tool_mw, shared.tool_terminal.clone()),
             history,
             inbox,
             snapshot_tx: snap_tx,

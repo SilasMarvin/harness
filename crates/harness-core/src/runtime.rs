@@ -13,6 +13,7 @@ use agent::SpawnTerminal;
 use async_trait::async_trait;
 use call::ModelCallTerminal;
 use call::ToolCallTerminal;
+pub(crate) use call::run_tool_chain;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;

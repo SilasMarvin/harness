@@ -240,11 +240,12 @@ impl Operation for ToolCall {
 /// A tool call. The terminal looks `name` up in `tools` and calls it with `input`; an unknown
 /// name is an error. Middleware sees every call, including ones naming no known tool.
 ///
-/// Middleware may rewrite every public field. The call id is read-only: the result is always paired
-/// with the tool use the model issued.
+/// Middleware may rewrite every public field. The call id is read-only: the result of a call
+/// answering the model is always paired with the tool use the model issued.
 #[derive(Clone)]
 pub struct ToolInvoke {
     pub(crate) id: String,
+    pub(crate) depth: u32,
     /// The tool to call.
     pub name: String,
     /// The tool's arguments.
@@ -256,9 +257,17 @@ pub struct ToolInvoke {
 }
 
 impl ToolInvoke {
-    /// Id of the model's tool use this call answers.
+    /// This call's id: the id of the model's tool use it answers, or a fresh one for a call made
+    /// with [`Cx::invoke_tool`].
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// How deep this call is in calls made by other tools: 0 for a call that answers the model,
+    /// and one more than its caller's for a call made with [`Cx::invoke_tool`]. The model's tool
+    /// use a nested call serves, if any, is its `cx`'s [`tool_use_id`](Cx::tool_use_id).
+    pub fn depth(&self) -> u32 {
+        self.depth
     }
 }
 
