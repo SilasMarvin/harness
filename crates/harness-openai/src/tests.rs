@@ -415,6 +415,18 @@ fn text_only_tool_result_keeps_string_content() {
 }
 
 #[test]
+fn json_tool_result_is_sent_as_its_json_text() {
+    let tr = ToolResult {
+        id: "c1".into(),
+        content: vec![Box::new(harness_core::Json { value: serde_json::json!({"sum": 5}) })],
+        is_error: false,
+    };
+    let req = request(vec![Arc::new(Message { role: Role::Tool, content: vec![Box::new(tr)] })]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["messages"][0]["content"], r#"{"sum":5}"#);
+}
+
+#[test]
 fn multimodal_tool_result_emits_array_content() {
     let p = provider();
     let tr = ToolResult {

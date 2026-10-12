@@ -22,6 +22,12 @@ pub fn text_content(text: impl Into<String>) -> Content {
     vec![Box::new(Text { text: text.into() })]
 }
 
+/// Content holding one [`Json`] block of `value`. Fails if `value` does not serialize to JSON, as
+/// a map keyed by tuples does not.
+pub fn json_content(value: impl Serialize) -> serde_json::Result<Content> {
+    Ok(vec![Box::new(Json { value: serde_json::to_value(value)? })])
+}
+
 /// The concatenated text of `content`'s [`Text`] blocks.
 pub fn text_of(content: &[Box<dyn Block>]) -> String {
     let mut out = String::new();
@@ -111,8 +117,26 @@ impl Block for Image {
     }
 }
 
+/// A JSON value, such as a tool's structured result. Programs calling the tool read the value;
+/// providers show the model its JSON text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Json {
+    /// The value.
+    pub value: serde_json::Value,
+}
+
+#[typetag::serde(name = "json")]
+impl Block for Json {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn Block> {
+        Box::new(self.clone())
+    }
+}
+
 /// The model's request to call a tool. Every tool use must be answered by a [`ToolResult`] with
-/// the same `id` in the following tool message.
+/// the same `id` in one of the tool messages that follow it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolUse {
     /// Provider-assigned id pairing this use with its result.

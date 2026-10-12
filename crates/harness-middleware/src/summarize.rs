@@ -10,6 +10,7 @@ use harness_core::ContextUpdate;
 use harness_core::ContextUpdateReq;
 use harness_core::Error;
 use harness_core::Image;
+use harness_core::Json;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::ModelCall;
@@ -141,8 +142,9 @@ const IMAGE_TOKENS: usize = 1_200;
 
 /// A rough token count for `messages`: the characters of their content divided by four, per
 /// message, rounded up, with each image counted as 1,200 tokens. Content means text, thinking,
-/// tool names and arguments, and tool results; message structure is not counted. Custom blocks
-/// count their serialized size. It is a heuristic for when to compact, not a tokenizer.
+/// tool names and arguments, tool results, and JSON values as text; message structure is not
+/// counted. Custom blocks count their serialized size. It is a heuristic for when to compact, not a
+/// tokenizer.
 pub fn estimate_tokens(messages: &[Arc<Message>]) -> usize {
     messages.iter().map(|m| message_tokens(m)).sum()
 }
@@ -166,6 +168,8 @@ fn content_size(content: &Content) -> (usize, usize) {
         } else if let Some(result) = any.downcast_ref::<ToolResult>() {
             let (chars, images) = content_size(&result.content);
             size = (size.0 + chars, size.1 + images);
+        } else if let Some(json) = any.downcast_ref::<Json>() {
+            size.0 += json.value.to_string().chars().count();
         } else if any.is::<Image>() {
             size.1 += 1;
         } else {

@@ -849,3 +849,13 @@ async fn summary_preserves_explicit_output_budgets_and_rejects_zero_before_sampl
         h.shutdown().await;
     }
 }
+
+#[test]
+fn a_json_block_counts_as_its_json_text() {
+    let value = serde_json::json!({"key": "value", "n": [1, 2, 3]});
+    let message = Arc::new(Message::new(Role::User, harness_core::json_content(&value).unwrap()));
+    assert_eq!(
+        harness_middleware::estimate_tokens(&[message]),
+        value.to_string().chars().count().div_ceil(4)
+    );
+}
