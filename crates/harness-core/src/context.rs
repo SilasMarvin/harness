@@ -65,7 +65,7 @@ pub(crate) struct CxInner {
     /// The id of the agent's latest model call.
     calls: AtomicU64,
     pub(crate) inbox: Arc<InboxShared>,
-    pub(crate) writer: Arc<Writer>,
+    pub(crate) writer: Writer,
     /// The registration of a [`for_test`](Cx::for_test) `Cx`, released with its last clone.
     _endpoint: Option<Endpoint>,
 }
@@ -80,7 +80,7 @@ impl Cx {
         scope: CancelScope,
         runtime: Arc<RuntimeShared>,
         inbox: Arc<InboxShared>,
-        writer: Arc<Writer>,
+        writer: Writer,
     ) -> Self {
         Self {
             inner: Arc::new(CxInner {

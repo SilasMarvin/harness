@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use futures::FutureExt;
-use futures::StreamExt;
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
@@ -38,13 +37,10 @@ use crate::middleware::Next;
 use crate::middleware::Outcome;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolInvoke;
-use crate::provider::Delta;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
-use crate::provider::ProviderError;
-use crate::provider::ProviderEvent;
 use crate::provider::Request;
-use crate::provider::StopReason;
+use crate::runtime::panic_message;
 use crate::tool::ToolSet;
 
 /// An agent's running state, owned by its [`Policy`](crate::Policy): its history, model and tool
@@ -433,12 +429,14 @@ impl Session {
 
     /// Answer the [unanswered tool uses](Self::unanswered_tool_uses): run them concurrently
     /// through the tool chain, at most [`RuntimeConfig::max_tool_concurrency`] at a time, and
-    /// append one tool message holding a result for every call, in call order, failed calls
-    /// included. Does nothing when every tool use is answered.
+    /// append each call's result as its own tool message as soon as the call finishes, failed
+    /// calls included. Does nothing when every tool use is answered.
     ///
     /// If the agent is cancelled meanwhile, in-flight calls are aborted and each call without a
     /// result gets an error result reading `cancelled`, or `interrupted` when the runtime is
-    /// shutting down; the message is still appended, then this returns [`Error::Cancelled`].
+    /// shutting down, then this returns [`Error::Cancelled`]. If appending a result fails, the
+    /// calls still running are aborted and this returns the [`Error::Journal`]; resuming the agent
+    /// answers the calls its journal left unanswered with `interrupted`.
     pub async fn dispatch(&mut self) -> Result<()> {
         self.check_consistent()?;
         let calls = self.unanswered_tool_uses();
@@ -446,118 +444,123 @@ impl Session {
             return Ok(());
         }
         let cancel = self.cx.cancel_token();
-        let semaphore =
-            Arc::new(tokio::sync::Semaphore::new(self.config.max_tool_concurrency.get()));
+        let concurrency = self.config.max_tool_concurrency.get();
         let mut join_set: JoinSet<Result<Content>> = JoinSet::new();
         let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
-        let mut results: Vec<Option<ToolResult>> = calls.iter().map(|_| None).collect();
-        let mut cancelled = false;
+        let mut answered = vec![false; calls.len()];
+        let mut next_call = 0;
 
-        for (index, call) in calls.iter().enumerate() {
-            let permit = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    cancelled = true;
-                    break;
-                }
-                permit = semaphore.clone().acquire_owned() => {
-                    permit.expect("the dispatch semaphore is never closed")
-                }
-            };
-            let chain = self.tool_chain.clone();
-            let invoke = ToolInvoke {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                input: call.input.clone(),
-                tools: self.tools.clone(),
-                cx: self.cx.for_tool_use(&call.id),
-            };
-            let task = join_set.spawn(async move {
-                let _permit = permit;
-                match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
-                    Ok(result) => result,
-                    Err(panic) => {
-                        Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic))))
+        let mut failure = loop {
+            if cancel.is_cancelled() {
+                break None;
+            }
+            while next_call < calls.len() && join_set.len() < concurrency {
+                let call = &calls[next_call];
+                let chain = self.tool_chain.clone();
+                let invoke = ToolInvoke {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                    tools: self.tools.clone(),
+                    cx: self.cx.for_tool_use(&call.id),
+                };
+                let task = join_set.spawn(async move {
+                    match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
+                        Ok(result) => result,
+                        Err(panic) => {
+                            Err(Error::Tool(format!("tool panicked: {}", panic_message(&panic))))
+                        }
                     }
-                }
-            });
-            call_of_task.insert(task.id(), index);
-        }
-
-        while !cancelled {
-            tokio::select! {
+                });
+                call_of_task.insert(task.id(), next_call);
+                next_call += 1;
+            }
+            let joined = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => cancelled = true,
-                joined = join_set.join_next_with_id() => match joined {
-                    None => break,
-                    Some(joined) => self.record_result(&calls, &call_of_task, &mut results, joined),
-                },
+                _ = cancel.cancelled() => break None,
+                joined = join_set.join_next_with_id() => joined,
+            };
+            let Some(joined) = joined else { return Ok(()) };
+            if let Err(e) = self.record_result(&calls, &call_of_task, &mut answered, joined).await {
+                break Some(e);
             }
-        }
-        if cancelled {
-            join_set.abort_all();
-            while let Some(joined) = join_set.join_next_with_id().await {
-                if !matches!(&joined, Err(e) if e.is_cancelled()) {
-                    self.record_result(&calls, &call_of_task, &mut results, joined);
-                }
-            }
-        }
+        };
 
+        // Abort what is still running and wait for it, so no tool outlives this call.
+        join_set.abort_all();
+        while let Some(joined) = join_set.join_next_with_id().await {
+            if failure.is_none()
+                && !matches!(&joined, Err(e) if e.is_cancelled())
+                && let Err(e) =
+                    self.record_result(&calls, &call_of_task, &mut answered, joined).await
+            {
+                failure = Some(e);
+            }
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
         // A shutdown is not a decision about this call; a resumed agent reads `interrupted`, as
         // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
             Some(CancelCause::ShutDown) => "interrupted",
             _ => "cancelled",
         };
-        let tool_results: Content = calls
-            .iter()
-            .zip(results)
-            .map(|(call, result)| {
-                let result = result.unwrap_or_else(|| {
-                    let content: Content = vec![Box::new(Text { text: stopped.into() })];
-                    self.completed(call, &content, true);
-                    ToolResult { id: call.id.clone(), content, is_error: true }
-                });
-                Box::new(result) as Box<dyn crate::content::Block>
-            })
-            .collect();
-        self.push(Message::tool_results(tool_results)).await?;
-        if cancelled { Err(Error::Cancelled) } else { Ok(()) }
+        for (call, answered) in calls.iter().zip(answered) {
+            if !answered {
+                let content: Content = vec![Box::new(Text { text: stopped.into() })];
+                self.append_tool_result(call, content, true).await?;
+            }
+        }
+        Err(Error::Cancelled)
     }
 
-    /// Store the result of a finished tool task in its call's slot. A task that failed to join
-    /// yields an error result for its call.
-    fn record_result(
-        &self,
+    /// Append the result of a finished tool task. A task that failed to join yields an error
+    /// result for its call.
+    async fn record_result(
+        &mut self,
         calls: &[ToolUse],
         call_of_task: &HashMap<tokio::task::Id, usize>,
-        results: &mut [Option<ToolResult>],
+        answered: &mut [bool],
         joined: std::result::Result<(tokio::task::Id, Result<Content>), JoinError>,
-    ) {
+    ) -> Result<()> {
         let (task, result) = match joined {
             Ok((task, result)) => (task, result),
             Err(e) => (e.id(), Err(Error::Tool(format!("tool task failed: {e}")))),
         };
         let index = call_of_task[&task];
         let (content, is_error) = match result {
-            // A tool that stopped because the agent was cancelled gets the result the cancel
-            // writes, as an aborted one does.
-            Err(Error::Cancelled) if self.cx.cancel_token().is_cancelled() => return,
+            // A tool that stopped because the agent was cancelled or the runtime shut down gets the
+            // result the cancel writes, as an aborted one does.
+            Err(Error::Cancelled | Error::ShutDown) if self.cx.cancel_token().is_cancelled() => {
+                return Ok(());
+            }
             Ok(content) => (content, false),
             Err(e) => (vec![Box::new(Text { text: tool_error_text(e) }) as Box<_>], true),
         };
-        self.completed(&calls[index], &content, is_error);
-        results[index] = Some(ToolResult { id: calls[index].id.clone(), content, is_error });
+        self.append_tool_result(&calls[index], content, is_error).await?;
+        answered[index] = true;
+        Ok(())
     }
 
-    fn completed(&self, call: &ToolUse, content: &Content, is_error: bool) {
-        self.cx.telemetry(ToolCallCompleted {
+    /// Append `content` as the result of `call`, then report the call completed.
+    async fn append_tool_result(
+        &mut self,
+        call: &ToolUse,
+        content: Content,
+        is_error: bool,
+    ) -> Result<()> {
+        let completed = ToolCallCompleted {
             agent: self.cx.agent_id(),
             tool_use: call.id.clone(),
             name: call.name.clone(),
-            content: clone_content(content),
+            content: clone_content(&content),
             is_error,
-        });
+        };
+        let result = ToolResult { id: call.id.clone(), content, is_error };
+        self.push(Message::tool_results(vec![Box::new(result)])).await?;
+        self.cx.telemetry(completed);
+        Ok(())
     }
 
     /// Next signal from this agent's inbox, waiting for one. Fails with [`Error::Closed`] once
@@ -583,56 +586,6 @@ fn tool_error_text(e: Error) -> String {
     match e {
         Error::Tool(message) => message,
         other => other.to_string(),
-    }
-}
-
-pub(crate) async fn run_provider_stream(
-    provider: Arc<dyn Provider>,
-    request: Request,
-    cancel: tokio_util::sync::CancellationToken,
-    mut on_delta: impl FnMut(Delta) + Send,
-) -> Result<(Content, StopReason, crate::provider::Usage)> {
-    let mut stream = provider.complete(request);
-    let mut final_content: Option<Content> = None;
-    let mut final_stop: Option<StopReason> = None;
-    let mut final_usage = crate::provider::Usage::default();
-    let mut errored: Option<ProviderError> = None;
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            next = stream.next() => {
-                let Some(ev) = next else { break };
-                match ev {
-                    ProviderEvent::Delta(delta) => on_delta(delta),
-                    ProviderEvent::Progress(_) => {},
-                    ProviderEvent::Done { content, stop, usage } => {
-                        final_content = Some(content);
-                        final_stop = Some(stop);
-                        final_usage = usage;
-                    }
-                    ProviderEvent::Error(e) => errored = Some(e),
-                }
-            }
-        }
-    }
-
-    if let Some(err) = errored {
-        return Err(Error::Provider(err));
-    }
-    let content = final_content.unwrap_or_default();
-    let stop = final_stop.ok_or_else(|| ProviderError::stream("stream ended without Done"))?;
-    Ok((content, stop, final_usage))
-}
-
-pub(crate) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = panic.downcast_ref::<&'static str>() {
-        (*s).to_string()
-    } else if let Some(s) = panic.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "tool panicked".to_string()
     }
 }
 

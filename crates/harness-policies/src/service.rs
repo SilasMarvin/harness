@@ -1,0 +1,129 @@
+//! Sequential delivery handling for long-lived service agents.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use harness_core::Error;
+use harness_core::Limit;
+use harness_core::Message;
+use harness_core::Policy;
+use harness_core::Result;
+use harness_core::Role;
+use harness_core::Session;
+use harness_core::Signal;
+use harness_core::clone_content;
+
+use crate::Action;
+use crate::answered;
+use crate::next_action;
+
+/// Serves deliveries one at a time: each becomes a user message, followed by a full turn.
+///
+/// When the sender asked for a reply ([`Cx::request`](harness_core::Cx::request)), the turn's
+/// final message is the reply, and a failed turn is answered with
+/// [`reply_error`](harness_core::Cx::reply_error), so the request fails with
+/// [`Error::ErrorReply`]. A request whose sender stopped waiting before its turn
+/// ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn)) is skipped.
+///
+/// A history the service is spawned or resumed with that the model has yet to answer (see
+/// [`answered`]) is served first, before any delivery; if that turn fails, the agent fails, since
+/// nobody else would learn of it. One ending in a reply that stopped short is not served again:
+/// that turn already failed.
+///
+/// A failed delivery's turn does not end the service; it waits for the next delivery. It ends on
+/// [`Signal::Interrupt`], once its inbox closes, or on an error that leaves it unable to continue:
+/// cancellation, shutdown, or a journal failure. Its result is the last turn that succeeded.
+/// Cancelled while idle, it fails with [`Error::Cancelled`].
+#[derive(Debug, Default)]
+pub struct Service {
+    max_turns_per_delivery: Option<u32>,
+}
+
+impl Service {
+    /// A service with no limit on the model calls one delivery may take.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fail a delivery's turn with [`Error::BudgetExceeded`] once it has made `max` model calls
+    /// without ending. The service then serves the next delivery. For a cap over the agent's whole
+    /// life, layer `harness_middleware::TurnLimit` instead.
+    pub fn max_turns_per_delivery(mut self, max: u32) -> Self {
+        self.max_turns_per_delivery = Some(max);
+        self
+    }
+}
+
+#[async_trait]
+impl Policy for Service {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let mut last_answer = match answered(&session) {
+            Ok(Some(answer)) => Some(answer),
+            // A reply that stopped short was reported when its turn failed. It is not an answer,
+            // and asking again would repeat the turn.
+            Err(_) => None,
+            Ok(None) if session.history().is_empty() => None,
+            Ok(None) => Some(self.serve(&mut session).await?),
+        };
+        loop {
+            let delivery = match session.next_signal().await {
+                Ok(Signal::Deliver(d)) => d,
+                Ok(Signal::Interrupt) | Err(Error::Closed) => break,
+                Err(e) => return Err(e),
+            };
+            if delivery.is_withdrawn() {
+                continue;
+            }
+            session.push(Message::new(Role::User, clone_content(delivery.content()))).await?;
+            let result = self.serve(&mut session).await;
+            match &result {
+                Ok(answer) => last_answer = Some(answer.clone()),
+                Err(e) if !can_serve_past(e) => return result,
+                Err(_) => {}
+            }
+            if delivery.reply_to().is_some() {
+                let cx = session.cx();
+                // The requester may have stopped waiting; nobody else needs the reply.
+                let _ = match &result {
+                    Ok(message) => cx.reply(&delivery, clone_content(&message.content)).await,
+                    Err(e) => cx.reply_error(&delivery, e.to_string()).await,
+                };
+            }
+        }
+        Ok(last_answer.unwrap_or_else(|| Arc::new(Message::assistant(""))))
+    }
+}
+
+impl Service {
+    async fn serve(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let mut turns = 0;
+        loop {
+            if let Some(max) = self.max_turns_per_delivery
+                && turns >= max
+            {
+                let (max, spent) = (u64::from(max), u64::from(turns));
+                return Err(Error::BudgetExceeded { limit: Limit::Turns, max, spent });
+            }
+            turns += 1;
+            let request = session.build_request().await?;
+            let outcome = session.step(request).await?;
+            if let Action::Finish = next_action(&outcome)? {
+                return Ok(outcome.message);
+            }
+        }
+    }
+}
+
+/// Errors that end one turn but leave the history valid and the service able to take the next
+/// delivery. Anything else ends the service.
+fn can_serve_past(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Provider(_)
+            | Error::UnexpectedStop(_)
+            | Error::BudgetExceeded { .. }
+            | Error::Policy(_)
+            | Error::Tool(_)
+            | Error::UnansweredToolUses(_)
+    )
+}

@@ -61,10 +61,7 @@ async fn tool_round_trip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message() {
-    // Both tool_uses come from one `complete()` call, hence one dispatch. The
-    // dispatch appends one tool message with a `ToolResult` per call (success
-    // and error alike).
+async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_result() {
     let provider = ScriptedProvider::new(vec![
         Step::tool_calls(vec![("c1", "echo", json!({"text": "hi"})), ("c2", "ghost", json!({}))]),
         Step::text("done"),
@@ -98,14 +95,11 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_tool_message() {
             }
         }
     }
-    assert_eq!(
-        tool_appends, 1,
-        "expected exactly one MessageAppended for the consolidated tool message, got {tool_appends}"
-    );
+    assert_eq!(tool_appends, 2, "each settled result has one MessageAppended, got {tool_appends}");
     assert!(
         appended_blocks.iter().any(|(id, ok)| id == "c1" && !*ok)
             && appended_blocks.iter().any(|(id, ok)| id == "c2" && *ok),
-        "expected c1 (valid) and c2 (unknown tool) on the single tool message, got {appended_blocks:?}"
+        "expected c1 (valid) and c2 (unknown tool) across the tool messages, got {appended_blocks:?}"
     );
 
     let mut completed: Vec<(String, bool)> = events
@@ -400,10 +394,10 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
 
     let requests = provider.requests();
-    let tool_msg = requests[1].messages.last().unwrap();
-    let mut results: Vec<(String, String, bool)> = tool_msg
-        .content
+    let mut results: Vec<(String, String, bool)> = requests[1]
+        .messages
         .iter()
+        .flat_map(|message| &message.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
         .map(|r| (r.id.clone(), text_of(&r.content), r.is_error))
         .collect();
@@ -475,10 +469,11 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
     let harness = Harness::builder().extension(Greeting("hello")).build();
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
 
-    let parent_results = provider.requests()[1].messages.last().unwrap().clone();
-    let greeting = parent_results
-        .content
+    let requests = provider.requests();
+    let greeting = requests[1]
+        .messages
         .iter()
+        .flat_map(|message| &message.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
         .find(|r| r.id == "c1")
         .unwrap();
