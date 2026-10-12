@@ -1,0 +1,33 @@
+[package]
+name = "harness-codemode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# wasmtime 42 needs Rust 1.91.
+rust-version = "1.91"
+description = "A tool that runs model-written JavaScript over other tools, in QuickJS on WebAssembly."
+readme = "README.md"
+include = ["src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "guest.wasm", "README.md"]
+
+[dependencies]
+anyhow      = { workspace = true }
+async-trait = { workspace = true }
+base64      = { workspace = true }
+futures     = { workspace = true }
+harness-core = { workspace = true }
+schemars    = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+thiserror   = { workspace = true }
+tokio       = { workspace = true, features = ["macros", "rt", "time"] }
+wasmtime    = { workspace = true }
+
+[dev-dependencies]
+tokio              = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
+harness-middleware = { workspace = true }
+harness-policies   = { workspace = true }
+harness-testing    = { workspace = true }
+harness-tools      = { workspace = true }
+tempfile           = { workspace = true }
+wasm-encoder       = "0.244"

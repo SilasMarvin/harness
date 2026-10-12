@@ -11,5 +11,7 @@ description = "Test support for harness-core: a scripted provider, simple tools,
 harness-core  = { workspace = true }
 async-trait   = { workspace = true }
 futures       = { workspace = true }
+schemars      = { workspace = true }
+serde         = { workspace = true }
 serde_json    = { workspace = true }
 tokio         = { workspace = true, features = ["sync", "time", "net", "io-util", "rt"] }

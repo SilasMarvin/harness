@@ -1,18 +1,24 @@
 //! Batch matching adapted from Pi's edit-diff.ts; see THIRD_PARTY_NOTICES.
 use std::ops::Range;
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::ToolError;
+use crate::Error;
 use crate::error::recoverable;
 
-#[derive(Deserialize)]
+/// One replacement in an `edit` call.
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Edit {
-    old_text: String,
-    new_text: String,
+pub struct Edit {
+    /// Text to replace, copied exactly from the original file. Must identify one unique region
+    /// without overlapping another edit.
+    #[schemars(length(min = 1))]
+    pub old_text: String,
+    /// Replacement text; use an empty string to delete the matched text.
+    pub new_text: String,
 }
 
 struct Replacement<'a> {
@@ -21,7 +27,7 @@ struct Replacement<'a> {
     text: &'a str,
 }
 
-fn failure(kind: &str, message: impl Into<String>) -> ToolError {
+fn failure(kind: &str, message: impl Into<String>) -> Error {
     recoverable(json!({"kind": kind, "message": message.into()}))
 }
 
@@ -54,7 +60,7 @@ fn fuzzy(text: &str) -> String {
         .collect()
 }
 
-fn append(out: &mut String, text: &str, max_bytes: u64) -> Result<(), ToolError> {
+fn append(out: &mut String, text: &str, max_bytes: u64) -> Result<(), Error> {
     if (out.len() as u64).saturating_add(text.len() as u64) > max_bytes {
         return Err(failure("file_too_large", "Edited file exceeds the configured byte limit"));
     }
@@ -68,7 +74,7 @@ fn replace_into(
     replacements: &[Replacement<'_>],
     region: Range<usize>,
     max_bytes: u64,
-) -> Result<(), ToolError> {
+) -> Result<(), Error> {
     let mut cursor = region.start;
     for replacement in replacements {
         append(out, &base[cursor..replacement.range.start], max_bytes)?;
@@ -78,11 +84,7 @@ fn replace_into(
     append(out, &base[cursor..region.end], max_bytes)
 }
 
-pub(crate) fn apply_edits(
-    original: &str,
-    edits: &[Edit],
-    max_bytes: u64,
-) -> Result<String, ToolError> {
+pub(crate) fn apply_edits(original: &str, edits: &[Edit], max_bytes: u64) -> Result<String, Error> {
     if edits.is_empty() {
         return Err(failure("empty_edits", "edits must contain at least one replacement"));
     }
@@ -233,7 +235,7 @@ mod tests {
             .collect()
     }
 
-    fn apply(text: &str, pairs: &[(&str, &str)]) -> Result<String, ToolError> {
+    fn apply(text: &str, pairs: &[(&str, &str)]) -> Result<String, Error> {
         apply_edits(text, &edits(pairs), 1024)
     }
 

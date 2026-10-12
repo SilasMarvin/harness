@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_core::Content;
-use harness_core::Error;
 use harness_core::Middleware;
 use harness_core::Next;
 use harness_core::Result;
 use harness_core::ToolCall;
+use harness_core::ToolError;
 use harness_core::ToolInvoke;
+use harness_core::ToolValue;
 
 /// Decides whether a tool call may run.
 #[async_trait]
@@ -22,8 +22,8 @@ pub trait Approver: Send + Sync {
     async fn approve(&self, invoke: &ToolInvoke) -> std::result::Result<(), String>;
 }
 
-/// Asks an [`Approver`] before each tool call. A denied call fails with [`Error::Tool`] giving the
-/// approver's reason, so the model sees an error result and the tool never runs.
+/// Asks an [`Approver`] before each tool call. A denied call fails with the approver's reason, so
+/// the model sees an error result and the tool never runs.
 pub struct Approval {
     approver: Arc<dyn Approver>,
 }
@@ -37,9 +37,13 @@ impl Approval {
 
 #[async_trait]
 impl Middleware<ToolCall> for Approval {
-    async fn handle(&self, invoke: ToolInvoke, next: Next<ToolCall>) -> Result<Content> {
+    async fn handle(
+        &self,
+        invoke: ToolInvoke,
+        next: Next<ToolCall>,
+    ) -> Result<ToolValue, ToolError> {
         if let Err(reason) = self.approver.approve(&invoke).await {
-            return Err(Error::Tool(format!(
+            return Err(ToolError::message(format!(
                 "approval denied for tool `{}`: {reason}",
                 invoke.name
             )));

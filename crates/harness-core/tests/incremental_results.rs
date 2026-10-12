@@ -12,8 +12,8 @@ use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::AgentSpawned;
-use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
@@ -27,12 +27,13 @@ use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::RuntimeConfig;
-use harness_core::Tool;
 use harness_core::ToolCall;
 use harness_core::ToolCallCompleted;
+use harness_core::ToolError;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
+use harness_core::ToolValue;
 use harness_core::text_content;
 use harness_core::text_of;
 use harness_testing::EchoTool;
@@ -51,7 +52,7 @@ struct GatedCalls {
 }
 
 #[async_trait]
-impl Tool for GatedCalls {
+impl DynTool for GatedCalls {
     fn name(&self) -> &str {
         "controlled"
     }
@@ -63,8 +64,11 @@ impl Tool for GatedCalls {
     fn schema(&self) -> Value {
         json!({"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]})
     }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
 
-    async fn call(&self, input: Value, _cx: Cx) -> Result<Content> {
+    async fn call(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         let id = input["id"].as_str().unwrap();
         match id {
             "b" => {
@@ -74,7 +78,7 @@ impl Tool for GatedCalls {
             "c" => self.c_entered.store(true, Ordering::SeqCst),
             _ => {}
         }
-        Ok(text_content(id))
+        Ok(ToolValue::text(id))
     }
 }
 
@@ -211,11 +215,15 @@ struct AfterTerminal {
 
 #[async_trait]
 impl Middleware<ToolCall> for AfterTerminal {
-    async fn handle(&self, invoke: ToolInvoke, next: Next<ToolCall>) -> Result<Content> {
+    async fn handle(
+        &self,
+        invoke: ToolInvoke,
+        next: Next<ToolCall>,
+    ) -> Result<ToolValue, ToolError> {
         next.run(invoke).await?;
         self.entered.notify_one();
         self.release.notified().await;
-        Ok(text_content("middleware output"))
+        Ok(ToolValue::text("middleware output"))
     }
 }
 
@@ -306,8 +314,12 @@ struct FailWith(Error);
 
 #[async_trait]
 impl Middleware<ToolCall> for FailWith {
-    async fn handle(&self, _invoke: ToolInvoke, _next: Next<ToolCall>) -> Result<Content> {
-        Err(self.0.clone())
+    async fn handle(
+        &self,
+        _invoke: ToolInvoke,
+        _next: Next<ToolCall>,
+    ) -> Result<ToolValue, ToolError> {
+        Err(self.0.clone().into())
     }
 }
 
@@ -364,7 +376,7 @@ impl Journal for FailingToolAppend {
 struct Pending;
 
 #[async_trait]
-impl Tool for Pending {
+impl DynTool for Pending {
     fn name(&self) -> &str {
         "pending"
     }
@@ -374,7 +386,10 @@ impl Tool for Pending {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         std::future::pending().await
     }
 }
@@ -566,7 +581,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
 struct StoppedByShutdown;
 
 #[async_trait]
-impl Tool for StoppedByShutdown {
+impl DynTool for StoppedByShutdown {
     fn name(&self) -> &str {
         "stopped"
     }
@@ -576,9 +591,12 @@ impl Tool for StoppedByShutdown {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         cx.cancel_token().cancelled().await;
-        Err(Error::ShutDown)
+        Err(Error::ShutDown.into())
     }
 }
 
@@ -630,7 +648,7 @@ struct Gated {
 }
 
 #[async_trait]
-impl Tool for Gated {
+impl DynTool for Gated {
     fn name(&self) -> &str {
         "gated"
     }
@@ -640,7 +658,10 @@ impl Tool for Gated {
     fn schema(&self) -> Value {
         json!({"type":"object"})
     }
-    async fn call(&self, input: Value, _cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         let label = input["label"].as_str().unwrap_or_default().to_string();
         self.calls.lock().unwrap().push(label.clone());
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -649,7 +670,7 @@ impl Tool for Gated {
             self.release.notified().await;
         }
         self.active.fetch_sub(1, Ordering::SeqCst);
-        Ok(text_content(label))
+        Ok(ToolValue::text(label))
     }
 }
 

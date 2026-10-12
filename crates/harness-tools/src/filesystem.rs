@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::ToolError;
+use crate::Error;
 use crate::error::recoverable;
 
 /// Limits shared by file tools. Paths are literal filesystem paths; no shell expansion occurs.
@@ -23,7 +23,7 @@ impl Default for FileOptions {
 }
 
 impl FileOptions {
-    pub(crate) fn validate(&self) -> Result<(), ToolError> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.max_file_bytes == 0 || self.max_file_bytes >= usize::MAX as u64 {
             return Err(invalid("max_file_bytes must be positive and fit in memory"));
         }
@@ -31,15 +31,15 @@ impl FileOptions {
     }
 }
 
-pub(crate) fn invalid(message: impl Into<String>) -> ToolError {
-    ToolError::InvalidArguments { message: message.into() }
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
+    Error::InvalidArguments { message: message.into() }
 }
 
-pub(crate) fn io_error(operation: &str, path: &Path, error: std::io::Error) -> ToolError {
-    ToolError::Execution { message: format!("{operation} {}: {error}", path.display()) }
+pub(crate) fn io_error(operation: &str, path: &Path, error: std::io::Error) -> Error {
+    Error::Execution { message: format!("{operation} {}: {error}", path.display()) }
 }
 
-pub(crate) fn working_directory(path: PathBuf) -> Result<PathBuf, ToolError> {
+pub(crate) fn working_directory(path: PathBuf) -> Result<PathBuf, Error> {
     if !path.is_absolute() || !path.is_dir() {
         return Err(invalid("working directory must be an existing absolute directory"));
     }
@@ -48,7 +48,7 @@ pub(crate) fn working_directory(path: PathBuf) -> Result<PathBuf, ToolError> {
 
 /// Windows drive-relative and root-relative paths depend on ambient state rather than the
 /// configured cwd.
-pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> Result<PathBuf, ToolError> {
+pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> Result<PathBuf, Error> {
     if path.is_absolute() {
         return Ok(path.to_owned());
     }
@@ -62,15 +62,11 @@ pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> Result<PathBuf, ToolError
     Ok(cwd.join(path))
 }
 
-pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), ToolError> {
-    if cancel.is_cancelled() {
-        Err(ToolError::Cancelled { reason: "cancelled".into() })
-    } else {
-        Ok(())
-    }
+pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
+    if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) }
 }
 
-pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, ToolError> {
+pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, Error> {
     // Windows cannot open a directory with the ordinary read-only file flags.
     #[cfg(windows)]
     if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
@@ -115,7 +111,7 @@ pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, ToolError
     })
 }
 
-pub(crate) fn check_size(path: &Path, size: usize, max_bytes: u64) -> Result<(), ToolError> {
+pub(crate) fn check_size(path: &Path, size: usize, max_bytes: u64) -> Result<(), Error> {
     if size as u64 > max_bytes {
         Err(recoverable(serde_json::json!({
             "kind":"file_too_large", "path":path.display().to_string(), "size_bytes":size, "max_bytes":max_bytes,
@@ -130,11 +126,11 @@ static MUTATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) async fn mutate<T: Send + 'static>(
     cancel: CancellationToken,
-    work: impl FnOnce(CancellationToken) -> Result<T, ToolError> + Send + 'static,
-) -> Result<T, ToolError> {
+    work: impl FnOnce(CancellationToken) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
     let guard = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(ToolError::Cancelled { reason: "cancelled".into() }),
+        _ = cancel.cancelled() => return Err(Error::Cancelled),
         guard = MUTATIONS.lock() => guard,
     };
     tokio::task::spawn_blocking(move || {
@@ -143,7 +139,7 @@ pub(crate) async fn mutate<T: Send + 'static>(
         work(cancel)
     })
     .await
-    .map_err(|e| ToolError::Execution { message: format!("file worker: {e}") })?
+    .map_err(|e| Error::Execution { message: format!("file worker: {e}") })?
 }
 
 /// Replaces a regular file atomically, following an existing symlink to its target.
@@ -152,7 +148,7 @@ pub(crate) fn atomic_write(
     path: &Path,
     bytes: &[u8],
     cancel: &CancellationToken,
-) -> Result<(), ToolError> {
+) -> Result<(), Error> {
     let target = match std::fs::symlink_metadata(path) {
         Ok(_) => std::fs::canonicalize(path).map_err(|e| io_error("resolve", path, e))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
@@ -213,7 +209,7 @@ pub(crate) fn atomic_write(
         // Cleanup failures are reported while the destination is still unchanged.
         return match temporary.close() {
             Ok(()) => Err(error),
-            Err(cleanup) => Err(ToolError::Execution {
+            Err(cleanup) => Err(Error::Execution {
                 message: format!("{error}; temporary cleanup failed: {cleanup}"),
             }),
         };
@@ -222,7 +218,7 @@ pub(crate) fn atomic_write(
         let failure = io_error("replace", &target, error.error);
         match error.file.close() {
             Ok(()) => failure,
-            Err(cleanup) => ToolError::Execution {
+            Err(cleanup) => Error::Execution {
                 message: format!("{failure}; temporary cleanup failed: {cleanup}"),
             },
         }
@@ -235,7 +231,7 @@ fn preserve_metadata(
     file: &std::fs::File,
     original: &std::fs::Metadata,
     path: &Path,
-) -> Result<(), ToolError> {
+) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -306,7 +302,7 @@ mod tests {
         std::fs::write(&path, "before").unwrap();
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert!(matches!(atomic_write(&path, b"after", &cancel), Err(ToolError::Cancelled { .. })));
+        assert!(matches!(atomic_write(&path, b"after", &cancel), Err(Error::Cancelled)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -479,7 +475,7 @@ mod tests {
         let waiter_cancel = cancelled.clone();
         let waiter = tokio::spawn(mutate::<()>(waiter_cancel, |_| panic!("cancelled waiter ran")));
         cancelled.cancel();
-        assert!(matches!(waiter.await.unwrap(), Err(ToolError::Cancelled { .. })));
+        assert!(matches!(waiter.await.unwrap(), Err(Error::Cancelled)));
         let mut next = tokio::spawn(mutate(CancellationToken::new(), |_| Ok(())));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut next).await.is_err()

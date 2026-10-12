@@ -16,8 +16,8 @@ use harness_core::Agent;
 use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::AgentSpawned;
-use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
@@ -31,8 +31,8 @@ use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
 use harness_core::Session;
-use harness_core::Text;
-use harness_core::Tool;
+use harness_core::ToolError;
+use harness_core::ToolValue;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -64,7 +64,7 @@ impl Event for Checkpoint {
 struct CheckpointTool;
 
 #[async_trait]
-impl Tool for CheckpointTool {
+impl DynTool for CheckpointTool {
     fn name(&self) -> &str {
         "checkpoint"
     }
@@ -74,7 +74,10 @@ impl Tool for CheckpointTool {
     fn schema(&self) -> Value {
         json!({"type": "object"})
     }
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let tag = input["tag"].as_str().unwrap_or_default().to_string();
         let count = input["count"].as_u64().unwrap_or(1);
         for i in 0..count {
@@ -82,7 +85,7 @@ impl Tool for CheckpointTool {
             cx.record(Checkpoint { agent: cx.agent_id(), label }).await?;
             tokio::task::yield_now().await;
         }
-        Ok(vec![Box::new(Text { text: "ok".into() })])
+        Ok(ToolValue::text("ok"))
     }
 }
 
@@ -300,7 +303,7 @@ impl Journal for StoresThenStalls {
 struct ArmThenRecord(Arc<StoresThenStalls>);
 
 #[async_trait]
-impl Tool for ArmThenRecord {
+impl DynTool for ArmThenRecord {
     fn name(&self) -> &str {
         "checkpoint"
     }
@@ -310,10 +313,13 @@ impl Tool for ArmThenRecord {
     fn schema(&self) -> Value {
         json!({"type": "object"})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<Content> {
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         self.0.armed.store(true, std::sync::atomic::Ordering::SeqCst);
         cx.record(Checkpoint { agent: cx.agent_id(), label: "a".into() }).await?;
-        Ok(vec![Box::new(Text { text: "ok".into() })])
+        Ok(ToolValue::text("ok"))
     }
 }
 

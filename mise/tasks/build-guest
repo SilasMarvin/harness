@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+#MISE description="Rebuild the QuickJS WebAssembly guest that harness-codemode embeds"
+set -euo pipefail
+
+REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+# The guest's .cargo/config.toml sets its stack size; cargo reads it from the working directory.
+cd "${REPO_ROOT}/guests/codemode"
+
+rustup target add wasm32-unknown-unknown >/dev/null
+# QuickJS is C, so the build needs a clang with a WebAssembly backend; the system one may lack it.
+CLANG="conda:clang@20.1.3"
+LLVM_TOOLS="conda:llvm-tools@20.1.3"
+BINARYEN="aqua:WebAssembly/binaryen@123"
+mise install --quiet "${CLANG}" "${LLVM_TOOLS}" "${BINARYEN}"
+export CC_wasm32_unknown_unknown="$(mise which clang --tool "${CLANG}")"
+export AR_wasm32_unknown_unknown="$(mise which llvm-ar --tool "${LLVM_TOOLS}")"
+cargo build --locked --release --target wasm32-unknown-unknown
+
+# About 15% smaller and 10% faster than rustc's output; -O3 measured no faster than -Oz.
+"$(mise which wasm-opt --tool "${BINARYEN}")" -Oz \
+  target/wasm32-unknown-unknown/release/harness_codemode_guest.wasm \
+  -o "${REPO_ROOT}/crates/harness-codemode/guest.wasm"
+echo "==> crates/harness-codemode/guest.wasm" >&2

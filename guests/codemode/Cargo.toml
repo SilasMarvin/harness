@@ -1,0 +1,17 @@
+[package]
+name = "harness-codemode-guest"
+description = "QuickJS WebAssembly guest runtime for harness-codemode"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SilasMarvin/harness"
+publish = false
+[workspace]
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
+serde_json = "1"
+[profile.release]
+opt-level = 2
+debug = 0

@@ -9,33 +9,54 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness_core::Block;
-use harness_core::Content;
 use harness_core::Cx;
-use harness_core::Text;
 use harness_core::Tool;
+use harness_core::ToolError;
+use harness_core::schema_for;
+use schemars::JsonSchema;
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::ToolError;
+use crate::error::Error;
 
 // Description adapted from Pi; see THIRD_PARTY_NOTICES.
-const DESCRIPTION: &str = "Execute a bash command in the configured working directory. Calls are independent and stdin is closed. Returns stdout and stderr as separate fields in JSON text, with exit status, timeout status, and truncation flags. Output is truncated to the first configured number of bytes per stream (32 KiB by default). Excess output is discarded; full output is not saved. Optionally provide timeout_ms in milliseconds; otherwise the configured default applies.";
+const DESCRIPTION: &str = "Execute a bash command in the configured working directory. Calls are independent and stdin is closed. Returns an object with stdout and stderr as separate fields, the exit status, whether the command timed out, and whether each stream was truncated. Output is truncated to the first configured number of bytes per stream (32 KiB by default). Excess output is discarded; full output is not saved. Optionally provide timeout_ms in milliseconds; otherwise the configured default applies.";
 
 const MAX_STREAM_BYTES: usize = 32 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const STREAM_TRUNCATED_SUFFIX: &str = "\n… [output truncated]\n";
 
-#[derive(Debug, Deserialize)]
+/// What `bash` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Args {
-    command: String,
+pub struct BashInput {
+    /// Shell command to execute
+    pub command: String,
+    /// Timeout in milliseconds (optional; uses the default shown in this schema)
     #[serde(default)]
-    timeout_ms: Option<u64>,
+    pub timeout_ms: Option<u64>,
+}
+
+/// What `bash` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BashOutput {
+    /// The exit status, or -1 if the command timed out or was killed by a signal.
+    pub exit_code: i32,
+    /// Whether the command ran past its timeout and was killed.
+    pub timed_out: bool,
+    /// Standard output, up to the configured byte limit.
+    pub stdout: String,
+    /// Standard error, up to the configured byte limit.
+    pub stderr: String,
+    /// Whether standard output was cut at the limit.
+    pub stdout_truncated: bool,
+    /// Whether standard error was cut at the limit.
+    pub stderr_truncated: bool,
 }
 
 /// The `bash` tool. Runs each command with `bash -c`, unconfined, with the host process's
@@ -76,12 +97,12 @@ impl Default for BashOptions {
 
 impl BashTool {
     /// Creates an unconfined shell tool with default limits.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, ToolError> {
+    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, Error> {
         Self::with_options(cwd, BashOptions::default())
     }
 
     /// Creates a shell tool with an absolute working directory and explicit execution limits.
-    pub fn with_options(cwd: impl Into<PathBuf>, options: BashOptions) -> Result<Self, ToolError> {
+    pub fn with_options(cwd: impl Into<PathBuf>, options: BashOptions) -> Result<Self, Error> {
         if options.max_output_bytes == 0
             || options.default_timeout_ms == 0
             || options.default_timeout_ms > options.max_timeout_ms
@@ -104,6 +125,9 @@ impl BashTool {
 
 #[async_trait]
 impl Tool for BashTool {
+    type Input = BashInput;
+    type Output = BashOutput;
+
     fn name(&self) -> &str {
         "bash"
     }
@@ -113,29 +137,17 @@ impl Tool for BashTool {
     }
 
     fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Shell command to execute",
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": self.options.max_timeout_ms,
-                    "default": self.options.default_timeout_ms,
-                    "description": "Timeout in milliseconds (optional; uses the default shown in this schema)",
-                },
-            },
-            "required": ["command"],
-        })
+        let timeout = json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": self.options.max_timeout_ms,
+            "default": self.options.default_timeout_ms,
+        });
+        crate::refine(schema_for::<BashInput>(), "timeout_ms", timeout)
     }
 
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content, harness_core::Error> {
-        let Args { command, timeout_ms } = serde_json::from_value(input)
-            .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
+    async fn call(&self, input: BashInput, cx: Cx) -> Result<BashOutput, ToolError> {
+        let BashInput { command, timeout_ms } = input;
         let timeout_ms = timeout_ms.unwrap_or(self.options.default_timeout_ms);
         if timeout_ms == 0 || timeout_ms > self.options.max_timeout_ms {
             return Err(crate::filesystem::invalid(format!(
@@ -165,9 +177,8 @@ async fn run_bash(
     command: &str,
     timeout: Duration,
     cancel: CancellationToken,
-) -> Result<Content, ToolError> {
-    let cwd =
-        std::env::current_dir().map_err(|e| ToolError::Execution { message: e.to_string() })?;
+) -> Result<BashOutput, Error> {
+    let cwd = std::env::current_dir().map_err(|e| Error::Execution { message: e.to_string() })?;
     run_bash_with_options(command, timeout, cancel, &BashTool::new(cwd)?).await
 }
 
@@ -176,7 +187,7 @@ async fn run_bash_with_options(
     timeout: Duration,
     cancel: CancellationToken,
     tool: &BashTool,
-) -> Result<Content, ToolError> {
+) -> Result<BashOutput, Error> {
     crate::filesystem::check_cancel(&cancel)?;
     let deadline = tokio::time::Instant::now()
         .checked_add(timeout)
@@ -195,15 +206,17 @@ async fn run_bash_with_options(
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child =
-        cmd.spawn().map_err(|e| ToolError::Execution { message: format!("spawn bash: {e}") })?;
+        cmd.spawn().map_err(|e| Error::Execution { message: format!("spawn bash: {e}") })?;
     let mut group = ProcessGroup::of(&child);
 
-    let stdout = child.stdout.take().ok_or_else(|| ToolError::Execution {
-        message: "bash child missing piped stdout".into(),
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| ToolError::Execution {
-        message: "bash child missing piped stderr".into(),
-    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Execution { message: "bash child missing piped stdout".into() })?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Execution { message: "bash child missing piped stderr".into() })?;
     let stdout_capture = Arc::new(Mutex::new(Capture::default()));
     let stderr_capture = Arc::new(Mutex::new(Capture::default()));
     let mut readers = tokio::task::JoinSet::new();
@@ -217,7 +230,7 @@ async fn run_bash_with_options(
                 Outcome::Exited(status.code().unwrap_or(-1))
             }
             Err(e) => {
-                return Err(ToolError::Execution {
+                return Err(Error::Execution {
                     message: format!("wait bash: {e}"),
                 });
             }
@@ -260,20 +273,18 @@ async fn run_bash_with_options(
     let (stdout_text, stdout_truncated) = take_capture(&stdout_capture, "stdout")?;
     let (stderr_text, stderr_truncated) = take_capture(&stderr_capture, "stderr")?;
 
-    let json = serde_json::to_string(&json!({
-        "exit_code": exit_code,
-        "timed_out": timed_out,
-        "stdout": stdout_text,
-        "stderr": stderr_text,
-        "stdout_truncated": stdout_truncated,
-        "stderr_truncated": stderr_truncated,
-    }))
-    .expect("serialize result");
-    Ok(vec![Box::new(Text { text: json }) as Box<dyn Block>])
+    Ok(BashOutput {
+        exit_code,
+        timed_out,
+        stdout: stdout_text,
+        stderr: stderr_text,
+        stdout_truncated,
+        stderr_truncated,
+    })
 }
 
-fn cancelled() -> ToolError {
-    ToolError::Cancelled { reason: "cancelled".into() }
+fn cancelled() -> Error {
+    Error::Cancelled
 }
 
 /// The process group bash leads. Dropping it while held kills the whole group, so abandoning a
@@ -333,10 +344,10 @@ struct Capture {
     error: Option<std::io::Error>,
 }
 
-fn take_capture(capture: &Mutex<Capture>, stream: &str) -> Result<(String, bool), ToolError> {
+fn take_capture(capture: &Mutex<Capture>, stream: &str) -> Result<(String, bool), Error> {
     let mut capture = capture.lock().expect("capture lock poisoned");
     if let Some(e) = capture.error.take() {
-        return Err(ToolError::Execution { message: format!("read {stream}: {e}") });
+        return Err(Error::Execution { message: format!("read {stream}: {e}") });
     }
     let truncated = capture.truncated;
     Ok((decode_stream(std::mem::take(&mut capture.bytes), truncated), truncated))
@@ -379,38 +390,28 @@ fn decode_stream(bytes: Vec<u8>, truncated: bool) -> String {
 mod tests {
     use std::time::Instant;
 
-    use harness_core::Content;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
 
-    async fn call_with_cancel(
-        args: Value,
-        cancel: CancellationToken,
-    ) -> Result<Content, ToolError> {
-        let Args { command, timeout_ms } = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
+    async fn call_with_cancel(args: Value, cancel: CancellationToken) -> Result<BashOutput, Error> {
+        let BashInput { command, timeout_ms } = serde_json::from_value(args)
+            .map_err(|e| Error::InvalidArguments { message: e.to_string() })?;
         let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
         if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
-            return Err(ToolError::InvalidArguments {
+            return Err(Error::InvalidArguments {
                 message: format!("timeout_ms must be in 1..={MAX_TIMEOUT_MS}, got {timeout_ms}",),
             });
         }
         run_bash(&command, Duration::from_millis(timeout_ms), cancel).await
     }
 
-    async fn call(args: Value) -> Result<Content, ToolError> {
+    async fn call(args: Value) -> Result<BashOutput, Error> {
         call_with_cancel(args, CancellationToken::new()).await
     }
 
-    fn structured(out: Content) -> Value {
-        let mut s = String::new();
-        for b in out {
-            if let Some(t) = b.as_any().downcast_ref::<Text>() {
-                s.push_str(&t.text);
-            }
-        }
-        serde_json::from_str(&s).expect("parse structured json")
+    fn structured(out: BashOutput) -> Value {
+        serde_json::to_value(out).unwrap()
     }
 
     #[tokio::test]
@@ -478,7 +479,7 @@ mod tests {
 
         let err = fut.await.expect("join").expect_err("cancellation must error");
         match err {
-            ToolError::Cancelled { reason } => assert_eq!(reason, "cancelled"),
+            Error::Cancelled => {}
             other => panic!("expected Cancelled, got {other:?}"),
         }
     }
@@ -520,7 +521,7 @@ mod tests {
         trigger.cancel();
 
         let err = fut.await.expect("join").expect_err("cancellation must error");
-        assert!(matches!(err, ToolError::Cancelled { .. }), "got {err:?}");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
         assert!(start.elapsed() < Duration::from_millis(1500), "elapsed {:?}", start.elapsed());
     }
 
@@ -575,7 +576,7 @@ mod tests {
     #[tokio::test]
     async fn missing_command_invalid_arguments() {
         let err = call(json!({})).await.expect_err("missing command");
-        assert!(matches!(err, ToolError::InvalidArguments { .. }));
+        assert!(matches!(err, Error::InvalidArguments { .. }));
     }
 
     #[tokio::test]
@@ -586,7 +587,7 @@ mod tests {
         }))
         .await
         .expect_err("timeout above cap");
-        assert!(matches!(err, ToolError::InvalidArguments { .. }));
+        assert!(matches!(err, Error::InvalidArguments { .. }));
     }
 
     #[tokio::test]

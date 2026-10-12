@@ -1,14 +1,13 @@
 use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Block;
-use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Text;
 use harness_core::Tool;
-use harness_tools::ToolError;
+use harness_core::ToolError;
+use harness_tools::Error as ToolsError;
+use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
-use serde_json::json;
 
 pub struct BroadcastTool {
     peers: Vec<Address>,
@@ -20,16 +19,20 @@ impl BroadcastTool {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct BroadcastArgs {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BroadcastArgs {
+    /// Message to send.
     content: String,
-    /// Block until at least one peer replies.
+    /// Block until a peer replies.
     #[serde(default)]
     wait_for_response: bool,
 }
 
 #[async_trait]
 impl Tool for BroadcastTool {
+    type Input = BroadcastArgs;
+    type Output = String;
+
     fn name(&self) -> &str {
         "broadcast_message"
     }
@@ -38,39 +41,20 @@ impl Tool for BroadcastTool {
         "Send a message to every peer. With wait_for_response, blocks until at least one peer replies."
     }
 
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "content": {
-                    "type": "string",
-                    "description": "Message to send.",
-                },
-                "wait_for_response": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Block until a peer replies.",
-                },
-            },
-            "required": ["content"],
-        })
-    }
-
-    async fn call(&self, input: Value, cx: Cx) -> Result<Content, harness_core::Error> {
-        let BroadcastArgs { content, wait_for_response } = serde_json::from_value(input)
-            .map_err(|e| ToolError::InvalidArguments { message: e.to_string() })?;
+    async fn call(&self, input: BroadcastArgs, cx: Cx) -> harness_core::Result<String, ToolError> {
+        let BroadcastArgs { content, wait_for_response } = input;
         if content.trim().is_empty() {
-            return Err(ToolError::InvalidArguments {
+            return Err(ToolsError::InvalidArguments {
                 message: "content must be non-empty".into(),
             }
             .into());
         }
         let sent_summary = self.broadcast(&cx, &content).await;
         if !wait_for_response {
-            return Ok(vec![Box::new(Text { text: sent_summary }) as Box<dyn Block>]);
+            return Ok(sent_summary);
         }
         let wait_summary = wait(&cx).await?;
-        Ok(vec![Box::new(Text { text: format!("{sent_summary}{wait_summary}") }) as Box<dyn Block>])
+        Ok(format!("{sent_summary}{wait_summary}"))
     }
 }
 

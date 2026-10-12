@@ -16,6 +16,7 @@ use crate::cancel::CancelScope;
 use crate::content::Content;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::ToolError;
 use crate::event::AgentFinished;
 use crate::event::AgentSpawned;
 use crate::event::Event;
@@ -40,6 +41,7 @@ use crate::runtime::run_tool_chain;
 use crate::scope::CallScope;
 use crate::scope::SpawnScope;
 use crate::tool::ToolSet;
+use crate::tool::ToolValue;
 
 /// An agent's view of the runtime, shared by its policy, middleware, and tools: its identity,
 /// cancellation, messaging, events, extensions, and sub-agent spawning. Cheap to clone.
@@ -168,6 +170,13 @@ impl Cx {
     /// [`AgentSpawned::tool_use`](crate::AgentSpawned::tool_use).
     pub fn tool_use_id(&self) -> Option<&str> {
         self.tool_use.as_deref()
+    }
+
+    /// How many tool calls the call this `Cx` was handed to is nested in: 0 for one no tool made,
+    /// such as the model's or a policy's, and one more than its caller's for one a tool made with
+    /// [`invoke_tool`](Self::invoke_tool). 0 outside a tool call.
+    pub fn tool_depth(&self) -> u32 {
+        self.tool_depth
     }
 
     /// This agent's id.
@@ -372,30 +381,32 @@ impl Cx {
     /// Call the tool `name` from `tools` with `input` through this agent's tool chain, as a tool
     /// answering the model is called, and return its result, so a tool can call other tools.
     /// Tool middleware sees the call, with a fresh [`id`](ToolInvoke::id) and a
-    /// [`depth`](ToolInvoke::depth) one more than this `Cx`'s; its `Cx` keeps this one's
-    /// [`tool_use_id`](Self::tool_use_id). The call is not part of the history: nothing is
-    /// appended or journaled for it, and no tool-call events are sent.
+    /// [`depth`](ToolInvoke::depth) one more than this `Cx`'s if a tool makes it, and 0 otherwise;
+    /// its `Cx` keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not part of the
+    /// history: nothing is appended or journaled for it, and no tool-call events are sent. A
+    /// caller outside a tool, such as a policy, converts a failure to its own error: a
+    /// stop into [`Error`] with `From<Stop>`, and a failure as it sees fit.
     ///
-    /// As for any tool call, a panic becomes an [`Error::Tool`] and sub-agents the tool spawns end
-    /// with the call. Fails with [`Error::Cancelled`] as soon as the agent is cancelled or the call
-    /// this `Cx` belongs to ends, and that call waits for the returned future to finish or be
-    /// dropped, even when it runs on a task of its own.
+    /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
+    /// call. Fails with [`Stop::Cancelled`](crate::Stop::Cancelled) as soon as the agent is
+    /// cancelled or the call this `Cx` belongs to ends, and that call waits for the returned future
+    /// to finish or be dropped, even when it runs on a task of its own.
     pub async fn invoke_tool(
         &self,
         tools: Arc<ToolSet>,
         name: &str,
         input: serde_json::Value,
-    ) -> Result<Content> {
+    ) -> Result<ToolValue, ToolError> {
         let cancel = self.spawn_scope().cancel_scope().token();
         if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
+            return Err(Error::Cancelled.into());
         }
         let _caller_open = self.spawn_scope().hold();
-        let cx = Cx { call: None, tool_depth: self.tool_depth + 1, ..self.clone() };
+        let tool_depth = if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 };
+        let cx = Cx { call: None, tool_depth, ..self.clone() };
         let (cx, scope) = cx.scoped();
         let invoke = ToolInvoke {
             id: format!("invoke-{}", uuid::Uuid::new_v4()),
-            depth: cx.tool_depth,
             name: name.to_string(),
             input,
             tools,
@@ -403,7 +414,7 @@ impl Cx {
         };
         let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled),
+            _ = cancel.cancelled() => Err(Error::Cancelled.into()),
             result = run_tool_chain(self.inner.tool_chain.clone(), invoke) => result,
         };
         scope.close().await;
