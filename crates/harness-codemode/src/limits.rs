@@ -7,8 +7,9 @@ use crate::Error;
 /// else changes per run.
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// Maximum time a run takes. Sub-agents that tool calls spawned are cancelled when the run
-    /// ends, and the tool's result waits for them, which may take longer.
+    /// Maximum time a run takes, including the tool calls it waits on. Sub-agents that tool calls
+    /// spawned are cancelled when the run ends, and the tool's result waits for them, which may
+    /// take longer.
     pub timeout: Duration,
     /// QuickJS heap limit in bytes. It, the bridge and the output must fit in
     /// [`wasm_memory`](Self::wasm_memory), so running out of it is an error the program can catch.
@@ -33,12 +34,13 @@ pub struct Limits {
     pub bridge_bytes: usize,
     /// Maximum length of an error message in bytes, at least 64; longer ones are cut.
     pub diagnostic_bytes: usize,
-    /// Maximum serialized size of a run's output in bytes, not counting the host's notices of
-    /// calls the run left running and of Promise continuations it discarded.
+    /// Maximum serialized size of a run's output in bytes: its `text`, `image` and `console`
+    /// calls and its return value, as content blocks. The result's header, the numbering of its
+    /// text items and the host's notices are not counted.
     pub output_bytes: usize,
     /// Maximum decoded bytes per emitted image.
     pub image_decoded_bytes: usize,
-    /// Maximum content blocks a run outputs, not counting the host's notices.
+    /// Maximum `text`, `image` and `console` calls a run makes, counting its return value.
     pub max_blocks: usize,
     /// Maximum images a run outputs.
     pub max_images: usize,
@@ -54,7 +56,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(2),
+            timeout: Duration::from_secs(600),
             qjs_memory: 64 * 1024 * 1024,
             wasm_memory: 128 * 1024 * 1024,
             qjs_stack: 256 * 1024,

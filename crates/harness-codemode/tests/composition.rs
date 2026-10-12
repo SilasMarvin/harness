@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::Result;
 use anyhow::ensure;
 use async_trait::async_trait;
-use common::value_of;
+use common::returned;
 use harness_codemode::CodeTool;
 use harness_codemode::Vm;
 use harness_core::Agent;
@@ -221,7 +221,7 @@ fn values(message: &Message) -> Result<Vec<(String, bool, Value)>> {
         .iter()
         .map(|block| {
             let result = block.as_any().downcast_ref::<ToolResult>().unwrap();
-            Ok((result.id.clone(), result.is_error, value_of(&result.content)))
+            Ok((result.id.clone(), result.is_error, returned(&result.content)))
         })
         .collect()
 }
@@ -286,9 +286,9 @@ async fn one_collection_drives_description_execution_and_native_ownership() -> R
     );
     let requests = provider.requests();
     let advertised = &requests[0].tools[0].description;
-    ensure!(advertised.contains("/** private */"), "native code documentation was omitted");
+    ensure!(advertised.contains("### `code`\nprivate\n"), "native code documentation was omitted");
     ensure!(
-        advertised.contains("/** other */") && advertised.contains("  lookup(args:"),
+        advertised.contains("### `lookup`\nother\n") && advertised.contains("  lookup(args:"),
         "second tool is missing from the model catalog"
     );
     let members = advertised
@@ -420,7 +420,7 @@ async fn middleware_renames_resolve_in_the_code_tools_own_tools() -> Result<()> 
         "outer",
         "scoped_code",
         json!({"source":
-        "const b=await tools.redirect({value:2}); const errors=await Promise.allSettled([tools.escape({text:'escape'}),callTool('echo',{text:'escape'})]); return [b.instance,...errors.map(r=>r.reason.message)];"}),
+        "const b=JSON.parse(await tools.redirect({value:2})); const errors=await Promise.allSettled([tools.escape({text:'escape'}),callTool('echo',{text:'escape'})]); return [b.instance,...errors.map(r=>r.reason.message)];"}),
     )]);
     let (message, _) = execute(
         &trace,
@@ -459,7 +459,15 @@ async fn a_code_tool_can_run_another_code_tool() -> Result<()> {
         json!({"source":"return await tools.arbitrary_name({source:'return (await tools.lookup({value:1})).value + 1;'});"}),
     )]);
     let (message, _) = execute(&trace, &provider, vec![outer], false).await?;
-    ensure!(values(&message)? == vec![("outer".into(), false, json!(2))], "nested program failed");
+    // A code tool declares no output schema, so the outer program receives the inner one's
+    // result as text.
+    let actual = values(&message)?;
+    ensure!(
+        actual[0].2.as_str().is_some_and(
+            |text| text.starts_with("Script completed\n") && text.ends_with("\nOutput:\n2")
+        ),
+        "nested program failed: {actual:?}"
+    );
     let calls = trace.calls.lock().unwrap();
     ensure!(
         calls.iter().filter(|call| call["layer"] == "runtime").all(|call| call["cx_id"] == "outer"),

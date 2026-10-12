@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Result;
 use anyhow::ensure;
 use async_trait::async_trait;
-use common::value_of;
+use common::returned;
 use harness_codemode::CodeTool;
 use harness_codemode::Limits;
 use harness_codemode::Vm;
@@ -277,7 +277,7 @@ async fn real_native_overlap_out_of_order_completion_and_async_contract() -> Res
     let tools = local(&["rendezvous"], trace.clone());
     let (content,error)=execute(vm.clone(),"return (await Promise.all([tools.rendezvous({label:'one'}),tools.rendezvous({label:'two'})])).map(r=>r.label);",tools,trace.clone()).await?;
     ensure!(
-        !error && value_of(&content) == json!(["one", "two"]),
+        !error && returned(&content) == json!(["one", "two"]),
         "Promise.all result mapping failed"
     );
     ensure!(
@@ -298,7 +298,7 @@ async fn real_native_overlap_out_of_order_completion_and_async_contract() -> Res
         )
         .await?;
         ensure!(!error, "a rejected call failed the program");
-        let value = value_of(&content);
+        let value = returned(&content);
         ensure!(
             value == json!("chain")
                 || value == json!(["fulfilled", "rejected", "rejected", "rejected"]),
@@ -345,7 +345,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     )
     .await?;
     ensure!(
-        !error && value_of(&content) == json!(["child done", "child done"]),
+        !error && returned(&content) == json!(["child done", "child done"]),
         "TaskTool Promise.all failed"
     );
     {
@@ -443,11 +443,13 @@ async fn a_run_that_fills_its_output_still_reports_the_calls_it_left_running() -
         trace,
     )
     .await?;
-    ensure!(!error && content.len() == 5, "the full output was not kept");
+    let text = common::body(&content);
+    ensure!(!error && text.matches("<==\nx").count() == 4, "the full output was not kept: {text}");
     ensure!(
-        harness_core::text_of(&content[4..])
-            == "Code mode: cancelled 1 unfinished tool calls and discarded 0 unread results.",
-        "the notice is missing or miscounted"
+        text.ends_with(
+            "\nCode mode: cancelled 1 unfinished tool calls and discarded 0 unread results."
+        ),
+        "the notice is missing or miscounted: {text}"
     );
     Ok(())
 }
@@ -554,7 +556,7 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
         "const nap=tools.nap({}); const t=Date.now(); while(Date.now()-t<300){} return await nap;";
     let content = code.call(json!({"source": source}), Cx::for_test(&harness)).await?;
     harness.shutdown().await;
-    ensure!(value_of(&content) == json!("rested"), "unexpected result");
+    ensure!(returned(&content) == json!("rested"), "unexpected result");
     let finished = finished.lock().unwrap().expect("the tool ran") - started;
     ensure!(
         finished < Duration::from_millis(250),

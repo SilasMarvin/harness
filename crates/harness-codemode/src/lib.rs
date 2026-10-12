@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use declarations::declarations;
+use declarations::description;
 pub use error::Error;
 use harness_core::Content;
 use harness_core::Cx;
@@ -37,16 +37,22 @@ pub(crate) const MAX_NAME_BYTES: usize = 128;
 /// with. Register it on an agent like any tool; the tools it holds need not be registered too.
 ///
 /// Each tool call the program makes runs through the agent's tool chain with
-/// [`Cx::invoke_tool`], so tool middleware applies to it, and it is not added to the history.
-/// The program's result is what it returns, as text or JSON, plus anything it passed to `text`
-/// or `image`. Calls still running when the program returns are cancelled; calls that finished
-/// keep their effects even if the program then fails.
+/// [`Cx::invoke_tool`], so tool middleware applies to it, and it is not added to the history. A
+/// tool with an output schema resolves to its result's value, and one without to its text.
+///
+/// The tool's result says whether the program completed and how long it ran, then holds what
+/// the program passed to `text` and `image`, its return value, and its `console` lines. A
+/// program that fails keeps that output, in an error result that ends with the error and shows
+/// no images. Calls still running when the program ends are cancelled; calls that finished keep
+/// their effects even if the program then fails.
 pub struct CodeTool {
     vm: Arc<Vm>,
     name: String,
     tools: Arc<ToolSet>,
     description: String,
     names: Vec<String>,
+    /// The tools without an output schema, whose results a program receives as text.
+    textual: Arc<HashSet<String>>,
 }
 
 impl CodeTool {
@@ -61,17 +67,14 @@ impl CodeTool {
                 return Err(Error::DuplicateTool(name.clone()));
             }
         }
-        let description = format!(
-            "Run a JavaScript program with top-level await. Each tool below is an async function \
-             on `tools`; call several at once with Promise.all. Return a value to answer with \
-             it, or add output with text(value) and image({{type: \"image\", media_type, \
-             data}}). Calls still running when the program returns are cancelled. There is no \
-             filesystem, network, timers or state between runs. Tool calls that finished keep \
-             their effects even if the program fails.\n\n{}",
-            declarations(&tools)
-        );
+        let description = description(&tools);
+        let textual = tools
+            .iter()
+            .filter(|tool| tool.output_schema().is_none())
+            .map(|tool| tool.name().to_string())
+            .collect();
         let tools = Arc::new(ToolSet::new(tools));
-        Ok(Self { vm, name: "code".into(), tools, description, names })
+        Ok(Self { vm, name: "code".into(), tools, description, names, textual: Arc::new(textual) })
     }
 
     /// Call the tool `name` instead of `code`, as when an agent has several code tools.
@@ -101,8 +104,11 @@ impl DynTool for CodeTool {
     fn schema(&self) -> Value {
         let limits = self.vm.limits();
         json!({"type":"object","additionalProperties":false,"required":["source"],"properties":{
-            "source":{"type":"string","maxLength":limits.source_bytes},
-            "timeout_ms":{"type":"integer","minimum":1,"maximum":limits.timeout.as_millis() as u64}
+            "source":{"type":"string","maxLength":limits.source_bytes,
+                "description":"The JavaScript to run, as the body of an async function."},
+            "timeout_ms":{"type":"integer","minimum":1,"maximum":limits.timeout.as_millis() as u64,
+                "description":"A deadline for the whole script, including the tool calls it \
+                    waits on, in milliseconds. Defaults to the maximum."}
         }})
     }
     async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<Content> {
@@ -122,6 +128,6 @@ impl DynTool for CodeTool {
                     ))
                 })?,
         };
-        self.vm.run(source, &self.names, &self.tools, cx, timeout).await
+        self.vm.run(source, &self.names, &self.textual, &self.tools, cx, timeout).await
     }
 }

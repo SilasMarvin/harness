@@ -1,10 +1,8 @@
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::ensure;
-use harness_core::Block;
 use harness_core::Content;
 use harness_core::Error;
-use harness_core::Json;
 use harness_core::Text;
 use serde_json::Value;
 use wasmtime::Caller;
@@ -19,6 +17,7 @@ use crate::bounded::BoundedBuffer;
 use crate::bounded::ByteCounter;
 use crate::bounded::truncated;
 use crate::output::ImageError;
+use crate::output::script_text;
 use crate::output::script_value;
 use crate::output::validated_image;
 
@@ -131,26 +130,29 @@ fn start(caller: &mut Caller<'_, HostState>, name: (i32, i32), input: (i32, i32)
     state.calls += 1;
     state.argument_bytes += argument_bytes;
     let id = state.calls;
+    let textual = state.textual.contains(&name);
     let (cx, tools) = (state.cx.clone(), state.tools.clone());
     let mut pending = state.pending.try_lock().expect("one host call runs at a time");
     pending.spawn(async move {
         let result = cx.invoke_tool(tools, &name, input).await;
-        Completion { id, argument_bytes, result }
+        Completion { id, argument_bytes, textual, result }
     });
     Ok(id as i32)
 }
 
-/// Add the `kind` of output at `ptr..ptr + len` in guest memory: text (0), an image (1) or the
-/// program's return value (2), each as JSON, or the notice of discarded Promise continuations (3).
-/// Output beyond the limits is refused with a negative code, without reading it.
+/// Add the `kind` of output at `ptr..ptr + len` in guest memory: text (0), an image (1), the
+/// program's return value (2) or a `console` line (4), each as JSON, or the notice of discarded
+/// Promise continuations (3). Output beyond the limits is refused with a negative code, without
+/// reading it.
 fn emit(caller: &mut Caller<'_, HostState>, kind: i32, ptr: i32, len: i32) -> Result<i32> {
     ensure!(ptr >= 0 && len >= 0, "invalid guest pointer");
     if kind == 3 {
-        let state = caller.data_mut();
-        if !state.discarded_jobs {
-            state.discarded_jobs = true;
-            state.output.push(Box::new(Text { text: DISCARDED_JOBS.into() }));
-        }
+        caller
+            .data()
+            .output
+            .lock()
+            .expect("no run panics holding its output")
+            .notice(DISCARDED_JOBS);
         return Ok(0);
     }
     // JSON escaping only lengthens a value, so a payload longer than the limit cannot fit.
@@ -160,28 +162,28 @@ fn emit(caller: &mut Caller<'_, HostState>, kind: i32, ptr: i32, len: i32) -> Re
     let Ok(value) = serde_json::from_str::<Value>(&read(caller, ptr, len as usize)?) else {
         return Ok(-4);
     };
-    let block: Box<dyn Block> = match (kind, value) {
-        (0 | 2, Value::String(text)) => Box::new(Text { text }),
-        (0, value) => Box::new(Text { text: value.to_string() }),
-        (2, value) => Box::new(Json { value }),
-        (1, value) => {
-            let state = caller.data();
-            if state.budget.images() >= state.config.max_images {
+    let state = caller.data();
+    let mut output = state.output.lock().expect("no run panics holding its output");
+    let text = |value: Value| match value {
+        Value::String(text) => text,
+        value => value.to_string(),
+    };
+    let added = match kind {
+        0 | 2 => output.add(Box::new(Text { text: text(value) })),
+        4 => output.log(text(value)),
+        1 => {
+            if output.images() >= state.config.max_images {
                 return Ok(-2);
             }
             match validated_image(&value, &state.config) {
-                Ok(image) => Box::new(image) as Box<dyn Block>,
+                Ok(image) => output.add(Box::new(image)),
                 Err(ImageError::Invalid) => return Ok(-3),
                 Err(ImageError::TooLarge) => return Ok(-5),
             }
         }
         _ => return Ok(-4),
     };
-    let state = caller.data_mut();
-    Ok(match state.budget.append(&mut state.output, block.as_ref()) {
-        Ok(()) => 0,
-        Err(_) => -1,
-    })
+    Ok(if added.is_ok() { 0 } else { -1 })
 }
 
 fn host_error(caller: &Caller<'_, HostState>, error: anyhow::Error) -> wasmtime::Error {
@@ -192,17 +194,18 @@ fn host_error(caller: &Caller<'_, HostState>, error: anyhow::Error) -> wasmtime:
 /// Encode a finished call's result for the guest. A result too large for the bridge, or that a
 /// program cannot receive, is delivered as an error instead.
 fn deliver(state: &mut HostState, completion: Completion) -> Result<Vec<u8>> {
-    let Completion { id, argument_bytes, result } = completion;
+    let Completion { id, argument_bytes, textual, result } = completion;
     state.argument_bytes -= argument_bytes;
     let (cap, diagnostics) = (state.config.bridge_bytes, state.config.diagnostic_bytes);
-    encode(id, result, cap, diagnostics).or_else(|error| {
+    encode(id, textual, result, cap, diagnostics).or_else(|error| {
         let message = truncated(format_args!("{error:#}"), diagnostics);
-        encode(id, Err(Error::Tool(message)), cap, diagnostics)
+        encode(id, textual, Err(Error::Tool(message)), cap, diagnostics)
     })
 }
 
 fn encode(
     id: u32,
+    textual: bool,
     result: harness_core::Result<Content>,
     cap: usize,
     diagnostics: usize,
@@ -225,7 +228,8 @@ fn encode(
             let mut counter = ByteCounter { remaining: cap, written: 0 };
             serde_json::to_writer(&mut counter, &content)
                 .map_err(|_| anyhow!("the tool's result exceeds the bridge limit"))?;
-            let envelope = Success { id, ok: true, value: script_value(&content)? };
+            let value = if textual { script_text(&content)? } else { script_value(&content)? };
+            let envelope = Success { id, ok: true, value };
             serde_json::to_writer(&mut encoded, &envelope)?;
         }
         Err(error) => {

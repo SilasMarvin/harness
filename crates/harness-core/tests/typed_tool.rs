@@ -26,6 +26,8 @@ struct Search {
 
 #[derive(Deserialize, JsonSchema)]
 struct Filter {
+    /// A note for Rust readers.
+    #[schemars(description = "The language to search in.")]
     language: String,
 }
 
@@ -64,7 +66,9 @@ fn both_schemas_are_derived_from_the_types() {
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["properties"]["query"]["description"], "What to look for.");
     assert!(schema.get("description").is_none());
-    assert_eq!(schema["properties"]["filter"]["properties"]["language"]["type"], "string");
+    let language = &schema["properties"]["filter"]["properties"]["language"];
+    assert_eq!(language["type"], "string");
+    assert_eq!(language["description"], "The language to search in.");
     let mut required: Vec<&str> =
         schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     required.sort();

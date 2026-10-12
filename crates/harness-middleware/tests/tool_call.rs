@@ -156,7 +156,7 @@ async fn schema_validation_checks_a_declared_output() {
                     .flatten()
                     .collect()
             },
-            Some("is not the one text or JSON block"),
+            Some("is not the one text, JSON or image block"),
         ),
     ];
     for (content, error) in cases {
@@ -164,6 +164,48 @@ async fn schema_validation_checks_a_declared_output() {
             vec![Arc::new(Declared(content))],
             Arc::new(SchemaValidation::new()),
             "declared",
+            json!({}),
+        )
+        .await;
+        match error {
+            None => assert!(!is_error, "got: {text}"),
+            Some(error) => assert!(is_error && text.contains(error), "got: {text}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_validation_checks_an_image_as_its_json() {
+    struct Screenshot(Value);
+    #[async_trait]
+    impl DynTool for Screenshot {
+        fn name(&self) -> &str {
+            "screenshot"
+        }
+        fn description(&self) -> &str {
+            "Return an image."
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn output_schema(&self) -> Option<Value> {
+            Some(self.0.clone())
+        }
+        async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<Content> {
+            let image =
+                harness_core::Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+            Ok(vec![Box::new(image)])
+        }
+    }
+    let declared = <harness_core::Image as harness_core::ToolOutput>::schema();
+    let jpeg_only =
+        json!({"type": "object", "properties": {"media_type": {"const": "image/jpeg"}}});
+    for (schema, error) in [(declared, None), (jpeg_only, Some("does not match its output schema"))]
+    {
+        let (text, is_error) = run_one_call(
+            vec![Arc::new(Screenshot(schema))],
+            Arc::new(SchemaValidation::new()),
+            "screenshot",
             json!({}),
         )
         .await;

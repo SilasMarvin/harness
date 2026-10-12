@@ -22,6 +22,10 @@ use crate::provider::ToolSpec;
 /// accepts and returns. Every `Tool` is a [`DynTool`], which is what agents and
 /// [`ToolSet`]s hold.
 ///
+/// The model sees those schemas, including each field's description, which is its `///` doc
+/// comment: write them for the model, and use `//` for notes it should not see.
+/// `#[schemars(description = "…")]` gives a field a description other than its doc comment.
+///
 /// ```
 /// # use harness_core::{Cx, Result, Tool};
 /// # use schemars::JsonSchema;

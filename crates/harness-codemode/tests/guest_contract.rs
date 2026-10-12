@@ -24,7 +24,7 @@ struct Guest {
 impl Default for Guest {
     fn default() -> Self {
         Self {
-            run_export: Some(("run_v2", 2)),
+            run_export: Some(("run_v3", 2)),
             memory: Some(MemoryType {
                 minimum: 1,
                 maximum: Some(1),
@@ -113,9 +113,9 @@ fn setup_validates_without_running_guest_start() {
 
 #[test]
 fn setup_rejects_missing_stale_or_mistyped_entrypoint() {
-    for run_export in [None, Some(("run", 2)), Some(("run_v1", 2)), Some(("run_v2", 0))] {
+    for run_export in [None, Some(("run", 2)), Some(("run_v1", 2)), Some(("run_v3", 0))] {
         let error = Guest { run_export, ..Default::default() }.rejection();
-        assert!(error.contains("run_v2"), "{error}");
+        assert!(error.contains("run_v3"), "{error}");
     }
 }
 

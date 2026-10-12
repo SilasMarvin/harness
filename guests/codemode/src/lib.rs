@@ -19,7 +19,8 @@ unsafe extern "C" {
 }
 
 /// The `emit` kind that adds the host's notice that queued Promise continuations were discarded.
-/// The prelude emits the other kinds: text (0), an image (1) and the return value (2).
+/// The prelude emits the other kinds: text (0), an image (1), the return value (2) and a
+/// `console` line (4).
 const EMIT_DISCARDED_JOBS: i32 = 3;
 
 #[unsafe(no_mangle)]
@@ -28,7 +29,7 @@ pub extern "C" fn allocate(len: usize) -> *mut u8 {
 }
 
 /// # Safety
-/// `ptr` must be an unreleased buffer returned by allocate/run_v2, with its exact length.
+/// `ptr` must be an unreleased buffer returned by allocate/run_v3, with its exact length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn release(ptr: *mut u8, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
@@ -125,7 +126,7 @@ fn drive(
         // A separate eval gives user code no lexical access to the helper closure.
         let function = cx
             .eval::<Function, _>(format!(
-                "(async function(tools,callTool,text,image){{\"use strict\";{source}\n}})"
+                "(async function(tools,callTool,text,image,console,exit){{\"use strict\";{source}\n}})"
             ))
             .map_err(|e| describe(&cx, &api, e))?;
         let main: Promise = api
@@ -137,6 +138,16 @@ fn drive(
     let mut jobs = 0;
     let mut response = vec![0u8; bridge_bytes];
     loop {
+        // After exit(), the program has ended, however much of it is left to unwind.
+        let exited = context.with(|cx| {
+            let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
+            api.get::<_, Function>("exited")
+                .and_then(|exited| exited.call::<_, bool>(()))
+                .map_err(|e| describe(&cx, &api, e))
+        })?;
+        if exited {
+            return Ok(());
+        }
         if *rejection_overflow.borrow() {
             return Err("Unhandled Promise rejection count exceeds bound".into());
         }
@@ -232,13 +243,13 @@ fn truncated(mut text: String, cap: usize) -> String {
     text
 }
 
-/// Version 2 of the host–guest protocol: its imports, its payload, and its JSON envelope. The
+/// Version 3 of the host–guest protocol: its imports, its payload, and its JSON envelope. The
 /// output reaches the host through `emit` as the program runs, so the envelope says only whether
 /// the run succeeded.
 ///
 /// # Safety
 /// `ptr..ptr+len` must contain a live source buffer allocated in this guest memory.
-#[unsafe(export_name = "run_v2")]
+#[unsafe(export_name = "run_v3")]
 pub unsafe extern "C" fn run(ptr: *const u8, len: usize, memory: usize) -> u64 {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     let outcome = match serde_json::from_slice::<serde_json::Value>(bytes) {

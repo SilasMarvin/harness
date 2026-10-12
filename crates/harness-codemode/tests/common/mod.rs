@@ -42,6 +42,21 @@ pub fn shown(content: &[Box<dyn Block>]) -> String {
         .collect()
 }
 
+/// What a code tool's result shows after its header: the script's output and, if it failed, the
+/// error after `Script error:`, which is all a result without output shows.
+pub fn body(content: &[Box<dyn Block>]) -> String {
+    let text = shown(content);
+    let output = text.split_once("\nOutput:\n").map_or(text.as_str(), |(_, output)| output);
+    output.strip_prefix("Script error:\n").unwrap_or(output).to_string()
+}
+
+/// What a code tool's script returned when it output nothing else: its result's body as JSON, or
+/// as a string when it is not JSON. Any other tool's text is read the same way.
+pub fn returned(content: &[Box<dyn Block>]) -> Value {
+    let body = body(content);
+    serde_json::from_str(&body).unwrap_or(Value::String(body))
+}
+
 /// One JSON block of `value`, as a tool returns it.
 pub fn json(value: impl serde::Serialize) -> harness_core::Result<harness_core::Content> {
     Ok(harness_core::json_content(value).expect("serializable"))

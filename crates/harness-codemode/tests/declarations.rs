@@ -10,7 +10,9 @@ use harness_codemode::Vm;
 use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
+use harness_core::Image;
 use harness_core::Tool;
+use harness_core::ToolOutput;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -187,56 +189,169 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
             None,
         )),
         Arc::new(Raw("delete", json!({}), Some(json!(true)))),
+        Arc::new(Raw(
+            "screenshot",
+            json!({"type": "object"}),
+            Some(<Image as ToolOutput>::schema()),
+        )),
     ]
 }
 
-/// The declarations a code tool over `tools` shows the model.
-fn declarations(tools: Vec<Arc<dyn DynTool>>) -> String {
+/// The description a code tool over `tools` shows the model.
+fn description(tools: Vec<Arc<dyn DynTool>>) -> String {
     let code = CodeTool::new(Arc::new(Vm::new().unwrap()), tools).unwrap();
-    let description = DynTool::description(&code);
-    let start = description.find("type NativeImage").unwrap();
-    description[start..].to_string()
+    DynTool::description(&code).to_string()
+}
+
+/// The TypeScript in a code tool's description as one program `tsc` can check: each tool's
+/// `declare const tools` becomes part of one merged `Tools` interface, after declarations of the
+/// globals the description lists.
+fn declarations(tools: Vec<Arc<dyn DynTool>>) -> String {
+    let mut program = String::from(
+        "declare const tools: Tools;\n\
+         declare function callTool(name: string, args: unknown): Promise<unknown>;\n\
+         declare function text(value: unknown): void;\n\
+         declare function image(image: NativeImage | string): void;\n\
+         declare function exit(): never;\n\
+         declare const console: { log(...values: unknown[]): void };\n",
+    );
+    for block in description(tools).split("```ts\n").skip(1) {
+        let block = block.split_once("\n```").unwrap().0;
+        program.push_str(&block.replace("declare const tools: {", "interface Tools {"));
+        program.push('\n');
+    }
+    program
+}
+
+/// The TypeScript of the section for the tool `name` in `description`.
+fn section<'a>(description: &'a str, name: &str) -> &'a str {
+    let heading = format!("\n### `{name}`\n");
+    let start = description.find(&heading).unwrap_or_else(|| panic!("no {name} in {description}"));
+    let rest = &description[start..];
+    let code = rest.find("```ts\n").unwrap() + "```ts\n".len();
+    let end = rest[code..].find("\n```").unwrap();
+    &rest[code..code + end]
 }
 
 #[test]
 fn rust_types_are_declared_as_the_typescript_they_serialize_to() {
-    let actual = declarations(vec![Arc::new(Typed)]);
-    for expected in [
-        "/** Some text. */\n    text: string;",
-        "count: number;",
-        "maybe?: string | null;",
-        "items: Array<{\n      name: string;\n    }>;",
-        "scores: Record<string, number>;",
-        "pair: [string, number];",
-        r#"mode: "Fast" | "Slow";"#,
-        "shape: {\n      radius: number;\n      kind: \"Circle\";\n    } | {\n      side: number;\n      kind: \"Square\";\n    };",
-        "either: number | string;",
-        "class: string;",
-        "\"a b\"?: number | null;",
-        "note?: string | null;",
-        "action: \"Stop\" | {\n      Move: {\n        x: number;\n        y: number;\n      };\n    };",
-        "tree: {\n      value: number;\n      children: Array<EverythingNode>;\n    };",
-        "type EverythingNode = {\n  value: number;\n  children: Array<EverythingNode>;\n};",
-        "Promise<Array<{\n    radius: number;\n    kind: \"Circle\";\n  } | {\n    side: number;\n    kind: \"Square\";\n  }>>;",
-    ] {
-        assert!(actual.contains(expected), "missing {expected:?} in\n{actual}");
-    }
+    let description = description(vec![Arc::new(Typed)]);
+    assert!(description.contains("\n### `everything`\nTake every shape.\n\n```ts\n"));
+    let expected = r#"type EverythingNode = {
+  // @integer
+  value: number;
+  children: Array<EverythingNode>;
+};
+declare const tools: {
+  everything(args: {
+    // Some text.
+    text: string;
+    // @integer @minimum 0
+    count: number;
+    ratio: number;
+    flag: boolean;
+    maybe?: string | null;
+    items: Array<{ name: string; }>;
+    scores: Record<string, number>;
+    pair: [string, number];
+    mode: "Fast" | "Slow";
+    shape: { radius: number; kind: "Circle"; } | { side: number; kind: "Square"; };
+    either: number | string;
+    action: "Stop" | {
+      Move: {
+        // @integer
+        x: number;
+        // @integer
+        y: number;
+      };
+    };
+    tree: {
+      // @integer
+      value: number;
+      children: Array<EverythingNode>;
+    };
+    class: string;
+    // @integer @minimum 0 @maximum 255
+    "a b"?: number | null;
+    note?: string | null;
+  }): Promise<Array<{ radius: number; kind: "Circle"; } | { side: number; kind: "Square"; }>>;
+};"#;
+    assert_eq!(section(&description, "everything"), expected);
 }
 
 #[test]
 fn the_reference_tools_declare_their_configured_limits_and_results() {
-    let actual = declarations(corpus()[1..5].to_vec());
-    for expected in [
-        "read_file(args: {",
-        "/** Maximum number of lines to read @minimum 1 @maximum 2000 @default 2000 */\n    limit?: number;",
-        "}): Promise<string>;",
-        "/** The exit status, or -1 if the command timed out or was killed by a signal. */\n    exit_code: number;",
-        "edits: Array<{",
-        "/** Text to replace, copied exactly from the original file. Must identify one unique region without overlapping another edit. @minLength 1 */\n      oldText: string;",
-        "bytes_written: number;",
-    ] {
-        assert!(actual.contains(expected), "missing {expected:?} in\n{actual}");
+    let description = description(corpus()[1..5].to_vec());
+    let read_file = r#"declare const tools: {
+  read_file(args: {
+    // File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.
+    file_path: string;
+    // Line number to start reading from (0-indexed)
+    // @integer @minimum 0 @default 0
+    offset?: number;
+    // Maximum number of lines to read
+    // @integer @minimum 1 @maximum 2000 @default 2000
+    limit?: number;
+  }): Promise<string>;
+};"#;
+    let bash = r#"declare const tools: {
+  bash(args: {
+    // Shell command to execute
+    command: string;
+    // Timeout in milliseconds (optional; uses the default shown in this schema)
+    // @integer @minimum 1 @maximum 600000 @default 120000
+    timeout_ms?: number;
+  }): Promise<{
+    // The exit status, or -1 if the command timed out or was killed by a signal.
+    // @integer
+    exit_code: number;
+    // Whether the command ran past its timeout and was killed.
+    timed_out: boolean;
+    // Standard output, up to the configured byte limit.
+    stdout: string;
+    // Standard error, up to the configured byte limit.
+    stderr: string;
+    // Whether standard output was cut at the limit.
+    stdout_truncated: boolean;
+    // Whether standard error was cut at the limit.
+    stderr_truncated: boolean;
+  }>;
+};"#;
+    let edit = r#"declare const tools: {
+  edit(args: {
+    // File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.
+    path: string;
+    // One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.
+    // @minItems 1
+    edits: Array<{
+      // Text to replace, copied exactly from the original file. Must identify one unique region without overlapping another edit.
+      // @minLength 1
+      oldText: string;
+      // Replacement text; use an empty string to delete the matched text.
+      newText: string;
+    }>;
+  }): Promise<string>;
+};"#;
+    let write_file = r#"declare const tools: {
+  write_file(args: {
+    // File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.
+    file_path: string;
+    // Complete UTF-8 file contents.
+    content: string;
+  }): Promise<{
+    // The absolute path written.
+    path: string;
+    // The UTF-8 byte count written.
+    // @integer @minimum 0
+    bytes_written: number;
+  }>;
+};"#;
+    for (name, expected) in
+        [("read_file", read_file), ("bash", bash), ("edit", edit), ("write_file", write_file)]
+    {
+        assert_eq!(section(&description, name), expected, "{name}");
     }
+    assert!(description.contains("\n### `bash`\nExecute a bash command"), "{description}");
 }
 
 /// Checks the declarations for the whole corpus with the TypeScript compiler, together with a
@@ -261,7 +376,12 @@ async function uses(): Promise<void> {
     }
     const hits = await tools["mcp-search"]({ query: "q", filters: [{ field: "f", or: [] }] });
     const deleted: unknown = await tools.delete({});
+    const shot: NativeImage = await tools.screenshot({});
+    image(shot);
+    const plain: string = await tools["3d"]({ image: "x" });
+    console.log(plain, deleted);
     text(page + out + code);
+    if (code !== 0) exit();
 }
 "#;
     let dir = tempfile::tempdir().unwrap();

@@ -86,7 +86,13 @@ impl DynTool for FixtureTool {
         }
     }
     fn output_schema(&self) -> Option<Value> {
-        (self.name == "structured").then(|| json!({"anyOf":[{"type":"object","required":["value","tags"],"properties":{"value":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},{"type":"array","items":{"type":"integer"}}]}))
+        match self.name {
+            "structured" => Some(
+                json!({"anyOf":[{"type":"object","required":["value","tags"],"properties":{"value":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},{"type":"array","items":{"type":"integer"}}]}),
+            ),
+            "image" => Some(<Image as harness_core::ToolOutput>::schema()),
+            _ => None,
+        }
     }
     async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<Content> {
         match self.name {
@@ -223,13 +229,13 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case{name:"image_helper_extra_fields",source:"image({...tools.image({}),extra:true});".into(),error:true,options:json!({})},
         Case{name:"caught_journal",source:"try{await tools.journal_fail({});}catch(e){return 'caught success';}".into(),error:false,options:json!({})},
         Case { name:"explicit_null",source:"return await tools.null({});".into(),error:false,options:json!({}) },
-        Case { name:"empty_content",source:"return await tools.empty({});".into(),error:false,options:json!({}) },
-        Case { name:"mixed_json_image",source:"const r=await tools.mixed({}); if(!Array.isArray(r)||r[0].count!==3) throw Error('mixed shape'); image(r[1]); return r[0];".into(),error:false,options:json!({}) },
+        Case { name:"empty_content",source:"const r=await tools.empty({}); return typeof r + ':' + r.length;".into(),error:false,options:json!({}) },
+        Case { name:"mixed_json_image",source:"await tools.mixed({});".into(),error:true,options:json!({}) },
         Case { name:"image_bad_base64",source:"image({type:'image',media_type:'image/png',data:'!invalid!'});".into(),error:true,options:json!({}) },
-        Case { name:"image_bad_mime",source:"const r=await tools.image({}); r.media_type='image/svg+xml'; image(r);".into(),error:true,options:json!({}) },
-        Case { name:"image_mime_signature_mismatch",source:"const r=await tools.image({}); r.media_type='image/jpeg'; image(r);".into(),error:true,options:json!({}) },
-        Case { name:"image_extra_fields",source:"const r=await tools.image({}); image({...r,extra:true});".into(),error:true,options:json!({}) },
-        Case { name:"partial_output_discarded",source:"image(await tools.image({})); text('discard'); throw Error('later failure');".into(),error:true,options:json!({}) },
+        Case { name:"image_declared_type_ignored",source:"const r=await tools.image({}); r.media_type='image/svg+xml'; image(r);".into(),error:false,options:json!({}) },
+        Case { name:"image_mime_signature_mismatch",source:"const r=await tools.image({}); r.media_type='image/jpeg'; image(r);".into(),error:false,options:json!({}) },
+        Case { name:"image_extra_fields",source:"const r=await tools.image({}); image({...r,extra:true});".into(),error:false,options:json!({}) },
+        Case { name:"partial_output_kept",source:"image(await tools.image({})); text('kept'); throw Error('later failure');".into(),error:true,options:json!({}) },
         Case { name:"serial_await_middleware",source:"const a=await tools.echo({text:'one'}); const b=await tools.echo({text:'two'}); return [a,b];".into(),error:false,options:json!({}) },
         Case { name:"json_text_stays_text",source:"const r=await tools.echo({text:'{\"value\":7}'}); if(typeof r !== 'string') throw Error('heuristic parse'); return r;".into(),error:false,options:json!({}) },
         Case { name:"structured_object",source:"const r=await tools.structured({kind:'object'}); return r.value+r.tags.length;".into(),error:false,options:json!({}) },
@@ -260,7 +266,6 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case { name:"output_order",source:"text('before'); image(await tools.image({})); text('after');".into(),error:false,options:json!({}) },
         Case { name:"image_requires_tag",source:"image({__handle:999});".into(),error:true,options:json!({}) },
         Case { name:"host_image_count",source:"const r=await tools.image({}); for(let i=0;i<33;i++) image(r);".into(),error:true,options:json!({}) },
-        Case { name:"host_image_array_count",source:"for(const r of await tools.image({count:33})) image(r);".into(),error:true,options:json!({}) },
         Case { name:"image_output_byte_bound",source:"const r=await tools.image({large:true}); for(let i=0;i<20;i++) image(r);".into(),error:true,options:json!({}) },
         Case { name:"guest_output_item_envelope_bound",source:"for(let i=0;i<1025;i++) text('');".into(),error:true,options:json!({}) },
     ];
@@ -279,6 +284,15 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case{name:"long_tool_name",source:"try{await callTool('x'.repeat(200),{});}catch(e){return e.message;}".into(),error:false,options:json!({})},
         Case{name:"heap_exhaustion",source:"return 'x'.repeat(30e6).length;".into(),error:true,options:json!({})},
         Case{name:"unhandled_rejection",source:"Promise.reject(Error('floating rejection')); return 3;".into(),error:true,options:json!({})},
+        Case{name:"untyped_json_is_text",source:"const r = await tools.null({}); return typeof r + ':' + r;".into(),error:false,options:json!({})},
+        Case{name:"timeout_keeps_output",source:"text('before'); console.log('logged'); await tools.slow({});".into(),error:true,options:json!({"timeout_ms":100})},
+        Case{name:"console_output",source:"console.log('a', 1, {b:2}, [3]); text('t'); console.error(new TypeError('e')); console.warn(undefined, null); return 'r';".into(),error:false,options:json!({})},
+        Case{name:"console_in_failure",source:"console.info('before'); throw Error('boom');".into(),error:true,options:json!({})},
+        Case{name:"text_primitives",source:"text(undefined); text(null); text(5); text('s'); return true;".into(),error:false,options:json!({})},
+        Case{name:"exit_in_loop",source:"for (let i = 0; ; i++) { text(i); if (i === 2) exit(); }".into(),error:false,options:json!({})},
+        Case{name:"exit_in_callback",source:"await tools.echo({text:'1'}).then(() => exit()); text('unreached');".into(),error:false,options:json!({})},
+        Case{name:"exit_caught",source:"try { exit(); } catch {} try { text('after'); } catch {} try { await tools.echo({text:'late'}); } catch {} console.log('late'); return 'late';".into(),error:false,options:json!({})},
+        Case{name:"exit_cancels_calls",source:"tools.slow({}); await Promise.resolve(); exit();".into(),error:false,options:json!({})},
     ]);
     for case in cases {
         run_case(vm.clone(), case).await?;
@@ -397,13 +411,13 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         unique.len() == calls.iter().filter(|c| c["layer"] == "runtime").count(),
         "invocation IDs reused"
     );
-    let text = shown(&result.content);
+    let text = common::body(&result.content);
     match case.name {
         "getter_snapshot" | "to_json_snapshot" => ensure!(text == "{\"value\":1}", "returned value was serialized more than once: {text}"),
         "nested_then_getter_snapshot" => ensure!(text == "{\"nested\":{\"then\":1}}", "Promise validation reread a JSON getter: {text}"),
         "text_then_getter_snapshot" => ensure!(text == "{\"then\":1}", "text validation reread a JSON getter: {text}"),
         "argument_then_getter_snapshot" => ensure!(text == "1", "argument validation reread a JSON getter: {text}"),
-        "image_getter_snapshot" => ensure!(result.content.len() == 2 && result.content[0].as_any().is::<Image>() && result.content[1].as_any().downcast_ref::<harness_core::Json>().is_some_and(|value| value.value == json!({"type":1,"media":1,"data":1})), "image fields were evaluated more than once"),
+        "image_getter_snapshot" => ensure!(result.content.len() == 3 && result.content[1].as_any().is::<Image>() && text.ends_with("{\"type\":1,\"media\":1,\"data\":1}"), "image fields were evaluated more than once: {text}"),
         "unawaited_promise_value" => ensure!(text.contains("Await Promise"), "Promise was emitted or passed as an empty object: {text}"),
         "undeclared_tool" => ensure!(text.contains("unknown tool: hidden")&&trace.effects.load(Ordering::SeqCst)==0&&!calls.iter().any(|call|call["name"]=="hidden"),"capability list bypassed"),
         "caught_cancel" | "caught_shutdown" | "caught_journal" => ensure!(text == "caught success", "a tool's error was not the script's to catch: {text}"),
@@ -411,17 +425,18 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "limits_are_not_inputs" => ensure!(text.contains("invalid input"), "the model set a limit: {text}"),
         "guest_diagnostic_bound" => ensure!(text.starts_with("Error: xxx") && text.ends_with("(truncated)") && text.len()<=4096,"guest diagnostic escaped bound: {text}"),
         "oversized_native_error" => ensure!(text.contains("xxx") && text.ends_with("(truncated)") && text.len()<=4096,"native error was not bounded: {text}"),
-        "image_helper_extra_fields" => ensure!(text.contains("an image must be"),"extra image fields normalized away"),
-        "media_default_at_limit" => ensure!(result.content[0].as_any().downcast_ref::<Image>().is_some_and(|image|base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap().len()==2*1024*1024),"default image boundary rejected"),
+        "image_helper_extra_fields" => ensure!(text.contains("image() takes"),"an unawaited image was accepted: {text}"),
+        "image_declared_type_ignored" | "image_mime_signature_mismatch" | "image_extra_fields" => ensure!(result.content.iter().any(|b| b.as_any().downcast_ref::<Image>().is_some_and(|i| i.media_type == "image/png")), "the image's own type was not kept"),
+        "media_default_at_limit" => ensure!(result.content.iter().find_map(|b| b.as_any().downcast_ref::<Image>()).is_some_and(|image|base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap().len()==2*1024*1024),"default image boundary rejected"),
         "media_default_over_limit" => ensure!(text.contains("the image exceeds the image size limit"),"decoded image limit bypassed"),
-        "explicit_null" => ensure!(result.content.len()==1 && result.content[0].as_any().downcast_ref::<harness_core::Json>().is_some_and(|j| j.value.is_null()), "null lost"),
-        "empty_content" => ensure!(text=="[]", "empty content shape"),
-        "mixed_json_image" => ensure!(result.content.len()==2 && result.content[0].as_any().is::<Image>() && result.content[1].as_any().is::<harness_core::Json>(), "mixed media lost"),
-        "partial_output_discarded" => ensure!(result.content.len()==1 && !text.contains("discard"), "partial output leaked"),
-        "host_image_count" | "host_image_array_count" => ensure!(text.contains("the output has as many images as it may"),"host did not bound image expansion"),
+        "explicit_null" => ensure!(text=="null", "null lost: {text}"),
+        "empty_content" => ensure!(text=="string:0", "empty content shape: {text}"),
+        "mixed_json_image" => ensure!(text.contains("the tool returned a `image` block, which a script receives only from a tool that declares an output schema"), "an image reached a script as text: {text}"),
+        "partial_output_kept" => ensure!(text.starts_with("[An image the script output; a failed script's result shows no images.]\nkept\n") && text.contains("\nScript error:\nError: later failure"), "partial output lost: {text}"),
+        "host_image_count" => ensure!(text.contains("the output has as many images as it may"),"host did not bound image expansion"),
         "image_output_byte_bound" => ensure!(text.contains("the output exceeds the output limit"),"image bytes escaped the output bound"),
         "private_helper_state" => ensure!(text=="[\"undefined\",\"undefined\",\"undefined\",\"undefined\"]","helper state leaked"),
-        "helper_intrinsic_isolation" => ensure!(result.content.len()==2 && text.contains("kept") && result.content[1].as_any().is::<harness_core::Json>(),"intrinsic mutation corrupted canonical output"),
+        "helper_intrinsic_isolation" => ensure!(text == "==> text 1/2 <==\nkept\n==> text 2/2 <==\n{\"value\":7,\"tags\":[\"a\",\"b\"]}","intrinsic mutation corrupted canonical output: {text}"),
         "text_promise_rejected" => ensure!(text.contains("Await Promise"),"Promise silently emitted as empty object"),
         "stalled_promise" => ensure!(text.contains("cannot settle") && started.elapsed()<Duration::from_millis(500),"stalled Promise was not diagnosed"),
         "microtask_loop_bound" => ensure!(started.elapsed()<Duration::from_millis(500),"microtasks stalled runtime"),
@@ -437,15 +452,24 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
             ensure!(text.contains("Unhandled Promise rejection count exceeds bound"), "late rejection tracker overflow became success");
         }
         "handled_getter_rejection_no_flush" | "handled_to_json_rejection_no_flush" => {
-            ensure!(text.contains("discarded queued Promise continuations") && !text.contains("ran late catch") && result.content[0].as_any().downcast_ref::<harness_core::Json>().is_some_and(|value|value.value==json!({"value":1})), "handled late rejection flushed jobs or reserialized getters");
+            ensure!(text.contains("discarded queued Promise continuations") && !text.contains("ran late catch") && text.starts_with("{\"value\":1}"), "handled late rejection flushed jobs or reserialized getters");
         }
         "large_arguments" => ensure!(text.contains("exceeds the bridge limit") && trace.effects.load(Ordering::SeqCst)==1, "large arguments did not reach the tool: {text}"),
         "long_tool_name" => ensure!(text.starts_with("unknown tool: xxx"), "a long name was not an unknown tool: {text}"),
         "heap_exhaustion" => ensure!(text.contains("out of memory") && !text.contains("backtrace") && text.len()<512, "heap exhaustion was not reported plainly: {text}"),
         "unhandled_rejection" => ensure!(text.contains("Unhandled Promise rejection") && text.contains("floating rejection"),"unhandled rejection became success"),
         "fresh_instance" => ensure!(text=="undefined","state persisted"),
+        "untyped_json_is_text" => ensure!(text=="string:null", "an untyped tool's JSON reached the script as a value: {text}"),
+        "timeout_keeps_output" => ensure!(text=="before\n<console_output>\nlogged\n</console_output>\nCode mode: cancelled 1 unfinished tool calls and discarded 0 unread results.\nScript error:\nthe program ran past its 100 ms timeout", "a timed-out run lost its output: {text}"),
+        "console_output" => ensure!(text=="==> text 1/2 <==\nt\n==> text 2/2 <==\nr\n<console_output>\na 1 {\"b\":2} [3]\nTypeError: e\nundefined null\n</console_output>", "console output: {text}"),
+        "console_in_failure" => ensure!(text.starts_with("<console_output>\nbefore\n</console_output>\nScript error:\nError: boom"), "console output lost on failure: {text}"),
+        "text_primitives" => ensure!(text=="==> text 1/5 <==\nundefined\n==> text 2/5 <==\nnull\n==> text 3/5 <==\n5\n==> text 4/5 <==\ns\n==> text 5/5 <==\ntrue", "primitives: {text}"),
+        "exit_in_loop" => ensure!(text=="==> text 1/3 <==\n0\n==> text 2/3 <==\n1\n==> text 3/3 <==\n2", "exit did not end the loop: {text}"),
+        "exit_in_callback" => ensure!(text.is_empty() && trace.effects.load(Ordering::SeqCst)==1, "exit in a callback: {text}"),
+        "exit_caught" => ensure!(text.is_empty() && trace.effects.load(Ordering::SeqCst)==0, "a caught exit let the program go on: {text}"),
+        "exit_cancels_calls" => ensure!(text=="Code mode: cancelled 1 unfinished tool calls and discarded 0 unread results.", "exit left a call running: {text}"),
         "output_order" => ensure!(result.content.len()==3 && result.content[0].as_any().is::<harness_core::Text>() && result.content[1].as_any().is::<Image>() && result.content[2].as_any().is::<harness_core::Text>(), "output reordered"),
-        "cpu_deadline" | "host_deadline" => ensure!(started.elapsed()<Duration::from_millis(500) && text.starts_with("the program ran past its 100 ms timeout"),"timeout did not interrupt tool work: {text}"),
+        "cpu_deadline" | "host_deadline" => ensure!(started.elapsed()<Duration::from_millis(500) && text.contains("the program ran past its 100 ms timeout"),"timeout did not interrupt tool work: {text}"),
         "serial_await_middleware" => ensure!(
             text == "[\"one\",\"two\"]"
                 && calls.iter().filter(|c| c["name"] == "echo").count() == 4,
@@ -740,9 +764,10 @@ async fn output_emissions_reject_exact_byte_overflow_without_spending_budget() -
             );
             let content =
                 capped(cap)?.call(json!({"source":source}), Cx::for_test(&harness)).await?;
+            let text = common::body(&content);
             ensure!(
-                serde_json::to_value(&content)? == serde_json::to_value(&expected)?,
-                "rejected emission consumed output budget: {rejected:?}, {prefix:?}"
+                text.ends_with("ok") && !text.contains(rejected),
+                "rejected emission consumed output budget: {rejected:?}, {prefix:?}: {text}"
             );
         }
     }
@@ -751,17 +776,15 @@ async fn output_emissions_reject_exact_byte_overflow_without_spending_budget() -
 }
 
 #[tokio::test]
-async fn output_cap_uses_canonical_json_number_bytes() -> Result<()> {
+async fn returned_numbers_are_their_javascript_text_within_the_cap() -> Result<()> {
     let harness = Harness::builder().build();
-    for number in [1e-6, 1e-7, 1e20, 1e21] {
-        let expected = common::json(number)?;
-        let cap = serde_json::to_vec(&expected)?.len();
+    for (number, written) in
+        [(1e-6, "0.000001"), (1e-7, "1e-7"), (1e20, "100000000000000000000"), (1e21, "1e+21")]
+    {
+        let cap = serde_json::to_vec(&text_content(written))?.len();
         let source = format!("return {number};");
         let content = capped(cap)?.call(json!({"source":source}), Cx::for_test(&harness)).await?;
-        ensure!(
-            serde_json::to_value(&content)? == serde_json::to_value(&expected)?,
-            "canonical numeric output changed"
-        );
+        ensure!(common::body(&content) == written, "{number} was not written as JavaScript does");
         let result = capped(cap - 1)?.call(json!({"source":source}), Cx::for_test(&harness)).await;
         ensure!(result.is_err(), "canonical numeric output exceeded its byte cap");
     }
@@ -785,7 +808,7 @@ async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
         let error = error.to_string();
         ensure!(error.contains(expected) && error.len() <= 4096, "unexpected failure: {error}");
         let after = code.call(json!({"source": "return 1;"}), Cx::for_test(&harness)).await?;
-        ensure!(common::value_of(&after) == json!(1), "the next run failed");
+        ensure!(common::body(&after) == "1", "the next run failed");
     }
     harness.shutdown().await;
     Ok(())
@@ -799,7 +822,7 @@ async fn invalid_inputs_are_reported_as_such() -> Result<()> {
         (json!({"source": 7}), "`source` is not a string"),
         (json!({"source": "return 1;", "timeout_ms": 0}), "`timeout_ms` is not an integer"),
         (json!({"source": "return 1;", "timeout_ms": 1.5}), "`timeout_ms` is not an integer"),
-        (json!({"source": "return 1;", "timeout_ms": 2001}), "from 1 to 2000"),
+        (json!({"source": "return 1;", "timeout_ms": 600_001}), "from 1 to 600000"),
     ] {
         let error = code.call(input, Cx::for_test(&harness)).await.unwrap_err().to_string();
         ensure!(error.contains("invalid input") && error.contains(expected), "{error}");
@@ -836,7 +859,7 @@ async fn runs_sharing_a_vm_do_not_share_state() -> Result<()> {
         async move { code.call(json!({"source": source}), cx).await }
     };
     let (a, b) = tokio::join!(run(3), run(4));
-    ensure!(shown(&a?) == "3" && shown(&b?) == "4", "runs shared a global");
+    ensure!(common::body(&a?) == "3" && common::body(&b?) == "4", "runs shared a global");
     harness.shutdown().await;
     Ok(())
 }

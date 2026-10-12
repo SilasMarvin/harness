@@ -7,6 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Content;
 use harness_core::Error;
+use harness_core::Image;
 use harness_core::Json;
 use harness_core::Middleware;
 use harness_core::Next;
@@ -17,6 +18,7 @@ use harness_core::ToolInvoke;
 use jsonschema::Validator;
 use parking_lot::RwLock;
 use serde_json::Value;
+use serde_json::json;
 
 /// Validates each tool call's input against the tool's JSON Schema. Invalid input fails with
 /// [`Error::Tool`] before the tool runs, listing every violation, one per line, each prefixed with
@@ -24,9 +26,10 @@ use serde_json::Value;
 /// compile fails every call. Calls naming no known tool pass through untouched.
 ///
 /// For a tool that declares an [`output_schema`](harness_core::DynTool::output_schema), a
-/// successful call must return one [`Json`] block whose value matches it, or one [`Text`] block
-/// whose text, as a JSON string, does; anything else fails with [`Error::Tool`], listing the
-/// violations the same way.
+/// successful call must return one [`Json`] block whose value matches it, one [`Text`] block
+/// whose text, as a JSON string, does, or one [`Image`] block whose
+/// `{"type": "image", "media_type", "data"}` does; anything else fails with [`Error::Tool`],
+/// listing the violations the same way.
 ///
 /// Validators are compiled on first use and cached by tool name. The cached entry is recompiled
 /// if a tool of the same name reports a different schema, so one instance can be shared by agents
@@ -105,13 +108,18 @@ impl Middleware<ToolCall> for SchemaValidation {
                 any.downcast_ref::<Json>()
                     .map(|json| json.value.clone())
                     .or_else(|| any.downcast_ref::<Text>().map(|t| Value::String(t.text.clone())))
+                    .or_else(|| {
+                        any.downcast_ref::<Image>().map(|image| {
+                            json!({"type": "image", "media_type": image.media_type, "data": image.data})
+                        })
+                    })
             }
             _ => None,
         };
         // The tool has already run, so these are its faults, not the caller's to retry.
         let Some(value) = value else {
             return Err(Error::Tool(format!(
-                "tool `{name}` ran, but its result is not the one text or JSON block its output \
+                "tool `{name}` ran, but its result is not the one text, JSON or image block its output \
                  schema declares; this is a bug in the tool"
             )));
         };

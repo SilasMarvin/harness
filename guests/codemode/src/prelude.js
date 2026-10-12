@@ -76,24 +76,50 @@
     const emitErrors = {
         '-1': 'the output exceeds the output limit',
         '-2': 'the output has as many images as it may',
-        '-3': 'an image must be {type: "image", media_type, data} with base64 PNG, JPEG, GIF or WebP data',
+        '-3': 'image() takes a NativeImage, an image block {type: "image", data, mimeType}, a base64 data: URL, or {image_url} holding one, of PNG, JPEG, GIF or WebP data',
         '-4': 'the output is not valid JSON',
         '-5': 'the image exceeds the image size limit'
     };
-    // Kinds: text (0), an image (1), the return value (2).
-    const output = (kind, value) => {
-        const encoded = serialize(value);
-        if (encoded === undefined) throw new ErrorCtor('Undefined output');
+    // Thrown by exit() to unwind the program, which has already ended.
+    const EXIT = freeze(create(null));
+    let exited = false;
+    // Kinds: text (0), an image (1), the return value (2), a console line (4); each as JSON.
+    const output = (kind, encoded) => {
+        if (exited) throw EXIT;
         const code = emit(kind, encoded);
         if (code < 0) throw new ErrorCtor(emitErrors[code] || 'the output could not be added');
     };
-    const text = freeze((value) => {
-        if (isPromise(value)) throw new ErrorCtor('Await Promise values before text()');
-        output(0, value);
+    // Strings as they are, other primitives as their string form, everything else as JSON.
+    const render = (value) => {
+        if (typeof value === 'string') return value;
+        if (isPromise(value)) throw new ErrorCtor('Await Promise values before adding them to the output');
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return StringCtor(value);
+        const json = serialize(value);
+        return json === undefined ? StringCtor(value) : json;
+    };
+    const format = (value) => {
+        try {
+            if (value instanceof ErrorCtor) return `${value.name}: ${value.message}`;
+            return render(value);
+        } catch {
+            try { return StringCtor(value); } catch { return '[a value that cannot be printed]'; }
+        }
+    };
+    const text = freeze((value) => output(0, stringify(render(value))));
+    const image = freeze((value) => {
+        const encoded = serialize(value);
+        if (encoded === undefined) throw new ErrorCtor(emitErrors['-3']);
+        output(1, encoded);
     });
-    const image = freeze((result) => output(1, result));
+    const log = (...values) => output(4, stringify(values.map(format).join(' ')));
+    const console = freeze({ log, info: log, warn: log, error: log, debug: log });
+    const exit = freeze(() => {
+        exited = true;
+        finished = true;
+        throw EXIT;
+    });
     return freeze({
-        run(fn) { return fn(tools, callTool, text, image); },
+        run(fn) { return fn(tools, callTool, text, image, console, exit); },
         settle(wire) {
             const response = parse(wire);
             const entry = get(response.id);
@@ -105,8 +131,9 @@
         pending() { return pending.size; },
         finish(value) {
             finished = true;
-            if (value !== undefined) output(2, value);
+            if (value !== undefined) output(2, stringify(render(value)));
         },
+        exited() { return exited; },
         describe
     });
 })
