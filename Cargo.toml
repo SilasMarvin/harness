@@ -21,6 +21,7 @@ harness-journal-jsonl = { path = "crates/harness-journal-jsonl" }
 harness-journal-sqlite = { path = "crates/harness-journal-sqlite" }
 harness-tools       = { path = "crates/harness-tools" }
 harness-codemode    = { path = "crates/harness-codemode" }
+harness-skills      = { path = "crates/harness-skills", version = "0.1.0" }
 
 tokio         = "1.52"
 tokio-util    = { version = "0.7", features = ["rt"] }

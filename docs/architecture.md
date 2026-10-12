@@ -73,6 +73,7 @@ flowchart LR
         policies["harness-policies<br/>Chat, Service, Collaborative"]
         tools["harness-tools<br/>read_file, write_file, edit, bash, task"]
         codemode["harness-codemode<br/>CodeTool: model-written JavaScript over tools"]
+        skills["harness-skills<br/>skill descriptions and read_skill"]
         mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
         jsonl["harness-journal-jsonl<br/>Journal"]
     end
