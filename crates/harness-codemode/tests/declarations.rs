@@ -338,7 +338,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     let edit = r#"declare const tools: {
   edit(args: {
     // File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.
-    path: string;
+    file_path: string;
     // One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.
     // @minItems 1
     edits: Array<{
