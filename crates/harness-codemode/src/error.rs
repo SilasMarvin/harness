@@ -7,9 +7,11 @@ pub enum Error {
     /// A tool name is empty or longer than 128 bytes.
     #[error("invalid tool name `{0}`: tool names are 1 to 128 bytes")]
     ToolName(String),
-    /// Two tools share a name.
-    #[error("two tools are named `{0}`")]
-    DuplicateTool(String),
+    /// The tools do not form a [`ToolSet`](harness_core::ToolSet): two share a name, or one
+    /// takes input that is not a JSON object. Holds the
+    /// [`ToolSet::new`](harness_core::ToolSet::new) error.
+    #[error(transparent)]
+    Tools(harness_core::Error),
     /// The guest does not compile, or lacks the imports, exports or memory the host expects.
     #[error("invalid guest: {0}")]
     Guest(String),

@@ -529,9 +529,10 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
 fn construction_rejects_duplicate_capabilities_and_invalid_wrapper_names() -> Result<()> {
     let vm = vm()?;
     let tool: Arc<dyn DynTool> = Arc::new(EchoTool);
+    let error = common::code_tool(vm.clone(), vec![tool.clone(), tool]).build().err().unwrap();
     ensure!(
-        common::code_tool(vm.clone(), vec![tool.clone(), tool]).build().is_err(),
-        "duplicate capabilities accepted"
+        error.to_string() == "invalid tools: two tools are named `echo`",
+        "duplicate capabilities: {error}"
     );
     ensure!(
         common::code_tool(vm.clone(), vec![]).name("").build().is_err(),
@@ -563,7 +564,7 @@ impl Policy for RunsCode {
 #[tokio::test]
 async fn a_policy_can_run_a_code_tool() -> Result<()> {
     let code = harness_codemode::CodeTool::builder(vm()?).tool(Arc::new(EchoTool)).build()?;
-    let tools = Arc::new(harness_core::ToolSet::new(vec![Arc::new(code)]));
+    let tools = Arc::new(harness_core::ToolSet::new(vec![Arc::new(code)]).unwrap());
     let harness = Harness::builder().build();
     let agent = Agent::new(ScriptedProvider::new([]), Arc::new(RunsCode(tools)));
     let answer = harness.spawn(agent).execute().await?.join().await?;

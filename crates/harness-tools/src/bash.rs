@@ -11,7 +11,7 @@ use std::time::Duration;
 use harness_core::Cx;
 use harness_core::Tool;
 use harness_core::ToolError;
-use harness_core::schema_for;
+use harness_core::input_schema_for;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -141,7 +141,7 @@ impl Tool for BashTool {
             "maximum": self.options.max_timeout_ms,
             "default": self.options.default_timeout_ms,
         });
-        crate::refine(schema_for::<BashInput>(), "timeout_ms", timeout)
+        crate::refine(input_schema_for::<BashInput>(), "timeout_ms", timeout)
     }
 
     async fn call(&self, input: BashInput, cx: Cx) -> Result<BashOutput, ToolError> {

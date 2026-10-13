@@ -555,6 +555,21 @@ fn tool_schema(rng: &mut Rng) -> Value {
     root
 }
 
+/// A random input schema: [`tool_schema`]'s, made a property of an object when it has a `type`
+/// other than `"object"`, since a tool's input must be an object.
+fn input_schema(rng: &mut Rng) -> Value {
+    let mut root = tool_schema(rng);
+    if root.get("type").is_none_or(|kind| kind == "object") {
+        return root;
+    }
+    let definitions = root.as_object_mut().and_then(|fields| fields.remove("definitions"));
+    let mut input = json!({"type": "object", "properties": {"value": root}});
+    if let Some(definitions) = definitions {
+        input["definitions"] = definitions;
+    }
+    input
+}
+
 /// Declares a few hundred random schemas, with awkward names, nesting and references, and checks
 /// them with the TypeScript compiler. Needs `tsc` on `PATH`.
 #[test]
@@ -567,7 +582,7 @@ fn random_schemas_type_check() {
                 format!("{}{i}", rng.pick(AWKWARD).replace(char::is_control, "")).into_boxed_str(),
             );
             let output = (rng.below(2) == 0).then(|| tool_schema(&mut rng));
-            Arc::new(Raw(name, tool_schema(&mut rng), output)) as Arc<dyn DynTool>
+            Arc::new(Raw(name, input_schema(&mut rng), output)) as Arc<dyn DynTool>
         })
         .collect();
     let dir = tempfile::tempdir().unwrap();

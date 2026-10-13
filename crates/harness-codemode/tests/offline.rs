@@ -110,7 +110,9 @@ impl DynTool for FixtureTool {
                 self.trace.effects.fetch_add(1, Ordering::SeqCst);
                 Ok(ToolValue::text("hidden executed"))
             }
-            "missing" => cx.invoke_tool(Arc::new(ToolSet::new(vec![])), "absent", input).await,
+            "missing" => {
+                cx.invoke_tool(Arc::new(ToolSet::new(vec![]).unwrap()), "absent", input).await
+            }
             "cancel_fail" => Err(Error::Cancelled.into()),
             "shutdown_fail" => Err(Error::ShutDown.into()),
             "huge_error" => Err(ToolError::message("x".repeat(100_000))),

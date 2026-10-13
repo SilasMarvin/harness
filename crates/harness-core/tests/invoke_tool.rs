@@ -75,7 +75,7 @@ fn program(calls: &Arc<Calls>, input: Value) -> (Agent, Arc<ScriptedProvider>) {
         Step::tool_calls(vec![("c1", "program", input)]),
         Step::text("done"),
     ]);
-    let tools = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]));
+    let tools = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]).unwrap());
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(Program(tools)))
         .layer_tool(calls.clone());
@@ -177,7 +177,7 @@ async fn a_nested_calls_sub_agents_record_the_model_tool_use_and_end_with_the_ca
     let journal = MemoryJournal::new();
     let harness = Harness::builder().journal(journal.clone()).build();
     let spawned = Arc::new(Mutex::new(None));
-    let tools = Arc::new(ToolSet::new(vec![Arc::new(SpawnWaiting(spawned.clone()))]));
+    let tools = Arc::new(ToolSet::new(vec![Arc::new(SpawnWaiting(spawned.clone()))]).unwrap());
     let provider = ScriptedProvider::new([
         Step::tool_calls(vec![("c1", "program", json!({"tool": "spawn", "input": {}}))]),
         Step::text("done"),
@@ -265,7 +265,7 @@ impl DynTool for Report {
 #[tokio::test]
 async fn a_nested_panic_or_error_reaches_the_calling_tool_and_not_the_history() {
     let harness = Harness::builder().build();
-    let tools = Arc::new(ToolSet::new(vec![Arc::new(Misbehave(Default::default()))]));
+    let tools = Arc::new(ToolSet::new(vec![Arc::new(Misbehave(Default::default()))]).unwrap());
     let provider = ScriptedProvider::new([
         Step::tool_calls(vec![
             ("c1", "report", json!({"how": "panic"})),
@@ -298,7 +298,7 @@ async fn a_nested_panic_or_error_reaches_the_calling_tool_and_not_the_history() 
 async fn cancelling_the_agent_ends_a_nested_call() {
     let harness = Harness::builder().build();
     let entered = Arc::new(tokio::sync::Notify::new());
-    let tools = Arc::new(ToolSet::new(vec![Arc::new(Misbehave(entered.clone()))]));
+    let tools = Arc::new(ToolSet::new(vec![Arc::new(Misbehave(entered.clone()))]).unwrap());
     let provider = ScriptedProvider::new([Step::tool_calls(vec![("c1", "report", json!({}))])]);
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(Report(tools)));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -384,7 +384,7 @@ async fn a_nested_call_left_running_ends_with_its_caller_before_the_result() {
     let journal = MemoryJournal::new();
     let harness = Harness::builder().journal(journal.clone()).build();
     let entered = Arc::new(tokio::sync::Notify::new());
-    let tools = Arc::new(ToolSet::new(vec![Arc::new(SlowDrop(entered.clone()))]));
+    let tools = Arc::new(ToolSet::new(vec![Arc::new(SlowDrop(entered.clone()))]).unwrap());
     let ended = Arc::new(Mutex::new(None));
     let tool = Background { tools, entered, journal: journal.clone(), ended: ended.clone() };
     let provider = ScriptedProvider::new([
@@ -421,7 +421,7 @@ impl Policy for PolicyCalls {
 async fn a_policy_can_call_a_tool_through_the_tool_chain() {
     let harness = Harness::builder().build();
     let calls = Arc::new(Calls::default());
-    let tools = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]));
+    let tools = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]).unwrap());
     let agent = Agent::new(ScriptedProvider::new([]), Arc::new(PolicyCalls(tools)))
         .layer_tool(calls.clone());
     let answer = harness.spawn(agent).execute().await.unwrap().join().await.unwrap();

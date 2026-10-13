@@ -221,7 +221,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         if shared.tasks.is_closed() {
             return Err(Error::ShutDown);
         }
-        let tools = Arc::new(ToolSet::new(tools));
+        let tools = Arc::new(ToolSet::new(tools)?);
 
         let scope = req.parent_scope.child();
         let mailbox = match req.inbox {

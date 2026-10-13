@@ -14,7 +14,6 @@ mod limits;
 mod output;
 mod vm;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +28,7 @@ use harness_core::ToolError;
 use harness_core::ToolOutput;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
-use harness_core::schema_for;
+use harness_core::input_schema_for;
 pub use limits::Limits;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -89,21 +88,17 @@ impl CodeToolBuilder {
         self
     }
 
-    /// The code tool. Fails if a name is empty or longer than 128 bytes, or two tools share a
-    /// name.
+    /// The code tool. Fails if a name is empty or longer than 128 bytes, or the tools do not form
+    /// a [`ToolSet`].
     pub fn build(self) -> Result<CodeTool, Error> {
         check_name(&self.name)?;
         let names = self.tools.iter().map(|tool| tool.name().to_string()).collect::<Vec<_>>();
-        let mut seen = HashSet::new();
         for name in &names {
             check_name(name)?;
-            if !seen.insert(name) {
-                return Err(Error::DuplicateTool(name.clone()));
-            }
         }
         let description = description(&self.tools, self.vm.limits());
-        let tools = Arc::new(ToolSet::new(self.tools));
-        Ok(CodeTool { vm: self.vm, name: self.name, tools, description, names })
+        let tools = ToolSet::new(self.tools).map_err(Error::Tools)?;
+        Ok(CodeTool { vm: self.vm, name: self.name, tools: Arc::new(tools), description, names })
     }
 }
 
@@ -150,7 +145,7 @@ impl Tool for CodeTool {
     }
     fn schema(&self) -> Value {
         let limits = self.vm.limits();
-        let mut schema = schema_for::<CodeInput>();
+        let mut schema = input_schema_for::<CodeInput>();
         let properties = &mut schema["properties"];
         // `maxLength` counts characters and the limit bytes, so it can only be an upper bound.
         properties["source"]["maxLength"] = limits.source_bytes.into();
