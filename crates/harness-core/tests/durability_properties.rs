@@ -6,7 +6,6 @@
 //! Each case runs on its own current-thread Tokio runtime with paused time, so tools that sleep
 //! finish instantly and a stop lands at the same place on every replay.
 
-use std::any::Any;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -24,6 +23,8 @@ use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::AgentSpawned;
 use harness_core::CancelCause;
+use harness_core::Custom;
+use harness_core::CustomEvent;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -210,21 +211,11 @@ fn ends_with_final(steps: &[StepPlan]) -> bool {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Checkpoint {
-    agent: AgentId,
     tag: String,
 }
 
-#[typetag::serde(name = "durability_properties_checkpoint")]
-impl Event for Checkpoint {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn durable(&self) -> bool {
-        true
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl CustomEvent for Checkpoint {
+    const KIND: &'static str = "durability_properties.checkpoint";
 }
 
 /// State shared by one run's policy, tools, journal, and driver: the pending stop, what the
@@ -365,7 +356,7 @@ impl DynTool for PlanTool {
                 "waited"
             }
             ToolKind::Record => {
-                cx.record(Checkpoint { agent: cx.agent_id(), tag: tag.clone() }).await?;
+                cx.record(&Checkpoint { tag: tag.clone() }).await?;
                 self.probe.recorded.lock().unwrap().push(tag);
                 "recorded"
             }
@@ -528,16 +519,16 @@ fn check_checkpoints(events: &[Arc<dyn Event>]) -> std::result::Result<Vec<Strin
     };
     let mut tags = Vec::new();
     for (i, event) in events.iter().enumerate() {
-        let Some(checkpoint) = event.as_any().downcast_ref::<Checkpoint>() else { continue };
-        let tag = &checkpoint.tag;
-        let asked = position(&|m| m.tool_uses().iter().any(|u| u.id == *tag));
-        let answered = position(&|m| results_of(m).iter().any(|r| r.id == *tag));
+        let checkpoint = event.as_any().downcast_ref::<Custom>().and_then(|c| c.parse());
+        let Some(Ok(Checkpoint { tag })) = checkpoint else { continue };
+        let asked = position(&|m| m.tool_uses().iter().any(|u| u.id == tag));
+        let answered = position(&|m| results_of(m).iter().any(|r| r.id == tag));
         if asked.is_none_or(|a| a >= i) || answered.is_some_and(|a| a < i) {
             return Err(format!(
                 "checkpoint {tag} at {i}: tool use at {asked:?}, tool result at {answered:?}"
             ));
         }
-        tags.push(tag.clone());
+        tags.push(tag);
     }
     Ok(tags)
 }

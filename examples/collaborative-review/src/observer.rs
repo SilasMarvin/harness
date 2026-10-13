@@ -22,10 +22,20 @@ pub(crate) fn print_observer(label: impl Into<String>) -> Arc<dyn Observer> {
     Arc::new(PrintObserver::new(label.into(), Mutex::new(HashMap::new())))
 }
 
+/// Names the agent that emits it in this observer's output.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SubAgentLabel {
+    pub(crate) label: String,
+}
+
+impl harness_core::CustomEvent for SubAgentLabel {
+    const KIND: &'static str = "collaborative_review.sub_agent_label";
+}
+
 struct PrintObserver {
     label: String,
-    /// Map AgentId → human label, populated by `Custom` events
-    /// with kind "sub_agent_label" emitted by the orchestrator.
+    /// Map AgentId → human label, populated by `SubAgentLabel` events
+    /// emitted by the orchestrator.
     /// The first agent to fire `AgentSpawned` is auto-labeled "main"
     /// so the root agent is distinguishable from sub-agents.
     labels: Mutex<HashMap<harness_core::AgentId, String>>,
@@ -61,12 +71,12 @@ impl Observer for PrintObserver {
                 labels.insert(agent, "main".into());
             }
         }
-        // Sub-agent label registration via Custom event.
+        // Sub-agent label registration via a custom event.
         if let Some(c) = event.as_any().downcast_ref::<harness_core::Custom>()
-            && c.kind == "sub_agent_label"
+            && let Some(parsed) = c.parse::<SubAgentLabel>()
         {
-            if let Some(name) = c.data.get("label").and_then(|v| v.as_str()) {
-                self.remember_label(c.agent, name.to_string());
+            if let Ok(SubAgentLabel { label }) = parsed {
+                self.remember_label(c.agent, label);
             }
             return;
         }

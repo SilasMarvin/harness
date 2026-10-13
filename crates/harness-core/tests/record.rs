@@ -1,10 +1,8 @@
-//! Custom durable events recorded with `Cx::record`: journaled in the agent's order, seen by
-//! observers in that same order, refused when they are not the agent's own custom durable events,
-//! and ignored when resuming.
+//! Custom events recorded with `Cx::record`: journaled in the agent's order, seen by observers
+//! in that same order, read back by kind, and ignored when resuming.
 
 mod common;
 
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -13,19 +11,17 @@ use async_trait::async_trait;
 use common::ToolLoop;
 use common::event_kind;
 use harness_core::Agent;
-use harness_core::AgentFinished;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
+use harness_core::Custom;
+use harness_core::CustomEvent;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
-use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
-use harness_core::ModelCallStarted;
 use harness_core::Observer;
 use harness_core::Policy;
 use harness_core::Record;
@@ -41,23 +37,17 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Checkpoint {
-    agent: AgentId,
     label: String,
 }
 
-#[typetag::serde(name = "record_test_checkpoint")]
-impl Event for Checkpoint {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn durable(&self) -> bool {
-        true
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl CustomEvent for Checkpoint {
+    const KIND: &'static str = "record_test.checkpoint";
+}
+
+fn checkpoint(label: &str) -> Checkpoint {
+    Checkpoint { label: label.into() }
 }
 
 /// Records `count` checkpoints labelled `<tag>-<i>`, yielding between them.
@@ -82,7 +72,7 @@ impl DynTool for CheckpointTool {
         let count = input["count"].as_u64().unwrap_or(1);
         for i in 0..count {
             let label = format!("{tag}-{i}");
-            cx.record(Checkpoint { agent: cx.agent_id(), label }).await?;
+            cx.record(&Checkpoint { label }).await?;
             tokio::task::yield_now().await;
         }
         Ok(ToolValue::text("ok"))
@@ -95,7 +85,8 @@ fn checkpoint_agent(steps: Vec<Step>) -> Agent {
 
 /// An event's kind, with the label for a checkpoint and the role for an appended message.
 fn describe(ev: &dyn Event) -> String {
-    if let Some(c) = ev.as_any().downcast_ref::<Checkpoint>() {
+    if let Some(Some(Ok(c))) = ev.as_any().downcast_ref::<Custom>().map(Custom::parse::<Checkpoint>)
+    {
         return format!("checkpoint:{}", c.label);
     }
     if let Some(m) = ev.as_any().downcast_ref::<MessageAppended>() {
@@ -183,41 +174,37 @@ async fn concurrent_records_reach_the_journal_and_observers_in_one_order() {
     assert_eq!(subscribed, journaled);
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Phase {
+    step: u32,
+}
+
+impl CustomEvent for Phase {
+    const KIND: &'static str = "record_test.phase";
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn record_refuses_events_that_are_not_the_agents_own_custom_durable_events() {
+async fn records_are_durable_and_read_back_by_kind() {
     let journal = MemoryJournal::new();
     let harness = Harness::builder().journal(journal.clone()).build();
     let cx = Cx::for_test(&harness);
-    let agent = cx.agent_id();
 
-    let refused = [
-        cx.record(ModelCallStarted { agent, call: 1, turn: Some(1) }).await,
-        cx.record(Checkpoint { agent: AgentId::new(), label: "foreign".into() }).await,
-        cx.record(MessageAppended {
-            agent,
-            message: Arc::new(Message::user("x")),
-            usage: None,
-            stop: None,
-        })
-        .await,
-        cx.record(AgentSpawned {
-            agent,
-            lineage: Lineage::root(),
-            policy: "p".into(),
-            name: None,
-            resumed: false,
-            tool_use: None,
-        })
-        .await,
-        cx.record(AgentFinished { agent, message: None, error: None, cancel_cause: None }).await,
-    ];
-    for result in refused {
-        assert!(matches!(result, Err(Error::InvalidEvent(_))), "got: {result:?}");
-    }
-    assert!(journal.records().is_empty());
+    cx.record(&Phase { step: 2 }).await.unwrap();
+    cx.record(&checkpoint("note")).await.unwrap();
+    cx.emit(&Phase { step: 3 }).unwrap();
 
-    cx.record(Checkpoint { agent, label: "ok".into() }).await.unwrap();
-    assert_eq!(journaled(&journal, agent), vec!["checkpoint:ok"]);
+    let records = journal.records();
+    assert_eq!(records.len(), 2, "emitted events are not journaled");
+    assert!(records[0].event.durable());
+    assert_eq!(records[0].event.agent(), Some(cx.agent_id()));
+    assert_eq!(records[0].custom::<Phase>().unwrap().unwrap(), Phase { step: 2 });
+    assert!(records[0].custom::<Checkpoint>().is_none(), "another kind");
+    assert_eq!(records[1].custom::<Checkpoint>().unwrap().unwrap(), checkpoint("note"));
+    let line = serde_json::to_value(&records[0]).unwrap();
+    assert_eq!(line["event"]["event"], "custom");
+    assert_eq!(line["event"]["kind"], "record_test.phase");
+    let back: Record = serde_json::from_value(line).unwrap();
+    assert_eq!(back.custom::<Phase>().unwrap().unwrap(), Phase { step: 2 });
     harness.shutdown().await;
 }
 
@@ -241,7 +228,7 @@ async fn record_fails_once_the_agent_has_finished() {
     harness.spawn(agent).prompt("").execute().await.unwrap().join().await.unwrap();
 
     let cx = slot.lock().unwrap().take().unwrap();
-    let result = cx.record(Checkpoint { agent: cx.agent_id(), label: "late".into() }).await;
+    let result = cx.record(&checkpoint("late")).await;
     assert!(matches!(result, Err(Error::Closed)), "got: {result:?}");
     assert_eq!(journaled(&journal, cx.agent_id()).last().unwrap(), "agent_finished");
     harness.shutdown().await;
@@ -319,7 +306,7 @@ impl DynTool for ArmThenRecord {
     }
     async fn call(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         self.0.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        cx.record(Checkpoint { agent: cx.agent_id(), label: "a".into() }).await?;
+        cx.record(&checkpoint("a")).await?;
         Ok(ToolValue::text("ok"))
     }
 }
@@ -358,6 +345,6 @@ async fn recording_after_shutdown_fails_rather_than_journaling_nowhere() {
     let harness = Harness::builder().journal(MemoryJournal::new()).build();
     let cx = Cx::for_test(&harness);
     harness.shutdown().await;
-    let result = cx.record(Checkpoint { agent: cx.agent_id(), label: "late".into() }).await;
+    let result = cx.record(&checkpoint("late")).await;
     assert!(matches!(&result, Err(Error::Journal(m)) if m.contains("shut down")), "{result:?}");
 }

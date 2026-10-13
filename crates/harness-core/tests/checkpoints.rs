@@ -205,16 +205,6 @@ impl Policy for InvalidReplacements {
             bad.insert(1, Arc::new(Message::assistant("invented turn")));
         }
         assert!(session.checkpoint_context(bad).await.is_err());
-        let forged = ContextCheckpoint {
-            agent: session.cx().agent_id(),
-            version: 1,
-            lineage: session.cx().lineage().clone(),
-            messages: replacement(&session),
-            turn: session.cx().turn(),
-            last_stop: final_stop(&session),
-            last_usage: None,
-        };
-        assert!(matches!(session.cx().record(forged).await, Err(Error::InvalidEvent(_))));
         let good = replacement(&session);
         session.checkpoint_context(good).await?;
         Ok(Arc::new(Message::assistant("validated")))

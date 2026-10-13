@@ -58,7 +58,12 @@ fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<dyn Event>>> {
             appended(b, Message { role: Role::Assistant, content: vec![Box::new(tool_use)] }),
             appended(b, Message::tool_results(vec![tool_result])),
         ],
-        vec![Arc::new(Custom { agent: c, kind: "note".into(), data: json!({"ok": "✓"}) })],
+        vec![Arc::new(Custom {
+            agent: c,
+            kind: "test.note".into(),
+            data: json!({"ok": "✓"}),
+            durable: true,
+        })],
         vec![finished(b, Some("boom"))],
         vec![appended(a, Message::assistant("done ✅")), finished(a, None)],
     ]

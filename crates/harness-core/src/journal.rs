@@ -12,6 +12,8 @@ use crate::content::Message;
 use crate::content::Role;
 use crate::content::is_unregistered_tag;
 use crate::event::ContextCheckpoint;
+use crate::event::Custom;
+use crate::event::CustomEvent;
 use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::event::Unknown;
@@ -34,6 +36,14 @@ pub struct Record {
     /// The event.
     #[serde(serialize_with = "serialize_event")]
     pub event: Arc<dyn Event>,
+}
+
+impl Record {
+    /// The custom event this record holds, as `E`; `None` for any other event, custom events of
+    /// another kind included. See [`Custom::parse`].
+    pub fn custom<E: CustomEvent>(&self) -> Option<serde_json::Result<E>> {
+        self.event.as_any().downcast_ref::<Custom>()?.parse()
+    }
 }
 
 fn serialize_event<S: serde::Serializer>(ev: &Arc<dyn Event>, ser: S) -> Result<S::Ok, S::Error> {
