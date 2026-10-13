@@ -35,12 +35,11 @@ Use the same catalog for both. The policy owns where its system prompt belongs. 
 prompt after resume uses current descriptions while retaining conversation and previously loaded
 tool results. This path requires no catalog checkpoint or prompt reconciliation.
 
-An empty catalog adds no index: `instructions(base)` returns `base` unchanged. When you pass
-`Skills::new` no skills, skip `.tool(..)`: the model would see a `read_skill` tool and no skills to
-read, and every read would fail as unknown. Blank and duplicate
-names are errors, and an agent holding two tools named `read_skill` fails to spawn with
-`Error::InvalidTools`. Tool arguments require exactly one string `name`. Unknown names and invalid
-arguments become ordinary tool error results; successful reads return the full prompt unchanged.
+An empty catalog, blank names and duplicate names are errors from `Skills::new`, so every
+`read_skill` tool has a skill to read; an agent without skills takes no catalog. An agent holding
+two tools named `read_skill` fails to spawn with `Error::InvalidTools`. Tool arguments require
+exactly one string `name`. Unknown names and invalid arguments become ordinary tool error results;
+successful reads return the full prompt unchanged.
 
 The description index and fixed tool schema contain no full prompt bodies. Reordering skills or
 changing only a prompt body leaves the initial system prompt and tool schema unchanged. The base

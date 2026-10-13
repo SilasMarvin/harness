@@ -61,9 +61,6 @@ pub struct Skill {
 /// [`Agent::tool`](harness_core::Agent::tool), returns a skill's full prompt when the model calls
 /// `read_skill` with its exact, case-sensitive name. An unknown name or invalid arguments fail the
 /// call. An agent that already has a tool named `read_skill` fails to spawn.
-///
-/// When you pass `new` no skills, skip `.tool(..)`: the model would see a `read_skill` tool and
-/// no skills to read, and every read would fail as unknown.
 #[derive(Clone, Debug)]
 pub struct Skills {
     catalog: Arc<Catalog>,
@@ -78,6 +75,9 @@ struct Catalog {
 /// Why a catalog could not be built.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum BuildError {
+    /// The catalog holds no skills, so its `read_skill` tool could never succeed.
+    #[error("a skill catalog must hold at least one skill")]
+    Empty,
     /// A lookup name is empty or contains only whitespace.
     #[error("skill name must not be empty")]
     EmptyName,
@@ -93,8 +93,9 @@ struct Description<'a> {
 }
 
 impl Skills {
-    /// Build a catalog, rejecting blank or duplicate names. Descriptions are rendered once in
-    /// lexical name order, independent of input order. Prompt bodies are excluded from the index.
+    /// Build a catalog, rejecting an empty one and blank or duplicate names. Descriptions are
+    /// rendered once in lexical name order, independent of input order. Prompt bodies are excluded
+    /// from the index.
     pub fn new(skills: impl IntoIterator<Item = Skill>) -> Result<Self, BuildError> {
         let mut by_name = BTreeMap::new();
         for skill in skills {
@@ -106,23 +107,21 @@ impl Skills {
             }
             by_name.insert(skill.name.clone(), skill);
         }
-        let descriptions = if by_name.is_empty() {
-            String::new()
-        } else {
-            let entries: Vec<_> = by_name
-                .values()
-                .map(|skill| Description { name: &skill.name, description: &skill.description })
-                .collect();
-            format!(
-                "Available skills (name and description). When a skill is relevant, call read_skill with its exact name to load its full instructions before using it.\n{}",
-                serde_json::to_string_pretty(&entries).expect("skill descriptions serialize")
-            )
-        };
+        if by_name.is_empty() {
+            return Err(BuildError::Empty);
+        }
+        let entries: Vec<_> = by_name
+            .values()
+            .map(|skill| Description { name: &skill.name, description: &skill.description })
+            .collect();
+        let descriptions = format!(
+            "Available skills (name and description). When a skill is relevant, call read_skill with its exact name to load its full instructions before using it.\n{}",
+            serde_json::to_string_pretty(&entries).expect("skill descriptions serialize")
+        );
         Ok(Self { catalog: Arc::new(Catalog { by_name, descriptions }) })
     }
 
     /// Compose `base` instructions and this catalog's descriptions, excluding full prompt bodies.
-    /// An empty catalog returns `base` unchanged.
     ///
     /// This does not update an agent: pass the text to
     /// [`Agent::instructions`](harness_core::Agent::instructions), which journals it at spawn, or
@@ -131,12 +130,10 @@ impl Skills {
     /// durable context update while retaining its conversation history.
     pub fn instructions(&self, base: impl Into<String>) -> String {
         let mut instructions = base.into();
-        if !self.catalog.by_name.is_empty() {
-            if !instructions.is_empty() {
-                instructions.push_str("\n\n");
-            }
-            instructions.push_str(&self.catalog.descriptions);
+        if !instructions.is_empty() {
+            instructions.push_str("\n\n");
         }
+        instructions.push_str(&self.catalog.descriptions);
         instructions
     }
 }

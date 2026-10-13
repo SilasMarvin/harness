@@ -198,17 +198,7 @@ async fn reader_returns_exact_bodies_and_rejects_unknown_or_invalid_arguments() 
 }
 
 #[tokio::test]
-async fn empty_catalog_and_empty_base_instructions_are_handled_without_extra_messages() {
-    assert_eq!(Skills::new([]).unwrap().instructions("base\n"), "base\n");
-    let empty = initial_request(&Skills::new([]).unwrap(), "base").await;
-    assert_eq!(empty.messages.len(), 2);
-    assert_eq!(empty.messages[0].text(), "base");
-    assert_eq!(empty.tools.len(), 1);
-    let harness = Harness::builder().build();
-    let reader: Arc<dyn DynTool> = Arc::new(Skills::new([]).unwrap());
-    let error = reader.call(json!({"name": "review"}), Cx::for_test(&harness)).await.unwrap_err();
-    assert_eq!(error.to_string(), "unknown skill: review");
-    harness.shutdown().await;
+async fn empty_base_instructions_are_handled_without_extra_messages() {
     let no_base = initial_request(&catalog(false, REVIEW), "").await;
     assert_eq!(no_base.messages.len(), 2);
     assert!(no_base.messages[0].text().starts_with("Available skills"));
@@ -216,7 +206,8 @@ async fn empty_catalog_and_empty_base_instructions_are_handled_without_extra_mes
 }
 
 #[tokio::test]
-async fn blank_and_duplicate_names_and_a_second_reader_are_errors() {
+async fn an_empty_catalog_blank_and_duplicate_names_and_a_second_reader_are_errors() {
+    assert_eq!(Skills::new([]).unwrap_err(), BuildError::Empty);
     assert_eq!(Skills::new([skill("  ", "d", "p")]).unwrap_err(), BuildError::EmptyName);
     assert_eq!(
         Skills::new([skill("review", "a", "p"), skill("review", "b", "q")]).unwrap_err(),
