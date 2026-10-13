@@ -435,7 +435,7 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
         vec![
             ("c1".into(), "echoed: hi".into(), false),
             ("c2".into(), "noon".into(), false),
-            ("c3".into(), "unknown tool: ghost".into(), true),
+            ("c3".into(), "unknown tool: ghost; the available tools are echo".into(), true),
         ]
     );
 }

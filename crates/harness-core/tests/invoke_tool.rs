@@ -134,7 +134,16 @@ async fn a_nested_call_sees_only_the_tools_it_was_given() {
         .downcast_ref::<ToolResult>()
         .unwrap();
     assert!(result.is_error);
-    assert_eq!(render_text(&result.content), "unknown tool: program");
+    assert_eq!(render_text(&result.content), "unknown tool: program; the available tools are echo");
+}
+
+#[tokio::test]
+async fn a_call_into_an_empty_set_says_no_tools_are_available() {
+    let harness = Harness::builder().build();
+    let tools = Arc::new(ToolSet::new(vec![]).unwrap());
+    let error = Cx::for_test(&harness).invoke_tool(tools, "echo", json!({})).await.unwrap_err();
+    assert_eq!(error.to_string(), "unknown tool: echo; no tools are available");
+    harness.shutdown().await;
 }
 
 /// Runs until cancelled.
