@@ -38,7 +38,9 @@ fn closed_tools(messages: &[Arc<Message>]) -> Result<()> {
         }
     }
     if !pending.is_empty() {
-        return Err(Error::UnansweredToolUses(pending.into_iter().collect()));
+        let mut pending: Vec<_> = pending.into_iter().collect();
+        pending.sort();
+        return Err(invalid(&format!("it ends with tool calls {pending:?} that have no results")));
     }
     Ok(())
 }
@@ -89,7 +91,11 @@ mod tests {
         let current = vec![Arc::new(Message::user("task")), call("a"), result("a")];
         validate(&current, &[Arc::new(Message::user("rewritten"))], None).unwrap();
         assert!(validate(&current, &[], None).is_err(), "emptied");
-        assert!(validate(&current, &[call("a")], None).is_err(), "unanswered call");
+        let unanswered = validate(&current, &[call("a")], None).unwrap_err();
+        assert!(
+            matches!(&unanswered, Error::Policy(m) if m.starts_with("invalid context checkpoint")),
+            "an unanswered call is the replacement's fault: {unanswered:?}"
+        );
         assert!(validate(&current, &[result("a")], None).is_err(), "orphaned result");
         let stop = StopReason::EndTurn;
         assert!(validate(&current, &[Arc::new(Message::user("q"))], Some(&stop)).is_err());
