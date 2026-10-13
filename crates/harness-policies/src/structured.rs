@@ -11,9 +11,10 @@ use harness_core::Result;
 use harness_core::Session;
 use serde::de::DeserializeOwned;
 
-use crate::answered;
-use crate::require_history;
+use crate::Seed;
+use crate::needs_prompt;
 use crate::run_until_end_turn;
+use crate::seed;
 
 type Check<T> = dyn Fn(&T) -> std::result::Result<(), String> + Send + Sync;
 
@@ -78,9 +79,13 @@ impl<T: DeserializeOwned> Default for StructuredOutput<T> {
 #[async_trait]
 impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        require_history(&session, "StructuredOutput")?;
+        let mut reply = match seed(&session) {
+            Seed::Nothing => return Err(needs_prompt(&session, "StructuredOutput")),
+            Seed::Answered(answer) => Some(answer),
+            Seed::StoppedShort(stop) => return Err(Error::UnexpectedStop(stop)),
+            Seed::Unanswered { .. } => None,
+        };
         let mut attempts = 0;
-        let mut reply = answered(&session)?;
         loop {
             let reply = match reply.take() {
                 Some(reply) => reply,

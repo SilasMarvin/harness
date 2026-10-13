@@ -5,6 +5,9 @@ use harness_core::Agent;
 use harness_core::AgentFinished;
 use harness_core::Content;
 use harness_core::Harness;
+use harness_core::ProviderError;
+use harness_core::ProviderErrorKind;
+use harness_core::Role;
 use harness_core::Signal;
 use harness_core::Text;
 use harness_policies::Service;
@@ -290,5 +293,66 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
     resumed.close();
     assert_eq!(resumed.join().await.unwrap().text(), "two answered");
     assert_eq!(provider.calls(), 1);
+    harness.shutdown().await;
+}
+
+fn rate_limited() -> Step {
+    Step::provider_error(ProviderError::new(ProviderErrorKind::RateLimited, "slow down"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_with_only_instructions_waits_for_a_delivery() {
+    let provider = ScriptedProvider::new([Step::text("hello")]);
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider.clone(), Arc::new(Service::new())).instructions("be brief");
+    let service = harness.spawn(agent).execute().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
+
+    let main = harness.endpoint();
+    let reply = main.request(&service.address(), text("hi"), Duration::from_secs(3)).await;
+    assert_eq!(reply.unwrap().text(), "hello");
+    let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::System, Role::User]);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
+    let harness = Harness::builder().journal(harness_testing::MemoryJournal::new()).build();
+    let provider = ScriptedProvider::new([rate_limited()]);
+    let agent = Agent::new(provider, Arc::new(Service::new()));
+    let mut first = harness.spawn(agent).execute().await.unwrap();
+    harness.send(&first.address(), text("one")).await.unwrap();
+    first.close();
+    first.join().await.unwrap();
+
+    let provider = ScriptedProvider::new([rate_limited(), Step::text("two answered")]);
+    let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+    let mut resumed = harness.spawn(agent).resume_from(first.id()).execute().await.unwrap();
+    let main = harness.endpoint();
+    let reply = main.request(&resumed.address(), text("two"), Duration::from_secs(3)).await;
+    assert_eq!(reply.unwrap().text(), "two answered");
+    resumed.close();
+    assert_eq!(resumed.join().await.unwrap().text(), "two answered");
+    let texts: Vec<String> = provider.requests()[0].messages.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, ["one"], "the restored input was served first");
+    assert_eq!(provider.calls(), 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_service_fails_when_the_input_it_was_resumed_with_fails() {
+    let harness = Harness::builder().journal(harness_testing::MemoryJournal::new()).build();
+    let provider = ScriptedProvider::new([Step::text("first answered")]);
+    let agent = Agent::new(provider, Arc::new(Service::new()));
+    let mut first = harness.spawn(agent).prompt("first").execute().await.unwrap();
+    first.close();
+    first.join().await.unwrap();
+
+    let agent = Agent::new(ScriptedProvider::new([rate_limited()]), Arc::new(Service::new()));
+    let resumed = harness.spawn(agent).resume_from(first.id()).prompt("again").execute().await;
+    let result = resumed.unwrap().join().await;
+    assert!(matches!(result, Err(harness_core::Error::Provider(_))), "{result:?}");
     harness.shutdown().await;
 }

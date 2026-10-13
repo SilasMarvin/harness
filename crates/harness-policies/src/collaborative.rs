@@ -11,15 +11,18 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::Signal;
-use harness_core::ToolResult;
 
 use crate::Action;
-use crate::answered;
+use crate::Seed;
 use crate::next_action;
+use crate::seed;
 
 /// Mailbox-driven policy for multi-agent conversations. Each iteration drains pending signals
 /// without blocking (deliveries become user messages), calls the model with a forced tool call,
-/// and dispatches the resulting tool calls. With an empty history it first waits for a delivery.
+/// and dispatches the resulting tool calls. With no input, an empty history or only instructions
+/// ([`Seed::Nothing`]), it first waits for a delivery. A history that already ends with a finished
+/// answer is returned without calling the model, and one ending in a reply that stopped short
+/// fails as that turn did.
 ///
 /// The policy ends when the model ends its turn, when an `Interrupt` is drained, or, if
 /// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded.
@@ -45,11 +48,14 @@ impl Collaborative {
 #[async_trait]
 impl Policy for Collaborative {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        if let Some(answer) = answered(&session)? {
-            return Ok(answer);
-        }
+        let mut waiting = match seed(&session) {
+            Seed::Nothing => true,
+            Seed::Answered(answer) => return Ok(answer),
+            Seed::StoppedShort(stop) => return Err(Error::UnexpectedStop(stop)),
+            Seed::Unanswered { .. } => false,
+        };
         loop {
-            if session.history().is_empty() {
+            if waiting {
                 match session.cx().wait_for_signal().await {
                     Ok(()) => {}
                     Err(Error::Closed) => break,
@@ -62,11 +68,12 @@ impl Policy for Collaborative {
                 match signal {
                     Signal::Deliver(d) => {
                         session.push(Message::new(Role::User, d.into_content())).await?;
+                        waiting = false;
                     }
                     Signal::Interrupt => return Ok(last_assistant(&session)),
                 }
             }
-            if session.history().is_empty() {
+            if waiting {
                 continue;
             }
 
@@ -84,8 +91,8 @@ impl Policy for Collaborative {
     }
 }
 
-/// Whether the current turn called tool `name` and its dispatched results answer one of
-/// those calls without an error.
+/// Whether the current turn called tool `name` and a result answers one of those calls without
+/// an error.
 fn succeeded(session: &Session, outcome: &Outcome, name: &str) -> bool {
     let ids: Vec<&str> = outcome
         .tool_uses()
@@ -93,14 +100,7 @@ fn succeeded(session: &Session, outcome: &Outcome, name: &str) -> bool {
         .filter(|tu| tu.name == name)
         .map(|tu| tu.id.as_str())
         .collect();
-    session
-        .history()
-        .iter()
-        .rev()
-        .take_while(|message| message.role == Role::Tool)
-        .flat_map(|message| &message.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        .any(|r| !r.is_error && ids.contains(&r.id.as_str()))
+    session.results(outcome).into_iter().any(|r| !r.is_error && ids.contains(&r.id.as_str()))
 }
 
 fn last_assistant(session: &Session) -> Arc<Message> {
