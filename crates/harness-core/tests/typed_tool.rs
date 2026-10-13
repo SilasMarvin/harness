@@ -399,6 +399,11 @@ fn a_tool_set_rejects_shared_names_and_inputs_that_are_not_objects() {
     assert!(error.to_string().contains("tool `unit` takes input of type \"null\""), "{error}");
     let error = ToolSet::new(vec![Arc::new(Remote(json!({"type": "string"})))]).err().unwrap();
     assert!(error.to_string().contains("must be a JSON object"), "{error}");
+    for boolean in [true, false] {
+        let error = ToolSet::new(vec![Arc::new(Remote(json!(boolean)))]).err().unwrap();
+        assert!(matches!(&error, Error::InvalidTools(_)), "{error}");
+        assert!(error.to_string().contains("input schema must be a JSON object"), "{error}");
+    }
 
     let untyped = json!({"anyOf": [{"type": "object"}, {"type": "object"}]});
     let tools = ToolSet::new(vec![Arc::new(Remote(untyped.clone()))]).unwrap();

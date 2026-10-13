@@ -13,6 +13,7 @@ use crate::content::Content;
 use crate::content::Image;
 use crate::content::Json;
 use crate::content::Text;
+use crate::content::render_text;
 use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
@@ -211,30 +212,9 @@ impl Clone for Part {
 }
 
 impl std::fmt::Display for ToolValue {
-    /// The value as [`render_text`](crate::render_text) shows the content the model sees: a
-    /// string as itself, other JSON compactly, a block as its text form or not at all, and a list
-    /// one part per line.
+    /// The content the model sees, as [`render_text`] shows it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let lines: Vec<String> = match self {
-            ToolValue::Json(value) => vec![render_json(value)],
-            ToolValue::Block(block) => block.render_text().into_iter().collect(),
-            ToolValue::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| match part {
-                    Part::Json(value) => Some(render_json(value)),
-                    Part::Block(block) => block.render_text(),
-                })
-                .collect(),
-        };
-        f.write_str(&lines.join("\n"))
-    }
-}
-
-/// `value` as the block [`json_block`] makes of it renders, without making it.
-fn render_json(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        value => value.to_string(),
+        f.write_str(&render_text(&self.clone().into_content()))
     }
 }
 
@@ -446,30 +426,31 @@ impl ToolSet {
     /// A set holding `tools`. Model APIs take only an object as a tool's input, so a spec's
     /// schema is given `"type": "object"` when its root has no `type` of its own, as an
     /// internally tagged enum's or a remote tool's `anyOf`. Fails with [`Error::InvalidTools`] if
-    /// two tools share a name or a tool's input schema has any other `type`; an agent given such
-    /// tools fails to spawn with it.
+    /// two tools share a name, or a tool's input schema has any other `type` or is not a JSON
+    /// object at all, as a boolean schema such as `true` is not; an agent given such tools fails
+    /// to spawn with it.
     pub fn new(tools: Vec<Arc<dyn DynTool>>) -> Result<Self> {
         let mut specs: Vec<ToolSpec> = Vec::with_capacity(tools.len());
         for tool in &tools {
-            let mut spec = ToolSpec {
-                name: tool.name().to_string(),
-                description: tool.description().to_string(),
-                schema: tool.schema(),
-            };
-            if let Some(fields) = spec.schema.as_object_mut() {
-                fields.entry("type").or_insert_with(|| "object".into());
+            let name = tool.name().to_string();
+            if specs.iter().any(|seen| seen.name == name) {
+                return Err(Error::InvalidTools(format!("two tools are named `{name}`")));
             }
-            if specs.iter().any(|seen| seen.name == spec.name) {
-                return Err(Error::InvalidTools(format!("two tools are named `{}`", spec.name)));
-            }
-            if let Some(kind) = spec.schema.get("type").filter(|kind| *kind != "object") {
+            let mut schema = tool.schema();
+            let Some(fields) = schema.as_object_mut() else {
                 return Err(Error::InvalidTools(format!(
-                    "tool `{}` takes input of type {kind}, but a tool's input must be a JSON \
-                     object (`Empty` for a tool without arguments)",
-                    spec.name
+                    "tool `{name}` has the input schema {schema}, but a tool's input schema must \
+                     be a JSON object"
+                )));
+            };
+            let kind = fields.entry("type").or_insert_with(|| "object".into());
+            if kind != "object" {
+                return Err(Error::InvalidTools(format!(
+                    "tool `{name}` takes input of type {kind}, but a tool's input must be a JSON \
+                     object (`Empty` for a tool without arguments)"
                 )));
             }
-            specs.push(spec);
+            specs.push(ToolSpec { name, description: tool.description().to_string(), schema });
         }
         Ok(Self { inner: tools, specs })
     }
