@@ -23,7 +23,7 @@ A checkpoint is written before it is adopted. If the write fails, or its future 
 
 ## Context middleware
 
-Policies don't call `checkpoint_context` themselves. `Session::build_request`, the only way to build a request for the history, first runs the agent's `ContextUpdate` middleware chain over the history, checkpoints the result if it differs, and then builds the request from the new history. So every policy that builds requests gets compaction, and none can skip it by accident. Layers are installed with `HarnessBuilder::layer_context` or `Agent::layer_context`; runtime layers run outside agent layers, as for every other chain.
+Compaction belongs in context middleware, not in each policy. `Session::build_request`, the only way to build a request for the history, first runs the agent's `ContextUpdate` middleware chain over the history, checkpoints the result if it differs, and then builds the request from the new history. So every policy that builds requests gets compaction, and none can skip it by accident. Layers are installed with `HarnessBuilder::layer_context` or `Agent::layer_context`; runtime layers run outside agent layers, as for every other chain.
 
 `build_request` is async and may write a checkpoint, so call it outside any timeout or race; dropping it mid-write poisons the session:
 
@@ -33,6 +33,20 @@ let outcome = session.step(request).await?;
 ```
 
 `sample` and `step` take whatever request they're given and never run context middleware. A policy that hand-builds a request, such as a summarizer's own prompt, bypasses compaction deliberately.
+
+## Rewinding from a policy
+
+A policy may call `checkpoint_context` itself, for example to rewind: to drop a failed attempt and continue from an earlier point. The same checks apply, and one of them shapes a rewind. When the history ends in a model reply, the replacement must also end in an assistant message, so a rewind cannot simply cut a final reply off. Append the message that should follow the rewind first, then checkpoint the kept prefix followed by that message:
+
+```rust,ignore
+let note = Arc::new(Message::user("That approach failed. Try another."));
+session.push(note.clone()).await?;
+let mut kept = session.history()[..keep].to_vec();
+kept.push(note);
+session.checkpoint_context(kept).await?;
+```
+
+Each rewind journals the whole kept prefix again, and the message appended before it stays in the journal's transcript. An index into the history taken before a `build_request` may be stale, since `build_request` may checkpoint; find the point to rewind to by its message (`Arc::ptr_eq`) instead.
 
 ## Summarize
 
@@ -52,6 +66,6 @@ The summary is written by a short-lived child agent that samples once, with no t
 
 The summarizer's output budget defaults to 2,048 tokens; an explicit `ModelParams::max_tokens` is used as given, and zero is an error. Its reply may include reasoning blocks, which are left out of the summary; any other non-text block, an empty or oversized summary, or an incomplete stop is an error.
 
-Because the summarizer is an agent, its spawn and finish records appear in the journal under its own id. A consumer that projects one agent's conversation should filter by agent id.
+Because the summarizer is an agent, its spawn and finish records appear in the journal under its own id. A consumer that projects one agent's conversation should filter by agent id. If the process stops while it summarizes, only its spawn is journaled: the summarizer stays open in the journal, nothing resumes it, and the parent, whose history is unchanged, summarizes again after its own resume.
 
 Applications with other needs write their own context middleware; core accepts any structurally valid replacement.
