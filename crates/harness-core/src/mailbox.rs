@@ -8,13 +8,13 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
-use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -26,7 +26,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
-use crate::event::Event;
+use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::router::Router;
 
@@ -464,15 +464,12 @@ struct Reservation {
     router: Arc<Router>,
     taken: AtomicBool,
     /// Where deliveries discarded with an untaken reservation are reported, if anywhere. Weak, so
-    /// a mailbox kept after its runtime is dropped does not keep the event bus running.
-    events: Option<WeakUnboundedSender<Arc<dyn Event>>>,
+    /// a mailbox kept after its runtime is dropped does not keep subscriptions open.
+    events: Option<Weak<EventBus>>,
 }
 
 impl Mailbox {
-    pub(crate) fn reserve(
-        router: Arc<Router>,
-        events: Option<WeakUnboundedSender<Arc<dyn Event>>>,
-    ) -> Self {
+    pub(crate) fn reserve(router: Arc<Router>, events: Option<Weak<EventBus>>) -> Self {
         Self::adopt(router, AgentId::new(), events).expect("a fresh agent id is never registered")
     }
 
@@ -480,7 +477,7 @@ impl Mailbox {
     pub(crate) fn adopt(
         router: Arc<Router>,
         id: AgentId,
-        events: Option<WeakUnboundedSender<Arc<dyn Event>>>,
+        events: Option<Weak<EventBus>>,
     ) -> Result<Self> {
         let inbox = Inbox::new();
         router.register(id, Route { shared: inbox.shared.clone() })?;
@@ -525,9 +522,9 @@ impl Drop for Reservation {
             self.router.unregister(self.id);
             let dropped = self.inbox.shared.discard_queued(self.id);
             self.inbox.shared.finish();
-            if let Some(events) = self.events.as_ref().and_then(WeakUnboundedSender::upgrade) {
+            if let Some(events) = self.events.as_ref().and_then(Weak::upgrade) {
                 for event in dropped {
-                    let _ = events.send(Arc::new(event));
+                    events.emit(Arc::new(event));
                 }
             }
         }

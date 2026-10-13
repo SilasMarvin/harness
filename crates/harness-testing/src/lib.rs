@@ -4,7 +4,7 @@
 //! - [`EchoTool`]: a tool with a required-field schema that echoes its input.
 //! - [`MemoryJournal`]: an in-memory journal that can be told to fail.
 //! - [`check_tool_pairing`]: checks that a history is valid provider input with respect to tools.
-//! - [`drain_bus`]: collects broadcast events until a number of agents have finished.
+//! - [`drain_bus`]: collects a subscription's events until a number of agents have finished.
 //! - [`serve_once`]: a one-request HTTP server that captures the request, for exercising providers.
 
 use std::collections::HashSet;
@@ -23,6 +23,7 @@ use harness_core::Cx;
 use harness_core::Delta;
 use harness_core::Error;
 use harness_core::Event;
+use harness_core::Events;
 use harness_core::Journal;
 use harness_core::Message;
 use harness_core::Provider;
@@ -41,7 +42,6 @@ use harness_core::Usage;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::broadcast;
 
 /// One scripted model response.
 ///
@@ -382,10 +382,10 @@ pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
     if pending.is_empty() { Ok(()) } else { Err(format!("tool uses {pending:?} are unanswered")) }
 }
 
-/// Collect events from `rx` until `finished` `AgentFinished` events have been seen. Lagged
-/// receivers skip the missed events and keep draining. Panics after `timeout`.
+/// Collect events from `events` until `finished` `AgentFinished` events have been seen or the
+/// subscription ends. Lag markers are collected like any other event. Panics after `timeout`.
 pub async fn drain_bus(
-    mut rx: broadcast::Receiver<Arc<dyn Event>>,
+    mut events: Events,
     finished: usize,
     timeout: Duration,
 ) -> Vec<Arc<dyn Event>> {
@@ -393,16 +393,11 @@ pub async fn drain_bus(
         let mut out = Vec::new();
         let mut seen = 0;
         while seen < finished {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if ev.as_any().downcast_ref::<AgentFinished>().is_some() {
-                        seen += 1;
-                    }
-                    out.push(ev);
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+            let Some(ev) = events.recv().await else { break };
+            if ev.as_any().downcast_ref::<AgentFinished>().is_some() {
+                seen += 1;
             }
+            out.push(ev);
         }
         out
     };

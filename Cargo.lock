@@ -16,7 +16,6 @@ name = "agent-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "harness-anthropic",
  "harness-core",
  "harness-policies",
@@ -234,7 +233,6 @@ name = "collaborative-review"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "harness-anthropic",
  "harness-core",
  "harness-policies",

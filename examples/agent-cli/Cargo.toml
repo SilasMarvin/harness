@@ -17,5 +17,4 @@ harness-policies   = { workspace = true }
 harness-anthropic  = { workspace = true }
 harness-tools      = { workspace = true }
 tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
-async-trait        = { workspace = true }
 anyhow             = { workspace = true }

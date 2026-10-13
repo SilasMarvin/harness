@@ -95,7 +95,7 @@ impl Spawner for Harness {
                     }
                     // Claim the id before reading its journal, so no other writer can append to
                     // it between the read and the claim.
-                    let events = Some(self.shared.events.downgrade());
+                    let events = Some(Arc::downgrade(&self.shared.events));
                     let mailbox = Mailbox::adopt(self.shared.router.clone(), id, events)?;
                     let records = load_records(&self.shared, id).await?;
                     if records.is_empty() {

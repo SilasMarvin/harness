@@ -673,7 +673,7 @@ impl Session {
         self.inbox.try_recv()
     }
 
-    /// Drop `delivery` without handling it, and say so. Observers see a [`DeliveryDropped`],
+    /// Drop `delivery` without handling it, and say so. Subscribers see a [`DeliveryDropped`],
     /// reason [`Withdrawn`](DropReason::Withdrawn) for a request whose sender has stopped waiting
     /// and [`Discarded`](DropReason::Discarded) otherwise. A request whose sender still waits is
     /// answered with an error reply, so its `request` fails at once with [`Error::ErrorReply`]

@@ -22,7 +22,7 @@ use crate::provider::Usage;
 /// Something that happened in the runtime. A [durable](Event::durable) event is journaled before
 /// the agent proceeds: the runtime records [`AgentSpawned`], [`MessageAppended`], and
 /// [`AgentFinished`], and an agent records its own custom durable events. Every other event is
-/// telemetry, delivered to observers and subscribers best-effort and never journaled.
+/// telemetry, delivered to subscribers best-effort and never journaled.
 ///
 /// Only core defines event types; an extension defines a [`CustomEvent`], which travels as a
 /// [`Custom`] event.
@@ -481,9 +481,9 @@ pub enum DropReason {
     Discarded,
 }
 
-/// Telemetry sent only to an [`Observer`](crate::Observer) whose queue overflowed: `dropped`
-/// events were discarded from its queue since it last received one of these. The queue drops
-/// telemetry before any durable event, oldest first, so the dropped events need not be
+/// Telemetry sent only to an [`Events`](crate::Events) subscription whose queue overflowed:
+/// `dropped` events were discarded from its queue since it last received one of these. The queue
+/// drops telemetry before any durable event, oldest first, so the dropped events need not be
 /// contiguous: events it receives next may have been emitted before some of them. It concerns the
 /// runtime rather than one agent, so [`agent`](Event::agent) is `None`.
 #[derive(Debug, Serialize, Deserialize)]

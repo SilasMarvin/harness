@@ -5,8 +5,8 @@
 //! calls the model, dispatches tool calls, and reads its inbox. Middleware wraps the spawn, model
 //! call, and tool call operations. The [`Journal`] durably records each agent's spawn, messages,
 //! and finish so it can be resumed; agents exchange [`Signal`]s by id through their inboxes; every
-//! [`Observer`] receives every [`Event`] without ever blocking an agent. Core holds no opinions:
-//! reference implementations live in other crates.
+//! subscription ([`Harness::subscribe`]) receives every [`Event`] without ever blocking an agent.
+//! Core holds no opinions: reference implementations live in other crates.
 //!
 //! See `docs/spec.md` in the repository for the layering, extension points, and guarantees.
 
@@ -82,7 +82,7 @@ pub use event::ToolCallCompleted;
 pub use event::ToolCallRequested;
 pub use event::Unknown;
 pub use event::event_type;
-pub use event_bus::Observer;
+pub use event_bus::Events;
 pub use id::AgentId;
 pub use journal::ConsumerCursors;
 pub use journal::Journal;

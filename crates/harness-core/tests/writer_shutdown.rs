@@ -1,19 +1,19 @@
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Error;
 use harness_core::Event;
+use harness_core::Events;
 use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Message;
-use harness_core::Observer;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
@@ -83,26 +83,22 @@ impl Journal for GatedJournal {
     }
 }
 
-#[derive(Default)]
-struct Observed(Mutex<Vec<Value>>);
-
-#[async_trait]
-impl Observer for Observed {
-    async fn observe(&self, event: &dyn Event) {
-        if event.durable() {
-            self.0.lock().unwrap().push(serde_json::to_value(event).unwrap());
-        }
-    }
-}
-
-fn assert_observed_matches_journal(journal: &GatedJournal, observed: &Observed) {
+/// Asserts that the durable events `events` yields until it ends are exactly the journal's.
+async fn assert_observed_matches_journal(journal: &GatedJournal, events: Events) {
+    let observed = events
+        .collect::<Vec<_>>()
+        .await
+        .iter()
+        .filter(|event| event.durable())
+        .map(|event| serde_json::to_value(&**event).unwrap())
+        .collect::<Vec<Value>>();
     let committed = journal
         .inner
         .records()
         .iter()
         .map(|record| serde_json::to_value(&*record.event).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(*observed.0.lock().unwrap(), committed);
+    assert_eq!(observed, committed);
 }
 
 struct ImmediatelyDone;
@@ -117,9 +113,8 @@ impl Policy for ImmediatelyDone {
 async fn canceled_spawn_with_gated_append(fail: bool) {
     let journal = GatedJournal::new(true, fail);
     let _release = ReleaseOnDrop(journal.clone());
-    let observed = Arc::new(Observed::default());
-    let harness =
-        Arc::new(Harness::builder().journal(journal.clone()).observer(observed.clone()).build());
+    let harness = Arc::new(Harness::builder().journal(journal.clone()).build());
+    let events = harness.subscribe();
     let spawner = harness.clone();
     let spawn = tokio::spawn(async move {
         spawner
@@ -138,7 +133,7 @@ async fn canceled_spawn_with_gated_append(fail: bool) {
     journal.release.notify_one();
     assert!(before_release.is_err(), "shutdown returned while an admitted append was held");
     tokio::time::timeout(Duration::from_secs(2), shutdown).await.unwrap();
-    assert_observed_matches_journal(&journal, &observed);
+    assert_observed_matches_journal(&journal, events).await;
     assert_eq!(journal.inner.records().is_empty(), fail);
 }
 
@@ -152,38 +147,29 @@ async fn shutdown_waits_for_a_failed_canceled_spawn_append_without_emitting_even
     canceled_spawn_with_gated_append(true).await;
 }
 
-#[derive(Default)]
-struct GatedFinishObserver {
-    entered: Notify,
-    release: Notify,
-    finished: AtomicBool,
-}
+/// Finishes only once released, even after it is cancelled.
+struct FinishWhenReleased(Arc<Notify>);
 
 #[async_trait]
-impl Observer for GatedFinishObserver {
-    async fn observe(&self, event: &dyn Event) {
-        if event.as_any().is::<harness_core::AgentFinished>() {
-            self.entered.notify_one();
-            self.release.notified().await;
-            self.finished.store(true, Ordering::SeqCst);
-        }
+impl Policy for FinishWhenReleased {
+    async fn run(&self, _session: Session) -> Result<Arc<Message>> {
+        self.0.notified().await;
+        Ok(Arc::new(Message::assistant("done")))
     }
 }
 
 #[tokio::test]
-async fn cancelled_or_concurrent_shutdown_waiters_wait_for_observers() {
+async fn cancelled_or_concurrent_shutdown_waiters_wait_for_agents() {
     for cancel_first in [true, false] {
-        let observer = Arc::new(GatedFinishObserver::default());
-        let harness = Harness::builder().observer(observer.clone()).build();
+        let release = Arc::new(Notify::new());
+        let harness = Harness::builder().build();
+        let events = harness.subscribe();
+        let policy = FinishWhenReleased(release.clone());
         harness
-            .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(ImmediatelyDone)))
+            .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(policy)))
             .execute()
             .await
-            .unwrap()
-            .join()
-            .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), observer.entered.notified()).await.unwrap();
         let mut first = Box::pin(harness.shutdown());
         assert!(futures::poll!(&mut first).is_pending());
         let first = if cancel_first {
@@ -194,9 +180,8 @@ async fn cancelled_or_concurrent_shutdown_waiters_wait_for_observers() {
         };
         let mut second = Box::pin(harness.shutdown());
         let waiting = futures::poll!(&mut second).is_pending();
-        assert!(!observer.finished.load(Ordering::SeqCst));
-        observer.release.notify_one();
-        assert!(waiting, "every shutdown caller must wait for the observer to finish");
+        release.notify_one();
+        assert!(waiting, "every shutdown caller must wait for the agent to finish");
         tokio::time::timeout(Duration::from_secs(2), async {
             if let Some(first) = first {
                 tokio::join!(first, second);
@@ -206,7 +191,11 @@ async fn cancelled_or_concurrent_shutdown_waiters_wait_for_observers() {
         })
         .await
         .unwrap();
-        assert!(observer.finished.load(Ordering::SeqCst));
+        let last = events.collect::<Vec<_>>().await.pop().unwrap();
+        assert!(
+            last.as_any().is::<harness_core::AgentFinished>(),
+            "queued before shutdown returns"
+        );
     }
 }
 
@@ -232,8 +221,8 @@ impl Policy for PushUntilCancel {
 async fn canceled_session_write_and_nested_finish_settle_on_the_closed_tracker() {
     let journal = GatedJournal::new(false, false);
     let _release = ReleaseOnDrop(journal.clone());
-    let observed = Arc::new(Observed::default());
-    let harness = Harness::builder().journal(journal.clone()).observer(observed.clone()).build();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let events = harness.subscribe();
     let agent = Agent::new(ScriptedProvider::new([]), Arc::new(PushUntilCancel(journal.clone())));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     entered(&journal).await;
@@ -243,7 +232,7 @@ async fn canceled_session_write_and_nested_finish_settle_on_the_closed_tracker()
     assert!(before_release.is_err());
     tokio::time::timeout(Duration::from_secs(2), shutdown).await.unwrap();
     assert!(matches!(handle.join().await, Err(Error::ShutDown)));
-    assert_observed_matches_journal(&journal, &observed);
+    assert_observed_matches_journal(&journal, events).await;
     let records = journal.inner.records();
     assert_eq!(records.len(), 3);
     assert!(records[2].event.as_any().is::<harness_core::AgentFinished>());
@@ -253,8 +242,8 @@ async fn canceled_session_write_and_nested_finish_settle_on_the_closed_tracker()
 async fn failed_session_append_reports_journal_error_and_is_not_observed() {
     let journal = GatedJournal::new(false, true);
     let _release = ReleaseOnDrop(journal.clone());
-    let observed = Arc::new(Observed::default());
-    let harness = Harness::builder().journal(journal.clone()).observer(observed.clone()).build();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let events = harness.subscribe();
     let agent = Agent::new(ScriptedProvider::new([]), Arc::new(PushUntilCancel(journal.clone())));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     entered(&journal).await;
@@ -262,7 +251,7 @@ async fn failed_session_append_reports_journal_error_and_is_not_observed() {
     let result = tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Journal(_))));
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await.unwrap();
-    assert_observed_matches_journal(&journal, &observed);
+    assert_observed_matches_journal(&journal, events).await;
     assert_eq!(journal.inner.records().len(), 2);
 }
 
@@ -304,10 +293,9 @@ async fn abandoned_custom_write_failure_reaches_later_appends_and_agent_finish()
             let journal = GatedJournal::new(false, true);
             journal.panic.store(panic, Ordering::SeqCst);
             let _release = ReleaseOnDrop(journal.clone());
-            let observed = Arc::new(Observed::default());
             let abandoned = Arc::new(Notify::new());
-            let harness =
-                Harness::builder().journal(journal.clone()).observer(observed.clone()).build();
+            let harness = Harness::builder().journal(journal.clone()).build();
+            let events = harness.subscribe();
             let policy =
                 DropRecord { journal: journal.clone(), abandoned: abandoned.clone(), append_after };
             let mut handle = harness
@@ -324,7 +312,7 @@ async fn abandoned_custom_write_failure_reaches_later_appends_and_agent_finish()
                 matches!(&result, Err(Error::Journal(message)) if message.contains("gated append")),
                 "{result:?}"
             );
-            assert_observed_matches_journal(&journal, &observed);
+            assert_observed_matches_journal(&journal, events).await;
             let records = journal.inner.records();
             assert_eq!(records.len(), 2, "failed record must block later history writes");
             let finished =

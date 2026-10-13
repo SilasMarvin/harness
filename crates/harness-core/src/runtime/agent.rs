@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::FutureExt;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -19,6 +18,7 @@ use crate::error::Result;
 use crate::event::AgentSpawned;
 use crate::event::Event;
 use crate::event::MessageAppended;
+use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::mailbox::Address;
 use crate::mailbox::InboxShared;
@@ -199,14 +199,14 @@ struct Running {
     inbox: Arc<InboxShared>,
     router: Arc<Router>,
     /// Reports deliveries still queued, as when the spawn failed after taking its mailbox.
-    events: UnboundedSender<Arc<dyn Event>>,
+    events: Arc<EventBus>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.router.unregister(self.id);
         for dropped in self.inbox.discard_queued(self.id) {
-            let _ = self.events.send(Arc::new(dropped));
+            self.events.emit(Arc::new(dropped));
         }
         self.inbox.finish();
     }

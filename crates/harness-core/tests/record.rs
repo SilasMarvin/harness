@@ -1,4 +1,4 @@
-//! Custom events recorded with `Cx::record`: journaled in the agent's order, seen by observers
+//! Custom events recorded with `Cx::record`: journaled in the agent's order, seen by subscribers
 //! in that same order, read back by kind, and ignored when resuming.
 
 mod common;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::ToolLoop;
 use common::event_kind;
+use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Custom;
@@ -22,7 +23,6 @@ use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Message;
 use harness_core::MessageAppended;
-use harness_core::Observer;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
@@ -95,24 +95,13 @@ fn describe(ev: &dyn Event) -> String {
     event_kind(ev).to_string()
 }
 
-/// Every durable event observed, described.
-#[derive(Default)]
-struct Durable(Mutex<Vec<(Option<AgentId>, String)>>);
-
-#[async_trait]
-impl Observer for Durable {
-    async fn observe(&self, ev: &dyn Event) {
-        if ev.durable() {
-            self.0.lock().unwrap().push((ev.agent(), describe(ev)));
-        }
-    }
-}
-
-impl Durable {
-    fn of(&self, agent: AgentId) -> Vec<String> {
-        let events = self.0.lock().unwrap();
-        events.iter().filter(|(a, _)| *a == Some(agent)).map(|(_, d)| d.clone()).collect()
-    }
+/// `agent`'s durable events among `events`, described.
+fn durable_of(events: &[Arc<dyn Event>], agent: AgentId) -> Vec<String> {
+    events
+        .iter()
+        .filter(|e| e.durable() && e.agent() == Some(agent))
+        .map(|e| describe(&**e))
+        .collect()
 }
 
 fn journaled(journal: &MemoryJournal, agent: AgentId) -> Vec<String> {
@@ -148,10 +137,9 @@ async fn recorded_events_are_journaled_in_the_agents_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_records_reach_the_journal_and_observers_in_one_order() {
+async fn concurrent_records_reach_the_journal_and_subscribers_in_one_order() {
     let journal = MemoryJournal::new();
-    let observer = Arc::new(Durable::default());
-    let harness = Harness::builder().journal(journal.clone()).observer(observer.clone()).build();
+    let harness = Harness::builder().journal(journal.clone()).build();
     let calls = (0..8).map(|i| {
         (format!("c{i}"), "checkpoint".to_string(), json!({"tag": format!("t{i}"), "count": 20}))
     });
@@ -165,13 +153,7 @@ async fn concurrent_records_reach_the_journal_and_observers_in_one_order() {
 
     let journaled = journaled(&journal, id);
     assert_eq!(journaled.iter().filter(|d| d.starts_with("checkpoint:")).count(), 160);
-    assert_eq!(observer.of(id), journaled);
-    let subscribed: Vec<String> = subscribed
-        .iter()
-        .filter(|e| e.durable() && e.agent() == Some(id))
-        .map(|e| describe(&**e))
-        .collect();
-    assert_eq!(subscribed, journaled);
+    assert_eq!(durable_of(&subscribed, id), journaled);
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -312,15 +294,15 @@ impl DynTool for ArmThenRecord {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_observers() {
+async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_subscribers() {
     let journal = Arc::new(StoresThenStalls {
         inner: MemoryJournal::new(),
         armed: false.into(),
         stored: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
     });
-    let observer = Arc::new(Durable::default());
-    let harness = Harness::builder().journal(journal.clone()).observer(observer.clone()).build();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let events = harness.subscribe();
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({})), Step::text("done")];
     let agent = Agent::new(ScriptedProvider::new(steps), Arc::new(ToolLoop))
         .tool(Arc::new(ArmThenRecord(journal.clone())));
@@ -337,7 +319,8 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_observers() {
 
     let journaled = journaled(&journal.inner, id);
     assert!(journaled.contains(&"checkpoint:a".to_string()), "{journaled:?}");
-    assert_eq!(observer.of(id), journaled, "observers see every journaled event");
+    let seen: Vec<_> = events.collect().await;
+    assert_eq!(durable_of(&seen, id), journaled, "subscribers see every journaled event");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,15 +1,13 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::Mutex;
 
-use async_trait::async_trait;
 use harness_core::AgentFinished;
 use harness_core::AgentSpawned;
 use harness_core::Event;
+use harness_core::Events;
 use harness_core::MessageAppended;
 use harness_core::ModelCallStarted;
-use harness_core::Observer;
 use harness_core::Role;
 use harness_core::ToolCallCompleted;
 use harness_core::ToolCallRequested;
@@ -18,11 +16,20 @@ const INPUT_MAX: usize = 200;
 const TOOL_INPUT_MAX: usize = 150;
 const TOOL_OUTPUT_MAX: usize = 300;
 
-pub(crate) fn print_observer(label: impl Into<String>) -> Arc<dyn Observer> {
-    Arc::new(PrintObserver::new(label.into(), Mutex::new(HashMap::new())))
+/// Print `events` to stderr on a task of its own until the subscription ends.
+pub(crate) fn print_events(
+    mut events: Events,
+    label: impl Into<String>,
+) -> tokio::task::JoinHandle<()> {
+    let mut printer = Printer { label: label.into(), labels: HashMap::new() };
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            printer.print(&*event);
+        }
+    })
 }
 
-/// Names the agent that emits it in this observer's output.
+/// Names the agent that emits it in this printer's output.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SubAgentLabel {
     pub(crate) label: String,
@@ -32,26 +39,22 @@ impl harness_core::CustomEvent for SubAgentLabel {
     const KIND: &'static str = "collaborative_review.sub_agent_label";
 }
 
-struct PrintObserver {
+struct Printer {
     label: String,
     /// Map AgentId → human label, populated by `SubAgentLabel` events
     /// emitted by the orchestrator.
     /// The first agent to fire `AgentSpawned` is auto-labeled "main"
     /// so the root agent is distinguishable from sub-agents.
-    labels: Mutex<HashMap<harness_core::AgentId, String>>,
+    labels: HashMap<harness_core::AgentId, String>,
 }
 
-impl PrintObserver {
-    fn new(label: String, labels: Mutex<HashMap<harness_core::AgentId, String>>) -> Self {
-        Self { label, labels }
-    }
-
+impl Printer {
     fn label_for(&self, id: &harness_core::AgentId) -> String {
-        self.labels.lock().unwrap().get(id).cloned().unwrap_or_else(|| short_agent_id(id))
+        self.labels.get(id).cloned().unwrap_or_else(|| short_agent_id(id))
     }
 
-    fn remember_label(&self, id: harness_core::AgentId, name: String) {
-        self.labels.lock().unwrap().insert(id, name);
+    fn remember_label(&mut self, id: harness_core::AgentId, name: String) {
+        self.labels.insert(id, name);
     }
 
     fn emit(&self, line: &str) {
@@ -59,17 +62,13 @@ impl PrintObserver {
         let _ = writeln!(stderr, "{}{}", self.label, line);
         let _ = stderr.flush();
     }
-}
 
-#[async_trait]
-impl Observer for PrintObserver {
-    async fn observe(&self, event: &dyn Event) {
+    fn print(&mut self, event: &dyn Event) {
         // Auto-label the first spawned agent as "main".
-        if event.as_any().downcast_ref::<AgentSpawned>().is_some() {
-            let mut labels = self.labels.lock().unwrap();
-            if let (true, Some(agent)) = (labels.is_empty(), event.agent()) {
-                labels.insert(agent, "main".into());
-            }
+        if event.as_any().downcast_ref::<AgentSpawned>().is_some()
+            && let (true, Some(agent)) = (self.labels.is_empty(), event.agent())
+        {
+            self.labels.insert(agent, "main".into());
         }
         // Sub-agent label registration via a custom event.
         if let Some(c) = event.as_any().downcast_ref::<harness_core::Custom>()
