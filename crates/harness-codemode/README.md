@@ -24,6 +24,24 @@ given to `tool` is declared like any other, but a program that calls it gets an 
 [composition example](examples/composition.rs) runs offline:
 `mise exec -- cargo run -p harness-codemode --example composition`.
 
+## Debug builds
+
+`Vm::new` compiles the guest with Cranelift. Debug builds and tests compile Cranelift
+unoptimized by default, and then `Vm::new` takes about 15 s; with Cranelift optimized, about
+1.6 s. Cargo reads profile settings only from the workspace root, so a crate that builds a `Vm` in
+debug builds should copy this repository's overrides into its own root `Cargo.toml`:
+
+```toml
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+```
+
 ## Running a program
 
 The program is the body of an async function, so its own declarations, even of `tools` or
@@ -52,6 +70,24 @@ when there are several, and the `console` lines in one block after them. A retur
 getters and `toJSON` run once. A program that throws or runs out of time keeps its output: the
 call fails with that output, images included, ending with the error's type, message and stack,
 cut to `Limits::diagnostic_bytes`.
+
+A program that calls `text("2 orders")` and `console.log("checked", 2)`, then returns
+`{total: 42}`, gives this result, as one text block:
+
+```text
+Script completed
+Wall time 0.0 seconds
+Output:
+==> text 1/2 <==
+2 orders
+==> text 2/2 <==
+{"total":42}
+<console_output>
+checked 2
+</console_output>
+```
+
+An image is a block of its own, between the text before and after it.
 
 When the program returns, calls still running are cancelled and calls still waiting never start,
 and the result says how many of each; sub-agents the cancelled calls spawned are cancelled and

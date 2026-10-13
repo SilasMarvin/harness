@@ -10,12 +10,13 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 | `Agent` | A recipe for an agent: a provider, a policy, tools, per-agent middleware, and model params. Spawning it starts a running agent with an id. |
 | `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for messages, and when it is done. |
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
-| `Cx` | The agent's context, handed to its tools and to model and tool middleware: its id, lineage, cancel token, messaging, custom durable events, and spawning of sub-agents. |
+| `Cx` | The agent's context, handed to its tools and to model and tool middleware: its id, lineage, cancel token, messaging, custom events, and spawning of sub-agents. |
 | `Provider` | A model API (Anthropic, OpenAI, or a scripted test provider). |
 | `Tool` | Something the model can call, over Rust types: its input and output schemas are derived from them. A call returns a `ToolValue` (JSON, a content block such as an image, or a list of them), which the model sees as content and a program as JSON; a failed call returns one too, as a `ToolError`. |
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time, such as a remote tool. |
-| Middleware | A layer around one of three operations: spawning an agent, calling the model, or calling a tool. |
-| `Journal` | Durable storage of each agent's durable events: its spawn, every message in its history, custom events, and its finish. Agents are resumed from it. |
+| Middleware | A layer around one of four operations: spawning an agent, updating its context before a model call, calling the model, or calling a tool. |
+| `Journal` | Durable storage of each agent's durable events: its spawn, every message in its history, custom events, and its finish. Agents are resumed from it. `harness-journal-jsonl` keeps one file, which one runtime holds at a time. `harness-journal-sqlite` keeps one database that several runtimes can append to, each agent in one runtime at a time, and that [consumers](./journal-consumers.md) can follow. |
+| `Endpoint`, `Mailbox` | An `Endpoint` is an inbox with an id but no agent, for code such as `main` to message agents. A `Mailbox` reserves an inbox and its id for an agent not yet spawned. |
 | `Observer` | Receives every event (for logging, UIs, metrics). Can never slow an agent down. |
 
 ## The big picture
@@ -43,7 +44,7 @@ flowchart LR
 
     provider["Model APIs<br/>harness-anthropic, harness-openai"]
     tools["Tools<br/>harness-tools or your own"]
-    journal[("Journal<br/>harness-journal-jsonl or your own")]
+    journal[("Journal<br/>harness-journal-jsonl,<br/>harness-journal-sqlite, or your own")]
     observers["Observers<br/>logs, UI, metrics"]
 
     user -- "spawn(agent)" --> spawn
@@ -70,12 +71,12 @@ flowchart LR
     subgraph reference["Reference crates (optional; use only core's public API)"]
         direction TB
         providers["harness-anthropic, harness-openai<br/>Providers"]
-        policies["harness-policies<br/>Chat, Service, Collaborative"]
+        policies["harness-policies<br/>Chat, StructuredOutput,<br/>Service, Collaborative"]
         tools["harness-tools<br/>read_file, write_file, edit, bash, task"]
         codemode["harness-codemode<br/>CodeTool: model-written JavaScript over tools"]
         skills["harness-skills<br/>skill descriptions and read_skill"]
         mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
-        jsonl["harness-journal-jsonl<br/>Journal"]
+        journals["harness-journal-jsonl, harness-journal-sqlite<br/>Journals"]
     end
 
     testing["harness-testing<br/>scripted provider, memory journal,<br/>test tools and helpers"]
@@ -107,6 +108,10 @@ flowchart LR
 
     subgraph chains["Middleware chains"]
         direction TB
+        subgraph contextchain["Context (before each model call)"]
+            direction LR
+            c1["runtime<br/>layers"] --> c2["agent<br/>layers"] --> ct["terminal"]
+        end
         subgraph modelchain["Model call"]
             direction LR
             m1["runtime<br/>layers"] --> m2["agent<br/>layers"] --> mt["terminal"]
@@ -127,6 +132,7 @@ flowchart LR
     bus["Event bus → observers"]
     peers["Other agents' inboxes"]
 
+    session -- "build_request()" --> c1
     session -- "call()" --> m1
     mt --> provider
     session -- "dispatch()" --> t1
@@ -139,7 +145,7 @@ flowchart LR
     cx -- "cx.send(), request(), reply()" --> peers
 ```
 
-- **Middleware chains.** Every model call, tool call, and spawn goes through its chain.
+- **Middleware chains.** Every spawn, context update, model call, and tool call goes through its chain.
 - **Writer.** Every durable event goes through the agent's single writer, one at a time: spawn, every appended message, custom events from `Cx::record`, and finish. That is why the journal and every observer see an agent's events in the same order.
 - **Messages and telemetry.** Messages go straight to the recipient's inbox. Telemetry goes straight to the event bus, best-effort and never journaled.
 
@@ -188,7 +194,7 @@ Every journal write here finishes before the agent moves on, and each is emitted
 
 ## Where middleware is applied
 
-There are three chains. Each is built from runtime-wide layers (`HarnessBuilder::layer_*`) followed by the agent's own layers (`Agent::layer_*`), ending in a terminal that core owns. Earlier layers run outside later ones, and runtime layers run outside agent layers.
+There are four chains. Each is built from runtime-wide layers (`HarnessBuilder::layer_*`) followed by the agent's own layers (`Agent::layer_*`), ending in a terminal that core owns. Earlier layers run outside later ones, and runtime layers run outside agent layers.
 
 ```mermaid
 flowchart LR
@@ -203,14 +209,18 @@ A middleware receives the operation's input and a `Next`. It can rewrite the inp
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, seed messages, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
 | Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `Cache`, `Rag`, `LowerBlocks` |
 | Context | `Session::build_request`, before each model step | `ContextUpdateReq`: the history, `Cx` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
-| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | `ToolInvoke`: tool name, input, tool set, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation`, `ValidateOutput` |
+| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | `ToolInvoke`: tool name, input, the tools it may name, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation`, `ValidateOutput` |
 
 Middleware sits in front of the journal, not behind it:
 
 - **Results are journaled.** The session journals what the chain returns. A model middleware that rewrites the reply changes what is persisted, and the tool results journaled are the ones the tool chain returned.
 - **Requests are not.** A rewritten request, such as one `Rag` extended or `LowerBlocks` rewrote, is sent to the model but never journaled; the agent's history is unchanged.
+- **The policy's request binds the tools.** `dispatch` runs a reply's tool uses against the agent's tools that the policy's request offered (its `tools`, narrowed by `tool_choice`), so a policy narrows what the model may call by narrowing the request. A model middleware that removes a tool from the request only stops offering it; to forbid a tool, refuse its calls in tool middleware.
+- **Deltas are the raw stream.** Text and thinking deltas are what the provider streams: the model terminal emits them as they arrive, before any model middleware sees the reply. A middleware that rewrites the reply changes what is appended, not what was streamed, and after a retry the earlier attempt's deltas are void (a new `ModelAttempt` says so). The reply's `MessageAppended` is authoritative.
 
 The spawn chain belongs to the agent being spawned: it is the runtime's spawn layers followed by that new agent's own spawn layers. An agent's spawn layers do not wrap the sub-agents it spawns.
+
+A spawn middleware may add layers to the agent it spawns, as in `req.agent = req.agent.layer_model(m)`. Those layers run innermost, inside the runtime's layers and the agent's own, in the order they were added. A runtime-wide layer that must see what every other layer did, such as a redaction or a `Cache` behind request-rewriting layers, is installed this way; `SpawnReq::agent` documents the ordering.
 
 Wiring it up:
 
@@ -235,7 +245,7 @@ let reply = handle.join().await?;
 
 ## Agents spawning agents
 
-A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, and so does an agent finishing: sub-agents never outlive their parent. A tool that starts background work spawns it `detached()`: it keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
+A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, and so does an agent finishing: sub-agents never outlive their parent. A sub-agent spawned during a tool call, model call or context update also belongs to that call: it is cancelled when the call ends, and the call's result waits for it. A tool that starts a helper the agent keeps working with spawns it `outlive_call()`, so it belongs to the agent instead. A tool that starts background work spawns it `detached()`: it keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
 
 ```mermaid
 flowchart LR
@@ -258,6 +268,8 @@ Agents address each other by id. Code outside any agent, such as `main`, takes p
 - **`send`** is fire-and-forget. The message lands in the recipient's inbox. One still queued there when the recipient finishes is discarded, and observers see a `DeliveryDropped` event for it.
 - **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
 
+To give peers an agent's address before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its address, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.
+
 What an agent does with inbox messages is its policy's choice. `Service` runs a turn on each one and answers requests with the turn's final message; `Collaborative` folds them into its history as it works.
 
 ```mermaid
@@ -272,3 +284,14 @@ sequenceDiagram
     B->>R: cx.reply(delivery, answer)
     R-->>A: answer returned from request()
 ```
+
+## After a crash
+
+Resuming is explicit and per agent: the program spawns each agent it wants back with `resume_from(id)`, and the agent's policy runs again from its journaled history. The JSONL journal's file lock and the SQLite journal's per-agent locks are released by the OS when a process dies, so a restarted process can resume at once. What a crash loses:
+
+- **A tool call may run twice.** A call whose result was not journaled when the process stopped is answered on resume with an error result reading `interrupted: the process stopped while this call ran; it may or may not have taken effect`. The model may call the tool again, with a new tool-use id, so a tool whose effect must not repeat needs an idempotency key of its own; `Cx::tool_use_id` is not one.
+- **`interrupted` means unknown.** The call may have finished, failed, or not started its effect. Shutdown writes the same result for calls it stops.
+- **Messages in flight are lost.** Inboxes are not journaled, so queued deliveries are gone, and so are pending requests: their requesters were in the same process. A resumed `Service` serves a restored delivery it had not answered, but its reply reaches nobody.
+- **Sub-agents are not resumed with their parent.** `resume_from` resumes one agent. The parent's tool calls that were waiting on sub-agents read `interrupted`, and the model may start the work again. To keep a sub-agent's work, resume it first and pass its answer to the parent, for example with `resume_from(parent).prompt(..)`. Each sub-agent's `AgentSpawned` records its lineage and the tool use that spawned it.
+- **Orphans stay open.** An agent the process stopped has an `AgentSpawned` and no `AgentFinished`, and nothing closes it but a resume. Sub-agents nobody resumes, and helpers such as `Summarize`'s summarizer, stay open in the journal. `Journal::agents` lists every agent; one whose records hold no `AgentFinished` is open.
+- **Policy state outside the history is lost** unless the policy recorded it as a custom event with `Cx::record`; the program reads such records back with `Journal::load` and `Record::custom`.
