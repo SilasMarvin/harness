@@ -51,7 +51,8 @@ pub fn shown(result: &(impl Shown + ?Sized)) -> String {
 /// error after `Script error:`, which is all a result without output shows.
 pub fn body(result: &(impl Shown + ?Sized)) -> String {
     let text = shown(result);
-    let output = text.split_once("\nOutput:\n").map_or(text.as_str(), |(_, output)| output);
+    let output = text.split_once("\nOutput:").map_or(text.as_str(), |(_, output)| output);
+    let output = output.strip_prefix('\n').unwrap_or(output);
     output.strip_prefix("Script error:\n").unwrap_or(output).to_string()
 }
 

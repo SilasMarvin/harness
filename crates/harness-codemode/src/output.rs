@@ -84,7 +84,7 @@ impl Output {
     /// each is numbered.
     pub(crate) fn render(self, elapsed: Duration, error: Option<&str>) -> Vec<Part> {
         let status = if error.is_none() { "Script completed" } else { "Script failed" };
-        let header = format!("{status}\nWall time {:.1} seconds\nOutput:\n", elapsed.as_secs_f64());
+        let header = format!("{status}\nWall time {:.1} seconds\nOutput:", elapsed.as_secs_f64());
         let mut parts = vec![Part::text(header)];
         let texts = self.items.iter().filter(|item| matches!(item, Part::Json(_))).count();
         let mut index = 0;
@@ -343,7 +343,18 @@ mod tests {
             ["Script failed\nWall time 0.0 seconds\nOutput:\npartial\nScript error:\nError: boom"]
         );
         let content = Output::new(&Limits::default()).render(Duration::ZERO, None);
-        assert_eq!(shown(&content), ["Script completed\nWall time 0.0 seconds\nOutput:\n"]);
+        assert_eq!(shown(&content), ["Script completed\nWall time 0.0 seconds\nOutput:"]);
+    }
+
+    #[test]
+    fn an_image_follows_the_header_with_no_blank_line() {
+        let mut output = Output::new(&Limits::default());
+        output.add_image(Image { media_type: "image/png".into(), data: png() }).unwrap();
+        let content = output.render(Duration::ZERO, None);
+        assert_eq!(
+            shown(&content),
+            ["Script completed\nWall time 0.0 seconds\nOutput:", "<image>"]
+        );
     }
 
     #[test]

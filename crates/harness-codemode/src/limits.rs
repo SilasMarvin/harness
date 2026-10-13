@@ -44,11 +44,14 @@ pub struct Limits {
     pub max_blocks: usize,
     /// Maximum images a run outputs.
     pub max_images: usize,
-    /// Maximum tool calls per run.
+    /// Maximum tool calls per run, counting those waiting to start. A call beyond it is refused.
     pub max_calls: u32,
-    /// Maximum tool calls in flight at once.
+    /// Maximum tool calls in flight at once. A call beyond it waits to start until one finishes.
     pub max_pending: usize,
-    /// Maximum combined argument bytes of the tool calls in flight.
+    /// Maximum combined argument bytes of the tool calls in flight. A call that would exceed it
+    /// waits to start until enough finish; one whose arguments alone exceed it is refused.
+    /// Calls waiting to start keep their arguments in the QuickJS heap, within
+    /// [`qjs_memory`](Self::qjs_memory), so this bounds the arguments the host holds.
     pub pending_bytes: usize,
     /// Maximum QuickJS Promise jobs per run.
     pub max_jobs: usize,

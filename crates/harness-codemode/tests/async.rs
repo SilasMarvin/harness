@@ -51,6 +51,7 @@ struct Trace {
     peak: AtomicUsize,
     calls: Mutex<Vec<Value>>,
     completed: Mutex<Vec<String>>,
+    started: Mutex<Vec<String>>,
     children: Mutex<Vec<String>>,
     child_started: Notify,
 }
@@ -213,7 +214,7 @@ impl DynTool for Local {
         "Harmless fixture; rendezvous requires two concurrent callers."
     }
     fn schema(&self) -> Value {
-        if matches!(self.name, "hold" | "big" | "wait_child") {
+        if matches!(self.name, "hold" | "big" | "wait_child" | "nap") {
             json!({"type":"object"})
         } else {
             json!({"type":"object","required":["label"],"properties":{"label":{"type":"string","description":"Which result this caller owns."}},"additionalProperties":false})
@@ -249,6 +250,12 @@ impl DynTool for Local {
                 unreachable!()
             }
             "big" => common::json("x".repeat(70000)),
+            "nap" => {
+                let label = input["label"].as_str().unwrap_or_default();
+                self.trace.started.lock().unwrap().push(label.into());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                common::json(&input["label"])
+            }
             "bad_output" => common::json(json!({"label":7})),
             "wait_child" => {
                 self.trace.child_started.notified().await;
@@ -387,32 +394,83 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_call_argument_and_result_bounds_are_enforced() -> Result<()> {
+async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Result<()> {
     let vm = vm()?;
-    for (source, expected, peak) in [
+    let twelve: Vec<String> = (0..12).map(|i| format!("n{i}")).collect();
+    for (source, expected, peak, order) in [
         (
-            "for(let i=0;i<8;i++) tools.hold({}); try{await tools.hold({});}catch(e){return e.message;}",
-            "too many tool calls are in flight",
+            "return (await Promise.all(Array.from({length:12},(_,i)=>tools.nap({label:'n'+i})))).join();",
+            json!(twelve.join(",")),
             8,
+            twelve.clone(),
         ),
         (
-            "tools.hold({payload:'x'.repeat(50000)}); tools.hold({payload:'x'.repeat(50000)}); try{await tools.hold({payload:'x'.repeat(50000)});}catch(e){return e.message;}",
-            "arguments of the tool calls in flight are too large",
+            "const p='x'.repeat(50000); return (await Promise.all([1,2,3].map(i=>tools.nap({label:'p'+i,payload:p})))).join();",
+            json!("p1,p2,p3"),
             2,
+            vec!["p1".into(), "p2".into(), "p3".into()],
+        ),
+        // `small` fits beside `big` but waits behind `large`, which fits beside neither, so each
+        // runs alone.
+        (
+            "return (await Promise.all([tools.nap({label:'big',payload:'x'.repeat(70000)}),tools.nap({label:'large',payload:'x'.repeat(131030)}),tools.nap({label:'small'})])).join();",
+            json!("big,large,small"),
+            1,
+            vec!["big".into(), "large".into(), "small".into()],
+        ),
+        (
+            "try{await tools.nap({payload:'x'.repeat(140000)});}catch(e){return [e.message,e.tool];}",
+            json!(["the tool call's arguments exceed the limit of 131072 bytes", "nap"]),
+            0,
+            vec![],
+        ),
+        (
+            "const all=[]; for(let i=0;i<32;i++) all.push(tools.nap({})); try{await tools.nap({});}catch(e){await Promise.all(all); return e.message;}",
+            json!("this program has made as many tool calls as it may (32)"),
+            8,
+            vec![String::new(); 32],
         ),
     ] {
         let trace = Arc::new(Trace::default());
         let (content, error) =
-            execute(vm.clone(), source, local(&["hold"], trace.clone()), trace.clone()).await?;
-        ensure!(
-            !error && harness_core::text_of(&content).contains(expected),
-            "admission bound failed"
-        );
+            execute(vm.clone(), source, local(&["nap"], trace.clone()), trace.clone()).await?;
+        ensure!(!error && returned(&content) == expected, "{source}: {content:?}");
         ensure!(
             trace.peak.load(Ordering::SeqCst) == peak,
-            "active count did not match bounded admission"
+            "{source}: the calls in flight did not stay within the bounds"
+        );
+        // Calls started together reach the tool in either order, but the first `peak` to start
+        // are the first made, and calls that run one at a time start in the order made.
+        let started = trace.started.lock().unwrap().clone();
+        let first = |calls: &[String]| {
+            let mut first = calls[..peak.min(calls.len())].to_vec();
+            first.sort();
+            first
+        };
+        ensure!(
+            started.len() == order.len()
+                && first(&started) == first(&order)
+                && (peak != 1 || started == order),
+            "{source}: calls started out of order: {started:?}"
         );
     }
+    let trace = Arc::new(Trace::default());
+    let (content, error) = execute(
+        vm.clone(),
+        "for(let i=0;i<10;i++) tools.hold({}); await Promise.resolve(); return 1;",
+        local(&["hold"], trace.clone()),
+        trace,
+    )
+    .await?;
+    ensure!(
+        !error
+            && common::body(&content).ends_with(
+                "Code mode: cancelled 8 unfinished tool calls and discarded 0 unread results. 2 \
+                 tool calls waiting to start never ran."
+            ),
+        "calls waiting to start were not reported: {}",
+        common::body(&content)
+    );
     let trace = Arc::new(Trace::default());
     let (content, error) = execute(
         vm.clone(),

@@ -103,6 +103,7 @@ fn setup_validates_without_running_guest_start() {
         imports: vec![
             ("env", "__rquickjs_host_now_us", 4),
             ("harness", "tool_start", 5),
+            ("harness", "tool_resume", 6),
             ("harness", "tool_next", 6),
             ("harness", "emit", 7),
         ],
@@ -140,6 +141,7 @@ fn setup_rejects_unknown_or_mistyped_imports() {
         ("env", "__rquickjs_host_now_us", 3),
         ("harness", "tool_start", 2),
         ("harness", "tool_next", 1),
+        ("harness", "tool_resume", 1),
         ("harness", "emit", 5),
     ] {
         let error = Guest { imports: vec![import], ..Default::default() }.rejection();
