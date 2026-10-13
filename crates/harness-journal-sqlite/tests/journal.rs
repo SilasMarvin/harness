@@ -565,6 +565,11 @@ async fn dropping_a_journal_releases_its_agents() {
     {
         let lock = |agent: AgentId| dir.path().join(format!("journal.db-agents/{agent}.lock"));
         assert!(lock(id).exists());
+        let held = open(&path).await;
+        let dropped = AgentId::new();
+        held.append(&[spawned(dropped)]).await.unwrap();
+        drop(held);
+        assert!(!lock(dropped).exists(), "a dropped journal's lock files are removed");
         b.append(&[event(id)]).await.unwrap();
         assert!(!lock(id).exists(), "a finished agent's lock file is removed");
         let link = dir.path().join("link.db");

@@ -9,9 +9,9 @@
 //!
 //! The locks have costs. Each running agent, sub-agents included, holds one open file, so the
 //! process's open-file limit bounds how many agents can run at once. On Unix a lock file is
-//! removed when its agent finishes; elsewhere, and after a crash, it stays, and the directory
-//! keeps one empty file per agent. Where the platform does not support file locks, appending an
-//! `AgentSpawned` fails, so no agent can be spawned.
+//! removed when its agent finishes or the journal drops; elsewhere, and after a crash, it stays,
+//! and the directory keeps one empty file per agent. Where the platform does not support file
+//! locks, appending an `AgentSpawned` fails, so no agent can be spawned.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -45,12 +45,17 @@ const PAGE: usize = 64;
 struct Inner {
     db: Mutex<Connection>,
     head: watch::Sender<Result<Option<u64>, Error>>,
+}
+
+/// The lock of each agent a journal spawned that has not finished. Only the journal's handles
+/// and their appends hold it, never a background task, so dropping the last handle releases
+/// the locks at once.
+struct Locks {
     path: PathBuf,
-    /// The lock of each agent this journal spawned that has not finished.
     running: Mutex<HashMap<AgentId, File>>,
 }
 
-impl Inner {
+impl Locks {
     fn lock_path(&self, agent: AgentId) -> PathBuf {
         let mut dir = self.path.clone().into_os_string();
         dir.push("-agents");
@@ -109,12 +114,21 @@ impl Inner {
         let mut running = self.running.lock();
         for agent in agents {
             if let Some(lock) = running.remove(agent) {
-                // Removed while still locked, so whoever opened it meanwhile finds it gone.
+                // Removed while still locked, so whoever opened it meanwhile finds it gone. A
+                // process spawned meanwhile can hold the lock a moment past the close, but only
+                // on the removed file, so a new claim, which opens a new one, does not wait.
                 #[cfg(unix)]
                 let _ = std::fs::remove_file(self.lock_path(*agent));
                 drop(lock);
             }
         }
+    }
+}
+
+impl Drop for Locks {
+    fn drop(&mut self) {
+        let agents: Vec<AgentId> = self.running.get_mut().keys().copied().collect();
+        self.release(&agents);
     }
 }
 
@@ -143,6 +157,7 @@ fn still_at(file: &File, path: &Path) -> std::io::Result<bool> {
 #[derive(Clone)]
 pub struct SqliteJournal {
     inner: Arc<Inner>,
+    locks: Arc<Locks>,
 }
 
 fn error(e: impl std::fmt::Display) -> Error {
@@ -199,7 +214,7 @@ impl SqliteJournal {
         if path == Path::new(":memory:") {
             return Err(error("a file-backed journal is required"));
         }
-        let inner = tokio::task::spawn_blocking(move || {
+        let (inner, locks) = tokio::task::spawn_blocking(move || {
             let db = Connection::open(&path).map_err(error)?;
             // Lock files are found by path, so every way of naming the database, through a link
             // or relative to any directory, must find the same ones.
@@ -224,14 +239,14 @@ impl SqliteJournal {
             )
             .map_err(error)?;
             let (head, _) = watch::channel(Ok(head_of(&db)?));
-            let running = Mutex::new(HashMap::new());
-            Ok::<_, Error>(Arc::new(Inner { db: Mutex::new(db), head, path, running }))
+            let locks = Locks { path, running: Mutex::new(HashMap::new()) };
+            Ok::<_, Error>((Arc::new(Inner { db: Mutex::new(db), head }), Arc::new(locks)))
         })
         .await
         .map_err(error)??;
         let weak = Arc::downgrade(&inner);
         tokio::spawn(poll(weak, poll_interval));
-        Ok(Self { inner })
+        Ok(Self { inner, locks })
     }
 
     fn records(
@@ -320,10 +335,11 @@ impl Journal for SqliteJournal {
         if events.is_empty() {
             return Ok(());
         }
+        let locks = self.locks.clone();
         run(self.inner.clone(), move |inner, db| {
-            inner.claim(&spawned)?;
-            let committed = insert(db, events).inspect_err(|_| inner.release(&spawned))?;
-            inner.release(&finished);
+            locks.claim(&spawned)?;
+            let committed = insert(db, events).inspect_err(|_| locks.release(&spawned))?;
+            locks.release(&finished);
             publish(inner, Ok(Some(committed)));
             Ok(())
         })
