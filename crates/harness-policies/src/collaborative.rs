@@ -83,7 +83,7 @@ impl Policy for Collaborative {
             }
 
             let mut request = session.build_request().await?;
-            request.params.tool_choice = Some(ToolChoice::Required);
+            request.params.tool_choice = ToolChoice::Required;
             let outcome = session.step(request).await?;
             let exit = self
                 .exit_on_tool

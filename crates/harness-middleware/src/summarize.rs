@@ -237,7 +237,7 @@ impl Middleware<ModelCall> for BoundedSample {
         if !input.request.tools.is_empty() {
             return Err(Error::Policy("summary request must be tool-free".into()));
         }
-        input.request.params.tool_choice = Some(ToolChoice::None);
+        input.request.params.tool_choice = ToolChoice::None;
         let max_tokens = input.request.params.max_tokens.unwrap_or(2048);
         if max_tokens == 0 {
             return Err(Error::Policy("summary max_tokens must be positive".into()));

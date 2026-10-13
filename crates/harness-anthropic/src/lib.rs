@@ -101,7 +101,7 @@ impl Anthropic {
             .collect();
         let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
         let max_tokens = req.params.max_tokens.unwrap_or(self.default_max_tokens);
-        let tool_choice = req.params.tool_choice.as_ref().map(wire_tool_choice);
+        let tool_choice = wire_tool_choice(&req.params.tool_choice);
 
         Ok(wire::Request {
             model,
@@ -343,13 +343,14 @@ fn unsupported(b: &dyn Block, place: &str) -> ProviderError {
     ))
 }
 
-fn wire_tool_choice(c: &ToolChoice) -> WireToolChoice {
-    match c {
-        ToolChoice::Auto => WireToolChoice::Auto,
+/// `None` for [`ToolChoice::Auto`], the API's default.
+fn wire_tool_choice(c: &ToolChoice) -> Option<WireToolChoice> {
+    Some(match c {
+        ToolChoice::Auto => return None,
         ToolChoice::Required => WireToolChoice::Any,
         ToolChoice::None => WireToolChoice::None,
         ToolChoice::Named(name) => WireToolChoice::Tool { name: name.clone() },
-    }
+    })
 }
 
 impl Provider for Anthropic {

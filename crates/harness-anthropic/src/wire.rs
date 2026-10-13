@@ -67,13 +67,11 @@ pub struct Tool {
     pub input_schema: Value,
 }
 
-/// `tool_choice` is an object with a `type` discriminator:
-/// `{"type": "auto"}`, `{"type": "any"}`, `{"type": "none"}`, or
-/// `{"type": "tool", "name": "..."}`.
+/// `tool_choice` is an object with a `type` discriminator: `{"type": "any"}`,
+/// `{"type": "none"}`, or `{"type": "tool", "name": "..."}`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolChoice {
-    Auto,
     Any,
     None,
     Tool { name: String },

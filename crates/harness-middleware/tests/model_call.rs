@@ -106,8 +106,8 @@ async fn cache_misses_when_anything_in_the_request_differs() {
         with_params(|p| p.temperature = Some(0.5)),
         with_params(|p| p.max_tokens = Some(10)),
         with_params(|p| p.stop = vec!["x".into()]),
-        with_params(|p| p.tool_choice = Some(ToolChoice::Named("t".into()))),
-        with_params(|p| p.tool_choice = Some(ToolChoice::Required)),
+        with_params(|p| p.tool_choice = ToolChoice::Named("t".into())),
+        with_params(|p| p.tool_choice = ToolChoice::Required),
         with_params(|p| {
             p.extra.insert("top_k".into(), json!(5));
         }),

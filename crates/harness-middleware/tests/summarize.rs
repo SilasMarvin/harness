@@ -101,7 +101,7 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     let requests = provider.requests();
     for (i, request) in requests.iter().enumerate() {
         assert!(request.tools.is_empty());
-        assert!(matches!(request.params.tool_choice, Some(ToolChoice::None)));
+        assert!(matches!(request.params.tool_choice, ToolChoice::None));
         assert_eq!(request.messages[0].text(), format!("Current time: {i}"));
     }
     assert!(requests[1].messages.last().unwrap().text().contains("A pending"));
@@ -848,7 +848,7 @@ async fn summary_preserves_explicit_output_budgets_and_rejects_zero_before_sampl
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].params.max_tokens, Some(requested.unwrap_or(2048)));
             assert!(requests[0].tools.is_empty());
-            assert!(matches!(requests[0].params.tool_choice, Some(ToolChoice::None)));
+            assert!(matches!(requests[0].params.tool_choice, ToolChoice::None));
         }
         h.shutdown().await;
     }

@@ -107,7 +107,7 @@ impl OpenAI {
             })
             .collect();
         let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
-        let tool_choice = req.params.tool_choice.as_ref().map(wire_tool_choice);
+        let tool_choice = wire_tool_choice(&req.params.tool_choice);
         Ok(wire::Request {
             model,
             messages,
@@ -345,16 +345,17 @@ fn unsupported(b: &dyn Block, place: &str) -> ProviderError {
     ))
 }
 
-fn wire_tool_choice(c: &ToolChoice) -> WireToolChoice {
-    match c {
-        ToolChoice::Auto => WireToolChoice::Mode(Mode::Auto),
+/// `None` for [`ToolChoice::Auto`], the API's default.
+fn wire_tool_choice(c: &ToolChoice) -> Option<WireToolChoice> {
+    Some(match c {
+        ToolChoice::Auto => return None,
         ToolChoice::Required => WireToolChoice::Mode(Mode::Required),
         ToolChoice::None => WireToolChoice::Mode(Mode::None),
         ToolChoice::Named(name) => WireToolChoice::Named(Named {
             kind: NamedKind::Function,
             function: NamedFunction { name: name.clone() },
         }),
-    }
+    })
 }
 
 impl Provider for OpenAI {

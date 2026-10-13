@@ -702,9 +702,9 @@ pub(crate) const INTERRUPTED: &str =
 fn offered(request: &Request) -> Arc<[String]> {
     let listed = request.tools.iter().map(|spec| &spec.name);
     match &request.params.tool_choice {
-        Some(ToolChoice::None) => Arc::new([]),
-        Some(ToolChoice::Named(name)) => listed.filter(|listed| *listed == name).cloned().collect(),
-        _ => listed.cloned().collect(),
+        ToolChoice::None => Arc::new([]),
+        ToolChoice::Named(name) => listed.filter(|listed| *listed == name).cloned().collect(),
+        ToolChoice::Auto | ToolChoice::Required => listed.cloned().collect(),
     }
 }
 

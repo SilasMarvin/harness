@@ -190,16 +190,14 @@ async fn the_request_binds_which_tool_uses_run() {
     assert_eq!(answer(&result.unwrap()), ran, "every listed tool runs");
     let (result, _) = run(shaped(|r| r.tools.retain(|t| t.name == "noop"))).await;
     assert!(refused(answer(&result.unwrap())), "an unlisted tool does not run");
-    let (result, _) = run(shaped(|r| r.params.tool_choice = Some(ToolChoice::None))).await;
+    let (result, _) = run(shaped(|r| r.params.tool_choice = ToolChoice::None)).await;
     assert!(refused(answer(&result.unwrap())), "no tool runs under ToolChoice::None");
-    let named = |r: &mut harness_core::Request| {
-        r.params.tool_choice = Some(ToolChoice::Named("noop".into()))
-    };
+    let named =
+        |r: &mut harness_core::Request| r.params.tool_choice = ToolChoice::Named("noop".into());
     let (result, _) = run(shaped(named)).await;
     assert!(refused(answer(&result.unwrap())), "only the named tool runs");
-    let named = |r: &mut harness_core::Request| {
-        r.params.tool_choice = Some(ToolChoice::Named("echo".into()))
-    };
+    let named =
+        |r: &mut harness_core::Request| r.params.tool_choice = ToolChoice::Named("echo".into());
     let (result, _) = run(shaped(named)).await;
     assert_eq!(answer(&result.unwrap()), ran, "the named tool runs");
 

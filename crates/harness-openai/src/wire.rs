@@ -127,7 +127,7 @@ pub struct ToolFunction {
     pub parameters: Value,
 }
 
-/// `tool_choice` accepts a string (`auto`/`required`/`none`) or the object
+/// `tool_choice` is a string (`required`/`none`) or the object
 /// `{"type": "function", "function": {"name": "..."}}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -139,7 +139,6 @@ pub enum ToolChoice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    Auto,
     Required,
     None,
 }
