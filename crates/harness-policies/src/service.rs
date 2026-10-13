@@ -20,12 +20,21 @@ use crate::start;
 
 /// Serves deliveries one at a time: each becomes a user message, followed by a full turn.
 ///
+/// Every delivery gets its own turn, a plain send as much as a request, in the order they arrive.
+/// The history keeps every delivery and answer, so later turns see the earlier ones.
+///
 /// When the sender asked for a reply ([`Cx::request`](harness_core::Cx::request)), the turn's
 /// final message is the reply, and a failed turn is answered with
 /// [`reply_error`](harness_core::Cx::reply_error), so the request fails with
 /// [`Error::ErrorReply`]. A request whose sender stopped waiting before its turn
 /// ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn)) is skipped with
-/// [`Session::discard`], which reports it.
+/// [`Session::discard`], which reports it. One whose sender stops waiting during its turn is still
+/// served, and the refused reply is ignored: the answer stays in the history although nobody
+/// received it.
+///
+/// The service reads its inbox only between turns: deliveries that arrive during a turn wait for
+/// it to end. So while one of its own tools waits on a request, it serves nothing, and two
+/// services whose tools request each other both wait until a request times out.
 ///
 /// Input the service is spawned with that the model has yet to answer ([`Start::Unanswered`]) is
 /// served first, before any delivery; if that turn fails, the agent fails, since nobody else would
@@ -52,8 +61,11 @@ impl Service {
     }
 
     /// Fail a delivery's turn with [`Error::BudgetExceeded`] once it has made `max` model calls
-    /// without ending. The service then serves the next delivery. For a cap over the agent's whole
-    /// life, layer `harness_middleware::TurnLimit` instead.
+    /// without ending. The service then serves the next delivery.
+    ///
+    /// Prefer this to a lifetime cap such as `harness_middleware::TurnLimit` for a long-lived
+    /// service: once a lifetime cap is spent, the service keeps running but fails every delivery
+    /// after it.
     pub fn max_turns_per_delivery(mut self, max: u32) -> Self {
         self.max_turns_per_delivery = Some(max);
         self
