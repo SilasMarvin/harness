@@ -31,6 +31,7 @@ use harness_core::Error;
 use harness_core::Message;
 use harness_core::Outcome;
 use harness_core::Policy;
+use harness_core::Request;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
@@ -53,15 +54,21 @@ impl Policy for Chat {
             Seed::Nothing => Err(needs_prompt(&session, "Chat")),
             Seed::Answered(answer) => Ok(answer),
             Seed::StoppedShort(stop) => Err(Error::UnexpectedStop(stop)),
-            Seed::Unanswered { .. } => run_until_end_turn(&mut session).await,
+            Seed::Unanswered { .. } => run_until_end_turn(&mut session, |_| {}).await,
         }
     }
 }
 
-/// Step the session until [`next_action`] says the turn is over, and return the final reply.
-pub async fn run_until_end_turn(session: &mut Session) -> Result<Arc<Message>> {
+/// Step the session until [`next_action`] says the turn is over, and return the final reply. Each
+/// request is passed to `shape` before it is sent, as to add a message or narrow its tools; only
+/// the request changes, not the history. Pass `|_| {}` to send requests as built.
+pub async fn run_until_end_turn(
+    session: &mut Session,
+    mut shape: impl FnMut(&mut Request),
+) -> Result<Arc<Message>> {
     loop {
-        let request = session.build_request().await?;
+        let mut request = session.build_request().await?;
+        shape(&mut request);
         let outcome = session.step(request).await?;
         if let Action::Finish = next_action(&outcome)? {
             return Ok(outcome.message);

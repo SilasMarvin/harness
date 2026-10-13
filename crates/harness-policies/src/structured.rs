@@ -9,6 +9,8 @@ use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
+use harness_core::schema_for;
+use harness_core::schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
 use crate::Seed;
@@ -25,19 +27,42 @@ type Check<T> = dyn Fn(&T) -> std::result::Result<(), String> + Send + Sync;
 /// value of the required shape, and the agent continues. After [`max_attempts`](Self::max_attempts)
 /// failed replies (3 by default) the agent fails with [`Error::Policy`].
 ///
+/// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message added
+/// to every request; the history does not keep it. Built with
+/// [`described_by_prompt`](Self::described_by_prompt), for a `T` with no schema, it tells the model
+/// nothing: describe the shape `T` must have in the agent's instructions or prompt.
+///
 /// The agent's result is the accepted reply; read the value from it with
-/// [`parse`](Self::parse). Describe the shape `T` must have in the agent's instructions or prompt:
-/// the policy only checks it.
+/// [`parse`](Self::parse).
 pub struct StructuredOutput<T> {
     check: Option<Box<Check<T>>>,
     max_attempts: u32,
+    /// The system message added to every request, stating `T`'s schema.
+    schema: Option<Arc<Message>>,
     _output: PhantomData<fn() -> T>,
 }
 
-impl<T: DeserializeOwned> StructuredOutput<T> {
-    /// A policy accepting any reply that parses as `T`, allowing 3 attempts.
+impl<T: DeserializeOwned + JsonSchema> StructuredOutput<T> {
+    /// A policy accepting any reply that parses as `T`, allowing 3 attempts, that tells the model
+    /// `T`'s schema, as [`schema_for`] gives it.
     pub fn new() -> Self {
-        Self { check: None, max_attempts: 3, _output: PhantomData }
+        let schema = schema_for::<T>();
+        let note = format!(
+            "Your final reply must be only a JSON value that matches this JSON Schema: {schema}"
+        );
+        Self::with_schema(Some(Arc::new(Message::system(note))))
+    }
+}
+
+impl<T: DeserializeOwned> StructuredOutput<T> {
+    /// A policy accepting any reply that parses as `T`, allowing 3 attempts, that leaves the shape
+    /// `T` must have to the agent's instructions or prompt.
+    pub fn described_by_prompt() -> Self {
+        Self::with_schema(None)
+    }
+
+    fn with_schema(schema: Option<Arc<Message>>) -> Self {
+        Self { check: None, max_attempts: 3, schema, _output: PhantomData }
     }
 
     /// Also require `check` to accept the parsed value. Its error is shown to the model.
@@ -70,7 +95,7 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
     }
 }
 
-impl<T: DeserializeOwned> Default for StructuredOutput<T> {
+impl<T: DeserializeOwned + JsonSchema> Default for StructuredOutput<T> {
     fn default() -> Self {
         Self::new()
     }
@@ -89,7 +114,12 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
         loop {
             let reply = match reply.take() {
                 Some(reply) => reply,
-                None => run_until_end_turn(&mut session).await?,
+                None => {
+                    run_until_end_turn(&mut session, |request| {
+                        request.messages.extend(self.schema.clone())
+                    })
+                    .await?
+                }
             };
             attempts += 1;
             let problem = match self.accept(&reply) {
