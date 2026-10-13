@@ -15,7 +15,7 @@ use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_core::Usage;
-use harness_core::text_of;
+use harness_core::render_text;
 use harness_middleware::Budget;
 use harness_middleware::TurnLimit;
 use harness_policies::Chat;
@@ -268,7 +268,7 @@ async fn max_depth_rejects_a_sub_agent_below_the_limit() {
         let tool_msg = provider.requests()[1].messages.last().unwrap().clone();
         assert_eq!(tool_msg.role, Role::Tool);
         let result = tool_msg.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
-        let text = text_of(&result.content);
+        let text = render_text(&result.content);
         if allowed {
             assert_eq!(text, "child done", "max_depth {max_depth}");
         } else {

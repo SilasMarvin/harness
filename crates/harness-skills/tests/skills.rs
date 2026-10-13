@@ -18,7 +18,7 @@ use harness_core::Session;
 use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
-use harness_core::text_of;
+use harness_core::render_text;
 use harness_policies::Action;
 use harness_policies::Chat;
 use harness_policies::next_action;
@@ -122,12 +122,12 @@ async fn descriptions_are_in_one_system_prompt_and_bodies_load_only_when_read() 
     assert_eq!(known.len(), 1);
     assert_eq!(known[0].id, "known");
     assert!(!known[0].is_error);
-    assert_eq!(text_of(&known[0].content), REVIEW);
+    assert_eq!(render_text(&known[0].content), REVIEW);
     let final_results = results(&requests[2]);
     assert_eq!(final_results.len(), 2);
     assert_eq!(final_results[1].id, "unknown");
     assert!(final_results[1].is_error);
-    assert_eq!(text_of(&final_results[1].content), "unknown skill: missing");
+    assert_eq!(render_text(&final_results[1].content), "unknown skill: missing");
     assert_eq!(handle.snapshot().messages[0].text(), prompt);
     let records: Vec<_> = journal
         .records()
@@ -248,7 +248,7 @@ async fn attaching_preserves_existing_tools_and_explicitly_replaces_configured_i
     assert_eq!(requests[0].tools[0].name, "echo");
     assert_eq!(requests[0].tools[1].name, "read_skill");
     assert!(!results(&requests[1])[0].is_error);
-    assert!(text_of(&results(&requests[1])[0].content).contains("retained"));
+    assert!(render_text(&results(&requests[1])[0].content).contains("retained"));
     harness.shutdown().await;
 }
 
@@ -292,11 +292,11 @@ async fn main_and_sub_agent_catalogs_are_isolated_even_for_the_same_skill_name()
     assert!(!main_requests[0].messages[0].text().contains("Implement a task."));
     assert!(worker_requests[0].messages[0].text().contains("Implement a task."));
     assert!(!worker_requests[0].messages[0].text().contains("Delegate work."));
-    assert_eq!(text_of(&results(&main_requests[1])[0].content), "MAIN_PLAN_BODY");
-    assert_eq!(text_of(&results(&worker_requests[1])[0].content), "WORKER_PLAN_BODY");
+    assert_eq!(render_text(&results(&main_requests[1])[0].content), "MAIN_PLAN_BODY");
+    assert_eq!(render_text(&results(&worker_requests[1])[0].content), "WORKER_PLAN_BODY");
     let worker_unknown = results(&worker_requests[2])[1];
     assert!(worker_unknown.is_error);
-    assert_eq!(text_of(&worker_unknown.content), "unknown skill: delegate");
+    assert_eq!(render_text(&worker_unknown.content), "unknown skill: delegate");
     for request in &main_requests {
         assert!(!wire(request).contains("WORKER_PLAN_BODY"));
         check_tool_pairing(&request.messages).unwrap();
@@ -341,7 +341,7 @@ async fn cloned_agents_and_resume_keep_one_journaled_index_and_restore_the_reade
         assert_eq!(serde_json::to_string(&request.messages[0]).unwrap(), first_prompt);
         assert_eq!(request.messages[0].text().matches("Available skills").count(), 1);
     }
-    assert_eq!(text_of(&results(&requests[3])[1].content), REVIEW);
+    assert_eq!(render_text(&results(&requests[3])[1].content), REVIEW);
     harness.shutdown().await;
 }
 
@@ -391,7 +391,7 @@ async fn attaching_changed_skills_after_restart_restores_reader_but_keeps_journa
         serde_json::to_value(&requests[0].messages[..history.len()]).unwrap(),
         serde_json::to_value(&history).unwrap()
     );
-    assert_eq!(text_of(&results(&requests[1]).last().unwrap().content), BUILD);
+    assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), BUILD);
     assert!(
         !journal.records().iter().any(|record| record.event.as_any().is::<ContextCheckpoint>())
     );
@@ -469,7 +469,7 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
         check_tool_pairing(&request.messages).unwrap();
     }
     assert!(!wire(&requests[0]).contains(BUILD));
-    assert_eq!(text_of(&results(&requests[1]).last().unwrap().content), BUILD);
+    assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), BUILD);
     assert_eq!(
         journal
             .records()
@@ -540,7 +540,7 @@ async fn explicit_catalog_revision_refreshes_loaded_bodies_once_without_cache_ch
     );
     assert!(wire(&requests[0]).contains(REVIEW));
     assert!(!wire(&requests[0]).contains(updated_body));
-    assert_eq!(text_of(&results(&requests[1]).last().unwrap().content), updated_body);
+    assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), updated_body);
     harness.shutdown().await;
 
     let restarted = Harness::builder().journal(journal.clone()).build();
@@ -633,7 +633,7 @@ async fn reader_only_binding_refreshes_policy_owned_prompts_on_resume_without_to
     }
     assert!(wire(&requests[0]).contains(REVIEW));
     assert!(!wire(&requests[0]).contains(BUILD));
-    assert_eq!(text_of(&results(&requests[1]).last().unwrap().content), BUILD);
+    assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), BUILD);
     assert!(new_handle.snapshot().messages.iter().all(|message| message.role != Role::System));
     assert!(
         !journal.records().iter().any(|record| record.event.as_any().is::<ContextCheckpoint>())

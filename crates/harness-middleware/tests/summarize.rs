@@ -681,7 +681,7 @@ impl Policy for AcceptReasonedSummary {
         let request = session.build_request().await?;
         let summary = &request.messages[0];
         assert_eq!(summary.role, Role::User);
-        assert!(summary.text().ends_with("Final summary."));
+        assert!(summary.text().ends_with("summary."));
         assert!(!summary.text().contains("PRIVATE_REASONING"));
         assert!(!summary.text().contains("OPAQUE_REASONING"));
         assert!(summary.content.iter().all(|b| b.as_any().is::<Text>()));
@@ -699,17 +699,20 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
     let redacted =
         || Box::new(RedactedThinking { data: "OPAQUE_REASONING".repeat(100) }) as Box<dyn Block>;
     let text = || Box::new(Text { text: "Final summary.".into() }) as Box<dyn Block>;
-    let cases: Vec<Content> = vec![
-        vec![thinking(), text()],
-        vec![redacted(), text()],
-        vec![
-            thinking(),
-            Box::new(Text { text: "Final ".into() }),
-            redacted(),
-            Box::new(Text { text: "summary.".into() }),
-        ],
+    let cases: Vec<(Content, &str)> = vec![
+        (vec![thinking(), text()], "Final summary."),
+        (vec![redacted(), text()], "Final summary."),
+        (
+            vec![
+                thinking(),
+                Box::new(Text { text: "Final".into() }),
+                redacted(),
+                Box::new(Text { text: "summary.".into() }),
+            ],
+            "Final\nsummary.",
+        ),
     ];
-    for content in cases {
+    for (content, expected) in cases {
         let journal = MemoryJournal::new();
         let harness = Harness::builder().journal(journal.clone()).build();
         let summary = Summarize::new(ScriptedProvider::new([Step::text("provider reply")]), 0)
@@ -743,7 +746,7 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
             .message
             .as_ref()
             .unwrap();
-        assert_eq!(result.text(), "Final summary.");
+        assert_eq!(result.text(), expected);
         assert_eq!(result.content.len(), 1);
         assert!(result.content[0].as_any().is::<Text>());
         harness.shutdown().await;

@@ -25,7 +25,7 @@ use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
-use harness_core::text_of;
+use harness_core::render_text;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -192,7 +192,7 @@ async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     );
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>().cloned();
     let result = result.expect("the dispatch's tool message is journaled");
-    assert_eq!((text_of(&result.content).as_str(), result.is_error), ("interrupted", true));
+    assert_eq!((render_text(&result.content).as_str(), result.is_error), ("interrupted", true));
 }
 
 /// A tool that spawns an [`UntilCancelled`] sub-agent, detached if `detached`, and returns its id.
@@ -237,7 +237,7 @@ async fn a_detached_sub_agent_outlives_its_parent_and_names_the_tool_use_that_sp
         parent.join().await.unwrap();
         let tool_message = provider.requests()[1].messages.last().unwrap().clone();
         let result = tool_message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
-        let child: harness_core::AgentId = text_of(&result.content).parse().unwrap();
+        let child: harness_core::AgentId = render_text(&result.content).parse().unwrap();
 
         let spawned = journal.events_of(child);
         let spawned = spawned[0].as_any().downcast_ref::<harness_core::AgentSpawned>().unwrap();
@@ -342,6 +342,6 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
         let history = harness_core::project(records);
         let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
-        assert_eq!(text_of(&result.unwrap().content), "interrupted");
+        assert_eq!(render_text(&result.unwrap().content), "interrupted");
     }
 }

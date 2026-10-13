@@ -17,7 +17,7 @@ use harness_core::ToolError;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
-use harness_core::text_of;
+use harness_core::render_text;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
 use harness_middleware::OutputValidator;
@@ -50,7 +50,7 @@ async fn run_one_call(
     let tool_msg = requests[1].messages.last().unwrap();
     assert_eq!(tool_msg.role, Role::Tool);
     let result = tool_msg.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
-    (text_of(&result.content), result.is_error)
+    (render_text(&result.content), result.is_error)
 }
 
 #[derive(Default)]

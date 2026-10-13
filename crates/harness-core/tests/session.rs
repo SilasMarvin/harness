@@ -219,7 +219,10 @@ async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
     assert_eq!(requested.input, json!({"text": "hi"}));
     let done = find("tool_call_completed").unwrap();
     let done = done.as_any().downcast_ref::<harness_core::ToolCallCompleted>().unwrap();
-    assert_eq!((harness_core::text_of(&done.content), done.is_error), ("echoed: hi".into(), false));
+    assert_eq!(
+        (harness_core::render_text(&done.content), done.is_error),
+        ("echoed: hi".into(), false)
+    );
     harness.shutdown().await;
 }
 
@@ -430,7 +433,9 @@ impl Policy for AnswerThreeWays {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let results = |session: &Session, outcome: &Outcome| -> Vec<(String, String, bool)> {
             let results = session.tool_results(outcome).into_iter();
-            results.map(|r| (r.id.clone(), harness_core::text_of(&r.content), r.is_error)).collect()
+            results
+                .map(|r| (r.id.clone(), harness_core::render_text(&r.content), r.is_error))
+                .collect()
         };
         let request = session.build_request().await?;
         let sampled = session.sample(request.clone()).await?;

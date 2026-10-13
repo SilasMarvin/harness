@@ -289,7 +289,7 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
         .unwrap();
     let reply =
         harness.endpoint().request(&resumed.address(), text("two"), Duration::from_secs(3)).await;
-    assert_eq!(harness_core::text_of(reply.unwrap().content()), "two answered");
+    assert_eq!(harness_core::render_text(reply.unwrap().content()), "two answered");
     resumed.close();
     assert_eq!(resumed.join().await.unwrap().text(), "two answered");
     assert_eq!(provider.calls(), 1);

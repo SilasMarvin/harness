@@ -13,7 +13,6 @@ use crate::content::Content;
 use crate::content::Image;
 use crate::content::Json;
 use crate::content::Text;
-use crate::content::block_type;
 use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
@@ -212,39 +211,30 @@ impl Clone for Part {
 }
 
 impl std::fmt::Display for ToolValue {
-    /// The value as text: a string as itself, other JSON compactly, a text block as its text,
-    /// any other block as a placeholder naming its type, and a list one part per line.
+    /// The value as [`render_text`](crate::render_text) shows the content the model sees: a
+    /// string as itself, other JSON compactly, a block as its text form or not at all, and a list
+    /// one part per line.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ToolValue::Json(value) => fmt_json(value, f),
-            ToolValue::Block(block) => fmt_block(block.as_ref(), f),
-            ToolValue::Parts(parts) => {
-                for (i, part) in parts.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str("\n")?;
-                    }
-                    match part {
-                        Part::Json(value) => fmt_json(value, f)?,
-                        Part::Block(block) => fmt_block(block.as_ref(), f)?,
-                    }
-                }
-                Ok(())
-            }
-        }
+        let lines: Vec<String> = match self {
+            ToolValue::Json(value) => vec![render_json(value)],
+            ToolValue::Block(block) => block.render_text().into_iter().collect(),
+            ToolValue::Parts(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::Json(value) => Some(render_json(value)),
+                    Part::Block(block) => block.render_text(),
+                })
+                .collect(),
+        };
+        f.write_str(&lines.join("\n"))
     }
 }
 
-fn fmt_json(value: &Value, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// `value` as the block [`json_block`] makes of it renders, without making it.
+fn render_json(value: &Value) -> String {
     match value {
-        Value::String(text) => f.write_str(text),
-        value => write!(f, "{value}"),
-    }
-}
-
-fn fmt_block(block: &dyn Block, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match block.as_any().downcast_ref::<Text>() {
-        Some(text) => f.write_str(&text.text),
-        None => write!(f, "[{} block]", block_type(block)),
+        Value::String(text) => text.clone(),
+        value => value.to_string(),
     }
 }
 

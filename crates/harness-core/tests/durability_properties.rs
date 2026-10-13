@@ -45,7 +45,7 @@ use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
-use harness_core::text_of;
+use harness_core::render_text;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -488,7 +488,7 @@ fn check_results(
         let uses = assistant.tool_uses();
         for result in results_of(message) {
             let tool_use = uses.iter().find(|call| call.id == result.id).expect("paired result");
-            let text = text_of(&result.content);
+            let text = render_text(&result.content);
             let ok = match (text.as_str(), result.is_error) {
                 ("cancelled", true) => {
                     cancelled_batch.as_ref().is_some_and(|range| range.contains(&i))
@@ -736,7 +736,7 @@ async fn run_case(plan: Plan) {
     assert!(
         full[first_run..]
             .iter()
-            .all(|m| results_of(m).iter().all(|r| text_of(&r.content) != "cancelled")),
+            .all(|m| results_of(m).iter().all(|r| render_text(&r.content) != "cancelled")),
         "nothing is cancelled after the resume"
     );
     let resumed_script: Vec<StepPlan> = rest.iter().cloned().chain([StepPlan::Final]).collect();
@@ -762,7 +762,7 @@ async fn run_case(plan: Plan) {
         .iter()
         .flat_map(|m| results_of(m))
         .filter(|r| {
-            r.is_error && ["cancelled", "interrupted"].contains(&text_of(&r.content).as_str())
+            r.is_error && ["cancelled", "interrupted"].contains(&render_text(&r.content).as_str())
         })
         .map(|r| r.id.as_str())
         .collect();
