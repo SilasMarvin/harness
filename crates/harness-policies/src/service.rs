@@ -97,8 +97,8 @@ impl Policy for Service {
                 let cx = session.cx();
                 // The requester may have stopped waiting; nobody else needs the reply.
                 let _ = match &result {
-                    Ok(message) => cx.reply(&delivery, clone_content(&message.content)).await,
-                    Err(e) => cx.reply_error(&delivery, e.to_string()).await,
+                    Ok(message) => cx.reply(&delivery, clone_content(&message.content)),
+                    Err(e) => cx.reply_error(&delivery, e.to_string()),
                 };
             }
         }

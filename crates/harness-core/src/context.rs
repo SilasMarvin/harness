@@ -255,7 +255,7 @@ impl Cx {
 
     /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
     /// [`Error::UnknownAgent`] when nothing at `to` accepts signals.
-    pub async fn send(&self, to: AgentId, content: Content) -> Result<()> {
+    pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
         let delivery = Delivery::new(self.agent_id(), content, None, None);
         self.inner.rt.router.deliver(to, Signal::Deliver(delivery))
     }
@@ -302,13 +302,13 @@ impl Cx {
 
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
     /// reply and [`Error::RequestWithdrawn`] if the sender has stopped waiting.
-    pub async fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
+    pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
         crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, false)
     }
 
     /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding `message`. Fails as [`reply`](Self::reply) does.
-    pub async fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
+    pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
         let content = crate::content::text_content(message);
         crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, true)
     }

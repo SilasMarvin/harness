@@ -259,6 +259,8 @@ Agents address each other by `AgentId`: `send`, `request`, and `interrupt` take 
 - **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
 - **`interrupt`** queues `Signal::Interrupt`: a request to stop, which the recipient's policy interprets.
 
+Inboxes are unbounded, so `send`, `reply`, and `interrupt` are synchronous: they queue the signal and return, and can be called from code that cannot await, such as a GUI's event handler. `request` waits for its reply.
+
 What an agent does with inbox messages is its policy's choice. `Service` runs a turn on each one and answers requests with the turn's final message; `Collaborative` folds them into its history as it works.
 
 ```mermaid

@@ -47,7 +47,7 @@ async fn service_two_agents_exchange_messages() {
     let b_handle = harness.spawn(b_agent).execute().await.unwrap();
     let a_id = a_handle.id();
     let b_id = b_handle.id();
-    main.send(a_id, text("hi a")).await.unwrap();
+    main.send(a_id, text("hi a")).unwrap();
     a_handle.close();
     b_handle.close();
     let events = harness_testing::drain_bus(rx, 2, Duration::from_secs(3)).await;
@@ -81,7 +81,7 @@ async fn service_calls_model_again_after_tool_dispatch() {
     let main = harness.endpoint();
     let agent = Agent::new(provider.clone(), Arc::new(Service::new())).tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
-    main.send(handle.id(), text("use echo")).await.unwrap();
+    main.send(handle.id(), text("use echo")).unwrap();
     main.interrupt(handle.id()).unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
@@ -100,9 +100,9 @@ async fn close_then_join_ends_a_service_after_its_queued_work() {
     let main = harness.endpoint();
     let handle = harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await;
     let mut handle = handle.unwrap();
-    main.send(handle.id(), text("question")).await.unwrap();
+    main.send(handle.id(), text("question")).unwrap();
     handle.close();
-    let err = main.send(handle.id(), text("too late")).await.unwrap_err();
+    let err = main.send(handle.id(), text("too late")).unwrap_err();
     assert!(matches!(err, harness_core::Error::UnknownAgent(_)), "{err:?}");
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
@@ -329,7 +329,7 @@ async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
     let provider = ScriptedProvider::new([rate_limited()]);
     let agent = Agent::new(provider, Arc::new(Service::new()));
     let mut first = harness.spawn(agent).execute().await.unwrap();
-    main.send(first.id(), text("one")).await.unwrap();
+    main.send(first.id(), text("one")).unwrap();
     first.close();
     first.join().await.unwrap();
 
