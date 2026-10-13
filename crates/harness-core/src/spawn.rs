@@ -36,6 +36,7 @@ use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::Harness;
 use crate::runtime::RuntimeShared;
+use crate::session::INTERRUPTED;
 
 /// Something agents can be spawned from: [`Harness`] for root agents and
 /// [`Cx`](crate::Cx) for sub-agents. Sealed; [`SpawnBuilder::execute`] calls it.
@@ -212,7 +213,7 @@ fn interrupted_results(agent: AgentId, history: &[Arc<Message>]) -> Result<Optio
     let results = pending
         .into_iter()
         .map(|id| {
-            let text: Box<dyn Block> = Box::new(Text { text: "interrupted".into() });
+            let text: Box<dyn Block> = Box::new(Text { text: INTERRUPTED.into() });
             ToolResult { id, content: vec![text], is_error: true }
         })
         .collect();

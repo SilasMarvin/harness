@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -138,7 +140,7 @@ impl Policy for Inspect {
                 .as_any()
                 .downcast_ref::<ToolResult>()
                 .unwrap();
-            assert_eq!(render_text(&block.content), "interrupted");
+            assert_eq!(render_text(&block.content), common::INTERRUPTED);
         }
         Ok(Arc::new(Message::assistant("inspected")))
     }

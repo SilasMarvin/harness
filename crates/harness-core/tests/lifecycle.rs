@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
 use harness_core::Agent;
@@ -192,7 +193,7 @@ async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     );
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>().cloned();
     let result = result.expect("the dispatch's tool message is journaled");
-    assert_eq!((render_text(&result.content).as_str(), result.is_error), ("interrupted", true));
+    assert_eq!((render_text(&result.content).as_str(), result.is_error), (INTERRUPTED, true));
 }
 
 /// A tool that spawns an [`UntilCancelled`] sub-agent, detached if `detached`, and returns its id.
@@ -342,6 +343,6 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
         let history = harness_core::transcript(records);
         let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
-        assert_eq!(render_text(&result.unwrap().content), "interrupted");
+        assert_eq!(render_text(&result.unwrap().content), INTERRUPTED);
     }
 }

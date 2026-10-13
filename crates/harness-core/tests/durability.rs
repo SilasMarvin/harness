@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
 use common::event_kind;
@@ -661,7 +662,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
             .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
             .collect();
         let expected: Vec<(String, String, bool)> =
-            interrupted.iter().map(|id| (id.to_string(), "interrupted".into(), true)).collect();
+            interrupted.iter().map(|id| (id.to_string(), INTERRUPTED.into(), true)).collect();
         assert_eq!(repaired, expected);
 
         let journaled = labels(&journal.events_of(id));
