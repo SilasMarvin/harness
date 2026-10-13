@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -419,14 +421,25 @@ impl std::fmt::Debug for Address {
 /// An inbox reserved ahead of a spawn, so peers can be given its [`Address`] before the agent
 /// exists. Reserve one under a fresh id with [`Harness::mailbox`](crate::Harness::mailbox) or
 /// [`Cx::mailbox`](crate::Cx::mailbox); the id is registered immediately, so signals sent before
-/// the spawn are queued. Pass it to
-/// [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and the spawned agent takes this id.
-/// Dropping an unspawned mailbox closes it, unregisters the id, and fails requests sent to it
-/// with [`Error::NoReply`].
+/// the spawn are queued. Pass it to [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and the
+/// spawned agent takes this id and the signals queued for it.
+///
+/// A spawn that fails before the agent takes the inbox, in spawn middleware or while the agent
+/// is being validated, leaves it reserved, so the spawn can be retried. Once an agent has taken
+/// it, spawning into it again fails with [`Error::InvalidSpawn`]. Dropping the mailbox before an
+/// agent takes it closes it, unregisters the id, and fails requests sent to it with
+/// [`Error::NoReply`]; after that, dropping it does nothing.
 pub struct Mailbox {
+    reservation: Arc<Reservation>,
+}
+
+/// A registered inbox, unregistered when the last [`Mailbox`] sharing it drops unless an agent
+/// has taken it.
+struct Reservation {
     id: AgentId,
-    inbox: Option<Inbox>,
+    inbox: Inbox,
     router: Arc<Router>,
+    taken: AtomicBool,
 }
 
 impl Mailbox {
@@ -438,37 +451,52 @@ impl Mailbox {
     pub(crate) fn adopt(router: Arc<Router>, id: AgentId) -> Result<Self> {
         let inbox = Inbox::new();
         router.register(id, Route { shared: inbox.shared.clone() })?;
-        Ok(Self { id, inbox: Some(inbox), router })
+        let reservation = Reservation { id, inbox, router, taken: AtomicBool::new(false) };
+        Ok(Self { reservation: Arc::new(reservation) })
     }
 
     /// The id the spawned agent will take.
     pub fn id(&self) -> AgentId {
-        self.id
+        self.reservation.id
     }
 
     /// The address of the reserved inbox.
     pub fn address(&self) -> Address {
-        Address::new(self.id, self.router.clone())
+        Address::new(self.reservation.id, self.reservation.router.clone())
     }
 
-    pub(crate) fn into_parts(mut self) -> (AgentId, Inbox, Arc<Router>) {
-        let inbox = self.inbox.take().expect("a mailbox owns its inbox until split");
-        (self.id, inbox, self.router.clone())
+    /// Another handle on the same reservation, which stays registered while either is alive.
+    pub(crate) fn share(&self) -> Self {
+        Self { reservation: self.reservation.clone() }
+    }
+
+    /// Take the inbox for an agent, which then owns the registration. Fails with
+    /// [`Error::InvalidSpawn`] if an agent already took it.
+    pub(crate) fn take(&self) -> Result<(AgentId, Inbox, Arc<Router>)> {
+        let Reservation { id, inbox, router, taken } = &*self.reservation;
+        if taken.swap(true, Ordering::SeqCst) {
+            return Err(Error::InvalidSpawn(format!("mailbox {id} already belongs to an agent")));
+        }
+        Ok((*id, Inbox { shared: inbox.shared.clone() }, router.clone()))
+    }
+
+    fn inbox(&self) -> &Inbox {
+        &self.reservation.inbox
     }
 }
 
-impl Drop for Mailbox {
+impl Drop for Reservation {
     fn drop(&mut self) {
-        if let Some(inbox) = self.inbox.take() {
+        if !*self.taken.get_mut() {
             self.router.unregister(self.id);
-            inbox.shared.finish();
+            self.inbox.shared.finish();
         }
     }
 }
 
 impl std::fmt::Debug for Mailbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mailbox").field("id", &self.id).finish()
+        f.debug_struct("Mailbox").field("id", &self.id()).finish()
     }
 }
 
@@ -489,7 +517,7 @@ impl Endpoint {
     }
 
     fn inbox(&self) -> &Inbox {
-        self.mailbox.inbox.as_ref().expect("an endpoint's mailbox is never split")
+        self.mailbox.inbox()
     }
 
     pub(crate) fn shared(&self) -> &Arc<InboxShared> {
@@ -498,7 +526,7 @@ impl Endpoint {
 
     /// Its id, which [`Delivery::from`] reports for what it sends.
     pub fn id(&self) -> AgentId {
-        self.mailbox.id
+        self.mailbox.id()
     }
 
     /// Its address, for agents to send to.
@@ -541,13 +569,14 @@ impl Endpoint {
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
     /// reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
     pub async fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
-        reply(&self.mailbox.router, self.id(), to, content, false)
+        reply(&self.mailbox.reservation.router, self.id(), to, content, false)
     }
 
     /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding `message`. Fails as [`reply`](Self::reply) does.
     pub async fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
-        reply(&self.mailbox.router, self.id(), to, crate::content::text_content(message), true)
+        let router = &self.mailbox.reservation.router;
+        reply(router, self.id(), to, crate::content::text_content(message), true)
     }
 }
 
@@ -577,7 +606,7 @@ mod tests {
     async fn address_send_delivers_to_inbox() {
         let (_router, mailbox) = reserve();
         let addr = mailbox.address();
-        let (_, inbox, _) = mailbox.into_parts();
+        let (_, inbox, _) = mailbox.take().unwrap();
         addr.send(Signal::Deliver(Delivery::new(None, text("hi"), None, None))).await.unwrap();
         match inbox.recv().await.unwrap() {
             Signal::Deliver(d) => assert_eq!(d.content().len(), 1),
@@ -705,7 +734,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_inbox_is_unknown_to_senders() {
         let (router, mailbox) = reserve();
-        mailbox.inbox.as_ref().unwrap().shared.close();
+        mailbox.inbox().shared.close();
         let err = router.deliver(mailbox.id(), Signal::Interrupt).unwrap_err();
         assert!(matches!(err, Error::UnknownAgent(id) if id == mailbox.id()), "got: {err:?}");
     }

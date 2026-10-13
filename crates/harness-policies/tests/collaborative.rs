@@ -53,7 +53,7 @@ async fn interrupt_before_first_call_ends_without_calling_model() {
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()));
     let seed = vec![Arc::new(Message::user("hi")), Arc::new(Message::assistant("earlier"))];
-    let mut handle = harness.spawn(agent).history(seed).inbox(mailbox).execute().await.unwrap();
+    let mut handle = harness.spawn(agent).history(seed).inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -74,7 +74,7 @@ async fn interrupt_during_run_ends_before_next_model_call() {
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()))
         .tool(Arc::new(InterruptSelf { addr: mailbox.address() }));
-    let mut handle = harness.spawn(agent).prompt("go").inbox(mailbox).execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -98,7 +98,7 @@ async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()))
         .tool(Arc::new(InterruptSelf { addr: mailbox.address() }));
-    let mut handle = harness.spawn(agent).prompt("go").inbox(mailbox).execute().await.unwrap();
+    let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await

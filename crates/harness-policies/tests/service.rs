@@ -183,7 +183,7 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     assert!(matches!(gave_up, Err(harness_core::Error::TimedOut)));
 
     let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
-    let service = harness.spawn(agent).inbox(mailbox).execute().await.unwrap();
+    let service = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
     let reply = main.request(&to, text("late"), Duration::from_secs(3)).await.unwrap();
     assert_eq!(reply.text(), "served");
     assert_eq!(provider.calls(), 1, "the withdrawn request was never served");

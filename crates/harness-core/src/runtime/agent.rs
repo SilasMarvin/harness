@@ -218,18 +218,6 @@ impl Terminal<Spawn> for SpawnTerminal {
         }
         let tools = Arc::new(ToolSet::new(tools)?);
 
-        let scope = req.parent_scope.child();
-        let mailbox = match req.inbox {
-            Some(mailbox) => mailbox,
-            None => shared.mailbox(),
-        };
-        let address = mailbox.address();
-        let (child_id, inbox, router) = mailbox.into_parts();
-        let running = Running { id: child_id, inbox: inbox.shared().clone(), router };
-        let live = req.reservation;
-        let scopes = req.scopes;
-        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
-
         let is_resumed = req.resumed.is_some();
         let resumed = req.resumed.unwrap_or_default();
         let instructions =
@@ -245,6 +233,22 @@ impl Terminal<Spawn> for SpawnTerminal {
             .unwrap_or(0)
             .checked_add(added_turns)
             .ok_or_else(|| Error::InvalidSpawn("turn counter exhausted".into()))?;
+
+        // Spawn middleware and validation run before the mailbox is taken, so a spawn they reject
+        // leaves the reservation for a retry. Journaling the spawn comes after, and a failure
+        // there consumes it.
+        let mailbox = match req.inbox {
+            Some(mailbox) => mailbox,
+            None => shared.mailbox(),
+        };
+        let address = mailbox.address();
+        let (child_id, inbox, router) = mailbox.take()?;
+        let running = Running { id: child_id, inbox: inbox.shared().clone(), router };
+        let scope = req.parent_scope.child();
+        let live = req.reservation;
+        let scopes = req.scopes;
+        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
+
         let child_cx = Cx::for_agent(
             child_id,
             req.lineage.clone(),
