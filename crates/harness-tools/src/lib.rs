@@ -1,6 +1,11 @@
 //! Reference file, shell, and task tools, configured and registered by the caller.
 //! Tools run unconfined with the host process's authority.
 //! See [`WriteFileTool`] for file replacement behavior and platform requirements.
+//!
+//! A failed call reaches the model as its error result. A failure the model can act on, such as a
+//! missing file, is a JSON object whose `kind` names it, such as
+//! `{"kind":"file_not_found","path":"/tmp/x"}`, so the model can branch on it and read its fields;
+//! any other failure is a message. A cancelled call is reported to the runtime as stopped.
 
 pub mod bash;
 pub mod edit_file;
@@ -12,7 +17,7 @@ pub mod write_file;
 pub use bash::BashOptions;
 pub use bash::BashTool;
 pub use edit_file::EditFileTool;
-pub use error::Error;
+pub use error::BuildError;
 pub use filesystem::FileOptions;
 pub use read_file::ReadFileOptions;
 pub use read_file::ReadFileTool;

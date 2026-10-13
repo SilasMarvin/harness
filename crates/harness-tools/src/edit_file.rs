@@ -7,8 +7,9 @@ use harness_core::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::Error;
+use crate::BuildError;
 use crate::FileOptions;
+use crate::error::invalid_arguments;
 use crate::filesystem;
 use crate::text_edits::Edit;
 use crate::text_edits::apply_edits;
@@ -40,12 +41,12 @@ pub struct EditFileTool {
 
 impl EditFileTool {
     /// Creates an editor with an absolute working directory and a 10 MiB file limit.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, Error> {
+    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, BuildError> {
         Self::with_options(cwd, FileOptions::default())
     }
 
     /// Creates an editor with an absolute working directory and explicit file limits.
-    pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, Error> {
+    pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, BuildError> {
         options.validate()?;
         Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options })
     }
@@ -66,7 +67,7 @@ impl Tool for EditFileTool {
     async fn call(&self, input: EditFileInput, cx: Cx) -> Result<String, ToolError> {
         let EditFileInput { file_path, edits } = input;
         if edits.is_empty() {
-            return Err(filesystem::invalid("edits must contain at least one replacement").into());
+            return Err(invalid_arguments("edits must contain at least one replacement"));
         }
         let path = filesystem::resolve_path(&self.cwd, &file_path)?;
         let max_bytes = self.options.max_file_bytes;
@@ -79,6 +80,5 @@ impl Tool for EditFileTool {
             Ok(format!("Successfully replaced {} block(s) in {}.", edits.len(), path.display()))
         })
         .await
-        .map_err(Into::into)
     }
 }

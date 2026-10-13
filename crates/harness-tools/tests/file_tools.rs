@@ -4,6 +4,7 @@ use harness_core::DynTool;
 use harness_core::Harness;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
+use harness_tools::BuildError;
 use harness_tools::EditFileTool;
 use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
@@ -158,27 +159,30 @@ async fn binary_and_oversized_reads_fail_and_output_limits_apply() {
 #[test]
 fn invalid_configuration_fails_at_construction() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(ReadFileTool::new("relative").is_err());
-    assert!(BashTool::new(dir.path().join("absent")).is_err());
-    assert!(WriteFileTool::with_options(dir.path(), FileOptions { max_file_bytes: 0 }).is_err());
-    assert!(
+    assert!(matches!(ReadFileTool::new("relative"), Err(BuildError::NotADirectory(_))));
+    assert!(matches!(BashTool::new(dir.path().join("absent")), Err(BuildError::NotADirectory(_))));
+    assert!(matches!(
+        WriteFileTool::with_options(dir.path(), FileOptions { max_file_bytes: 0 }),
+        Err(BuildError::InvalidOptions(_))
+    ));
+    assert!(matches!(
         ReadFileTool::with_options(
             dir.path(),
             ReadFileOptions { max_lines: 0, ..Default::default() }
-        )
-        .is_err()
-    );
-    assert!(
+        ),
+        Err(BuildError::InvalidOptions(_))
+    ));
+    assert!(matches!(
         ReadFileTool::with_options(
             dir.path(),
             ReadFileOptions { max_output_bytes: 0, ..Default::default() }
-        )
-        .is_err()
-    );
-    assert!(
-        BashTool::with_options(dir.path(), BashOptions { max_timeout_ms: 1, ..Default::default() })
-            .is_err()
-    );
+        ),
+        Err(BuildError::InvalidOptions(_))
+    ));
+    assert!(matches!(
+        BashTool::with_options(dir.path(), BashOptions { max_timeout_ms: 1, ..Default::default() }),
+        Err(BuildError::InvalidOptions(_))
+    ));
 }
 
 #[cfg(unix)]

@@ -229,15 +229,3 @@ impl From<Stop> for Error {
         }
     }
 }
-
-impl From<std::io::Error> for ToolError {
-    fn from(e: std::io::Error) -> Self {
-        ToolError::message(e.to_string())
-    }
-}
-
-impl From<serde_json::Error> for ToolError {
-    fn from(e: serde_json::Error) -> Self {
-        ToolError::message(e.to_string())
-    }
-}

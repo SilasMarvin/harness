@@ -8,8 +8,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::Error;
+use crate::BuildError;
 use crate::FileOptions;
+use crate::error::invalid_arguments;
 use crate::filesystem;
 
 /// The `write_file` tool. Runs unconfined with the host process's authority.
@@ -28,12 +29,12 @@ pub struct WriteFileTool {
 
 impl WriteFileTool {
     /// Creates a writer with an absolute working directory and a 10 MiB file limit.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, Error> {
+    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, BuildError> {
         Self::with_options(cwd, FileOptions::default())
     }
 
     /// Creates a writer with explicit file limits.
-    pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, Error> {
+    pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, BuildError> {
         options.validate()?;
         Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options })
     }
@@ -77,13 +78,12 @@ impl Tool for WriteFileTool {
         filesystem::check_size(&path, content.len(), self.options.max_file_bytes)?;
         filesystem::mutate(cx.cancel_token(), move |cancel| {
             let parent =
-                path.parent().ok_or_else(|| filesystem::invalid("file path must have a parent"))?;
+                path.parent().ok_or_else(|| invalid_arguments("file path must have a parent"))?;
             std::fs::create_dir_all(parent)
                 .map_err(|e| filesystem::io_error("create directory", parent, e))?;
             filesystem::atomic_write(&path, content.as_bytes(), &cancel)?;
             Ok(WriteFileOutput { path: path.display().to_string(), bytes_written: content.len() })
         })
         .await
-        .map_err(Into::into)
     }
 }
