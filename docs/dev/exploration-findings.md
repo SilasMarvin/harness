@@ -217,14 +217,14 @@ ergonomics before doing any work, and recovery after a crash, which the docs did
 | Adding to each request meant copying the turn loop | `run_until_end_turn(session, shape)` shapes each request | #13 |
 | `StructuredOutput` never told the model the shape | `new()` sends `T`'s schema with each request, not journaled; `described_by_prompt()` for a `T` without one | #13 |
 | Agents hit `TurnLimit` mid-task without warning | `TurnLimit::warn_within` | #13 |
-| `tools.f()` without arguments failed | Passes `{}`; such a parameter is optional in the declaration | #15 |
-| The model did not know a run's limits | Limits in the description; every refusal names its number | #15 |
-| `Promise.all` over a write tool applied eight writes, then failed | Calls past `max_pending` or `pending_bytes` wait and start in order; `max_calls` stays a hard limit | #15 |
-| A tool's rejection had no program stack | Built in `callTool`: `tools.<name> failed: …`, `error.tool` | #15 |
-| A returned `NativeImage` reached the model as base64 text | A top-level one is an image; one nested in the value fails with "use image()" | #15 |
-| `const tools = …` clashed with the global; first-line columns were off | Body wrapped in a block; columns corrected | #15 |
-| A thrown non-`Error` was described with `String()` | Described as JSON | #15 |
-| Nested tools called as top-level tools (6 of 7 logs); enum variant docs dropped | Sections titled `tools.<name>`; union member descriptions rendered, tag first | #15 |
+| `tools.f()` without arguments failed | Passes `{}`; such a parameter is optional in the declaration | #14 |
+| The model did not know a run's limits | Limits in the description; every refusal names its number | #14 |
+| `Promise.all` over a write tool applied eight writes, then failed | Calls past `max_pending` or `pending_bytes` wait and start in order; `max_calls` stays a hard limit | #14 |
+| A tool's rejection had no program stack | Built in `callTool`: `tools.<name> failed: …`, `error.tool` | #14 |
+| A returned `NativeImage` reached the model as base64 text | A top-level one is an image; one nested in the value fails with "use image()" | #14 |
+| `const tools = …` clashed with the global; first-line columns were off | Body wrapped in a block; columns corrected | #14 |
+| A thrown non-`Error` was described with `String()` | Described as JSON | #14 |
+| Nested tools called as top-level tools (6 of 7 logs); enum variant docs dropped | Sections titled `tools.<name>`; union member descriptions rendered, tag first | #14 |
 | Duplicate tool names and non-object inputs were accepted | `ToolSet::new` returns a `Result` (`Error::InvalidTools`); `harness_core::Empty` | #14 |
 | `impl Tool` without `#[async_trait]` failed with an opaque E0195 | `Tool::call` is a plain `async fn`; no attribute | #14 |
 | `?` on a foreign error in a tool | `ToolError::message` takes any `Display`: `.map_err(ToolError::message)?` | #14 |
@@ -239,45 +239,32 @@ ergonomics before doing any work, and recovery after a crash, which the docs did
 | Agents had no readable label in the journal | `Agent::name`, `Cx::agent_name` | #16 |
 | `Custom` looked durable and was not | A `CustomEvent` type, sent with `Cx::emit` or journaled with `Cx::record`, read back with `Record::custom`; `Event` is sealed | #16 |
 | A phased policy could not narrow its tools | `dispatch` runs only the tools the policy's request offered | #16 |
-| A lagging observer lost an `AgentSpawned` | Telemetry is dropped first | #16 |
+| A lagging observer lost an `AgentSpawned` | One `Harness::subscribe() -> Events` that drops telemetry first, replacing `Observer` and the broadcast channel | #16 |
 | Sends queued at finish vanished silently; a request to self hung | `DeliveryDropped`, `Session::discard`; `Error::RequestToSelf` | #16 |
 | A replacement ending in unanswered tool calls blamed the policy | Reported as an invalid checkpoint | #16 |
 | The model read `interrupted` as done | "interrupted: the process stopped while this call ran; it may or may not have taken effect" | #16 |
-| `&handle.address()` inside `join!` failed with E0716 | `AgentHandle::address` returns `&Address` | #16 |
+| `&handle.address()` inside `join!` failed with E0716 | Agents are addressed by `AgentId`; `Address` removed | #16 |
 | No README, crate example or crash-recovery guide; architecture.md showed three chains | Root README, `harness_core` example, three examples, crash recovery, rewinds, `Service`, `Harness`, `Cache` and `reply_error` caveats, code mode's build profile | #17 |
 
 ### API simplification
 
-A later pass removed every second way to do the same thing, editing the open PRs in place:
+A pass over the new and existing API removed every second way to do one thing:
 
-- P1 (#13): one `run_until_end_turn(session, shape)`.
-- P2 (#15): `CodeToolBuilder::tool(Arc<dyn DynTool>)` is the only way to add a code tool's tools.
-- P3 (#14): `tool_fn` and `FnTool` removed; a typed tool is an `impl Tool`.
-- P4 (#14): `ResultExt` removed; `ToolError::message` takes any `Display`.
-- P5 (#14): `input_schema_for` and `output_schema_for`, named by direction; `schema_for` removed.
-- P6 (#14): one text rule, `render_text`, which `Message::text` and `Delivery::text` use;
-  `text_of` removed.
-- P7 (#16): custom events are `CustomEvent` types sent with `Cx::emit` or `Cx::record` as one
-  `Custom` event; `Event` is sealed; `Session::discard`.
-- P8 (#16): the policy's request binds which tools `dispatch` runs; `Session::offer` removed.
+- One way to write a typed tool (`impl Tool`, no `tool_fn`), one conversion for foreign errors
+  (`.map_err(ToolError::message)`), two schema functions named by direction, one text rule
+  (`render_text`), one way to add a code tool's tools (#14).
+- The reference tools return `ToolError` directly; each reference crate's construction error is
+  a `BuildError`; `Skills` is itself the `read_skill` tool; `ValidateOutput` removed (#14).
+- Custom events are `CustomEvent` types and `Event` is sealed; the request binds which tools
+  `dispatch` runs; one event subscription; `CancelCause` merged into `Stop`; agents addressed by
+  `AgentId`, with `Harness::send` removed and sends synchronous (#16).
+- Accessors that re-derive a reachable fact removed; `ToolInvoke` renamed `ToolCallReq` and
+  `SpawnBuilder::history` renamed `seed`; one path per type in every crate; one way to script a
+  provider in `harness-testing` (#21).
 
-Phase 2 follows as new PRs stacked on #17: one event subscription, messaging by `AgentId` with
-synchronous sends, one error per job in the tool crates, and one name and one path for each
-remaining concept.
+### Open
 
-### Design rounds
-
-These need a design before code:
-
-- Resolving interrupted calls on resume: a per-tool hook on `DynTool`, with `TaskTool` resolving
-  through its child.
-- A lossless stream scoped to one run.
-- A rewind primitive with stable marks.
-- Request cycles between agents.
-- `Session::records()`, so a policy reads its durable records on resume.
-- A typed `ErrorReply`.
-- A `Stop` for a finished parent.
-- Whether a resume should fail on, or apply, changed instructions or name.
+The open design questions are in [TODO.md](../../TODO.md).
 
 ### Declined
 
