@@ -169,7 +169,7 @@ pub(crate) fn tool_expression(name: &str) -> String {
 /// an object schema, or one without a type, with no required properties, references,
 /// combinations or literal values.
 fn takes_no_arguments(schema: &Value) -> bool {
-    let Some(fields) = schema.as_object() else { return schema == &Value::Bool(true) };
+    let Some(fields) = schema.as_object() else { return false };
     let object = fields.get("type").is_none_or(|kind| kind == "object");
     let required = fields.get("required").and_then(Value::as_array).is_some_and(|r| !r.is_empty());
     let combined = ["$ref", "allOf", "anyOf", "oneOf", "not", "enum", "const"]
@@ -785,7 +785,6 @@ declare const tools: {
     fn arguments_are_optional_when_the_schema_takes_an_empty_object() {
         for (input, optional) in [
             (json!({}), true),
-            (json!(true), true),
             (json!({"type": "object"}), true),
             (json!({"type": "object", "properties": {"a": {"type": "string"}}}), true),
             (json!({"type": "object", "required": [], "properties": {}}), true),
