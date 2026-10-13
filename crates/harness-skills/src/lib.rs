@@ -62,8 +62,8 @@ pub struct Skill {
 /// `read_skill` with its exact, case-sensitive name. An unknown name or invalid arguments fail the
 /// call. An agent that already has a tool named `read_skill` fails to spawn.
 ///
-/// Adding the tool for an empty catalog is harmless, since every read fails as unknown, but
-/// leaving it out keeps the request's tools unchanged; the caller decides.
+/// When you pass `new` no skills, skip `.tool(..)`: the model would see a `read_skill` tool and
+/// no skills to read, and every read would fail as unknown.
 #[derive(Clone, Debug)]
 pub struct Skills {
     catalog: Arc<Catalog>,
