@@ -33,8 +33,8 @@ use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
+use harness_core::render_text;
 use harness_core::text_content;
-use harness_core::text_of;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
 use harness_middleware::OutputValidator;
@@ -390,7 +390,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "{}: unexpected status {}: {}",
         case.name,
         result.is_error,
-        text_of(&result.content)
+        render_text(&result.content)
     );
     ensure!(
         provider.requests()[0].tools.len() == 1 && provider.requests()[0].tools[0].name == "code",
@@ -613,7 +613,7 @@ async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
     let message = handle.join().await?;
     let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
     ensure!(
-        result.is_error && text_of(&result.content).contains("unknown tool: echo"),
+        result.is_error && render_text(&result.content).contains("unknown tool: echo"),
         "unregistered tool did not fail lookup"
     );
     ensure!(trace.effects.load(Ordering::SeqCst) == 0, "direct tool executed");
@@ -669,7 +669,7 @@ async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() 
             .downcast_ref::<ToolResult>()
             .is_some_and(|result| result.id == "code-1"
                 && result.is_error
-                && text_of(&result.content).contains("interrupted")))),
+                && render_text(&result.content).contains("interrupted")))),
         "shutdown did not append an interrupted outer result"
     );
     Ok(())

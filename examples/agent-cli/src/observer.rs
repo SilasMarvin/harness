@@ -9,7 +9,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::AgentFinished;
 use harness_core::AgentSpawned;
-use harness_core::Block;
 use harness_core::Content;
 use harness_core::Event;
 use harness_core::Message;
@@ -17,9 +16,9 @@ use harness_core::MessageAppended;
 use harness_core::ModelCallStarted;
 use harness_core::Observer;
 use harness_core::Role;
-use harness_core::Text;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
+use harness_core::render_text;
 
 const INPUT_MAX: usize = 200;
 const TOOL_INPUT_MAX: usize = 150;
@@ -78,7 +77,7 @@ fn format_event(event: &dyn Event) -> Option<String> {
 fn format_message(msg: &Arc<Message>) -> Option<String> {
     match msg.role {
         Role::User => {
-            let t = text_of(&msg.content);
+            let t = render_text(&msg.content);
             if t.is_empty() { None } else { Some(format!("[user] {}", truncate(&t, INPUT_MAX))) }
         }
         Role::Assistant => format_assistant(&msg.content),
@@ -91,7 +90,7 @@ fn format_message(msg: &Arc<Message>) -> Option<String> {
 fn format_assistant(content: &Content) -> Option<String> {
     let tool_uses: Vec<&ToolUse> =
         content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolUse>()).collect();
-    let text = text_of(content);
+    let text = render_text(content);
 
     if !tool_uses.is_empty() {
         let mut lines = Vec::with_capacity(tool_uses.len() + 1);
@@ -119,7 +118,7 @@ fn format_tool_results(content: &Content) -> Option<String> {
     }
     let mut lines = Vec::with_capacity(results.len());
     for r in results {
-        let body = text_of(&r.content);
+        let body = render_text(&r.content);
         let marker = if r.is_error { "[tool] ← ERROR" } else { "[tool] ← ok" };
         let rendered = if body.is_empty() {
             marker.to_string()
@@ -129,16 +128,6 @@ fn format_tool_results(content: &Content) -> Option<String> {
         lines.push(rendered);
     }
     Some(lines.join("\n"))
-}
-
-fn text_of(content: &[Box<dyn Block>]) -> String {
-    let mut s = String::new();
-    for block in content {
-        if let Some(t) = block.as_any().downcast_ref::<Text>() {
-            s.push_str(&t.text);
-        }
-    }
-    s
 }
 
 fn truncate(s: &str, max: usize) -> String {

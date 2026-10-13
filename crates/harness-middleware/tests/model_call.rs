@@ -195,8 +195,8 @@ async fn lower_blocks_rewrites_matching_blocks_inside_tool_results_too() {
     let req = request(messages.clone());
     support::call(&harness, Arc::new(lower), terminal.clone(), req).await.unwrap();
     let out = terminal.requests().remove(0).messages;
-    assert_eq!(out[0].text(), "[image]hi");
+    assert_eq!(out[0].text(), "[image]\nhi");
     assert!(Arc::ptr_eq(&out[1], &messages[1]), "an untouched message is not copied");
     let result = out[2].content[0].as_any().downcast_ref::<ToolResult>().unwrap();
-    assert_eq!(harness_core::text_of(&result.content), "[image]");
+    assert_eq!(harness_core::render_text(&result.content), "[image]");
 }

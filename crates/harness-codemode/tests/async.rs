@@ -383,7 +383,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     )
     .await?;
     ensure!(
-        !error && harness_core::text_of(&content).contains("cancelled 1 unfinished tool calls"),
+        !error && harness_core::render_text(&content).contains("cancelled 1 unfinished tool calls"),
         "floating call was implicitly awaited or silently discarded"
     );
     ensure!(
@@ -487,7 +487,7 @@ async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Resul
     )
     .await?;
     ensure!(
-        !error && harness_core::text_of(&content).contains("exceeds the bridge limit"),
+        !error && harness_core::render_text(&content).contains("exceeds the bridge limit"),
         "a result larger than the bridge reached the script"
     );
     let trace = Arc::new(Trace::default());

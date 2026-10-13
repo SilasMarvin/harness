@@ -323,14 +323,18 @@ fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
     let value = ToolValue::block(Text { text: "hi".into() });
     assert_eq!(value.to_json().unwrap(), json!({"type": "text", "text": "hi"}));
     assert_eq!(value.to_string(), "hi");
-    let image = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
-    let image = ToolValue::from(image);
+    let json = ToolValue::block(Json { value: json!({"a": 1}) });
+    assert_eq!(json.to_string(), ToolValue::Json(json!({"a": 1})).to_string());
+    let png = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+    let image = ToolValue::from(png.clone());
     assert_eq!(
         image.to_json().unwrap(),
         json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="})
     );
-    assert_eq!(image.to_string(), "[image block]");
+    assert_eq!(image.to_string(), "");
     assert!(image.into_content()[0].as_any().is::<Image>());
+    let parts = ToolValue::Parts(vec![Part::text("a"), png.into(), Part::text("b")]);
+    assert_eq!(parts.to_string(), "a\nb");
 }
 
 #[tokio::test]

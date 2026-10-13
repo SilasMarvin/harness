@@ -135,7 +135,7 @@ impl Policy for Inspect {
                 .as_any()
                 .downcast_ref::<ToolResult>()
                 .unwrap();
-            assert_eq!(text_of(&block.content), "interrupted");
+            assert_eq!(render_text(&block.content), "interrupted");
         }
         Ok(Arc::new(Message::assistant("inspected")))
     }
