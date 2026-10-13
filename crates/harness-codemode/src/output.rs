@@ -218,8 +218,7 @@ pub(crate) fn validated_image(value: &Value, limits: &Limits) -> Result<Image, I
     if bytes.len() > limits.image_decoded_bytes {
         return Err(ImageError::TooLarge);
     }
-    let media_type = media_type(&bytes).ok_or(ImageError::Invalid)?;
-    Ok(Image { media_type: media_type.into(), data })
+    Image::from_bytes(&bytes).map_err(|_| ImageError::Invalid)
 }
 
 /// The base64 data of a `data:` URL.
@@ -232,21 +231,6 @@ fn data_url(url: &str) -> Result<&str, ImageError> {
     let (header, data) = rest.split_once(',').ok_or(ImageError::Invalid)?;
     let base64 = header.split(';').skip(1).any(|part| part.eq_ignore_ascii_case("base64"));
     if base64 { Ok(data) } else { Err(ImageError::Invalid) }
-}
-
-/// The media type whose signature `bytes` start with, of those providers accept.
-fn media_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
