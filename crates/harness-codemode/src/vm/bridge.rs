@@ -3,7 +3,6 @@ use anyhow::anyhow;
 use anyhow::ensure;
 use harness_core::ToolError;
 use harness_core::ToolValue;
-use serde::de::IgnoredAny;
 use serde_json::Value;
 use wasmtime::Caller;
 use wasmtime::Extern;
@@ -91,7 +90,6 @@ pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
                         .await
                         .ok_or_else(|| anyhow!("no tool call is in flight"))?
                         .map_err(|e| anyhow!("a tool call's task failed: {e}"))?;
-                    drop(pending);
                     let encoded = deliver(caller.data_mut(), completion)?;
                     memory(&mut caller)?.write(&mut caller, out_ptr as usize, &encoded)?;
                     Ok(encoded.len() as i32)
@@ -136,13 +134,7 @@ fn start(caller: &mut Caller<'_, HostState>, name: (i32, i32), input: (i32, i32)
     let mut pending = pending.try_lock().expect("one host call runs at a time");
     let starts = pending.waiting.is_empty() && fits(state, &pending, argument_bytes);
     let input_text = read(caller, input_ptr, input_len)?;
-    // A waiting call's arguments are only checked here; the guest passes them again to start it.
-    let input = if starts {
-        serde_json::from_str::<Value>(&input_text).ok()
-    } else {
-        serde_json::from_str::<IgnoredAny>(&input_text).ok().map(|_| Value::Null)
-    };
-    let Some(input) = input else {
+    let Ok(input) = serde_json::from_str::<Value>(&input_text) else {
         return Ok(-5);
     };
     let state = caller.data_mut();

@@ -67,7 +67,8 @@ struct PendingCalls {
     /// Each as its own task, so it makes progress while the program computes.
     running: JoinSet<Completion>,
     /// Those that would take the calls running past [`Limits::max_pending`] or
-    /// [`Limits::pending_bytes`], in the order the program made them.
+    /// [`Limits::pending_bytes`], or were made while another waits, in the order the program
+    /// made them.
     waiting: VecDeque<Waiting>,
 }
 

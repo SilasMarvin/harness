@@ -430,6 +430,13 @@ async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Resul
             8,
             vec![String::new(); 32],
         ),
+        // A lone surrogate is not valid JSON, which a call that would wait is refused for too.
+        (
+            "const all=Array.from({length:8},(_,i)=>tools.nap({label:'n'+i})); try{await tools.nap({label:'\\ud800'});}catch(e){await Promise.all(all); return e.message;}",
+            json!("the tool arguments are not valid JSON"),
+            8,
+            twelve[..8].to_vec(),
+        ),
     ] {
         let trace = Arc::new(Trace::default());
         let (content, error) =

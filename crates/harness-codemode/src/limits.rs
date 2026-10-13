@@ -50,8 +50,9 @@ pub struct Limits {
     pub max_pending: usize,
     /// Maximum combined argument bytes of the tool calls in flight. A call that would exceed it
     /// waits to start until enough finish; one whose arguments alone exceed it is refused.
-    /// Calls waiting to start keep their arguments in the QuickJS heap, within
-    /// [`qjs_memory`](Self::qjs_memory), so this bounds the arguments the host holds.
+    /// Calls waiting to start keep their arguments in the guest's memory, so this bounds the
+    /// arguments the host holds; many large waiting arguments can exhaust the guest's memory and
+    /// fail the run.
     pub pending_bytes: usize,
     /// Maximum QuickJS Promise jobs per run.
     pub max_jobs: usize,
