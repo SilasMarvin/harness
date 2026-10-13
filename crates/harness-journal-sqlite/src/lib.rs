@@ -85,13 +85,6 @@ impl Owners {
         if let Some(owner) = held.as_ref() {
             return Ok(owner.id.clone());
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        let path = self.file(&id);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(error)?;
-        }
-        let file = File::options().create_new(true).write(true).open(&path).map_err(error)?;
-        file.try_lock().map_err(error)?;
         let mut query = tx.prepare("SELECT DISTINCT owner FROM harness_running").map_err(error)?;
         let owners = query.query_map([], |r| r.get::<_, String>(0)).map_err(error)?;
         for owner in owners.collect::<Result<Vec<_>, _>>().map_err(error)? {
@@ -101,6 +94,13 @@ impl Owners {
                     .map_err(error)?;
             }
         }
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = self.file(&id);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(error)?;
+        }
+        let file = File::options().create_new(true).write(true).open(&path).map_err(error)?;
+        file.try_lock().map_err(error)?;
         *held = Some(Owner { id: id.clone(), file });
         Ok(id)
     }

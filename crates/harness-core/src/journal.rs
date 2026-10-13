@@ -85,9 +85,9 @@ impl<'de> Deserialize<'de> for Record {
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. A failed
-    /// append may have persisted a prefix of `events`. Once it returns, `load` and `load_resume`
-    /// include the events: a resume re-reads the agent's records to check that nothing but its
-    /// own `AgentSpawned` followed what it read.
+    /// append may have persisted a prefix of `events`. Once it returns `Ok`, `load` and
+    /// `load_resume` include the events: a resume re-reads the agent's records to check that
+    /// nothing but its own `AgentSpawned` followed what it read.
     async fn append(&self, events: &[Arc<dyn Event>]) -> Result<(), Error>;
 
     /// Every record of `agent`, in sequence order.

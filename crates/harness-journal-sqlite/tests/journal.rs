@@ -283,9 +283,11 @@ async fn a_dead_owners_rows_are_removed_and_finishing_alone_takes_no_owner() {
     assert_eq!(owners_running(&path).len(), 2);
     drop(dropped);
 
+    let owner_files = || dir.path().join("journal.db-owners").read_dir().unwrap().count();
+    let before = owner_files();
     let finishing = open(&path).await;
     finishing.append(&[event(AgentId::new())]).await.unwrap();
-    assert!(!dir.path().join("journal.db-owners").read_dir().unwrap().any(|_| true));
+    assert_eq!(owner_files(), before, "a journal that only finishes takes no owner file");
     assert_eq!(owners_running(&path).len(), 2, "a journal that only finishes changes no claims");
 
     let spawning = open(&path).await;
@@ -660,7 +662,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     let gate = Arc::new(Gate::default());
     let stale = agent().layer_spawn(gate.clone());
     let resume = tokio::spawn(async move {
-        let result = second.spawn(stale).resume_from(id).execute().await;
+        let result = second.spawn(stale).resume_from(id).prompt("again").execute().await;
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
