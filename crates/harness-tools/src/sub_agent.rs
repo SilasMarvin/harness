@@ -1,6 +1,5 @@
 //! `task`: delegate a prompt to a sub-agent and return its final reply.
 
-use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Text;
@@ -35,7 +34,6 @@ impl TaskTool {
     }
 }
 
-#[async_trait]
 impl Tool for TaskTool {
     type Input = TaskInput;
     type Output = String;

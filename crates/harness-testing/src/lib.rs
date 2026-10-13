@@ -249,7 +249,6 @@ pub struct EchoInput {
     pub text: String,
 }
 
-#[async_trait]
 impl Tool for EchoTool {
     type Input = EchoInput;
     type Output = String;

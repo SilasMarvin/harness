@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use harness_core::Cx;
 use harness_core::Message;
 use harness_core::Role;
@@ -11,7 +10,6 @@ use serde::Deserialize;
 
 pub struct FinishReviewTool;
 
-#[async_trait]
 impl Tool for FinishReviewTool {
     type Input = FinishArgs;
     type Output = String;

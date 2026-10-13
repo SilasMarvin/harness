@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Block;
 use harness_core::Cx;
@@ -28,7 +27,6 @@ pub struct BroadcastArgs {
     wait_for_response: bool,
 }
 
-#[async_trait]
 impl Tool for BroadcastTool {
     type Input = BroadcastArgs;
     type Output = String;

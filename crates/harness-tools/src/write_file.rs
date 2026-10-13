@@ -1,7 +1,6 @@
 //! Create or replace UTF-8 files with an atomic rename.
 use std::path::PathBuf;
 
-use async_trait::async_trait;
 use harness_core::Cx;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -60,7 +59,6 @@ pub struct WriteFileOutput {
     pub bytes_written: usize,
 }
 
-#[async_trait]
 impl Tool for WriteFileTool {
     type Input = WriteFileInput;
     type Output = WriteFileOutput;

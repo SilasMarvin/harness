@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use async_trait::async_trait;
 use harness_codemode::CodeTool;
 use harness_codemode::Vm;
 use harness_core::Agent;
@@ -36,7 +35,6 @@ struct Words {
 
 struct Double;
 
-#[async_trait]
 impl Tool for Double {
     type Input = Number;
     type Output = Number;
@@ -57,7 +55,6 @@ impl Tool for Double {
 
 struct Shout;
 
-#[async_trait]
 impl Tool for Shout {
     type Input = Words;
     type Output = Words;

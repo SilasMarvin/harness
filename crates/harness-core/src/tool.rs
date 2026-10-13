@@ -27,6 +27,11 @@ use crate::provider::ToolSpec;
 /// comment: write them for the model, and use `//` for notes it should not see.
 /// `#[schemars(description = "…")]` gives a field a description other than its doc comment.
 ///
+/// This is how to write a typed tool; implement [`DynTool`] directly only for a tool whose schemas
+/// are known only at run time. Implement [`call`](Self::call) as a plain `async fn`, without
+/// `#[async_trait]` (unlike [`DynTool`]), whose future must be `Send`. With both traits in scope,
+/// a method both declare is ambiguous (E0034): write `Tool::schema(&tool)`, not `tool.schema()`.
+///
 /// ```
 /// # use harness_core::{Cx, Result, Tool, ToolError};
 /// # use schemars::JsonSchema;
@@ -44,7 +49,6 @@ use crate::provider::ToolSpec;
 ///
 /// struct Adder;
 ///
-/// #[async_trait::async_trait]
 /// impl Tool for Adder {
 ///     type Input = Add;
 ///     type Output = Sum;
@@ -59,7 +63,6 @@ use crate::provider::ToolSpec;
 ///     }
 /// }
 /// ```
-#[async_trait]
 pub trait Tool: Send + Sync + 'static {
     /// What the model passes, which must deserialize from a JSON object: model APIs take only an
     /// object as a tool's input, so a tool without arguments takes `struct Empty {}`, not `()`.
@@ -81,7 +84,11 @@ pub trait Tool: Send + Sync + 'static {
     }
     /// Run the tool. A [`ToolError::Failed`] is the error result its caller sees: the model, or
     /// a tool that called it with [`Cx::invoke_tool`].
-    async fn call(&self, input: Self::Input, cx: Cx) -> Result<Self::Output, ToolError>;
+    fn call(
+        &self,
+        input: Self::Input,
+        cx: Cx,
+    ) -> impl Future<Output = Result<Self::Output, ToolError>> + Send;
 }
 
 /// What a tool returns, and what a failed call shows. The model sees it as content blocks, and a
