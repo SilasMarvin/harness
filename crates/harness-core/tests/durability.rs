@@ -635,7 +635,7 @@ async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
     let gate = Arc::new(Gate::default());
     let stale = Agent::new(provider(), Arc::new(Recite)).layer_spawn(gate.clone());
     let resume = tokio::spawn(async move {
-        let result = second.spawn(stale).resume_from(id).execute().await;
+        let result = second.spawn(stale).resume_from(id).prompt("again").execute().await;
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
