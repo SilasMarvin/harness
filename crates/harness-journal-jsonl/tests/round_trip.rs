@@ -162,6 +162,7 @@ async fn load_returns_only_that_agents_records_in_order() {
             agent: a,
             lineage: Lineage::root(),
             policy: "p".into(),
+            name: None,
             resumed: false,
             tool_use: None,
         })])

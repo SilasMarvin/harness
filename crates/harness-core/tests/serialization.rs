@@ -73,6 +73,7 @@ fn events_round_trip_with_stable_tags() {
                 agent,
                 lineage: Lineage::root(),
                 policy: "Chat".into(),
+                name: None,
                 resumed: false,
                 tool_use: None,
             }),
@@ -243,6 +244,7 @@ fn agent_spawned_round_trips_its_lineage() {
         agent,
         lineage: lineage.clone(),
         policy: "p".into(),
+        name: None,
         resumed: true,
         tool_use: Some("toolu_1".into()),
     });
@@ -250,6 +252,15 @@ fn agent_spawned_round_trips_its_lineage() {
     assert_eq!(json["lineage"], json!({"ancestors": [parent]}));
     let back: Box<dyn harness_core::Event> = serde_json::from_value(json).unwrap();
     assert_eq!(back.as_any().downcast_ref::<AgentSpawned>().unwrap().lineage, lineage);
+}
+
+#[test]
+fn agent_spawned_journaled_without_a_name_loads_unnamed() {
+    let agent = harness_core::AgentId::new();
+    let old = json!({"event": "agent_spawned", "agent": agent, "lineage": {"ancestors": []},
+        "policy": "p"});
+    let event: Box<dyn harness_core::Event> = serde_json::from_value(old).unwrap();
+    assert_eq!(event.as_any().downcast_ref::<AgentSpawned>().unwrap().name, None);
 }
 
 #[test]

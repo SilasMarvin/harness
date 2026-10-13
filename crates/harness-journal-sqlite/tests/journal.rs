@@ -544,6 +544,7 @@ async fn dropping_a_journal_releases_its_agents() {
             agent,
             lineage: Lineage::root(),
             policy: "test".into(),
+            name: None,
             resumed: false,
             tool_use: None,
         }) as Arc<dyn Event>

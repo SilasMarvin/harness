@@ -67,6 +67,7 @@ pub(crate) struct CallState {
 
 pub(crate) struct CxInner {
     pub(crate) agent_id: AgentId,
+    name: Option<String>,
     pub(crate) lineage: Lineage,
     pub(crate) scope: CancelScope,
     /// The sub-agents it spawns, cancelled and waited for when it finishes.
@@ -102,6 +103,7 @@ impl Cx {
         Self {
             inner: Arc::new(CxInner {
                 agent_id,
+                name: None,
                 lineage,
                 children: SpawnScope::new(scope.child()),
                 scope,
@@ -121,6 +123,12 @@ impl Cx {
             spawn_scope: None,
             tool_depth: 0,
         }
+    }
+
+    /// This `Cx` for an agent named `name`. Only a `Cx` nothing else holds yet can be named.
+    pub(crate) fn named(mut self, name: Option<String>) -> Self {
+        Arc::get_mut(&mut self.inner).expect("a new Cx is unshared").name = name;
+        self
     }
 
     /// A `Cx` for a new model call, with the call's id.
@@ -182,6 +190,11 @@ impl Cx {
     /// This agent's id.
     pub fn agent_id(&self) -> AgentId {
         self.inner.agent_id
+    }
+
+    /// This agent's [`name`](crate::Agent::name), if it has one.
+    pub fn agent_name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
     }
 
     /// This agent's ancestors, nearest first.

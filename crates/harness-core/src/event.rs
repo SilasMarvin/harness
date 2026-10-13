@@ -54,6 +54,10 @@ pub struct AgentSpawned {
     pub lineage: Lineage,
     /// The agent's [`Policy::name`](crate::Policy::name).
     pub policy: String,
+    /// The [`name`](crate::Agent::name) of the agent given to this spawn, if it has one. A
+    /// resume journals the name it was given, so an agent's spawns may name it differently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The agent continues a journaled history rather than starting fresh.
     #[serde(default)]
     pub resumed: bool,
