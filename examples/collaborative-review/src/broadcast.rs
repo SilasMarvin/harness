@@ -1,9 +1,8 @@
 use harness_core::AgentId;
-use harness_core::Block;
 use harness_core::Cx;
-use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolError;
+use harness_core::text_content;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -18,7 +17,7 @@ impl BroadcastTool {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct BroadcastArgs {
+pub struct BroadcastInput {
     /// Message to send.
     content: String,
     /// Block until a peer replies.
@@ -27,7 +26,7 @@ pub struct BroadcastArgs {
 }
 
 impl Tool for BroadcastTool {
-    type Input = BroadcastArgs;
+    type Input = BroadcastInput;
     type Output = String;
 
     fn name(&self) -> &str {
@@ -38,8 +37,8 @@ impl Tool for BroadcastTool {
         "Send a message to every peer. With wait_for_response, blocks until at least one peer replies."
     }
 
-    async fn call(&self, input: BroadcastArgs, cx: Cx) -> harness_core::Result<String, ToolError> {
-        let BroadcastArgs { content, wait_for_response } = input;
+    async fn call(&self, input: BroadcastInput, cx: Cx) -> harness_core::Result<String, ToolError> {
+        let BroadcastInput { content, wait_for_response } = input;
         if content.trim().is_empty() {
             return Err(ToolError::message("content must be non-empty"));
         }
@@ -57,8 +56,7 @@ impl BroadcastTool {
         let mut sent = 0usize;
         let mut closed = 0usize;
         for &peer in &self.peers {
-            let content = vec![Box::new(Text { text: content.to_string() }) as Box<dyn Block>];
-            match cx.send(peer, content) {
+            match cx.send(peer, text_content(content)) {
                 Ok(()) => sent += 1,
                 Err(_) => closed += 1,
             }

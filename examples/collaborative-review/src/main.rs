@@ -16,7 +16,6 @@ use anyhow::Result;
 use harness_anthropic::AnthropicBuilder;
 use harness_core::Agent;
 use harness_core::Harness;
-use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_policies::Chat;
 
@@ -40,12 +39,8 @@ async fn main() -> Result<()> {
         AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
     );
 
-    let params = ModelParams::default();
-
-    let review =
-        Arc::new(ReviewTool::new(provider.clone(), params.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
-
-    let agent = Agent::new(provider, Arc::new(Chat)).params(params).tool(review);
+    let review = Arc::new(ReviewTool::new(provider.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
+    let agent = Agent::new(provider, Arc::new(Chat)).name("main").tool(review);
 
     let harness = Harness::builder().build();
     let printer = print_events(harness.subscribe(), "");

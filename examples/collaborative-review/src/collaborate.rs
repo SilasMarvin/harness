@@ -4,7 +4,6 @@ use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Cx;
 use harness_core::Message;
-use harness_core::ModelParams;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::Tool;
@@ -28,29 +27,24 @@ pub const DEFAULT_REVIEW_SYSTEM_PROMPT: &str = "You are one of two agents doing 
 /// joined `finish_review` summaries as the synthesis.
 pub struct ReviewTool {
     provider: Arc<dyn Provider>,
-    params: ModelParams,
     system_prompt: String,
 }
 
 impl ReviewTool {
-    /// Review agents call `provider` with `params` and start from `system_prompt`.
-    pub fn new(
-        provider: Arc<dyn Provider>,
-        params: ModelParams,
-        system_prompt: impl Into<String>,
-    ) -> Self {
-        Self { provider, params, system_prompt: system_prompt.into() }
+    /// Review agents call `provider` and start from `system_prompt`.
+    pub fn new(provider: Arc<dyn Provider>, system_prompt: impl Into<String>) -> Self {
+        Self { provider, system_prompt: system_prompt.into() }
     }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ReviewArgs {
+pub struct ReviewInput {
     /// What the agents should work on.
     task: String,
 }
 
 impl Tool for ReviewTool {
-    type Input = ReviewArgs;
+    type Input = ReviewInput;
     type Output = String;
 
     fn name(&self) -> &str {
@@ -61,8 +55,8 @@ impl Tool for ReviewTool {
         "Launch two collaborating sub-agents and return their joined summaries."
     }
 
-    async fn call(&self, input: ReviewArgs, cx: Cx) -> harness_core::Result<String, ToolError> {
-        let ReviewArgs { task } = input;
+    async fn call(&self, input: ReviewInput, cx: Cx) -> harness_core::Result<String, ToolError> {
+        let ReviewInput { task } = input;
         if task.trim().is_empty() {
             return Err(ToolError::message("task must be non-empty"));
         }
@@ -72,21 +66,17 @@ impl Tool for ReviewTool {
         // Each agent needs the other's id as a peer before either is spawned.
         let m1 = cx.mailbox();
         let m2 = cx.mailbox();
-        let a1 = build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m2.id())?;
-        let a2 = build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m1.id())?;
+        let a1 = build_agent("reviewer-1", self.provider.clone(), policy.clone(), m2.id())?;
+        let a2 = build_agent("reviewer-2", self.provider.clone(), policy.clone(), m1.id())?;
 
-        // The kickoff goes into each agent's seed history. The agent
-        // loop's first call to the model sees it as the first user
-        // message. No inbox push is needed before spawn — the seed
-        // is set atomically with the task start, so there's no
-        // race between "agent drains" and "kickoff lands".
+        // The kickoff is each agent's prompt, so it is the first message its model sees, whatever
+        // the other agent has already sent.
         let ctx = repo_context::load();
         let kickoff =
             format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
-        let kickoff_msg = Arc::new(Message::user(kickoff));
 
-        let mut h1 = cx.spawn(a1).seed(vec![kickoff_msg.clone()]).inbox(&m1).execute().await?;
-        let mut h2 = cx.spawn(a2).seed(vec![kickoff_msg.clone()]).inbox(&m2).execute().await?;
+        let mut h1 = cx.spawn(a1).prompt(kickoff.clone()).inbox(&m1).execute().await?;
+        let mut h2 = cx.spawn(a2).prompt(kickoff).inbox(&m2).execute().await?;
 
         // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.
@@ -125,14 +115,14 @@ fn join_error(reviewer: &str, e: harness_core::Error) -> ToolError {
 }
 
 fn build_agent(
+    name: &str,
     provider: Arc<dyn Provider>,
     policy: Arc<dyn Policy>,
-    params: ModelParams,
     peer: AgentId,
 ) -> Result<Agent, ToolError> {
     let cwd = std::env::current_dir().map_err(ToolError::message)?;
     Ok(Agent::new(provider, policy)
-        .params(params)
+        .name(name)
         .tool(Arc::new(BroadcastTool::new(vec![peer])))
         .tool(Arc::new(FinishReviewTool))
         .tool(Arc::new(ReadFileTool::new(&cwd).map_err(ToolError::message)?))
@@ -237,7 +227,7 @@ mod tests {
             Step::tool_call("t", "finish_review", json!({ "summary": "summary 2" }))
                 .with_text("summary 2"),
         ]));
-        let tool = ReviewTool::new(combined, ModelParams::default(), DEFAULT_REVIEW_SYSTEM_PROMPT);
+        let tool = ReviewTool::new(combined, DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
         let out =
@@ -255,7 +245,7 @@ mod tests {
     #[tokio::test]
     async fn review_tool_validates_task_non_empty() {
         let provider = Arc::new(ScriptedProvider::new([]));
-        let tool = ReviewTool::new(provider, ModelParams::default(), DEFAULT_REVIEW_SYSTEM_PROMPT);
+        let tool = ReviewTool::new(provider, DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
         let err = harness_core::DynTool::call(&tool, json!({ "task": "  " }), cx)

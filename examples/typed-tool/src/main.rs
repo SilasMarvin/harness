@@ -65,7 +65,7 @@ impl Tool for FileSize {
 
     // A failed `metadata` becomes a failed call, which the model sees as the error's message.
     async fn call(&self, input: FileSizeInput, _cx: Cx) -> Result<FileSizeOutput, ToolError> {
-        let metadata = std::fs::metadata(&input.path).map_err(ToolError::message)?;
+        let metadata = tokio::fs::metadata(&input.path).await.map_err(ToolError::message)?;
         Ok(FileSizeOutput { bytes: metadata.len() })
     }
 }

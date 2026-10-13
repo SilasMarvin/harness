@@ -22,7 +22,7 @@ pub(crate) fn print_events(
     mut events: Events,
     label: impl Into<String>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut printer = Printer { label: label.into(), labels: HashMap::new() };
+    let mut printer = Printer { label: label.into(), names: HashMap::new() };
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             printer.print(&*event);
@@ -32,14 +32,13 @@ pub(crate) fn print_events(
 
 struct Printer {
     label: String,
-    /// Map AgentId → human label. The first agent to fire `AgentSpawned` is labeled "main" so the
-    /// root agent is distinguishable from sub-agents, which are shown by short id.
-    labels: HashMap<harness_core::AgentId, String>,
+    /// Each agent's name, from its `AgentSpawned`; an agent without one is shown by short id.
+    names: HashMap<harness_core::AgentId, String>,
 }
 
 impl Printer {
     fn label_for(&self, id: &harness_core::AgentId) -> String {
-        self.labels.get(id).cloned().unwrap_or_else(|| short_agent_id(id))
+        self.names.get(id).cloned().unwrap_or_else(|| short_agent_id(id))
     }
 
     fn emit(&self, line: &str) {
@@ -49,11 +48,10 @@ impl Printer {
     }
 
     fn print(&mut self, event: &dyn Event) {
-        // Auto-label the first spawned agent as "main".
-        if event.as_any().downcast_ref::<AgentSpawned>().is_some()
-            && let (true, Some(agent)) = (self.labels.is_empty(), event.agent())
+        if let Some(spawned) = event.as_any().downcast_ref::<AgentSpawned>()
+            && let Some(name) = &spawned.name
         {
-            self.labels.insert(agent, "main".into());
+            self.names.insert(spawned.agent, name.clone());
         }
         let who = match event.agent() {
             Some(agent) => self.label_for(&agent),

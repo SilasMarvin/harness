@@ -16,7 +16,7 @@ harness-core        = { workspace = true }
 harness-middleware  = { workspace = true }
 harness-policies    = { workspace = true }
 harness-anthropic   = { workspace = true }
-tokio               = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio               = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "fs"] }
 anyhow              = { workspace = true }
 schemars            = { workspace = true }
 serde               = { workspace = true }

@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 // The schema the model is shown includes each field's `///` comment.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 struct Itinerary {
     /// The city visited.
     city: String,
@@ -28,7 +28,7 @@ struct Itinerary {
     days: Vec<Day>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 struct Day {
     /// What to do before lunch.
     morning: String,

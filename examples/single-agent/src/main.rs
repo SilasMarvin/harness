@@ -37,5 +37,6 @@ async fn main() -> Result<()> {
     let message = handle.join().await?;
 
     println!("{}", message.text());
+    harness.shutdown().await;
     Ok(())
 }
