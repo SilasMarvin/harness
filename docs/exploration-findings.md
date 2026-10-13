@@ -173,7 +173,7 @@ These need a decision or more evidence. Recommendations first.
 - **Failed attempts' usage is lost.** Providers report usage only on success; a stream cut after
   1,144 bytes of thinking was billed but never counted. Needs `ProviderError.usage` filled by
   providers that know it. Recommend doing it with the next provider pass.
-- **`CancelCause` cannot say "parent finished"**, and there is no cancel by id. Both small; do them if a
+- **`Stop` cannot say "parent finished"**, and there is no cancel by id. Both small; do them if a
   supervisor UI needs them.
 - **`Service` drops `Delivery::from`**, so a subscriber in a group chat cannot tell who spoke.
   Proposal: an optional formatter on `Service`.

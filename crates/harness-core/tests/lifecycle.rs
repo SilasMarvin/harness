@@ -13,7 +13,6 @@ use common::ToolLoop;
 use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::AgentFinished;
-use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Harness;
@@ -23,6 +22,7 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::Signal;
+use harness_core::Stop;
 use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
@@ -114,7 +114,7 @@ async fn sub_agents_are_cancelled_when_their_parent_finishes() {
     let events = journal.events_of(child);
     let finished = events.iter().find_map(|e| e.as_any().downcast_ref::<AgentFinished>());
     let finished = finished.expect("the child finished without being joined or cancelled");
-    assert_eq!(finished.cancel_cause, Some(CancelCause::Cancelled));
+    assert_eq!(finished.cancel_cause, Some(Stop::Cancelled));
     assert_eq!(finished.error.as_deref(), Some("cancelled"));
     harness.shutdown().await;
 }

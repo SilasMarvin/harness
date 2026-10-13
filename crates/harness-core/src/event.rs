@@ -11,9 +11,9 @@ use serde_json::Map;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::cancel::CancelCause;
 use crate::content::Content;
 use crate::content::Message;
+use crate::error::Stop;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::provider::StopReason;
@@ -159,7 +159,7 @@ pub struct AgentFinished {
     pub error: Option<String>,
     /// Why the agent was cancelled, whatever its policy returned; `None` if it was not.
     #[serde(deserialize_with = "required")]
-    pub cancel_cause: Option<CancelCause>,
+    pub cancel_cause: Option<Stop>,
 }
 
 /// Deserializes an `Option` field that must be present, where serde would otherwise read a missing

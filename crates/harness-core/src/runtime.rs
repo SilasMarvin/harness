@@ -185,7 +185,7 @@ impl Harness {
     /// policy must stop on cancellation; a journal append that never returns blocks shutdown.
     ///
     /// Shutdown is not a cancel: an agent it stops reports
-    /// [`CancelCause::ShutDown`](crate::CancelCause::ShutDown) from
+    /// [`Stop::ShutDown`](crate::Stop::ShutDown) from
     /// [`Cx::cancel_cause`](crate::Cx::cancel_cause) and finishes with [`Error::ShutDown`] where
     /// it would have finished with [`Error::Cancelled`].
     pub async fn shutdown(&self) {

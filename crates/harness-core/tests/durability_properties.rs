@@ -24,7 +24,6 @@ use harness_core::Agent;
 use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::AgentSpawned;
-use harness_core::CancelCause;
 use harness_core::Custom;
 use harness_core::CustomEvent;
 use harness_core::Cx;
@@ -660,8 +659,8 @@ async fn run_case(plan: Plan) {
         assert!(events.last().unwrap().as_any().is::<AgentFinished>(), "AgentFinished is last");
         assert_eq!(finished.error, result.as_ref().err().map(|e| e.to_string()));
         let expected_cause = match fired {
-            Some(StopKind::Cancel) => Some(CancelCause::Cancelled),
-            Some(StopKind::Shutdown) => Some(CancelCause::ShutDown),
+            Some(StopKind::Cancel) => Some(harness_core::Stop::Cancelled),
+            Some(StopKind::Shutdown) => Some(harness_core::Stop::ShutDown),
             _ => None,
         };
         assert_eq!(finished.cancel_cause, expected_cause, "result {outcome}");

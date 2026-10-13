@@ -2,24 +2,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use serde::Deserialize;
-use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-/// Why an agent was cancelled. Read it with [`Cx::cancel_cause`](crate::Cx::cancel_cause).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CancelCause {
-    /// The agent or one of its ancestors was cancelled.
-    Cancelled,
-    /// The runtime shut down. The agent finishes with [`Error::ShutDown`](crate::Error::ShutDown)
-    /// rather than [`Error::Cancelled`](crate::Error::Cancelled).
-    ShutDown,
-}
-
 /// A cancel token that records that it was cancelled on purpose, so an agent can tell a cancel of
-/// itself or an ancestor ([`CancelCause::Cancelled`]) from a shutdown, which cancels the runtime's
-/// root scope's token without marking it ([`CancelCause::ShutDown`]). Cheap to clone; clones
+/// itself or an ancestor ([`Stop::Cancelled`](crate::Stop::Cancelled)) from a shutdown, which
+/// cancels the runtime's root scope's token without marking it
+/// ([`Stop::ShutDown`](crate::Stop::ShutDown)). Cheap to clone; clones
 /// share the scope.
 #[derive(Clone, Debug)]
 pub(crate) struct CancelScope {

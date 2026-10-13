@@ -178,12 +178,16 @@ pub enum ToolError {
     Stopped(Stop),
 }
 
-/// What stopped a tool call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What stopped an agent or a tool call: a cancel or a shutdown. An agent reads its own with
+/// [`Cx::cancel_cause`](crate::Cx::cancel_cause).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stop {
-    /// The agent, or the call the tool ran under, was cancelled.
+    /// The agent or one of its ancestors was cancelled, or, for a tool call, the call the tool
+    /// ran under.
     Cancelled,
-    /// The harness shut down.
+    /// The harness shut down. An agent it stops finishes with [`Error::ShutDown`] rather than
+    /// [`Error::Cancelled`].
     ShutDown,
 }
 

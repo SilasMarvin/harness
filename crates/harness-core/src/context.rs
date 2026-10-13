@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::cancel::CancelCause;
 use crate::cancel::CancelScope;
 use crate::content::Content;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::Stop;
 use crate::error::ToolError;
 use crate::event::Custom;
 use crate::event::CustomEvent;
@@ -71,7 +71,7 @@ pub(crate) struct CxInner {
     /// The sub-agents it spawns, cancelled and waited for when it finishes.
     pub(crate) children: SpawnScope,
     /// Fixed the first time it is read after the agent is cancelled.
-    pub(crate) cause: OnceLock<CancelCause>,
+    pub(crate) cause: OnceLock<Stop>,
     pub(crate) events: Arc<EventBus>,
     pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
@@ -232,19 +232,19 @@ impl Cx {
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is
-    /// [`CancelCause::Cancelled`] if this agent or an ancestor was cancelled on purpose, and
-    /// [`CancelCause::ShutDown`] if only the runtime's shutdown cancelled it. A token cancelled
+    /// [`Stop::Cancelled`] if this agent or an ancestor was cancelled on purpose, and
+    /// [`Stop::ShutDown`] if only the runtime's shutdown cancelled it. A token cancelled
     /// directly counts as a cancel unless the runtime is shutting down. The cause is fixed the
     /// first time it is read after the cancel.
-    pub fn cancel_cause(&self) -> Option<CancelCause> {
+    pub fn cancel_cause(&self) -> Option<Stop> {
         if !self.inner.scope.is_cancelled() {
             return None;
         }
         Some(*self.inner.cause.get_or_init(|| {
             if self.inner.scope.cancelled_on_purpose() || !self.inner.rt.is_shutting_down() {
-                CancelCause::Cancelled
+                Stop::Cancelled
             } else {
-                CancelCause::ShutDown
+                Stop::ShutDown
             }
         }))
     }
