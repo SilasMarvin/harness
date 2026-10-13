@@ -6,7 +6,7 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 
 | Term | What it is |
 |---|---|
-| `Harness` | The runtime. Spawns agents and owns the journal, observers, message routing, and runtime-wide middleware. Everything runs in one process. |
+| `Harness` | The runtime. Spawns agents and owns the journal, event subscriptions, message routing, and runtime-wide middleware. Everything runs in one process. |
 | `Agent` | A recipe for an agent: a provider, a policy, tools, per-agent middleware, and model params. Spawning it starts a running agent with an id. |
 | `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for messages, and when it is done. |
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
@@ -17,7 +17,7 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 | Middleware | A layer around one of four operations: spawning an agent, updating its context before a model call, calling the model, or calling a tool. |
 | `Journal` | Durable storage of each agent's durable events: its spawn, every message in its history, custom events, and its finish. Agents are resumed from it. `harness-journal-jsonl` keeps one file, which one runtime holds at a time. `harness-journal-sqlite` keeps one database that several runtimes can append to, each agent in one runtime at a time, and that [consumers](./journal-consumers.md) can follow. |
 | `Endpoint`, `Mailbox` | An `Endpoint` is an inbox with an id but no agent, for code such as `main` to message agents. A `Mailbox` reserves an inbox and its id for an agent not yet spawned. |
-| `Observer` | Receives every event (for logging, UIs, metrics). Can never slow an agent down. |
+| `Events` | A subscription to every event (for logging, UIs, metrics), from `Harness::subscribe`. Can never slow an agent down. |
 
 ## The big picture
 
@@ -45,7 +45,7 @@ flowchart LR
     provider["Model APIs<br/>harness-anthropic, harness-openai"]
     tools["Tools<br/>harness-tools or your own"]
     journal[("Journal<br/>harness-journal-jsonl,<br/>harness-journal-sqlite, or your own")]
-    observers["Observers<br/>logs, UI, metrics"]
+    subscribers["Subscribers<br/>logs, UI, metrics"]
 
     user -- "spawn(agent)" --> spawn
     user -- "send, join, cancel" --> agents
@@ -53,13 +53,13 @@ flowchart LR
     chains -- "tool calls" --> tools
     writer -- "1. journal, wait<br/>until durable" --> journal
     journal -. "history, when you<br/>spawn with resume_from(id)" .-> spawn
-    bus -- "never blocks agents" --> observers
+    bus -- "never blocks agents" --> subscribers
 ```
 
 What each connection promises:
 
 - **Journal.** Each durable event is journaled before it is emitted, and a message is journaled before the agent takes its next step. A failed write fails the agent. Resuming is explicit: after a crash or shutdown, your program spawns the agent again with `resume_from(id)`, and the runtime rebuilds its history from the journal.
-- **Observers.** Each observer has a bounded queue. A slow one misses events, telemetry before durable events, and is told how many it missed; the agent never waits for it. `Harness::subscribe()` is the other way to watch events: a broadcast receiver that skips ahead when it lags.
+- **Subscriptions.** `Harness::subscribe()` returns an `Events`, which receives every event emitted after it was created through a bounded queue. A slow subscriber misses events, telemetry before durable events, and is told how many it missed; the agent never waits for it. Every subscription ends once `shutdown` has emitted the last event; shutdown does not wait for subscribers to handle them.
 - **Messages.** Agents reach each other by id, in memory. Harness runs in a single process; agents in other processes are out of scope.
 
 ## Crates
@@ -129,7 +129,7 @@ flowchart LR
     provider["Provider"]
     tool["Tool"]
     journal[("Journal")]
-    bus["Event bus → observers"]
+    bus["Event bus → subscriptions"]
     peers["Other agents' inboxes"]
 
     session -- "build_request()" --> c1
@@ -146,7 +146,7 @@ flowchart LR
 ```
 
 - **Middleware chains.** Every spawn, context update, model call, and tool call goes through its chain.
-- **Writer.** Every durable event goes through the agent's single writer, one at a time: spawn, every appended message, custom events from `Cx::record`, and finish. That is why the journal and every observer see an agent's events in the same order.
+- **Writer.** Every durable event goes through the agent's single writer, one at a time: spawn, every appended message, custom events from `Cx::record`, and finish. That is why the journal and every subscription see an agent's events in the same order.
 - **Messages and telemetry.** Messages go straight to the recipient's inbox. Telemetry goes straight to the event bus, best-effort and never journaled.
 
 ## One turn, step by step
@@ -163,7 +163,7 @@ sequenceDiagram
     participant MC as Model chain
     participant TC as Tool chain
     participant J as Journal
-    participant O as Observers
+    participant O as Subscriptions
 
     U->>SC: harness.spawn(agent).prompt("...").execute()
     Note over SC: spawn middleware, then the terminal,<br/>which does the next three steps
@@ -190,7 +190,7 @@ sequenceDiagram
     P-->>U: reply
 ```
 
-Every journal write here finishes before the agent moves on, and each is emitted to observers right after it is journaled; the diagram shows that only for the first. Because the spawn terminal journals and starts the agent, code in a spawn middleware that runs after `next` sees an agent that is already live.
+Every journal write here finishes before the agent moves on, and each is emitted to subscriptions right after it is journaled; the diagram shows that only for the first. Because the spawn terminal journals and starts the agent, code in a spawn middleware that runs after `next` sees an agent that is already live.
 
 ## Where middleware is applied
 
@@ -229,10 +229,10 @@ let budget = Arc::new(Budget::new().max_depth(3).max_tokens(500_000));
 
 let harness = Harness::builder()
     .journal(journal)                       // durable history
-    .observer(logger)                       // sees every event
     .layer_spawn(budget.clone())            // every spawn in this runtime
     .layer_model(budget)                    // every model call in this runtime
     .build();
+let events = harness.subscribe();           // every event from now on
 
 let agent = Agent::new(provider, Arc::new(Chat))
     .tool(Arc::new(ReadFileTool::new(std::env::current_dir()?)?))
@@ -265,7 +265,7 @@ After a cancel, the history is still valid model input: any tool use that was ru
 
 Agents address each other by id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, and reply.
 
-- **`send`** is fire-and-forget. The message lands in the recipient's inbox. One still queued there when the recipient finishes is discarded, and observers see a `DeliveryDropped` event for it.
+- **`send`** is fire-and-forget. The message lands in the recipient's inbox. One still queued there when the recipient finishes is discarded, and subscribers see a `DeliveryDropped` event for it.
 - **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
 
 To give peers an agent's address before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its address, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.

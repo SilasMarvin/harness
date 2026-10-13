@@ -14,9 +14,6 @@ use async_trait::async_trait;
 use call::ModelCallTerminal;
 use call::ToolCallTerminal;
 pub(crate) use call::run_tool_chain;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 pub(crate) use writer::Writer;
 
@@ -28,8 +25,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::event::Event;
 use crate::event_bus::EventBus;
-use crate::event_bus::Observer;
-use crate::event_bus::ObserverQueue;
+use crate::event_bus::Events;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::journal::NoopJournal;
@@ -56,10 +52,7 @@ pub(crate) struct RuntimeShared {
     pub(crate) model_terminal: Arc<dyn Terminal<ModelCall>>,
     pub(crate) tool_terminal: Arc<dyn Terminal<ToolCall>>,
     pub(crate) extensions: Extensions,
-    pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
-    /// The event bus holds the only strong sender, so subscribers see the channel close once the
-    /// bus stops.
-    pub(crate) broadcast: tokio::sync::broadcast::WeakSender<Arc<dyn Event>>,
+    pub(crate) events: Arc<EventBus>,
     pub(crate) live_agents: Arc<AtomicUsize>,
     pub(crate) config: Arc<RuntimeConfig>,
     /// Every agent's scope descends from it. Shutdown cancels its token without marking it.
@@ -75,7 +68,7 @@ pub(crate) struct RuntimeShared {
 
 impl RuntimeShared {
     pub(crate) fn mailbox(&self) -> Mailbox {
-        Mailbox::reserve(self.router.clone(), Some(self.events.downgrade()))
+        Mailbox::reserve(self.router.clone(), Some(Arc::downgrade(&self.events)))
     }
 
     pub(crate) fn journal(&self) -> Arc<dyn Journal> {
@@ -133,23 +126,21 @@ impl Drop for LiveReservation {
 }
 
 /// The runtime: spawns agents, routes their messages, journals their durable events, and fans
-/// events out to observers. Build one with [`Harness::builder`].
+/// events out to subscriptions. Build one with [`Harness::builder`].
 ///
 /// Its agents live only as long as it does. Dropping it stops them as
 /// [`shutdown`](Self::shutdown) does, so an agent's [`join`](crate::AgentHandle::join) returns
-/// [`Error::ShutDown`], but without waiting for them: their `AgentFinished` events and the
-/// observers' last events may be lost. The runtime releases the journal once they have stopped.
+/// [`Error::ShutDown`], but without waiting for them: their `AgentFinished` events may be lost.
+/// Once they have stopped, the runtime releases the journal and ends every subscription.
 /// Call `shutdown` first, and keep the harness alive until its agents have finished. A harness
 /// built and dropped in one statement, as in `Harness::builder().build().spawn(..)`, stops its
 /// agent at the end of that statement.
 pub struct Harness {
     pub(crate) shared: Arc<RuntimeShared>,
-    bus: tokio::sync::Mutex<Option<JoinHandle<()>>>,
-    bus_stop: CancellationToken,
 }
 
 impl Harness {
-    /// A builder with no observers, journal, extensions, or middleware.
+    /// A builder with no journal, extensions, or middleware.
     pub fn builder() -> HarnessBuilder {
         HarnessBuilder::new()
     }
@@ -183,27 +174,23 @@ impl Harness {
         to.send(Signal::Deliver(Delivery::new(None, content, None, None))).await
     }
 
-    /// A receiver of every event emitted from now on. A receiver that falls
-    /// [`RuntimeConfig::broadcast_capacity`] events behind lags and skips the oldest. Once
-    /// [`shutdown`](Self::shutdown) has delivered the last event, receivers report the channel
-    /// closed.
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<dyn Event>> {
-        match self.shared.broadcast.upgrade() {
-            Some(sender) => sender.subscribe(),
-            None => tokio::sync::broadcast::channel(1).1,
-        }
+    /// A subscription to every event emitted from now on; see [`Events`]. Subscribe before
+    /// spawning to see an agent's whole life. After [`shutdown`](Self::shutdown) it has already
+    /// ended.
+    pub fn subscribe(&self) -> Events {
+        self.shared.events.subscribe()
     }
 
-    /// Cancel every agent and wait for each to finish, so its `AgentFinished` is journaled, then
-    /// drop the runtime's reference to the journal, so it can be reopened once no other code holds
-    /// it. Then deliver every event already emitted to
-    /// observers and wait for each observer to process its queue. Spawning afterwards fails with
-    /// [`Error::ShutDown`]. Idempotent and cancel-safe: concurrent or retried calls all wait for
-    /// the observer queues to drain.
+    /// Cancel every agent and wait for each to finish, so its `AgentFinished` is journaled and
+    /// queued for every subscription, then drop the runtime's reference to the journal, so it can
+    /// be reopened once no other code holds it, and end every subscription. A subscription still
+    /// yields the events queued for it before it ends; shutdown does not wait for subscribers to
+    /// receive them, so a program that must handle the last events awaits its consumer after
+    /// shutdown. Spawning afterwards fails with [`Error::ShutDown`]. Idempotent and cancel-safe:
+    /// concurrent or retried calls all wait for the agents to finish.
     ///
-    /// Waits without a timeout for admitted journal writes, every agent's policy to return and
-    /// every observer to drain its queue. A policy must stop on cancellation; a journal append
-    /// or [`Observer::observe`] that never returns blocks shutdown.
+    /// Waits without a timeout for admitted journal writes and every agent's policy to return. A
+    /// policy must stop on cancellation; a journal append that never returns blocks shutdown.
     ///
     /// Shutdown is not a cancel: an agent it stops reports
     /// [`CancelCause::ShutDown`](crate::CancelCause::ShutDown) from
@@ -213,12 +200,7 @@ impl Harness {
         self.stop_agents();
         self.shared.tasks.wait().await;
         self.shared.release_journal();
-        self.bus_stop.cancel();
-        let mut bus = self.bus.lock().await;
-        if let Some(task) = bus.as_mut() {
-            let _ = task.await;
-            *bus = None;
-        }
+        self.shared.events.close();
     }
 
     fn stop_agents(&self) {
@@ -236,6 +218,7 @@ impl Drop for Harness {
             runtime.spawn(async move {
                 shared.tasks.wait().await;
                 shared.release_journal();
+                shared.events.close();
             });
         }
     }
@@ -243,7 +226,6 @@ impl Drop for Harness {
 
 /// Configures a [`Harness`].
 pub struct HarnessBuilder {
-    observers: Vec<Arc<dyn Observer>>,
     journal: Option<Arc<dyn Journal>>,
     extensions: Extensions,
     spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
@@ -257,7 +239,6 @@ impl HarnessBuilder {
     /// Same as [`Harness::builder`].
     pub fn new() -> Self {
         Self {
-            observers: Vec::new(),
             journal: None,
             extensions: Extensions::new(),
             spawn_mw: Vec::new(),
@@ -266,12 +247,6 @@ impl HarnessBuilder {
             tool_mw: Vec::new(),
             config: RuntimeConfig::default(),
         }
-    }
-
-    /// Add an observer of every event.
-    pub fn observer(mut self, o: Arc<dyn Observer>) -> Self {
-        self.observers.push(o);
-        self
     }
 
     /// Journal every agent's durable events to `j`. Without one, the runtime uses
@@ -325,31 +300,7 @@ impl HarnessBuilder {
         let config = Arc::new(self.config);
 
         let live_agents = Arc::new(AtomicUsize::new(0));
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<Arc<dyn Event>>();
-
-        let (broadcast, _) = tokio::sync::broadcast::channel(config.broadcast_capacity.get());
-
-        let observers = self
-            .observers
-            .into_iter()
-            .map(|observer| {
-                let queue = Arc::new(ObserverQueue::new(config.observer_queue_capacity));
-                let task = tokio::spawn({
-                    let queue = queue.clone();
-                    async move {
-                        while let Some(ev) = queue.recv().await {
-                            observer.observe(&*ev).await;
-                        }
-                    }
-                });
-                (queue, task)
-            })
-            .collect();
-
-        let bus_stop = CancellationToken::new();
-        let weak_broadcast = broadcast.downgrade();
-        let bus = EventBus { observers, broadcast, stop: bus_stop.clone() };
-        let bus = tokio::spawn(bus.run(events_rx));
+        let events = Arc::new(EventBus::new(config.subscription_capacity));
 
         let shared = Arc::new(RuntimeShared {
             spawn_mw,
@@ -360,8 +311,7 @@ impl HarnessBuilder {
             model_terminal: Arc::new(ModelCallTerminal),
             tool_terminal: Arc::new(ToolCallTerminal),
             extensions: self.extensions,
-            events: events_tx,
-            broadcast: weak_broadcast,
+            events,
             live_agents,
             config,
             root: CancelScope::new(),
@@ -373,7 +323,7 @@ impl HarnessBuilder {
             shutting_down: AtomicBool::new(false),
         });
 
-        Harness { shared, bus: tokio::sync::Mutex::new(Some(bus)), bus_stop }
+        Harness { shared }
     }
 }
 

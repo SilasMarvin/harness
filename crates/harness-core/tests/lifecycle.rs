@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
+use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::AgentFinished;
 use harness_core::CancelCause;
@@ -32,7 +33,6 @@ use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::drain_bus;
 use serde_json::json;
-use tokio::sync::broadcast::error::RecvError;
 
 /// Runs until cancelled.
 struct UntilCancelled;
@@ -52,29 +52,27 @@ fn idle() -> Agent {
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_harness_stops_its_agents_as_shutdown_does() {
     let harness = Harness::builder().build();
+    let events = harness.subscribe();
     let mut handle = harness.spawn(idle()).execute().await.unwrap();
     drop(harness);
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
     assert!(matches!(result, Err(Error::ShutDown)), "got: {result:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(3), events.collect::<Vec<_>>()).await;
+    assert!(ended.is_ok(), "the subscription ends once the agents have stopped");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn subscribers_see_the_channel_close_after_shutdown() {
+async fn a_subscription_ends_with_the_last_event_after_shutdown() {
     let harness = Harness::builder().build();
-    let mut rx = harness.subscribe();
-    harness.spawn(idle()).execute().await.unwrap();
+    let events = harness.subscribe();
+    let handle = harness.spawn(idle()).execute().await.unwrap();
     harness.shutdown().await;
-    let drained = async {
-        loop {
-            match rx.recv().await {
-                Ok(_) => continue,
-                Err(e) => return e,
-            }
-        }
-    };
-    let end = tokio::time::timeout(Duration::from_secs(3), drained).await.expect("rx must close");
-    assert!(matches!(end, RecvError::Closed), "got: {end:?}");
-    assert!(matches!(harness.subscribe().recv().await, Err(RecvError::Closed)));
+    let received = tokio::time::timeout(Duration::from_secs(3), events.collect::<Vec<_>>())
+        .await
+        .expect("the subscription must end");
+    let last = received.last().unwrap().as_any().downcast_ref::<AgentFinished>();
+    assert_eq!(last.map(|f| f.agent), Some(handle.id()), "AgentFinished is queued before the end");
+    assert!(harness.subscribe().recv().await.is_none(), "a later subscription has already ended");
 }
 
 #[tokio::test(flavor = "multi_thread")]

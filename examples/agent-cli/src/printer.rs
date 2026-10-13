@@ -1,4 +1,4 @@
-//! Stderr-printing observer for harness events. Prints just what's
+//! Prints harness events to stderr. Prints just what's
 //! relevant for each turn: user input, the model's tool calls (with
 //! terse input), the tool results (terse output), and the model's
 //! final text reply. Skips the full message chain each turn.
@@ -6,15 +6,14 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use harness_core::AgentFinished;
 use harness_core::AgentSpawned;
 use harness_core::Content;
 use harness_core::Event;
+use harness_core::Events;
 use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::ModelCallStarted;
-use harness_core::Observer;
 use harness_core::Role;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
@@ -24,33 +23,21 @@ const INPUT_MAX: usize = 200;
 const TOOL_INPUT_MAX: usize = 150;
 const TOOL_OUTPUT_MAX: usize = 300;
 
-pub(crate) fn print_observer(label: impl Into<String>) -> Arc<dyn Observer> {
-    Arc::new(PrintObserver::new(label.into()))
-}
-
-struct PrintObserver {
-    label: String,
-}
-
-impl PrintObserver {
-    fn new(label: String) -> Self {
-        Self { label }
-    }
-
-    fn emit(&self, line: &str) {
-        let mut stderr = std::io::stderr().lock();
-        let _ = writeln!(stderr, "{}{}", self.label, line);
-        let _ = stderr.flush();
-    }
-}
-
-#[async_trait]
-impl Observer for PrintObserver {
-    async fn observe(&self, event: &dyn Event) {
-        if let Some(line) = format_event(event) {
-            self.emit(&line);
+/// Print `events` to stderr on a task of its own until the subscription ends.
+pub(crate) fn print_events(
+    mut events: Events,
+    label: impl Into<String>,
+) -> tokio::task::JoinHandle<()> {
+    let label = label.into();
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let Some(line) = format_event(&*event) {
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "{label}{line}");
+                let _ = stderr.flush();
+            }
         }
-    }
+    })
 }
 
 fn format_event(event: &dyn Event) -> Option<String> {

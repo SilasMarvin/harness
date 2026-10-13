@@ -275,7 +275,6 @@ These need a design before code:
 - A rewind primitive with stable marks.
 - Request cycles between agents.
 - `Session::records()`, so a policy reads its durable records on resume.
-- `flush_observers`.
 - A typed `ErrorReply`.
 - `CancelCause` for a finished parent.
 - Whether a resume should fail on, or apply, changed instructions or name.

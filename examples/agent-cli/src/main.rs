@@ -25,8 +25,8 @@ use harness_tools::ReadFileTool;
 use harness_tools::TaskTool;
 use harness_tools::WriteFileTool;
 
-mod observer;
-use observer::print_observer;
+mod printer;
+use printer::print_events;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -61,7 +61,8 @@ async fn main() -> Result<()> {
         .tool(Arc::new(BashTool::new(&cwd)?))
         .tool(task);
 
-    let harness = Harness::builder().observer(print_observer("")).build();
+    let harness = Harness::builder().build();
+    let printer = print_events(harness.subscribe(), "");
 
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
@@ -69,5 +70,6 @@ async fn main() -> Result<()> {
     println!("{}", message.text());
 
     harness.shutdown().await;
+    printer.await?;
     Ok(())
 }

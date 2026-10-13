@@ -112,7 +112,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     assert_eq!(handle.snapshot().turn, 4);
     resumed.shutdown().await;
     let mut model_turns = vec![];
-    while let Ok(event) = events.try_recv() {
+    while let Some(event) = events.recv().await {
         if let Some(call) = event.as_any().downcast_ref::<ModelCallStarted>() {
             model_turns.push(call.turn);
         }

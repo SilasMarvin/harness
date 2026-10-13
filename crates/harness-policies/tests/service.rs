@@ -193,7 +193,7 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     assert!(service.snapshot().messages.iter().all(|m| m.text() != "early"));
     harness.shutdown().await;
     let mut dropped = Vec::new();
-    while let Ok(event) = events.try_recv() {
+    while let Some(event) = events.recv().await {
         if let Some(d) = event.as_any().downcast_ref::<DeliveryDropped>() {
             dropped.push((d.agent, d.from, d.correlation.is_some(), d.reason));
         }

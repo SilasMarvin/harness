@@ -8,7 +8,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::cancel::CancelCause;
@@ -20,6 +19,7 @@ use crate::error::ToolError;
 use crate::event::Custom;
 use crate::event::CustomEvent;
 use crate::event::Event;
+use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::mailbox::Address;
@@ -72,7 +72,7 @@ pub(crate) struct CxInner {
     pub(crate) children: SpawnScope,
     /// Fixed the first time it is read after the agent is cancelled.
     pub(crate) cause: OnceLock<CancelCause>,
-    pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
+    pub(crate) events: Arc<EventBus>,
     pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
     pub(crate) turn: AtomicU32,
@@ -328,19 +328,19 @@ impl Cx {
         }
     }
 
-    /// Send `event` to observers and subscribers as telemetry: a [`Custom`] event of this agent,
+    /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent,
     /// never journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON.
     pub fn emit<E: CustomEvent>(&self, event: &E) -> Result<()> {
         self.telemetry(self.custom(event, false)?);
         Ok(())
     }
 
-    /// Journal `event` as a durable [`Custom`] event of this agent, then send it to observers and
-    /// subscribers. It takes its place in the agent's order: the journal and every observer see
-    /// it in the same position relative to the agent's other durable events. Journal readers get
-    /// it back with [`Record::custom`](crate::Record::custom). Returns once it is journaled; a
-    /// failed write is an [`Error::Journal`]. A write that has started completes even if this
-    /// future is dropped, as when a cancel stops the calling tool.
+    /// Journal `event` as a durable [`Custom`] event of this agent, then send it to subscribers.
+    /// It takes its place in the agent's order: the journal and every subscription see it in the
+    /// same position relative to the agent's other durable events. Journal readers get it back
+    /// with [`Record::custom`](crate::Record::custom). Returns once it is journaled; a failed
+    /// write is an [`Error::Journal`]. A write that has started completes even if this future is
+    /// dropped, as when a cancel stops the calling tool.
     ///
     /// Fails with [`Error::Serde`] if `event` cannot be represented as JSON, and with
     /// [`Error::Closed`] once the agent's `AgentFinished` is recorded.
@@ -356,7 +356,7 @@ impl Cx {
 
     /// Send an event the runtime built for this agent.
     pub(crate) fn telemetry<E: Event>(&self, event: E) {
-        let _ = self.inner.events.send(Arc::new(event));
+        self.inner.events.emit(Arc::new(event));
     }
 
     /// The runtime extension of type `T`, registered with
