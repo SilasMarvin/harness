@@ -23,7 +23,8 @@ fn retry() -> Arc<Retry> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transient_failure_is_retried_and_each_attempt_reported() {
     let overloaded = ProviderError::new(ProviderErrorKind::Overloaded, "busy");
-    let provider = ScriptedProvider::new(vec![Step::provider_error(overloaded), Step::text("ok")]);
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![Step::provider_error(overloaded), Step::text("ok")]));
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_model(retry());
@@ -44,14 +45,15 @@ async fn a_transient_failure_is_retried_and_each_attempt_reported() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permanent_failure_is_not_retried_and_attempts_are_bounded() {
     let harness = Harness::builder().build();
-    let provider = ScriptedProvider::new(vec![Step::error("bad request")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::error("bad request")]));
     let agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_model(retry());
     let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
     assert!(result.is_err());
     assert_eq!(provider.calls(), 1);
 
     let busy = || Step::provider_error(ProviderError::new(ProviderErrorKind::RateLimited, "slow"));
-    let provider = ScriptedProvider::new(vec![busy(), busy(), busy(), Step::text("never")]);
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![busy(), busy(), busy(), Step::text("never")]));
     let agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_model(retry());
     let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
     assert!(matches!(result, Err(harness_core::Error::Provider(_))), "got: {result:?}");

@@ -27,7 +27,7 @@ async fn every_reference_policy_runs_context_layers_before_sampling() {
     for policy in policies {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let harness = Harness::builder().build();
-        let provider = ScriptedProvider::new([harness_testing::Step::text("{}")]);
+        let provider = Arc::new(ScriptedProvider::new([harness_testing::Step::text("{}")]));
         let mut handle = harness
             .spawn(
                 Agent::new(provider.clone(), policy)

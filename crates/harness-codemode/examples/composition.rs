@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
         .tool(Arc::new(Shout))
         .build()?;
 
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call(
             "combined",
             "code",
@@ -89,7 +89,7 @@ async fn main() -> Result<()> {
             "#}),
         ),
         Step::text("Done."),
-    ]);
+    ]));
     let harness = Harness::builder().layer_tool(Arc::new(SchemaValidation::new())).build();
     let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat)).tool(Arc::new(code));
     let mut handle = harness.spawn(agent).prompt("Combine the tools.").execute().await?;

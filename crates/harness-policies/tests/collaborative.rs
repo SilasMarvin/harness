@@ -42,7 +42,7 @@ impl DynTool for InterruptSelf {
 
 #[tokio::test]
 async fn interrupt_before_first_call_ends_without_calling_model() {
-    let provider = ScriptedProvider::new(Vec::new());
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     let harness = Harness::builder().build();
     let mailbox = harness.mailbox();
     harness.endpoint().interrupt(mailbox.id()).unwrap();
@@ -64,7 +64,8 @@ async fn interrupt_before_first_call_ends_without_calling_model() {
 async fn interrupt_during_run_ends_before_next_model_call() {
     // The only scripted step is a tool call that interrupts the agent. If the
     // policy called the model again, the exhausted script would fail the agent.
-    let provider = ScriptedProvider::new(vec![Step::tool_call("c1", "interrupt_self", json!({}))]);
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "interrupt_self", json!({}))]));
     let harness = Harness::builder().build();
     let mailbox = harness.mailbox();
 
@@ -84,7 +85,8 @@ async fn interrupt_during_run_ends_before_next_model_call() {
 
 #[tokio::test]
 async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
-    let provider = ScriptedProvider::new(vec![Step::tool_call("c1", "interrupt_self", json!({}))]);
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "interrupt_self", json!({}))]));
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
@@ -132,10 +134,10 @@ impl DynTool for Submit {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exit_on_tool_waits_for_a_call_that_succeeds() {
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "submit", json!({"ok": false})),
         Step::tool_call("c2", "submit", json!({"ok": true})),
-    ]);
+    ]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new().exit_on_tool("submit")))
         .tool(Arc::new(Submit));
@@ -187,7 +189,7 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
     if !terminal_ok {
         script.push(Step::text("continued"));
     }
-    let provider = ScriptedProvider::new(script);
+    let provider = Arc::new(ScriptedProvider::new(script));
     let harness = Harness::builder()
         .config(harness_core::RuntimeConfig {
             max_tool_concurrency: std::num::NonZeroUsize::new(2).unwrap(),
@@ -275,7 +277,7 @@ async fn prior_turn_terminal_success_does_not_end_a_current_failed_terminal_turn
 
 #[tokio::test(flavor = "multi_thread")]
 async fn collaborative_with_no_history_waits_for_a_delivery() {
-    let provider = ScriptedProvider::new(vec![Step::text("got it")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("got it")]));
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()));
@@ -290,7 +292,7 @@ async fn collaborative_with_no_history_waits_for_a_delivery() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn collaborative_with_only_instructions_waits_for_a_delivery() {
-    let provider = ScriptedProvider::new(vec![Step::text("got it")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("got it")]));
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let agent =

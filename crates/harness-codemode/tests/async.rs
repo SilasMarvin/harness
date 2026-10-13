@@ -114,7 +114,7 @@ fn setup(
     tools: Vec<Arc<dyn DynTool>>,
     trace: Arc<Trace>,
 ) -> (Harness, Agent, Arc<MemoryJournal>, Arc<ScriptedProvider>) {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder()
         .journal(journal.clone())
         .config(RuntimeConfig {
@@ -125,8 +125,11 @@ fn setup(
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
         .build();
-    let provider =
-        ScriptedProvider::new([Step::tool_call("async-code", "code", json!({"source":source}))]);
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+        "async-code",
+        "code",
+        json!({"source":source}),
+    )]));
     let code = Arc::new(common::code_tool(vm, tools).build().unwrap());
     let agent = Agent::new(provider.clone(), Arc::new(Once))
         .layer_tool(Arc::new(Audit(trace, "agent")))
@@ -334,7 +337,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     let vm = vm()?;
     let trace = Arc::new(Trace::default());
     let child = Agent::new(
-        ScriptedProvider::new([Step::text("child done"), Step::text("child done")]),
+        Arc::new(ScriptedProvider::new([Step::text("child done"), Step::text("child done")])),
         Arc::new(harness_policies::Chat),
     )
     .layer_model(Arc::new(ChildModel(trace.clone(), Some(Arc::new(Barrier::new(2))))));
@@ -362,7 +365,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     }
 
     let trace = Arc::new(Trace::default());
-    let child = Agent::new(ScriptedProvider::new([]), Arc::new(harness_policies::Chat))
+    let child = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(harness_policies::Chat))
         .layer_model(Arc::new(ChildModel(trace.clone(), None)));
     let mut tools = local(&["wait_child"], trace.clone());
     tools.push(Arc::new(harness_tools::TaskTool::new("task", "Run a child agent.", child)));
@@ -552,17 +555,17 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
     }
 
     let vm = vm()?;
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
-    let child = Agent::new(ScriptedProvider::new([]), Arc::new(WaitForCancel));
+    let child = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(WaitForCancel));
     let tool = Arc::new(SpawnAndReturn { child, spawned: Mutex::new(None) });
     let code = common::code_tool(vm, vec![tool.clone()]).build()?;
     let agent = Agent::new(
-        ScriptedProvider::new([Step::tool_call(
+        Arc::new(ScriptedProvider::new([Step::tool_call(
             "spawning",
             "code",
             json!({"source":"return await tools.spawn_and_return({});"}),
-        )]),
+        )])),
         Arc::new(Once),
     )
     .tool(Arc::new(code));

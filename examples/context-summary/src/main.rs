@@ -13,13 +13,13 @@ use harness_testing::Step;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
-    let summarizer = ScriptedProvider::new([Step::text(
+    let summarizer = Arc::new(ScriptedProvider::new([Step::text(
         "The user requested a draft itinerary. It remains pending; the assistant only acknowledged it.",
-    )]);
+    )]));
     let agent = Agent::new(
-        ScriptedProvider::new([Step::text("I will include a quiet afternoon.")]),
+        Arc::new(ScriptedProvider::new([Step::text("I will include a quiet afternoon.")])),
         Arc::new(Chat),
     )
     .instructions("Be concise and preserve outstanding requests.")

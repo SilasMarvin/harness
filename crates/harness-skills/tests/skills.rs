@@ -78,7 +78,7 @@ fn results(request: &Request) -> Vec<&ToolResult> {
 
 async fn initial_request(skills: &Skills, base: &str) -> Request {
     let harness = Harness::builder().build();
-    let provider = ScriptedProvider::new([Step::text("done")]);
+    let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
         .instructions(skills.instructions(base))
         .tool(Arc::new(skills.clone()));
@@ -90,13 +90,13 @@ async fn initial_request(skills: &Skills, base: &str) -> Request {
 
 #[tokio::test]
 async fn descriptions_are_in_one_system_prompt_and_bodies_load_only_when_read() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("known", "read_skill", json!({"name": "review"})),
         Step::tool_call("unknown", "read_skill", json!({"name": "missing"})),
         Step::text("done"),
-    ]);
+    ]));
     let skills = catalog(false, REVIEW);
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
         .instructions(skills.instructions("Base instructions."))
@@ -214,7 +214,7 @@ async fn an_empty_catalog_blank_and_duplicate_names_and_a_second_reader_are_erro
         BuildError::DuplicateName("review".into())
     );
     let harness = Harness::builder().build();
-    let agent = Agent::new(ScriptedProvider::new([]), Arc::new(Chat))
+    let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Chat))
         .tool(Arc::new(catalog(false, REVIEW)))
         .tool(Arc::new(changed_catalog()));
     let spawned = harness.spawn(agent).prompt("go").execute().await;
@@ -225,10 +225,10 @@ async fn an_empty_catalog_blank_and_duplicate_names_and_a_second_reader_are_erro
 #[tokio::test]
 async fn the_reader_sits_beside_the_agents_other_tools() {
     let harness = Harness::builder().build();
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("echo", "echo", json!({"text": "retained"})),
         Step::text("done"),
-    ]);
+    ]));
     let skills = catalog(false, REVIEW);
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
         .tool(Arc::new(EchoTool))
@@ -259,19 +259,19 @@ async fn main_and_sub_agent_catalogs_are_isolated_even_for_the_same_skill_name()
         skill("verify", "Verify changes.", "WORKER_ONLY_BODY"),
     ])
     .unwrap();
-    let worker_provider = ScriptedProvider::new([
+    let worker_provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("worker-known", "read_skill", json!({"name": "plan"})),
         Step::tool_call("worker-unknown", "read_skill", json!({"name": "delegate"})),
         Step::text("worker done"),
-    ]);
+    ]));
     let worker = Agent::new(worker_provider.clone(), Arc::new(Chat))
         .instructions(worker_skills.instructions("worker"))
         .tool(Arc::new(worker_skills));
-    let main_provider = ScriptedProvider::new([
+    let main_provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("main-known", "read_skill", json!({"name": "plan"})),
         Step::tool_call("spawn-worker", "task", json!({"prompt": "do the task"})),
         Step::text("main done"),
-    ]);
+    ]));
     let main = Agent::new(main_provider.clone(), Arc::new(Chat))
         .instructions(main_skills.instructions("main"))
         .tool(Arc::new(main_skills))
@@ -305,15 +305,15 @@ async fn main_and_sub_agent_catalogs_are_isolated_even_for_the_same_skill_name()
 
 #[tokio::test]
 async fn cloned_agents_and_resume_keep_one_journaled_index_and_restore_the_reader() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal).build();
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("first-read", "read_skill", json!({"name": "review"})),
         Step::text("first"),
         Step::tool_call("resumed-read", "read_skill", json!({"name": "review"})),
         Step::text("resumed"),
         Step::text("clone"),
-    ]);
+    ]));
     let skills = catalog(false, REVIEW);
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
         .instructions(skills.instructions("base"))
@@ -342,12 +342,12 @@ async fn cloned_agents_and_resume_keep_one_journaled_index_and_restore_the_reade
 }
 
 async fn journaled_history() -> (Arc<MemoryJournal>, AgentId, Vec<Arc<Message>>) {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("original-read", "read_skill", json!({"name": "review"})),
         Step::text("original answer"),
-    ]);
+    ]));
     let skills = catalog(false, REVIEW);
     let agent = Agent::new(provider, Arc::new(Chat))
         .instructions(skills.instructions("old base"))
@@ -372,10 +372,10 @@ fn changed_catalog() -> Skills {
 async fn changed_skills_after_restart_restore_the_reader_but_keep_the_journaled_prompt() {
     let (journal, id, history) = journaled_history().await;
     let harness = Harness::builder().journal(journal.clone()).build();
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("new-skill", "read_skill", json!({"name": "build"})),
         Step::text("resumed"),
-    ]);
+    ]));
     let skills = changed_catalog();
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
         .instructions(skills.instructions("new base"))
@@ -441,10 +441,10 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
     let harness = Harness::builder().journal(journal.clone()).build();
     let skills = changed_catalog();
     let instructions = skills.instructions("new base");
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("new-skill", "read_skill", json!({"name": "build"})),
         Step::text("migrated"),
-    ]);
+    ]));
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
         .instructions(instructions.clone())
         .tool(Arc::new(skills.clone()))
@@ -481,7 +481,7 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
     harness.shutdown().await;
 
     let restarted = Harness::builder().journal(journal.clone()).build();
-    let next_provider = ScriptedProvider::new([Step::text("next answer")]);
+    let next_provider = Arc::new(ScriptedProvider::new([Step::text("next answer")]));
     let next_agent = Agent::new(next_provider.clone(), Arc::new(Chat))
         .instructions(skills.instructions("ignored base"))
         .tool(Arc::new(skills));
@@ -514,11 +514,11 @@ async fn explicit_catalog_revision_refreshes_loaded_bodies_once_without_cache_ch
     let instructions = skills.instructions("old base\n\nSkill catalog revision: 2");
     let notice = "Skill catalog revision 2 replaces earlier loaded instructions. Reload relevant skills before using them.";
     let harness = Harness::builder().journal(journal.clone()).build();
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("reloaded", "read_skill", json!({"name": "review"})),
         Step::text("updated answer"),
         Step::text("next answer"),
-    ]);
+    ]));
     let make_agent = || {
         Agent::new(provider.clone(), Arc::new(Chat))
             .instructions(skills.instructions("unused on resume"))
@@ -589,13 +589,13 @@ impl Policy for RolePrompt {
 
 #[tokio::test]
 async fn a_policy_owned_prompt_refreshes_on_resume_without_touching_history() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let old_skills = catalog(false, REVIEW);
-    let old_provider = ScriptedProvider::new([
+    let old_provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("old-read", "read_skill", json!({"name": "review"})),
         Step::text("old answer"),
-    ]);
+    ]));
     let old_agent = Agent::new(old_provider.clone(), Arc::new(RolePrompt(old_skills.clone())))
         .tool(Arc::new(old_skills));
     let mut old_handle = harness.spawn(old_agent).prompt("old request").execute().await.unwrap();
@@ -608,10 +608,10 @@ async fn a_policy_owned_prompt_refreshes_on_resume_without_touching_history() {
 
     let restarted = Harness::builder().journal(journal.clone()).build();
     let new_skills = changed_catalog();
-    let new_provider = ScriptedProvider::new([
+    let new_provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("new-read", "read_skill", json!({"name": "build"})),
         Step::text("new answer"),
-    ]);
+    ]));
     let new_agent = Agent::new(new_provider.clone(), Arc::new(RolePrompt(new_skills.clone())))
         .tool(Arc::new(new_skills.clone()));
     let mut new_handle =

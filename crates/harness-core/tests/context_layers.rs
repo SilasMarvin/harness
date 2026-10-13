@@ -56,7 +56,7 @@ impl Policy for Prepare {
 #[tokio::test]
 async fn runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write() {
     let log = Arc::new(Mutex::new(vec![]));
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let h = Harness::builder()
         .journal(journal.clone())
         .layer_context(Arc::new(Layer {
@@ -66,7 +66,7 @@ async fn runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write(
             retry: true,
         }))
         .build();
-    let provider = ScriptedProvider::new([Step::text("done")]);
+    let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let mut handle = h
         .spawn(
             Agent::new(provider, Arc::new(Prepare(journal))).instructions("system").layer_context(
@@ -110,12 +110,12 @@ impl Policy for Boundaries {
 #[tokio::test]
 async fn sampling_is_pure_and_hooks_require_completed_tool_cycle() {
     let log = Arc::new(Mutex::new(vec![]));
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let h = Harness::builder().journal(journal.clone()).build();
-    let p = ScriptedProvider::new([Step::tool_calls([
+    let p = Arc::new(ScriptedProvider::new([Step::tool_calls([
         ("a", "missing", serde_json::json!({})),
         ("b", "missing", serde_json::json!({})),
-    ])]);
+    ])]));
     let mut handle = h
         .spawn(Agent::new(p, Arc::new(Boundaries(log.clone()))).layer_context(Arc::new(Layer {
             name: "hook",
@@ -164,7 +164,7 @@ async fn hook_and_validation_errors_leave_original_session_usable() {
     let h = Harness::builder().build();
     let mut handle = h
         .spawn(
-            Agent::new(ScriptedProvider::new([Step::text("done")]), Arc::new(Recover))
+            Agent::new(Arc::new(ScriptedProvider::new([Step::text("done")])), Arc::new(Recover))
                 .instructions("trusted")
                 .layer_context(Arc::new(Invalid(std::sync::atomic::AtomicUsize::new(0)))),
         )
@@ -206,14 +206,14 @@ impl Policy for AcceptRewrite {
 #[tokio::test]
 async fn core_checkpoints_layer_rewrites_of_system_and_latest_messages() {
     for index in [0, 1] {
-        let journal = MemoryJournal::new();
+        let journal = Arc::new(MemoryJournal::new());
         let h = Harness::builder()
             .journal(journal.clone())
             .layer_context(Arc::new(Rewrite(index)))
             .build();
         let mut handle = h
             .spawn(
-                Agent::new(ScriptedProvider::new([]), Arc::new(AcceptRewrite(index)))
+                Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(AcceptRewrite(index)))
                     .instructions("trusted")
                     .layer_context(Arc::new(Rewrite(index))),
             )

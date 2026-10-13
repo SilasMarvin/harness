@@ -75,7 +75,7 @@ impl Policy for Continue {
 async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() {
     let full = Harness::builder().build();
     let agent = Agent::new(
-        ScriptedProvider::new(vec![Step::text("reply"), Step::text("next")]),
+        Arc::new(ScriptedProvider::new(vec![Step::text("reply"), Step::text("next")])),
         Arc::new(Prepare { finish: true, suffix: true }),
     )
     .instructions("trusted");
@@ -85,10 +85,10 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     assert_eq!(uninterrupted.snapshot().turn, 4);
     full.shutdown().await;
 
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let first = Harness::builder().journal(journal.clone()).build();
     let agent = Agent::new(
-        ScriptedProvider::new(vec![Step::text("reply")]),
+        Arc::new(ScriptedProvider::new(vec![Step::text("reply")])),
         Arc::new(Prepare { finish: false, suffix: true }),
     )
     .instructions("trusted");
@@ -102,8 +102,9 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     let rebuilt = serde_json::to_value(history(journal.records()).unwrap()).unwrap();
     let resumed = Harness::builder().journal(journal).build();
     let mut events = resumed.subscribe();
-    let agent = Agent::new(ScriptedProvider::new(vec![Step::text("next")]), Arc::new(Continue))
-        .instructions("must not replace restored instructions");
+    let agent =
+        Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text("next")])), Arc::new(Continue))
+            .instructions("must not replace restored instructions");
     let mut handle = resumed.spawn(agent).resume_from(id).execute().await.unwrap();
     handle.join().await.unwrap();
     assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
@@ -147,12 +148,12 @@ impl Policy for Inspect {
 }
 #[tokio::test]
 async fn checkpoint_stop_state_is_restored_without_suffix() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(
-                ScriptedProvider::new(vec![Step::text("reply")]),
+                Arc::new(ScriptedProvider::new(vec![Step::text("reply")])),
                 Arc::new(Prepare { finish: false, suffix: false }),
             )
             .instructions("trusted"),
@@ -165,7 +166,7 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
     let id = h.id();
     harness.shutdown().await;
     let harness = Harness::builder().journal(journal).build();
-    let provider = ScriptedProvider::new(vec![]);
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut h = harness
         .spawn(Agent::new(
             provider.clone(),
@@ -214,11 +215,11 @@ impl Policy for InvalidReplacements {
 }
 #[tokio::test]
 async fn invalid_context_and_forged_checkpoint_are_rejected_without_poisoning() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut h = harness
         .spawn(
-            Agent::new(ScriptedProvider::new(vec![]), Arc::new(InvalidReplacements))
+            Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(InvalidReplacements))
                 .instructions("trusted"),
         )
         .seed(seed())
@@ -251,16 +252,16 @@ impl Policy for LeaveTool {
 }
 #[tokio::test]
 async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_on_resume() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(
-                ScriptedProvider::new(vec![Step::tool_call(
+                Arc::new(ScriptedProvider::new(vec![Step::tool_call(
                     "pending",
                     "tool",
                     serde_json::json!({}),
-                )]),
+                )])),
                 Arc::new(LeaveTool),
             )
             .instructions("trusted"),
@@ -275,7 +276,7 @@ async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_o
     let harness = Harness::builder().journal(journal).build();
     let mut h = harness
         .spawn(Agent::new(
-            ScriptedProvider::new(vec![]),
+            Arc::new(ScriptedProvider::new(vec![])),
             Arc::new(Inspect { compacted: true, turn: 3, stop: None, tools: true }),
         ))
         .resume_from(id)
@@ -397,7 +398,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
         .into_iter()
         .flat_map(|mode| [(mode, false), (mode, true)])
     {
-        let inner = MemoryJournal::new();
+        let inner = Arc::new(MemoryJournal::new());
         let journal = Arc::new(FaultJournal {
             inner: inner.clone(),
             mode,
@@ -407,9 +408,12 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
         let harness = Harness::builder().journal(journal.clone()).build();
         let mut h = harness
             .spawn(
-                Agent::new(ScriptedProvider::new(vec![]), Arc::new(FaultPolicy(journal, layered)))
-                    .layer_context(Arc::new(ReplaceContext))
-                    .instructions("trusted"),
+                Agent::new(
+                    Arc::new(ScriptedProvider::new(vec![])),
+                    Arc::new(FaultPolicy(journal, layered)),
+                )
+                .layer_context(Arc::new(ReplaceContext))
+                .instructions("trusted"),
             )
             .seed(seed())
             .execute()
@@ -427,7 +431,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
         let harness = Harness::builder().journal(inner).build();
         let mut h = harness
             .spawn(Agent::new(
-                ScriptedProvider::new(vec![]),
+                Arc::new(ScriptedProvider::new(vec![])),
                 Arc::new(Inspect {
                     compacted: !matches!(mode, Failure::Before),
                     turn: 2,
@@ -447,12 +451,12 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
 #[tokio::test]
 async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_back() {
     for kind in ["version", "turn", "pairing"] {
-        let journal = MemoryJournal::new();
+        let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder().journal(journal.clone()).build();
         let mut h = harness
             .spawn(
                 Agent::new(
-                    ScriptedProvider::new(vec![Step::text("reply")]),
+                    Arc::new(ScriptedProvider::new(vec![Step::text("reply")])),
                     Arc::new(Prepare { finish: false, suffix: false }),
                 )
                 .instructions("trusted"),
@@ -486,7 +490,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
             .unwrap();
         let harness = Harness::builder().journal(journal).build();
         let result = harness
-            .spawn(Agent::new(ScriptedProvider::new(vec![]), Arc::new(Continue)))
+            .spawn(Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Continue)))
             .resume_from(id)
             .execute()
             .await;
@@ -503,7 +507,7 @@ impl Policy for ChildCheckpoint {
             .cx()
             .spawn(
                 Agent::new(
-                    ScriptedProvider::new(vec![Step::text("reply")]),
+                    Arc::new(ScriptedProvider::new(vec![Step::text("reply")])),
                     Arc::new(Prepare { finish: false, suffix: false }),
                 )
                 .instructions("trusted"),
@@ -529,11 +533,11 @@ impl Policy for InspectLineage {
 }
 #[tokio::test]
 async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let parent_policy = Arc::new(ChildCheckpoint(std::sync::Mutex::new(None)));
     let mut parent = harness
-        .spawn(Agent::new(ScriptedProvider::new(vec![]), parent_policy.clone()))
+        .spawn(Agent::new(Arc::new(ScriptedProvider::new(vec![])), parent_policy.clone()))
         .prompt("spawn child")
         .execute()
         .await
@@ -546,7 +550,7 @@ async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
         let harness = Harness::builder().journal(journal.clone()).build();
         let mut handle = harness
             .spawn(Agent::new(
-                ScriptedProvider::new(vec![]),
+                Arc::new(ScriptedProvider::new(vec![])),
                 Arc::new(InspectLineage(lineage.clone())),
             ))
             .resume_from(id)
@@ -600,7 +604,7 @@ impl Policy for CancelDuringPreparation {
 }
 #[tokio::test]
 async fn cancellation_does_not_drop_preparation_and_durable_write_settles_before_sampling() {
-    let inner = MemoryJournal::new();
+    let inner = Arc::new(MemoryJournal::new());
     let journal = Arc::new(FaultJournal {
         inner: inner.clone(),
         mode: Failure::Pause,
@@ -610,9 +614,12 @@ async fn cancellation_does_not_drop_preparation_and_durable_write_settles_before
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut h = harness
         .spawn(
-            Agent::new(ScriptedProvider::new(vec![]), Arc::new(CancelDuringPreparation(journal)))
-                .instructions("trusted")
-                .layer_context(Arc::new(ReplaceContext)),
+            Agent::new(
+                Arc::new(ScriptedProvider::new(vec![])),
+                Arc::new(CancelDuringPreparation(journal)),
+            )
+            .instructions("trusted")
+            .layer_context(Arc::new(ReplaceContext)),
         )
         .seed(seed())
         .execute()

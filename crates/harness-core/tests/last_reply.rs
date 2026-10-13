@@ -105,7 +105,7 @@ impl Policy for Measure {
 
 #[tokio::test]
 async fn usage_measures_the_history_only_when_the_request_held_it() {
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::text("one").usage(usage(100)),
         Step::text("two").usage(usage(200)),
         Step::text("three").usage(usage(300)),
@@ -115,7 +115,7 @@ async fn usage_measures_the_history_only_when_the_request_held_it() {
         Step::text("seven").usage(usage(700)),
         Step::text("eight").usage(usage(800)),
         Step::text("nine").usage(usage(900)),
-    ]);
+    ]));
     let harness = Harness::builder().build();
     let mut handle = harness
         .spawn(Agent::new(provider, Arc::new(Measure)))
@@ -165,9 +165,9 @@ impl Policy for AnswerAndCheckpoint {
 async fn resume_restores_the_last_reply_without_its_measurement() {
     let policies: [Arc<dyn Policy>; 2] = [Arc::new(Answer), Arc::new(AnswerAndCheckpoint)];
     for policy in policies {
-        let journal = MemoryJournal::new();
+        let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder().journal(journal.clone()).build();
-        let provider = ScriptedProvider::new([Step::text("answer").usage(usage(100))]);
+        let provider = Arc::new(ScriptedProvider::new([Step::text("answer").usage(usage(100))]));
         let mut handle =
             harness.spawn(Agent::new(provider, policy)).prompt("question").execute().await.unwrap();
         handle.join().await.unwrap();
@@ -175,8 +175,10 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
         harness.shutdown().await;
 
         let harness = Harness::builder().journal(journal).build();
-        let agent =
-            Agent::new(ScriptedProvider::new([]), Arc::new(Inspect(Some(StopReason::EndTurn))));
+        let agent = Agent::new(
+            Arc::new(ScriptedProvider::new([])),
+            Arc::new(Inspect(Some(StopReason::EndTurn))),
+        );
         let mut handle = harness.spawn(agent).resume_from(id).execute().await.unwrap();
         handle.join().await.unwrap();
         harness.shutdown().await;
@@ -201,7 +203,7 @@ impl Policy for SampleFromNothing {
 
 #[tokio::test]
 async fn a_request_does_not_measure_an_empty_history() {
-    let provider = ScriptedProvider::new([Step::text("answer").usage(usage(100))]);
+    let provider = Arc::new(ScriptedProvider::new([Step::text("answer").usage(usage(100))]));
     let harness = Harness::builder().build();
     let mut handle =
         harness.spawn(Agent::new(provider, Arc::new(SampleFromNothing))).execute().await.unwrap();

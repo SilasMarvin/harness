@@ -20,7 +20,7 @@ use serde_json::json;
 /// Runs one agent under `policy` against `steps` and returns its result and the number of model
 /// calls it made.
 async fn run(policy: Arc<dyn Policy>, steps: Vec<Step>) -> (Result<Arc<Message>>, usize) {
-    let provider = ScriptedProvider::new(steps);
+    let provider = Arc::new(ScriptedProvider::new(steps));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -106,10 +106,10 @@ async fn tool_uses_under_end_turn_are_answered_and_continue() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
     for (name, policy) in policies() {
-        let provider = ScriptedProvider::new(vec![
+        let provider = Arc::new(ScriptedProvider::new(vec![
             Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(StopReason::MaxTokens),
-        ]);
-        let journal = MemoryJournal::new();
+        ]));
+        let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder().journal(journal.clone()).build();
         let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -126,13 +126,13 @@ async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_again() {
-    let harness = Harness::builder().journal(MemoryJournal::new()).build();
+    let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
     for (first, expected) in [(Step::text("done"), Ok("done")), (cut_short(), Err(()))] {
-        let agent = Agent::new(ScriptedProvider::new(vec![first]), Arc::new(Chat));
+        let agent = Agent::new(Arc::new(ScriptedProvider::new(vec![first])), Arc::new(Chat));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let first_result = handle.join().await.map(|m| m.text());
 
-        let provider = ScriptedProvider::new(Vec::new());
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
         let resumed = Agent::new(provider.clone(), Arc::new(Chat));
         let mut resumed = harness.spawn(resumed).resume_from(handle.id()).execute().await.unwrap();
         let result = resumed.join().await;
@@ -146,7 +146,7 @@ async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_agai
         }
     }
 
-    let empty = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(Chat));
+    let empty = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Chat));
     let mut empty = harness.spawn(empty).execute().await.unwrap();
     assert!(matches!(empty.join().await, Err(Error::Policy(_))));
     harness.shutdown().await;
@@ -158,7 +158,8 @@ fn cut_short() -> Step {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_use_stop_without_tool_uses_fails() {
-    let provider = ScriptedProvider::new(vec![Step::text("hmm").stop(StopReason::ToolUse)]);
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![Step::text("hmm").stop(StopReason::ToolUse)]));
     let harness = Harness::builder().build();
     let mut handle =
         harness.spawn(Agent::new(provider, Arc::new(Chat))).prompt("go").execute().await.unwrap();

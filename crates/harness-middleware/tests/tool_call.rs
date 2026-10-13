@@ -24,6 +24,7 @@ use harness_middleware::SchemaValidation;
 use harness_policies::Chat;
 use harness_testing::EchoTool;
 use harness_testing::ScriptedProvider;
+use harness_testing::Step;
 use serde_json::Value;
 use serde_json::json;
 
@@ -35,7 +36,8 @@ async fn run_one_call(
     name: &str,
     input: Value,
 ) -> (String, bool) {
-    let provider = ScriptedProvider::builder().tool_call("c1", name, input).text("done").build();
+    let provider =
+        Arc::new(ScriptedProvider::new([Step::tool_call("c1", name, input), Step::text("done")]));
     let mut agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_tool(mw);
     for tool in tools {
         agent = agent.tool(tool);

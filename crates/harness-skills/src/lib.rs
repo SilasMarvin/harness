@@ -16,7 +16,7 @@
 //!     description: "Review Rust changes for correctness.".into(),
 //!     prompt: "Trace changed behavior through its callers. Report concrete failures.".into(),
 //! }])?;
-//! let provider = ScriptedProvider::new([]);
+//! let provider = Arc::new(ScriptedProvider::new([]));
 //! let agent = Agent::new(provider, Arc::new(Chat))
 //!     .instructions(skills.instructions("You are a Rust reviewer."))
 //!     .tool(Arc::new(skills));

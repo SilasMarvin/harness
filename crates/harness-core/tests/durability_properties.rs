@@ -581,7 +581,7 @@ fn same(a: &Message, b: &Message) -> bool {
 }
 
 async fn run_case(plan: Plan) {
-    let memory = MemoryJournal::new();
+    let memory = Arc::new(MemoryJournal::new());
     let trigger = match &plan.stop {
         Stop::At(kind, at) => Some((*kind, at.clone())),
         _ => None,
@@ -601,7 +601,7 @@ async fn run_case(plan: Plan) {
         ..Default::default()
     };
     let harness = Harness::builder().journal(journal.clone()).config(config).build();
-    let provider = ScriptedProvider::new(script(&plan.steps, 0));
+    let provider = Arc::new(ScriptedProvider::new(script(&plan.steps, 0)));
 
     let parent = probe.parent.get_or_init(|| Cx::for_test(&harness));
     let lineage = parent.lineage().child(parent.agent_id());
@@ -688,9 +688,9 @@ async fn run_case(plan: Plan) {
     memory.fail_after(usize::MAX);
     let consumed = provider.calls().min(plan.steps.len());
     let rest = &plan.steps[consumed..];
-    let resumed_provider = ScriptedProvider::new(
+    let resumed_provider = Arc::new(ScriptedProvider::new(
         script(rest, consumed).into_iter().chain([Step::text("resumed final")]),
-    );
+    ));
     let (resumed_probe, _) = Probe::new(None);
     let harness = Harness::builder().journal(memory.clone()).build();
     let mut resumed = harness

@@ -313,7 +313,7 @@ fn setup(
     input: Value,
     trace: Arc<Trace>,
 ) -> (Harness, Agent, Arc<ScriptedProvider>, Arc<MemoryJournal>) {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let config = RuntimeConfig {
         max_tool_concurrency: std::num::NonZeroUsize::new(1).unwrap(),
         ..Default::default()
@@ -325,7 +325,7 @@ fn setup(
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
         .build();
-    let provider = ScriptedProvider::new([Step::tool_call("code-1", "code", input)]);
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_call("code-1", "code", input)]));
     let mut native: Vec<Arc<dyn DynTool>> =
         vec![Arc::new(harness_tools::BashTool::new(std::env::temp_dir()).unwrap())];
     for name in [
@@ -590,9 +590,11 @@ async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> 
 #[tokio::test]
 async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
     let trace = Arc::new(Trace::default());
-    let provider = ScriptedProvider::builder()
-        .tool_call("direct", "echo", json!({"text":"should not execute"}))
-        .build();
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+        "direct",
+        "echo",
+        json!({"text":"should not execute"}),
+    )]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(RunOnce));
     let mut handle = harness.spawn(agent).prompt("direct native gate").execute().await?;

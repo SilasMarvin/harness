@@ -24,11 +24,11 @@ fn positive() -> StructuredOutput<Count> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rejected_replies_are_answered_with_the_reason_until_one_is_accepted() {
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::text("about three"),
         Step::text("```json\n{\"n\": 0}\n```"),
         Step::text("{\"n\": 2}"),
-    ]);
+    ]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(positive()));
     let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
@@ -46,7 +46,7 @@ async fn rejected_replies_are_answered_with_the_reason_until_one_is_accepted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn too_many_rejected_replies_fail_the_agent() {
-    let provider = ScriptedProvider::new(vec![Step::text("no"), Step::text("still no")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("no"), Step::text("still no")]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(positive().max_attempts(2)));
     let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
@@ -58,19 +58,20 @@ async fn too_many_rejected_replies_fail_the_agent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_structured_output_checks_its_journaled_reply_before_asking_again() {
-    let harness = Harness::builder().journal(harness_testing::MemoryJournal::new()).build();
-    let first = ScriptedProvider::new(vec![Step::text("{\"n\": 0}")]);
+    let harness =
+        Harness::builder().journal(Arc::new(harness_testing::MemoryJournal::new())).build();
+    let first = Arc::new(ScriptedProvider::new(vec![Step::text("{\"n\": 0}")]));
     let agent = Agent::new(first, Arc::new(positive().max_attempts(1)));
     let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
     assert!(handle.join().await.is_err(), "n = 0 fails the check");
 
-    let provider = ScriptedProvider::new(vec![Step::text("{\"n\": 5}")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("{\"n\": 5}")]));
     let agent = Agent::new(provider.clone(), Arc::new(positive()));
     let mut resumed = harness.spawn(agent).resume_from(handle.id()).execute().await.unwrap();
     let reply = resumed.join().await.unwrap();
     assert_eq!(StructuredOutput::<Count>::parse(&reply).unwrap(), Count { n: 5 });
     assert_eq!(provider.calls(), 1, "the journaled reply counted as the first attempt");
-    let empty = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(positive()));
+    let empty = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(positive()));
     let mut empty = harness.spawn(empty).execute().await.unwrap();
     assert!(matches!(empty.join().await, Err(Error::Policy(_))));
     harness.shutdown().await;
@@ -78,7 +79,8 @@ async fn a_resumed_structured_output_checks_its_journaled_reply_before_asking_ag
 
 #[tokio::test(flavor = "multi_thread")]
 async fn new_states_the_schema_in_every_request_but_not_in_the_history() {
-    let provider = ScriptedProvider::new(vec![Step::text("three"), Step::text("{\"n\": 3}")]);
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![Step::text("three"), Step::text("{\"n\": 3}")]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(positive())).instructions("count");
     let mut handle = harness.spawn(agent).prompt("how many?").execute().await.unwrap();
@@ -117,7 +119,7 @@ async fn schema_sent<T>(reply: &str) -> (serde_json::Value, T)
 where
     T: serde::de::DeserializeOwned + JsonSchema + 'static,
 {
-    let provider = ScriptedProvider::new(vec![Step::text(reply)]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text(reply)]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(StructuredOutput::<T>::new()));
     let mut handle = harness.spawn(agent).prompt("answer").execute().await.unwrap();
@@ -153,7 +155,7 @@ struct Plain {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn described_by_prompt_adds_nothing_to_the_request() {
-    let provider = ScriptedProvider::new(vec![Step::text("{\"n\": 3}")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("{\"n\": 3}")]));
     let harness = Harness::builder().build();
     let policy = StructuredOutput::<Plain>::described_by_prompt();
     let agent = Agent::new(provider.clone(), Arc::new(policy));

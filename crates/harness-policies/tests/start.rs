@@ -27,7 +27,7 @@ impl Policy for ReportStart {
 }
 
 fn report() -> Agent {
-    Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ReportStart))
+    Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ReportStart))
 }
 
 /// The text `handle`'s agent finished with.
@@ -37,7 +37,7 @@ async fn finished(handle: Result<AgentHandle>) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_tells_instructions_answers_and_restored_input_apart() {
-    let harness = Harness::builder().journal(MemoryJournal::new()).build();
+    let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
     assert_eq!(finished(harness.spawn(report()).execute().await).await, "Nothing");
 
     let mut instructed = harness.spawn(report().instructions("be brief")).execute().await.unwrap();
@@ -52,7 +52,7 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
     let resumed = harness.spawn(report()).resume_from(prompted.id()).prompt("again");
     assert_eq!(finished(resumed.execute().await).await, "Unanswered { restored: false }");
 
-    let chat = Agent::new(ScriptedProvider::new([Step::text("done")]), Arc::new(Chat));
+    let chat = Agent::new(Arc::new(ScriptedProvider::new([Step::text("done")])), Arc::new(Chat));
     let mut answered = harness.spawn(chat).prompt("go").execute().await.unwrap();
     answered.join().await.unwrap();
     let resumed = harness.spawn(report()).resume_from(answered.id()).execute().await;
@@ -66,7 +66,7 @@ async fn chat_and_structured_output_need_a_prompt_besides_instructions() {
     let policies: [Arc<dyn Policy>; 2] =
         [Arc::new(Chat), Arc::new(StructuredOutput::<serde_json::Value>::new())];
     for policy in policies {
-        let provider = ScriptedProvider::new([Step::text("{}")]);
+        let provider = Arc::new(ScriptedProvider::new([Step::text("{}")]));
         let agent = Agent::new(provider.clone(), policy).instructions("be brief");
         let result = harness.spawn(agent).execute().await.unwrap().join().await;
         assert!(

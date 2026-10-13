@@ -80,7 +80,8 @@ impl DynTool for CheckpointTool {
 }
 
 fn checkpoint_agent(steps: Vec<Step>) -> Agent {
-    Agent::new(ScriptedProvider::new(steps), Arc::new(ToolLoop)).tool(Arc::new(CheckpointTool))
+    Agent::new(Arc::new(ScriptedProvider::new(steps)), Arc::new(ToolLoop))
+        .tool(Arc::new(CheckpointTool))
 }
 
 /// An event's kind, with the label for a checkpoint and the role for an appended message.
@@ -110,7 +111,7 @@ fn journaled(journal: &MemoryJournal, agent: AgentId) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_events_are_journaled_in_the_agents_order() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let steps = vec![
         Step::tool_call("c1", "checkpoint", json!({"tag": "a", "count": 2})),
@@ -138,7 +139,7 @@ async fn recorded_events_are_journaled_in_the_agents_order() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_records_reach_the_journal_and_subscribers_in_one_order() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let calls = (0..8).map(|i| {
         (format!("c{i}"), "checkpoint".to_string(), json!({"tag": format!("t{i}"), "count": 20}))
@@ -167,7 +168,7 @@ impl CustomEvent for Phase {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn records_are_durable_and_read_back_by_kind() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let cx = Cx::for_test(&harness);
 
@@ -203,10 +204,11 @@ impl Policy for LeakCx {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn record_fails_once_the_agent_has_finished() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let slot = Arc::new(Mutex::new(None));
-    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(LeakCx(slot.clone())));
+    let agent =
+        Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(LeakCx(slot.clone())));
     harness.spawn(agent).prompt("").execute().await.unwrap().join().await.unwrap();
 
     let cx = slot.lock().unwrap().take().unwrap();
@@ -218,7 +220,7 @@ async fn record_fails_once_the_agent_has_finished() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_ignores_custom_and_unknown_durable_events() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({"tag": "a"})), Step::text("one")];
     let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
@@ -231,7 +233,7 @@ async fn resume_ignores_custom_and_unknown_durable_events() {
     .unwrap();
     journal.append(&[unknown.event]).await.unwrap();
 
-    let provider = ScriptedProvider::new(vec![Step::text("two")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("two")]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop));
     harness.spawn(agent).resume_from(id).execute().await.unwrap().join().await.unwrap();
     let roles: Vec<_> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
@@ -296,7 +298,7 @@ impl DynTool for ArmThenRecord {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_subscribers() {
     let journal = Arc::new(StoresThenStalls {
-        inner: MemoryJournal::new(),
+        inner: Arc::new(MemoryJournal::new()),
         armed: false.into(),
         stored: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
@@ -304,7 +306,7 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_subscribers()
     let harness = Harness::builder().journal(journal.clone()).build();
     let events = harness.subscribe();
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({})), Step::text("done")];
-    let agent = Agent::new(ScriptedProvider::new(steps), Arc::new(ToolLoop))
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(steps)), Arc::new(ToolLoop))
         .tool(Arc::new(ArmThenRecord(journal.clone())));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
@@ -325,7 +327,7 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_subscribers()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recording_after_shutdown_fails_rather_than_journaling_nowhere() {
-    let harness = Harness::builder().journal(MemoryJournal::new()).build();
+    let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
     let cx = Cx::for_test(&harness);
     harness.shutdown().await;
     let result = cx.record(&checkpoint("late")).await;

@@ -42,10 +42,10 @@ use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_round_trip() {
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("call_1", "echo", json!({"text": "ping"})),
         Step::text("done"),
-    ]);
+    ]));
     let harness = Harness::builder().build();
     let mut agent = Agent::new(provider, Arc::new(ToolLoop));
     agent = agent.tool(Arc::new(EchoTool));
@@ -62,10 +62,10 @@ async fn tool_round_trip() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_result() {
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_calls(vec![("c1", "echo", json!({"text": "hi"})), ("c2", "ghost", json!({}))]),
         Step::text("done"),
-    ]);
+    ]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
     let rx = harness.subscribe();
@@ -117,10 +117,10 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_panic_isolated() {
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("call_1", "boom", json!({})),
         Step::text("survived"),
-    ]);
+    ]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(PanicTool));
     let mut handle = harness.spawn(agent).prompt("explode").execute().await.unwrap();
@@ -161,10 +161,10 @@ async fn tool_error_surfaces_as_is_error_result() {
         }
     }
 
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "errtool", json!({})),
         Step::text("recovered"),
-    ]);
+    ]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(ErrTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -203,8 +203,10 @@ impl DynTool for Strict {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn core_does_not_validate_tool_input() {
-    let provider =
-        ScriptedProvider::new(vec![Step::tool_call("c1", "strict", json!({})), Step::text("done")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step::tool_call("c1", "strict", json!({})),
+        Step::text("done"),
+    ]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(Strict));
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
@@ -221,10 +223,10 @@ async fn tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments() {
         (json!(long), format!("{}...", "x".repeat(200))),
         (json!([1, 2]), "[1,2]".to_string()),
     ] {
-        let provider = ScriptedProvider::new(vec![
+        let provider = Arc::new(ScriptedProvider::new(vec![
             Step::tool_call("c1", "echo", raw.clone()),
             Step::text("done"),
-        ]);
+        ]));
         let harness = Harness::builder().build();
         let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
         harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
@@ -240,10 +242,10 @@ async fn tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_tool_calls_run_concurrently() {
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_calls(vec![("a", "slow", json!({})), ("b", "slow", json!({}))]),
         Step::text("done"),
-    ]);
+    ]));
     let harness = Harness::builder().config(harness_core::RuntimeConfig::default()).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_millis(150) }));
@@ -267,7 +269,7 @@ async fn parallel_tool_calls_run_concurrently() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn message_appended_fold_reconstructs_history() {
-    let provider = ScriptedProvider::new(vec![Step::text("hello")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello")]));
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(ToolLoop));
@@ -318,10 +320,10 @@ async fn model_middleware_error_fails_agent() {
         }
     }
 
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "echo", json!({"text": "a"})),
         Step::text("b"),
-    ]);
+    ]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(EchoTool))
@@ -353,7 +355,7 @@ async fn middleware_order_is_runtime_then_agent() {
         .layer_model(Arc::new(Record("runtime-1", log.clone())))
         .layer_model(Arc::new(Record("runtime-2", log.clone())))
         .build();
-    let agent = Agent::new(ScriptedProvider::builder().text("ok").build(), Arc::new(ToolLoop))
+    let agent = Agent::new(Arc::new(ScriptedProvider::new([Step::text("ok")])), Arc::new(ToolLoop))
         .layer_model(Arc::new(Record("agent-1", log.clone())))
         .layer_model(Arc::new(Record("agent-2", log.clone())));
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
@@ -375,8 +377,8 @@ async fn model_middleware_can_fall_back_to_another_provider() {
         }
     }
 
-    let primary = ScriptedProvider::builder().error("overloaded").build();
-    let backup = ScriptedProvider::builder().text("from backup").build();
+    let primary = Arc::new(ScriptedProvider::new([Step::error("overloaded")]));
+    let backup = Arc::new(ScriptedProvider::new([Step::text("from backup")]));
     let harness = Harness::builder().build();
     let agent = Agent::new(primary.clone(), Arc::new(ToolLoop))
         .layer_model(Arc::new(Fallback(backup.clone())));
@@ -407,14 +409,14 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
         }
     }
 
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_calls(vec![
             ("c1", "say", json!({"text": "hi"})),
             ("c2", "clock", json!({})),
             ("c3", "ghost", json!({})),
         ]),
         Step::text("done"),
-    ]);
+    ]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(EchoTool))
@@ -487,16 +489,16 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
         }
     }
 
-    let sub_provider = ScriptedProvider::new(vec![
+    let sub_provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("s1", "greeting", json!({})),
         Step::text("sub done"),
-    ]);
+    ]));
     let sub = Agent::new(sub_provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(ReadGreeting));
 
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_calls(vec![("c1", "greeting", json!({})), ("c2", "delegate", json!({}))]),
         Step::text("done"),
-    ]);
+    ]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(ReadGreeting))
         .tool(Arc::new(Delegate(sub)));
@@ -532,7 +534,7 @@ async fn spawn_middleware_sees_parent_and_depth() {
 
     let log = Arc::new(Mutex::new(Vec::new()));
     let harness = Harness::builder().layer_spawn(Arc::new(RecordSpawn(log.clone()))).build();
-    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ToolLoop));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ToolLoop));
     let cx = harness_core::Cx::for_test(&harness);
     let parent = cx.agent_id();
     let handle = cx.spawn(agent).prompt("go").execute().await.unwrap();
@@ -571,7 +573,7 @@ fn unknown_event_fallback() {
 async fn cancel_mid_tool() {
     // Cancelling mid-dispatch must yield Err(Cancelled) and abort the
     // in-flight tool task within a small deadline.
-    let provider = ScriptedProvider::new(vec![Step::tool_call("c1", "slow", json!({}))]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "slow", json!({}))]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(5) }));
@@ -594,11 +596,11 @@ async fn cancel_mid_tool() {
 async fn harness_resume_replays_journal_into_history() {
     // A journal-recorded run, projected through `MessageAppended`, yields the starting history of
     // the agent resumed from it.
-    let provider1 = ScriptedProvider::new(vec![
+    let provider1 = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "echo", json!({"text": "ping"})),
         Step::text("done-1"),
-    ]);
-    let journal = MemoryJournal::new();
+    ]));
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let agent1 = Agent::new(provider1, Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
     let mut handle1 = harness.spawn(agent1).prompt("go").execute().await.unwrap();
@@ -614,7 +616,7 @@ async fn harness_resume_replays_journal_into_history() {
         .expect("AgentSpawned is journaled");
     assert!(spawned.is_none(), "a root spawn has no parent");
 
-    let agent2 = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ToolLoop));
+    let agent2 = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ToolLoop));
     let handle2 = harness.spawn(agent2).resume_from(id).execute().await.unwrap();
     let history = handle2.snapshot().messages.clone();
     assert_eq!(history.len(), 4, "user, tool use, tool result, final reply");
@@ -625,7 +627,7 @@ async fn harness_resume_replays_journal_into_history() {
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_without_seed_starts_with_only_the_instructions() {
     let harness = Harness::builder().build();
-    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ToolLoop));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ToolLoop));
     let handle = harness.spawn(agent.clone()).execute().await.unwrap();
     assert!(handle.snapshot().messages.is_empty());
 

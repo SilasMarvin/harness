@@ -60,7 +60,7 @@ pub async fn call(
 ) -> harness_core::Result<Outcome> {
     let req = ModelCallReq {
         request,
-        provider: ScriptedProvider::new(Vec::new()),
+        provider: Arc::new(ScriptedProvider::new(Vec::new())),
         cx: Cx::for_test(harness),
     };
     Next::new(Arc::from([mw]), terminal).run(req).await

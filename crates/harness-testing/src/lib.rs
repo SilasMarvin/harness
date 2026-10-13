@@ -175,15 +175,8 @@ pub struct ScriptedProvider {
 }
 
 impl ScriptedProvider {
-    pub fn new(steps: impl IntoIterator<Item = Step>) -> Arc<Self> {
-        Arc::new(Self {
-            steps: Mutex::new(steps.into_iter().collect()),
-            requests: Mutex::new(Vec::new()),
-        })
-    }
-
-    pub fn builder() -> ScriptBuilder {
-        ScriptBuilder::default()
+    pub fn new(steps: impl IntoIterator<Item = Step>) -> Self {
+        Self { steps: Mutex::new(steps.into_iter().collect()), requests: Mutex::new(Vec::new()) }
     }
 
     /// Number of `complete` calls so far, including ones past the end of the script.
@@ -208,34 +201,6 @@ impl Provider for ScriptedProvider {
             ))],
         };
         futures::stream::iter(events).boxed()
-    }
-}
-
-#[derive(Default)]
-pub struct ScriptBuilder {
-    steps: Vec<Step>,
-}
-
-impl ScriptBuilder {
-    pub fn text(self, text: impl Into<String>) -> Self {
-        self.step(Step::text(text))
-    }
-
-    pub fn tool_call(self, id: impl Into<String>, name: impl Into<String>, input: Value) -> Self {
-        self.step(Step::tool_call(id, name, input))
-    }
-
-    pub fn error(self, message: impl Into<String>) -> Self {
-        self.step(Step::error(message))
-    }
-
-    pub fn step(mut self, step: Step) -> Self {
-        self.steps.push(step);
-        self
-    }
-
-    pub fn build(self) -> Arc<ScriptedProvider> {
-        ScriptedProvider::new(self.steps)
     }
 }
 
@@ -275,8 +240,8 @@ pub struct MemoryJournal {
 }
 
 impl MemoryJournal {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// After `appends` more successful `append` calls, every call fails with [`Error::Journal`]
