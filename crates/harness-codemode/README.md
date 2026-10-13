@@ -36,7 +36,8 @@ task, so it progresses while the program computes. A tool's error, including a c
 sub-agent's, rejects that call's Promise with an `Error` made where the program made the call, so
 its stack points at the program's line. Its message is `tools.name failed: ` and why, its `tool`
 the tool's name, and its `value` the tool's failure value when there is room for it; the program
-decides what to do with it. A thrown value that is not an `Error` is described as JSON.
+decides what to do with it. A thrown value that is not an `Error` is described as `text()` would
+add it: a string as itself, anything else as JSON.
 
 A tool's result reaches the program as the value its output schema describes
 (`ToolValue::to_json`): JSON as itself, an image as `{type: "image", media_type, data}`, and a
