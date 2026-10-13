@@ -175,16 +175,6 @@ mod tests {
 
     use super::*;
 
-    fn text_of_msg(msg: &Message) -> String {
-        let mut s = String::new();
-        for b in &msg.content {
-            if let Some(t) = b.as_any().downcast_ref::<Text>() {
-                s.push_str(&t.text);
-            }
-        }
-        s
-    }
-
     fn last_assistant_with_summary(summary: &str) -> Message {
         let mut content: Content = Vec::new();
         content.push(Box::new(Text { text: format!("ok: {summary}") }) as Box<dyn Block>);
@@ -273,12 +263,5 @@ mod tests {
             .expect_err("empty task must be rejected");
         assert!(err.to_string().contains("non-empty"));
         harness.shutdown().await;
-    }
-
-    #[test]
-    fn text_extraction_works_for_messages() {
-        let msg = last_assistant_with_summary("hi");
-        // Used in test debugging; verifies text_of_msg helper.
-        let _ = text_of_msg(&msg);
     }
 }

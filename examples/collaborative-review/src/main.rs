@@ -18,7 +18,6 @@ use harness_core::Agent;
 use harness_core::Harness;
 use harness_core::ModelParams;
 use harness_core::Provider;
-use harness_core::Text;
 use harness_policies::Chat;
 
 mod broadcast;
@@ -54,12 +53,7 @@ async fn main() -> Result<()> {
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
 
-    for block in &message.content {
-        if let Some(text) = block.as_any().downcast_ref::<Text>() {
-            print!("{}", text.text);
-        }
-    }
-    println!();
+    println!("{}", message.text());
 
     harness.shutdown().await;
     printer.await?;

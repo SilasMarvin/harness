@@ -1,0 +1,19 @@
+[package]
+name = "service-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "A multi-turn terminal chat: main talks to a long-lived Service agent through an Endpoint."
+
+[[bin]]
+name = "service-chat"
+path = "src/main.rs"
+
+[dependencies]
+harness-core        = { workspace = true }
+harness-policies    = { workspace = true }
+harness-anthropic   = { workspace = true }
+tokio               = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-std", "io-util"] }
+anyhow              = { workspace = true }
