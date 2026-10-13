@@ -1,4 +1,4 @@
-use harness_core::Address;
+use harness_core::AgentId;
 use harness_core::Block;
 use harness_core::Cx;
 use harness_core::Text;
@@ -8,11 +8,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 pub struct BroadcastTool {
-    peers: Vec<Address>,
+    peers: Vec<AgentId>,
 }
 
 impl BroadcastTool {
-    pub fn new(peers: Vec<Address>) -> Self {
+    pub fn new(peers: Vec<AgentId>) -> Self {
         Self { peers }
     }
 }
@@ -56,7 +56,7 @@ impl BroadcastTool {
     async fn broadcast(&self, cx: &Cx, content: &str) -> String {
         let mut sent = 0usize;
         let mut closed = 0usize;
-        for peer in &self.peers {
+        for &peer in &self.peers {
             let content = vec![Box::new(Text { text: content.to_string() }) as Box<dyn Block>];
             match cx.send(peer, content).await {
                 Ok(()) => sent += 1,

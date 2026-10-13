@@ -20,7 +20,6 @@ use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
-use crate::mailbox::Address;
 use crate::mailbox::InboxShared;
 use crate::middleware::ContextUpdate;
 use crate::middleware::Middleware;
@@ -126,12 +125,11 @@ impl Agent {
     }
 }
 
-/// A spawned agent. Dropping the handle leaves the agent running and reachable at its address;
+/// A spawned agent. Dropping the handle leaves the agent running and reachable by its id;
 /// stop it with [`close`](Self::close), [`cancel`](Self::cancel), or an interrupt.
 pub struct AgentHandle {
     id: AgentId,
     scope: CancelScope,
-    address: Address,
     inbox: Arc<InboxShared>,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
     join: Join,
@@ -146,11 +144,6 @@ impl AgentHandle {
     /// The agent's id.
     pub fn id(&self) -> AgentId {
         self.id
-    }
-
-    /// The agent's address.
-    pub fn address(&self) -> &Address {
-        &self.address
     }
 
     /// Cancel the agent and its descendants.
@@ -259,7 +252,6 @@ impl Terminal<Spawn> for SpawnTerminal {
             Some(mailbox) => mailbox,
             None => shared.mailbox(),
         };
-        let address = mailbox.address();
         let (child_id, inbox, router) = mailbox.take()?;
         let events = shared.events.clone();
         let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };
@@ -357,7 +349,6 @@ impl Terminal<Spawn> for SpawnTerminal {
         Ok(AgentHandle {
             id: child_id,
             scope,
-            address,
             inbox: closer,
             snapshot_rx: snap_rx,
             join: Join::Running(join),

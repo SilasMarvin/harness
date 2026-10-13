@@ -21,7 +21,6 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
-use harness_core::Signal;
 use harness_core::Stop;
 use harness_core::Text;
 use harness_core::ToolError;
@@ -163,13 +162,14 @@ async fn instructions_head_a_new_history_and_are_not_reapplied_on_resume() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let cx = Cx::for_test(&harness);
-    let address = harness.address_of(cx.agent_id());
+    let id = cx.agent_id();
     let clone = cx.clone();
     drop(cx);
-    harness.send(&address, vec![Box::new(Text { text: "hi".into() })]).await.unwrap();
+    harness.send(id, vec![Box::new(Text { text: "hi".into() })]).await.unwrap();
     drop(clone);
-    let err = address.send(Signal::Interrupt).await.unwrap_err();
+    let err = main.interrupt(id).unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     harness.shutdown().await;
 }
@@ -295,8 +295,7 @@ async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
     let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(TakeOne));
     let handle = harness.spawn(agent).execute().await.unwrap();
     let main = harness.endpoint();
-    let result =
-        main.request(handle.address(), harness_core::text_content("q"), Duration::MAX).await;
+    let result = main.request(handle.id(), harness_core::text_content("q"), Duration::MAX).await;
     assert!(matches!(result, Err(Error::NoReply(_))), "{result:?}");
     let finished = journal.events_of(handle.id()).iter().any(|e| e.as_any().is::<AgentFinished>());
     assert!(finished, "so resuming the agent now journals after its AgentFinished");

@@ -507,7 +507,6 @@ impl harness_core::Policy for WaitForInterrupt {
 async fn an_agent_runs_in_one_runtime_at_a_time() {
     use harness_core::Agent;
     use harness_core::Harness;
-    use harness_core::Signal;
     use harness_testing::ScriptedProvider;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
@@ -521,13 +520,13 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     let still_running = format!("agent {id} is still running, in this process or another");
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
-    running.address().send(Signal::Interrupt).await.unwrap();
+    first.endpoint().interrupt(id).unwrap();
     running.join().await.unwrap();
     let mut resumed = second.spawn(agent()).resume_from(id).execute().await.unwrap();
     let err = first.spawn(agent()).resume_from(id).execute().await.err().unwrap();
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
-    resumed.address().send(Signal::Interrupt).await.unwrap();
+    second.endpoint().interrupt(id).unwrap();
     resumed.join().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;

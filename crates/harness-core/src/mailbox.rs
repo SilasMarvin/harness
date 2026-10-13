@@ -1,9 +1,9 @@
 //! Agent messaging: the [`Signal`]s agents exchange, the inbox each agent drains, and the handles
 //! used to reach it.
 //!
-//! Every agent has an inbox registered with the runtime under its [`AgentId`]. Senders hold an
-//! [`Address`], and the runtime hands each signal to the recipient's inbox. Code outside any agent
-//! takes part through an [`Endpoint`].
+//! Every agent has an inbox registered with the runtime under its [`AgentId`]. Senders name the
+//! recipient by id, and the runtime hands each signal to the recipient's inbox. Code outside any
+//! agent takes part through an [`Endpoint`].
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -125,7 +125,8 @@ impl Clone for Delivery {
 pub enum Signal {
     /// A message.
     Deliver(Delivery),
-    /// A request to stop, interpreted by the agent's policy.
+    /// A request to stop, sent with [`Cx::interrupt`](crate::Cx::interrupt) or
+    /// [`Endpoint::interrupt`] and interpreted by the agent's policy.
     Interrupt,
 }
 
@@ -308,20 +309,21 @@ impl Drop for PendingReply {
 pub(crate) async fn request(
     me: AgentId,
     inbox: &Arc<InboxShared>,
-    to: &Address,
+    router: &Router,
+    to: AgentId,
     content: Content,
     timeout: Duration,
     cancel: Option<&CancellationToken>,
 ) -> Result<Delivery> {
     let correlation = Uuid::now_v7();
     let mut pending = inbox.expect_reply(correlation)?;
-    let route = to.router.route(to.id)?;
+    let route = router.route(to)?;
     let stopped = route.shared.stopped();
     let delivery = Delivery {
         withdrawn: Some(pending.withdrawn.clone()),
         ..Delivery::new(Some(me), content, Some(correlation), Some(me))
     };
-    route.push(Signal::Deliver(delivery)).map_err(|e| unreachable_as_unknown(e, to.id))?;
+    route.push(Signal::Deliver(delivery)).map_err(|e| unreachable_as_unknown(e, to))?;
     let cancelled = async {
         match cancel {
             Some(token) => token.cancelled().await,
@@ -337,7 +339,7 @@ pub(crate) async fn request(
             reply => Ok(reply),
         },
         _ = cancelled => Err(Error::Cancelled),
-        _ = stopped.cancelled() => Err(Error::NoReply(to.id)),
+        _ = stopped.cancelled() => Err(Error::NoReply(to)),
         _ = tokio::time::sleep(timeout) => Err(Error::TimedOut),
     }
 }
@@ -405,43 +407,8 @@ pub(crate) fn unreachable_as_unknown(e: Error, id: AgentId) -> Error {
     }
 }
 
-/// How to reach an agent or an [`Endpoint`].
-#[derive(Clone)]
-pub struct Address {
-    id: AgentId,
-    router: Arc<Router>,
-}
-
-impl Address {
-    pub(crate) fn new(id: AgentId, router: Arc<Router>) -> Self {
-        Self { id, router }
-    }
-
-    /// The id it reaches.
-    pub fn id(&self) -> AgentId {
-        self.id
-    }
-
-    /// Route `signal` to the inbox. [`Delivery`] has no public constructor, so this sends
-    /// [`Signal::Interrupt`] or forwards an existing delivery unchanged. Use
-    /// [`Cx::send`](crate::Cx::send), [`Endpoint::send`], or
-    /// [`Harness::send`](crate::Harness::send) to send content.
-    ///
-    /// Fails with [`Error::UnknownAgent`] when nothing at this address accepts signals, and with
-    /// [`Error::RequestWithdrawn`] for a reply nobody waits for.
-    pub async fn send(&self, signal: Signal) -> Result<()> {
-        self.router.deliver(self.id, signal)
-    }
-}
-
-impl std::fmt::Debug for Address {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Address").field("id", &self.id).finish()
-    }
-}
-
-/// An inbox reserved ahead of a spawn, so peers can be given its [`Address`] before the agent
-/// exists. Reserve one under a fresh id with [`Harness::mailbox`](crate::Harness::mailbox) or
+/// An inbox reserved ahead of a spawn, so peers can be given its id before the agent exists.
+/// Reserve one under a fresh id with [`Harness::mailbox`](crate::Harness::mailbox) or
 /// [`Cx::mailbox`](crate::Cx::mailbox); the id is registered immediately, so signals sent before
 /// the spawn are queued. Pass it to [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and the
 /// spawned agent takes this id and the signals queued for it.
@@ -491,11 +458,6 @@ impl Mailbox {
         self.reservation.id
     }
 
-    /// The address of the reserved inbox.
-    pub fn address(&self) -> Address {
-        Address::new(self.reservation.id, self.reservation.router.clone())
-    }
-
     /// Another handle on the same reservation, which stays registered while either is alive.
     pub(crate) fn share(&self) -> Self {
         Self { reservation: self.reservation.clone() }
@@ -513,6 +475,10 @@ impl Mailbox {
 
     fn inbox(&self) -> &Inbox {
         &self.reservation.inbox
+    }
+
+    fn router(&self) -> &Arc<Router> {
+        &self.reservation.router
     }
 }
 
@@ -566,11 +532,6 @@ impl Endpoint {
         self.mailbox.id()
     }
 
-    /// Its address, for agents to send to.
-    pub fn address(&self) -> Address {
-        self.mailbox.address()
-    }
-
     /// The next signal sent to it, waiting for one. Nothing ends the wait but a signal, shutdown
     /// included; bound it with a timeout or select if needed.
     pub async fn recv(&self) -> Signal {
@@ -582,9 +543,17 @@ impl Endpoint {
         self.inbox().try_recv()
     }
 
-    /// Send `content` to `to`.
-    pub async fn send(&self, to: &Address, content: Content) -> Result<()> {
-        to.send(Signal::Deliver(Delivery::new(Some(self.id()), content, None, None))).await
+    /// Send `content` to agent or endpoint `to`. Fails with [`Error::UnknownAgent`] when nothing
+    /// at `to` accepts signals.
+    pub async fn send(&self, to: AgentId, content: Content) -> Result<()> {
+        let delivery = Delivery::new(Some(self.id()), content, None, None);
+        self.mailbox.router().deliver(to, Signal::Deliver(delivery))
+    }
+
+    /// Queue [`Signal::Interrupt`] in agent `to`'s inbox, for its policy to interpret. Fails with
+    /// [`Error::UnknownAgent`] when nothing at `to` accepts signals.
+    pub fn interrupt(&self, to: AgentId) -> Result<()> {
+        self.mailbox.router().deliver(to, Signal::Interrupt)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
@@ -596,24 +565,24 @@ impl Endpoint {
     /// [`Error::TimedOut`] once `timeout` expires. A reply that arrives after a failure is refused.
     pub async fn request(
         &self,
-        to: &Address,
+        to: AgentId,
         content: Content,
         timeout: Duration,
     ) -> Result<Delivery> {
-        request(self.id(), self.shared(), to, content, timeout, None).await
+        request(self.id(), self.shared(), self.mailbox.router(), to, content, timeout, None).await
     }
 
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
     /// reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
     pub async fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
-        reply(&self.mailbox.reservation.router, self.id(), to, content, false)
+        reply(self.mailbox.router(), self.id(), to, content, false)
     }
 
     /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding `message`. Fails as [`reply`](Self::reply) does.
     pub async fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
-        let router = &self.mailbox.reservation.router;
-        reply(router, self.id(), to, crate::content::text_content(message), true)
+        let content = crate::content::text_content(message);
+        reply(self.mailbox.router(), self.id(), to, content, true)
     }
 }
 
@@ -640,11 +609,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn address_send_delivers_to_inbox() {
-        let (_router, mailbox) = reserve();
-        let addr = mailbox.address();
-        let (_, inbox, _) = mailbox.take().unwrap();
-        addr.send(Signal::Deliver(Delivery::new(None, text("hi"), None, None))).await.unwrap();
+    async fn sending_by_id_delivers_to_inbox() {
+        let (router, mailbox) = reserve();
+        let sender = Endpoint::new(router);
+        let (id, inbox, _) = mailbox.take().unwrap();
+        sender.send(id, text("hi")).await.unwrap();
         match inbox.recv().await.unwrap() {
             Signal::Deliver(d) => assert_eq!(d.content().len(), 1),
             Signal::Interrupt => panic!("expected Deliver"),
@@ -729,21 +698,21 @@ mod tests {
         let router = Arc::new(Router::default());
         let me = Endpoint::new(router.clone());
         let mailbox = Mailbox::reserve(router, None);
-        let to = mailbox.address();
-        let request = me.request(&to, text("q"), Duration::MAX);
+        let to = mailbox.id();
+        let request = me.request(to, text("q"), Duration::MAX);
         let drop_mailbox = async move {
             tokio::task::yield_now().await;
             drop(mailbox);
         };
         let (result, ()) = tokio::join!(request, drop_mailbox);
-        assert!(matches!(result, Err(Error::NoReply(id)) if id == to.id()), "got: {result:?}");
+        assert!(matches!(result, Err(Error::NoReply(id)) if id == to), "got: {result:?}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_request_times_out_and_its_late_reply_is_refused() {
         let router = Arc::new(Router::default());
         let (asker, answerer) = (Endpoint::new(router.clone()), Endpoint::new(router));
-        let result = asker.request(&answerer.address(), text("q"), Duration::from_secs(5)).await;
+        let result = asker.request(answerer.id(), text("q"), Duration::from_secs(5)).await;
         assert!(matches!(result, Err(Error::TimedOut)), "got: {result:?}");
         let Signal::Deliver(request) = answerer.recv().await else { panic!("expected a request") };
         let late = answerer.reply(&request, text("a")).await;
@@ -754,8 +723,7 @@ mod tests {
     async fn endpoints_request_and_reply() {
         let router = Arc::new(Router::default());
         let (asker, answerer) = (Endpoint::new(router.clone()), Endpoint::new(router));
-        let to = answerer.address();
-        let ask = asker.request(&to, text("ping"), Duration::MAX);
+        let ask = asker.request(answerer.id(), text("ping"), Duration::MAX);
         let answer = async {
             let Signal::Deliver(request) = answerer.recv().await else {
                 panic!("expected a request")

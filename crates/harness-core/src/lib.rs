@@ -92,7 +92,6 @@ pub use journal::history;
 pub use journal::now_millis;
 pub use journal::transcript;
 pub use lineage::Lineage;
-pub use mailbox::Address;
 pub use mailbox::Delivery;
 pub use mailbox::Endpoint;
 pub use mailbox::Mailbox;

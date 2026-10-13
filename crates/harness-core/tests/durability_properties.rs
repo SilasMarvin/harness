@@ -613,7 +613,6 @@ async fn run_case(plan: Plan) {
     }
     let mut handle = spawned.unwrap();
     let id = handle.id();
-    let address = handle.address().clone();
     let join = handle.join();
     tokio::pin!(join);
     let result = loop {
@@ -621,7 +620,7 @@ async fn run_case(plan: Plan) {
             result = &mut join => break result,
             Some(kind) = from_probe.recv() => match kind {
                 StopKind::Interrupt => {
-                    address.send(Signal::Interrupt).await.unwrap();
+                    parent.interrupt(id).unwrap();
                     probe.released.notify_one();
                 }
                 StopKind::Shutdown => harness.shutdown().await,

@@ -22,7 +22,6 @@ use crate::event::Event;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
-use crate::mailbox::Address;
 use crate::mailbox::Delivery;
 use crate::mailbox::Endpoint;
 use crate::mailbox::InboxShared;
@@ -254,15 +253,17 @@ impl Cx {
         self.inner.rt.mailbox()
     }
 
-    /// The address of agent `id`.
-    pub fn address_of(&self, id: AgentId) -> Address {
-        self.inner.rt.address_of(id)
+    /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
+    /// [`Error::UnknownAgent`] when nothing at `to` accepts signals.
+    pub async fn send(&self, to: AgentId, content: Content) -> Result<()> {
+        let delivery = Delivery::new(Some(self.agent_id()), content, None, None);
+        self.inner.rt.router.deliver(to, Signal::Deliver(delivery))
     }
 
-    /// Send `content` to `to`, attributed to this agent.
-    pub async fn send(&self, to: &Address, content: Content) -> Result<()> {
-        let delivery = Delivery::new(Some(self.agent_id()), content, None, None);
-        to.send(Signal::Deliver(delivery)).await
+    /// Queue [`Signal::Interrupt`] in agent `to`'s inbox, for its policy to interpret. Fails with
+    /// [`Error::UnknownAgent`] when nothing at `to` accepts signals.
+    pub fn interrupt(&self, to: AgentId) -> Result<()> {
+        self.inner.rt.router.deliver(to, Signal::Interrupt)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
@@ -279,17 +280,18 @@ impl Cx {
     /// agent.
     pub async fn request(
         &self,
-        to: &Address,
+        to: AgentId,
         content: Content,
         timeout: Duration,
     ) -> Result<Delivery> {
-        if to.id() == self.agent_id() {
+        if to == self.agent_id() {
             return Err(Error::RequestToSelf);
         }
         let cancel = &self.inner.scope.token;
         crate::mailbox::request(
             self.agent_id(),
             &self.inner.inbox,
+            &self.inner.rt.router,
             to,
             content,
             timeout,
