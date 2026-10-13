@@ -140,7 +140,7 @@ fn extra_fields(extra: &Map<String, Value>) -> Result<Map<String, Value>, Provid
 pub enum BuildError {
     /// No API key was set.
     #[error("no API key: call `api_key` or set OPENAI_API_KEY")]
-    MissingApiKey,
+    MissingCredential,
     /// No default model was set.
     #[error("no model: call `default_model`")]
     MissingModel,
@@ -212,7 +212,7 @@ impl OpenAIBuilder {
     /// The configured provider. Fails without an API key or a default model, or if the default
     /// HTTP client cannot be built.
     pub fn build(self) -> Result<OpenAI, BuildError> {
-        let api_key = self.api_key.ok_or(BuildError::MissingApiKey)?;
+        let api_key = self.api_key.ok_or(BuildError::MissingCredential)?;
         let default_model = self.default_model.ok_or(BuildError::MissingModel)?;
         let client = match self.http_client {
             Some(client) => client,
