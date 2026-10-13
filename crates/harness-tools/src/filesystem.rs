@@ -4,10 +4,14 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use harness_core::Stop;
+use harness_core::ToolError;
 use tokio_util::sync::CancellationToken;
 
-use crate::Error;
-use crate::error::recoverable;
+use crate::BuildError;
+use crate::error::execution_failed;
+use crate::error::failed;
+use crate::error::invalid_arguments;
 
 /// Limits shared by file tools. Paths are literal filesystem paths; no shell expansion occurs.
 #[derive(Clone, Debug)]
@@ -23,54 +27,52 @@ impl Default for FileOptions {
 }
 
 impl FileOptions {
-    pub(crate) fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), BuildError> {
         if self.max_file_bytes == 0 || self.max_file_bytes >= usize::MAX as u64 {
-            return Err(invalid("max_file_bytes must be positive and fit in memory"));
+            return Err(BuildError::InvalidOptions(
+                "max_file_bytes must be positive and fit in memory".into(),
+            ));
         }
         Ok(())
     }
 }
 
-pub(crate) fn invalid(message: impl Into<String>) -> Error {
-    Error::InvalidArguments { message: message.into() }
+pub(crate) fn io_error(operation: &str, path: &Path, error: std::io::Error) -> ToolError {
+    execution_failed(format!("{operation} {}: {error}", path.display()))
 }
 
-pub(crate) fn io_error(operation: &str, path: &Path, error: std::io::Error) -> Error {
-    Error::Execution { message: format!("{operation} {}: {error}", path.display()) }
-}
-
-pub(crate) fn working_directory(path: PathBuf) -> Result<PathBuf, Error> {
+pub(crate) fn working_directory(path: PathBuf) -> Result<PathBuf, BuildError> {
     if !path.is_absolute() || !path.is_dir() {
-        return Err(invalid("working directory must be an existing absolute directory"));
+        return Err(BuildError::NotADirectory(path));
     }
-    std::fs::canonicalize(&path).map_err(|e| io_error("resolve", &path, e))
+    std::fs::canonicalize(&path).map_err(|source| BuildError::ResolveDirectory { path, source })
 }
 
 /// Windows drive-relative and root-relative paths depend on ambient state rather than the
 /// configured cwd.
-pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> Result<PathBuf, Error> {
+pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> Result<PathBuf, ToolError> {
     if path.is_absolute() {
         return Ok(path.to_owned());
     }
     if path.has_root()
         || path.components().any(|component| matches!(component, std::path::Component::Prefix(_)))
     {
-        return Err(invalid(
+        return Err(invalid_arguments(
             "file path must be fully absolute or relative to the working directory",
         ));
     }
     Ok(cwd.join(path))
 }
 
-pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
-    if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) }
+pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), ToolError> {
+    if cancel.is_cancelled() { Err(ToolError::Stopped(Stop::Cancelled)) } else { Ok(()) }
 }
 
-pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, Error> {
+pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, ToolError> {
     // Windows cannot open a directory with the ordinary read-only file flags.
     #[cfg(windows)]
     if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
-        return Err(recoverable(serde_json::json!({
+        return Err(failed(serde_json::json!({
             "kind":"is_directory", "path":path.display().to_string(),
         })));
     }
@@ -84,22 +86,20 @@ pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, Error> {
     }
     let file = open.open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            recoverable(
-                serde_json::json!({"kind":"file_not_found", "path":path.display().to_string()}),
-            )
+            failed(serde_json::json!({"kind":"file_not_found", "path":path.display().to_string()}))
         } else {
             io_error("open", path, e)
         }
     })?;
     let metadata = file.metadata().map_err(|e| io_error("stat", path, e))?;
     if !metadata.is_file() {
-        return Err(recoverable(serde_json::json!({
+        return Err(failed(serde_json::json!({
             "kind": if metadata.is_dir() { "is_directory" } else { "not_regular_file" },
             "path": path.display().to_string(),
         })));
     }
     if metadata.len() > max_bytes {
-        return Err(recoverable(
+        return Err(failed(
             serde_json::json!({"kind":"file_too_large", "path":path.display().to_string(), "size_bytes":metadata.len(), "max_bytes":max_bytes}),
         ));
     }
@@ -107,13 +107,13 @@ pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, Error> {
     file.take(max_bytes + 1).read_to_end(&mut bytes).map_err(|e| io_error("read", path, e))?;
     check_size(path, bytes.len(), max_bytes)?;
     String::from_utf8(bytes).map_err(|_| {
-        recoverable(serde_json::json!({"kind":"not_utf8", "path":path.display().to_string()}))
+        failed(serde_json::json!({"kind":"not_utf8", "path":path.display().to_string()}))
     })
 }
 
-pub(crate) fn check_size(path: &Path, size: usize, max_bytes: u64) -> Result<(), Error> {
+pub(crate) fn check_size(path: &Path, size: usize, max_bytes: u64) -> Result<(), ToolError> {
     if size as u64 > max_bytes {
-        Err(recoverable(serde_json::json!({
+        Err(failed(serde_json::json!({
             "kind":"file_too_large", "path":path.display().to_string(), "size_bytes":size, "max_bytes":max_bytes,
         })))
     } else {
@@ -126,11 +126,11 @@ static MUTATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) async fn mutate<T: Send + 'static>(
     cancel: CancellationToken,
-    work: impl FnOnce(CancellationToken) -> Result<T, Error> + Send + 'static,
-) -> Result<T, Error> {
+    work: impl FnOnce(CancellationToken) -> Result<T, ToolError> + Send + 'static,
+) -> Result<T, ToolError> {
     let guard = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(Error::Cancelled),
+        _ = cancel.cancelled() => return Err(ToolError::Stopped(Stop::Cancelled)),
         guard = MUTATIONS.lock() => guard,
     };
     tokio::task::spawn_blocking(move || {
@@ -139,7 +139,7 @@ pub(crate) async fn mutate<T: Send + 'static>(
         work(cancel)
     })
     .await
-    .map_err(|e| Error::Execution { message: format!("file worker: {e}") })?
+    .map_err(|e| execution_failed(format!("file worker: {e}")))?
 }
 
 /// Replaces a regular file atomically, following an existing symlink to its target.
@@ -148,7 +148,7 @@ pub(crate) fn atomic_write(
     path: &Path,
     bytes: &[u8],
     cancel: &CancellationToken,
-) -> Result<(), Error> {
+) -> Result<(), ToolError> {
     let target = match std::fs::symlink_metadata(path) {
         Ok(_) => std::fs::canonicalize(path).map_err(|e| io_error("resolve", path, e))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
@@ -167,7 +167,7 @@ pub(crate) fn atomic_write(
             let file = open.open(&target).map_err(|e| io_error("open for writing", &target, e))?;
             let metadata = file.metadata().map_err(|e| io_error("stat", &target, e))?;
             if !metadata.is_file() {
-                return Err(recoverable(serde_json::json!({
+                return Err(failed(serde_json::json!({
                     "kind": "not_regular_file", "path": path.display().to_string(),
                 })));
             }
@@ -175,7 +175,7 @@ pub(crate) fn atomic_write(
             {
                 use std::os::unix::fs::MetadataExt;
                 if metadata.mode() & 0o6000 != 0 {
-                    return Err(recoverable(serde_json::json!({
+                    return Err(failed(serde_json::json!({
                         "kind": "unsupported_file_mode", "path": path.display().to_string(),
                         "message": "editing setuid or setgid files is not supported",
                     })));
@@ -184,14 +184,15 @@ pub(crate) fn atomic_write(
             Some(metadata)
         }
         Ok(_) => {
-            return Err(recoverable(serde_json::json!({
+            return Err(failed(serde_json::json!({
                 "kind": "not_regular_file", "path": path.display().to_string(),
             })));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(io_error("stat", &target, e)),
     };
-    let parent = target.parent().ok_or_else(|| invalid("file path must have a parent"))?;
+    let parent =
+        target.parent().ok_or_else(|| invalid_arguments("file path must have a parent"))?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".harness-")
         .tempfile_in(parent)
@@ -209,18 +210,18 @@ pub(crate) fn atomic_write(
         // Cleanup failures are reported while the destination is still unchanged.
         return match temporary.close() {
             Ok(()) => Err(error),
-            Err(cleanup) => Err(Error::Execution {
-                message: format!("{error}; temporary cleanup failed: {cleanup}"),
-            }),
+            Err(cleanup) => {
+                Err(execution_failed(format!("{error}; temporary cleanup failed: {cleanup}")))
+            }
         };
     }
     temporary.persist(&target).map_err(|error| {
         let failure = io_error("replace", &target, error.error);
         match error.file.close() {
             Ok(()) => failure,
-            Err(cleanup) => Error::Execution {
-                message: format!("{failure}; temporary cleanup failed: {cleanup}"),
-            },
+            Err(cleanup) => {
+                execution_failed(format!("{failure}; temporary cleanup failed: {cleanup}"))
+            }
         }
     })?;
     // No fallible operation follows publication; directory durability is not promised.
@@ -231,7 +232,7 @@ fn preserve_metadata(
     file: &std::fs::File,
     original: &std::fs::Metadata,
     path: &Path,
-) -> Result<(), Error> {
+) -> Result<(), ToolError> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -254,7 +255,7 @@ fn preserve_metadata(
             || actual.gid() != original.gid()
             || actual.mode() & 0o7777 != original.mode() & 0o7777
         {
-            return Err(recoverable(serde_json::json!({
+            return Err(failed(serde_json::json!({
                 "kind": "metadata_not_preserved",
                 "path": path.display().to_string(),
             })));
@@ -302,7 +303,10 @@ mod tests {
         std::fs::write(&path, "before").unwrap();
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert!(matches!(atomic_write(&path, b"after", &cancel), Err(Error::Cancelled)));
+        assert!(matches!(
+            atomic_write(&path, b"after", &cancel),
+            Err(ToolError::Stopped(Stop::Cancelled))
+        ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -475,7 +479,7 @@ mod tests {
         let waiter_cancel = cancelled.clone();
         let waiter = tokio::spawn(mutate::<()>(waiter_cancel, |_| panic!("cancelled waiter ran")));
         cancelled.cancel();
-        assert!(matches!(waiter.await.unwrap(), Err(Error::Cancelled)));
+        assert!(matches!(waiter.await.unwrap(), Err(ToolError::Stopped(Stop::Cancelled))));
         let mut next = tokio::spawn(mutate(CancellationToken::new(), |_| Ok(())));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut next).await.is_err()

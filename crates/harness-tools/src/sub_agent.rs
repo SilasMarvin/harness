@@ -9,8 +9,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::error::Error;
-use crate::error::recoverable;
+use crate::error::execution_failed;
+use crate::error::failed;
+use crate::error::invalid_arguments;
 
 /// What a [`TaskTool`] takes.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -25,7 +26,7 @@ pub struct TaskInput {
 /// is left out.
 ///
 /// A sub-agent that cannot be spawned, or whose final message has no text, fails the call with a
-/// message. One that fails fails the call with a recoverable error,
+/// message. One that fails fails the call with a structured failure,
 /// `{"kind":"sub_agent_failed","error":…,"last_reply":…}`, where `last_reply` is the text of its
 /// last assistant message that had any, or null, so the caller sees how far it got. A cancelled
 /// or shut down sub-agent stops the call instead. The sub-agent runs with whatever tools `agent`
@@ -59,17 +60,14 @@ impl Tool for TaskTool {
     async fn call(&self, input: TaskInput, cx: Cx) -> Result<String, ToolError> {
         let TaskInput { prompt } = input;
         if prompt.trim().is_empty() {
-            return Err(
-                Error::InvalidArguments { message: "prompt must be non-empty".into() }.into()
-            );
+            return Err(invalid_arguments("prompt must be non-empty"));
         }
         let mut handle =
             cx.spawn(self.agent.clone()).prompt(prompt).execute().await.map_err(|e| match e {
                 harness_core::Error::Cancelled | harness_core::Error::ShutDown => {
                     ToolError::from(e)
                 }
-                e => Error::Execution { message: format!("could not spawn the sub-agent: {e}") }
-                    .into(),
+                e => execution_failed(format!("could not spawn the sub-agent: {e}")),
             })?;
         let message = match handle.join().await {
             Ok(message) => message,
@@ -90,16 +88,13 @@ impl Tool for TaskTool {
                     "error": e.to_string(),
                     "last_reply": last_reply,
                 });
-                return Err(recoverable(failure).into());
+                return Err(failed(failure));
             }
         };
 
         let reply = message.text();
         if reply.is_empty() {
-            return Err(Error::Execution {
-                message: "the sub-agent's final message has no text".into(),
-            }
-            .into());
+            return Err(execution_failed("the sub-agent's final message has no text"));
         }
         Ok(reply)
     }

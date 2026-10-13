@@ -11,7 +11,6 @@ use harness_core::Tool;
 use harness_core::ToolError;
 use harness_policies::Collaborative;
 use harness_tools::BashTool;
-use harness_tools::Error as ToolsError;
 use harness_tools::ReadFileTool;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -65,9 +64,7 @@ impl Tool for ReviewTool {
     async fn call(&self, input: ReviewArgs, cx: Cx) -> harness_core::Result<String, ToolError> {
         let ReviewArgs { task } = input;
         if task.trim().is_empty() {
-            return Err(
-                ToolsError::InvalidArguments { message: "task must be non-empty".into() }.into()
-            );
+            return Err(ToolError::message("task must be non-empty"));
         }
 
         let policy: Arc<dyn Policy> = Arc::new(Collaborative::new().exit_on_tool("finish_review"));
@@ -96,16 +93,8 @@ impl Tool for ReviewTool {
         // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.
         let (m1_msg, m2_msg) = tokio::try_join!(
-            async {
-                h1.join()
-                    .await
-                    .map_err(|e| ToolsError::Execution { message: format!("m1 join: {e}") })
-            },
-            async {
-                h2.join()
-                    .await
-                    .map_err(|e| ToolsError::Execution { message: format!("m2 join: {e}") })
-            },
+            async { h1.join().await.map_err(|e| ToolError::message(format!("m1 join: {e}"))) },
+            async { h2.join().await.map_err(|e| ToolError::message(format!("m2 join: {e}"))) },
         )?;
 
         let s1 = extract_summary(&m1_msg);
@@ -122,7 +111,7 @@ impl Tool for ReviewTool {
                     describe_last(&m2_msg),
                 );
                 eprintln!("[review] {diag}");
-                return Err(ToolsError::Execution { message: diag }.into());
+                return Err(ToolError::message(diag));
             }
         };
         Ok(body)
@@ -134,15 +123,14 @@ fn build_agent(
     policy: Arc<dyn Policy>,
     params: ModelParams,
     peer_addr: Address,
-) -> Result<Agent, ToolsError> {
-    let cwd =
-        std::env::current_dir().map_err(|e| ToolsError::Execution { message: e.to_string() })?;
+) -> Result<Agent, ToolError> {
+    let cwd = std::env::current_dir().map_err(ToolError::message)?;
     Ok(Agent::new(provider, policy)
         .params(params)
         .tool(Arc::new(BroadcastTool::new(vec![peer_addr])))
         .tool(Arc::new(FinishReviewTool))
-        .tool(Arc::new(ReadFileTool::new(&cwd)?))
-        .tool(Arc::new(BashTool::new(&cwd)?)))
+        .tool(Arc::new(ReadFileTool::new(&cwd).map_err(ToolError::message)?))
+        .tool(Arc::new(BashTool::new(&cwd).map_err(ToolError::message)?)))
 }
 
 /// `s` cut to its first 200 characters, marked with `…` when cut.

@@ -314,7 +314,7 @@ fn runtime_errors_stop_a_call_only_when_it_was_cancelled_or_shut_down() {
     let journal = ToolError::from(Error::Journal("disk full".into()));
     assert!(matches!(&journal, ToolError::Failed(_)), "{journal:?}");
     assert!(journal.to_string().contains("disk full"));
-    let io = ToolError::from(std::io::Error::other("missing"));
+    let io = ToolError::message(std::io::Error::other("missing"));
     assert!(matches!(&io, ToolError::Failed(_)) && io.to_string() == "missing");
 }
 

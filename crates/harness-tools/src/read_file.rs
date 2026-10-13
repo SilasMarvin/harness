@@ -13,8 +13,10 @@ use serde_json::Value;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::Error;
-use crate::error::recoverable;
+use crate::BuildError;
+use crate::error::execution_failed;
+use crate::error::failed;
+use crate::error::invalid_arguments;
 
 // Description adapted from Pi; see THIRD_PARTY_NOTICES.
 const DESCRIPTION: &str = "Read the contents of a regular UTF-8 text file within the configured file-size limit (10 MiB by default). Returns text with one-based line numbers; offset is zero-based. Output is truncated to the configured line or byte limit (2000 lines or 64 KiB by default, whichever is hit first), plus a continuation footer. Use offset/limit for large files. If a line is partially returned, its omitted text cannot be retrieved by advancing offset.";
@@ -72,16 +74,19 @@ impl Default for ReadFileOptions {
 
 impl ReadFileTool {
     /// Creates an unconfined reader with default limits and an absolute working directory.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, Error> {
+    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, BuildError> {
         Self::with_options(cwd, ReadFileOptions::default())
     }
 
     /// Creates a reader with explicit resource limits.
-    pub fn with_options(cwd: impl Into<PathBuf>, options: ReadFileOptions) -> Result<Self, Error> {
+    pub fn with_options(
+        cwd: impl Into<PathBuf>,
+        options: ReadFileOptions,
+    ) -> Result<Self, BuildError> {
         options.files.validate()?;
         if options.max_lines == 0 || options.max_output_bytes < 128 {
-            return Err(crate::filesystem::invalid(
-                "max_lines must be positive and max_output_bytes at least 128",
+            return Err(BuildError::InvalidOptions(
+                "max_lines must be positive and max_output_bytes at least 128".into(),
             ));
         }
         Ok(Self { cwd: crate::filesystem::working_directory(cwd.into())?, options })
@@ -110,11 +115,10 @@ impl Tool for ReadFileTool {
         let ReadFileInput { file_path, offset, limit } = input;
         let limit = limit.unwrap_or(self.options.max_lines);
         if limit == 0 || limit > self.options.max_lines {
-            return Err(crate::filesystem::invalid(format!(
+            return Err(invalid_arguments(format!(
                 "limit must be in 1..={}",
                 self.options.max_lines
-            ))
-            .into());
+            )));
         }
         read_file_with_options(
             crate::filesystem::resolve_path(&self.cwd, &file_path)?,
@@ -124,7 +128,6 @@ impl Tool for ReadFileTool {
             self.options.clone(),
         )
         .await
-        .map_err(Into::into)
     }
 }
 
@@ -134,7 +137,7 @@ async fn read_file(
     offset: usize,
     limit: usize,
     cancel: CancellationToken,
-) -> Result<String, Error> {
+) -> Result<String, ToolError> {
     read_file_with_options(path.into(), offset, limit, cancel, ReadFileOptions::default()).await
 }
 
@@ -144,11 +147,9 @@ async fn read_file_with_options(
     limit: usize,
     cancel: CancellationToken,
     options: ReadFileOptions,
-) -> Result<String, Error> {
+) -> Result<String, ToolError> {
     if !path.is_absolute() {
-        return Err(recoverable(
-            json!({"kind":"path_not_absolute", "path":path.display().to_string()}),
-        ));
+        return Err(failed(json!({"kind":"path_not_absolute", "path":path.display().to_string()})));
     }
     crate::filesystem::check_cancel(&cancel)?;
     tokio::task::spawn_blocking(move || {
@@ -158,7 +159,7 @@ async fn read_file_with_options(
         format_page(&contents, offset, limit, &path, options.max_output_bytes)
     })
     .await
-    .map_err(|e| Error::Execution { message: format!("read worker: {e}") })?
+    .map_err(|e| execution_failed(format!("read worker: {e}")))?
 }
 
 fn format_page(
@@ -167,11 +168,11 @@ fn format_page(
     limit: usize,
     path: &std::path::Path,
     max_output_bytes: usize,
-) -> Result<String, Error> {
+) -> Result<String, ToolError> {
     let lines: Vec<&str> = split_lines(contents);
     let line_count = lines.len();
     if offset > line_count {
-        return Err(recoverable(json!({
+        return Err(failed(json!({
             "kind": "invalid_offset",
             "path": path.display().to_string(),
             "offset": offset,
@@ -284,19 +285,20 @@ fn split_lines(contents: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    use harness_core::ToolValue;
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
 
-    async fn call(args: Value) -> Result<String, Error> {
-        let ReadFileInput { file_path, offset, limit } = serde_json::from_value(args)
-            .map_err(|e| Error::InvalidArguments { message: e.to_string() })?;
+    async fn call(args: Value) -> Result<String, ToolError> {
+        let ReadFileInput { file_path, offset, limit } =
+            serde_json::from_value(args).map_err(invalid_arguments)?;
         let limit = limit.unwrap_or(DEFAULT_LIMIT);
         if limit == 0 || limit > DEFAULT_LIMIT {
-            return Err(Error::InvalidArguments {
-                message: format!("limit must be in 1..={DEFAULT_LIMIT}, got {limit}"),
-            });
+            return Err(invalid_arguments(format!(
+                "limit must be in 1..={DEFAULT_LIMIT}, got {limit}"
+            )));
         }
         read_file(&file_path, offset, limit, CancellationToken::new()).await
     }
@@ -337,10 +339,10 @@ mod tests {
             .await
             .expect_err("relative path must be rejected");
         match err {
-            Error::Recoverable { value } => {
+            ToolError::Failed(ToolValue::Json(value)) => {
                 assert_eq!(value["kind"], "path_not_absolute");
             }
-            other => panic!("expected Recoverable, got {other:?}"),
+            other => panic!("expected a structured failure, got {other:?}"),
         }
     }
 
@@ -352,8 +354,10 @@ mod tests {
         let err =
             call(json!({ "file_path": path })).await.expect_err("missing file must be rejected");
         match err {
-            Error::Recoverable { value } => assert_eq!(value["kind"], "file_not_found"),
-            other => panic!("expected Recoverable, got {other:?}"),
+            ToolError::Failed(ToolValue::Json(value)) => {
+                assert_eq!(value["kind"], "file_not_found")
+            }
+            other => panic!("expected a structured failure, got {other:?}"),
         }
     }
 
@@ -363,8 +367,8 @@ mod tests {
         let err =
             call(json!({ "file_path": dir.path() })).await.expect_err("directory must be rejected");
         match err {
-            Error::Recoverable { value } => assert_eq!(value["kind"], "is_directory"),
-            other => panic!("expected Recoverable, got {other:?}"),
+            ToolError::Failed(ToolValue::Json(value)) => assert_eq!(value["kind"], "is_directory"),
+            other => panic!("expected a structured failure, got {other:?}"),
         }
     }
 
@@ -376,8 +380,8 @@ mod tests {
 
         let err = call(json!({ "file_path": path })).await.expect_err("non-utf8 must be rejected");
         match err {
-            Error::Recoverable { value } => assert_eq!(value["kind"], "not_utf8"),
-            other => panic!("expected Recoverable, got {other:?}"),
+            ToolError::Failed(ToolValue::Json(value)) => assert_eq!(value["kind"], "not_utf8"),
+            other => panic!("expected a structured failure, got {other:?}"),
         }
     }
 
@@ -391,12 +395,12 @@ mod tests {
         let err =
             call(json!({ "file_path": path })).await.expect_err("large file must be rejected");
         match err {
-            Error::Recoverable { value } => {
+            ToolError::Failed(ToolValue::Json(value)) => {
                 assert_eq!(value["kind"], "file_too_large");
                 assert_eq!(value["max_bytes"], MAX_FILE_BYTES);
                 assert!(value["size_bytes"].as_u64().expect("size_bytes") > MAX_FILE_BYTES);
             }
-            other => panic!("expected Recoverable, got {other:?}"),
+            other => panic!("expected a structured failure, got {other:?}"),
         }
     }
 
@@ -410,12 +414,12 @@ mod tests {
             .await
             .expect_err("offset > line_count must be rejected");
         match err {
-            Error::Recoverable { value } => {
+            ToolError::Failed(ToolValue::Json(value)) => {
                 assert_eq!(value["kind"], "invalid_offset");
                 assert_eq!(value["offset"], 99);
                 assert_eq!(value["line_count"], 3);
             }
-            other => panic!("expected Recoverable, got {other:?}"),
+            other => panic!("expected a structured failure, got {other:?}"),
         }
     }
 
@@ -506,7 +510,7 @@ mod tests {
         let err = call(json!({ "file_path": path, "limit": DEFAULT_LIMIT + 1 }))
             .await
             .expect_err("limit > cap");
-        assert!(matches!(err, Error::InvalidArguments { .. }));
+        assert!(err.to_string().starts_with("invalid arguments:"), "{err}");
     }
 
     #[tokio::test]
@@ -541,7 +545,7 @@ mod tests {
         tokio::fs::write(&path, "a\n").await.expect("write");
 
         let err = call(json!({ "file_path": path, "limit": 0 })).await.expect_err("limit == 0");
-        assert!(matches!(err, Error::InvalidArguments { .. }));
+        assert!(err.to_string().starts_with("invalid arguments:"), "{err}");
     }
 
     #[tokio::test]
