@@ -92,10 +92,10 @@ impl Tool for ReviewTool {
 
         // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.
-        let (m1_msg, m2_msg) = tokio::try_join!(
-            async { h1.join().await.map_err(|e| ToolError::message(format!("m1 join: {e}"))) },
-            async { h2.join().await.map_err(|e| ToolError::message(format!("m2 join: {e}"))) },
-        )?;
+        let (m1_msg, m2_msg) =
+            tokio::try_join!(async { h1.join().await.map_err(|e| join_error("m1", e)) }, async {
+                h2.join().await.map_err(|e| join_error("m2", e))
+            },)?;
 
         let s1 = extract_summary(&m1_msg);
         let s2 = extract_summary(&m2_msg);
@@ -115,6 +115,14 @@ impl Tool for ReviewTool {
             }
         };
         Ok(body)
+    }
+}
+
+/// A failure naming `reviewer`, except that a cancellation or shutdown stays a stop.
+fn join_error(reviewer: &str, e: harness_core::Error) -> ToolError {
+    match e {
+        harness_core::Error::Cancelled | harness_core::Error::ShutDown => ToolError::from(e),
+        e => ToolError::message(format!("{reviewer} join: {e}")),
     }
 }
 
