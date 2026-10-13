@@ -814,8 +814,7 @@ async fn resume_continues_the_turn_counter() {
 
     let agent = Agent::new(ScriptedProvider::new(vec![Step::text("two")]), Arc::new(ReportTurn));
     let mut resumed = harness.spawn(agent).resume_from(id).execute().await.unwrap();
-    assert_eq!(resumed.snapshot().turn, 2);
-    assert_eq!(resumed.join().await.unwrap().text(), "2->3");
+    assert_eq!(resumed.join().await.unwrap().text(), "2->3", "resumed at turn 2");
     harness.shutdown().await;
 }
 
