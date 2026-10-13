@@ -122,9 +122,9 @@ pub struct CodeInput {
 
 /// What a [`CodeTool`] run showed: the header, the program's text and images in order, its
 /// `console` lines and the host's notices, as text and images.
-pub struct ScriptOutput(Vec<Part>);
+pub struct CodeOutput(Vec<Part>);
 
-impl ToolOutput for ScriptOutput {
+impl ToolOutput for CodeOutput {
     fn schema() -> Value {
         serde_json::json!({"type": "array", "items": {"anyOf": [{"type": "string"}, <Image as ToolOutput>::schema()]}})
     }
@@ -135,7 +135,7 @@ impl ToolOutput for ScriptOutput {
 
 impl Tool for CodeTool {
     type Input = CodeInput;
-    type Output = ScriptOutput;
+    type Output = CodeOutput;
 
     fn name(&self) -> &str {
         &self.name
@@ -158,7 +158,7 @@ impl Tool for CodeTool {
         properties["timeout_ms"]["maximum"] = (limits.timeout.as_millis() as u64).into();
         schema
     }
-    async fn call(&self, input: CodeInput, cx: Cx) -> Result<ScriptOutput, ToolError> {
+    async fn call(&self, input: CodeInput, cx: Cx) -> Result<CodeOutput, ToolError> {
         if cx.tool_depth() > 0 {
             return Err(ToolError::message(format!(
                 "`{}` is a code tool, which runs only when the model calls it",
@@ -178,6 +178,6 @@ impl Tool for CodeTool {
                     ))
                 })?,
         };
-        self.vm.run(&input.source, &self.names, &self.tools, cx, timeout).await.map(ScriptOutput)
+        self.vm.run(&input.source, &self.names, &self.tools, cx, timeout).await.map(CodeOutput)
     }
 }
