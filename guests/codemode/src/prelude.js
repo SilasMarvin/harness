@@ -1,15 +1,22 @@
-(function (start, emit, isPromise, namesJson) {
+(function (start, resume, emit, isPromise, toolsJson, limitsJson) {
     'use strict';
     const parse = JSON.parse;
     const stringify = JSON.stringify;
     const create = Object.create;
     const freeze = Object.freeze;
+    const values = Object.values;
+    const isArray = Array.isArray;
     const own = Function.call.bind(Object.prototype.hasOwnProperty);
     const tag = Function.call.bind(Object.prototype.toString);
+    const captureStackTrace = Error.captureStackTrace;
     const ErrorCtor = Error;
     const PromiseCtor = Promise;
     const StringCtor = String;
+    const limits = parse(limitsJson);
+    // Calls started and not yet settled, by id.
     const pending = new Map();
+    // Calls the host made wait for room, oldest first, with the arguments to start them with.
+    const waiting = [];
     let finished = false;
     const get = pending.get.bind(pending);
     const set = pending.set.bind(pending);
@@ -40,12 +47,13 @@
         Object.defineProperty(globalThis, name, { value: globalThis[name], writable: false, configurable: false });
     }
 
-    // The error's type and message, and where it was thrown; line numbers match the program's.
-    // Each property is read once, so a getter's side effects happen at most once.
+    // An error's type and message, and where it was thrown; line numbers match the program's.
+    // Each of those properties is read once, so a getter's side effects happen at most once. A
+    // thrown value without a message is described as `text()` would add it.
     const describe = (error) => {
         try {
             const message = error?.message;
-            if (typeof message !== 'string') return StringCtor(error);
+            if (typeof message !== 'string') return render(error);
             const name = error.name;
             const stack = error.stack;
             const label = typeof name === 'string' ? name : 'Error';
@@ -59,34 +67,54 @@
         if (isPromise(item)) throw new ErrorCtor('Await Promise values before emitting or passing arguments');
         return item;
     });
-    const callTool = freeze((name, args) => new PromiseCtor((resolve, reject) => {
+    // How the program calls each tool, such as `tools.name`, by name.
+    const expressions = create(null);
+    // The call to the tool `name`, which the program made through `via`. Its Error is made
+    // here, so its stack is the program's from that call; a refusal or failure rejects with it.
+    const call = (name, args, via) => new PromiseCtor((resolve, reject) => {
+        const error = new ErrorCtor();
+        captureStackTrace(error, via);
+        if (typeof name === 'string') error.tool = name;
+        const refuse = (message) => {
+            error.message = message;
+            reject(error);
+        };
+        if (finished) return refuse('Execution already settled');
+        if (typeof name !== 'string') return refuse('Tool name must be a string');
+        let input;
         try {
-            if (finished) throw new ErrorCtor('Execution already settled');
-            if (typeof name !== 'string') throw new ErrorCtor('Tool name must be a string');
-            const input = serialize(args);
-            if (input === undefined) throw new ErrorCtor('Undefined native arguments');
-            const id = start(name, input);
-            const errors = {
-                '-1': `unknown tool: ${name}`,
-                '-2': 'too many tool calls are in flight; await some first',
-                '-3': 'this program has made as many tool calls as it may',
-                '-4': 'the arguments of the tool calls in flight are too large',
-                '-5': 'the tool arguments are not valid JSON'
-            };
-            if (id <= 0) throw new ErrorCtor(errors[id] || 'the tool call could not start');
-            set(id, { resolve, reject });
-        } catch (error) { reject(error); }
-    }));
+            input = serialize(args === undefined ? {} : args);
+        } catch (thrown) {
+            return reject(thrown);
+        }
+        if (input === undefined) return refuse('Undefined native arguments');
+        const id = start(name, input);
+        const refusals = {
+            '-1': `unknown tool: ${name}`,
+            '-3': `this program has made as many tool calls as it may (${limits.max_calls})`,
+            '-4': `the tool call's arguments exceed the limit of ${limits.pending_bytes} bytes`,
+            '-5': 'the tool arguments are not valid JSON'
+        };
+        if (id < 0) return refuse(refusals[id] || 'the tool call could not start');
+        const entry = { expression: expressions[name], error, resolve, reject };
+        if (id === 0) waiting.push({ input, entry });
+        else set(id, entry);
+    });
+    const callTool = freeze(function callTool(name, args) { return call(name, args, callTool); });
     const tools = create(null);
-    for (const name of parse(namesJson)) tools[name] = freeze((args) => callTool(name, args));
+    for (const [name, expression] of parse(toolsJson)) {
+        expressions[name] = expression;
+        const tool = (args) => call(name, args, tool);
+        tools[name] = freeze(tool);
+    }
     freeze(tools);
     const emitErrors = {
-        '-1': 'the output exceeds the output limit',
-        '-2': 'the output has as many images as it may',
+        '-1': `the output exceeds the output limit of ${limits.output_bytes} bytes`,
+        '-2': `the output has as many images as it may (${limits.max_images})`,
         '-3': 'image() takes a NativeImage, an image block {type: "image", data, mimeType}, a base64 data: URL, or {image_url} holding one, of PNG, JPEG, GIF or WebP data',
         '-4': 'the output is not valid JSON',
-        '-5': 'the image exceeds the image size limit',
-        '-6': 'the output has as many items as it may'
+        '-5': `the image exceeds the image size limit of ${limits.image_decoded_bytes} bytes`,
+        '-6': `the output has as many items as it may (${limits.max_blocks})`
     };
     // Thrown by exit() to unwind the program, which has already ended.
     const EXIT = freeze(create(null));
@@ -104,6 +132,23 @@
         if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return StringCtor(value);
         const json = serialize(value);
         return json === undefined ? StringCtor(value) : json;
+    };
+    // Whether a parsed JSON value is a NativeImage, as a tool returns one.
+    const isImage = (value) => value !== null && typeof value === 'object' && !isArray(value)
+        && value.type === 'image' && typeof value.media_type === 'string' && typeof value.data === 'string';
+    // Whether a parsed JSON value holds a NativeImage anywhere below its top level.
+    const holdsImage = (root) => {
+        const unseen = [root];
+        while (unseen.length > 0) {
+            const items = values(unseen.pop());
+            for (let i = 0; i < items.length; i++) {
+                const item = items[i];
+                if (item === null || typeof item !== 'object') continue;
+                if (isImage(item)) return true;
+                unseen.push(item);
+            }
+        }
+        return false;
     };
     const format = (value) => {
         try {
@@ -133,19 +178,39 @@
             const entry = get(response.id);
             if (!entry) throw new ErrorCtor('Unknown native completion id');
             remove(response.id);
+            // The finished call made room, so start the waiting calls the host now has room for.
+            while (waiting.length > 0) {
+                const id = resume(waiting[0].input);
+                if (id === 0) break;
+                set(id, waiting.shift().entry);
+            }
             if (response.ok) {
                 entry.resolve(response.value);
             } else {
                 // The failure's message, and its value when the bridge had room for it.
-                const error = new ErrorCtor(response.error);
+                const error = entry.error;
+                error.message = `${entry.expression} failed: ${response.error}`;
                 if (response.value !== null) error.value = response.value;
                 entry.reject(error);
             }
         },
-        pending() { return pending.size; },
+        pending() { return pending.size + waiting.length; },
+        // A returned NativeImage is added as an image. One inside another value is refused, as
+        // it would be added as base64 text.
         finish(value) {
             finished = true;
-            if (value !== undefined) output(2, stringify(render(value)));
+            if (value === undefined) return;
+            if (value === null || typeof value !== 'object' || isPromise(value)) {
+                return output(2, stringify(render(value)));
+            }
+            const json = serialize(value);
+            if (json === undefined) return output(2, stringify(StringCtor(value)));
+            const snapshot = parse(json);
+            if (isImage(snapshot)) return output(1, json);
+            if (holdsImage(snapshot)) {
+                throw new ErrorCtor('the return value holds a NativeImage, which would be added as base64 text; add images to the output with image()');
+            }
+            output(2, stringify(json));
         },
         exited() { return exited; },
         describe

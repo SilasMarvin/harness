@@ -1,5 +1,6 @@
 mod bridge;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -34,6 +35,7 @@ use wasmtime::ValType;
 use crate::Error;
 use crate::Limits;
 use crate::bounded::truncated;
+use crate::declarations::tool_expression;
 use crate::output::Output;
 
 /// The QuickJS guest `mise run build-guest` builds from `guests/codemode`.
@@ -46,17 +48,35 @@ struct HostState {
     limits: StoreLimits,
     calls: u32,
     config: Limits,
-    /// Tool calls in flight, owned by [`Vm::run`], which stops them when the run ends. Each runs
-    /// as its own task, so it makes progress while the program computes. Only one host call runs
-    /// at a time, so the lock is never contended.
+    /// The calls whose results the program has not received, owned by [`Vm::run`], which stops
+    /// them when the run ends. Only one host call runs at a time, so the lock is never
+    /// contended.
     pending: Calls,
+    /// The argument bytes of the calls running.
     argument_bytes: usize,
     /// What the program has output so far. [`Vm::run`] shares it, so a run that fails or times
     /// out keeps it.
     output: Arc<Mutex<Output>>,
 }
 
-type Calls = Arc<tokio::sync::Mutex<JoinSet<Completion>>>;
+type Calls = Arc<tokio::sync::Mutex<PendingCalls>>;
+
+/// A run's calls whose results the program has not received.
+#[derive(Default)]
+struct PendingCalls {
+    /// Each as its own task, so it makes progress while the program computes.
+    running: JoinSet<Completion>,
+    /// Those that would take the calls running past [`Limits::max_pending`] or
+    /// [`Limits::pending_bytes`], in the order the program made them.
+    waiting: VecDeque<Waiting>,
+}
+
+/// A call that has not started. The guest holds its arguments, within its own memory.
+struct Waiting {
+    id: u32,
+    name: String,
+    argument_bytes: usize,
+}
 
 struct Completion {
     id: u32,
@@ -97,8 +117,9 @@ impl Vm {
     }
 
     /// Run `source` over `tools`, of which the program may call those in `names`, for at most
-    /// `timeout`. When the run ends, the tool calls it left running are cancelled and the result
-    /// says how many. A run that fails keeps its output, in a failed call.
+    /// `timeout`. When the run ends, the tool calls it left running are cancelled, those waiting
+    /// to start never do, and the result says how many. A run that fails keeps its output, in a
+    /// failed call.
     pub(crate) async fn run(
         &self,
         source: &str,
@@ -125,9 +146,10 @@ impl Vm {
             }),
         };
         let mut calls = calls.lock().await;
-        calls.abort_all();
+        calls.running.abort_all();
+        let waiting = std::mem::take(&mut calls.waiting).len();
         let (mut unread, mut unfinished) = (0, 0);
-        while let Some(joined) = calls.join_next().await {
+        while let Some(joined) = calls.running.join_next().await {
             match joined {
                 Err(error) if error.is_cancelled() => unfinished += 1,
                 _ => unread += 1,
@@ -138,11 +160,15 @@ impl Vm {
             &mut *output.lock().expect("no run panics holding its output"),
             Output::new(&self.limits),
         );
-        if unfinished + unread > 0 {
-            output.notice(&format!(
+        if unfinished + unread + waiting > 0 {
+            let mut notice = format!(
                 "Code mode: cancelled {unfinished} unfinished tool calls and discarded {unread} \
                  unread results."
-            ));
+            );
+            if waiting > 0 {
+                notice.push_str(&format!(" {waiting} tool calls waiting to start never ran."));
+            }
+            output.notice(&notice);
         }
         let error =
             failure.map(|error| truncated(format_args!("{error}"), self.limits.diagnostic_bytes));
@@ -163,10 +189,20 @@ impl Vm {
         output: Arc<Mutex<Output>>,
     ) -> anyhow::Result<()> {
         let limits = &self.limits;
-        ensure!(code.len() <= limits.source_bytes, "the program exceeds the source limit");
-        let payload = json!({"source":code,"names":names,"bridge_bytes":limits.bridge_bytes,
-            "diagnostic_bytes":limits.diagnostic_bytes,"qjs_stack":limits.qjs_stack,
-            "max_jobs":limits.max_jobs})
+        ensure!(
+            code.len() <= limits.source_bytes,
+            "the program exceeds the source limit of {} bytes",
+            limits.source_bytes
+        );
+        let expressions: Vec<[String; 2]> =
+            names.iter().map(|name| [name.clone(), tool_expression(name)]).collect();
+        // The limits the guest names when it refuses a call or output.
+        let named = json!({"max_calls":limits.max_calls,"pending_bytes":limits.pending_bytes,
+            "output_bytes":limits.output_bytes,"max_images":limits.max_images,
+            "image_decoded_bytes":limits.image_decoded_bytes,"max_blocks":limits.max_blocks});
+        let payload = json!({"source":code,"tools":expressions,"limits":named,
+            "bridge_bytes":limits.bridge_bytes,"diagnostic_bytes":limits.diagnostic_bytes,
+            "qjs_stack":limits.qjs_stack,"max_jobs":limits.max_jobs})
         .to_string();
         ensure!(payload.len() <= i32::MAX as usize, "guest payload exceeds ABI bound");
         let mut store = Store::new(
