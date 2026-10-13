@@ -41,6 +41,12 @@ impl Events {
     pub async fn recv(&mut self) -> Option<Arc<dyn Event>> {
         self.next().await
     }
+
+    /// The next queued event, without waiting; `None` when none is queued, whether or not the
+    /// subscription has ended.
+    pub fn try_recv(&mut self) -> Option<Arc<dyn Event>> {
+        self.queue.state.lock().pop()
+    }
 }
 
 impl Stream for Events {
@@ -48,11 +54,7 @@ impl Stream for Events {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut state = self.queue.state.lock();
-        if state.dropped > 0 {
-            let dropped = std::mem::take(&mut state.dropped);
-            return Poll::Ready(Some(Arc::new(Lagged { dropped })));
-        }
-        if let Some(ev) = state.events.pop_front() {
+        if let Some(ev) = state.pop() {
             return Poll::Ready(Some(ev));
         }
         if state.closed {
@@ -80,11 +82,28 @@ struct Queue {
 
 struct QueueState {
     events: VecDeque<Arc<dyn Event>>,
+    /// How many of `events` are telemetry, so an overflow with none skips the search for one.
+    telemetry: usize,
     /// Events dropped since the subscriber last received a lag marker.
     dropped: u64,
     closed: bool,
     /// The subscriber waiting for an event, if any.
     waker: Option<Waker>,
+}
+
+impl QueueState {
+    /// The lag marker if events were dropped since the last one, else the oldest queued event.
+    fn pop(&mut self) -> Option<Arc<dyn Event>> {
+        if self.dropped > 0 {
+            let dropped = std::mem::take(&mut self.dropped);
+            return Some(Arc::new(Lagged { dropped }));
+        }
+        let ev = self.events.pop_front()?;
+        if !ev.durable() {
+            self.telemetry -= 1;
+        }
+        Some(ev)
+    }
 }
 
 /// What a push or close leaves to do once no lock is held: wake the subscriber, and drop the
@@ -109,6 +128,7 @@ impl Queue {
         Self {
             state: parking_lot::Mutex::new(QueueState {
                 events: VecDeque::with_capacity(cap.get() + 1),
+                telemetry: 0,
                 dropped: 0,
                 closed: false,
                 waker: None,
@@ -120,11 +140,21 @@ impl Queue {
     /// Queue `ev`, dropping an event, possibly `ev` itself, if the queue overflows.
     fn push(&self, ev: Arc<dyn Event>) -> Release {
         let mut state = self.state.lock();
+        if !ev.durable() {
+            state.telemetry += 1;
+        }
         state.events.push_back(ev);
         let dropped = (state.events.len() > self.cap).then(|| {
-            let victim = state.events.iter().position(|e| !e.durable()).unwrap_or(0);
+            let victim = match state.telemetry {
+                0 => 0,
+                _ => state.events.iter().position(|e| !e.durable()).expect("telemetry is queued"),
+            };
             state.dropped += 1;
-            state.events.remove(victim).expect("the victim is in the queue")
+            let victim = state.events.remove(victim).expect("the victim is in the queue");
+            if !victim.durable() {
+                state.telemetry -= 1;
+            }
+            victim
         });
         Release { waker: state.waker.take(), dropped }
     }
@@ -271,6 +301,38 @@ mod tests {
         assert_eq!(lag_count(&events.recv().await.unwrap()), Some(2));
         assert!(Arc::ptr_eq(&events.recv().await.unwrap(), &durable));
         assert!(Arc::ptr_eq(&events.recv().await.unwrap(), &later));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn telemetry_is_counted_as_it_comes_and_goes() {
+        let telemetry = || -> Arc<dyn Event> { Arc::new(Lagged { dropped: 0 }) };
+        let (q, mut events) = queue(3);
+        push(&q, telemetry());
+        push(&q, ev());
+        push(&q, telemetry());
+        assert_eq!(q.state.lock().telemetry, 2);
+        events.recv().await.unwrap();
+        assert_eq!(q.state.lock().telemetry, 1, "receiving telemetry uncounts it");
+        push(&q, ev());
+        push(&q, ev());
+        assert_eq!(q.state.lock().telemetry, 0, "dropping telemetry uncounts it");
+        let durable = q.state.lock().events.clone();
+        assert!(push(&q, ev()), "an all-durable queue drops its oldest");
+        assert!(Arc::ptr_eq(&q.state.lock().events[0], &durable[1]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn try_recv_takes_what_is_queued_without_waiting() {
+        let (q, mut events) = queue(4);
+        assert!(events.try_recv().is_none());
+        let first = ev();
+        push(&q, first.clone());
+        assert!(Arc::ptr_eq(&events.try_recv().unwrap(), &first));
+        assert!(events.try_recv().is_none());
+        push(&q, ev());
+        q.close().run();
+        assert!(events.try_recv().is_some(), "an ended subscription still yields what was queued");
+        assert!(events.try_recv().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
