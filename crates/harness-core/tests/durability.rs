@@ -492,7 +492,7 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     assert!(matches!(result, Err(Error::Journal(_))), "got: {:?}", result.err());
 
     let mailbox = harness.mailbox();
-    let result = harness.spawn(waiter()).resume_from(running.id()).inbox(mailbox).execute().await;
+    let result = harness.spawn(waiter()).resume_from(running.id()).inbox(&mailbox).execute().await;
     assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
     harness.shutdown().await;
 
@@ -504,6 +504,40 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     let result = unjournaled.spawn(waiter()).resume_from(id).execute().await;
     assert!(matches!(result, Err(Error::Journal(_))), "without a journal: {:?}", result.err());
     unjournaled.shutdown().await;
+}
+
+/// Rejects every spawn.
+struct Reject;
+
+#[async_trait]
+impl harness_core::Middleware<harness_core::Spawn> for Reject {
+    async fn handle(
+        &self,
+        _req: harness_core::SpawnReq,
+        _next: harness_core::Next<harness_core::Spawn>,
+    ) -> Result<harness_core::AgentHandle> {
+        Err(Error::InvalidSpawn("rejected".into()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_resume_releases_the_id() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let agent = || tool_agent(ScriptedProvider::new(vec![Step::text("x")]));
+    let mut handle = harness.spawn(agent()).prompt("go").execute().await.unwrap();
+    let id = handle.id();
+    handle.join().await.unwrap();
+
+    let rejected = agent().layer_spawn(Arc::new(Reject));
+    let result = harness.spawn(rejected).resume_from(id).execute().await;
+    assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
+    let err = harness.address_of(id).send(harness_core::Signal::Interrupt).await.unwrap_err();
+    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+
+    let mut resumed = harness.spawn(agent()).resume_from(id).execute().await.unwrap();
+    assert_eq!(resumed.join().await.unwrap().text(), "x");
+    harness.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

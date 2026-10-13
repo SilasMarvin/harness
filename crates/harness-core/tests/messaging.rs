@@ -7,16 +7,21 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Agent;
+use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::Middleware;
+use harness_core::Next;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
 use harness_core::Signal;
+use harness_core::Spawn;
+use harness_core::SpawnReq;
 use harness_core::Text;
 use harness_core::render_text;
 use harness_testing::ScriptedProvider;
@@ -86,7 +91,8 @@ async fn handle_id_matches_address_id() {
 
     let mailbox = harness.mailbox();
     let reserved = mailbox.id();
-    let adopted = harness.spawn(agent(Recorder)).prompt("").inbox(mailbox).execute().await.unwrap();
+    let adopted =
+        harness.spawn(agent(Recorder)).prompt("").inbox(&mailbox).execute().await.unwrap();
     assert_eq!(adopted.id(), reserved);
     assert_eq!(adopted.id(), adopted.address().id());
     harness.shutdown().await;
@@ -101,8 +107,74 @@ async fn signals_sent_to_a_reserved_mailbox_before_spawn_reach_the_agent() {
     address.send(Signal::Interrupt).await.unwrap();
 
     let mut handle =
-        harness.spawn(agent(Recorder)).prompt("").inbox(mailbox).execute().await.unwrap();
+        harness.spawn(agent(Recorder)).prompt("").inbox(&mailbox).execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "none");
+    harness.shutdown().await;
+}
+
+/// Rejects every spawn.
+struct Reject;
+
+#[async_trait]
+impl Middleware<Spawn> for Reject {
+    async fn handle(&self, _req: SpawnReq, _next: Next<Spawn>) -> Result<AgentHandle> {
+        Err(Error::InvalidSpawn("rejected".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_spawn_rejected_before_it_takes_the_mailbox_can_be_retried() {
+    let harness = Harness::builder().build();
+    let mailbox = harness.mailbox();
+    let address = mailbox.address();
+    harness.send(&address, text("before")).await.unwrap();
+
+    let rejected = agent(Recorder).layer_spawn(Arc::new(Reject));
+    let result = harness.spawn(rejected).inbox(&mailbox).execute().await;
+    assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
+
+    let echo = Arc::new(harness_testing::EchoTool);
+    let invalid = agent(Recorder).tool(echo.clone()).tool(echo);
+    let result = harness.spawn(invalid).inbox(&mailbox).execute().await;
+    assert!(matches!(result, Err(Error::InvalidTools(_))), "got: {:?}", result.err());
+
+    harness.send(&address, text("between")).await.unwrap();
+    let mut handle = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
+    assert_eq!(handle.id(), mailbox.id());
+    address.send(Signal::Interrupt).await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "none,none", "both queued sends arrive");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_a_taken_mailbox_leaves_its_agent_reachable() {
+    let harness = Harness::builder().build();
+    let mailbox = harness.mailbox();
+    let address = mailbox.address();
+    let mut handle = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
+    drop(mailbox);
+    harness.send(&address, text("after the drop")).await.unwrap();
+    address.send(Signal::Interrupt).await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "none");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mailbox_takes_one_agent() {
+    let harness = Harness::builder().build();
+    let mailbox = harness.mailbox();
+    let mut first = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
+
+    let second = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
+    assert!(matches!(second, Err(Error::InvalidSpawn(_))), "got: {:?}", second.err());
+
+    first.address().send(Signal::Interrupt).await.unwrap();
+    first.join().await.unwrap();
+    let after = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
+    assert!(matches!(after, Err(Error::InvalidSpawn(_))), "got: {:?}", after.err());
+    drop(mailbox);
+    let err = harness.send(&first.address(), text("late")).await.unwrap_err();
+    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     harness.shutdown().await;
 }
 
