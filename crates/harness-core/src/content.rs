@@ -1,5 +1,7 @@
 use std::any::Any;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -7,6 +9,8 @@ use serde::de::Error as _;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::error::Error;
+use crate::error::Result;
 use crate::event::intern;
 
 /// The content of a message or tool result: an ordered list of blocks.
@@ -105,6 +109,31 @@ pub struct Image {
     pub media_type: String,
     /// Base64-encoded image bytes.
     pub data: String,
+}
+
+impl Image {
+    /// An image of `bytes`, base64-encoded, with the media type their signature shows. Fails with
+    /// [`Error::UnsupportedImage`] unless they start like a PNG, JPEG, GIF or WebP image, the
+    /// formats model APIs accept.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Image> {
+        let media_type = media_type(bytes).ok_or(Error::UnsupportedImage)?;
+        Ok(Image { media_type: media_type.into(), data: STANDARD.encode(bytes) })
+    }
+}
+
+/// The media type whose signature `bytes` start with, of those model APIs accept.
+fn media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 #[typetag::serde(name = "image")]
@@ -405,5 +434,25 @@ mod tests {
     fn block_type_is_the_typetag_name_without_serializing() {
         assert_eq!(block_type(&Text { text: "x".into() }), "text");
         assert_eq!(block_type(&Opaque), "opaque_test_block");
+    }
+
+    #[test]
+    fn an_image_from_bytes_has_the_media_type_its_signature_shows() {
+        let webp = b"RIFF\0\0\0\0WEBPrest";
+        let cases: [(&[u8], &str); 5] = [
+            (b"\x89PNG\r\n\x1a\nrest", "image/png"),
+            (b"\xff\xd8\xffrest", "image/jpeg"),
+            (b"GIF87arest", "image/gif"),
+            (b"GIF89arest", "image/gif"),
+            (webp, "image/webp"),
+        ];
+        for (bytes, media_type) in cases {
+            let image = Image::from_bytes(bytes).unwrap();
+            assert_eq!(image.media_type, media_type);
+            assert_eq!(STANDARD.decode(&image.data).unwrap(), bytes);
+        }
+        for bytes in [&b""[..], b"<svg/>", b"RIFF\0\0\0\0WAVE"] {
+            assert!(matches!(Image::from_bytes(bytes), Err(Error::UnsupportedImage)));
+        }
     }
 }

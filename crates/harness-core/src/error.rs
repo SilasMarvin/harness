@@ -64,6 +64,10 @@ pub enum Error {
     #[error("invalid event: {0}")]
     InvalidEvent(String),
 
+    /// Bytes given as an image are not a PNG, JPEG, GIF or WebP image.
+    #[error("not a PNG, JPEG, GIF or WebP image")]
+    UnsupportedImage,
+
     /// A journal read or write failed.
     #[error("journal error: {0}")]
     Journal(String),
