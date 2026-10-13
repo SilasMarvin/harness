@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::INTERRUPTED;
 use common::ToolLoop;
 use futures::stream::BoxStream;
 use harness_core::Agent;
@@ -200,8 +201,8 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
         results(&requests[0].messages),
         [
             ("b".into(), "b survived".into(), false),
-            ("a".into(), "interrupted".into(), true),
-            ("c".into(), "interrupted".into(), true),
+            ("a".into(), INTERRUPTED.into(), true),
+            ("c".into(), INTERRUPTED.into(), true),
         ]
     );
     let history = harness_core::transcript(journal.records());
@@ -517,7 +518,7 @@ async fn held_result_append_survives_stop(shutdown: bool) {
         results(&history),
         [
             ("a".into(), "echoed: a".into(), false),
-            ("b".into(), if shutdown { "interrupted".into() } else { "cancelled".into() }, true)
+            ("b".into(), if shutdown { INTERRUPTED.into() } else { "cancelled".into() }, true)
         ]
     );
     assert_eq!(provider.calls(), 1);
@@ -574,7 +575,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
     assert_eq!(before, [("a".into(), "echoed: a".into(), false)]);
     assert_eq!(
         results(&provider.requests()[0].messages),
-        [("a".into(), "echoed: a".into(), false), ("b".into(), "interrupted".into(), true)]
+        [("a".into(), "echoed: a".into(), false), ("b".into(), INTERRUPTED.into(), true)]
     );
 }
 
@@ -635,7 +636,7 @@ async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first(
     assert!(matches!(handle.join().await, Err(Error::ShutDown)));
     assert_eq!(
         results(&harness_core::transcript(journal.inner.records())),
-        [("a".into(), "echoed: a".into(), false), ("b".into(), "interrupted".into(), true)]
+        [("a".into(), "echoed: a".into(), false), ("b".into(), INTERRUPTED.into(), true)]
     );
 }
 

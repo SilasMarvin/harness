@@ -6,6 +6,8 @@
 //! Each case runs on its own current-thread Tokio runtime with paused time, so tools that sleep
 //! finish instantly and a stop lands at the same place on every replay.
 
+mod common;
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -484,7 +486,7 @@ fn check_results(
                 ("cancelled", true) => {
                     cancelled_batch.as_ref().is_some_and(|range| range.contains(&i))
                 }
-                ("interrupted", true) => true,
+                (t, true) if t == common::INTERRUPTED => true,
                 (t, true) if t.starts_with("journal error") => {
                     journal_failed && ToolKind::named(&tool_use.name) == ToolKind::Record
                 }
@@ -548,7 +550,8 @@ fn repair(history: &[Arc<Message>]) -> Option<Message> {
     let results = pending
         .into_iter()
         .map(|u| {
-            let text: Box<dyn harness_core::Block> = Box::new(Text { text: "interrupted".into() });
+            let text: Box<dyn harness_core::Block> =
+                Box::new(Text { text: common::INTERRUPTED.into() });
             Box::new(ToolResult { id: u.id.clone(), content: vec![text], is_error: true }) as _
         })
         .collect();
@@ -753,7 +756,8 @@ async fn run_case(plan: Plan) {
         .iter()
         .flat_map(|m| results_of(m))
         .filter(|r| {
-            r.is_error && ["cancelled", "interrupted"].contains(&render_text(&r.content).as_str())
+            r.is_error
+                && ["cancelled", common::INTERRUPTED].contains(&render_text(&r.content).as_str())
         })
         .map(|r| r.id.as_str())
         .collect();

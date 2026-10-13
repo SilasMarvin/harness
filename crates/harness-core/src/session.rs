@@ -593,10 +593,10 @@ impl Session {
         if let Some(e) = failure {
             return Err(e);
         }
-        // A shutdown is not a decision about this call; a resumed agent reads `interrupted`, as
+        // A shutdown is not a decision about this call; a resumed agent reads `INTERRUPTED`, as
         // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
-            Some(CancelCause::ShutDown) => "interrupted",
+            Some(CancelCause::ShutDown) => INTERRUPTED,
             _ => "cancelled",
         };
         for (call, answered) in calls.iter().zip(answered) {
@@ -697,6 +697,11 @@ impl Session {
         });
     }
 }
+
+/// The error result of a tool call a shutdown cut short, or one a resumed agent's journal left
+/// unanswered. Either way the call may have run.
+pub(crate) const INTERRUPTED: &str =
+    "interrupted: the process stopped while this call ran; it may or may not have taken effect";
 
 /// The names of the tools `request` lets the model call.
 fn offered(request: &Request) -> Arc<[String]> {
