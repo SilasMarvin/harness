@@ -94,11 +94,6 @@ impl Agent {
         self
     }
 
-    /// The agent's tools.
-    pub fn tools(&self) -> &[Arc<dyn crate::tool::DynTool>] {
-        &self.tools
-    }
-
     /// Wrap this agent's spawn chain in `m`, inside the runtime's layers.
     pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
         self.spawn_mw.push(m);
