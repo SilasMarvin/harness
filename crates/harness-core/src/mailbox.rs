@@ -507,6 +507,10 @@ impl std::fmt::Debug for Mailbox {
 /// with [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent: nothing journals its
 /// messages, and it has no lineage, middleware, or cancellation.
 ///
+/// Inboxes are unbounded, so sending, replying, and interrupting never wait and can be called
+/// from synchronous code, such as a GUI's event handler; only [`recv`](Self::recv) and
+/// [`request`](Self::request) wait.
+///
 /// Dropping it unregisters its id. Requests agents made to it then fail with [`Error::NoReply`],
 /// and replies to its own requests are refused.
 pub struct Endpoint {
@@ -544,7 +548,7 @@ impl Endpoint {
 
     /// Send `content` to agent or endpoint `to`. Fails with [`Error::UnknownAgent`] when nothing
     /// at `to` accepts signals.
-    pub async fn send(&self, to: AgentId, content: Content) -> Result<()> {
+    pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
         let delivery = Delivery::new(self.id(), content, None, None);
         self.mailbox.router().deliver(to, Signal::Deliver(delivery))
     }
@@ -573,13 +577,13 @@ impl Endpoint {
 
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
     /// reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
-    pub async fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
+    pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
         reply(self.mailbox.router(), self.id(), to, content, false)
     }
 
     /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding `message`. Fails as [`reply`](Self::reply) does.
-    pub async fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
+    pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
         let content = crate::content::text_content(message);
         reply(self.mailbox.router(), self.id(), to, content, true)
     }
@@ -612,7 +616,7 @@ mod tests {
         let (router, mailbox) = reserve();
         let sender = Endpoint::new(router);
         let (id, inbox, _) = mailbox.take().unwrap();
-        sender.send(id, text("hi")).await.unwrap();
+        sender.send(id, text("hi")).unwrap();
         match inbox.recv().await.unwrap() {
             Signal::Deliver(d) => assert_eq!(d.content().len(), 1),
             Signal::Interrupt => panic!("expected Deliver"),
@@ -719,7 +723,7 @@ mod tests {
         let result = asker.request(answerer.id(), text("q"), Duration::from_secs(5)).await;
         assert!(matches!(result, Err(Error::TimedOut)), "got: {result:?}");
         let Signal::Deliver(request) = answerer.recv().await else { panic!("expected a request") };
-        let late = answerer.reply(&request, text("a")).await;
+        let late = answerer.reply(&request, text("a"));
         assert!(matches!(late, Err(Error::RequestWithdrawn)), "got: {late:?}");
     }
 
@@ -733,7 +737,7 @@ mod tests {
                 panic!("expected a request")
             };
             assert_eq!(request.from(), asker.id());
-            answerer.reply(&request, text("pong")).await.unwrap();
+            answerer.reply(&request, text("pong")).unwrap();
         };
         let (reply, ()) = tokio::join!(ask, answer);
         assert_eq!(reply.unwrap().text(), "pong");

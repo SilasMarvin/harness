@@ -88,7 +88,7 @@ async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
-    main.send(mailbox.id(), vec![Box::new(Text { text: "from peer".into() })]).await.unwrap();
+    main.send(mailbox.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
 
     let agent =
         Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(InterruptSelf));
@@ -282,7 +282,7 @@ async fn collaborative_with_no_history_waits_for_a_delivery() {
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "nothing to answer yet");
-    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
+    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     harness.shutdown().await;
@@ -298,7 +298,7 @@ async fn collaborative_with_only_instructions_waits_for_a_delivery() {
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
-    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
+    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
