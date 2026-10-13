@@ -64,7 +64,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
             other => other?,
         };
         let message = Arc::new(Message { role: Role::Assistant, content });
-        Ok(Outcome { message, stop, usage })
+        Ok(Outcome::new(message, stop, usage))
     }
 }
 

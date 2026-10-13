@@ -92,6 +92,159 @@ async fn tool_uses_added_by_middleware_are_dispatched() {
     assert_eq!(history.last().unwrap().role, Role::Tool);
 }
 
+/// Shapes its request, steps, and returns the result answering the reply's tool use.
+struct ShapedStep(fn(&mut harness_core::Request));
+
+#[async_trait]
+impl Policy for ShapedStep {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let mut request = session.build_request().await?;
+        (self.0)(&mut request);
+        session.step(request).await?;
+        Ok(session.history().last().unwrap().clone())
+    }
+}
+
+/// Samples with only `noop` offered, commits an edited copy of the reply, and dispatches.
+struct CommitEdited;
+
+#[async_trait]
+impl Policy for CommitEdited {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let mut request = session.build_request().await?;
+        request.tools.retain(|t| t.name == "noop");
+        let mut edited = session.sample(request).await?;
+        edited.message = Arc::new((*edited.message).clone());
+        session.commit(&edited).await?;
+        session.dispatch().await?;
+        Ok(session.history().last().unwrap().clone())
+    }
+}
+
+/// After a step whose request offered only `noop`, pushes its own assistant message using `echo`
+/// and dispatches it.
+struct PushAfterNarrowed;
+
+#[async_trait]
+impl Policy for PushAfterNarrowed {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let mut request = session.build_request().await?;
+        request.tools.retain(|t| t.name == "noop");
+        session.step(request).await?;
+        session.push(echo_use("c2")).await?;
+        session.dispatch().await?;
+        Ok(session.history().last().unwrap().clone())
+    }
+}
+
+/// Commits a reply it built itself, using `echo`, and dispatches it.
+struct CommitBuilt;
+
+#[async_trait]
+impl Policy for CommitBuilt {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let usage = harness_core::Usage::default();
+        session.commit(&Outcome::new(Arc::new(echo_use("c1")), StopReason::ToolUse, usage)).await?;
+        session.dispatch().await?;
+        Ok(session.history().last().unwrap().clone())
+    }
+}
+
+fn echo_use(id: &str) -> Message {
+    let input = json!({"text": "x"});
+    Message::new(
+        Role::Assistant,
+        vec![Box::new(ToolUse { id: id.into(), name: "echo".into(), input })],
+    )
+}
+
+/// Removes every tool from the request it passes on.
+struct DropTools;
+
+#[async_trait]
+impl Middleware<ModelCall> for DropTools {
+    async fn handle(&self, mut req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        req.request.tools.clear();
+        next.run(req).await
+    }
+}
+
+/// The text of the tool result `message` holds, and whether it is an error.
+fn answer(message: &Message) -> (String, bool) {
+    let result = message.content[0].as_any().downcast_ref::<harness_core::ToolResult>().unwrap();
+    (harness_core::render_text(&result.content), result.is_error)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_request_binds_which_tool_uses_run() {
+    use harness_core::ToolChoice;
+    let echo = || Step::tool_call("c1", "echo", json!({"text": "x"}));
+    let tools = |agent: Agent| agent.tool(Arc::new(EchoTool)).tool(Arc::new(Noop));
+    let shaped =
+        |shape| tools(Agent::new(ScriptedProvider::new(vec![echo()]), Arc::new(ShapedStep(shape))));
+    let ran = ("echoed: x".to_string(), false);
+    let refused =
+        |(text, is_error): (String, bool)| is_error && text.starts_with("unknown tool: echo");
+
+    let (result, _) = run(shaped(|_| {})).await;
+    assert_eq!(answer(&result.unwrap()), ran, "every listed tool runs");
+    let (result, _) = run(shaped(|r| r.tools.retain(|t| t.name == "noop"))).await;
+    assert!(refused(answer(&result.unwrap())), "an unlisted tool does not run");
+    let (result, _) = run(shaped(|r| r.params.tool_choice = Some(ToolChoice::None))).await;
+    assert!(refused(answer(&result.unwrap())), "no tool runs under ToolChoice::None");
+    let named = |r: &mut harness_core::Request| {
+        r.params.tool_choice = Some(ToolChoice::Named("noop".into()))
+    };
+    let (result, _) = run(shaped(named)).await;
+    assert!(refused(answer(&result.unwrap())), "only the named tool runs");
+    let named = |r: &mut harness_core::Request| {
+        r.params.tool_choice = Some(ToolChoice::Named("echo".into()))
+    };
+    let (result, _) = run(shaped(named)).await;
+    assert_eq!(answer(&result.unwrap()), ran, "the named tool runs");
+
+    let committed = Agent::new(ScriptedProvider::new(vec![echo()]), Arc::new(CommitEdited));
+    let (result, _) = run(tools(committed)).await;
+    assert!(refused(answer(&result.unwrap())), "an edited sample keeps its request's tools");
+
+    let pushed = Agent::new(ScriptedProvider::new(vec![echo()]), Arc::new(PushAfterNarrowed));
+    let (result, _) = run(tools(pushed)).await;
+    assert_eq!(answer(&result.unwrap()), ran, "a pushed message runs every tool");
+    let built = Agent::new(ScriptedProvider::new(vec![]), Arc::new(CommitBuilt));
+    let (result, _) = run(tools(built)).await;
+    assert_eq!(answer(&result.unwrap()), ran, "an outcome built with Outcome::new runs every tool");
+
+    let advisory = shaped(|_| {}).layer_model(Arc::new(DropTools));
+    let (result, _) = run(advisory).await;
+    assert_eq!(answer(&result.unwrap()), ran, "middleware removing a tool does not bind");
+}
+
+/// A tool named `noop` that does nothing.
+struct Noop;
+
+#[async_trait]
+impl harness_core::DynTool for Noop {
+    fn name(&self) -> &str {
+        "noop"
+    }
+    fn description(&self) -> &str {
+        "Does nothing."
+    }
+    fn schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> serde_json::Value {
+        json!({})
+    }
+    async fn call(
+        &self,
+        _input: serde_json::Value,
+        _cx: Cx,
+    ) -> Result<harness_core::ToolValue, harness_core::ToolError> {
+        Ok(harness_core::ToolValue::text(""))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
     /// Calls the model twice without dispatching in between.

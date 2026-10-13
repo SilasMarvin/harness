@@ -47,11 +47,7 @@ impl Recorder {
 impl Terminal<ModelCall> for Recorder {
     async fn run(&self, req: ModelCallReq) -> harness_core::Result<Outcome> {
         self.requests.lock().unwrap().push(req.request);
-        Ok(Outcome {
-            message: Arc::new(Message::assistant("ok")),
-            stop: StopReason::EndTurn,
-            usage: self.usage,
-        })
+        Ok(Outcome::new(Arc::new(Message::assistant("ok")), StopReason::EndTurn, self.usage))
     }
 }
 
