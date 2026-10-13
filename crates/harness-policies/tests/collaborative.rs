@@ -287,7 +287,7 @@ async fn collaborative_with_no_history_waits_for_a_delivery() {
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "nothing to answer yet");
-    harness.send(&handle.address(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
+    harness.send(handle.address(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     harness.shutdown().await;
@@ -302,7 +302,7 @@ async fn collaborative_with_only_instructions_waits_for_a_delivery() {
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
-    harness.send(&handle.address(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
+    harness.send(handle.address(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();

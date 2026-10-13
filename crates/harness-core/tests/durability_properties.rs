@@ -614,7 +614,7 @@ async fn run_case(plan: Plan) {
     }
     let mut handle = spawned.unwrap();
     let id = handle.id();
-    let address = handle.address();
+    let address = handle.address().clone();
     let join = handle.join();
     tokio::pin!(join);
     let result = loop {

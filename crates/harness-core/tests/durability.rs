@@ -585,7 +585,7 @@ async fn finished_agents_are_unreachable_by_id() {
             .execute()
             .await
             .unwrap();
-        let address = handle.address();
+        let address = handle.address().clone();
         handle.join().await.unwrap();
         let err = address.send(harness_core::Signal::Interrupt).await.unwrap_err();
         assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
