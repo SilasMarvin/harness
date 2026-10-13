@@ -7,26 +7,32 @@
 //! `{"kind":"file_not_found","path":"/tmp/x"}`, so the model can branch on it and read its fields;
 //! any other failure is a message. A cancelled call is reported to the runtime as stopped.
 
-pub mod bash;
-pub mod edit_file;
-pub mod error;
-pub mod read_file;
-pub mod sub_agent;
-pub mod write_file;
+mod bash;
+mod edit_file;
+mod error;
+mod filesystem;
+mod read_file;
+mod sub_agent;
+mod text_edits;
+mod write_file;
 
+pub use bash::BashInput;
 pub use bash::BashOptions;
+pub use bash::BashOutput;
 pub use bash::BashTool;
+pub use edit_file::EditFileInput;
 pub use edit_file::EditFileTool;
 pub use error::BuildError;
 pub use filesystem::FileOptions;
+pub use read_file::ReadFileInput;
 pub use read_file::ReadFileOptions;
 pub use read_file::ReadFileTool;
+pub use sub_agent::TaskInput;
 pub use sub_agent::TaskTool;
 pub use text_edits::Edit;
+pub use write_file::WriteFileInput;
+pub use write_file::WriteFileOutput;
 pub use write_file::WriteFileTool;
-
-mod filesystem;
-mod text_edits;
 
 /// `schema` with the keywords of `refinement` set on its property `name`, for constraints only a
 /// configured tool knows.
