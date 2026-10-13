@@ -11,11 +11,13 @@ let agent = Agent::new(provider, policy).tool(code);
 ```
 
 Only the code tool needs registering; the tools it holds are described to the model in its
-description, one section each, with the tool's description and a TypeScript declaration of its
-input and output schemas. Property descriptions and constraints such as bounds become `//`
-comments above the properties. For a typed tool, those descriptions are the doc comments on its
-input and output types' fields, so write them for the model. Register ordinary tools beside it,
-or several code tools over different tools with `name`.
+description, after the limits of a run, one section each, titled as the program calls the tool
+(`tools.name`), with the tool's description and a TypeScript declaration of its input and output
+schemas. Property descriptions and constraints such as bounds become `//` comments above the
+properties, and the descriptions of a union's members, such as an enum's variants, comments above
+the members. For a typed tool, those descriptions are the doc comments on its input and output
+types' fields and variants, so write them for the model. Register ordinary tools beside it, or
+several code tools over different tools with `name`.
 
 `tool` adds a typed tool and `dyn_tool` one whose schemas are known only at run time. A code tool
 runs only when the model calls it: a program that calls another code tool gets an error. The
@@ -24,36 +26,51 @@ runs only when the model calls it: a program that calls another code tool gets a
 
 ## Running a program
 
-`tools.name(args)` and `callTool(name, args)` return Promises; top-level `await`,
-`Promise.all` and `Promise.allSettled` work. Each call runs through the agent's tool chain with
-`Cx::invoke_tool`, so tool middleware such as `SchemaValidation` or `Approval` applies, and it
-is not added to the history. Each runs as its own task, so it progresses while the program
-computes. A tool's error, including a cancelled sub-agent's, rejects that call's Promise with an
-`Error` whose message says why and whose `value` holds the tool's failure value when there is room
-for it; the program decides what to do with it.
+The program is the body of an async function, so its own declarations, even of `tools` or
+`text`, shadow the globals. `tools.name(args)` and `callTool(name, args)` return Promises;
+top-level `await`, `Promise.all` and `Promise.allSettled` work. A call without arguments passes
+`{}`, and a tool whose input schema takes `{}` declares its arguments optional. Each call runs
+through the agent's tool chain with `Cx::invoke_tool`, so tool middleware such as
+`SchemaValidation` or `Approval` applies, and it is not added to the history. Each runs as its own
+task, so it progresses while the program computes. A tool's error, including a cancelled
+sub-agent's, rejects that call's Promise with an `Error` made where the program made the call, so
+its stack points at the program's line. Its message is `tools.name failed: ` and why, its `tool`
+the tool's name, and its `value` the tool's failure value when there is room for it; the program
+decides what to do with it. A thrown value that is not an `Error` is described as JSON.
 
 A tool's result reaches the program as the value its output schema describes
 (`ToolValue::to_json`): JSON as itself, an image as `{type: "image", media_type, data}`, and a
 list as an array.
 
 The program adds output with `text(value)`, `image(image)`, `console.log(...)` and its return
-value, and can end early with `exit()`. The code tool's result says whether the program completed
-and how long it ran, then shows the items in order, numbered when there are several, and the
-`console` lines in one block after them. A returned object's getters and `toJSON` run once. A
-program that throws or runs out of time keeps its output: the call fails with that output,
-images included, ending with the error's type, message and stack, cut to
-`Limits::diagnostic_bytes`.
+value, and can end early with `exit()`. Strings are added as they are and other values as JSON,
+except that a returned image (`{type: "image", media_type, data}`, as tools return one) is added
+as an image. A return value holding an image anywhere else fails the program, telling it to use
+`image()`, since the image would otherwise reach the model as base64 text. The code tool's result
+says whether the program completed and how long it ran, then shows the items in order, numbered
+when there are several, and the `console` lines in one block after them. A returned object's
+getters and `toJSON` run once. A program that throws or runs out of time keeps its output: the
+call fails with that output, images included, ending with the error's type, message and stack,
+cut to `Limits::diagnostic_bytes`.
 
-When the program returns, calls still running are cancelled and the result says how many, and
-sub-agents those calls spawned are cancelled and waited for before the result is appended. Calls
-that finished keep their effects even if the program then fails.
+When the program returns, calls still running are cancelled and calls still waiting never start,
+and the result says how many of each; sub-agents the cancelled calls spawned are cancelled and
+waited for before the result is appended. Calls that finished keep their effects even if the
+program then fails.
 
 ## Bounds
 
 Each call runs in a fresh WebAssembly instance, so runs share nothing. `Limits` bounds its time,
 memory, fuel, stack, tool calls and output; the model can only ask for a shorter timeout. The
-program has no filesystem, network, timers or process, but the tools it calls act with their own
-authority: this is not an OS sandbox.
+description tells the model the timeout and how many calls a run makes and runs at once, and each
+refusal names the limit it hit. A call beyond `max_pending`, or one whose arguments would take the
+calls in flight past `pending_bytes`, waits and starts, in the order the calls were made, as
+earlier ones finish; a call beyond `max_calls`, or whose arguments alone exceed `pending_bytes`,
+is refused. So `Promise.all` over more calls than `max_pending` runs them all, but over more than
+`max_calls` fails at the first call past it, when the calls before it may already have started.
+Waiting calls keep their arguments in the QuickJS heap, so `pending_bytes` still bounds the
+arguments the host holds. The program has no filesystem, network, timers or process, but the
+tools it calls act with their own authority: this is not an OS sandbox.
 
 ## The guest
 
