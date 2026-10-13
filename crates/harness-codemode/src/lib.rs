@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use declarations::description;
-pub use error::Error;
+pub use error::BuildError;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Image;
@@ -90,21 +90,21 @@ impl CodeToolBuilder {
 
     /// The code tool. Fails if a name is empty or longer than 128 bytes, or the tools do not form
     /// a [`ToolSet`].
-    pub fn build(self) -> Result<CodeTool, Error> {
+    pub fn build(self) -> Result<CodeTool, BuildError> {
         check_name(&self.name)?;
         let names = self.tools.iter().map(|tool| tool.name().to_string()).collect::<Vec<_>>();
         for name in &names {
             check_name(name)?;
         }
         let description = description(&self.tools, self.vm.limits());
-        let tools = ToolSet::new(self.tools).map_err(Error::Tools)?;
+        let tools = ToolSet::new(self.tools).map_err(BuildError::Tools)?;
         Ok(CodeTool { vm: self.vm, name: self.name, tools: Arc::new(tools), description, names })
     }
 }
 
-fn check_name(name: &str) -> Result<(), Error> {
+fn check_name(name: &str) -> Result<(), BuildError> {
     if name.is_empty() || name.len() > MAX_NAME_BYTES {
-        return Err(Error::ToolName(name.into()));
+        return Err(BuildError::ToolName(name.into()));
     }
     Ok(())
 }

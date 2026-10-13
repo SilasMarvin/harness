@@ -32,7 +32,7 @@ use wasmtime::StoreLimits;
 use wasmtime::StoreLimitsBuilder;
 use wasmtime::ValType;
 
-use crate::Error;
+use crate::BuildError;
 use crate::Limits;
 use crate::bounded::truncated;
 use crate::declarations::tool_expression;
@@ -95,20 +95,20 @@ pub struct Vm {
 impl Vm {
     /// Compile the embedded guest with the default [`Limits`]. Compiling takes a moment, so do it
     /// once, during setup, and share the result.
-    pub fn new() -> Result<Self, Error> {
+    pub fn new() -> Result<Self, BuildError> {
         Self::with_limits(Limits::default())
     }
 
     /// Compile the embedded guest with `limits`.
-    pub fn with_limits(limits: Limits) -> Result<Self, Error> {
+    pub fn with_limits(limits: Limits) -> Result<Self, BuildError> {
         Self::from_guest(GUEST, limits)
     }
 
     /// Compile a guest built from `guests/codemode`, checking that it has the imports, exports
     /// and memory the host expects. Runs none of its code.
-    pub fn from_guest(bytes: &[u8], limits: Limits) -> Result<Self, Error> {
+    pub fn from_guest(bytes: &[u8], limits: Limits) -> Result<Self, BuildError> {
         limits.validate()?;
-        let instance = compile(bytes, &limits).map_err(|e| Error::Guest(format!("{e:#}")))?;
+        let instance = compile(bytes, &limits).map_err(|e| BuildError::Guest(format!("{e:#}")))?;
         Ok(Self { instance, limits })
     }
 
