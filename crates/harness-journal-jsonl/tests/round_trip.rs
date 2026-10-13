@@ -14,7 +14,7 @@ use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::Record;
-use harness_core::Unknown;
+use harness_core::UnknownEvent;
 use harness_core::transcript;
 use harness_journal_jsonl::JsonlJournal;
 
@@ -61,7 +61,7 @@ async fn journal_round_trips_known_events_and_falls_back_for_unknown() {
     assert_eq!(loaded.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 1, 2]);
     assert!(loaded[0].event.as_any().downcast_ref::<MessageAppended>().is_some());
     assert!(loaded[1].event.as_any().downcast_ref::<AgentFinished>().is_some());
-    let unknown = loaded[2].event.as_any().downcast_ref::<Unknown>().unwrap();
+    let unknown = loaded[2].event.as_any().downcast_ref::<UnknownEvent>().unwrap();
     assert_eq!(unknown.tag(), "custom_plugin_event");
     assert_eq!(unknown.data()["data"]["x"], 42);
     let original: serde_json::Value =
