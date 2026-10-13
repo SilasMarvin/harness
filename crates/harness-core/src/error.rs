@@ -98,6 +98,11 @@ pub enum Error {
     #[error("the recipient replied with an error: {0}")]
     ErrorReply(String),
 
+    /// [`Cx::request`](crate::Cx::request) was addressed to the requesting agent, which could
+    /// answer only by reading its own inbox while it waits for the reply.
+    #[error("an agent cannot request a reply from itself")]
+    RequestToSelf,
+
     /// A request's timeout expired before its reply arrived.
     #[error("timed out")]
     TimedOut,

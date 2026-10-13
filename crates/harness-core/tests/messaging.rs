@@ -7,11 +7,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Agent;
+use harness_core::AgentFinished;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Content;
 use harness_core::Cx;
+use harness_core::DeliveryDropped;
+use harness_core::DropReason;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Middleware;
@@ -213,35 +217,176 @@ async fn request_is_answered_by_reply_without_entering_the_inbox() {
     harness.shutdown().await;
 }
 
-/// Requests `ping` from itself on another task, answers it from its inbox, and returns the reply.
+/// Requests `ping` from itself, waiting as long as it takes.
 struct SelfRequester;
 
 #[async_trait]
 impl Policy for SelfRequester {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let cx = session.cx().clone();
-        let me = cx.address_of(cx.agent_id());
-        let request =
-            tokio::spawn(async move { cx.request(&me, text("ping"), Duration::MAX).await });
-        let Signal::Deliver(d) = session.next_signal().await? else {
-            return Err(harness_core::Error::Policy("expected the request".into()));
-        };
-        session.cx().reply(&d, text(&format!("re: {}", render_text(d.content())))).await?;
-        let reply = request.await.expect("the request task")?;
-        Ok(Arc::new(Message::assistant(render_text(reply.content()))))
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        let cx = session.cx();
+        cx.request(&cx.address_of(cx.agent_id()), text("ping"), Duration::MAX).await?;
+        Ok(Arc::new(Message::assistant("answered")))
     }
 }
 
 #[tokio::test]
-async fn a_request_an_agent_sends_itself_is_not_taken_for_its_reply() {
+async fn an_agent_cannot_request_a_reply_from_itself() {
     let harness = Harness::builder().build();
-    let mut handle = harness.spawn(agent(SelfRequester)).prompt("").execute().await.unwrap();
+    let mut handle = harness.spawn(agent(SelfRequester)).execute().await.unwrap();
     let out = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
-        .expect("request must complete")
-        .unwrap();
-    assert_eq!(out.text(), "re: ping");
+        .expect("the request fails at once");
+    assert!(matches!(out, Err(Error::RequestToSelf)), "got: {out:?}");
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_request_an_endpoint_sends_itself_is_not_taken_for_its_reply() {
+    let harness = Harness::builder().build();
+    let endpoint = Arc::new(harness.endpoint());
+    let request = tokio::spawn({
+        let endpoint = endpoint.clone();
+        async move { endpoint.request(&endpoint.address(), text("ping"), Duration::MAX).await }
+    });
+    let Signal::Deliver(d) = endpoint.recv().await else { panic!("expected the request") };
+    endpoint.reply(&d, text(&format!("re: {}", d.text()))).await.unwrap();
+    assert_eq!(request.await.unwrap().unwrap().text(), "re: ping");
+    harness.shutdown().await;
+}
+
+/// Finishes once told to, leaving its inbox unread.
+struct FinishWhenTold(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl Policy for FinishWhenTold {
+    async fn run(&self, _session: Session) -> Result<Arc<Message>> {
+        self.0.notified().await;
+        Ok(Arc::new(Message::assistant("")))
+    }
+}
+
+/// Every event the receiver holds, in order.
+fn received(rx: &mut tokio::sync::broadcast::Receiver<Arc<dyn Event>>) -> Vec<Arc<dyn Event>> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+#[tokio::test]
+async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
+    let harness = Harness::builder().build();
+    let mut rx = harness.subscribe();
+    let main = harness.endpoint();
+    let told = Arc::new(tokio::sync::Notify::new());
+    let mut handle = harness.spawn(agent(FinishWhenTold(told.clone()))).execute().await.unwrap();
+    let to = handle.address();
+    main.send(&to, text("unread")).await.unwrap();
+    to.send(Signal::Interrupt).await.unwrap();
+    // The request is queued when first polled, before the agent is told to finish.
+    let request = main.request(&to, text("unanswered"), Duration::MAX);
+    let (asked, joined) = tokio::join!(request, async {
+        told.notify_one();
+        handle.join().await
+    });
+    joined.unwrap();
+    assert!(matches!(asked, Err(Error::NoReply(_))), "got: {asked:?}");
+    harness.shutdown().await;
+
+    let mine: Vec<_> =
+        received(&mut rx).into_iter().filter(|e| e.agent() == Some(handle.id())).collect();
+    let dropped: Vec<_> = mine
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .map(|d| (d.from, d.correlation.is_some(), d.reason))
+        .collect();
+    let main_id = Some(main.id());
+    assert_eq!(
+        dropped,
+        [(main_id, false, DropReason::Finished), (main_id, true, DropReason::Finished)]
+    );
+    assert!(mine.last().unwrap().as_any().is::<AgentFinished>(), "AgentFinished comes last");
+}
+
+#[tokio::test]
+async fn deliveries_left_in_a_dropped_mailbox_are_reported() {
+    let harness = Harness::builder().build();
+    let mut rx = harness.subscribe();
+    let mailbox = harness.mailbox();
+    let id = mailbox.id();
+    harness.send(&mailbox.address(), text("never read")).await.unwrap();
+    drop(mailbox);
+    harness.shutdown().await;
+
+    let dropped: Vec<_> = received(&mut rx)
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .map(|d| (d.agent, d.from, d.reason))
+        .collect();
+    assert_eq!(dropped, [(id, None, DropReason::Finished)]);
+}
+
+/// Discards every delivery until interrupted.
+struct DiscardAll;
+
+#[async_trait]
+impl Policy for DiscardAll {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        while let Ok(Signal::Deliver(d)) = session.next_signal().await {
+            session.discard(d);
+        }
+        Ok(Arc::new(Message::assistant("")))
+    }
+}
+
+#[tokio::test]
+async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
+    let harness = Harness::builder().build();
+    let mut rx = harness.subscribe();
+    let main = harness.endpoint();
+    let mailbox = harness.mailbox();
+    let to = mailbox.address();
+    let gave_up = main.request(&to, text("early"), Duration::from_millis(10)).await;
+    assert!(matches!(gave_up, Err(Error::TimedOut)), "got: {gave_up:?}");
+    main.send(&to, text("note")).await.unwrap();
+
+    let mut handle = harness.spawn(agent(DiscardAll)).inbox(&mailbox).execute().await.unwrap();
+    let asked = main.request(&to, text("question"), Duration::from_secs(30)).await;
+    assert!(matches!(asked, Err(Error::ErrorReply(_))), "answered at once: {asked:?}");
+    to.send(Signal::Interrupt).await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+
+    let dropped: Vec<_> = received(&mut rx)
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .map(|d| (d.correlation.is_some(), d.reason))
+        .collect();
+    assert_eq!(
+        dropped,
+        [
+            (true, DropReason::Withdrawn),
+            (false, DropReason::Discarded),
+            (true, DropReason::Discarded)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
+    let journal = harness_testing::MemoryJournal::new();
+    journal.fail_after(0);
+    let harness = Harness::builder().journal(journal).build();
+    let mut rx = harness.subscribe();
+    let mailbox = harness.mailbox();
+    harness.send(&mailbox.address(), text("never read")).await.unwrap();
+    let spawn = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
+    assert!(matches!(spawn, Err(Error::Journal(_))), "got: {:?}", spawn.err());
+    harness.shutdown().await;
+
+    let dropped: Vec<_> = received(&mut rx)
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .map(|d| (d.agent, d.reason))
+        .collect();
+    assert_eq!(dropped, [(mailbox.id(), DropReason::Finished)]);
 }
 
 #[tokio::test]

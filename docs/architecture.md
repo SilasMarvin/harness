@@ -255,7 +255,7 @@ After a cancel, the history is still valid model input: any tool use that was ru
 
 Agents address each other by id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, and reply.
 
-- **`send`** is fire-and-forget. The message lands in the recipient's inbox.
+- **`send`** is fire-and-forget. The message lands in the recipient's inbox. One still queued there when the recipient finishes is discarded, and observers see a `DeliveryDropped` event for it.
 - **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
 
 What an agent does with inbox messages is its policy's choice. `Service` runs a turn on each one and answers requests with the turn's final message; `Collaborative` folds them into its history as it works.

@@ -67,6 +67,8 @@ pub use event::AgentSpawned;
 pub use event::ContextCheckpoint;
 pub use event::Custom;
 pub use event::CustomEvent;
+pub use event::DeliveryDropped;
+pub use event::DropReason;
 pub use event::Event;
 pub use event::MessageAppended;
 pub use event::ModelAttempt;

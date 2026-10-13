@@ -4,6 +4,8 @@ use std::time::Duration;
 use harness_core::Agent;
 use harness_core::AgentFinished;
 use harness_core::Content;
+use harness_core::DeliveryDropped;
+use harness_core::DropReason;
 use harness_core::Harness;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
@@ -176,6 +178,7 @@ async fn a_service_answers_its_seed_before_any_delivery() {
 async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     let provider = ScriptedProvider::new(vec![Step::text("served")]);
     let harness = Harness::builder().build();
+    let mut events = harness.subscribe();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     let to = mailbox.address();
@@ -189,6 +192,13 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     assert_eq!(provider.calls(), 1, "the withdrawn request was never served");
     assert!(service.snapshot().messages.iter().all(|m| m.text() != "early"));
     harness.shutdown().await;
+    let mut dropped = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Some(d) = event.as_any().downcast_ref::<DeliveryDropped>() {
+            dropped.push((d.agent, d.from, d.correlation.is_some(), d.reason));
+        }
+    }
+    assert_eq!(dropped, [(service.id(), Some(main.id()), true, DropReason::Withdrawn)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

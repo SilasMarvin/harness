@@ -275,13 +275,17 @@ impl Cx {
     /// [`Error::TimedOut`] once `timeout` expires, [`Error::Cancelled`] if this agent is
     /// cancelled, and [`Error::Closed`] if this agent finishes first. A reply that arrives after
     /// the request failed is refused, and its sender's `reply` fails with
-    /// [`Error::RequestWithdrawn`].
+    /// [`Error::RequestWithdrawn`]. Fails at once with [`Error::RequestToSelf`] when `to` is this
+    /// agent.
     pub async fn request(
         &self,
         to: &Address,
         content: Content,
         timeout: Duration,
     ) -> Result<Delivery> {
+        if to.id() == self.agent_id() {
+            return Err(Error::RequestToSelf);
+        }
         let cancel = &self.inner.scope.token;
         crate::mailbox::request(
             self.agent_id(),

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -23,6 +24,9 @@ use crate::content::clone_content;
 use crate::content::render_text;
 use crate::error::Error;
 use crate::error::Result;
+use crate::event::DeliveryDropped;
+use crate::event::DropReason;
+use crate::event::Event;
 use crate::id::AgentId;
 use crate::router::Router;
 
@@ -199,6 +203,24 @@ impl InboxShared {
         drop(state);
         self.stopped.cancel();
         self.notify.notify_waiters();
+    }
+
+    /// Discard the queued signals, returning a [`DeliveryDropped`] for each delivery among them,
+    /// as `agent`'s inbox.
+    pub(crate) fn discard_queued(&self, agent: AgentId) -> Vec<DeliveryDropped> {
+        let queued = std::mem::take(&mut self.state.lock().queue);
+        queued
+            .into_iter()
+            .filter_map(|signal| match signal {
+                Signal::Deliver(d) => Some(DeliveryDropped {
+                    agent,
+                    from: d.from,
+                    correlation: d.correlation,
+                    reason: DropReason::Finished,
+                }),
+                Signal::Interrupt => None,
+            })
+            .collect()
     }
 
     pub(crate) fn stopped(&self) -> CancellationToken {
@@ -428,7 +450,8 @@ impl std::fmt::Debug for Address {
 /// is being validated, leaves it reserved, so the spawn can be retried. Once an agent has taken
 /// it, spawning into it again fails with [`Error::InvalidSpawn`]. Dropping the mailbox before an
 /// agent takes it closes it, unregisters the id, and fails requests sent to it with
-/// [`Error::NoReply`]; after that, dropping it does nothing.
+/// [`Error::NoReply`], and reports each delivery still queued in it as a [`DeliveryDropped`];
+/// after that, dropping it does nothing.
 pub struct Mailbox {
     reservation: Arc<Reservation>,
 }
@@ -440,18 +463,29 @@ struct Reservation {
     inbox: Inbox,
     router: Arc<Router>,
     taken: AtomicBool,
+    /// Where deliveries discarded with an untaken reservation are reported, if anywhere. Weak, so
+    /// a mailbox kept after its runtime is dropped does not keep the event bus running.
+    events: Option<WeakUnboundedSender<Arc<dyn Event>>>,
 }
 
 impl Mailbox {
-    pub(crate) fn reserve(router: Arc<Router>) -> Self {
-        Self::adopt(router, AgentId::new()).expect("a fresh agent id is never registered")
+    pub(crate) fn reserve(
+        router: Arc<Router>,
+        events: Option<WeakUnboundedSender<Arc<dyn Event>>>,
+    ) -> Self {
+        Self::adopt(router, AgentId::new(), events).expect("a fresh agent id is never registered")
     }
 
     /// Reserve an inbox under an existing id. Fails if `id` is already registered.
-    pub(crate) fn adopt(router: Arc<Router>, id: AgentId) -> Result<Self> {
+    pub(crate) fn adopt(
+        router: Arc<Router>,
+        id: AgentId,
+        events: Option<WeakUnboundedSender<Arc<dyn Event>>>,
+    ) -> Result<Self> {
         let inbox = Inbox::new();
         router.register(id, Route { shared: inbox.shared.clone() })?;
-        let reservation = Reservation { id, inbox, router, taken: AtomicBool::new(false) };
+        let taken = AtomicBool::new(false);
+        let reservation = Reservation { id, inbox, router, taken, events };
         Ok(Self { reservation: Arc::new(reservation) })
     }
 
@@ -473,7 +507,7 @@ impl Mailbox {
     /// Take the inbox for an agent, which then owns the registration. Fails with
     /// [`Error::InvalidSpawn`] if an agent already took it.
     pub(crate) fn take(&self) -> Result<(AgentId, Inbox, Arc<Router>)> {
-        let Reservation { id, inbox, router, taken } = &*self.reservation;
+        let Reservation { id, inbox, router, taken, .. } = &*self.reservation;
         if taken.swap(true, Ordering::SeqCst) {
             return Err(Error::InvalidSpawn(format!("mailbox {id} already belongs to an agent")));
         }
@@ -489,7 +523,13 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if !*self.taken.get_mut() {
             self.router.unregister(self.id);
+            let dropped = self.inbox.shared.discard_queued(self.id);
             self.inbox.shared.finish();
+            if let Some(events) = self.events.as_ref().and_then(WeakUnboundedSender::upgrade) {
+                for event in dropped {
+                    let _ = events.send(Arc::new(event));
+                }
+            }
         }
     }
 }
@@ -513,7 +553,7 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub(crate) fn new(router: Arc<Router>) -> Self {
-        Self { mailbox: Mailbox::reserve(router) }
+        Self { mailbox: Mailbox::reserve(router, None) }
     }
 
     fn inbox(&self) -> &Inbox {
@@ -598,7 +638,7 @@ mod tests {
 
     fn reserve() -> (Arc<Router>, Mailbox) {
         let router = Arc::new(Router::default());
-        let mailbox = Mailbox::reserve(router.clone());
+        let mailbox = Mailbox::reserve(router.clone(), None);
         (router, mailbox)
     }
 
@@ -637,11 +677,11 @@ mod tests {
     #[tokio::test]
     async fn adopting_a_registered_id_fails() {
         let (router, mailbox) = reserve();
-        let err = Mailbox::adopt(router.clone(), mailbox.id()).unwrap_err();
+        let err = Mailbox::adopt(router.clone(), mailbox.id(), None).unwrap_err();
         assert!(matches!(err, Error::DuplicateAgent(got) if got == mailbox.id()), "got: {err:?}");
         let id = mailbox.id();
         drop(mailbox);
-        assert_eq!(Mailbox::adopt(router, id).unwrap().id(), id);
+        assert_eq!(Mailbox::adopt(router, id, None).unwrap().id(), id);
     }
 
     #[tokio::test]
@@ -691,7 +731,7 @@ mod tests {
     async fn a_request_to_a_mailbox_dropped_unanswered_fails_with_no_reply() {
         let router = Arc::new(Router::default());
         let me = Endpoint::new(router.clone());
-        let mailbox = Mailbox::reserve(router);
+        let mailbox = Mailbox::reserve(router, None);
         let to = mailbox.address();
         let request = me.request(&to, text("q"), Duration::MAX);
         let drop_mailbox = async move {
