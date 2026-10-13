@@ -77,7 +77,7 @@ struct Catalog {
 
 /// Why a catalog could not be built.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum Error {
+pub enum BuildError {
     /// A lookup name is empty or contains only whitespace.
     #[error("skill name must not be empty")]
     EmptyName,
@@ -95,14 +95,14 @@ struct Description<'a> {
 impl Skills {
     /// Build a catalog, rejecting blank or duplicate names. Descriptions are rendered once in
     /// lexical name order, independent of input order. Prompt bodies are excluded from the index.
-    pub fn new(skills: impl IntoIterator<Item = Skill>) -> Result<Self, Error> {
+    pub fn new(skills: impl IntoIterator<Item = Skill>) -> Result<Self, BuildError> {
         let mut by_name = BTreeMap::new();
         for skill in skills {
             if skill.name.trim().is_empty() {
-                return Err(Error::EmptyName);
+                return Err(BuildError::EmptyName);
             }
             if by_name.contains_key(&skill.name) {
-                return Err(Error::DuplicateName(skill.name));
+                return Err(BuildError::DuplicateName(skill.name));
             }
             by_name.insert(skill.name.clone(), skill);
         }

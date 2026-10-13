@@ -23,7 +23,7 @@ use harness_core::render_text;
 use harness_policies::Action;
 use harness_policies::Chat;
 use harness_policies::next_action;
-use harness_skills::Error;
+use harness_skills::BuildError;
 use harness_skills::Skill;
 use harness_skills::Skills;
 use harness_testing::EchoTool;
@@ -217,10 +217,10 @@ async fn empty_catalog_and_empty_base_instructions_are_handled_without_extra_mes
 
 #[tokio::test]
 async fn blank_and_duplicate_names_and_a_second_reader_are_errors() {
-    assert_eq!(Skills::new([skill("  ", "d", "p")]).unwrap_err(), Error::EmptyName);
+    assert_eq!(Skills::new([skill("  ", "d", "p")]).unwrap_err(), BuildError::EmptyName);
     assert_eq!(
         Skills::new([skill("review", "a", "p"), skill("review", "b", "q")]).unwrap_err(),
-        Error::DuplicateName("review".into())
+        BuildError::DuplicateName("review".into())
     );
     let harness = Harness::builder().build();
     let agent = Agent::new(ScriptedProvider::new([]), Arc::new(Chat))

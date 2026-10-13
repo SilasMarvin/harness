@@ -1,7 +1,7 @@
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::Error;
+use crate::BuildError;
 
 /// The bounds on every run of a [`Vm`](crate::Vm). A run may ask for a shorter timeout; nothing
 /// else changes per run.
@@ -86,8 +86,9 @@ impl Limits {
     /// page, so QuickJS must stop well short of it.
     pub const MAX_QJS_STACK: usize = 768 * 1024;
 
-    pub(crate) fn validate(&self) -> Result<(), Error> {
-        let check = |ok: bool, why: &str| if ok { Ok(()) } else { Err(Error::Limits(why.into())) };
+    pub(crate) fn validate(&self) -> Result<(), BuildError> {
+        let check =
+            |ok: bool, why: &str| if ok { Ok(()) } else { Err(BuildError::Limits(why.into())) };
         for size in [
             self.qjs_memory,
             self.wasm_memory,
@@ -124,10 +125,10 @@ impl Limits {
             "calls in flight are at most calls, and images at most blocks",
         )?;
         let image =
-            self.image_encoded_bytes().ok_or(Error::Limits("image size overflows".into()))?;
+            self.image_encoded_bytes().ok_or(BuildError::Limits("image size overflows".into()))?;
         check(image + 256 <= self.bridge_bytes, "the bridge holds the largest image")?;
         let envelope =
-            self.envelope_bytes().ok_or(Error::Limits("output size overflows".into()))?;
+            self.envelope_bytes().ok_or(BuildError::Limits("output size overflows".into()))?;
         // The guest's linear memory holds the QuickJS heap, its result buffer, the serialized
         // output it hands the host and its envelope, with room for the program's source and the
         // runtime itself.
