@@ -267,6 +267,53 @@ async fn child_process_crashes_holding_an_agent() {
     std::process::exit(0);
 }
 
+/// The owners `harness_running` names, sorted.
+fn owners_running(path: &std::path::Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut query = db.prepare("SELECT owner FROM harness_running ORDER BY owner").unwrap();
+    query.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+#[tokio::test]
+async fn a_dead_owners_rows_are_removed_and_finishing_alone_takes_no_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let dropped = open(&path).await;
+    dropped.append(&[spawned(AgentId::new()), spawned(AgentId::new())]).await.unwrap();
+    assert_eq!(owners_running(&path).len(), 2);
+    drop(dropped);
+
+    let finishing = open(&path).await;
+    finishing.append(&[event(AgentId::new())]).await.unwrap();
+    assert!(!dir.path().join("journal.db-owners").read_dir().unwrap().any(|_| true));
+    assert_eq!(owners_running(&path).len(), 2, "a journal that only finishes changes no claims");
+
+    let spawning = open(&path).await;
+    spawning.append(&[spawned(AgentId::new())]).await.unwrap();
+    assert_eq!(owners_running(&path).len(), 1, "taking an owner id removes dead owners' rows");
+}
+
+#[tokio::test]
+async fn an_owner_that_is_not_an_owner_id_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let agent = AgentId::new();
+    let victim = dir.path().join("victim.lock");
+    std::fs::write(&victim, "").unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harness_running(agent, owner) VALUES (?1, '../victim')",
+            [agent.to_string()],
+        )
+        .unwrap();
+    let err = db.append(&[spawned(agent)]).await.unwrap_err();
+    assert!(matches!(&err, Error::Journal(m) if m.contains("not an owner id")), "got: {err:?}");
+    assert!(victim.exists(), "the value is never used as a path");
+    db.append(&[spawned(AgentId::new())]).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_crashed_process_releases_its_agents() {
     let dir = tempfile::tempdir().unwrap();

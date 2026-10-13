@@ -10,11 +10,12 @@
 //! A journal records the agents it holds in the database, under an owner id, and holds an
 //! exclusive advisory lock on one owner file named after that id, in a directory beside the
 //! database named after it with an `-owners` suffix. An agent is held while its owner's file is
-//! locked, so the operating system releases a crashed process's agents. Each journal that has
-//! spawned an agent keeps one file open, however many agents it runs. On Unix an owner file is
-//! removed when its journal drops, or when a claim finds that its journal crashed; elsewhere it
-//! stays, one empty file per journal that spawned. Where the platform does not support file
-//! locks, appending an `AgentSpawned` fails, so no agent can be spawned.
+//! locked, so the operating system releases a crashed process's agents, and a journal taking an
+//! owner id removes the rows of owners that are gone. Each journal that has spawned an agent keeps
+//! one file open, however many agents it runs. On Unix an owner file is removed when its journal
+//! drops, or when a claim finds that its journal crashed; elsewhere it stays, one empty file per
+//! journal that spawned. Where the platform does not support file locks, appending an
+//! `AgentSpawned` fails, so no agent can be spawned.
 
 use std::fs::File;
 use std::path::Path;
@@ -71,8 +72,15 @@ impl Owners {
         PathBuf::from(dir).join(format!("{id}.lock"))
     }
 
-    /// This journal's owner id, creating and locking its file the first time.
-    fn id(&self) -> Result<String, Error> {
+    /// This journal's owner id, if it has taken one.
+    fn held(&self) -> Option<String> {
+        self.held.lock().as_ref().map(|owner| owner.id.clone())
+    }
+
+    /// This journal's owner id, creating and locking its file the first time. Taking an id
+    /// removes from `tx` the rows of every owner no longer alive, so the table holds little but
+    /// the agents of live journals.
+    fn take(&self, tx: &rusqlite::Transaction<'_>) -> Result<String, Error> {
         let mut held = self.held.lock();
         if let Some(owner) = held.as_ref() {
             return Ok(owner.id.clone());
@@ -84,14 +92,30 @@ impl Owners {
         }
         let file = File::options().create_new(true).write(true).open(&path).map_err(error)?;
         file.try_lock().map_err(error)?;
+        let mut query = tx.prepare("SELECT DISTINCT owner FROM harness_running").map_err(error)?;
+        let owners = query.query_map([], |r| r.get::<_, String>(0)).map_err(error)?;
+        for owner in owners.collect::<Result<Vec<_>, _>>().map_err(error)? {
+            // An owner `alive` cannot read is left for a claim of its agents to report.
+            if let Ok(false) = self.alive(&owner) {
+                tx.execute("DELETE FROM harness_running WHERE owner = ?1", [owner])
+                    .map_err(error)?;
+            }
+        }
         *held = Some(Owner { id: id.clone(), file });
         Ok(id)
     }
 
     /// Whether the journal that took owner id `owner` still holds its agents: its file is still
-    /// locked, and is still the one at its path.
+    /// locked, and is still the one at its path. Fails for a value that is not an owner id, which
+    /// only a corrupted database holds, rather than use it as a file name.
     fn alive(&self, owner: &str) -> Result<bool, Error> {
-        let path = self.file(owner);
+        let id = uuid::Uuid::parse_str(owner).map_err(|_| {
+            error(format!(
+                "{}: harness_running names {owner:?} as an owner, which is not an owner id",
+                self.path.display()
+            ))
+        })?;
+        let path = self.file(&id.to_string());
         let file = match File::options().write(true).open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -121,10 +145,12 @@ impl Owners {
         spawned: &[AgentId],
         finished: &[AgentId],
     ) -> Result<(), Error> {
-        if spawned.is_empty() && finished.is_empty() {
-            return Ok(());
-        }
-        let me = self.id()?;
+        let me = match (spawned.is_empty(), self.held()) {
+            (false, _) => self.take(tx)?,
+            (true, Some(me)) => me,
+            // A journal with no owner id holds no agents to release.
+            (true, None) => return Ok(()),
+        };
         for agent in spawned {
             let owner: Option<String> = tx
                 .query_row(
@@ -134,13 +160,15 @@ impl Owners {
                 )
                 .optional()
                 .map_err(error)?;
-            if let Some(owner) = owner
-                && (owner == me || self.alive(&owner)?)
-            {
-                return Err(error(format!(
-                    "{}: agent {agent} is still running, in this process or another",
-                    self.path.display()
-                )));
+            if let Some(owner) = owner {
+                if owner == me || self.alive(&owner)? {
+                    return Err(error(format!(
+                        "{}: agent {agent} is still running, in this process or another",
+                        self.path.display()
+                    )));
+                }
+                tx.execute("DELETE FROM harness_running WHERE owner = ?1", [owner])
+                    .map_err(error)?;
             }
             tx.execute(
                 "INSERT OR REPLACE INTO harness_running(agent, owner) VALUES (?1, ?2)",
