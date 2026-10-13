@@ -555,11 +555,12 @@ fn tool_schema(rng: &mut Rng) -> Value {
     root
 }
 
-/// A random input schema: [`tool_schema`]'s, made a property of an object when it has a `type`
-/// other than `"object"`, since a tool's input must be an object.
+/// A random input schema: [`tool_schema`]'s, made a property of an object when it is not an
+/// object schema or has a `type` other than `"object"`, since a tool's input must be an object.
 fn input_schema(rng: &mut Rng) -> Value {
     let mut root = tool_schema(rng);
-    if root.get("type").is_none_or(|kind| kind == "object") {
+    if root.as_object().is_some_and(|fields| fields.get("type").is_none_or(|kind| kind == "object"))
+    {
         return root;
     }
     let definitions = root.as_object_mut().and_then(|fields| fields.remove("definitions"));
