@@ -56,11 +56,34 @@ async fn main() -> anyhow::Result<()> {
 ```
 
 A tool is a type implementing `Tool`, whose input and output schemas are derived from its Rust
-types. The program depends on `harness-core`, `harness-policies`, `harness-anthropic`, `tokio`
-(features `macros` and `rt-multi-thread`), `anyhow`, `serde` and `schemars`.
-`AnthropicBuilder::from_env` reads `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and
-`ANTHROPIC_BASE_URL`. The [`typed-tool`](examples/typed-tool) example adds a tool that keeps
-state and one that fails.
+types. `HARNESS_MODEL` names the model, and `AnthropicBuilder::from_env` reads
+`ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and `ANTHROPIC_BASE_URL`. The
+[`typed-tool`](examples/typed-tool) example adds a tool that keeps state and one that fails.
+
+The crates are not on crates.io; depend on them from the repository (or by `path` in a checkout):
+
+```toml
+[dependencies]
+harness-core = { git = "https://github.com/SilasMarvin/harness" }
+harness-policies = { git = "https://github.com/SilasMarvin/harness" }
+harness-anthropic = { git = "https://github.com/SilasMarvin/harness" }
+anyhow = "1"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+## Watching agents
+
+`Harness::subscribe` returns an `Events` that receives every event emitted after it, from every
+agent. `recv` the next one and downcast it, as in `event.as_any().downcast_ref::<TextDelta>()`;
+hold the downcast reference only between `.await`s, since `&dyn Any` is not `Send`. To show one
+agent's reply as it streams, keep the `TextDelta`s whose `agent` is that agent's id. A later
+`ModelAttempt` for the same `call` means the call is being retried, and the deltas streamed before
+it are void. Deltas are the raw stream: a subscriber that falls behind may miss some (it receives
+a `Lagged` saying how many), and middleware may rewrite the reply after it streamed. The reply's
+`MessageAppended` is the final text; replace the streamed text with it.
+[Architecture](docs/architecture.md) has the rest of the event model.
 
 ## Crates
 
@@ -68,7 +91,7 @@ state and one that fails.
 |---|---|
 | [`harness-core`](crates/harness-core) | The runtime, the traits, and the guarantees |
 | [`harness-policies`](crates/harness-policies) | Control loops: `Chat`, `StructuredOutput`, `Service`, `Collaborative` |
-| [`harness-middleware`](crates/harness-middleware) | `Budget`, `TurnLimit`, `Retry`, `Cache`, `Summarize`, `Rag`, `Approval`, schema and output validation |
+| [`harness-middleware`](crates/harness-middleware) | `Budget`, `TurnLimit`, `Retry`, `Cache`, `Summarize`, `Rag`, `LowerBlocks`, `Approval`, `SchemaValidation` |
 | [`harness-tools`](crates/harness-tools) | `read_file`, `write_file`, `edit`, `bash`, and `TaskTool` for sub-agents |
 | [`harness-codemode`](crates/harness-codemode) | `CodeTool`: the model writes JavaScript that calls other tools |
 | [`harness-skills`](crates/harness-skills) | Named skills: descriptions in the system prompt, full instructions loaded on demand |
@@ -81,14 +104,22 @@ state and one that fails.
 Each reads its provider from the environment, as above, except `context-summary`, which runs
 offline.
 
+- [`single-agent`](examples/single-agent): one prompt, one answer, with a token budget and a turn
+  limit.
 - [`typed-tool`](examples/typed-tool): two typed tools, one of them keeping state.
 - [`structured-output`](examples/structured-output): a result that is a validated Rust value.
 - [`service-chat`](examples/service-chat): a terminal chat with a long-lived agent.
-- [`single-agent`](examples/single-agent), [`agent-cli`](examples/agent-cli),
-  [`collaborative-review`](examples/collaborative-review),
-  [`context-summary`](examples/context-summary), [`provider-smoke`](examples/provider-smoke).
+- [`agent-cli`](examples/agent-cli): a coding agent with the file and shell tools and a
+  `TaskTool` sub-agent, printing every event.
+- [`collaborative-review`](examples/collaborative-review): several agents. A parent's `review`
+  tool starts two named peers that discuss the task under `Collaborative`, messaging each other
+  through reserved mailboxes, until each calls `finish_review`.
+- [`context-summary`](examples/context-summary): `Summarize` compacting a history, with scripted
+  providers.
+- [`provider-smoke`](examples/provider-smoke): one streamed request through the Anthropic or
+  OpenAI provider.
 
-Run one with `cargo run -p typed-tool`.
+Run one with `cargo run -p <name>`, as in `cargo run -p typed-tool`.
 
 ## Docs
 

@@ -5,8 +5,9 @@
 //! calls the model, dispatches tool calls, and reads its inbox. [`Middleware`] wraps four
 //! operations: spawning an agent, updating its context before a model call, calling the model, and
 //! calling a tool. The [`Journal`] durably records each agent's spawn, messages, and finish so it
-//! can be resumed; agents exchange [`Signal`]s by id through their inboxes; every subscription
-//! ([`Harness::subscribe`]) receives every [`Event`] without ever blocking an agent. Core holds no
+//! can be resumed; agents exchange [`Signal`]s by id through their inboxes. A subscription
+//! ([`Harness::subscribe`]) receives every [`Event`] emitted after it subscribed, unless it falls
+//! behind, when it misses events and is told how many; it never blocks an agent. Core holds no
 //! opinions: reference implementations live in other crates.
 //!
 //! See `docs/spec.md` in the repository for the layering, extension points, and guarantees, and

@@ -372,8 +372,9 @@ impl<'a> SpawnBuilder<'a, Harness> {
     /// any, follows, so a resumed agent can be given new input. The agent's
     /// [`instructions`](crate::Agent::instructions) are not applied again: it keeps the ones
     /// journaled when it was first spawned. Its lifetime turn counter is restored independently
-    /// of the number of messages retained in checkpoint context. Uses `Journal::load_resume`;
-    /// indexed backends can skip records covered by a checkpoint. Policy state uses full `load`.
+    /// of the number of messages retained in checkpoint context. It reads the journal with
+    /// `Journal::load_resume`, which an indexed backend answers without reading records a
+    /// checkpoint covers.
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered (the agent is still running
     /// or its mailbox is reserved) and with [`Error::Journal`] when the journal holds nothing for

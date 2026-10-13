@@ -96,7 +96,8 @@ pub trait Journal: Send + Sync {
     /// Core context replay: the newest context checkpoint and every later record, or the full
     /// agent stream when no checkpoint exists. Select the newest regardless of version; core
     /// rejects unsupported or malformed checkpoints rather than silently using older context.
-    /// Selection and replay must share a committed upper bound. Policy state must use `load`.
+    /// Selection and replay must share a committed upper bound. A reader that needs records
+    /// before the checkpoint, such as a policy's own custom events, uses [`load`](Self::load).
     /// The default reads the full stream; indexed backends may override it.
     fn load_resume(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
         let mut records = self.load(agent);
@@ -118,8 +119,8 @@ pub trait Journal: Send + Sync {
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>>;
 }
 
-/// Optional ordered reads across every agent. Existing [`Journal`] implementations need not
-/// implement this extension. Records are append-only; removal requires a separate contract.
+/// Ordered reads across every agent, for a consumer that follows the journal. A journal
+/// implements it only if it can. Nothing in it removes records.
 pub trait JournalRead: Journal {
     /// A finite, ascending scan including records with `seq >= from_seq`, bounded by a committed
     /// high-water mark captured when the stream starts. No uncommitted record may be returned.

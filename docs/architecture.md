@@ -17,7 +17,7 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 | Middleware | A layer around one of four operations: spawning an agent, updating its context before a model call, calling the model, or calling a tool. |
 | `Journal` | Durable storage of each agent's durable events: its spawn, every message in its history, custom events, and its finish. Agents are resumed from it. `harness-journal-jsonl` keeps one file, which one runtime holds at a time. `harness-journal-sqlite` keeps one database that several runtimes can append to, each agent in one runtime at a time, and that [consumers](./journal-consumers.md) can follow. |
 | `Endpoint`, `Mailbox` | An `Endpoint` is an inbox with an id but no agent, for code such as `main` to message agents. A `Mailbox` reserves an inbox and its id for an agent not yet spawned. |
-| `Events` | A subscription to every event (for logging, UIs, metrics), from `Harness::subscribe`. Can never slow an agent down. |
+| `Events` | A subscription to the events emitted after it was made (for logging, UIs, metrics), from `Harness::subscribe`. Can never slow an agent down; one that falls behind misses events and is told how many. |
 
 ## The big picture
 
@@ -72,10 +72,10 @@ flowchart LR
         direction TB
         providers["harness-anthropic, harness-openai<br/>Providers"]
         policies["harness-policies<br/>Chat, StructuredOutput,<br/>Service, Collaborative"]
-        tools["harness-tools<br/>read_file, write_file, edit, bash, task"]
+        tools["harness-tools<br/>read_file, write_file, edit, bash, TaskTool"]
         codemode["harness-codemode<br/>CodeTool: model-written JavaScript over tools"]
         skills["harness-skills<br/>skill descriptions and read_skill"]
-        mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation"]
+        mw["harness-middleware<br/>Budget, TurnLimit, Retry, Summarize, Cache, Rag,<br/>LowerBlocks, Approval, SchemaValidation"]
         journals["harness-journal-jsonl, harness-journal-sqlite<br/>Journals"]
     end
 
@@ -296,5 +296,5 @@ Resuming is explicit and per agent: the program spawns each agent it wants back 
 - **`interrupted` means unknown.** The call may have finished, failed, or not started its effect. Shutdown writes the same result for calls it stops.
 - **Messages in flight are lost.** Inboxes are not journaled, so queued deliveries are gone, and so are pending requests: their requesters were in the same process. A resumed `Service` serves a restored delivery it had not answered, but its reply reaches nobody.
 - **Sub-agents are not resumed with their parent.** `resume_from` resumes one agent. The parent's tool calls that were waiting on sub-agents read `interrupted`, and the model may start the work again. To keep a sub-agent's work, resume it first and pass its answer to the parent, for example with `resume_from(parent).prompt(..)`. Each sub-agent's `AgentSpawned` records its lineage and the tool use that spawned it.
-- **Orphans stay open.** An agent the process stopped has an `AgentSpawned` and no `AgentFinished`, and nothing closes it but a resume. Sub-agents nobody resumes, and helpers such as `Summarize`'s summarizer, stay open in the journal. `Journal::agents` lists every agent; one whose records hold no `AgentFinished` is open.
+- **Orphans stay open.** An agent the process stopped has an `AgentSpawned` and no `AgentFinished`, and nothing closes it but a resume. Sub-agents nobody resumes, and helpers such as `Summarize`'s summarizer, stay open in the journal. `Journal::agents` lists every agent; one whose last `AgentSpawned` has no `AgentFinished` after it is open.
 - **Policy state outside the history is lost** unless the policy recorded it as a custom event with `Cx::record`; the program reads such records back with `Journal::load` and `Record::custom`.

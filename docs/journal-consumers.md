@@ -1,6 +1,6 @@
 # Journal consumers
 
-`Harness::subscribe` is live telemetry: lossy, and gone once the process exits. A consumer that must see every durable record, such as a search index, a memory store or an audit export, reads the journal instead. Two optional traits in harness-core support that. A journal implements them only if it can; `Journal` itself is unchanged.
+`Harness::subscribe` is live telemetry: lossy, and gone once the process exits. A consumer that must see every durable record, such as a search index, a memory store or an audit export, reads the journal instead. Two optional traits in harness-core support that. A journal implements them only if it can.
 
 ## Reading: `JournalRead`
 
