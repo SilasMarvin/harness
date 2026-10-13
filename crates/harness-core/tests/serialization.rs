@@ -10,8 +10,10 @@ use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::ModelCallCompleted;
 use harness_core::ModelCallStarted;
+use harness_core::Record;
 use harness_core::RedactedThinking;
 use harness_core::Role;
+use harness_core::Stop;
 use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::TextDelta;
@@ -278,11 +280,24 @@ fn agent_finished_requires_its_message_and_cancel_cause() {
         agent,
         message: None,
         error: Some("the harness is shut down".into()),
-        cancel_cause: Some(harness_core::CancelCause::ShutDown),
+        cancel_cause: Some(Stop::ShutDown),
     });
     let json = serde_json::to_value(&*finished).unwrap();
     assert_eq!(json["cancel_cause"], "shut_down");
     let back: Box<dyn harness_core::Event> = serde_json::from_value(json).unwrap();
     let back = back.as_any().downcast_ref::<AgentFinished>().unwrap();
-    assert_eq!(back.cancel_cause, Some(harness_core::CancelCause::ShutDown));
+    assert_eq!(back.cancel_cause, Some(Stop::ShutDown));
+}
+
+#[test]
+fn a_journaled_agent_finished_with_a_cancel_cause_loads_and_saves_unchanged() {
+    for (name, cause) in [("cancelled", Stop::Cancelled), ("shut_down", Stop::ShutDown)] {
+        let line = format!(
+            r#"{{"seq":3,"ts_millis":1700000000000,"event":{{"event":"agent_finished","agent":"0191e4f2-7c1a-7d3e-8a55-2b6f0c9d1e47","message":null,"error":"cancelled","cancel_cause":"{name}"}}}}"#
+        );
+        let record: Record = serde_json::from_str(&line).unwrap();
+        let finished = record.event.as_any().downcast_ref::<AgentFinished>().unwrap();
+        assert_eq!(finished.cancel_cause, Some(cause));
+        assert_eq!(serde_json::to_string(&record).unwrap(), line);
+    }
 }

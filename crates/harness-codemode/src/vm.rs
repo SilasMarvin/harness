@@ -10,7 +10,6 @@ use std::time::SystemTime;
 use anyhow::anyhow;
 use anyhow::bail;
 use anyhow::ensure;
-use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Part;
 use harness_core::Stop;
@@ -136,10 +135,9 @@ impl Vm {
         let execute = self.execute(source, names, tools, cx.clone(), calls.clone(), output.clone());
         let failure = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(ToolError::Stopped(match cx.cancel_cause() {
-                Some(CancelCause::ShutDown) => Stop::ShutDown,
-                _ => Stop::Cancelled,
-            })),
+            _ = cancel.cancelled() => {
+                Err(ToolError::Stopped(cx.cancel_cause().unwrap_or(Stop::Cancelled)))
+            }
             result = tokio::time::timeout(timeout, execute) => Ok(match result {
                 Err(_) => Some(format!("the program ran past its {} ms timeout", timeout.as_millis())),
                 Ok(Err(error)) => Some(format!("{error:#}")),

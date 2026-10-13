@@ -5,10 +5,10 @@ use futures::FutureExt;
 
 use super::RuntimeShared;
 use super::panic_message;
-use crate::cancel::CancelCause;
 use crate::content::Message;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::Stop;
 use crate::event::AgentFinished;
 use crate::event::Event;
 use crate::id::AgentId;
@@ -58,7 +58,7 @@ impl Writer {
         &self,
         rt: &RuntimeShared,
         agent: AgentId,
-        cancel_cause: Option<CancelCause>,
+        cancel_cause: Option<Stop>,
         result: Result<Arc<Message>>,
     ) -> Result<Arc<Message>> {
         let mut state = self.state.clone().lock_owned().await;

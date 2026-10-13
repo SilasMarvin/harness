@@ -6,7 +6,6 @@ use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
 
-use crate::cancel::CancelCause;
 use crate::config::RuntimeConfig;
 use crate::content::Content;
 use crate::content::Message;
@@ -19,6 +18,7 @@ use crate::content::text_content;
 use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::Stop;
 use crate::error::ToolError;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
@@ -599,7 +599,7 @@ impl Session {
         // A shutdown is not a decision about this call; a resumed agent reads `INTERRUPTED`, as
         // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
-            Some(CancelCause::ShutDown) => INTERRUPTED,
+            Some(Stop::ShutDown) => INTERRUPTED,
             _ => "cancelled",
         };
         for (call, answered) in calls.iter().zip(answered) {

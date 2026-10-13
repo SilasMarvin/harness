@@ -121,7 +121,7 @@ async fn a_calls_sub_agents_are_cancelled_and_waited_for_before_its_result_is_ap
     let child_finished = finished_at(&records, child).expect("the child finished");
     assert!(child_finished < appended_at(&records, handle.id(), Role::Tool));
     let finish = records.iter().find_map(|r| r.event.as_any().downcast_ref::<AgentFinished>());
-    assert_eq!(finish.unwrap().cancel_cause, Some(CancelCause::Cancelled));
+    assert_eq!(finish.unwrap().cancel_cause, Some(Stop::Cancelled));
 }
 
 #[tokio::test]
@@ -480,7 +480,7 @@ async fn shutdown_during_a_call_stops_its_sub_agents_as_shut_down() {
         let finished = r.event.as_any().downcast_ref::<AgentFinished>()?;
         (finished.agent == child).then_some(finished.cancel_cause)
     });
-    assert_eq!(cause, Some(Some(CancelCause::ShutDown)));
+    assert_eq!(cause, Some(Some(Stop::ShutDown)));
 }
 
 #[tokio::test]

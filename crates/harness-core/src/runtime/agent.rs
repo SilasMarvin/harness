@@ -8,13 +8,13 @@ use tokio::task::JoinHandle;
 
 use super::call::ContextUpdateTerminal;
 use super::panic_message;
-use crate::cancel::CancelCause;
 use crate::cancel::CancelScope;
 use crate::content::Message;
 use crate::content::Role;
 use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::Stop;
 use crate::event::AgentSpawned;
 use crate::event::Event;
 use crate::event::MessageAppended;
@@ -341,9 +341,7 @@ impl Terminal<Spawn> for SpawnTerminal {
                 // Sub-agents never outlive their parent.
                 agent_cx.inner.children.close().await;
                 let result = match result {
-                    Err(Error::Cancelled) if cause == Some(CancelCause::ShutDown) => {
-                        Err(Error::ShutDown)
-                    }
+                    Err(Error::Cancelled) if cause == Some(Stop::ShutDown) => Err(Error::ShutDown),
                     other => other,
                 };
                 let result = writer.finish(&shared, child_id, cause, result).await;
