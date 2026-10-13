@@ -112,7 +112,9 @@ impl Operation for Spawn {
 /// A spawn. Middleware may rewrite `agent` and `seed`; the other facts are read-only, because the
 /// runtime relies on them matching the journal and the agent tree.
 pub struct SpawnReq {
-    /// The agent to spawn.
+    /// The agent to spawn. Layers a spawn middleware adds to it, as with
+    /// [`Agent::layer_model`], run inside the runtime's layers and the agent's own, in the order
+    /// they are added.
     pub agent: Agent,
     /// Messages that start the agent's history after its
     /// [`instructions`](crate::Agent::instructions), journaled with its `AgentSpawned`. For a

@@ -27,6 +27,16 @@ use serde_json::json;
 /// provider is not part of the key; share one `Cache` only among agents whose providers answer
 /// the same request the same way. Entries are never evicted.
 ///
+/// The key is the request as it reaches the cache, so the cache must sit inside every layer that
+/// rewrites the request, such as [`Rag`](crate::Rag), [`LowerBlocks`](crate::LowerBlocks),
+/// [`TurnLimit::warn_within`](crate::TurnLimit::warn_within) or one that adds instructions. A
+/// rewriting layer inside the cache changes what is sent but not the key, so two agents that
+/// share the cache but rewrite differently would get each other's replies. Runtime layers run
+/// outside agent layers, so a `Cache` installed with
+/// [`HarnessBuilder::layer_model`](harness_core::HarnessBuilder::layer_model) sits outside every
+/// agent's layers. Add it to each agent after its rewriting layers instead, or from a spawn
+/// middleware, which places it innermost.
+///
 /// A hit replays the earlier outcome's message, stop reason, and tool-use ids, with zero usage,
 /// since no tokens were spent: middleware outside the cache, such as a budget, counts only what
 /// the provider billed. A request that fails to serialize fails with

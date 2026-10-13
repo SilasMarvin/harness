@@ -361,6 +361,36 @@ async fn middleware_order_is_runtime_then_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_layer_spawn_middleware_adds_runs_innermost() {
+    struct Record(&'static str, Arc<Mutex<Vec<&'static str>>>);
+    #[async_trait]
+    impl Middleware<ModelCall> for Record {
+        async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+            self.1.lock().unwrap().push(self.0);
+            next.run(req).await
+        }
+    }
+    struct AddLayer(Arc<Mutex<Vec<&'static str>>>);
+    #[async_trait]
+    impl Middleware<Spawn> for AddLayer {
+        async fn handle(&self, mut req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+            req.agent = req.agent.layer_model(Arc::new(Record("from-spawn", self.0.clone())));
+            next.run(req).await
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let harness = Harness::builder()
+        .layer_spawn(Arc::new(AddLayer(log.clone())))
+        .layer_model(Arc::new(Record("runtime", log.clone())))
+        .build();
+    let agent = Agent::new(ScriptedProvider::builder().text("ok").build(), Arc::new(ToolLoop))
+        .layer_model(Arc::new(Record("agent", log.clone())));
+    harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
+    assert_eq!(*log.lock().unwrap(), vec!["runtime", "agent", "from-spawn"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn model_middleware_can_fall_back_to_another_provider() {
     struct Fallback(Arc<dyn Provider>);
     #[async_trait]

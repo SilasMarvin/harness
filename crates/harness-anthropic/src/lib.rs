@@ -1,5 +1,8 @@
 //! Anthropic Messages API provider, and any Anthropic-compatible API (e.g. MiniMax).
 //!
+//! The provider sends each request once and never retries: a failure, retryable or not, is
+//! returned as is. Layer `harness_middleware::Retry` to retry.
+//!
 //! ```no_run
 //! # fn main() -> Result<(), harness_anthropic::BuildError> {
 //! use std::sync::Arc;
