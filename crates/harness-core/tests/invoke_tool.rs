@@ -379,7 +379,7 @@ impl DynTool for Background {
             (self.tools.clone(), self.journal.clone(), self.ended.clone());
         tokio::spawn(async move {
             let result = cx.invoke_tool(tools, "slow_drop", json!({})).await;
-            let appended = project(journal.records()).iter().any(|m| m.role == Role::Tool);
+            let appended = transcript(journal.records()).iter().any(|m| m.role == Role::Tool);
             let cancelled = matches!(result, Err(ToolError::Stopped(Stop::Cancelled)));
             *ended.lock().unwrap() = Some((appended, cancelled));
         });

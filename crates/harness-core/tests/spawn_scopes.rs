@@ -161,7 +161,7 @@ async fn a_stopped_calls_sub_agents_finish_before_its_cancelled_result() {
     let child = tool.spawned.lock().unwrap().unwrap();
     let child_finished = finished_at(&records, child).unwrap();
     assert!(child_finished < appended_at(&records, handle.id(), Role::Tool));
-    let history = project(records);
+    let history = transcript(records);
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
     assert_eq!(render_text(&result.unwrap().content), "cancelled");
 }
@@ -217,7 +217,7 @@ async fn a_call_that_returned_keeps_its_result_when_cancelled_while_its_sub_agen
     assert!(matches!(handle.join().await, Err(Error::Cancelled)));
     harness.shutdown().await;
 
-    let history = project(journal.records());
+    let history = transcript(journal.records());
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
     assert_eq!(render_text(&result.unwrap().content), "committed");
 }

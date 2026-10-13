@@ -15,7 +15,7 @@ use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::Record;
 use harness_core::Unknown;
-use harness_core::project;
+use harness_core::transcript;
 use harness_journal_jsonl::JsonlJournal;
 
 fn message(agent: AgentId, text: &str) -> Arc<dyn Event> {
@@ -78,7 +78,7 @@ async fn journal_round_trips_known_events_and_falls_back_for_unknown() {
         serde_json::from_str(std::fs::read_to_string(&copy_path).unwrap().trim_end()).unwrap();
     assert_eq!(copied["event"], original["event"]);
 
-    let history = project(loaded);
+    let history = transcript(loaded);
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].role, harness_core::Role::User);
 }
@@ -118,7 +118,7 @@ async fn a_torn_final_line_is_truncated_on_open() {
 
     let loaded = load(&journal, agent).await.unwrap();
     assert_eq!(loaded.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 1]);
-    assert_eq!(project(loaded)[0].text(), "kept");
+    assert_eq!(transcript(loaded)[0].text(), "kept");
 }
 
 #[tokio::test]
@@ -174,11 +174,11 @@ async fn load_returns_only_that_agents_records_in_order() {
     let records = load(&journal, a).await.unwrap();
     assert!(records.iter().all(|r| r.event.agent() == Some(a)));
     assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 2, 4, 5]);
-    let texts: Vec<String> = project(records).iter().map(|m| m.text()).collect();
+    let texts: Vec<String> = transcript(records).iter().map(|m| m.text()).collect();
     assert_eq!(texts, vec!["a1", "a2"]);
 
     let texts: Vec<String> =
-        project(load(&journal, b).await.unwrap()).iter().map(|m| m.text()).collect();
+        transcript(load(&journal, b).await.unwrap()).iter().map(|m| m.text()).collect();
     assert_eq!(texts, vec!["b1", "b2"]);
     assert!(load(&journal, AgentId::new()).await.unwrap().is_empty());
 }

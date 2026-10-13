@@ -24,7 +24,7 @@ use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::TextDelta;
 use harness_core::ToolUse;
-use harness_core::project;
+use harness_core::transcript;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -51,7 +51,7 @@ async fn run(agent: Agent) -> (Result<Arc<Message>>, Vec<Arc<Message>>) {
     let id = handle.id();
     let result = handle.join().await;
     harness.shutdown().await;
-    let history = project(journal.records().into_iter().filter(|r| r.event.agent() == Some(id)));
+    let history = transcript(journal.records().into_iter().filter(|r| r.event.agent() == Some(id)));
     (result, history)
 }
 

@@ -187,7 +187,7 @@ async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     harness.shutdown().await;
 
-    let history = harness_core::project(
+    let history = harness_core::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>().cloned();
@@ -340,7 +340,7 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
         harness.shutdown().await;
 
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
-        let history = harness_core::project(records);
+        let history = harness_core::transcript(records);
         let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
         assert_eq!(render_text(&result.unwrap().content), "interrupted");
     }
