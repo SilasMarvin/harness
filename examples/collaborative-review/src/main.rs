@@ -1,7 +1,6 @@
-//! Multi-agent example: a parent agent delegates a task to a
-//! two-agent review conversation via the `review` tool. The
-//! parent sees only the synthesis — author/reviewer message routing
-//! and the sub-agent lifecycles are private to the orchestrator.
+//! Multi-agent example: a parent agent delegates a task to a conversation between two symmetric
+//! reviewers, `reviewer-1` and `reviewer-2`, via the `review` tool. The parent sees only the
+//! synthesis; the reviewers' messages to each other and their lifecycles stay inside the tool.
 //!
 //! Environment:
 //! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required): sent as `x-api-key` or as a

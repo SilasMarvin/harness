@@ -20,8 +20,7 @@ let main = main.tool(Arc::new(TaskTool::new("review", "Review a change; pass the
 `Skills` is cheap to clone, and the tool reads the catalog it was cloned from. Main agents and
 sub-agents can have different catalogs, including different prompts under the same name. The main
 agent does not see the worker's catalog: what it knows of the worker is the `TaskTool`'s name and
-description. See the
-[crate example](../crates/harness-skills/src/lib.rs).
+description. See the [crate example](../crates/harness-skills/src/lib.rs).
 
 For a policy that rebuilds its role prompt on each request, add only the tool and compose the
 prompt inside the existing request builder:

@@ -66,8 +66,9 @@ impl Tool for ReviewTool {
         // Each agent needs the other's id as a peer before either is spawned.
         let m1 = cx.mailbox();
         let m2 = cx.mailbox();
-        let a1 = build_agent("reviewer-1", self.provider.clone(), policy.clone(), m2.id())?;
-        let a2 = build_agent("reviewer-2", self.provider.clone(), policy.clone(), m1.id())?;
+        let (name1, name2) = ("reviewer-1", "reviewer-2");
+        let a1 = build_agent(name1, self.provider.clone(), policy.clone(), m2.id())?;
+        let a2 = build_agent(name2, self.provider.clone(), policy.clone(), m1.id())?;
 
         // The kickoff is each agent's prompt, so it is the first message its model sees, whatever
         // the other agent has already sent.
@@ -81,9 +82,9 @@ impl Tool for ReviewTool {
         // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.
         let (m1_msg, m2_msg) =
-            tokio::try_join!(async { h1.join().await.map_err(|e| join_error("m1", e)) }, async {
-                h2.join().await.map_err(|e| join_error("m2", e))
-            },)?;
+            tokio::try_join!(async { h1.join().await.map_err(|e| join_error(name1, e)) }, async {
+                h2.join().await.map_err(|e| join_error(name2, e))
+            })?;
 
         let s1 = extract_summary(&m1_msg);
         let s2 = extract_summary(&m2_msg);

@@ -223,7 +223,7 @@ ergonomics before doing any work, and recovery after a crash, which the docs did
 | A tool's rejection had no program stack | Built in `callTool`: `tools.<name> failed: …`, `error.tool` | #14 |
 | A returned `NativeImage` reached the model as base64 text | A top-level one is an image; one nested in the value fails with "use image()" | #14 |
 | `const tools = …` clashed with the global; first-line columns were off | Body wrapped in a block; columns corrected | #14 |
-| A thrown non-`Error` was described with `String()` | Described as JSON | #14 |
+| A thrown non-`Error` was described with `String()` | Described as `text()` adds a value: a string as itself, anything else as JSON | #14 |
 | Nested tools called as top-level tools (6 of 7 logs); enum variant docs dropped | Sections titled `tools.<name>`; union member descriptions rendered, tag first | #14 |
 | Duplicate tool names and non-object inputs were accepted | `ToolSet::new` returns a `Result` (`Error::InvalidTools`); `harness_core::Empty` | #14 |
 | `impl Tool` without `#[async_trait]` failed with an opaque E0195 | `Tool::call` is a plain `async fn`; no attribute | #14 |
