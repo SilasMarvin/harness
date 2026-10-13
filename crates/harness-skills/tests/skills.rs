@@ -281,7 +281,7 @@ async fn main_and_sub_agent_catalogs_are_isolated_even_for_the_same_skill_name()
     let main = main_skills
         .attach(Agent::new(main_provider.clone(), Arc::new(Chat)), "main")
         .unwrap()
-        .tool(Arc::new(TaskTool::new(worker)));
+        .tool(Arc::new(TaskTool::new("task", "Hand a task to the worker.", worker)));
     let mut handle = harness.spawn(main).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "main done");
     let main_requests = main_provider.requests();

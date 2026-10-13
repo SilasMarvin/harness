@@ -7,14 +7,16 @@ full prompts are loaded on demand through `read_skill({"name":"review"})`.
 ```rust,ignore
 let main = main_skills.attach(main_agent, main_instructions)?;
 let worker = worker_skills.attach(worker_agent, worker_instructions)?;
-let main = main.tool(Arc::new(TaskTool::new(worker)));
+let main = main.tool(Arc::new(TaskTool::new("review", "Review a change; pass the full diff.", worker)));
 ```
 
 `Skills::attach` takes the base instructions explicitly and replaces the agent's configured
 instructions with that text followed by the description index. It registers a reader bound to
 that catalog, preserving existing tools and middleware. Main agents and sub-agents can have
-different catalogs, including different prompts under the same name. Runtime extensions and
-model middleware are unnecessary. See the [crate example](../crates/harness-skills/src/lib.rs).
+different catalogs, including different prompts under the same name. The main agent does not see
+the worker's catalog: what it knows of the worker is the `TaskTool`'s name and description.
+Runtime extensions and model middleware are unnecessary. See the
+[crate example](../crates/harness-skills/src/lib.rs).
 
 For a policy that rebuilds its role prompt on each request, register only the reader and compose
 the prompt inside the existing request builder:

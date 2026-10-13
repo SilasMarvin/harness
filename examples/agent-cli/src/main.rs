@@ -47,7 +47,12 @@ async fn main() -> Result<()> {
         .tool(Arc::new(EditFileTool::new(&cwd)?))
         .tool(Arc::new(WriteFileTool::new(&cwd)?))
         .tool(Arc::new(BashTool::new(&cwd)?));
-    let task = Arc::new(TaskTool::new(sub));
+    let task = Arc::new(TaskTool::new(
+        "task",
+        "Hand a self-contained task to a sub-agent that can read, edit and write files and run \
+         shell commands in the working directory, and get its final reply.",
+        sub,
+    ));
 
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
         .params(params)
