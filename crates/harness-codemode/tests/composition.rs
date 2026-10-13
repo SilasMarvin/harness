@@ -93,8 +93,8 @@ impl Policy for Batch {
             .history()
             .iter()
             .flat_map(|m| &m.content)
-            .filter(|block| block.as_any().is::<ToolResult>())
-            .map(|block| block.clone_box())
+            .filter_map(|block| block.as_any().downcast_ref::<ToolResult>())
+            .cloned()
             .collect();
         Ok(Arc::new(Message::tool_results(results)))
     }

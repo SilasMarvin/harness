@@ -317,16 +317,16 @@ async fn recent_suffix_extends_over_parallel_tool_results_and_preserves_all_syst
                 }),
             ],
         )),
-        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+        Arc::new(Message::tool_results(vec![ToolResult {
             id: "a".into(),
             content: text_content("one"),
             is_error: false,
-        })])),
-        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+        }])),
+        Arc::new(Message::tool_results(vec![ToolResult {
             id: "b".into(),
             content: text_content("two"),
             is_error: false,
-        })])),
+        }])),
     ]);
     let mut handle = h
         .spawn(
@@ -535,7 +535,7 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
                 input: serde_json::json!({}),
             })],
         )),
-        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+        Arc::new(Message::tool_results(vec![ToolResult {
             id: "a".into(),
             is_error: false,
             content: vec![
@@ -546,7 +546,7 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
                     content: vec![image()],
                 }),
             ],
-        })])),
+        }])),
         Arc::new(Message::system("later system")),
         Arc::new(Message::new(
             Role::User,

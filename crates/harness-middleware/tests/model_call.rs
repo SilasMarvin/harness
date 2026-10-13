@@ -185,7 +185,7 @@ async fn lower_blocks_rewrites_matching_blocks_inside_tool_results_too() {
     let messages = vec![
         Arc::new(Message::new(Role::User, vec![image(), Box::new(Text { text: "hi".into() })])),
         uses(&["c1"]),
-        Arc::new(Message::tool_results(vec![Box::new(result)])),
+        Arc::new(Message::tool_results(vec![result])),
     ];
     let lower = LowerBlocks::new(|block| {
         block.as_any().is::<Image>().then(|| vec![Box::new(Text { text: "[image]".into() }) as _])

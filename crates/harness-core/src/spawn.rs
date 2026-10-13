@@ -214,7 +214,7 @@ fn interrupted_results(agent: AgentId, history: &[Arc<Message>]) -> Result<Optio
         .into_iter()
         .map(|id| {
             let text: Box<dyn Block> = Box::new(Text { text: INTERRUPTED.into() });
-            Box::new(ToolResult { id, content: vec![text], is_error: true }) as Box<dyn Block>
+            ToolResult { id, content: vec![text], is_error: true }
         })
         .collect();
     Ok(Some(Message::tool_results(results)))

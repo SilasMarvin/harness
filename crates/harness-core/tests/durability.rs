@@ -608,14 +608,11 @@ fn tool_uses(ids: &[&str]) -> Message {
 }
 
 fn answered(ids: &[&str]) -> Message {
-    let content = ids
+    let results = ids
         .iter()
-        .map(|id| {
-            Box::new(ToolResult { id: (*id).into(), content: Vec::new(), is_error: false })
-                as Box<dyn harness_core::Block>
-        })
+        .map(|id| ToolResult { id: (*id).into(), content: Vec::new(), is_error: false })
         .collect();
-    Message::tool_results(content)
+    Message::tool_results(results)
 }
 
 /// Journal `messages` for a fresh agent id as a run that stopped without finishing.

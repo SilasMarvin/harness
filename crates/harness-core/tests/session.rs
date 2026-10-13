@@ -597,7 +597,7 @@ impl Policy for AnswerThreeWays {
             content: harness_core::text_content("pushed"),
             is_error: false,
         };
-        session.push(Message::tool_results(vec![Box::new(pushed)])).await?;
+        session.push(Message::tool_results(vec![pushed])).await?;
         assert_eq!(results(&session, &outcome), [("p".into(), "pushed".into(), false)]);
 
         assert!(matches!(session.dispatch().await, Err(Error::Cancelled)));

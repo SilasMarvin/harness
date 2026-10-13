@@ -218,11 +218,11 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
                     input: json!({"ok":true}),
                 })],
             )),
-            Arc::new(Message::tool_results(vec![Box::new(harness_core::ToolResult {
+            Arc::new(Message::tool_results(vec![harness_core::ToolResult {
                 id: "prior-terminal".into(),
                 content: harness_core::text_content("accepted"),
                 is_error: false,
-            })])),
+            }])),
             Arc::new(Message::user("another turn")),
         ]);
     }

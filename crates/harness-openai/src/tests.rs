@@ -708,11 +708,11 @@ fn every_role_maps_to_its_wire_role() {
         Arc::new(Message::system("sys")),
         Arc::new(Message::user("hi")),
         Arc::new(Message::assistant("hello")),
-        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+        Arc::new(Message::tool_results(vec![ToolResult {
             id: "c1".into(),
             content: vec![Box::new(Text { text: "ok".into() })],
             is_error: false,
-        })])),
+        }])),
     ]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     let roles: Vec<&str> =
