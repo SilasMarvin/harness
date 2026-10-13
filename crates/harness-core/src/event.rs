@@ -68,7 +68,7 @@ sealed!(
     DeliveryDropped,
     ObserverLagged,
     Custom,
-    Unknown,
+    UnknownEvent,
 );
 
 /// The serialized `event` tag of `event`, such as `message_appended`.
@@ -550,13 +550,13 @@ impl Event for Custom {
 /// JSON it was read from, original tag included, so re-saving or forwarding it loses nothing.
 /// Deserializing a [`Record`](crate::Record) produces it for an unregistered tag.
 #[derive(Debug)]
-pub struct Unknown {
+pub struct UnknownEvent {
     agent: Option<AgentId>,
     tag: &'static str,
     data: Map<String, Value>,
 }
 
-impl Unknown {
+impl UnknownEvent {
     /// `data` is the event's JSON object, holding its `event` tag and, optionally, `agent`.
     pub(crate) fn from_json(data: Value) -> Result<Self, String> {
         let Value::Object(mut data) = data else {
@@ -584,16 +584,16 @@ impl Unknown {
 }
 
 // Writes the event's fields; the `Event` serializer adds the `event` tag.
-impl Serialize for Unknown {
+impl Serialize for UnknownEvent {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         self.data.serialize(ser)
     }
 }
 
 // Implemented by hand rather than with `#[typetag::serde]`: the tag written on serialization is
-// the original one, and `Unknown` is never looked up by tag when deserializing. It is durable
+// the original one, and `UnknownEvent` is never looked up by tag when deserializing. It is durable
 // because only journals, which hold durable events, produce it.
-impl Event for Unknown {
+impl Event for UnknownEvent {
     fn agent(&self) -> Option<AgentId> {
         self.agent
     }

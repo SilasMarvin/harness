@@ -551,7 +551,7 @@ fn last_tool_result(provider: &ScriptedProvider) -> (String, bool) {
 
 #[test]
 fn unknown_event_fallback() {
-    // A journal line whose event tag is not registered loads as `Unknown { tag, data }`.
+    // A journal line whose event tag is not registered loads as `UnknownEvent { tag, data }`.
     let agent = AgentId::new();
     let event_data = json!({"event": "missing_event", "agent": agent, "x": 42});
     let line = json!({"seq": 0, "ts_millis": 0, "event": event_data});
@@ -559,8 +559,8 @@ fn unknown_event_fallback() {
     let unknown = record
         .event
         .as_any()
-        .downcast_ref::<harness_core::Unknown>()
-        .expect("an unregistered tag must load as Unknown");
+        .downcast_ref::<harness_core::UnknownEvent>()
+        .expect("an unregistered tag must load as UnknownEvent");
     assert_eq!(unknown.tag(), "missing_event", "tag captured from the JSON");
     assert_eq!(unknown.data()["x"], 42);
     let event: &dyn harness_core::Event = record.event.as_ref();

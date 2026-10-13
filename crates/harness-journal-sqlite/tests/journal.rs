@@ -371,7 +371,7 @@ async fn unknown_custom_durable_events_round_trip_without_losing_payload() {
     let reopened = open(&path).await;
     let saved = reopened.scan(0).next().await.unwrap().unwrap();
     assert_eq!(serde_json::to_value(saved.event.as_ref()).unwrap(), event_json);
-    assert!(saved.event.as_any().is::<harness_core::Unknown>());
+    assert!(saved.event.as_any().is::<harness_core::UnknownEvent>());
 }
 
 struct CheckpointContext;

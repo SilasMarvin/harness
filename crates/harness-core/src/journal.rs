@@ -16,7 +16,7 @@ use crate::event::Custom;
 use crate::event::CustomEvent;
 use crate::event::Event;
 use crate::event::MessageAppended;
-use crate::event::Unknown;
+use crate::event::UnknownEvent;
 use crate::id::AgentId;
 use crate::middleware::LastReply;
 use crate::middleware::Outcome;
@@ -25,8 +25,8 @@ use crate::provider::Usage;
 
 /// One journaled event. The journal assigns `seq` and `ts_millis` when it appends the event.
 ///
-/// Deserializing is strict: a record whose event tag is not registered loads as [`Unknown`], and
-/// any other malformed record is an error.
+/// Deserializing is strict: a record whose event tag is not registered loads as [`UnknownEvent`],
+/// and any other malformed record is an error.
 #[derive(Debug, Serialize)]
 pub struct Record {
     /// Position in the journal; increases monotonically.
@@ -68,7 +68,7 @@ impl<'de> Deserialize<'de> for Record {
         let event: Arc<dyn Event> = match Box::<dyn Event>::deserialize(&event) {
             Ok(ev) => Arc::from(ev),
             Err(e) if is_unregistered_tag(&e, &tag) => {
-                Arc::new(Unknown::from_json(event).map_err(D::Error::custom)?)
+                Arc::new(UnknownEvent::from_json(event).map_err(D::Error::custom)?)
             }
             Err(e) => return Err(D::Error::custom(format!("event `{tag}`: {e}"))),
         };
@@ -347,7 +347,7 @@ mod tests {
             "event": {"event": "gone_event", "agent": agent, "x": {"nested": [1, 2]}},
         });
         let record: Record = serde_json::from_value(line.clone()).unwrap();
-        let unknown = record.event.as_any().downcast_ref::<Unknown>().unwrap();
+        let unknown = record.event.as_any().downcast_ref::<UnknownEvent>().unwrap();
         assert_eq!(unknown.tag(), "gone_event");
         assert_eq!(unknown.data()["x"]["nested"], json!([1, 2]));
         assert_eq!(record.event.agent(), Some(agent));
