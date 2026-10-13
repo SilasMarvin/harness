@@ -40,7 +40,7 @@ fn agent(policy: impl Policy + 'static) -> Agent {
 }
 
 /// Records the sender of each delivery until interrupted or closed, then returns them
-/// comma-separated (`none` for an unattributed delivery).
+/// comma-separated.
 struct Recorder;
 
 #[async_trait]
@@ -48,7 +48,7 @@ impl Policy for Recorder {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let mut senders = Vec::new();
         while let Ok(Signal::Deliver(d)) = session.next_signal().await {
-            senders.push(d.from().map_or_else(|| "none".to_string(), |id| id.to_string()));
+            senders.push(d.from().to_string());
         }
         Ok(Arc::new(Message::assistant(senders.join(","))))
     }
@@ -82,7 +82,7 @@ impl Policy for Requester {
                 "the reply must not enter the requester's inbox".into(),
             ));
         }
-        let from = reply.from().expect("replies are attributed");
+        let from = reply.from();
         Ok(Arc::new(Message::assistant(format!("{from}|{}", render_text(reply.content())))))
     }
 }
@@ -103,12 +103,12 @@ async fn signals_sent_to_a_reserved_mailbox_before_spawn_reach_the_agent() {
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
-    harness.send(mailbox.id(), text("early")).await.unwrap();
+    main.send(mailbox.id(), text("early")).await.unwrap();
     main.interrupt(mailbox.id()).unwrap();
 
     let mut handle =
         harness.spawn(agent(Recorder)).prompt("").inbox(&mailbox).execute().await.unwrap();
-    assert_eq!(handle.join().await.unwrap().text(), "none");
+    assert_eq!(handle.join().await.unwrap().text(), main.id().to_string());
     harness.shutdown().await;
 }
 
@@ -127,7 +127,7 @@ async fn a_spawn_rejected_before_it_takes_the_mailbox_can_be_retried() {
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
-    harness.send(mailbox.id(), text("before")).await.unwrap();
+    main.send(mailbox.id(), text("before")).await.unwrap();
 
     let rejected = agent(Recorder).layer_spawn(Arc::new(Reject));
     let result = harness.spawn(rejected).inbox(&mailbox).execute().await;
@@ -138,11 +138,12 @@ async fn a_spawn_rejected_before_it_takes_the_mailbox_can_be_retried() {
     let result = harness.spawn(invalid).inbox(&mailbox).execute().await;
     assert!(matches!(result, Err(Error::InvalidTools(_))), "got: {:?}", result.err());
 
-    harness.send(mailbox.id(), text("between")).await.unwrap();
+    main.send(mailbox.id(), text("between")).await.unwrap();
     let mut handle = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
     assert_eq!(handle.id(), mailbox.id());
     main.interrupt(handle.id()).unwrap();
-    assert_eq!(handle.join().await.unwrap().text(), "none,none", "both queued sends arrive");
+    let senders = format!("{0},{0}", main.id());
+    assert_eq!(handle.join().await.unwrap().text(), senders, "both queued sends arrive");
     harness.shutdown().await;
 }
 
@@ -154,9 +155,9 @@ async fn dropping_a_taken_mailbox_leaves_its_agent_reachable() {
     let id = mailbox.id();
     let mut handle = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
     drop(mailbox);
-    harness.send(id, text("after the drop")).await.unwrap();
+    main.send(id, text("after the drop")).await.unwrap();
     main.interrupt(id).unwrap();
-    assert_eq!(handle.join().await.unwrap().text(), "none");
+    assert_eq!(handle.join().await.unwrap().text(), main.id().to_string());
     harness.shutdown().await;
 }
 
@@ -175,7 +176,7 @@ async fn a_mailbox_takes_one_agent() {
     let after = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
     assert!(matches!(after, Err(Error::InvalidSpawn(_))), "got: {:?}", after.err());
     drop(mailbox);
-    let err = harness.send(first.id(), text("late")).await.unwrap_err();
+    let err = main.send(first.id(), text("late")).await.unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     harness.shutdown().await;
 }
@@ -183,16 +184,17 @@ async fn a_mailbox_takes_one_agent() {
 #[tokio::test]
 async fn runtime_stamps_the_sender() {
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let mut handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
     let to = handle.id();
     let sender = Cx::for_test(&harness);
 
-    harness.send(to, text("from outside")).await.unwrap();
+    main.send(to, text("from outside")).await.unwrap();
     sender.send(to, text("from an agent")).await.unwrap();
     sender.interrupt(to).unwrap();
 
     let senders = handle.join().await.unwrap().text();
-    assert_eq!(senders, format!("none,{}", sender.agent_id()));
+    assert_eq!(senders, format!("{},{}", main.id(), sender.agent_id()));
     harness.shutdown().await;
 }
 
@@ -291,7 +293,7 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
         .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
         .map(|d| (d.from, d.correlation.is_some(), d.reason))
         .collect();
-    let main_id = Some(main.id());
+    let main_id = main.id();
     assert_eq!(
         dropped,
         [(main_id, false, DropReason::Finished), (main_id, true, DropReason::Finished)]
@@ -302,10 +304,11 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
 #[tokio::test]
 async fn deliveries_left_in_a_dropped_mailbox_are_reported() {
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let rx = harness.subscribe();
     let mailbox = harness.mailbox();
     let id = mailbox.id();
-    harness.send(mailbox.id(), text("never read")).await.unwrap();
+    main.send(mailbox.id(), text("never read")).await.unwrap();
     drop(mailbox);
     harness.shutdown().await;
 
@@ -315,7 +318,7 @@ async fn deliveries_left_in_a_dropped_mailbox_are_reported() {
         .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
         .map(|d| (d.agent, d.from, d.reason))
         .collect();
-    assert_eq!(dropped, [(id, None, DropReason::Finished)]);
+    assert_eq!(dropped, [(id, main.id(), DropReason::Finished)]);
 }
 
 /// Discards every delivery until interrupted.
@@ -370,9 +373,10 @@ async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
     let journal = harness_testing::MemoryJournal::new();
     journal.fail_after(0);
     let harness = Harness::builder().journal(journal).build();
+    let main = harness.endpoint();
     let rx = harness.subscribe();
     let mailbox = harness.mailbox();
-    harness.send(mailbox.id(), text("never read")).await.unwrap();
+    main.send(mailbox.id(), text("never read")).await.unwrap();
     let spawn = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
     assert!(matches!(spawn, Err(Error::Journal(_))), "got: {:?}", spawn.err());
     harness.shutdown().await;
@@ -405,8 +409,9 @@ async fn cancelling_the_requester_ends_the_wait() {
 #[tokio::test]
 async fn replying_to_an_unrequested_delivery_fails() {
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let mut responder = harness.spawn(agent(Responder)).prompt("").execute().await.unwrap();
-    harness.send(responder.id(), text("no reply wanted")).await.unwrap();
+    main.send(responder.id(), text("no reply wanted")).await.unwrap();
 
     let result = responder.join().await;
     assert!(matches!(result, Err(Error::NoReplyTo)), "got: {result:?}");
@@ -429,7 +434,7 @@ async fn wait_for_signal_resolves_on_a_queued_signal_without_consuming_it() {
         });
         tokio::task::yield_now().await;
         match signal {
-            "delivery" => harness.send(cx.agent_id(), text("hi")).await.unwrap(),
+            "delivery" => main.send(cx.agent_id(), text("hi")).await.unwrap(),
             _ => main.interrupt(cx.agent_id()).unwrap(),
         }
         tokio::time::timeout(Duration::from_secs(1), waiter)
@@ -457,7 +462,7 @@ async fn delivery_to_an_unknown_or_finished_agent_fails() {
     let mut handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
     main.interrupt(handle.id()).unwrap();
     handle.join().await.unwrap();
-    let err = harness.send(handle.id(), text("too late")).await.unwrap_err();
+    let err = main.send(handle.id(), text("too late")).await.unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     harness.shutdown().await;
 }
@@ -471,13 +476,13 @@ async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
     let dropped = harness.spawn(agent(Recorder)).execute().await.unwrap();
     let dropped_id = dropped.id();
     drop(dropped);
-    harness.send(dropped_id, text("hi")).await.unwrap();
+    main.send(dropped_id, text("hi")).await.unwrap();
     main.interrupt(dropped_id).unwrap();
     harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
 
     let closed = harness.spawn(agent(Recorder)).execute().await.unwrap();
     closed.close();
-    let err = harness.send(closed.id(), text("hi")).await.unwrap_err();
+    let err = main.send(closed.id(), text("hi")).await.unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     harness.shutdown().await;
 }
@@ -567,12 +572,12 @@ async fn an_endpoint_requests_from_agents_and_receives_their_sends() {
     let main = harness.endpoint();
     let responder = harness.spawn(agent(Responder)).execute().await.unwrap();
     let reply = main.request(responder.id(), text("ping"), Duration::MAX).await.unwrap();
-    assert_eq!((reply.text(), reply.from()), ("re: ping".to_string(), Some(responder.id())));
+    assert_eq!((reply.text(), reply.from()), ("re: ping".to_string(), responder.id()));
 
     let cx = Cx::for_test(&harness);
     cx.send(main.id(), text("note")).await.unwrap();
     let Signal::Deliver(note) = main.recv().await else { panic!("expected a delivery") };
-    assert_eq!((note.text(), note.from()), ("note".to_string(), Some(cx.agent_id())));
+    assert_eq!((note.text(), note.from()), ("note".to_string(), cx.agent_id()));
     harness.shutdown().await;
 }
 
@@ -600,7 +605,7 @@ async fn a_request_shows_its_recipient_when_the_requester_stops_waiting() {
     assert!(request.is_withdrawn());
     request.withdrawn().await;
 
-    harness.send(answerer.id(), text("note")).await.unwrap();
+    asker.send(answerer.id(), text("note")).await.unwrap();
     let Signal::Deliver(note) = answerer.recv().await else { panic!("expected a delivery") };
     assert!(!note.is_withdrawn(), "only requests can be withdrawn");
     harness.shutdown().await;

@@ -31,11 +31,11 @@ use crate::id::AgentId;
 use crate::router::Router;
 
 /// A message for an agent, built by [`Cx::send`](crate::Cx::send),
-/// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), the same methods on
-/// [`Endpoint`], or [`Harness::send`](crate::Harness::send).
+/// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), or the same methods on
+/// [`Endpoint`].
 #[derive(Debug)]
 pub struct Delivery {
-    from: Option<AgentId>,
+    from: AgentId,
     content: Content,
     correlation: Option<Uuid>,
     reply_to: Option<AgentId>,
@@ -45,7 +45,7 @@ pub struct Delivery {
 
 impl Delivery {
     pub(crate) fn new(
-        from: Option<AgentId>,
+        from: AgentId,
         content: Content,
         correlation: Option<Uuid>,
         reply_to: Option<AgentId>,
@@ -53,9 +53,8 @@ impl Delivery {
         Self { from, content, correlation, reply_to, error: false, withdrawn: None }
     }
 
-    /// The sending agent or [`Endpoint`]; `None` when sent with
-    /// [`Harness::send`](crate::Harness::send).
-    pub fn from(&self) -> Option<AgentId> {
+    /// The sending agent or [`Endpoint`].
+    pub fn from(&self) -> AgentId {
         self.from
     }
 
@@ -321,7 +320,7 @@ pub(crate) async fn request(
     let stopped = route.shared.stopped();
     let delivery = Delivery {
         withdrawn: Some(pending.withdrawn.clone()),
-        ..Delivery::new(Some(me), content, Some(correlation), Some(me))
+        ..Delivery::new(me, content, Some(correlation), Some(me))
     };
     route.push(Signal::Deliver(delivery)).map_err(|e| unreachable_as_unknown(e, to))?;
     let cancelled = async {
@@ -354,7 +353,7 @@ pub(crate) fn reply(
     error: bool,
 ) -> Result<()> {
     let requester = to.reply_to().ok_or(Error::NoReplyTo)?;
-    let delivery = Delivery { error, ..Delivery::new(Some(me), content, to.correlation(), None) };
+    let delivery = Delivery { error, ..Delivery::new(me, content, to.correlation(), None) };
     match router.deliver(requester, Signal::Deliver(delivery)) {
         Err(Error::UnknownAgent(_)) => Err(Error::RequestWithdrawn),
         other => other,
@@ -546,7 +545,7 @@ impl Endpoint {
     /// Send `content` to agent or endpoint `to`. Fails with [`Error::UnknownAgent`] when nothing
     /// at `to` accepts signals.
     pub async fn send(&self, to: AgentId, content: Content) -> Result<()> {
-        let delivery = Delivery::new(Some(self.id()), content, None, None);
+        let delivery = Delivery::new(self.id(), content, None, None);
         self.mailbox.router().deliver(to, Signal::Deliver(delivery))
     }
 
@@ -659,7 +658,7 @@ mod tests {
         let mut after_close = inbox.shared.expect_reply(Uuid::now_v7()).unwrap();
         inbox
             .shared
-            .push(Signal::Deliver(Delivery::new(None, text("reply"), Some(first), None)))
+            .push(Signal::Deliver(Delivery::new(AgentId::new(), text("reply"), Some(first), None)))
             .unwrap();
         assert_eq!(pending.wait().await.unwrap().correlation(), Some(first));
         assert!(matches!(inbox.shared.push(Signal::Interrupt), Err(Error::Closed)));
@@ -676,7 +675,12 @@ mod tests {
         let mut pending = inbox.shared.expect_reply(correlation).unwrap();
         inbox
             .shared
-            .push(Signal::Deliver(Delivery::new(None, text("reply"), Some(correlation), None)))
+            .push(Signal::Deliver(Delivery::new(
+                AgentId::new(),
+                text("reply"),
+                Some(correlation),
+                None,
+            )))
             .unwrap();
         let reply = pending.wait().await.unwrap();
         assert_eq!(reply.correlation(), Some(correlation));
@@ -688,7 +692,7 @@ mod tests {
         let inbox = Inbox::new();
         let correlation = Uuid::now_v7();
         drop(inbox.shared.expect_reply(correlation).unwrap());
-        let late = Delivery::new(None, text("late"), Some(correlation), None);
+        let late = Delivery::new(AgentId::new(), text("late"), Some(correlation), None);
         assert!(matches!(inbox.shared.push(Signal::Deliver(late)), Err(Error::RequestWithdrawn)));
         assert!(inbox.try_recv().is_none());
     }
@@ -728,7 +732,7 @@ mod tests {
             let Signal::Deliver(request) = answerer.recv().await else {
                 panic!("expected a request")
             };
-            assert_eq!(request.from(), Some(asker.id()));
+            assert_eq!(request.from(), asker.id());
             answerer.reply(&request, text("pong")).await.unwrap();
         };
         let (reply, ()) = tokio::join!(ask, answer);

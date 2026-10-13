@@ -39,6 +39,7 @@ async fn service_two_agents_exchange_messages() {
     let a_provider = ScriptedProvider::new(vec![Step::text("reply-a")]);
     let b_provider = ScriptedProvider::new(vec![Step::text("reply-b")]);
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let rx = harness.subscribe();
     let a_agent = Agent::new(a_provider, Arc::new(Service::new()));
     let b_agent = Agent::new(b_provider, Arc::new(Service::new()));
@@ -46,7 +47,7 @@ async fn service_two_agents_exchange_messages() {
     let b_handle = harness.spawn(b_agent).execute().await.unwrap();
     let a_id = a_handle.id();
     let b_id = b_handle.id();
-    harness.send(a_id, text("hi a")).await.unwrap();
+    main.send(a_id, text("hi a")).await.unwrap();
     a_handle.close();
     b_handle.close();
     let events = harness_testing::drain_bus(rx, 2, Duration::from_secs(3)).await;
@@ -80,7 +81,7 @@ async fn service_calls_model_again_after_tool_dispatch() {
     let main = harness.endpoint();
     let agent = Agent::new(provider.clone(), Arc::new(Service::new())).tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
-    harness.send(handle.id(), text("use echo")).await.unwrap();
+    main.send(handle.id(), text("use echo")).await.unwrap();
     main.interrupt(handle.id()).unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
@@ -96,11 +97,12 @@ async fn service_calls_model_again_after_tool_dispatch() {
 async fn close_then_join_ends_a_service_after_its_queued_work() {
     let provider = ScriptedProvider::new(vec![Step::text("answered")]);
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let handle = harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await;
     let mut handle = handle.unwrap();
-    harness.send(handle.id(), text("question")).await.unwrap();
+    main.send(handle.id(), text("question")).await.unwrap();
     handle.close();
-    let err = harness.send(handle.id(), text("too late")).await.unwrap_err();
+    let err = main.send(handle.id(), text("too late")).await.unwrap_err();
     assert!(matches!(err, harness_core::Error::UnknownAgent(_)), "{err:?}");
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
@@ -193,7 +195,7 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
             dropped.push((d.agent, d.from, d.correlation.is_some(), d.reason));
         }
     }
-    assert_eq!(dropped, [(service.id(), Some(main.id()), true, DropReason::Withdrawn)]);
+    assert_eq!(dropped, [(service.id(), main.id(), true, DropReason::Withdrawn)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -323,17 +325,17 @@ async fn a_service_with_only_instructions_waits_for_a_delivery() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
     let harness = Harness::builder().journal(harness_testing::MemoryJournal::new()).build();
+    let main = harness.endpoint();
     let provider = ScriptedProvider::new([rate_limited()]);
     let agent = Agent::new(provider, Arc::new(Service::new()));
     let mut first = harness.spawn(agent).execute().await.unwrap();
-    harness.send(first.id(), text("one")).await.unwrap();
+    main.send(first.id(), text("one")).await.unwrap();
     first.close();
     first.join().await.unwrap();
 
     let provider = ScriptedProvider::new([rate_limited(), Step::text("two answered")]);
     let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
     let mut resumed = harness.spawn(agent).resume_from(first.id()).execute().await.unwrap();
-    let main = harness.endpoint();
     let reply = main.request(resumed.id(), text("two"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "two answered");
     resumed.close();

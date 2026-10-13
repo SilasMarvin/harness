@@ -19,7 +19,6 @@ pub(crate) use writer::Writer;
 
 use crate::cancel::CancelScope;
 use crate::config::RuntimeConfig;
-use crate::content::Content;
 use crate::context::Extensions;
 use crate::error::Error;
 use crate::error::Result;
@@ -30,10 +29,8 @@ use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::journal::NoopJournal;
 use crate::journal::Record;
-use crate::mailbox::Delivery;
 use crate::mailbox::Endpoint;
 use crate::mailbox::Mailbox;
-use crate::mailbox::Signal;
 use crate::middleware::ContextUpdate;
 use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
@@ -157,11 +154,6 @@ impl Harness {
     /// deliveries, send, make requests, and reply.
     pub fn endpoint(&self) -> Endpoint {
         Endpoint::new(self.shared.router.clone())
-    }
-
-    /// Send `content` to `to` from outside any agent; the delivery's `from` is `None`.
-    pub async fn send(&self, to: AgentId, content: Content) -> Result<()> {
-        self.shared.router.deliver(to, Signal::Deliver(Delivery::new(None, content, None, None)))
     }
 
     /// A subscription to every event emitted from now on; see [`Events`]. Subscribe before

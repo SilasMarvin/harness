@@ -256,7 +256,7 @@ impl Cx {
     /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
     /// [`Error::UnknownAgent`] when nothing at `to` accepts signals.
     pub async fn send(&self, to: AgentId, content: Content) -> Result<()> {
-        let delivery = Delivery::new(Some(self.agent_id()), content, None, None);
+        let delivery = Delivery::new(self.agent_id(), content, None, None);
         self.inner.rt.router.deliver(to, Signal::Deliver(delivery))
     }
 

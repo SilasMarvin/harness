@@ -446,7 +446,7 @@ pub struct DeliveryDropped {
     /// The agent whose inbox held the delivery: the recipient.
     pub agent: AgentId,
     /// The sender, as [`Delivery::from`](crate::Delivery::from) reports it.
-    pub from: Option<AgentId>,
+    pub from: AgentId,
     /// The request's [`correlation`](crate::Delivery::correlation); `None` for a plain send.
     pub correlation: Option<Uuid>,
     /// Why it was discarded.

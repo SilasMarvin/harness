@@ -167,7 +167,7 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
     let id = cx.agent_id();
     let clone = cx.clone();
     drop(cx);
-    harness.send(id, vec![Box::new(Text { text: "hi".into() })]).await.unwrap();
+    main.send(id, vec![Box::new(Text { text: "hi".into() })]).await.unwrap();
     drop(clone);
     let err = main.interrupt(id).unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
