@@ -9,7 +9,7 @@ use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
-use harness_core::schema_for;
+use harness_core::input_schema_for;
 use harness_core::schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
@@ -44,9 +44,9 @@ pub struct StructuredOutput<T> {
 
 impl<T: DeserializeOwned + JsonSchema> StructuredOutput<T> {
     /// A policy accepting any reply that parses as `T`, allowing 3 attempts, that tells the model
-    /// `T`'s schema, as [`schema_for`] gives it.
+    /// `T`'s schema, as [`input_schema_for`] gives it.
     pub fn new() -> Self {
-        let schema = schema_for::<T>();
+        let schema = input_schema_for::<T>();
         let note = format!(
             "Your final reply must be only a JSON value that matches this JSON Schema: {schema}"
         );

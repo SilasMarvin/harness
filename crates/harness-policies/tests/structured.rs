@@ -3,6 +3,7 @@ use std::sync::Arc;
 use harness_core::Agent;
 use harness_core::Error;
 use harness_core::Harness;
+use harness_core::Message;
 use harness_core::Role;
 use harness_policies::StructuredOutput;
 use harness_testing::ScriptedProvider;
@@ -95,6 +96,53 @@ async fn new_states_the_schema_in_every_request_but_not_in_the_history() {
     let system = history.iter().filter(|m| m.role == Role::System).count();
     assert_eq!(system, 1, "only the instructions are kept");
     harness.shutdown().await;
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum NumberOrText {
+    Number(u32),
+    Text(String),
+}
+
+#[derive(Deserialize, JsonSchema)]
+enum Mixed {
+    Unknown,
+    Known(u32),
+}
+
+/// Runs `StructuredOutput::<T>::new()` on a reply of `reply` and returns the schema it sent and
+/// the value it accepted.
+async fn schema_sent<T>(reply: &str) -> (serde_json::Value, T)
+where
+    T: serde::de::DeserializeOwned + JsonSchema + 'static,
+{
+    let provider = ScriptedProvider::new(vec![Step::text(reply)]);
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider.clone(), Arc::new(StructuredOutput::<T>::new()));
+    let mut handle = harness.spawn(agent).prompt("answer").execute().await.unwrap();
+    let accepted = handle.join().await.expect("the reply is accepted");
+    harness.shutdown().await;
+    let note = provider.requests()[0].messages.last().unwrap().text();
+    let (_, schema) = note.split_once("JSON Schema: ").unwrap();
+    (serde_json::from_str(schema).unwrap(), StructuredOutput::<T>::parse(&accepted).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_need_not_be_an_object_gets_a_schema_that_allows_it() {
+    let (untagged, value) = schema_sent::<NumberOrText>("3").await;
+    assert!(matches!(value, NumberOrText::Number(3)));
+    assert!(untagged.get("type").is_none(), "{untagged}");
+    assert_eq!(untagged["anyOf"][0]["type"], "integer", "{untagged}");
+    let (mixed, value) = schema_sent::<Mixed>("\"Unknown\"").await;
+    assert!(matches!(value, Mixed::Unknown));
+    assert!(mixed.get("type").is_none(), "{mixed}");
+    assert_eq!(mixed["oneOf"][0]["enum"][0], "Unknown", "{mixed}");
+
+    let parse_text = StructuredOutput::<NumberOrText>::parse(&Message::assistant("\"x\""));
+    assert!(matches!(parse_text, Ok(NumberOrText::Text(t)) if t == "x"));
+    let parse_known = StructuredOutput::<Mixed>::parse(&Message::assistant("{\"Known\": 2}"));
+    assert!(matches!(parse_known, Ok(Mixed::Known(2))));
 }
 
 /// A value with no JSON Schema.
