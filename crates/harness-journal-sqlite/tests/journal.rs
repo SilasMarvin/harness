@@ -488,3 +488,86 @@ async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsuppor
     assert_eq!(latest[0].event.as_any().downcast_ref::<ContextCheckpoint>().unwrap().version, 999);
     assert_eq!(db.load(agent).try_collect::<Vec<_>>().await.unwrap().len(), 5);
 }
+
+struct WaitForInterrupt;
+#[async_trait]
+impl harness_core::Policy for WaitForInterrupt {
+    async fn run(
+        &self,
+        mut session: harness_core::Session,
+    ) -> Result<Arc<harness_core::Message>, Error> {
+        session.next_signal().await?;
+        Ok(Arc::new(harness_core::Message::assistant("done")))
+    }
+}
+
+#[tokio::test]
+async fn an_agent_runs_in_one_runtime_at_a_time() {
+    use harness_core::Agent;
+    use harness_core::Harness;
+    use harness_core::Signal;
+    use harness_testing::ScriptedProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let agent = || Agent::new(ScriptedProvider::new(vec![]), Arc::new(WaitForInterrupt));
+    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
+
+    let mut running = first.spawn(agent()).execute().await.unwrap();
+    let id = running.id();
+    let err = second.spawn(agent()).resume_from(id).execute().await.err().unwrap();
+    let still_running = format!("agent {id} is still running, in this process or another");
+    assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
+
+    running.address().send(Signal::Interrupt).await.unwrap();
+    running.join().await.unwrap();
+    let mut resumed = second.spawn(agent()).resume_from(id).execute().await.unwrap();
+    let err = first.spawn(agent()).resume_from(id).execute().await.err().unwrap();
+    assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
+
+    resumed.address().send(Signal::Interrupt).await.unwrap();
+    resumed.join().await.unwrap();
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_a_journal_releases_its_agents() {
+    use harness_core::AgentSpawned;
+    use harness_core::Lineage;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let spawned = |agent| {
+        Arc::new(AgentSpawned {
+            agent,
+            lineage: Lineage::root(),
+            policy: "test".into(),
+            resumed: false,
+            tool_use: None,
+        }) as Arc<dyn Event>
+    };
+    let (a, b) = (open(&path).await, open(&path).await);
+    let id = AgentId::new();
+    a.append(&[spawned(id)]).await.unwrap();
+    assert!(a.append(&[spawned(id)]).await.is_err(), "the journal holding it refuses it too");
+    assert!(b.append(&[spawned(id)]).await.is_err());
+    let other = AgentId::new();
+    b.append(&[spawned(other)]).await.unwrap();
+    drop(a);
+    b.append(&[spawned(id)]).await.unwrap();
+    assert_eq!(b.load(id).try_collect::<Vec<_>>().await.unwrap().len(), 2);
+    assert_eq!(b.agents().try_collect::<Vec<_>>().await.unwrap(), vec![id, other]);
+
+    #[cfg(unix)]
+    {
+        let lock = |agent: AgentId| dir.path().join(format!("journal.db-agents/{agent}.lock"));
+        assert!(lock(id).exists());
+        b.append(&[event(id)]).await.unwrap();
+        assert!(!lock(id).exists(), "a finished agent's lock file is removed");
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let linked = open(&link).await;
+        assert!(linked.append(&[spawned(other)]).await.is_err(), "a link finds the same lock");
+        linked.append(&[spawned(id)]).await.unwrap();
+    }
+}

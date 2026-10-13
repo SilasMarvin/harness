@@ -1,15 +1,31 @@
 //! Durable SQLite journal. Global sequences start at one; scans are inclusive and cursors
 //! store the next sequence to process. Appends are atomic transactions, never partial batches.
+//!
+//! Several journals, in this process or others, may append to one file, as long as each agent
+//! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds an
+//! exclusive advisory lock on that agent until it appends the agent's `AgentFinished` or is
+//! dropped, so a second runtime spawning or resuming the agent meanwhile fails. The lock files
+//! live in a directory beside the database, named after it with an `-agents` suffix.
+//!
+//! The locks have costs. Each running agent, sub-agents included, holds one open file, so the
+//! process's open-file limit bounds how many agents can run at once. On Unix a lock file is
+//! removed when its agent finishes; elsewhere, and after a crash, it stays, and the directory
+//! keeps one empty file per agent. Where the platform does not support file locks, appending an
+//! `AgentSpawned` fails, so no agent can be spawned.
 
+use std::collections::HashMap;
+use std::fs::File;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use harness_core::AgentFinished;
 use harness_core::AgentId;
+use harness_core::AgentSpawned;
 use harness_core::ConsumerCursors;
 use harness_core::Error;
 use harness_core::Event;
@@ -29,6 +45,97 @@ const PAGE: usize = 64;
 struct Inner {
     db: Mutex<Connection>,
     head: watch::Sender<Result<Option<u64>, Error>>,
+    path: PathBuf,
+    /// The lock of each agent this journal spawned that has not finished.
+    running: Mutex<HashMap<AgentId, File>>,
+}
+
+impl Inner {
+    fn lock_path(&self, agent: AgentId) -> PathBuf {
+        let mut dir = self.path.clone().into_os_string();
+        dir.push("-agents");
+        PathBuf::from(dir).join(format!("{agent}.lock"))
+    }
+
+    /// Lock each of `agents`, or none of them.
+    fn claim(&self, agents: &[AgentId]) -> Result<(), Error> {
+        let mut running = self.running.lock();
+        let mut claimed = Vec::new();
+        let result = agents.iter().try_for_each(|&agent| {
+            let still_running = || {
+                error(format!(
+                    "{}: agent {agent} is still running, in this process or another",
+                    self.path.display()
+                ))
+            };
+            if running.contains_key(&agent) {
+                return Err(still_running());
+            }
+            let path = self.lock_path(agent);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(error)?;
+            }
+            let file = loop {
+                let file = File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+                    .map_err(error)?;
+                match file.try_lock() {
+                    Ok(()) => {}
+                    Err(std::fs::TryLockError::WouldBlock) => return Err(still_running()),
+                    Err(std::fs::TryLockError::Error(e)) => return Err(error(e)),
+                }
+                // A holder releasing the lock removes the file first, so a lock taken on a file
+                // that is no longer at `path` guards nothing: open the new one.
+                if still_at(&file, &path).map_err(error)? {
+                    break file;
+                }
+            };
+            running.insert(agent, file);
+            claimed.push(agent);
+            Ok(())
+        });
+        if result.is_err() {
+            for agent in claimed {
+                running.remove(&agent);
+            }
+        }
+        result
+    }
+
+    fn release(&self, agents: &[AgentId]) {
+        let mut running = self.running.lock();
+        for agent in agents {
+            if let Some(lock) = running.remove(agent) {
+                // Removed while still locked, so whoever opened it meanwhile finds it gone.
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(self.lock_path(*agent));
+                drop(lock);
+            }
+        }
+    }
+}
+
+/// Whether `file` is the file at `path`. Lock files are removed only on Unix, so elsewhere the
+/// file at the path never changes.
+fn still_at(file: &File, path: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (held, current) = match (file.metadata(), std::fs::metadata(path)) {
+            (Ok(held), Ok(current)) => (held, current),
+            (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        };
+        Ok((held.dev(), held.ino()) == (current.dev(), current.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        Ok(true)
+    }
 }
 
 /// A journal in one SQLite file, which also implements [`JournalRead`] and [`ConsumerCursors`].
@@ -79,6 +186,9 @@ impl SqliteJournal {
     /// Open a file-backed journal. WAL and FULL synchronous commits provide durability;
     /// another process's commits appear on `head` within `poll_interval` plus query time.
     /// Requires a Tokio runtime. No file watchers or deployed services are used.
+    ///
+    /// Opening takes no lock. Appending an agent's `AgentSpawned` fails while another journal
+    /// holds that agent; see the crate docs.
     pub async fn open(path: impl AsRef<Path>, poll_interval: Duration) -> Result<Self, Error> {
         if poll_interval.is_zero()
             || tokio::time::Instant::now().checked_add(poll_interval).is_none()
@@ -90,7 +200,10 @@ impl SqliteJournal {
             return Err(error("a file-backed journal is required"));
         }
         let inner = tokio::task::spawn_blocking(move || {
-            let db = Connection::open(path).map_err(error)?;
+            let db = Connection::open(&path).map_err(error)?;
+            // Lock files are found by path, so every way of naming the database, through a link
+            // or relative to any directory, must find the same ones.
+            let path = std::fs::canonicalize(&path).map_err(error)?;
             db.busy_timeout(Duration::from_secs(5)).map_err(error)?;
             let mode: String =
                 db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).map_err(error)?;
@@ -111,7 +224,8 @@ impl SqliteJournal {
             )
             .map_err(error)?;
             let (head, _) = watch::channel(Ok(head_of(&db)?));
-            Ok::<_, Error>(Arc::new(Inner { db: Mutex::new(db), head }))
+            let running = Mutex::new(HashMap::new());
+            Ok::<_, Error>(Arc::new(Inner { db: Mutex::new(db), head, path, running }))
         })
         .await
         .map_err(error)??;
@@ -185,6 +299,8 @@ async fn poll(weak: Weak<Inner>, interval: Duration) {
 #[async_trait]
 impl Journal for SqliteJournal {
     async fn append(&self, events: &[Arc<dyn Event>]) -> Result<(), Error> {
+        let mut spawned = Vec::new();
+        let mut finished = Vec::new();
         let events = events
             .iter()
             .map(|event| {
@@ -193,6 +309,11 @@ impl Journal for SqliteJournal {
                 if !event.durable() {
                     return Err(error("journal event must be durable"));
                 }
+                if event.as_any().is::<AgentSpawned>() {
+                    spawned.push(agent);
+                } else if event.as_any().is::<AgentFinished>() {
+                    finished.push(agent);
+                }
                 Ok((agent.to_string(), serde_json::to_string(event.as_ref()).map_err(error)?))
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -200,17 +321,9 @@ impl Journal for SqliteJournal {
             return Ok(());
         }
         run(self.inner.clone(), move |inner, db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
-            let timestamp = now_millis();
-            for (agent, event) in events {
-                tx.execute(
-                    "INSERT INTO harness_records(agent, ts_millis, event) VALUES (?1, ?2, ?3)",
-                    params![agent, timestamp, event],
-                )
-                .map_err(error)?;
-            }
-            let committed = tx.last_insert_rowid() as u64;
-            tx.commit().map_err(error)?;
+            inner.claim(&spawned)?;
+            let committed = insert(db, events).inspect_err(|_| inner.release(&spawned))?;
+            inner.release(&finished);
             publish(inner, Ok(Some(committed)));
             Ok(())
         })
@@ -226,15 +339,36 @@ impl Journal for SqliteJournal {
     }
 
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>> {
-        let mut records = self.records(0, None, false);
+        let inner = self.inner.clone();
         Box::pin(async_stream::try_stream! {
-            let mut seen = std::collections::HashSet::new();
-            while let Some(record) = records.next().await {
-                let agent = record?.event.agent().ok_or_else(|| error("record missing agent"))?;
-                if seen.insert(agent) { yield agent; }
-            }
+            let agents = run(inner, |_, db| {
+                let mut query = db
+                    .prepare("SELECT agent FROM harness_records GROUP BY agent ORDER BY MIN(seq)")
+                    .map_err(error)?;
+                let rows = query.query_map([], |row| row.get::<_, String>(0)).map_err(error)?;
+                rows.map(|agent| agent.map_err(error)?.parse::<AgentId>().map_err(error))
+                    .collect::<Result<Vec<_>, Error>>()
+            })
+            .await?;
+            for agent in agents { yield agent; }
         })
     }
+}
+
+/// Insert `events`, as `(agent, event JSON)` pairs, in one transaction. Returns the last sequence.
+fn insert(db: &mut Connection, events: Vec<(String, String)>) -> Result<u64, Error> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+    let timestamp = now_millis();
+    for (agent, event) in events {
+        tx.execute(
+            "INSERT INTO harness_records(agent, ts_millis, event) VALUES (?1, ?2, ?3)",
+            params![agent, timestamp, event],
+        )
+        .map_err(error)?;
+    }
+    let committed = tx.last_insert_rowid() as u64;
+    tx.commit().map_err(error)?;
+    Ok(committed)
 }
 
 impl JournalRead for SqliteJournal {
