@@ -199,6 +199,9 @@ pub(crate) async fn check_unchanged(
     let mut later = records.iter().filter(|r| r.seq > through);
     match (later.next(), later.next()) {
         (Some(only), None) if only.event.as_any().is::<AgentSpawned>() => Ok(()),
+        (None, _) => Err(Error::Journal(format!(
+            "agent {agent}: the journal did not return the resume's AgentSpawned after appending it"
+        ))),
         _ => Err(Error::Journal(format!(
             "agent {agent} was written to by another runtime while it was being resumed; resume \
              it again"
