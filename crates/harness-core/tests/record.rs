@@ -204,6 +204,7 @@ async fn record_refuses_events_that_are_not_the_agents_own_custom_durable_events
             agent,
             lineage: Lineage::root(),
             policy: "p".into(),
+            name: None,
             resumed: false,
             tool_use: None,
         })

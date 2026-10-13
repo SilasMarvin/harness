@@ -474,6 +474,40 @@ async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
     harness.shutdown().await;
 }
 
+/// Answers with its agent's name, or `unnamed`.
+struct SayName;
+
+#[async_trait]
+impl Policy for SayName {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        Ok(Arc::new(Message::assistant(session.cx().agent_name().unwrap_or("unnamed"))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_spawn_journals_the_name_it_was_given() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let agent = || Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(SayName));
+
+    let mut first = harness.spawn(agent().name("scout")).execute().await.unwrap();
+    assert_eq!(first.join().await.unwrap().text(), "scout");
+    let id = first.id();
+    let mut renamed = harness.spawn(agent().name("lead")).resume_from(id).execute().await.unwrap();
+    assert_eq!(renamed.join().await.unwrap().text(), "lead");
+    let mut unnamed = harness.spawn(agent()).resume_from(id).execute().await.unwrap();
+    assert_eq!(unnamed.join().await.unwrap().text(), "unnamed");
+
+    let names: Vec<Option<String>> = journal
+        .events_of(id)
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<AgentSpawned>())
+        .map(|s| s.name.clone())
+        .collect();
+    assert_eq!(names, vec![Some("scout".into()), Some("lead".into()), None]);
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_fails_for_a_running_or_unknown_agent() {
     let journal = MemoryJournal::new();
@@ -588,6 +622,7 @@ async fn crashed_run(journal: &MemoryJournal, messages: Vec<Message>) -> AgentId
         agent,
         lineage: Lineage::root(),
         policy: "p".into(),
+        name: None,
         resumed: false,
         tool_use: None,
     })];

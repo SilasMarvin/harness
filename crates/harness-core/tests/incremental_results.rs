@@ -176,6 +176,7 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
         agent: id,
         lineage: Lineage::root(),
         policy: "tool_loop".into(),
+        name: None,
         resumed: false,
         tool_use: None,
     })];

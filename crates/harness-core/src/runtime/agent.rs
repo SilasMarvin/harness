@@ -42,6 +42,7 @@ use crate::tool::ToolSet;
 #[derive(Clone)]
 pub struct Agent {
     pub(crate) provider: Arc<dyn Provider>,
+    name: Option<String>,
     pub(crate) instructions: Option<String>,
     pub(crate) tools: Vec<Arc<dyn crate::tool::DynTool>>,
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
@@ -57,6 +58,7 @@ impl Agent {
     pub fn new(provider: Arc<dyn Provider>, policy: Arc<dyn Policy>) -> Self {
         Self {
             provider,
+            name: None,
             instructions: None,
             tools: Vec::new(),
             spawn_mw: Vec::new(),
@@ -66,6 +68,15 @@ impl Agent {
             policy,
             params: ModelParams::default(),
         }
+    }
+
+    /// Give the agent a name, for people and tools reading its events: it is journaled on the
+    /// agent's [`AgentSpawned`] and read with [`Cx::agent_name`]. A name is a label, not an
+    /// identity: names need not be unique, and agents are addressed by id. A resumed agent takes
+    /// the name of the `Agent` it is resumed with.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// Give the agent a system prompt. A spawn puts it at the head of the agent's history, as a
@@ -202,6 +213,7 @@ impl Terminal<Spawn> for SpawnTerminal {
     async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
         let Agent {
             provider,
+            name,
             instructions,
             tools,
             spawn_mw: _,
@@ -257,7 +269,8 @@ impl Terminal<Spawn> for SpawnTerminal {
             shared.clone(),
             inbox.shared().clone(),
             compose(&shared.tool_mw, &tool_mw, shared.tool_terminal.clone()),
-        );
+        )
+        .named(name.clone());
         let writer = child_cx.inner.writer.clone();
         let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();
@@ -266,6 +279,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             agent: child_id,
             lineage: req.lineage,
             policy: policy.name().into_owned(),
+            name,
             resumed: is_resumed,
             tool_use: req.tool_use,
         });
