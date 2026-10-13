@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use async_trait::async_trait;
 use harness_core::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
