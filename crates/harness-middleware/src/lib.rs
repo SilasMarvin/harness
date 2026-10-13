@@ -13,7 +13,6 @@ pub mod rag;
 pub mod retry;
 pub mod schema;
 pub mod summarize;
-pub mod validate_output;
 
 pub use approval::Approval;
 pub use approval::Approver;
@@ -27,5 +26,3 @@ pub use retry::Retry;
 pub use schema::SchemaValidation;
 pub use summarize::Summarize;
 pub use summarize::estimate_tokens;
-pub use validate_output::OutputValidator;
-pub use validate_output::ValidateOutput;

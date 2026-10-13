@@ -74,7 +74,7 @@ flowchart LR
         tools["harness-tools<br/>read_file, write_file, edit, bash, task"]
         codemode["harness-codemode<br/>CodeTool: model-written JavaScript over tools"]
         skills["harness-skills<br/>skill descriptions and read_skill"]
-        mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
+        mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation"]
         jsonl["harness-journal-jsonl<br/>Journal"]
     end
 
@@ -203,7 +203,7 @@ A middleware receives the operation's input and a `Next`. It can rewrite the inp
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, seed messages, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
 | Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `Cache`, `Rag`, `LowerBlocks` |
 | Context | `Session::build_request`, before each model step | `ContextUpdateReq`: the history, `Cx` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
-| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | `ToolInvoke`: tool name, input, tool set, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation`, `ValidateOutput` |
+| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | `ToolInvoke`: tool name, input, tool set, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation` |
 
 Middleware sits in front of the journal, not behind it:
 

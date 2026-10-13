@@ -30,9 +30,7 @@ use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
-use harness_middleware::OutputValidator;
 use harness_middleware::SchemaValidation;
-use harness_middleware::ValidateOutput;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -67,13 +65,6 @@ impl Middleware<ToolCall> for Audit {
             "selected": invoke.tools.get(&invoke.name).map(|tool| tool.description().to_owned())
         }));
         next.run(invoke).await
-    }
-}
-struct Check;
-#[async_trait]
-impl OutputValidator for Check {
-    async fn validate(&self, _: &ToolInvoke, _: &ToolValue) -> std::result::Result<(), String> {
-        Ok(())
     }
 }
 struct Gate;
@@ -203,7 +194,6 @@ fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> H
     builder
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
-        .layer_tool(Arc::new(ValidateOutput::new(Arc::new(Check))))
         .build()
 }
 fn agent(

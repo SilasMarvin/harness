@@ -20,9 +20,7 @@ use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
-use harness_middleware::OutputValidator;
 use harness_middleware::SchemaValidation;
-use harness_middleware::ValidateOutput;
 use harness_policies::Chat;
 use harness_testing::EchoTool;
 use harness_testing::ScriptedProvider;
@@ -318,45 +316,6 @@ async fn approval_grant_runs_the_tool() {
     assert!(!is_error);
     assert_eq!(text, "counted");
     assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
-}
-
-struct RejectText(&'static str);
-
-#[async_trait::async_trait]
-impl OutputValidator for RejectText {
-    async fn validate(
-        &self,
-        _invoke: &harness_core::ToolInvoke,
-        output: &ToolValue,
-    ) -> Result<(), String> {
-        if output.to_string() == self.0 { Err(format!("output was {:?}", self.0)) } else { Ok(()) }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn validate_output_rejection_is_an_error() {
-    let (text, is_error) = run_one_call(
-        vec![Arc::new(CountingTool::default())],
-        Arc::new(ValidateOutput::new(Arc::new(RejectText("counted")))),
-        "count",
-        json!({}),
-    )
-    .await;
-    assert!(is_error);
-    assert!(text.contains("failed validation"), "got: {text}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn validate_output_passes_accepted_output() {
-    let (text, is_error) = run_one_call(
-        vec![Arc::new(CountingTool::default())],
-        Arc::new(ValidateOutput::new(Arc::new(RejectText("something else")))),
-        "count",
-        json!({}),
-    )
-    .await;
-    assert!(!is_error);
-    assert_eq!(text, "counted");
 }
 
 /// Takes `{"name": string, "tags": [integer]}`.
