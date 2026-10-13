@@ -60,7 +60,9 @@ enum Mode {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind")]
 enum Shape {
+    /// A circle.
     Circle { radius: f64 },
+    /// A square.
     Square { side: f64 },
 }
 
@@ -234,7 +236,7 @@ fn declarations(tools: Vec<Arc<dyn DynTool>>) -> String {
 
 /// The TypeScript of the section for the tool `name` in `description`.
 fn section<'a>(description: &'a str, name: &str) -> &'a str {
-    let heading = format!("\n### `{name}`\n");
+    let heading = format!("\n### tools.{name}\n");
     let start = description.find(&heading).unwrap_or_else(|| panic!("no {name} in {description}"));
     let rest = &description[start..];
     let code = rest.find("```ts\n").unwrap() + "```ts\n".len();
@@ -245,7 +247,7 @@ fn section<'a>(description: &'a str, name: &str) -> &'a str {
 #[test]
 fn rust_types_are_declared_as_the_typescript_they_serialize_to() {
     let description = description(vec![Arc::new(Typed)]);
-    assert!(description.contains("\n### `everything`\nTake every shape.\n\n```ts\n"));
+    assert!(description.contains("\n### tools.everything\nTake every shape.\n\n```ts\n"));
     let expected = r#"type EverythingNode = {
   // @integer
   value: number;
@@ -264,7 +266,11 @@ declare const tools: {
     scores: Record<string, number>;
     pair: [string, number];
     mode: "Fast" | "Slow";
-    shape: { radius: number; kind: "Circle"; } | { side: number; kind: "Square"; };
+    shape:
+      // A circle.
+      | { kind: "Circle"; radius: number; }
+      // A square.
+      | { kind: "Square"; side: number; };
     either: number | string;
     action: "Stop" | {
       Move: {
@@ -283,7 +289,11 @@ declare const tools: {
     // @integer @minimum 0 @maximum 255
     "a b"?: number | null;
     note?: string | null;
-  }): Promise<Array<{ radius: number; kind: "Circle"; } | { side: number; kind: "Square"; }>>;
+  }): Promise<Array<
+    // A circle.
+    | { kind: "Circle"; radius: number; }
+    // A square.
+    | { kind: "Square"; side: number; }>>;
 };"#;
     assert_eq!(section(&description, "everything"), expected);
 }
@@ -360,7 +370,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     {
         assert_eq!(section(&description, name), expected, "{name}");
     }
-    assert!(description.contains("\n### `bash`\nExecute a bash command"), "{description}");
+    assert!(description.contains("\n### tools.bash\nExecute a bash command"), "{description}");
 }
 
 /// Checks the declarations for the whole corpus with the TypeScript compiler, together with a
@@ -384,8 +394,8 @@ async function uses(): Promise<void> {
         const area: number = shape.kind === "Circle" ? shape.radius : shape.side;
     }
     const hits = await tools["mcp-search"]({ query: "q", filters: [{ field: "f", or: [] }] });
-    const deleted: unknown = await tools.delete({});
-    const shot: NativeImage = await tools.screenshot({});
+    const deleted: unknown = await tools.delete();
+    const shot: NativeImage = await tools.screenshot();
     image(shot);
     const plain: string = await tools["3d"]({ image: "x" });
     console.log(plain, deleted);
@@ -578,4 +588,5 @@ fn random_schemas_type_check() {
         .map(|n| format!("{n}: {}\n", source.lines().nth(n - 1).unwrap_or_default()))
         .collect();
     assert!(output.status.success(), "{errors}\n{context}");
+    assert!(!source.lines().any(|line| line.ends_with(' ')), "a line ends in a space");
 }

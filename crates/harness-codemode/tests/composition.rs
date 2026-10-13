@@ -289,9 +289,12 @@ async fn one_collection_drives_description_execution_and_native_ownership() -> R
     );
     let requests = provider.requests();
     let advertised = &requests[0].tools[0].description;
-    ensure!(advertised.contains("### `code`\nprivate\n"), "native code documentation was omitted");
     ensure!(
-        advertised.contains("### `lookup`\nother\n") && advertised.contains("  lookup(args:"),
+        advertised.contains("### tools.code\nprivate\n"),
+        "native code documentation was omitted"
+    );
+    ensure!(
+        advertised.contains("### tools.lookup\nother\n") && advertised.contains("  lookup(args:"),
         "second tool is missing from the model catalog"
     );
     let members = advertised
