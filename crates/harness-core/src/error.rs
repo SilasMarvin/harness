@@ -184,9 +184,12 @@ pub enum Stop {
 }
 
 impl ToolError {
-    /// A failure the model sees as `text`.
-    pub fn message(text: impl Into<String>) -> Self {
-        ToolError::Failed(ToolValue::text(text))
+    /// A failure the model sees as `text`, such as an error's message:
+    /// `.map_err(ToolError::message)?` fails a call with any error. A harness
+    /// [`Error`](enum@Error) needs no conversion: `?` alone keeps a cancellation a stop, which
+    /// this would turn into a failure.
+    pub fn message(text: impl std::fmt::Display) -> Self {
+        ToolError::Failed(ToolValue::text(text.to_string()))
     }
 }
 
