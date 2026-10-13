@@ -79,7 +79,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
         Arc::new(Prepare { finish: true, suffix: true }),
     )
     .instructions("trusted");
-    let mut uninterrupted = full.spawn(agent).history(seed()).execute().await.unwrap();
+    let mut uninterrupted = full.spawn(agent).seed(seed()).execute().await.unwrap();
     uninterrupted.join().await.unwrap();
     let expected = serde_json::to_value(&uninterrupted.snapshot().messages).unwrap();
     assert_eq!(uninterrupted.snapshot().turn, 4);
@@ -92,7 +92,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
         Arc::new(Prepare { finish: false, suffix: true }),
     )
     .instructions("trusted");
-    let mut handle = first.spawn(agent).history(seed()).execute().await.unwrap();
+    let mut handle = first.spawn(agent).seed(seed()).execute().await.unwrap();
     handle.join().await.unwrap();
     let id = handle.id();
     first.shutdown().await;
@@ -157,7 +157,7 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
             )
             .instructions("trusted"),
         )
-        .history(seed())
+        .seed(seed())
         .execute()
         .await
         .unwrap();
@@ -221,7 +221,7 @@ async fn invalid_context_and_forged_checkpoint_are_rejected_without_poisoning() 
             Agent::new(ScriptedProvider::new(vec![]), Arc::new(InvalidReplacements))
                 .instructions("trusted"),
         )
-        .history(seed())
+        .seed(seed())
         .execute()
         .await
         .unwrap();
@@ -265,7 +265,7 @@ async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_o
             )
             .instructions("trusted"),
         )
-        .history(seed())
+        .seed(seed())
         .execute()
         .await
         .unwrap();
@@ -411,7 +411,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
                     .layer_context(Arc::new(ReplaceContext))
                     .instructions("trusted"),
             )
-            .history(seed())
+            .seed(seed())
             .execute()
             .await
             .unwrap();
@@ -457,7 +457,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
                 )
                 .instructions("trusted"),
             )
-            .history(seed())
+            .seed(seed())
             .execute()
             .await
             .unwrap();
@@ -508,7 +508,7 @@ impl Policy for ChildCheckpoint {
                 )
                 .instructions("trusted"),
             )
-            .history(seed())
+            .seed(seed())
             .execute()
             .await?;
         let result = child.join().await?;
@@ -614,7 +614,7 @@ async fn cancellation_does_not_drop_preparation_and_durable_write_settles_before
                 .instructions("trusted")
                 .layer_context(Arc::new(ReplaceContext)),
         )
-        .history(seed())
+        .seed(seed())
         .execute()
         .await
         .unwrap();

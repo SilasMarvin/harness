@@ -81,7 +81,7 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
         .build();
     let mut parent = h
         .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Rolling)).instructions("trusted"))
-        .history(history())
+        .seed(history())
         .execute()
         .await
         .unwrap();
@@ -160,7 +160,7 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
                         .max_summary_bytes(100),
                 )),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -178,7 +178,7 @@ async fn oversized_source_fails_before_model_call() {
         .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(Arc::new(
             Summarize::new(provider.clone(), 0).keep_recent_tokens(0).max_input_bytes(10),
         )))
-        .history(history())
+        .seed(history())
         .execute()
         .await
         .unwrap();
@@ -248,7 +248,7 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
         let h = Harness::builder().build();
         let mut handle = h
             .spawn(Agent::new(ScriptedProvider::new([]), policy).layer_context(Arc::new(layer)))
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -337,7 +337,7 @@ async fn recent_suffix_extends_over_parallel_tool_results_and_preserves_all_syst
                         .keep_recent_tokens(0),
                 )),
         )
-        .history(seed)
+        .seed(seed)
         .execute()
         .await
         .unwrap();
@@ -363,7 +363,7 @@ async fn bound_is_checked_after_runtime_request_enrichment() {
         .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(Arc::new(
             Summarize::new(provider.clone(), 0).keep_recent_tokens(5).max_input_bytes(5000),
         )))
-        .history(history())
+        .seed(history())
         .execute()
         .await
         .unwrap();
@@ -385,7 +385,7 @@ async fn attached_summary_is_cancelled_by_parent_cancel_or_runtime_shutdown() {
                 Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
                     .layer_context(Arc::new(layer)),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -421,7 +421,7 @@ async fn a_single_aged_out_original_message_is_summarized() {
             Agent::new(ScriptedProvider::new([]), Arc::new(PrepareOnce))
                 .layer_context(Arc::new(Summarize::new(provider.clone(), 0).keep_recent_tokens(0))),
         )
-        .history(vec![
+        .seed(vec![
             Arc::new(Message::user("older request")),
             Arc::new(Message::user("current request")),
         ])
@@ -462,7 +462,7 @@ async fn estimated_trigger_is_exactly_below_at_or_above_shared_estimate() {
                         Summarize::new(provider.clone(), threshold).keep_recent_tokens(0),
                     )),
             )
-            .history(seed.clone())
+            .seed(seed.clone())
             .execute()
             .await
             .unwrap();
@@ -577,7 +577,7 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
                     Summarize::new(provider.clone(), 0).keep_recent_tokens(5).max_input_bytes(5000),
                 )),
         )
-        .history(seed)
+        .seed(seed)
         .execute()
         .await
         .unwrap();
@@ -651,7 +651,7 @@ async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_h
                     Summarize::new(summarizer.clone(), 10_000).keep_recent_tokens(0),
                 )),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -729,7 +729,7 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
                 Agent::new(ScriptedProvider::new([]), Arc::new(AcceptReasonedSummary))
                     .layer_context(Arc::new(summary)),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -809,7 +809,7 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
                 Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
                     .layer_context(Arc::new(summary)),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -834,7 +834,7 @@ async fn summary_preserves_explicit_output_budgets_and_rejects_zero_before_sampl
                             .params(ModelParams { max_tokens: requested, ..Default::default() }),
                     )),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();

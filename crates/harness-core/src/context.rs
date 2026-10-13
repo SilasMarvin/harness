@@ -415,7 +415,7 @@ impl Cx {
     /// runtime's shutdown ended it.
     ///
     /// Configure the returned builder with
-    /// [`prompt`](crate::SpawnBuilder::prompt) or [`history`](crate::SpawnBuilder::history), then
+    /// [`prompt`](crate::SpawnBuilder::prompt) or [`seed`](crate::SpawnBuilder::seed), then
     /// [`execute`](crate::SpawnBuilder::execute) it.
     pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
         crate::spawn::SpawnBuilder::new(self, agent)

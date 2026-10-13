@@ -73,7 +73,7 @@ async fn runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write(
                 Arc::new(Layer { name: "agent", log: log.clone(), change: true, retry: false }),
             ),
         )
-        .history(vec![
+        .seed(vec![
             Arc::new(Message::user("old")),
             Arc::new(Message::assistant("answer")),
             Arc::new(Message::user("latest")),

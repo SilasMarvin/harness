@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
     .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(0)));
     let mut handle = harness
         .spawn(agent)
-        .history(vec![
+        .seed(vec![
             Arc::new(Message::user("Please draft an itinerary.")),
             Arc::new(Message::assistant("I will draft it.")),
             Arc::new(Message::user("Include a quiet afternoon.")),

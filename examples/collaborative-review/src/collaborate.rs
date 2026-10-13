@@ -85,8 +85,8 @@ impl Tool for ReviewTool {
             format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
         let kickoff_msg = Arc::new(Message::user(kickoff));
 
-        let mut h1 = cx.spawn(a1).history(vec![kickoff_msg.clone()]).inbox(&m1).execute().await?;
-        let mut h2 = cx.spawn(a2).history(vec![kickoff_msg.clone()]).inbox(&m2).execute().await?;
+        let mut h1 = cx.spawn(a1).seed(vec![kickoff_msg.clone()]).inbox(&m1).execute().await?;
+        let mut h2 = cx.spawn(a2).seed(vec![kickoff_msg.clone()]).inbox(&m2).execute().await?;
 
         // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.

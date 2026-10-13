@@ -220,14 +220,14 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_fails_if_that_turn_fai
     ];
     let provider = ScriptedProvider::new(vec![Step::text("seed answered")]);
     let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
-    let mut service = harness.spawn(agent).history(interrupted.clone()).execute().await.unwrap();
+    let mut service = harness.spawn(agent).seed(interrupted.clone()).execute().await.unwrap();
     service.close();
     assert_eq!(service.join().await.unwrap().text(), "seed answered");
     assert_eq!(provider.calls(), 1);
 
     let failing = ScriptedProvider::new(vec![Step::error("boom")]);
     let agent = Agent::new(failing, Arc::new(Service::new()));
-    let mut service = harness.spawn(agent).history(interrupted).execute().await.unwrap();
+    let mut service = harness.spawn(agent).seed(interrupted).execute().await.unwrap();
     assert!(matches!(service.join().await, Err(harness_core::Error::Provider(_))));
     harness.shutdown().await;
 }

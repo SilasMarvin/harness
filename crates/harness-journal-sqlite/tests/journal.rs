@@ -511,7 +511,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
             Agent::new(ScriptedProvider::new(vec![]), Arc::new(CheckpointContext))
                 .instructions("trusted"),
         )
-        .history(seed.into_iter().map(Arc::new).collect())
+        .seed(seed.into_iter().map(Arc::new).collect())
         .execute()
         .await
         .unwrap();

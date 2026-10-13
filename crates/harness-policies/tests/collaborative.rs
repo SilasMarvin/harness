@@ -49,7 +49,7 @@ async fn interrupt_before_first_call_ends_without_calling_model() {
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()));
     let seed = vec![Arc::new(Message::user("hi")), Arc::new(Message::assistant("earlier"))];
-    let mut handle = harness.spawn(agent).history(seed).inbox(&mailbox).execute().await.unwrap();
+    let mut handle = harness.spawn(agent).seed(seed).inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -220,7 +220,7 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
             Arc::new(Message::user("another turn")),
         ]);
     }
-    let mut handle = harness.spawn(agent).history(seed).execute().await.unwrap();
+    let mut handle = harness.spawn(agent).seed(seed).execute().await.unwrap();
     let started = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.is_ok();
     let terminal_finished = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
