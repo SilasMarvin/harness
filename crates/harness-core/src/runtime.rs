@@ -185,8 +185,8 @@ impl Harness {
 }
 
 /// Dropping a harness stops its agents as [`shutdown`](Harness::shutdown) does, without waiting
-/// for them: their `AgentFinished` events and the observers' last events may be lost. The runtime
-/// releases the journal once they have stopped. Call `shutdown` first.
+/// for them: their `AgentFinished` events may be lost. Once they have stopped, the runtime releases
+/// the journal and subscriptions end. Call `shutdown` first.
 impl Drop for Harness {
     fn drop(&mut self) {
         self.stop_agents();
