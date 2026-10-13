@@ -177,7 +177,7 @@ async fn a_mailbox_takes_one_agent() {
     let after = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
     assert!(matches!(after, Err(Error::InvalidSpawn(_))), "got: {:?}", after.err());
     drop(mailbox);
-    let err = harness.send(&first.address(), text("late")).await.unwrap_err();
+    let err = harness.send(first.address(), text("late")).await.unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     harness.shutdown().await;
 }
@@ -189,8 +189,8 @@ async fn runtime_stamps_the_sender() {
     let address = handle.address();
     let sender = Cx::for_test(&harness);
 
-    harness.send(&address, text("from outside")).await.unwrap();
-    sender.send(&address, text("from an agent")).await.unwrap();
+    harness.send(address, text("from outside")).await.unwrap();
+    sender.send(address, text("from an agent")).await.unwrap();
     address.send(Signal::Interrupt).await.unwrap();
 
     let senders = handle.join().await.unwrap().text();
@@ -203,7 +203,7 @@ async fn request_is_answered_by_reply_without_entering_the_inbox() {
     let harness = Harness::builder().build();
     let responder = harness.spawn(agent(Responder)).prompt("").execute().await.unwrap();
     let mut requester = harness
-        .spawn(agent(Requester { to: responder.address() }))
+        .spawn(agent(Requester { to: responder.address().clone() }))
         .prompt("")
         .execute()
         .await
@@ -277,7 +277,7 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
     let main = harness.endpoint();
     let told = Arc::new(tokio::sync::Notify::new());
     let mut handle = harness.spawn(agent(FinishWhenTold(told.clone()))).execute().await.unwrap();
-    let to = handle.address();
+    let to = handle.address().clone();
     main.send(&to, text("unread")).await.unwrap();
     to.send(Signal::Interrupt).await.unwrap();
     // The request is queued when first polled, before the agent is told to finish.
@@ -413,7 +413,7 @@ async fn cancelling_the_requester_ends_the_wait() {
 async fn replying_to_an_unrequested_delivery_fails() {
     let harness = Harness::builder().build();
     let mut responder = harness.spawn(agent(Responder)).prompt("").execute().await.unwrap();
-    harness.send(&responder.address(), text("no reply wanted")).await.unwrap();
+    harness.send(responder.address(), text("no reply wanted")).await.unwrap();
 
     let result = responder.join().await;
     assert!(matches!(result, Err(Error::NoReplyTo)), "got: {result:?}");
@@ -461,7 +461,7 @@ async fn delivery_to_an_unknown_or_finished_agent_fails() {
     assert!(matches!(err, Error::UnknownAgent(id) if id == stranger), "got: {err:?}");
 
     let mut handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
-    let address = handle.address();
+    let address = handle.address().clone();
     address.send(Signal::Interrupt).await.unwrap();
     handle.join().await.unwrap();
     let err = harness.send(&address, text("too late")).await.unwrap_err();
@@ -475,7 +475,7 @@ async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
 
     let rx = harness.subscribe();
     let dropped = harness.spawn(agent(Recorder)).execute().await.unwrap();
-    let dropped_address = dropped.address();
+    let dropped_address = dropped.address().clone();
     drop(dropped);
     harness.send(&dropped_address, text("hi")).await.unwrap();
     dropped_address.send(Signal::Interrupt).await.unwrap();
@@ -483,7 +483,7 @@ async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
 
     let closed = harness.spawn(agent(Recorder)).execute().await.unwrap();
     closed.close();
-    let err = harness.send(&closed.address(), text("hi")).await.unwrap_err();
+    let err = harness.send(closed.address(), text("hi")).await.unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     harness.shutdown().await;
 }
@@ -521,7 +521,8 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     let harness = Harness::builder().build();
     let responder = harness.spawn(agent(SlowResponder)).prompt("").execute().await.unwrap();
     let (done, outcome) = tokio::sync::oneshot::channel();
-    let requester = ReportingRequester { to: responder.address(), done: Mutex::new(Some(done)) };
+    let requester =
+        ReportingRequester { to: responder.address().clone(), done: Mutex::new(Some(done)) };
     let requester = harness.spawn(agent(requester)).prompt("").execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     drop(requester);
@@ -549,7 +550,7 @@ async fn a_request_to_an_agent_that_finishes_without_replying_fails_with_no_repl
     let me = harness.endpoint();
     let recipient = harness.spawn(agent(TakeOneAndQuit)).execute().await.unwrap();
     let to = recipient.address();
-    let result = me.request(&to, text("hello?"), Duration::MAX).await;
+    let result = me.request(to, text("hello?"), Duration::MAX).await;
     assert!(matches!(result, Err(Error::NoReply(id)) if id == to.id()), "got: {result:?}");
     harness.shutdown().await;
 }
@@ -572,7 +573,7 @@ async fn an_endpoint_requests_from_agents_and_receives_their_sends() {
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let responder = harness.spawn(agent(Responder)).execute().await.unwrap();
-    let reply = main.request(&responder.address(), text("ping"), Duration::MAX).await.unwrap();
+    let reply = main.request(responder.address(), text("ping"), Duration::MAX).await.unwrap();
     assert_eq!((reply.text(), reply.from()), ("re: ping".to_string(), Some(responder.id())));
 
     let cx = Cx::for_test(&harness);

@@ -154,8 +154,8 @@ impl AgentHandle {
     }
 
     /// The agent's address.
-    pub fn address(&self) -> Address {
-        self.address.clone()
+    pub fn address(&self) -> &Address {
+        &self.address
     }
 
     /// Cancel the agent and its descendants.

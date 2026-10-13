@@ -298,7 +298,7 @@ async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
     let handle = harness.spawn(agent).execute().await.unwrap();
     let main = harness.endpoint();
     let result =
-        main.request(&handle.address(), harness_core::text_content("q"), Duration::MAX).await;
+        main.request(handle.address(), harness_core::text_content("q"), Duration::MAX).await;
     assert!(matches!(result, Err(Error::NoReply(_))), "{result:?}");
     let finished = journal.events_of(handle.id()).iter().any(|e| e.as_any().is::<AgentFinished>());
     assert!(finished, "so resuming the agent now journals after its AgentFinished");
