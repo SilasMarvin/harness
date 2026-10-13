@@ -4,7 +4,7 @@
 //! Subscription queues are bounded. On overflow a queue drops its oldest telemetry event, or its
 //! oldest event when it holds only durable ones, so a slow subscriber keeps lifecycle and message
 //! events for as long as it has telemetry to lose. The subscriber then receives an
-//! [`ObserverLagged`] counting the dropped events before the events that survived. Agents never
+//! [`Lagged`] counting the dropped events before the events that survived. Agents never
 //! block on a subscriber.
 
 use std::collections::VecDeque;
@@ -20,7 +20,7 @@ use futures::Stream;
 use futures::StreamExt;
 
 use crate::event::Event;
-use crate::event::ObserverLagged;
+use crate::event::Lagged;
 
 /// Every event emitted after [`Harness::subscribe`](crate::Harness::subscribe) created it, in
 /// each agent's order, ending once [`Harness::shutdown`](crate::Harness::shutdown) has emitted the
@@ -29,7 +29,7 @@ use crate::event::ObserverLagged;
 /// A slow subscriber never blocks agents. Its queue holds
 /// [`RuntimeConfig::subscription_capacity`](crate::RuntimeConfig::subscription_capacity) events;
 /// when it overflows, the subscription misses events, telemetry before durable events and oldest
-/// first, and next receives an [`ObserverLagged`] saying how many. Dropping it unsubscribes.
+/// first, and next receives a [`Lagged`] saying how many. Dropping it unsubscribes.
 pub struct Events {
     queue: Arc<Queue>,
 }
@@ -50,7 +50,7 @@ impl Stream for Events {
         let mut state = self.queue.state.lock();
         if state.dropped > 0 {
             let dropped = std::mem::take(&mut state.dropped);
-            return Poll::Ready(Some(Arc::new(ObserverLagged { dropped })));
+            return Poll::Ready(Some(Arc::new(Lagged { dropped })));
         }
         if let Some(ev) = state.events.pop_front() {
             return Poll::Ready(Some(ev));
@@ -212,7 +212,7 @@ mod tests {
     }
 
     fn lag_count(ev: &Arc<dyn Event>) -> Option<u64> {
-        let lagged = ev.as_any().downcast_ref::<ObserverLagged>()?;
+        let lagged = ev.as_any().downcast_ref::<Lagged>()?;
         assert_eq!(ev.agent(), None);
         Some(lagged.dropped)
     }
@@ -261,7 +261,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn overflow_drops_telemetry_before_durable_events() {
-        let telemetry = || -> Arc<dyn Event> { Arc::new(ObserverLagged { dropped: 0 }) };
+        let telemetry = || -> Arc<dyn Event> { Arc::new(Lagged { dropped: 0 }) };
         let (q, mut events) = queue(2);
         let (durable, delta, later) = (ev(), telemetry(), ev());
         push(&q, durable.clone());

@@ -7,7 +7,7 @@ pub struct RuntimeConfig {
     /// per dispatch: agents dispatching concurrently each get this many. Default 16.
     pub max_tool_concurrency: NonZeroUsize,
     /// Events each [`Events`](crate::Events) subscription may have queued before one is dropped
-    /// and the subscription is sent an [`ObserverLagged`](crate::ObserverLagged). Default 1024.
+    /// and the subscription is sent a [`Lagged`](crate::Lagged). Default 1024.
     pub subscription_capacity: NonZeroUsize,
 }
 

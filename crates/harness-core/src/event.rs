@@ -29,7 +29,7 @@ use crate::provider::Usage;
 #[typetag::serde(tag = "event")]
 pub trait Event: sealed::Sealed + std::fmt::Debug + Send + Sync + 'static {
     /// The agent the event belongs to; `None` for an event about the runtime as a whole, such as
-    /// [`ObserverLagged`].
+    /// [`Lagged`].
     fn agent(&self) -> Option<AgentId>;
 
     /// Whether the runtime journals this event.
@@ -66,7 +66,7 @@ sealed!(
     ModelCallCompleted,
     ModelCallFailed,
     DeliveryDropped,
-    ObserverLagged,
+    Lagged,
     Custom,
     UnknownEvent,
 );
@@ -487,13 +487,13 @@ pub enum DropReason {
 /// contiguous: events it receives next may have been emitted before some of them. It concerns the
 /// runtime rather than one agent, so [`agent`](Event::agent) is `None`.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ObserverLagged {
+pub struct Lagged {
     /// Number of events discarded.
     pub dropped: u64,
 }
 
-#[typetag::serde(name = "observer_lagged")]
-impl Event for ObserverLagged {
+#[typetag::serde(name = "lagged")]
+impl Event for Lagged {
     fn agent(&self) -> Option<AgentId> {
         None
     }

@@ -842,7 +842,7 @@ async fn a_lagging_subscription_is_told_how_many_events_it_missed() {
     harness.shutdown().await;
 
     let seen = log.await.unwrap().seen;
-    let lagged: Vec<_> = seen.iter().filter(|(_, l)| l == "observer_lagged").collect();
+    let lagged: Vec<_> = seen.iter().filter(|(_, l)| l == "lagged").collect();
     assert!(!lagged.is_empty(), "{seen:?}");
     assert!(lagged.iter().all(|(agent, _)| agent.is_none()));
     assert_eq!(seen.last().unwrap().1, "agent_finished", "the newest event survives");
