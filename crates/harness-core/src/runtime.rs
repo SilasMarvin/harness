@@ -75,7 +75,7 @@ pub(crate) struct RuntimeShared {
 
 impl RuntimeShared {
     pub(crate) fn mailbox(&self) -> Mailbox {
-        Mailbox::reserve(self.router.clone())
+        Mailbox::reserve(self.router.clone(), Some(self.events.downgrade()))
     }
 
     pub(crate) fn journal(&self) -> Arc<dyn Journal> {

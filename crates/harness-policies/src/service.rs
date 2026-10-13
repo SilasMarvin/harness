@@ -24,7 +24,8 @@ use crate::start;
 /// final message is the reply, and a failed turn is answered with
 /// [`reply_error`](harness_core::Cx::reply_error), so the request fails with
 /// [`Error::ErrorReply`]. A request whose sender stopped waiting before its turn
-/// ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn)) is skipped.
+/// ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn)) is skipped with
+/// [`Session::discard`], which reports it.
 ///
 /// Input the service is spawned with that the model has yet to answer ([`Start::Unanswered`]) is
 /// served first, before any delivery; if that turn fails, the agent fails, since nobody else would
@@ -82,6 +83,7 @@ impl Policy for Service {
                 Err(e) => return Err(e),
             };
             if delivery.is_withdrawn() {
+                session.discard(delivery);
                 continue;
             }
             session.push(Message::new(Role::User, clone_content(delivery.content()))).await?;

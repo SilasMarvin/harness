@@ -20,12 +20,15 @@ use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::event::DeliveryDropped;
+use crate::event::DropReason;
 use crate::event::MessageAppended;
 use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
 use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallRequested;
+use crate::mailbox::Delivery;
 use crate::mailbox::Inbox;
 use crate::mailbox::Signal;
 use crate::middleware::ContextUpdate;
@@ -668,6 +671,30 @@ impl Session {
     /// Next queued signal, without waiting.
     pub fn try_signal(&mut self) -> Option<Signal> {
         self.inbox.try_recv()
+    }
+
+    /// Drop `delivery` without handling it, and say so. Observers see a [`DeliveryDropped`],
+    /// reason [`Withdrawn`](DropReason::Withdrawn) for a request whose sender has stopped waiting
+    /// and [`Discarded`](DropReason::Discarded) otherwise. A request whose sender still waits is
+    /// answered with an error reply, so its `request` fails at once with [`Error::ErrorReply`]
+    /// rather than waiting out its timeout.
+    pub fn discard(&self, delivery: Delivery) {
+        let withdrawn = delivery.reply_to().is_some()
+            && (delivery.is_withdrawn()
+                || crate::mailbox::reply(
+                    &self.cx.inner.rt.router,
+                    self.cx.agent_id(),
+                    &delivery,
+                    text_content("the recipient discarded the request"),
+                    true,
+                )
+                .is_err());
+        self.cx.telemetry(DeliveryDropped {
+            agent: self.cx.agent_id(),
+            from: delivery.from(),
+            correlation: delivery.correlation(),
+            reason: if withdrawn { DropReason::Withdrawn } else { DropReason::Discarded },
+        });
     }
 }
 

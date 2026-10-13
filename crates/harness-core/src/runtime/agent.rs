@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::FutureExt;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -197,11 +198,16 @@ struct Running {
     id: AgentId,
     inbox: Arc<InboxShared>,
     router: Arc<Router>,
+    /// Reports deliveries still queued, as when the spawn failed after taking its mailbox.
+    events: UnboundedSender<Arc<dyn Event>>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.router.unregister(self.id);
+        for dropped in self.inbox.discard_queued(self.id) {
+            let _ = self.events.send(Arc::new(dropped));
+        }
         self.inbox.finish();
     }
 }
@@ -255,7 +261,8 @@ impl Terminal<Spawn> for SpawnTerminal {
         };
         let address = mailbox.address();
         let (child_id, inbox, router) = mailbox.take()?;
-        let running = Running { id: child_id, inbox: inbox.shared().clone(), router };
+        let events = shared.events.clone();
+        let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };
         let scope = req.parent_scope.child();
         let live = req.reservation;
         let scopes = req.scopes;
@@ -326,6 +333,10 @@ impl Terminal<Spawn> for SpawnTerminal {
                         Err(Error::Join(format!("policy panicked: {}", panic_message(&panic))))
                     });
                 running.inbox.close();
+                // Reported now so the events precede the agent's `AgentFinished`.
+                for dropped in running.inbox.discard_queued(child_id) {
+                    agent_cx.telemetry(dropped);
+                }
                 let cause = agent_cx.cancel_cause();
                 // Sub-agents never outlive their parent.
                 agent_cx.inner.children.close().await;

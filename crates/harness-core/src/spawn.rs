@@ -94,7 +94,8 @@ impl Spawner for Harness {
                     }
                     // Claim the id before reading its journal, so no other writer can append to
                     // it between the read and the claim.
-                    let mailbox = Mailbox::adopt(self.shared.router.clone(), id)?;
+                    let events = Some(self.shared.events.downgrade());
+                    let mailbox = Mailbox::adopt(self.shared.router.clone(), id, events)?;
                     let records = load_records(&self.shared, id).await?;
                     if records.is_empty() {
                         return Err(Error::Journal(format!("no journal records for agent {id}")));

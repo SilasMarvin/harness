@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::cancel::CancelCause;
 use crate::content::Content;
@@ -64,6 +65,7 @@ sealed!(
     ToolCallCompleted,
     ModelCallCompleted,
     ModelCallFailed,
+    DeliveryDropped,
     ObserverLagged,
     Custom,
     Unknown,
@@ -435,6 +437,48 @@ impl Event for ModelCallFailed {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// Telemetry: a delivery queued in an agent's inbox was discarded without being handled, though
+/// its `send` had succeeded. A request's sender also learns of it from its failed `request`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeliveryDropped {
+    /// The agent whose inbox held the delivery: the recipient.
+    pub agent: AgentId,
+    /// The sender, as [`Delivery::from`](crate::Delivery::from) reports it.
+    pub from: Option<AgentId>,
+    /// The request's [`correlation`](crate::Delivery::correlation); `None` for a plain send.
+    pub correlation: Option<Uuid>,
+    /// Why it was discarded.
+    pub reason: DropReason,
+}
+
+#[typetag::serde(name = "delivery_dropped")]
+impl Event for DeliveryDropped {
+    fn agent(&self) -> Option<AgentId> {
+        Some(self.agent)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Why a [`DeliveryDropped`] delivery was discarded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DropReason {
+    /// It was still queued when its recipient stopped: the agent finished, its spawn failed after
+    /// taking the [`Mailbox`](crate::Mailbox) reserving the id, or that mailbox was dropped before
+    /// any agent took it.
+    Finished,
+    /// It was a request whose sender had stopped waiting, and the recipient's policy discarded
+    /// it ([`Delivery::is_withdrawn`](crate::Delivery::is_withdrawn)).
+    Withdrawn,
+    /// The recipient's policy discarded it with
+    /// [`Session::discard`](crate::Session::discard). A request among them was answered with an
+    /// error reply.
+    Discarded,
 }
 
 /// Telemetry sent only to an [`Observer`](crate::Observer) whose queue overflowed: `dropped`
