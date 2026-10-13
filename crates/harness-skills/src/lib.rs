@@ -17,7 +17,9 @@
 //!     prompt: "Trace changed behavior through its callers. Report concrete failures.".into(),
 //! }])?;
 //! let provider = ScriptedProvider::new([]);
-//! let agent = skills.attach(Agent::new(provider, Arc::new(Chat)), "You are a Rust reviewer.")?;
+//! let agent = Agent::new(provider, Arc::new(Chat))
+//!     .instructions(skills.instructions("You are a Rust reviewer."))
+//!     .tool(Arc::new(skills));
 //! let harness = Harness::builder().build();
 //! let mut handle = harness.spawn(agent).prompt("Review this change.").execute().await?;
 //! let reply = handle.join().await?;
@@ -25,7 +27,7 @@
 //! # }
 //! ```
 //!
-//! Each catalog is supplied by the application and bound to its agent's `read_skill` tool.
+//! Each catalog is supplied by the application and is itself its agent's `read_skill` tool.
 //! Different agents can use different catalogs in the same runtime. No filesystem discovery or
 //! runtime extension is needed.
 
@@ -34,15 +36,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Tool;
 use harness_core::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-
-const READ_SKILL: &str = "read_skill";
 
 /// Instructions advertised by a description and loaded by a stable name.
 #[derive(Clone, Debug)]
@@ -55,7 +54,16 @@ pub struct Skill {
     pub prompt: String,
 }
 
-/// An immutable, cheaply cloneable catalog of skills.
+/// An immutable, cheaply cloneable catalog of skills, and the `read_skill` tool that loads them.
+///
+/// Give an agent both halves: [`instructions`](Self::instructions) puts the descriptions in its
+/// system prompt, and the catalog itself, added with
+/// [`Agent::tool`](harness_core::Agent::tool), returns a skill's full prompt when the model calls
+/// `read_skill` with its exact, case-sensitive name. An unknown name or invalid arguments fail the
+/// call. An agent that already has a tool named `read_skill` fails to spawn.
+///
+/// Adding the tool for an empty catalog is harmless, since every read fails as unknown, but
+/// leaving it out keeps the request's tools unchanged; the caller decides.
 #[derive(Clone, Debug)]
 pub struct Skills {
     catalog: Arc<Catalog>,
@@ -67,7 +75,7 @@ struct Catalog {
     descriptions: String,
 }
 
-/// A catalog or agent configuration that cannot be attached.
+/// Why a catalog could not be built.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
     /// A lookup name is empty or contains only whitespace.
@@ -76,9 +84,6 @@ pub enum Error {
     /// Two skills have the same exact lookup name.
     #[error("duplicate skill name: {0}")]
     DuplicateName(String),
-    /// The agent already has a tool named `read_skill`.
-    #[error("agent already has a read_skill tool")]
-    ReadSkillAlreadyRegistered,
 }
 
 #[derive(Serialize)]
@@ -116,13 +121,16 @@ impl Skills {
         Ok(Self { catalog: Arc::new(Catalog { by_name, descriptions }) })
     }
 
-    /// Compose base instructions and this catalog's descriptions, excluding full prompt bodies.
-    /// An empty catalog returns the supplied instructions unchanged.
+    /// Compose `base` instructions and this catalog's descriptions, excluding full prompt bodies.
+    /// An empty catalog returns `base` unchanged.
     ///
-    /// This does not update an agent. Applications migrating a resumed agent can use this text
-    /// in a durable context update while retaining its conversation history.
-    pub fn instructions(&self, instructions: impl Into<String>) -> String {
-        let mut instructions = instructions.into();
+    /// This does not update an agent: pass the text to
+    /// [`Agent::instructions`](harness_core::Agent::instructions), which journals it at spawn, or
+    /// have a policy put it in each request so a resumed agent sees the current catalog.
+    /// Applications migrating a resumed agent's journaled instructions can use this text in a
+    /// durable context update while retaining its conversation history.
+    pub fn instructions(&self, base: impl Into<String>) -> String {
+        let mut instructions = base.into();
         if !self.catalog.by_name.is_empty() {
             if !instructions.is_empty() {
                 instructions.push_str("\n\n");
@@ -131,53 +139,22 @@ impl Skills {
         }
         instructions
     }
-
-    /// Set `agent`'s system instructions to `instructions` followed by this catalog's descriptions,
-    /// and register its `read_skill` tool. The supplied instructions replace any previously set on
-    /// the agent. An empty catalog sets only those instructions and registers no tool.
-    ///
-    /// Rejects an agent already holding `read_skill`, including one previously attached to a
-    /// catalog. Existing tools and middleware are retained. Names are case-sensitive.
-    ///
-    /// Instructions are journaled at spawn and retained by the reference summarizer. Resume keeps
-    /// the journaled instructions rather than applying these again; attach the same catalog when
-    /// resuming. A custom context policy decides whether to retain descriptions and loaded prompts.
-    pub fn attach(&self, agent: Agent, instructions: impl Into<String>) -> Result<Agent, Error> {
-        self.register_reader(agent.instructions(self.instructions(instructions)))
-    }
-
-    /// Register the catalog-bound `read_skill` tool without changing instructions or middleware.
-    /// An empty catalog registers no tool. An existing `read_skill` tool is an error.
-    ///
-    /// Policies that compose their own system prompt can use this with [`Self::instructions`]
-    /// on each request, including after resume, rather than storing a construction-time prompt.
-    pub fn register_reader(&self, agent: Agent) -> Result<Agent, Error> {
-        if agent.tools().iter().any(|tool| tool.name() == READ_SKILL) {
-            return Err(Error::ReadSkillAlreadyRegistered);
-        }
-        if self.catalog.by_name.is_empty() {
-            return Ok(agent);
-        }
-        Ok(agent.tool(Arc::new(ReadSkill(self.clone()))))
-    }
 }
-
-struct ReadSkill(Skills);
 
 /// What `read_skill` takes.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ReadSkillInput {
+pub struct ReadSkillInput {
     /// The skill's exact name, as the system prompt lists it.
-    name: String,
+    pub name: String,
 }
 
-impl Tool for ReadSkill {
+impl Tool for Skills {
     type Input = ReadSkillInput;
     type Output = String;
 
     fn name(&self) -> &str {
-        READ_SKILL
+        "read_skill"
     }
 
     fn description(&self) -> &str {
@@ -185,7 +162,7 @@ impl Tool for ReadSkill {
     }
 
     async fn call(&self, input: ReadSkillInput, _cx: Cx) -> Result<String, ToolError> {
-        match self.0.catalog.by_name.get(&input.name) {
+        match self.catalog.by_name.get(&input.name) {
             Some(skill) => Ok(skill.prompt.clone()),
             None => Err(ToolError::message(format!("unknown skill: {}", input.name))),
         }
