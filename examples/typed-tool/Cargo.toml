@@ -1,0 +1,22 @@
+[package]
+name = "typed-tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Two typed tools: one stateless, one keeping state across calls."
+
+[[bin]]
+name = "typed-tool"
+path = "src/main.rs"
+
+[dependencies]
+harness-core        = { workspace = true }
+harness-middleware  = { workspace = true }
+harness-policies    = { workspace = true }
+harness-anthropic   = { workspace = true }
+tokio               = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+anyhow              = { workspace = true }
+schemars            = { workspace = true }
+serde               = { workspace = true }
