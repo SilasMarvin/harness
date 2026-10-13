@@ -117,7 +117,7 @@ impl CodeToolBuilder {
                 return Err(Error::DuplicateTool(name.clone()));
             }
         }
-        let description = description(&self.tools);
+        let description = description(&self.tools, self.vm.limits());
         let tools = Arc::new(ToolSet::new(self.tools));
         Ok(CodeTool { vm: self.vm, name: self.name, tools, description, names })
     }
