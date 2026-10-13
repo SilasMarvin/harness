@@ -54,7 +54,6 @@ pub use content::json_content;
 pub use content::render_text;
 pub use content::text_content;
 pub use context::Cx;
-pub use context::Extensions;
 pub use error::Error;
 pub use error::Limit;
 pub use error::Result;

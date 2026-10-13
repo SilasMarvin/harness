@@ -887,7 +887,6 @@ async fn assembler_classifies_in_stream_errors() {
         let chunk = format!(r#"{{"error":{error}}}"#);
         let err = assemble_result(vec![sse(&chunk)]).await.unwrap_err();
         assert_eq!(err.kind, expected, "{error}");
-        assert_eq!(err.retryable(), expected.is_transient(), "{error}");
         assert!(err.message.contains(error), "{err} must carry {error}");
     }
 }

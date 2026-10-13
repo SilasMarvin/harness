@@ -11,6 +11,7 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::Signal;
+use harness_core::ToolChoice;
 
 use crate::Action;
 use crate::Start;
@@ -81,7 +82,8 @@ impl Policy for Collaborative {
                 continue;
             }
 
-            let request = session.build_request().await?.force_tool_call();
+            let mut request = session.build_request().await?;
+            request.params.tool_choice = Some(ToolChoice::Required);
             let outcome = session.step(request).await?;
             let exit = self
                 .exit_on_tool
@@ -107,6 +109,8 @@ fn succeeded(session: &Session, outcome: &Outcome, name: &str) -> bool {
     session.tool_results(outcome).into_iter().any(|r| !r.is_error && ids.contains(&r.id.as_str()))
 }
 
+/// The history's latest assistant message, whether a reply or seeded, or an empty one.
 fn last_assistant(session: &Session) -> Arc<Message> {
-    session.last_assistant().unwrap_or_else(|| Arc::new(Message::assistant("")))
+    let latest = session.history().iter().rev().find(|m| m.role == Role::Assistant);
+    latest.cloned().unwrap_or_else(|| Arc::new(Message::assistant("")))
 }

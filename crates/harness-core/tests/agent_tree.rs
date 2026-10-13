@@ -46,7 +46,7 @@ struct Nest {
 impl Policy for Nest {
     async fn run(&self, session: Session) -> Result<Arc<Message>> {
         let cx = session.cx();
-        self.seen.lock().unwrap().push((cx.agent_id(), cx.lineage().clone(), cx.depth()));
+        self.seen.lock().unwrap().push((cx.agent_id(), cx.lineage().clone(), cx.lineage().depth()));
         if self.levels > 1 {
             let child = Nest { seen: self.seen.clone(), levels: self.levels - 1 };
             cx.spawn(agent(child)).prompt("").execute().await?.join().await?;
@@ -106,9 +106,9 @@ struct MaxDepth {
 #[async_trait]
 impl Middleware<Spawn> for MaxDepth {
     async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
-        self.seen.lock().unwrap().push((req.parent(), req.depth()));
-        assert_eq!(req.lineage().depth(), req.depth());
-        if req.depth() > self.max {
+        let depth = req.lineage().depth();
+        self.seen.lock().unwrap().push((req.lineage().parent(), depth));
+        if depth > self.max {
             return Err(Error::BudgetExceeded { limit: Limit::Depth, max: 0, spent: 0 });
         }
         next.run(req).await

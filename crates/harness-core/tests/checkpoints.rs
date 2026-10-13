@@ -56,7 +56,7 @@ impl Policy for Prepare {
             let request = session.build_request().await?;
             return Ok(session.call(request).await?.message);
         }
-        Ok(session.last_assistant().unwrap())
+        Ok(session.last_reply().unwrap().outcome.message.clone())
     }
 }
 struct Continue;
@@ -524,7 +524,7 @@ impl Policy for InspectLineage {
         assert_eq!(session.cx().turn(), 3);
         let context = session.history().to_vec();
         session.checkpoint_context(context).await?;
-        Ok(session.last_assistant().unwrap())
+        Ok(session.last_reply().unwrap().outcome.message.clone())
     }
 }
 #[tokio::test]

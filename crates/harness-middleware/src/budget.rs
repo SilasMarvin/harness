@@ -82,8 +82,9 @@ impl Middleware<Spawn> for Budget {
             max: max as u64,
             spent: spent as u64,
         };
-        if let Some(max) = self.max_depth.filter(|&max| req.depth() > max) {
-            return Err(exceeded(Limit::Depth, max, req.depth()));
+        let depth = req.lineage().depth();
+        if let Some(max) = self.max_depth.filter(|&max| depth > max) {
+            return Err(exceeded(Limit::Depth, max, depth));
         }
         if let Some(max) = self.max_live.filter(|&max| req.live_agents() > max) {
             return Err(exceeded(Limit::Live, max, req.live_agents()));

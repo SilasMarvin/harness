@@ -61,7 +61,7 @@ impl Middleware<ToolCall> for Calls {
     ) -> harness_core::Result<ToolValue, ToolError> {
         let call = Call {
             id: invoke.id().to_string(),
-            depth: invoke.depth(),
+            depth: invoke.cx.tool_depth(),
             tool_use: invoke.cx.tool_use_id().map(str::to_string),
             name: invoke.name.clone(),
         };

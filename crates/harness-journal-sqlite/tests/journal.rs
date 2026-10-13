@@ -385,8 +385,9 @@ impl harness_core::Policy for Answer {
         &self,
         mut session: harness_core::Session,
     ) -> Result<Arc<harness_core::Message>, Error> {
-        if let Some(answer) = session.last_assistant() {
-            return Ok(answer);
+        let answered = session.history().last().filter(|m| m.role == harness_core::Role::Assistant);
+        if let Some(answer) = answered {
+            return Ok(answer.clone());
         }
         let request = session.build_request().await?;
         Ok(session.step(request).await?.message)
@@ -484,7 +485,7 @@ impl harness_core::Policy for CheckpointContext {
             session.history().last().unwrap().clone(),
         ];
         session.checkpoint_context(context).await?;
-        Ok(session.last_assistant().unwrap())
+        Ok(session.history().last().unwrap().clone())
     }
 }
 

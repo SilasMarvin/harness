@@ -295,7 +295,7 @@ struct Loop {
 impl Policy for Loop {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
-        *self.probe.lineage.lock().unwrap() = Some((cx.lineage().clone(), cx.depth()));
+        *self.probe.lineage.lock().unwrap() = Some((cx.lineage().clone(), cx.lineage().depth()));
         *self.probe.agent_token.lock().unwrap() = Some(cx.cancel_token());
         if self.probe.pause_at_start.load(Ordering::SeqCst) {
             wait_for_driver(&self.probe.released, &cx.cancel_token()).await;
@@ -311,7 +311,8 @@ async fn drive(session: &mut Session) -> Result<Arc<Message>> {
         while let Some(signal) = session.try_signal() {
             if matches!(signal, Signal::Interrupt) {
                 return Ok(session
-                    .last_assistant()
+                    .last_reply()
+                    .map(|reply| reply.outcome.message.clone())
                     .unwrap_or_else(|| Arc::new(Message::assistant(""))));
             }
         }

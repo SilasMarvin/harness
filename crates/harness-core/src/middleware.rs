@@ -20,7 +20,6 @@ use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
-use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::mailbox::Mailbox;
 use crate::provider::Provider;
@@ -154,16 +153,6 @@ impl SpawnReq {
         self.tool_use.as_deref()
     }
 
-    /// The new agent's parent; `None` for a root agent.
-    pub fn parent(&self) -> Option<AgentId> {
-        self.lineage.parent()
-    }
-
-    /// 1 for a root agent, parent depth + 1 for any other.
-    pub fn depth(&self) -> usize {
-        self.lineage.depth()
-    }
-
     /// Live agents in this runtime, counting the one being spawned. Its slot is reserved before
     /// the spawn chain runs and released if the spawn fails, so concurrent spawns see distinct
     /// counts.
@@ -282,13 +271,6 @@ impl ToolInvoke {
     /// with [`Cx::invoke_tool`].
     pub fn id(&self) -> &str {
         &self.id
-    }
-
-    /// How many tool calls this one is nested in, which is its `cx`'s
-    /// [`tool_depth`](Cx::tool_depth). The model's tool use a nested call serves is its `cx`'s
-    /// [`tool_use_id`](Cx::tool_use_id).
-    pub fn depth(&self) -> u32 {
-        self.cx.tool_depth()
     }
 }
 

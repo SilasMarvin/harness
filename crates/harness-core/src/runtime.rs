@@ -126,7 +126,15 @@ pub struct Harness {
 impl Harness {
     /// A builder with no journal, extensions, or middleware.
     pub fn builder() -> HarnessBuilder {
-        HarnessBuilder::new()
+        HarnessBuilder {
+            journal: None,
+            extensions: Extensions::default(),
+            spawn_mw: Vec::new(),
+            model_mw: Vec::new(),
+            context_mw: Vec::new(),
+            tool_mw: Vec::new(),
+            config: RuntimeConfig::default(),
+        }
     }
 
     /// Begin spawning a root agent. Configure the returned builder with
@@ -213,19 +221,6 @@ pub struct HarnessBuilder {
 }
 
 impl HarnessBuilder {
-    /// Same as [`Harness::builder`].
-    pub fn new() -> Self {
-        Self {
-            journal: None,
-            extensions: Extensions::new(),
-            spawn_mw: Vec::new(),
-            model_mw: Vec::new(),
-            context_mw: Vec::new(),
-            tool_mw: Vec::new(),
-            config: RuntimeConfig::default(),
-        }
-    }
-
     /// Journal every agent's durable events to `j`. Without one, the runtime uses
     /// [`NoopJournal`] and nothing can be resumed.
     pub fn journal(mut self, j: Arc<dyn Journal>) -> Self {
@@ -301,12 +296,6 @@ impl HarnessBuilder {
         });
 
         Harness { shared }
-    }
-}
-
-impl Default for HarnessBuilder {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

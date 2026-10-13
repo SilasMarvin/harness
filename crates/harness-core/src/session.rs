@@ -116,11 +116,6 @@ impl Session {
         &self.tools
     }
 
-    /// The latest assistant message.
-    pub fn last_assistant(&self) -> Option<Arc<Message>> {
-        self.history.iter().rev().find(|m| m.role == Role::Assistant).cloned()
-    }
-
     /// Append `message` to the history. With a journal installed, returns once the message is
     /// journaled; a failed write is an [`Error::Journal`] and leaves the history unchanged.
     ///

@@ -16,9 +16,9 @@ use harness_core::ToolValue;
 pub trait Approver: Send + Sync {
     /// `Ok` if `invoke` may run; otherwise the reason it may not, which the caller is shown: the
     /// model, or the tool that made the call with
-    /// [`Cx::invoke_tool`](harness_core::Cx::invoke_tool). The call's tool name, input, id,
-    /// [`depth`](ToolInvoke::depth), and calling agent's [`Cx`](harness_core::Cx) are all on
-    /// `invoke`.
+    /// [`Cx::invoke_tool`](harness_core::Cx::invoke_tool). The call's tool name, input, id, and
+    /// calling agent's [`Cx`](harness_core::Cx), which holds its
+    /// [`tool_depth`](harness_core::Cx::tool_depth), are all on `invoke`.
     async fn approve(&self, invoke: &ToolInvoke) -> std::result::Result<(), String>;
 }
 

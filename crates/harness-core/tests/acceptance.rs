@@ -525,7 +525,7 @@ async fn spawn_middleware_sees_parent_and_depth() {
     #[async_trait]
     impl Middleware<Spawn> for RecordSpawn {
         async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
-            self.0.lock().unwrap().push((req.parent(), req.depth()));
+            self.0.lock().unwrap().push((req.lineage().parent(), req.lineage().depth()));
             next.run(req).await
         }
     }
@@ -537,7 +537,7 @@ async fn spawn_middleware_sees_parent_and_depth() {
     let parent = cx.agent_id();
     let handle = cx.spawn(agent).prompt("go").execute().await.unwrap();
     drop(handle);
-    assert_eq!(*log.lock().unwrap(), vec![(Some(parent), cx.depth() + 1)]);
+    assert_eq!(*log.lock().unwrap(), vec![(Some(parent), cx.lineage().depth() + 1)]);
     harness.shutdown().await;
 }
 
