@@ -286,7 +286,7 @@ impl Session {
     /// `interrupted` results it appends when stopped, or with [`push`](Self::push). A tool use not
     /// answered yet has no entry. Empty when `outcome`'s message is not in the history, as for a
     /// [`sample`](Self::sample) that was not committed.
-    pub fn results(&self, outcome: &Outcome) -> Vec<&ToolResult> {
+    pub fn tool_results(&self, outcome: &Outcome) -> Vec<&ToolResult> {
         let Some(at) = self.history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message)) else {
             return Vec::new();
         };

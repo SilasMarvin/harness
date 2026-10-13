@@ -14,9 +14,9 @@ use harness_core::Signal;
 use harness_core::clone_content;
 
 use crate::Action;
-use crate::Seed;
+use crate::Start;
 use crate::next_action;
-use crate::seed;
+use crate::start;
 
 /// Serves deliveries one at a time: each becomes a user message, followed by a full turn.
 ///
@@ -26,7 +26,7 @@ use crate::seed;
 /// [`Error::ErrorReply`]. A request whose sender stopped waiting before its turn
 /// ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn)) is skipped.
 ///
-/// Input the service is spawned with that the model has yet to answer ([`Seed::Unanswered`]) is
+/// Input the service is spawned with that the model has yet to answer ([`Start::Unanswered`]) is
 /// served first, before any delivery; if that turn fails, the agent fails, since nobody else would
 /// learn of it. Unanswered input a resume restored from the journal, with no new input, is served
 /// first too, but a failure is served past as a delivery's is: its sender is gone, and failing
@@ -62,14 +62,14 @@ impl Service {
 #[async_trait]
 impl Policy for Service {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let mut last_answer = match seed(&session) {
-            Seed::Nothing => None,
-            Seed::Answered(answer) => Some(answer),
+        let mut last_answer = match start(&session) {
+            Start::Nothing => None,
+            Start::Answered(answer) => Some(answer),
             // A reply that stopped short was reported when its turn failed. It is not an answer,
             // and asking again would repeat the turn.
-            Seed::StoppedShort(_) => None,
-            Seed::Unanswered { restored: false } => Some(self.serve(&mut session).await?),
-            Seed::Unanswered { restored: true } => match self.serve(&mut session).await {
+            Start::StoppedShort(_) => None,
+            Start::Unanswered { restored: false } => Some(self.serve(&mut session).await?),
+            Start::Unanswered { restored: true } => match self.serve(&mut session).await {
                 Ok(answer) => Some(answer),
                 Err(e) if can_serve_past(&e) => None,
                 Err(e) => return Err(e),

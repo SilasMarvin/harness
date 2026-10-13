@@ -422,14 +422,14 @@ impl harness_core::DynTool for Hang {
 
 /// Answers the tool uses `e`, `p` and `h` of one reply three ways: `p` with `push` first, then `e`
 /// by `dispatch`, and `h`, which hangs until the agent is cancelled, with the result the cancel
-/// writes. Checks `results` along the way.
+/// writes. Checks `tool_results` along the way.
 struct AnswerThreeWays;
 
 #[async_trait]
 impl Policy for AnswerThreeWays {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let results = |session: &Session, outcome: &Outcome| -> Vec<(String, String, bool)> {
-            let results = session.results(outcome).into_iter();
+            let results = session.tool_results(outcome).into_iter();
             results.map(|r| (r.id.clone(), harness_core::text_of(&r.content), r.is_error)).collect()
         };
         let request = session.build_request().await?;
@@ -461,7 +461,7 @@ impl Policy for AnswerThreeWays {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn results_answer_a_reply_in_tool_use_order_however_each_was_added() {
+async fn tool_results_answer_a_reply_in_tool_use_order_however_each_was_added() {
     let uses = || {
         Step::tool_calls(vec![
             ("e", "echo", json!({"text": "hi"})),

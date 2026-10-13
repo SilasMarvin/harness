@@ -13,10 +13,10 @@ use harness_core::input_schema_for;
 use harness_core::schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
-use crate::Seed;
+use crate::Start;
 use crate::needs_prompt;
 use crate::run_until_end_turn;
-use crate::seed;
+use crate::start;
 
 type Check<T> = dyn Fn(&T) -> std::result::Result<(), String> + Send + Sync;
 
@@ -104,11 +104,11 @@ impl<T: DeserializeOwned + JsonSchema> Default for StructuredOutput<T> {
 #[async_trait]
 impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let mut reply = match seed(&session) {
-            Seed::Nothing => return Err(needs_prompt(&session, "StructuredOutput")),
-            Seed::Answered(answer) => Some(answer),
-            Seed::StoppedShort(stop) => return Err(Error::UnexpectedStop(stop)),
-            Seed::Unanswered { .. } => None,
+        let mut reply = match start(&session) {
+            Start::Nothing => return Err(needs_prompt(&session, "StructuredOutput")),
+            Start::Answered(answer) => Some(answer),
+            Start::StoppedShort(stop) => return Err(Error::UnexpectedStop(stop)),
+            Start::Unanswered { .. } => None,
         };
         let mut attempts = 0;
         loop {

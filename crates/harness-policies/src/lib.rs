@@ -15,9 +15,9 @@
 //! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` end the turn; and a
 //! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
 //! successful terminal tool before interpreting the stop reason. Each reads the history it is
-//! spawned or resumed with through [`seed`] first: instructions alone are not input, a finished
+//! spawned or resumed with through [`start`] first: instructions alone are not input, a finished
 //! answer is not asked again, and, except in [`Service`], a reply that stopped short fails again.
-//! Custom policies can reuse [`run_until_end_turn`], [`next_action`], and [`seed`].
+//! Custom policies can reuse [`run_until_end_turn`], [`next_action`], and [`start`].
 
 mod collaborative;
 mod service;
@@ -43,18 +43,18 @@ pub use structured::StructuredOutput;
 ///
 /// A history that already ends with a finished answer, as when a finished agent is resumed with no
 /// new input, is returned without calling the model, and one ending in a reply that stopped short
-/// fails as that turn did; see [`seed`]. A history with no input, empty or holding only
+/// fails as that turn did; see [`start`]. A history with no input, empty or holding only
 /// instructions, fails with [`Error::Policy`].
 pub struct Chat;
 
 #[async_trait]
 impl Policy for Chat {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        match seed(&session) {
-            Seed::Nothing => Err(needs_prompt(&session, "Chat")),
-            Seed::Answered(answer) => Ok(answer),
-            Seed::StoppedShort(stop) => Err(Error::UnexpectedStop(stop)),
-            Seed::Unanswered { .. } => run_until_end_turn(&mut session, |_| {}).await,
+        match start(&session) {
+            Start::Nothing => Err(needs_prompt(&session, "Chat")),
+            Start::Answered(answer) => Ok(answer),
+            Start::StoppedShort(stop) => Err(Error::UnexpectedStop(stop)),
+            Start::Unanswered { .. } => run_until_end_turn(&mut session, |_| {}).await,
         }
     }
 }
@@ -104,9 +104,9 @@ fn action(stop: &StopReason, used_tools: bool) -> Result<Action> {
     }
 }
 
-/// What a history asks of the policy given it; see [`seed`].
+/// What a history asks of the policy given it; see [`start`].
 #[derive(Clone, Debug)]
-pub enum Seed {
+pub enum Start {
     /// No input: the history is empty or holds only system messages, such as the agent's
     /// instructions, which configure the model but ask it nothing.
     Nothing,
@@ -129,25 +129,25 @@ pub enum Seed {
 
 /// Classify the history `session` holds, as a policy does when it starts: whether it has input,
 /// and whether the model has already answered it.
-pub fn seed(session: &Session) -> Seed {
+pub fn start(session: &Session) -> Start {
     let history = session.history();
     if history.iter().all(|m| m.role == Role::System) {
-        return Seed::Nothing;
+        return Start::Nothing;
     }
     if let (Some(last), Some(reply)) = (history.last(), session.last_reply())
         && Arc::ptr_eq(last, &reply.outcome.message)
     {
         match action(&reply.outcome.stop, !last.tool_uses().is_empty()) {
-            Ok(Action::Finish) => return Seed::Answered(last.clone()),
+            Ok(Action::Finish) => return Start::Answered(last.clone()),
             Ok(Action::Continue) => {}
-            Err(_) => return Seed::StoppedShort(reply.outcome.stop.clone()),
+            Err(_) => return Start::StoppedShort(reply.outcome.stop.clone()),
         }
     }
     let restored = history.iter().skip(session.restored()).all(|m| m.role == Role::System);
-    Seed::Unanswered { restored }
+    Start::Unanswered { restored }
 }
 
-/// The [`Error::Policy`] for a history with no input ([`Seed::Nothing`]).
+/// The [`Error::Policy`] for a history with no input ([`Start::Nothing`]).
 pub(crate) fn needs_prompt(session: &Session, policy: &str) -> Error {
     let why = if session.history().is_empty() {
         "the history is empty"

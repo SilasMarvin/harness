@@ -15,19 +15,19 @@ use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 
-/// Finishes at once with the `Seed` of its history, as text.
-struct ReportSeed;
+/// Finishes at once with the `Start` of its history, as text.
+struct ReportStart;
 
 #[async_trait]
-impl Policy for ReportSeed {
+impl Policy for ReportStart {
     async fn run(&self, session: Session) -> Result<Arc<Message>> {
-        let seed = format!("{:?}", harness_policies::seed(&session));
-        Ok(Arc::new(Message::assistant(seed)))
+        let start = format!("{:?}", harness_policies::start(&session));
+        Ok(Arc::new(Message::assistant(start)))
     }
 }
 
 fn report() -> Agent {
-    Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ReportSeed))
+    Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ReportStart))
 }
 
 /// The text `handle`'s agent finished with.
@@ -36,7 +36,7 @@ async fn finished(handle: Result<AgentHandle>) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_seed_tells_instructions_answers_and_restored_input_apart() {
+async fn a_start_tells_instructions_answers_and_restored_input_apart() {
     let harness = Harness::builder().journal(MemoryJournal::new()).build();
     assert_eq!(finished(harness.spawn(report()).execute().await).await, "Nothing");
 

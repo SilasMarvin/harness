@@ -13,26 +13,30 @@ use harness_core::Session;
 use harness_core::Signal;
 
 use crate::Action;
-use crate::Seed;
+use crate::Start;
 use crate::next_action;
-use crate::seed;
+use crate::start;
 
 /// Mailbox-driven policy for multi-agent conversations. Each iteration drains pending signals
 /// without blocking (deliveries become user messages), calls the model with a forced tool call,
 /// and dispatches the resulting tool calls. With no input, an empty history or only instructions
-/// ([`Seed::Nothing`]), it first waits for a delivery. A history that already ends with a finished
+/// ([`Start::Nothing`]), it first waits for a delivery. A history that already ends with a finished
 /// answer is returned without calling the model, and one ending in a reply that stopped short
 /// fails as that turn did.
 ///
-/// The policy ends when the model ends its turn, when an `Interrupt` is drained, or, if
-/// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded.
+/// Every request forces a tool call, so a model that follows it never ends its turn on its own.
+/// The policy ends when an `Interrupt` is drained, when its inbox closes while it waits for a
+/// delivery, or, if [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has
+/// succeeded. A reply that ends the turn without a tool use, from a model that ignores the forced
+/// call, ends it too. Its result is the latest assistant message.
 #[derive(Debug, Default)]
 pub struct Collaborative {
     exit_on_tool: Option<String>,
 }
 
 impl Collaborative {
-    /// A policy that ends only when the model ends its turn or an `Interrupt` arrives.
+    /// A policy with no exit tool: it ends on an `Interrupt`, or when its inbox closes while it
+    /// waits for a delivery.
     pub fn new() -> Self {
         Self::default()
     }
@@ -48,11 +52,11 @@ impl Collaborative {
 #[async_trait]
 impl Policy for Collaborative {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let mut waiting = match seed(&session) {
-            Seed::Nothing => true,
-            Seed::Answered(answer) => return Ok(answer),
-            Seed::StoppedShort(stop) => return Err(Error::UnexpectedStop(stop)),
-            Seed::Unanswered { .. } => false,
+        let mut waiting = match start(&session) {
+            Start::Nothing => true,
+            Start::Answered(answer) => return Ok(answer),
+            Start::StoppedShort(stop) => return Err(Error::UnexpectedStop(stop)),
+            Start::Unanswered { .. } => false,
         };
         loop {
             if waiting {
@@ -100,7 +104,7 @@ fn succeeded(session: &Session, outcome: &Outcome, name: &str) -> bool {
         .filter(|tu| tu.name == name)
         .map(|tu| tu.id.as_str())
         .collect();
-    session.results(outcome).into_iter().any(|r| !r.is_error && ids.contains(&r.id.as_str()))
+    session.tool_results(outcome).into_iter().any(|r| !r.is_error && ids.contains(&r.id.as_str()))
 }
 
 fn last_assistant(session: &Session) -> Arc<Message> {
