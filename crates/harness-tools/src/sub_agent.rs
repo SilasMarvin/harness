@@ -1,36 +1,46 @@
-//! `task`: delegate a prompt to a sub-agent and return its final reply.
+//! [`TaskTool`]: delegate a prompt to a sub-agent and return its final reply.
 
 use harness_core::Agent;
 use harness_core::Cx;
-use harness_core::Text;
+use harness_core::Role;
 use harness_core::Tool;
 use harness_core::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::error::Error;
+use crate::error::recoverable;
 
-const DESCRIPTION: &str = r#"Delegate a task to a sub-agent and return the text of its final response. Pass a self-contained task description as `prompt`. The sub-agent's tools, model, and instructions were fixed when this tool was configured and may differ from yours."#;
-
-/// What `task` takes.
+/// What a [`TaskTool`] takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TaskInput {
-    /// What the sub-agent should do.
+    /// What the sub-agent should do, self-contained: it sees nothing else of this conversation.
     pub prompt: String,
 }
 
-/// The `task` tool: each call spawns a copy of `agent` as a sub-agent of the caller, prompts it
-/// with the call's `prompt`, and returns the text of its final message. A sub-agent that cannot be
-/// spawned, fails, or replies without text fails the call. The sub-agent runs with whatever tools
-/// `agent` holds, unconfined, with the host process's authority.
+/// A tool that delegates to sub-agents. Each call spawns a copy of `agent` as a sub-agent of the
+/// caller, prompts it with the call's `prompt`, and returns its final message as
+/// [`render_text`](harness_core::render_text) shows it, so a JSON block stays JSON and reasoning
+/// is left out.
+///
+/// A sub-agent that cannot be spawned, or whose final message has no text, fails the call with a
+/// message. One that fails fails the call with a recoverable error,
+/// `{"kind":"sub_agent_failed","error":…,"last_reply":…}`, where `last_reply` is the text of its
+/// last assistant message that had any, or null, so the caller sees how far it got. A cancelled
+/// or shut down sub-agent stops the call instead. The sub-agent runs with whatever tools `agent`
+/// holds, unconfined, with the host process's authority.
 pub struct TaskTool {
+    name: String,
+    description: String,
     agent: Agent,
 }
 
 impl TaskTool {
-    /// Delegate to sub-agents configured as `agent`.
-    pub fn new(agent: Agent) -> Self {
-        Self { agent }
+    /// A tool named `name` that delegates to sub-agents configured as `agent`. The model sees
+    /// `description`, which should say what the sub-agent is for and what its prompt must hold.
+    pub fn new(name: impl Into<String>, description: impl Into<String>, agent: Agent) -> Self {
+        Self { name: name.into(), description: description.into(), agent }
     }
 }
 
@@ -39,11 +49,11 @@ impl Tool for TaskTool {
     type Output = String;
 
     fn name(&self) -> &str {
-        "task"
+        &self.name
     }
 
     fn description(&self) -> &str {
-        DESCRIPTION
+        &self.description
     }
 
     async fn call(&self, input: TaskInput, cx: Cx) -> Result<String, ToolError> {
@@ -53,33 +63,45 @@ impl Tool for TaskTool {
                 Error::InvalidArguments { message: "prompt must be non-empty".into() }.into()
             );
         }
-        let mut handle = cx
-            .spawn(self.agent.clone())
-            .prompt(prompt)
-            .execute()
-            .await
-            .map_err(|e| sub_agent_error("could not be spawned", e))?;
-        let message = handle.join().await.map_err(|e| sub_agent_error("failed", e))?;
+        let mut handle =
+            cx.spawn(self.agent.clone()).prompt(prompt).execute().await.map_err(|e| match e {
+                harness_core::Error::Cancelled | harness_core::Error::ShutDown => {
+                    ToolError::from(e)
+                }
+                e => Error::Execution { message: format!("could not spawn the sub-agent: {e}") }
+                    .into(),
+            })?;
+        let message = match handle.join().await {
+            Ok(message) => message,
+            Err(e @ (harness_core::Error::Cancelled | harness_core::Error::ShutDown)) => {
+                return Err(e.into());
+            }
+            Err(e) => {
+                let last_reply = handle
+                    .snapshot()
+                    .messages
+                    .iter()
+                    .rev()
+                    .filter(|message| message.role == Role::Assistant)
+                    .map(|message| message.text())
+                    .find(|text| !text.is_empty());
+                let failure = json!({
+                    "kind": "sub_agent_failed",
+                    "error": e.to_string(),
+                    "last_reply": last_reply,
+                });
+                return Err(recoverable(failure).into());
+            }
+        };
 
-        let texts: Vec<&str> = message
-            .content
-            .iter()
-            .filter_map(|block| block.as_any().downcast_ref::<Text>())
-            .map(|text| text.text.as_str())
-            .collect();
-        if texts.is_empty() {
-            return Err(Error::Execution { message: "sub-agent returned no content".into() }.into());
+        let reply = message.text();
+        if reply.is_empty() {
+            return Err(Error::Execution {
+                message: "the sub-agent's final message has no text".into(),
+            }
+            .into());
         }
-        Ok(texts.join("\n"))
-    }
-}
-
-/// Cancellation and shutdown pass through unchanged; any other error is reported as the
-/// sub-agent's.
-fn sub_agent_error(what: &str, e: harness_core::Error) -> ToolError {
-    match e {
-        harness_core::Error::Cancelled | harness_core::Error::ShutDown => e.into(),
-        e => Error::Execution { message: format!("sub-agent {what}: {e}") }.into(),
+        Ok(reply)
     }
 }
 
@@ -90,16 +112,25 @@ mod tests {
 
     use async_trait::async_trait;
     use harness_core::AgentHandle;
+    use harness_core::Content;
     use harness_core::Cx;
     use harness_core::DynTool;
     use harness_core::Harness;
+    use harness_core::Json;
+    use harness_core::Message;
     use harness_core::Middleware;
     use harness_core::ModelCall;
     use harness_core::ModelCallReq;
     use harness_core::Next;
     use harness_core::Outcome;
+    use harness_core::Policy;
+    use harness_core::Session;
     use harness_core::Spawn;
     use harness_core::SpawnReq;
+    use harness_core::Stop;
+    use harness_core::Text;
+    use harness_core::Thinking;
+    use harness_core::ToolValue;
     use harness_policies::Chat;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
@@ -108,17 +139,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_tool_is_named_task() {
+    fn task_tool_has_the_name_and_description_it_is_given() {
         let provider = ScriptedProvider::new([]);
         let agent = Agent::new(provider, Arc::new(Chat));
-        assert_eq!(DynTool::name(&TaskTool::new(agent)), "task");
+        let tool = TaskTool::new("review", "Review a draft passed in full.", agent);
+        assert_eq!(DynTool::name(&tool), "review");
+        assert_eq!(DynTool::description(&tool), "Review a draft passed in full.");
     }
 
     #[test]
     fn task_schema_requires_prompt() {
         let provider = ScriptedProvider::new([]);
         let agent = Agent::new(provider, Arc::new(Chat));
-        let schema = DynTool::schema(&TaskTool::new(agent));
+        let schema = DynTool::schema(&TaskTool::new("task", "Delegate a task.", agent));
         let required: Vec<&str> = schema["required"]
             .as_array()
             .expect("required array")
@@ -178,7 +211,7 @@ mod tests {
             .params(Default::default())
             .layer_model(sub_mw.clone());
 
-        let task = Arc::new(TaskTool::new(sub));
+        let task = Arc::new(TaskTool::new("task", "Delegate a task.", sub));
 
         // The parent provider yields a `task` tool call on the first
         // model call, then a plain text reply on the second.
@@ -239,7 +272,7 @@ mod tests {
 
         let sub = Agent::new(sub_provider, Arc::new(Chat)).layer_spawn(sub_mw.clone());
 
-        let task = Arc::new(TaskTool::new(sub));
+        let task = Arc::new(TaskTool::new("task", "Delegate a task.", sub));
 
         let parent_provider = ScriptedProvider::new(vec![
             Step::tool_call("test-call-id", "task", json!({ "prompt": "do it" })),
@@ -288,7 +321,7 @@ mod tests {
     async fn task_returns_sub_agent_text() {
         let provider = ScriptedProvider::new(vec![Step::text("sub-agent reply")]);
         let agent = Agent::new(provider, Arc::new(Chat));
-        let tool = TaskTool::new(agent);
+        let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
@@ -298,27 +331,101 @@ mod tests {
         harness.shutdown().await;
     }
 
+    /// The JSON a failed call shows the model.
+    fn failure(error: ToolError) -> serde_json::Value {
+        match error {
+            ToolError::Failed(ToolValue::Json(value)) => value,
+            error => panic!("expected a JSON failure, got {error:?}"),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn task_propagates_provider_error() {
+    async fn a_failed_sub_agent_fails_the_call_with_its_error_and_last_reply() {
         let provider = ScriptedProvider::new(vec![Step::error("upstream 503")]);
         let agent = Agent::new(provider, Arc::new(Chat));
-        let tool = TaskTool::new(agent);
+        let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let harness = Harness::builder().build();
-        let cx = Cx::for_test(&harness);
-        let err = DynTool::call(&tool, json!({ "prompt": "x" }), cx)
+        let error = DynTool::call(&tool, json!({ "prompt": "x" }), Cx::for_test(&harness))
             .await
             .expect_err("provider error must surface");
-        let msg = err.to_string();
-        assert!(msg.contains("sub-agent failed"), "the failure must name the sub-agent: {msg}");
-        assert!(msg.contains("upstream 503"), "expected provider error message, got: {msg}");
+        let value = failure(error);
+        assert_eq!(value["kind"], "sub_agent_failed");
+        assert!(value["error"].as_str().unwrap().contains("upstream 503"), "{value}");
+        assert_eq!(value["last_reply"], serde_json::Value::Null);
+
+        let provider = ScriptedProvider::new(vec![
+            Step::tool_call("c1", "echo", json!({"text": "a"})).with_text("halfway there"),
+            Step::tool_call("c2", "echo", json!({"text": "b"})),
+            Step::error("upstream 503"),
+        ]);
+        let agent = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(harness_testing::EchoTool));
+        let tool = TaskTool::new("task", "Delegate a task.", agent);
+        let error = DynTool::call(&tool, json!({ "prompt": "x" }), Cx::for_test(&harness))
+            .await
+            .expect_err("provider error must surface");
+        assert_eq!(failure(error)["last_reply"], "halfway there");
+        harness.shutdown().await;
+    }
+
+    /// Replies with reasoning, text and JSON.
+    struct Reports;
+
+    #[async_trait]
+    impl Policy for Reports {
+        async fn run(&self, _session: Session) -> harness_core::Result<Arc<Message>> {
+            let content: Content = vec![
+                Box::new(Thinking { text: "private".into(), signature: None }),
+                Box::new(Text { text: "done".into() }),
+                Box::new(Json { value: json!({"passed": 3}) }),
+            ];
+            Ok(Arc::new(Message::new(Role::Assistant, content)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_returns_the_final_message_as_text() {
+        let agent = Agent::new(ScriptedProvider::new([]), Arc::new(Reports));
+        let tool = TaskTool::new("task", "Delegate a task.", agent);
+        let harness = Harness::builder().build();
+        let out =
+            DynTool::call(&tool, json!({ "prompt": "x" }), Cx::for_test(&harness)).await.unwrap();
+        assert_eq!(out.to_string(), "done\n{\"passed\":3}");
+        harness.shutdown().await;
+    }
+
+    /// Says it started, then waits until cancelled.
+    struct Waits(Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl Policy for Waits {
+        async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+            self.0.notify_one();
+            session.cx().cancel_token().cancelled().await;
+            Err(harness_core::Error::Cancelled)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_sub_agent_stops_the_call() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let agent = Agent::new(ScriptedProvider::new([]), Arc::new(Waits(started.clone())));
+        let tool = TaskTool::new("task", "Delegate a task.", agent);
+        let harness = Harness::builder().build();
+        let cx = Cx::for_test(&harness);
+        let call = DynTool::call(&tool, json!({ "prompt": "x" }), cx.clone());
+        let (result, ()) = tokio::join!(call, async {
+            started.notified().await;
+            cx.cancel();
+        });
+        assert!(matches!(result, Err(ToolError::Stopped(Stop::Cancelled))), "{result:?}");
         harness.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn task_fails_when_the_sub_agent_cannot_be_spawned() {
         let agent = Agent::new(ScriptedProvider::new([]), Arc::new(Chat));
-        let tool = TaskTool::new(agent);
+        let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let budget = Arc::new(harness_middleware::Budget::new().max_depth(0));
         let harness = Harness::builder().layer_spawn(budget).build();
@@ -326,7 +433,7 @@ mod tests {
         let err =
             DynTool::call(&tool, json!({ "prompt": "x" }), cx).await.expect_err("spawn must fail");
         let msg = err.to_string();
-        assert!(msg.contains("sub-agent could not be spawned"), "got: {msg}");
+        assert!(msg.starts_with("execution failed: could not spawn the sub-agent:"), "{msg}");
         assert!(msg.contains("depth"), "the cause must be kept: {msg}");
         harness.shutdown().await;
     }
@@ -335,7 +442,7 @@ mod tests {
     async fn task_rejects_missing_prompt() {
         let provider = ScriptedProvider::new([]);
         let agent = Agent::new(provider, Arc::new(Chat));
-        let tool = TaskTool::new(agent);
+        let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
@@ -353,7 +460,7 @@ mod tests {
     async fn task_rejects_empty_prompt() {
         let provider = ScriptedProvider::new([]);
         let agent = Agent::new(provider, Arc::new(Chat));
-        let tool = TaskTool::new(agent);
+        let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);

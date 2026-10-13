@@ -348,7 +348,8 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
         Arc::new(harness_policies::Chat),
     )
     .layer_model(Arc::new(ChildModel(trace.clone(), Some(Arc::new(Barrier::new(2))))));
-    let task: Arc<dyn DynTool> = Arc::new(harness_tools::TaskTool::new(child));
+    let task: Arc<dyn DynTool> =
+        Arc::new(harness_tools::TaskTool::new("task", "Run a child agent.", child));
     let (content, error) = execute(
         vm.clone(),
         "return await Promise.all([tools.task({prompt:'first'}),tools.task({prompt:'second'})]);",
@@ -374,7 +375,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     let child = Agent::new(ScriptedProvider::new([]), Arc::new(harness_policies::Chat))
         .layer_model(Arc::new(ChildModel(trace.clone(), None)));
     let mut tools = local(&["wait_child"], trace.clone());
-    tools.push(Arc::new(harness_tools::TaskTool::new(child)));
+    tools.push(Arc::new(harness_tools::TaskTool::new("task", "Run a child agent.", child)));
     let (content, error) = execute(
         vm,
         "tools.task({prompt:'hold'}); await tools.wait_child({}); return 'settled';",
