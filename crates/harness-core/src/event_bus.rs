@@ -3,7 +3,7 @@
 //!
 //! Subscription queues are bounded. On overflow a queue drops its oldest telemetry event, or its
 //! oldest event when it holds only durable ones, so a slow subscriber keeps lifecycle and message
-//! events for as long as it has telemetry to lose. The subscriber then receives an
+//! events for as long as it has telemetry to lose. The subscriber then receives a
 //! [`Lagged`] counting the dropped events before the events that survived. Agents never
 //! block on a subscriber.
 
@@ -80,10 +80,13 @@ struct Queue {
     cap: usize,
 }
 
+/// Telemetry and durable events wait in separate queues, so an overflow finds the oldest telemetry
+/// at once. Each event carries its arrival number, which restores the order they were pushed in.
 struct QueueState {
-    events: VecDeque<Arc<dyn Event>>,
-    /// How many of `events` are telemetry, so an overflow with none skips the search for one.
-    telemetry: usize,
+    telemetry: VecDeque<(u64, Arc<dyn Event>)>,
+    durable: VecDeque<(u64, Arc<dyn Event>)>,
+    /// The arrival number of the next event pushed.
+    next: u64,
     /// Events dropped since the subscriber last received a lag marker.
     dropped: u64,
     closed: bool,
@@ -98,11 +101,16 @@ impl QueueState {
             let dropped = std::mem::take(&mut self.dropped);
             return Some(Arc::new(Lagged { dropped }));
         }
-        let ev = self.events.pop_front()?;
-        if !ev.durable() {
-            self.telemetry -= 1;
-        }
-        Some(ev)
+        let oldest = match (self.telemetry.front(), self.durable.front()) {
+            (Some((t, _)), Some((d, _))) if d < t => &mut self.durable,
+            (Some(_), _) => &mut self.telemetry,
+            (None, _) => &mut self.durable,
+        };
+        oldest.pop_front().map(|(_, ev)| ev)
+    }
+
+    fn len(&self) -> usize {
+        self.telemetry.len() + self.durable.len()
     }
 }
 
@@ -127,8 +135,9 @@ impl Queue {
     fn new(cap: NonZeroUsize) -> Self {
         Self {
             state: parking_lot::Mutex::new(QueueState {
-                events: VecDeque::with_capacity(cap.get() + 1),
-                telemetry: 0,
+                telemetry: VecDeque::new(),
+                durable: VecDeque::new(),
+                next: 0,
                 dropped: 0,
                 closed: false,
                 waker: None,
@@ -140,20 +149,18 @@ impl Queue {
     /// Queue `ev`, dropping an event, possibly `ev` itself, if the queue overflows.
     fn push(&self, ev: Arc<dyn Event>) -> Release {
         let mut state = self.state.lock();
-        if !ev.durable() {
-            state.telemetry += 1;
+        let arrival = state.next;
+        state.next += 1;
+        match ev.durable() {
+            true => state.durable.push_back((arrival, ev)),
+            false => state.telemetry.push_back((arrival, ev)),
         }
-        state.events.push_back(ev);
-        let dropped = (state.events.len() > self.cap).then(|| {
-            let victim = match state.telemetry {
-                0 => 0,
-                _ => state.events.iter().position(|e| !e.durable()).expect("telemetry is queued"),
-            };
+        let dropped = (state.len() > self.cap).then(|| {
             state.dropped += 1;
-            let victim = state.events.remove(victim).expect("the victim is in the queue");
-            if !victim.durable() {
-                state.telemetry -= 1;
-            }
+            let (_, victim) = match state.telemetry.pop_front() {
+                Some(victim) => victim,
+                None => state.durable.pop_front().expect("an overflowing queue holds events"),
+            };
             victim
         });
         Release { waker: state.waker.take(), dropped }
@@ -304,21 +311,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn telemetry_is_counted_as_it_comes_and_goes() {
+    async fn mixed_events_arrive_in_push_order_and_overflow_drops_the_oldest_telemetry() {
         let telemetry = || -> Arc<dyn Event> { Arc::new(Lagged { dropped: 0 }) };
-        let (q, mut events) = queue(3);
-        push(&q, telemetry());
-        push(&q, ev());
-        push(&q, telemetry());
-        assert_eq!(q.state.lock().telemetry, 2);
-        events.recv().await.unwrap();
-        assert_eq!(q.state.lock().telemetry, 1, "receiving telemetry uncounts it");
-        push(&q, ev());
-        push(&q, ev());
-        assert_eq!(q.state.lock().telemetry, 0, "dropping telemetry uncounts it");
-        let durable = q.state.lock().events.clone();
+        let (q, mut events) = queue(4);
+        let pushed = [telemetry(), ev(), telemetry(), ev()];
+        for e in &pushed {
+            push(&q, e.clone());
+        }
+        let late = ev();
+        assert!(push(&q, late.clone()));
+        assert_eq!(lag_count(&events.recv().await.unwrap()), Some(1));
+        for e in [&pushed[1], &pushed[2], &pushed[3], &late] {
+            assert!(Arc::ptr_eq(&events.recv().await.unwrap(), e), "in push order");
+        }
+        let (q, mut events) = queue(2);
+        let (first, second) = (ev(), ev());
+        push(&q, first);
+        push(&q, second.clone());
         assert!(push(&q, ev()), "an all-durable queue drops its oldest");
-        assert!(Arc::ptr_eq(&q.state.lock().events[0], &durable[1]));
+        assert_eq!(lag_count(&events.recv().await.unwrap()), Some(1));
+        assert!(Arc::ptr_eq(&events.recv().await.unwrap(), &second));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -341,7 +353,7 @@ mod tests {
         for _ in 0..100 {
             push(&q, ev());
         }
-        assert_eq!(q.state.lock().events.len(), 2);
+        assert_eq!(q.state.lock().len(), 2);
         assert_eq!(lag_count(&events.recv().await.unwrap()), Some(98));
         assert!(lag_count(&events.recv().await.unwrap()).is_none());
         assert!(lag_count(&events.recv().await.unwrap()).is_none());
