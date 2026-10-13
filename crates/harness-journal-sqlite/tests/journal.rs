@@ -19,6 +19,16 @@ use tokio_util::sync::CancellationToken;
 fn event(agent: AgentId) -> Arc<dyn Event> {
     Arc::new(AgentFinished { agent, message: None, error: None, cancel_cause: None })
 }
+fn spawned(agent: AgentId) -> Arc<dyn Event> {
+    Arc::new(harness_core::AgentSpawned {
+        agent,
+        lineage: harness_core::Lineage::root(),
+        policy: "test".into(),
+        name: None,
+        resumed: false,
+        tool_use: None,
+    })
+}
 async fn open(path: &std::path::Path) -> SqliteJournal {
     SqliteJournal::open(path, Duration::from_millis(10)).await.unwrap()
 }
@@ -245,6 +255,41 @@ async fn child_process_writer() {
     db.advance_cursor("child", 2).await.unwrap();
     // Exit without destructors after acknowledged durable writes.
     std::process::exit(0);
+}
+
+#[tokio::test]
+async fn child_process_crashes_holding_an_agent() {
+    let Some(path) = std::env::var_os("HARNESS_SQLITE_CRASH_DB") else { return };
+    let agent = std::env::var("HARNESS_SQLITE_CRASH_AGENT").unwrap().parse().unwrap();
+    let db = open(std::path::Path::new(&path)).await;
+    db.append(&[spawned(agent)]).await.unwrap();
+    // Exit without destructors, as a crash would, while holding the agent.
+    std::process::exit(0);
+}
+
+#[tokio::test]
+async fn a_crashed_process_releases_its_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let agent = AgentId::new();
+    let exe = std::env::current_exe().unwrap();
+    let childpath = path.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args(["--exact", "child_process_crashes_holding_an_agent", "--nocapture"])
+            .env("HARNESS_SQLITE_CRASH_DB", childpath)
+            .env("HARNESS_SQLITE_CRASH_AGENT", agent.to_string())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status.success());
+    assert_eq!(db.load(agent).try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    db.append(&[spawned(agent)]).await.unwrap();
+    assert!(db.append(&[spawned(agent)]).await.is_err(), "now this journal holds it");
 }
 
 #[tokio::test]
@@ -588,20 +633,8 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
 
 #[tokio::test]
 async fn dropping_a_journal_releases_its_agents() {
-    use harness_core::AgentSpawned;
-    use harness_core::Lineage;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
-    let spawned = |agent| {
-        Arc::new(AgentSpawned {
-            agent,
-            lineage: Lineage::root(),
-            policy: "test".into(),
-            name: None,
-            resumed: false,
-            tool_use: None,
-        }) as Arc<dyn Event>
-    };
     let (a, b) = (open(&path).await, open(&path).await);
     let id = AgentId::new();
     a.append(&[spawned(id)]).await.unwrap();
@@ -616,15 +649,14 @@ async fn dropping_a_journal_releases_its_agents() {
 
     #[cfg(unix)]
     {
-        let lock = |agent: AgentId| dir.path().join(format!("journal.db-agents/{agent}.lock"));
-        assert!(lock(id).exists());
+        let owners = || std::fs::read_dir(dir.path().join("journal.db-owners")).unwrap().count();
+        assert_eq!(owners(), 1, "one owner file for the journal still holding agents");
         let held = open(&path).await;
-        let dropped = AgentId::new();
-        held.append(&[spawned(dropped)]).await.unwrap();
+        held.append(&[spawned(AgentId::new()), spawned(AgentId::new())]).await.unwrap();
+        assert_eq!(owners(), 2, "one owner file per journal, not per agent");
         drop(held);
-        assert!(!lock(dropped).exists(), "a dropped journal's lock files are removed");
+        assert_eq!(owners(), 1, "a dropped journal's owner file is removed");
         b.append(&[event(id)]).await.unwrap();
-        assert!(!lock(id).exists(), "a finished agent's lock file is removed");
         let link = dir.path().join("link.db");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let linked = open(&link).await;
