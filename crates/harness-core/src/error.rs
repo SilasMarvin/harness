@@ -44,6 +44,11 @@ pub enum Error {
     #[error("invalid spawn: {0}")]
     InvalidSpawn(String),
 
+    /// Tools that cannot form a [`ToolSet`](crate::ToolSet): two share a name, or one takes
+    /// input that is not a JSON object.
+    #[error("invalid tools: {0}")]
+    InvalidTools(String),
+
     /// The harness has been shut down: it accepts no new agents, and an agent it stopped
     /// finishes with this error.
     #[error("the harness is shut down")]

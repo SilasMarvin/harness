@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use harness_core::Cx;
 use harness_core::Tool;
 use harness_core::ToolError;
-use harness_core::schema_for;
+use harness_core::input_schema_for;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -103,7 +103,7 @@ impl Tool for ReadFileTool {
     fn schema(&self) -> Value {
         let max = self.options.max_lines;
         let limit = json!({"type": "integer", "minimum": 1, "maximum": max, "default": max});
-        crate::refine(schema_for::<ReadFileInput>(), "limit", limit)
+        crate::refine(input_schema_for::<ReadFileInput>(), "limit", limit)
     }
 
     async fn call(&self, input: ReadFileInput, cx: Cx) -> Result<String, ToolError> {

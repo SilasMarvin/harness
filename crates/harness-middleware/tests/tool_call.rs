@@ -260,7 +260,7 @@ async fn schema_validation_fails_calls_to_a_tool_with_an_invalid_schema() {
             "A tool whose schema is invalid."
         }
         fn schema(&self) -> Value {
-            json!({"type": 42})
+            json!({"type": "object", "properties": {"x": {"type": 42}}})
         }
         fn output_schema(&self) -> Value {
             json!({})
