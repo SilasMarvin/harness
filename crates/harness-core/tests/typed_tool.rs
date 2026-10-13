@@ -447,3 +447,10 @@ async fn an_empty_input_is_an_object_without_fields() {
     assert!(error.unwrap_err().to_string().starts_with("invalid arguments: unknown field"));
     harness.shutdown().await;
 }
+
+#[test]
+fn any_error_becomes_a_failure_showing_its_message() {
+    let error = "rust".parse::<u32>().map_err(ToolError::message).unwrap_err();
+    assert!(matches!(&error, ToolError::Failed(ToolValue::Json(Value::String(_)))), "{error:?}");
+    assert_eq!(error.to_string(), "invalid digit found in string");
+}
