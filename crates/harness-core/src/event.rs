@@ -438,7 +438,9 @@ impl Event for ModelCallFailed {
 }
 
 /// Telemetry sent only to an [`Observer`](crate::Observer) whose queue overflowed: `dropped`
-/// events were discarded, oldest first, just before the events it receives next. It concerns the
+/// events were discarded from its queue since it last received one of these. The queue drops
+/// telemetry before any durable event, oldest first, so the dropped events need not be
+/// contiguous: events it receives next may have been emitted before some of them. It concerns the
 /// runtime rather than one agent, so [`agent`](Event::agent) is `None`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ObserverLagged {

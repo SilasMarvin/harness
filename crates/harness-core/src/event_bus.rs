@@ -1,9 +1,11 @@
 //! Event bus: fans every event out to per-observer queues and a broadcast channel for
 //! subscribers. It never journals; the runtime journals durable events before emitting them.
 //!
-//! Per-observer queues are bounded and drop the oldest event on overflow. The observer then
-//! receives an [`ObserverLagged`] counting the dropped events before the events that survived.
-//! Agents never block on an observer.
+//! Per-observer queues are bounded. On overflow a queue drops its oldest telemetry event, or its
+//! oldest event when it holds only durable ones, so a slow observer keeps lifecycle and message
+//! events for as long as it has telemetry to lose. The observer then receives an
+//! [`ObserverLagged`] counting the dropped events before the events that survived. Agents never
+//! block on an observer.
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
@@ -18,8 +20,8 @@ use crate::event::Event;
 use crate::event::ObserverLagged;
 
 /// Receives every event in the runtime, in each agent's order, on its own task. A slow observer
-/// never blocks agents: when its queue overflows it misses the oldest events and receives an
-/// [`ObserverLagged`] saying how many.
+/// never blocks agents: when its queue overflows it misses events, telemetry before durable
+/// events and oldest first, and receives an [`ObserverLagged`] saying how many.
 #[async_trait::async_trait]
 pub trait Observer: Send + Sync {
     /// Handle one event.
@@ -44,7 +46,7 @@ impl ObserverQueue {
     pub(crate) fn new(cap: NonZeroUsize) -> Self {
         Self {
             state: parking_lot::Mutex::new(QueueState {
-                events: VecDeque::with_capacity(cap.get()),
+                events: VecDeque::with_capacity(cap.get() + 1),
                 dropped: 0,
                 closed: false,
             }),
@@ -53,15 +55,16 @@ impl ObserverQueue {
         }
     }
 
-    /// Returns whether an older event was dropped to make room.
+    /// Returns whether an event, possibly `ev` itself, was dropped to make room.
     pub(crate) fn push(&self, ev: Arc<dyn Event>) -> bool {
         let mut state = self.state.lock();
-        let overflow = state.events.len() >= self.cap;
+        state.events.push_back(ev);
+        let overflow = state.events.len() > self.cap;
         if overflow {
-            state.events.pop_front();
+            let victim = state.events.iter().position(|e| !e.durable()).unwrap_or(0);
+            state.events.remove(victim);
             state.dropped += 1;
         }
-        state.events.push_back(ev);
         drop(state);
         self.notify.notify_one();
         overflow
@@ -184,6 +187,20 @@ mod tests {
         assert_eq!(lag_count(&q.recv().await.unwrap()), Some(1));
         assert!(Arc::ptr_eq(&q.recv().await.unwrap(), &pushed[1]));
         assert!(Arc::ptr_eq(&q.recv().await.unwrap(), &pushed[2]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overflow_drops_telemetry_before_durable_events() {
+        let telemetry = || -> Arc<dyn Event> { Arc::new(ObserverLagged { dropped: 0 }) };
+        let q = ObserverQueue::new(cap(2));
+        let (durable, delta, later) = (ev(), telemetry(), ev());
+        q.push(durable.clone());
+        q.push(delta);
+        assert!(q.push(later.clone()), "the telemetry makes room");
+        assert!(q.push(telemetry()), "a new telemetry event is the one dropped");
+        assert_eq!(lag_count(&q.recv().await.unwrap()), Some(2));
+        assert!(Arc::ptr_eq(&q.recv().await.unwrap(), &durable));
+        assert!(Arc::ptr_eq(&q.recv().await.unwrap(), &later));
     }
 
     #[tokio::test(flavor = "multi_thread")]

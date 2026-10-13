@@ -6,7 +6,7 @@ pub struct RuntimeConfig {
     /// Tool calls one [`Session::dispatch`](crate::Session::dispatch) runs at once. The limit is
     /// per dispatch: agents dispatching concurrently each get this many. Default 16.
     pub max_tool_concurrency: NonZeroUsize,
-    /// Events each observer may have queued before the oldest is dropped and the observer is sent
+    /// Events each observer may have queued before one is dropped and the observer is sent
     /// an [`ObserverLagged`](crate::ObserverLagged). Default 256.
     pub observer_queue_capacity: NonZeroUsize,
     /// Events a [`Harness::subscribe`](crate::Harness::subscribe) receiver may fall behind before
