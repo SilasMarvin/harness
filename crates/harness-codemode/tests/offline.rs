@@ -37,9 +37,7 @@ use harness_core::render_text;
 use harness_core::text_content;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
-use harness_middleware::OutputValidator;
 use harness_middleware::SchemaValidation;
-use harness_middleware::ValidateOutput;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -177,17 +175,6 @@ struct Gate;
 impl Approver for Gate {
     async fn approve(&self, invoke: &ToolInvoke) -> std::result::Result<(), String> {
         if invoke.name == "deny" { Err("fixture approval denied".into()) } else { Ok(()) }
-    }
-}
-struct OutputCheck;
-#[async_trait]
-impl OutputValidator for OutputCheck {
-    async fn validate(
-        &self,
-        _invoke: &ToolInvoke,
-        _output: &ToolValue,
-    ) -> std::result::Result<(), String> {
-        Ok(())
     }
 }
 struct RunOnce;
@@ -337,7 +324,6 @@ fn setup(
         .layer_tool(Arc::new(Observe(trace.clone(), "runtime")))
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
-        .layer_tool(Arc::new(ValidateOutput::new(Arc::new(OutputCheck))))
         .build();
     let provider = ScriptedProvider::new([Step::tool_call("code-1", "code", input)]);
     let mut native: Vec<Arc<dyn DynTool>> =

@@ -34,9 +34,7 @@ use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
-use harness_middleware::OutputValidator;
 use harness_middleware::SchemaValidation;
-use harness_middleware::ValidateOutput;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -88,13 +86,6 @@ impl Approver for Gate {
         if call.name == "deny" { Err("fixture denied".into()) } else { Ok(()) }
     }
 }
-struct Check;
-#[async_trait]
-impl OutputValidator for Check {
-    async fn validate(&self, _: &ToolInvoke, _: &ToolValue) -> std::result::Result<(), String> {
-        Ok(())
-    }
-}
 struct Once;
 #[async_trait]
 impl Policy for Once {
@@ -133,7 +124,6 @@ fn setup(
         .layer_tool(Arc::new(Audit(trace.clone(), "runtime")))
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
-        .layer_tool(Arc::new(ValidateOutput::new(Arc::new(Check))))
         .build();
     let provider =
         ScriptedProvider::new([Step::tool_call("async-code", "code", json!({"source":source}))]);
