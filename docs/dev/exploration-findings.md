@@ -196,3 +196,97 @@ These need a decision or more evidence. Recommendations first.
 - Suspected, unverified: the Anthropic provider sends unsigned `Thinking`, which the real Anthropic
   API may reject with a 400 (loud either way); and a power loss could persist `AgentSpawned`
   without the instructions journaled in the same append.
+
+## Round 3 (2026-10-12)
+
+45 agents in eight themes, live on MiniMax-M2 except scripted repros: code mode (`r3_code_*`),
+durability and resume (`r3_dur_*`), messaging topologies (`r3_msg_*`), middleware and
+observability (`r3_mw_*`), a newcomer working from the docs alone (`r3_new_*`), custom policies
+(`r3_pol_*`), emergent multi-agent systems (`r3_wild_*`) and realistic work agents
+(`r3_work_*`). No crash or kill corrupted a journal. The costliest findings were instructions
+read as input (six of eight themes hit it), code mode's first programs failing on harness
+ergonomics before doing any work, and recovery after a crash, which the docs did not describe.
+
+### Changed
+
+| Finding | Change | PR |
+|---|---|---|
+| `Service` and `Collaborative` read an instructions-only history as input and called the model with a lone system message, which Anthropic-compatible APIs reject, so every resume died too; `Chat` called the model instead of asking for a prompt | `harness_policies::seed` classifies a history once into `Seed`; only system messages is `Nothing`; `answered` removed | #13 |
+| A resumed `Service` failed on the restored input's turn, and failed every later resume the same way | `Session::restored()`; `Service` serves restored input and serves past its failure | #13 |
+| Policies re-derived which results answer an outcome | `Session::results(&Outcome)` | #13 |
+| Adding to each request meant copying the turn loop | `run_until_end_turn(session, shape)` shapes each request | #13 |
+| `StructuredOutput` never told the model the shape | `new()` sends `T`'s schema with each request, not journaled; `described_by_prompt()` for a `T` without one | #13 |
+| Agents hit `TurnLimit` mid-task without warning | `TurnLimit::warn_within` | #13 |
+| `tools.f()` without arguments failed | Passes `{}`; such a parameter is optional in the declaration | #15 |
+| The model did not know a run's limits | Limits in the description; every refusal names its number | #15 |
+| `Promise.all` over a write tool applied eight writes, then failed | Calls past `max_pending` or `pending_bytes` wait and start in order; `max_calls` stays a hard limit | #15 |
+| A tool's rejection had no program stack | Built in `callTool`: `tools.<name> failed: …`, `error.tool` | #15 |
+| A returned `NativeImage` reached the model as base64 text | A top-level one is an image; one nested in the value fails with "use image()" | #15 |
+| `const tools = …` clashed with the global; first-line columns were off | Body wrapped in a block; columns corrected | #15 |
+| A thrown non-`Error` was described with `String()` | Described as JSON | #15 |
+| Nested tools called as top-level tools (6 of 7 logs); enum variant docs dropped | Sections titled `tools.<name>`; union member descriptions rendered, tag first | #15 |
+| Duplicate tool names and non-object inputs were accepted | `ToolSet::new` returns a `Result` (`Error::InvalidTools`); `harness_core::Empty` | #14 |
+| `impl Tool` without `#[async_trait]` failed with an opaque E0195 | `Tool::call` is a plain `async fn`; no attribute | #14 |
+| `?` on a foreign error in a tool | `ToolError::message` takes any `Display`: `.map_err(ToolError::message)?` | #14 |
+| Images from bytes needed hand-written sniffing | `Image::from_bytes`, moved from code mode | #14 |
+| Three ways to render content as text | `render_text`: each block's `Block::render_text`, one per line, blocks without one left out; `Message::text` uses it | #14 |
+| `unknown tool: x` gave no hint | It lists the tools the call could have named | #14 |
+| `TaskTool` was always `task`, dropped JSON replies, and lost a failed worker's reply | `TaskTool::new(name, description, agent)`; `render_text`; recoverable `sub_agent_failed` JSON | #14 |
+| `edit` took `path`, its siblings `file_path` | `file_path` | #14 |
+| Two runtimes could run one agent from one SQLite file | A per-agent lock; `agents()` is one query | #16 |
+| A spawn rejected by middleware consumed its mailbox | `SpawnBuilder::inbox(&Mailbox)`, retryable | #16 |
+| `project` ignored context checkpoints | `history` (checkpoint-aware) and `transcript` | #16 |
+| Agents had no readable label in the journal | `Agent::name`, `Cx::agent_name` | #16 |
+| `Custom` looked durable and was not | A `CustomEvent` type, sent with `Cx::emit` or journaled with `Cx::record`, read back with `Record::custom`; `Event` is sealed | #16 |
+| A phased policy could not narrow its tools | `dispatch` runs only the tools the policy's request offered | #16 |
+| A lagging observer lost an `AgentSpawned` | Telemetry is dropped first | #16 |
+| Sends queued at finish vanished silently; a request to self hung | `DeliveryDropped`, `Session::discard`; `Error::RequestToSelf` | #16 |
+| A replacement ending in unanswered tool calls blamed the policy | Reported as an invalid checkpoint | #16 |
+| The model read `interrupted` as done | "interrupted: the process stopped while this call ran; it may or may not have taken effect" | #16 |
+| `&handle.address()` inside `join!` failed with E0716 | `AgentHandle::address` returns `&Address` | #16 |
+| No README, crate example or crash-recovery guide; architecture.md showed three chains | Root README, `harness_core` example, three examples, crash recovery, rewinds, `Service`, `Harness`, `Cache` and `reply_error` caveats, code mode's build profile | #17 |
+
+### API simplification
+
+A later pass removed every second way to do the same thing, editing the open PRs in place:
+
+- P1 (#13): one `run_until_end_turn(session, shape)`.
+- P2 (#15): `CodeToolBuilder::tool(Arc<dyn DynTool>)` is the only way to add a code tool's tools.
+- P3 (#14): `tool_fn` and `FnTool` removed; a typed tool is an `impl Tool`.
+- P4 (#14): `ResultExt` removed; `ToolError::message` takes any `Display`.
+- P5 (#14): `input_schema_for` and `output_schema_for`, named by direction; `schema_for` removed.
+- P6 (#14): one text rule, `render_text`, which `Message::text` and `Delivery::text` use;
+  `text_of` removed.
+- P7 (#16): custom events are `CustomEvent` types sent with `Cx::emit` or `Cx::record` as one
+  `Custom` event; `Event` is sealed; `Session::discard`.
+- P8 (#16): the policy's request binds which tools `dispatch` runs; `Session::offer` removed.
+
+Phase 2 follows as new PRs stacked on #17: one event subscription, messaging by `AgentId` with
+synchronous sends, one error per job in the tool crates, and one name and one path for each
+remaining concept.
+
+### Design rounds
+
+These need a design before code:
+
+- Resolving interrupted calls on resume: a per-tool hook on `DynTool`, with `TaskTool` resolving
+  through its child.
+- A lossless stream scoped to one run.
+- A rewind primitive with stable marks.
+- Request cycles between agents.
+- `Session::records()`, so a policy reads its durable records on resume.
+- `flush_observers`.
+- A typed `ErrorReply`.
+- `CancelCause` for a finished parent.
+- Whether a resume should fail on, or apply, changed instructions or name.
+
+### Declined
+
+`BashTool` environment default; `layer_*_inner` (a spawn middleware places a layer innermost);
+narrowing the code tool's nesting ban, or `Vm::eval`; `harness.chat()` (the `service-chat` example
+covers it); `Retry` on by default (providers document that they never retry); a messaging toolkit
+and `Delivery::from_name` (no consumer); grep, glob, path confinement and stale-write tools;
+per-agent and restart-surviving budgets; `Harness::record`; journal migration helpers;
+`SampleLimit`; `Provider::name`; sample bodies on `ModelCallCompleted`; `commit` refusing a stale
+sample (documented instead); a fresh context per `Service` delivery; spawn middleware seeing
+`Agent` fields, and lifetime guards.
