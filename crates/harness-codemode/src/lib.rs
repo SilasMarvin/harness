@@ -14,7 +14,6 @@ mod limits;
 mod output;
 mod vm;
 
-use std::any::TypeId;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,7 +65,7 @@ pub struct CodeTool {
 impl CodeTool {
     /// A builder for a code tool that runs programs in `vm`.
     pub fn builder(vm: Arc<Vm>) -> CodeToolBuilder {
-        CodeToolBuilder { vm, name: "code".into(), tools: Vec::new(), code_tools: Vec::new() }
+        CodeToolBuilder { vm, name: "code".into(), tools: Vec::new() }
     }
 }
 
@@ -75,8 +74,6 @@ pub struct CodeToolBuilder {
     vm: Arc<Vm>,
     name: String,
     tools: Vec<Arc<dyn DynTool>>,
-    /// The code tools among `tools`, which `build` refuses.
-    code_tools: Vec<String>,
 }
 
 impl CodeToolBuilder {
@@ -86,29 +83,17 @@ impl CodeToolBuilder {
         self
     }
 
-    /// Let programs call `tool`. [`build`](Self::build) fails for a code tool, which runs only
-    /// when the model calls it.
-    pub fn tool<T: Tool>(mut self, tool: Arc<T>) -> Self {
-        if TypeId::of::<T>() == TypeId::of::<CodeTool>() {
-            self.code_tools.push(Tool::name(&*tool).to_string());
-        }
+    /// Let programs call `tool`. A code tool given here is declared like any other, but every
+    /// call a program makes to it is refused, as a code tool runs only when the model calls it.
+    pub fn tool(mut self, tool: Arc<dyn DynTool>) -> Self {
         self.tools.push(tool);
         self
     }
 
-    /// Let programs call `tool`, whose schemas are known only at run time.
-    pub fn dyn_tool(mut self, tool: Arc<dyn DynTool>) -> Self {
-        self.tools.push(tool);
-        self
-    }
-
-    /// The code tool. Fails if a name is empty or longer than 128 bytes, two tools share a name,
-    /// or a tool is a code tool.
+    /// The code tool. Fails if a name is empty or longer than 128 bytes, or two tools share a
+    /// name.
     pub fn build(self) -> Result<CodeTool, Error> {
         check_name(&self.name)?;
-        if let Some(name) = self.code_tools.into_iter().next() {
-            return Err(Error::CodeTool(name));
-        }
         let names = self.tools.iter().map(|tool| tool.name().to_string()).collect::<Vec<_>>();
         let mut seen = HashSet::new();
         for name in &names {

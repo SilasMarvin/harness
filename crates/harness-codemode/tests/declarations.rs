@@ -208,7 +208,7 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
 fn description(tools: Vec<Arc<dyn DynTool>>) -> String {
     let code = tools
         .into_iter()
-        .fold(CodeTool::builder(Arc::new(Vm::new().unwrap())), |code, tool| code.dyn_tool(tool))
+        .fold(CodeTool::builder(Arc::new(Vm::new().unwrap())), |code, tool| code.tool(tool))
         .build()
         .unwrap();
     DynTool::description(&code).to_string()

@@ -19,8 +19,8 @@ the members. For a typed tool, those descriptions are the doc comments on its in
 types' fields and variants, so write them for the model. Register ordinary tools beside it, or
 several code tools over different tools with `name`.
 
-`tool` adds a typed tool and `dyn_tool` one whose schemas are known only at run time. A code tool
-runs only when the model calls it: a program that calls another code tool gets an error. The
+`tool` adds any tool, as `Agent::tool` does. A code tool runs only when the model calls it: one
+given to `tool` is declared like any other, but a program that calls it gets an error. The
 [composition example](examples/composition.rs) runs offline:
 `mise exec -- cargo run -p harness-codemode --example composition`.
 

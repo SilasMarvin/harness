@@ -78,7 +78,5 @@ pub fn code_tool(
     vm: std::sync::Arc<harness_codemode::Vm>,
     tools: Vec<std::sync::Arc<dyn harness_core::DynTool>>,
 ) -> harness_codemode::CodeToolBuilder {
-    tools
-        .into_iter()
-        .fold(harness_codemode::CodeTool::builder(vm), |code, tool| code.dyn_tool(tool))
+    tools.into_iter().fold(harness_codemode::CodeTool::builder(vm), |code, tool| code.tool(tool))
 }

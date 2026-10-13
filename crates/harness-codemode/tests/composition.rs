@@ -544,18 +544,6 @@ fn construction_rejects_duplicate_capabilities_and_invalid_wrapper_names() -> Re
     Ok(())
 }
 
-#[test]
-fn a_code_tool_built_into_another_is_refused() -> Result<()> {
-    let vm = vm()?;
-    let inner = Arc::new(harness_codemode::CodeTool::builder(vm.clone()).name("inner").build()?);
-    let error = harness_codemode::CodeTool::builder(vm).tool(inner).build().err().unwrap();
-    ensure!(
-        matches!(&error, harness_codemode::Error::CodeTool(name) if name == "inner"),
-        "{error}"
-    );
-    Ok(())
-}
-
 /// Runs a program with the code tool it holds, as a policy can, and answers with the result.
 struct RunsCode(Arc<harness_core::ToolSet>);
 
