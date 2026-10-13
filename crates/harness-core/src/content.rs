@@ -374,9 +374,10 @@ impl Message {
         Self { role: Role::System, content: vec![Box::new(Text { text: text.into() })] }
     }
 
-    /// A tool message carrying `results`, which should be [`ToolResult`] blocks.
-    pub fn tool_results(results: Content) -> Self {
-        Self { role: Role::Tool, content: results }
+    /// A tool message carrying `results`.
+    pub fn tool_results(results: Vec<ToolResult>) -> Self {
+        let content = results.into_iter().map(|result| Box::new(result) as Box<dyn Block>);
+        Self { role: Role::Tool, content: content.collect() }
     }
 
     /// The message as text: [`render_text`] of its content.

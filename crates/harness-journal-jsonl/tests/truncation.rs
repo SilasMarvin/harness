@@ -49,7 +49,7 @@ fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<dyn Event>>> {
         vec![spawned(b, Lineage::new(vec![a])), appended(a, Message::user("héllo — 日本語 🦀"))],
         vec![
             appended(b, Message { role: Role::Assistant, content: vec![Box::new(tool_use)] }),
-            appended(b, Message::tool_results(vec![Box::new(tool_result)])),
+            appended(b, Message::tool_results(vec![tool_result])),
         ],
         vec![Arc::new(Custom { agent: c, kind: "note".into(), data: json!({"ok": "✓"}) })],
         vec![finished(b, Some("boom"))],

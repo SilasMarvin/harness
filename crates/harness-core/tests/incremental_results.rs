@@ -166,11 +166,11 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
                 })
                 .collect(),
         ),
-        Message::tool_results(vec![Box::new(ToolResult {
+        Message::tool_results(vec![ToolResult {
             id: "b".into(),
             content: text_content("b survived"),
             is_error: false,
-        })]),
+        }]),
     ];
     let mut events: Vec<Arc<dyn Event>> = vec![Arc::new(AgentSpawned {
         agent: id,

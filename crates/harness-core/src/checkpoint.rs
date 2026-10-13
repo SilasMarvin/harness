@@ -77,11 +77,11 @@ mod tests {
     }
 
     fn result(id: &str) -> Arc<Message> {
-        Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+        Arc::new(Message::tool_results(vec![ToolResult {
             id: id.into(),
             content: crate::text_content("result"),
             is_error: false,
-        })]))
+        }]))
     }
 
     #[test]

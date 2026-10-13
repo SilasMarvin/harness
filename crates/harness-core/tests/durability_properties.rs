@@ -558,7 +558,7 @@ fn repair(history: &[Arc<Message>]) -> Option<Message> {
         .into_iter()
         .map(|u| {
             let text: Box<dyn harness_core::Block> = Box::new(Text { text: "interrupted".into() });
-            Box::new(ToolResult { id: u.id.clone(), content: vec![text], is_error: true }) as _
+            ToolResult { id: u.id.clone(), content: vec![text], is_error: true }
         })
         .collect();
     Some(Message::tool_results(results))

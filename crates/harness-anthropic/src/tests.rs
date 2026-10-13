@@ -565,11 +565,7 @@ impl harness_core::Block for Custom {
 }
 
 fn tool_result(id: &str, content: harness_core::Content) -> Arc<Message> {
-    Arc::new(Message::tool_results(vec![Box::new(ToolResult {
-        id: id.into(),
-        content,
-        is_error: false,
-    })]))
+    Arc::new(Message::tool_results(vec![ToolResult { id: id.into(), content, is_error: false }]))
 }
 
 fn assert_unsupported(req: Request, needle: &str) {

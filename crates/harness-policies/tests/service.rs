@@ -205,11 +205,11 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_fails_if_that_turn_fai
                 input: json!({"text": "x"}),
             })],
         )),
-        Arc::new(harness_core::Message::tool_results(vec![Box::new(harness_core::ToolResult {
+        Arc::new(harness_core::Message::tool_results(vec![harness_core::ToolResult {
             id: "c1".into(),
             content: text("interrupted"),
             is_error: true,
-        })])),
+        }])),
     ];
     let provider = ScriptedProvider::new(vec![Step::text("seed answered")]);
     let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
