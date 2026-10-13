@@ -32,6 +32,7 @@ use crate::provider::ProviderError;
 use crate::provider::ProviderEvent;
 use crate::provider::Request;
 use crate::provider::StopReason;
+use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
 pub(super) struct ModelCallTerminal;
@@ -132,8 +133,18 @@ impl Terminal<ToolCall> for ToolCallTerminal {
         let tool = invoke
             .tools
             .get(&invoke.name)
-            .ok_or_else(|| ToolError::message(format!("unknown tool: {}", invoke.name)))?;
+            .ok_or_else(|| ToolError::message(unknown_tool(&invoke.name, &invoke.tools)))?;
         tool.call(invoke.input, invoke.cx).await
+    }
+}
+
+/// The error for a call to `name`, which `tools` lacks, naming the tools it holds.
+fn unknown_tool(name: &str, tools: &ToolSet) -> String {
+    let names: Vec<&str> = tools.specs().iter().map(|spec| spec.name.as_str()).collect();
+    if names.is_empty() {
+        format!("unknown tool: {name}; no tools are available")
+    } else {
+        format!("unknown tool: {name}; the available tools are {}", names.join(", "))
     }
 }
 
