@@ -69,8 +69,8 @@ pub fn json(value: impl serde::Serialize) -> harness_core::Result<ToolValue, Too
 }
 
 /// The model tool use a nested call serves, or null for a call that answers the model itself.
-pub fn parent(invoke: &harness_core::ToolInvoke) -> Value {
-    if invoke.cx.tool_depth() == 0 { Value::Null } else { json!(invoke.cx.tool_use_id()) }
+pub fn parent(req: &harness_core::ToolCallReq) -> Value {
+    if req.cx.tool_depth() == 0 { Value::Null } else { json!(req.cx.tool_use_id()) }
 }
 
 /// A code tool in `vm` over `tools`, whose schemas are known only at run time.

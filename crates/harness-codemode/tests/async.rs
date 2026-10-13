@@ -28,8 +28,8 @@ use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolCall;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
@@ -72,7 +72,7 @@ struct Audit(Arc<Trace>, &'static str);
 impl Middleware<ToolCall> for Audit {
     async fn handle(
         &self,
-        call: ToolInvoke,
+        call: ToolCallReq,
         next: Next<ToolCall>,
     ) -> harness_core::Result<ToolValue, ToolError> {
         self.0.calls.lock().unwrap().push(json!({"layer":self.1,"name":call.name,"id":call.id(),"parent":common::parent(&call),"agent":call.cx.agent_id().to_string(),"cx_id":call.cx.tool_use_id(),"input":call.input}));
@@ -82,7 +82,7 @@ impl Middleware<ToolCall> for Audit {
 struct Gate;
 #[async_trait]
 impl Approver for Gate {
-    async fn approve(&self, call: &ToolInvoke) -> std::result::Result<(), String> {
+    async fn approve(&self, call: &ToolCallReq) -> std::result::Result<(), String> {
         if call.name == "deny" { Err("fixture denied".into()) } else { Ok(()) }
     }
 }

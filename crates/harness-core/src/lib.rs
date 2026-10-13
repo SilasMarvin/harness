@@ -108,7 +108,7 @@ pub use middleware::Spawn;
 pub use middleware::SpawnReq;
 pub use middleware::Terminal;
 pub use middleware::ToolCall;
-pub use middleware::ToolInvoke;
+pub use middleware::ToolCallReq;
 pub use policy::Policy;
 pub use provider::Delta;
 pub use provider::ModelParams;

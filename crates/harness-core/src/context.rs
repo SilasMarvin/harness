@@ -29,7 +29,7 @@ use crate::mailbox::Mailbox;
 use crate::mailbox::Signal;
 use crate::middleware::Next;
 use crate::middleware::ToolCall;
-use crate::middleware::ToolInvoke;
+use crate::middleware::ToolCallReq;
 use crate::middleware::compose;
 use crate::runtime::Agent;
 use crate::runtime::RuntimeShared;
@@ -360,7 +360,7 @@ impl Cx {
 
     /// Call the tool `name` from `tools` with `input` through this agent's tool chain, as a tool
     /// answering the model is called, and return its result, so a tool can call other tools.
-    /// Tool middleware sees the call, with a fresh [`id`](ToolInvoke::id) and a `Cx` whose
+    /// Tool middleware sees the call, with a fresh [`id`](ToolCallReq::id) and a `Cx` whose
     /// [`tool_depth`](Self::tool_depth) is one more than this one's if a tool makes it, and 0
     /// otherwise, and which keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not
     /// part of the history: nothing is appended or journaled for it, and no tool-call events
@@ -385,7 +385,7 @@ impl Cx {
         let tool_depth = if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 };
         let cx = Cx { call: None, tool_depth, ..self.clone() };
         let (cx, scope) = cx.scoped();
-        let invoke = ToolInvoke {
+        let req = ToolCallReq {
             id: format!("invoke-{}", uuid::Uuid::new_v4()),
             name: name.to_string(),
             input,
@@ -395,7 +395,7 @@ impl Cx {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled.into()),
-            result = run_tool_chain(self.inner.tool_chain.clone(), invoke) => result,
+            result = run_tool_chain(self.inner.tool_chain.clone(), req) => result,
         };
         scope.close().await;
         result

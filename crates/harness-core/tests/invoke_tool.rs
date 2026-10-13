@@ -56,17 +56,17 @@ struct Calls(Mutex<Vec<Call>>);
 impl Middleware<ToolCall> for Calls {
     async fn handle(
         &self,
-        invoke: ToolInvoke,
+        req: ToolCallReq,
         next: Next<ToolCall>,
     ) -> harness_core::Result<ToolValue, ToolError> {
         let call = Call {
-            id: invoke.id().to_string(),
-            depth: invoke.cx.tool_depth(),
-            tool_use: invoke.cx.tool_use_id().map(str::to_string),
-            name: invoke.name.clone(),
+            id: req.id().to_string(),
+            depth: req.cx.tool_depth(),
+            tool_use: req.cx.tool_use_id().map(str::to_string),
+            name: req.name.clone(),
         };
         self.0.lock().unwrap().push(call);
-        next.run(invoke).await
+        next.run(req).await
     }
 }
 

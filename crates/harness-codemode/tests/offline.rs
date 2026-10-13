@@ -28,8 +28,8 @@ use harness_core::Next;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
@@ -162,19 +162,19 @@ struct Observe(Arc<Trace>, &'static str);
 impl Middleware<ToolCall> for Observe {
     async fn handle(
         &self,
-        invoke: ToolInvoke,
+        req: ToolCallReq,
         next: Next<ToolCall>,
     ) -> harness_core::Result<ToolValue, ToolError> {
-        self.0.calls.lock().map_err(|e| ToolError::message(e.to_string()))?.push(json!({"layer":self.1,"name":invoke.name,"agent":invoke.cx.agent_id().to_string(),"call_id":invoke.id(),"parent_id":common::parent(&invoke),"cx_id":invoke.cx.tool_use_id(),"input":invoke.input}));
+        self.0.calls.lock().map_err(|e| ToolError::message(e.to_string()))?.push(json!({"layer":self.1,"name":req.name,"agent":req.cx.agent_id().to_string(),"call_id":req.id(),"parent_id":common::parent(&req),"cx_id":req.cx.tool_use_id(),"input":req.input}));
         tokio::time::sleep(Duration::from_millis(1)).await;
-        next.run(invoke).await
+        next.run(req).await
     }
 }
 struct Gate;
 #[async_trait]
 impl Approver for Gate {
-    async fn approve(&self, invoke: &ToolInvoke) -> std::result::Result<(), String> {
-        if invoke.name == "deny" { Err("fixture approval denied".into()) } else { Ok(()) }
+    async fn approve(&self, req: &ToolCallReq) -> std::result::Result<(), String> {
+        if req.name == "deny" { Err("fixture approval denied".into()) } else { Ok(()) }
     }
 }
 struct RunOnce;

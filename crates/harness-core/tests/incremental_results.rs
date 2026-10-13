@@ -30,8 +30,8 @@ use harness_core::Role;
 use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
 use harness_core::ToolCallCompleted;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use harness_core::ToolValue;
@@ -217,12 +217,8 @@ struct AfterTerminal {
 
 #[async_trait]
 impl Middleware<ToolCall> for AfterTerminal {
-    async fn handle(
-        &self,
-        invoke: ToolInvoke,
-        next: Next<ToolCall>,
-    ) -> Result<ToolValue, ToolError> {
-        next.run(invoke).await?;
+    async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
+        next.run(req).await?;
         self.entered.notify_one();
         self.release.notified().await;
         Ok(ToolValue::text("middleware output"))
@@ -318,7 +314,7 @@ struct FailWith(Error);
 impl Middleware<ToolCall> for FailWith {
     async fn handle(
         &self,
-        _invoke: ToolInvoke,
+        _invoke: ToolCallReq,
         _next: Next<ToolCall>,
     ) -> Result<ToolValue, ToolError> {
         Err(self.0.clone().into())

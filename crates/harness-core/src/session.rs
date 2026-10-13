@@ -38,7 +38,7 @@ use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
 use crate::middleware::Outcome;
-use crate::middleware::ToolInvoke;
+use crate::middleware::ToolCallReq;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::provider::Request;
@@ -507,7 +507,7 @@ impl Session {
     /// Each call is looked up among the tools the reply's request let the model call (see
     /// [`call`](Self::call)), so a tool use naming any other answers `unknown tool`, as for a
     /// tool the agent does not have. Tool middleware still sees that call and can run it by
-    /// replacing [`ToolInvoke::tools`]. A tool that calls other tools, such as a code tool, calls
+    /// replacing [`ToolCallReq::tools`]. A tool that calls other tools, such as a code tool, calls
     /// them from its own set: a request listing it but not them does not keep them from running.
     ///
     /// If the agent is cancelled meanwhile, in-flight calls are stopped, calls that had already
@@ -544,7 +544,7 @@ impl Session {
                 let call = &calls[next_call];
                 let chain = self.cx.inner.tool_chain.clone();
                 let (cx, scope) = self.cx.for_tool_use(&call.id).scoped();
-                let invoke = ToolInvoke {
+                let req = ToolCallReq {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     input: call.input.clone(),
@@ -556,7 +556,7 @@ impl Session {
                     let result = tokio::select! {
                         biased;
                         _ = stop.cancelled() => Err(Error::Cancelled.into()),
-                        result = run_tool_chain(chain, invoke) => result,
+                        result = run_tool_chain(chain, req) => result,
                     };
                     scope.close().await;
                     result

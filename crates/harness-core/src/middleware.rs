@@ -242,7 +242,7 @@ impl Outcome {
 /// Calling a tool.
 pub struct ToolCall;
 impl Operation for ToolCall {
-    type In = ToolInvoke;
+    type In = ToolCallReq;
     type Out = ToolValue;
     type Error = ToolError;
 }
@@ -253,7 +253,7 @@ impl Operation for ToolCall {
 /// Middleware may rewrite every public field. The call id is read-only: the result of a call
 /// answering the model is always paired with the tool use the model issued.
 #[derive(Clone)]
-pub struct ToolInvoke {
+pub struct ToolCallReq {
     pub(crate) id: String,
     /// The tool to call.
     pub name: String,
@@ -266,7 +266,7 @@ pub struct ToolInvoke {
     pub cx: Cx,
 }
 
-impl ToolInvoke {
+impl ToolCallReq {
     /// This call's id: the id of the model's tool use it answers, or a fresh one for a call made
     /// with [`Cx::invoke_tool`].
     pub fn id(&self) -> &str {

@@ -28,8 +28,8 @@ use harness_core::Role;
 use harness_core::Spawn;
 use harness_core::SpawnReq;
 use harness_core::ToolCall;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_core::render_text;
@@ -393,16 +393,16 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
     impl Middleware<ToolCall> for AliasAndAnswer {
         async fn handle(
             &self,
-            mut invoke: ToolInvoke,
+            mut req: ToolCallReq,
             next: Next<ToolCall>,
         ) -> Result<ToolValue, ToolError> {
-            match invoke.name.as_str() {
+            match req.name.as_str() {
                 "say" => {
-                    invoke.name = "echo".into();
-                    next.run(invoke).await
+                    req.name = "echo".into();
+                    next.run(req).await
                 }
                 "clock" => Ok(ToolValue::text("noon")),
-                _ => next.run(invoke).await,
+                _ => next.run(req).await,
             }
         }
     }

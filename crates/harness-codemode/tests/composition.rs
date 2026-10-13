@@ -24,8 +24,8 @@ use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolCall;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
@@ -56,22 +56,22 @@ struct Audit(Arc<Trace>, &'static str);
 impl Middleware<ToolCall> for Audit {
     async fn handle(
         &self,
-        invoke: ToolInvoke,
+        req: ToolCallReq,
         next: Next<ToolCall>,
     ) -> harness_core::Result<ToolValue, ToolError> {
         self.0.calls.lock().unwrap().push(json!({
-            "layer": self.1, "name": invoke.name, "id": invoke.id(), "parent": common::parent(&invoke),
-            "agent": invoke.cx.agent_id().to_string(), "cx_id": invoke.cx.tool_use_id(),
-            "selected": invoke.tools.get(&invoke.name).map(|tool| tool.description().to_owned())
+            "layer": self.1, "name": req.name, "id": req.id(), "parent": common::parent(&req),
+            "agent": req.cx.agent_id().to_string(), "cx_id": req.cx.tool_use_id(),
+            "selected": req.tools.get(&req.name).map(|tool| tool.description().to_owned())
         }));
-        next.run(invoke).await
+        next.run(req).await
     }
 }
 struct Gate;
 #[async_trait]
 impl Approver for Gate {
-    async fn approve(&self, invoke: &ToolInvoke) -> std::result::Result<(), String> {
-        if invoke.input["deny"] == true { Err("scope fixture denied".into()) } else { Ok(()) }
+    async fn approve(&self, req: &ToolCallReq) -> std::result::Result<(), String> {
+        if req.input["deny"] == true { Err("scope fixture denied".into()) } else { Ok(()) }
     }
 }
 struct Batch;
@@ -154,15 +154,15 @@ struct Rewrite;
 impl Middleware<ToolCall> for Rewrite {
     async fn handle(
         &self,
-        mut invoke: ToolInvoke,
+        mut req: ToolCallReq,
         next: Next<ToolCall>,
     ) -> harness_core::Result<ToolValue, ToolError> {
-        match invoke.name.as_str() {
-            "redirect" => invoke.name = "lookup".into(),
-            "escape" => invoke.name = "echo".into(),
+        match req.name.as_str() {
+            "redirect" => req.name = "lookup".into(),
+            "escape" => req.name = "echo".into(),
             _ => {}
         }
-        next.run(invoke).await
+        next.run(req).await
     }
 }
 fn vm() -> Result<Arc<Vm>> {
