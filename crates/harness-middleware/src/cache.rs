@@ -94,7 +94,9 @@ impl Middleware<ModelCall> for Cache {
     async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
         let key = Self::key(&req.request)?;
         if let Some(hit) = self.entries.read().get(&key) {
-            return Ok(Outcome { usage: Usage::default(), ..hit.clone() });
+            let mut hit = hit.clone();
+            hit.usage = Usage::default();
+            return Ok(hit);
         }
         let out = next.run(req).await?;
         self.entries.write().insert(key, out.clone());

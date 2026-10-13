@@ -39,6 +39,7 @@ use crate::middleware::ToolInvoke;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::provider::Request;
+use crate::provider::ToolChoice;
 use crate::runtime::run_tool_chain;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
@@ -105,6 +106,11 @@ impl Session {
     /// not resumed. Fixed at spawn: a context checkpoint does not change it.
     pub fn restored(&self) -> usize {
         self.restored
+    }
+
+    /// The agent's tools.
+    pub fn tools(&self) -> &Arc<ToolSet> {
+        &self.tools
     }
 
     /// The latest assistant message.
@@ -354,6 +360,12 @@ impl Session {
     /// with the call's usage first, before this returns, and that append advances the turn
     /// counter. A call that fails or is cancelled appends nothing and counts no turn.
     ///
+    /// The tools `request` lets the model call bind the reply: [`dispatch`](Self::dispatch) runs
+    /// only those of its tool uses. They are the tools `request` lists, none under
+    /// [`ToolChoice::None`](crate::ToolChoice::None), and only the named one under
+    /// [`ToolChoice::Named`](crate::ToolChoice::Named). A model-call middleware that changes the
+    /// request's tools does not change them.
+    ///
     /// Fails with [`Error::UnansweredToolUses`] before calling the model if the history ends with
     /// tool uses that [`dispatch`](Self::dispatch) has not answered.
     pub async fn call(&mut self, request: Request) -> Result<Outcome> {
@@ -418,7 +430,8 @@ impl Session {
     /// [`commit`](Self::commit).
     ///
     /// Unlike `call`, it does not require every tool use in `request` to be answered: the
-    /// request need not be the history.
+    /// request need not be the history. As for `call`, the tools `request` lets the model call
+    /// bind the reply, and they stay with it through clones and [`commit`](Self::commit).
     pub async fn sample(&self, request: Request) -> Result<Outcome> {
         self.check_consistent()?;
         let measured = holds_history(&request, &self.history).then_some(self.history.len());
@@ -454,7 +467,11 @@ impl Session {
     /// Runs the model chain with `cx`, failing with [`Error::Cancelled`] as soon as the agent is
     /// cancelled, whatever the middleware is waiting on. Sub-agents the middleware spawned are
     /// cancelled and waited for before it returns.
+    ///
+    /// The returned outcome carries the tools `request` lets the model call, whatever the
+    /// middleware set.
     async fn run_model_chain(&self, request: Request, cx: Cx) -> Result<Outcome> {
+        let offered = offered(&request);
         let cancel = self.cx.cancel_token();
         let (cx, scope) = cx.scoped();
         let req = ModelCallReq { request, provider: self.provider.clone(), cx };
@@ -464,7 +481,23 @@ impl Session {
             outcome = self.model_chain.clone().run(req) => outcome,
         };
         scope.close().await;
-        outcome
+        outcome.map(|outcome| Outcome { offered: Some(offered), ..outcome })
+    }
+
+    /// The tools the latest assistant message's tool uses may run: those its request let the
+    /// model call when it is a reply, and every tool of the agent's otherwise, as for a message
+    /// the policy pushed.
+    fn dispatchable(&self) -> Arc<ToolSet> {
+        let last = self.history.iter().rfind(|m| m.role == Role::Assistant);
+        let offered = self
+            .last_reply
+            .as_ref()
+            .filter(|reply| last.is_some_and(|last| Arc::ptr_eq(&reply.outcome.message, last)))
+            .and_then(|reply| reply.outcome.offered.as_deref());
+        match offered {
+            Some(names) => Arc::new(self.tools.only(names)),
+            None => self.tools.clone(),
+        }
     }
 
     /// Answer the [unanswered tool uses](Self::unanswered_tool_uses): run them concurrently
@@ -472,6 +505,12 @@ impl Session {
     /// append each call's result as its own tool message as soon as the call finishes, failed
     /// calls included. Sub-agents a call spawned are cancelled when it returns, and its result
     /// waits until they have finished. Does nothing when every tool use is answered.
+    ///
+    /// Each call is looked up among the tools the reply's request let the model call (see
+    /// [`call`](Self::call)), so a tool use naming any other answers `unknown tool`, as for a
+    /// tool the agent does not have. Tool middleware still sees that call and can run it by
+    /// replacing [`ToolInvoke::tools`]. A tool that calls other tools, such as a code tool, calls
+    /// them from its own set: a request listing it but not them does not keep them from running.
     ///
     /// If the agent is cancelled meanwhile, in-flight calls are stopped, calls that had already
     /// finished keep their results, and each call without a result gets an error result reading
@@ -487,6 +526,7 @@ impl Session {
         if calls.is_empty() {
             return Ok(());
         }
+        let tools = self.dispatchable();
         let cancel = self.cx.cancel_token();
         // Stops the tool chains when the agent is cancelled or a result cannot be appended. A
         // stopped task still closes its call's scope, and a call that finished keeps its result
@@ -510,7 +550,7 @@ impl Session {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     input: call.input.clone(),
-                    tools: self.tools.clone(),
+                    tools: tools.clone(),
                     cx,
                 };
                 let stop = stop.clone();
@@ -628,6 +668,16 @@ impl Session {
     /// Next queued signal, without waiting.
     pub fn try_signal(&mut self) -> Option<Signal> {
         self.inbox.try_recv()
+    }
+}
+
+/// The names of the tools `request` lets the model call.
+fn offered(request: &Request) -> Arc<[String]> {
+    let listed = request.tools.iter().map(|spec| &spec.name);
+    match &request.params.tool_choice {
+        Some(ToolChoice::None) => Arc::new([]),
+        Some(ToolChoice::Named(name)) => listed.filter(|listed| *listed == name).cloned().collect(),
+        _ => listed.cloned().collect(),
     }
 }
 

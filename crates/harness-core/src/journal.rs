@@ -286,7 +286,7 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
 }
 
 fn restored_reply(message: Arc<Message>, stop: StopReason, usage: Usage) -> LastReply {
-    LastReply { outcome: Outcome { message, stop, usage }, measures_context: false }
+    LastReply { outcome: Outcome::new(message, stop, usage), measures_context: false }
 }
 
 /// Keeps nothing and loads nothing. The runtime uses it when no journal is installed.

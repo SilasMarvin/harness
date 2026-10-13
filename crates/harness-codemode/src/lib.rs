@@ -45,7 +45,9 @@ pub(crate) const MAX_NAME_BYTES: usize = 128;
 /// Each tool call the program makes runs through the agent's tool chain with
 /// [`Cx::invoke_tool`], so tool middleware applies to it, and it is not added to the history. The
 /// program receives each call's result as its tool's output schema describes it. A code tool
-/// runs only when the model calls it, never from another program.
+/// runs only when the model calls it, never from another program. Its programs call the tools it
+/// holds, whatever the request that offered it lists: a request offering `code` but not a tool
+/// `code` holds still lets a program call that tool.
 ///
 /// The tool's result says whether the program completed and how long it ran, then holds what
 /// the program passed to `text` and `image`, its return value, and its `console` lines. A program
