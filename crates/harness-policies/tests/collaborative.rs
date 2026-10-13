@@ -86,8 +86,9 @@ async fn interrupt_during_run_ends_before_next_model_call() {
 async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
     let provider = ScriptedProvider::new(vec![Step::tool_call("c1", "interrupt_self", json!({}))]);
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let mailbox = harness.mailbox();
-    harness.send(mailbox.id(), vec![Box::new(Text { text: "from peer".into() })]).await.unwrap();
+    main.send(mailbox.id(), vec![Box::new(Text { text: "from peer".into() })]).await.unwrap();
 
     let agent =
         Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(InterruptSelf));
@@ -276,11 +277,12 @@ async fn prior_turn_terminal_success_does_not_end_a_current_failed_terminal_turn
 async fn collaborative_with_no_history_waits_for_a_delivery() {
     let provider = ScriptedProvider::new(vec![Step::text("got it")]);
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "nothing to answer yet");
-    harness.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
+    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     harness.shutdown().await;
@@ -290,12 +292,13 @@ async fn collaborative_with_no_history_waits_for_a_delivery() {
 async fn collaborative_with_only_instructions_waits_for_a_delivery() {
     let provider = ScriptedProvider::new(vec![Step::text("got it")]);
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let agent =
         Agent::new(provider.clone(), Arc::new(Collaborative::new())).instructions("be brief");
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
-    harness.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
+    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
