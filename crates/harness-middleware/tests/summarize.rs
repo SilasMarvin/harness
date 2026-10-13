@@ -116,8 +116,9 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     assert_eq!(children.len(), 3);
     for child in children {
         assert_eq!(child.lineage.parent(), Some(id));
-        let projection =
-            project(journal.records().into_iter().filter(|r| r.event.agent() == Some(child.agent)));
+        let projection = transcript(
+            journal.records().into_iter().filter(|r| r.event.agent() == Some(child.agent)),
+        );
         assert!(!projection.iter().any(|m| m.text().contains("SOURCE_ONLY")));
     }
     assert_eq!(

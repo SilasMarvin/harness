@@ -94,9 +94,10 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     handle.join().await.unwrap();
     let id = handle.id();
     first.shutdown().await;
-    let raw = project(journal.records());
+    let raw = transcript(journal.records());
     assert!(raw.iter().any(|m| m.text() == "old question"));
     assert!(!raw.iter().any(|m| m.text() == "summary"), "raw projection ignores checkpoint events");
+    let rebuilt = serde_json::to_value(history(journal.records()).unwrap()).unwrap();
     let resumed = Harness::builder().journal(journal).build();
     let mut events = resumed.subscribe();
     let agent = Agent::new(ScriptedProvider::new(vec![Step::text("next")]), Arc::new(Continue))
@@ -104,6 +105,8 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     let mut handle = resumed.spawn(agent).resume_from(id).execute().await.unwrap();
     handle.join().await.unwrap();
     assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
+    let before_next = &handle.snapshot().messages[..handle.snapshot().messages.len() - 1];
+    assert_eq!(rebuilt, serde_json::to_value(before_next).unwrap(), "what the resume started from");
     assert_eq!(handle.snapshot().turn, 4);
     resumed.shutdown().await;
     let mut model_turns = vec![];

@@ -32,8 +32,8 @@ use harness_core::ToolError;
 use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
-use harness_core::project;
 use harness_core::render_text;
+use harness_core::transcript;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -280,7 +280,7 @@ async fn message_appended_fold_reconstructs_history() {
         .enumerate()
         .map(|(i, ev)| Record { seq: i as u64, ts_millis: 0, event: ev })
         .collect();
-    let msgs = project(records);
+    let msgs = transcript(records);
     assert!(msgs.len() >= 2, "expected at least User+Assistant, got {}", msgs.len());
     assert_eq!(msgs[0].role, harness_core::Role::User);
     assert_eq!(msgs[1].role, harness_core::Role::Assistant);
