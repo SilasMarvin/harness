@@ -2,13 +2,84 @@
 //!
 //! A [`Harness`] is the runtime. It spawns each [`Agent`] (a [`Provider`], a [`Policy`], its
 //! [`Tool`]s, and per-agent [`Middleware`]) and hands the policy a [`Session`], through which it
-//! calls the model, dispatches tool calls, and reads its inbox. Middleware wraps the spawn, model
-//! call, and tool call operations. The [`Journal`] durably records each agent's spawn, messages,
-//! and finish so it can be resumed; agents exchange [`Signal`]s by id through their inboxes; every
-//! subscription ([`Harness::subscribe`]) receives every [`Event`] without ever blocking an agent.
-//! Core holds no opinions: reference implementations live in other crates.
+//! calls the model, dispatches tool calls, and reads its inbox. [`Middleware`] wraps four
+//! operations: spawning an agent, updating its context before a model call, calling the model, and
+//! calling a tool. The [`Journal`] durably records each agent's spawn, messages, and finish so it
+//! can be resumed; agents exchange [`Signal`]s by id through their inboxes; every subscription
+//! ([`Harness::subscribe`]) receives every [`Event`] without ever blocking an agent. Core holds no
+//! opinions: reference implementations live in other crates.
 //!
-//! See `docs/spec.md` in the repository for the layering, extension points, and guarantees.
+//! See `docs/spec.md` in the repository for the layering, extension points, and guarantees, and
+//! `docs/architecture.md` for how the pieces fit.
+//!
+//! # Example
+//!
+//! An agent with one tool, run to its answer. The policy is the simplest control loop: call the
+//! model, run the tools it asks for, and stop when it asks for none; `harness_policies::Chat` is
+//! the reference version. The provider is `harness_testing`'s scripted one, so this runs offline;
+//! `harness_anthropic` and `harness_openai` provide real ones.
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use async_trait::async_trait;
+//! use harness_core::{Agent, Cx, Harness, Message, Policy, Result, Session, Tool, ToolError};
+//! use harness_testing::{ScriptedProvider, Step};
+//! use schemars::JsonSchema;
+//! use serde::Deserialize;
+//!
+//! #[derive(Deserialize, JsonSchema)]
+//! struct Add {
+//!     a: i64,
+//!     b: i64,
+//! }
+//!
+//! struct Adder;
+//!
+//! impl Tool for Adder {
+//!     type Input = Add;
+//!     type Output = i64;
+//!     fn name(&self) -> &str {
+//!         "add"
+//!     }
+//!     fn description(&self) -> &str {
+//!         "Add two integers."
+//!     }
+//!     async fn call(&self, input: Add, _cx: Cx) -> Result<i64, ToolError> {
+//!         Ok(input.a + input.b)
+//!     }
+//! }
+//!
+//! struct UntilDone;
+//!
+//! #[async_trait]
+//! impl Policy for UntilDone {
+//!     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+//!         loop {
+//!             let request = session.build_request().await?;
+//!             let outcome = session.step(request).await?;
+//!             if outcome.tool_uses().is_empty() {
+//!                 return Ok(outcome.message);
+//!             }
+//!         }
+//!     }
+//! }
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<()> {
+//! let provider = Arc::new(ScriptedProvider::new([
+//!     Step::tool_call("call-1", "add", serde_json::json!({"a": 2, "b": 3})),
+//!     Step::text("2 + 3 = 5"),
+//! ]));
+//! let agent = Agent::new(provider, Arc::new(UntilDone)).tool(Arc::new(Adder));
+//!
+//! let harness = Harness::builder().build();
+//! let mut handle = harness.spawn(agent).prompt("What is 2 + 3?").execute().await?;
+//! assert_eq!(handle.join().await?.text(), "2 + 3 = 5");
+//! harness.shutdown().await;
+//! # Ok(())
+//! # }
+//! ```
 
 #![warn(missing_docs)]
 
