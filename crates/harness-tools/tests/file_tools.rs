@@ -35,7 +35,7 @@ async fn relative_paths_round_trip_utf8_with_exact_editing_and_paging() {
         .unwrap();
     assert_eq!(structured(&out)["bytes_written"], contents.len());
     edit.call(
-        json!({"path":"nested/file", "edits":[{"oldText":"second", "newText":"二"}]}),
+        json!({"file_path":"nested/file", "edits":[{"oldText":"second", "newText":"二"}]}),
         cx.clone(),
     )
     .await
@@ -59,7 +59,7 @@ async fn file_limits_reject_growth_without_modifying_the_original() {
     assert!(write.call(json!({"file_path":"file", "content":"12345"}), cx.clone()).await.is_err());
     assert!(
         edit.call(
-            json!({"path":"file", "edits":[{"oldText":"xx", "newText":"12345"}]}),
+            json!({"file_path":"file", "edits":[{"oldText":"xx", "newText":"12345"}]}),
             cx.clone()
         )
         .await
@@ -103,7 +103,7 @@ async fn public_schemas_and_parsers_reject_unknown_fields() {
         ),
         (
             Box::new(EditFileTool::new(dir.path()).unwrap()),
-            json!({"path":"x", "edits":[{"oldText":"a", "newText":"b"}], "unknown":true}),
+            json!({"file_path":"x", "edits":[{"oldText":"a", "newText":"b"}], "unknown":true}),
         ),
         (Box::new(BashTool::new(dir.path()).unwrap()), json!({"command":"true", "unknown":true})),
     ];
@@ -228,7 +228,7 @@ async fn symlink_edits_and_writes_preserve_target_permissions() {
     EditFileTool::new(dir.path())
         .unwrap()
         .call(
-            json!({"path":"link", "edits":[{"oldText":"before", "newText":"edited"}]}),
+            json!({"file_path":"link", "edits":[{"oldText":"before", "newText":"edited"}]}),
             cx.clone(),
         )
         .await
@@ -300,7 +300,7 @@ async fn fifo_read_and_edit_fail_without_blocking_other_mutations() {
     let error = read.call(json!({"file_path":"fifo"}), cx.clone()).await.unwrap_err();
     assert!(error.to_string().contains("not_regular_file"));
     let error = edit
-        .call(json!({"path":"fifo", "edits":[{"oldText":"a", "newText":"b"}]}), cx.clone())
+        .call(json!({"file_path":"fifo", "edits":[{"oldText":"a", "newText":"b"}]}), cx.clone())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("not_regular_file"));
@@ -323,7 +323,7 @@ async fn edit_batch_contract_and_failures_leave_original_untouched() {
     let cx = Cx::for_test(&harness);
     let edit = EditFileTool::new(dir.path()).unwrap();
     assert_eq!(edit.name(), "edit");
-    assert_eq!(edit.schema()["required"], json!(["path", "edits"]));
+    assert_eq!(edit.schema()["required"], json!(["file_path", "edits"]));
     for batch in [
         json!([]),
         json!([{"oldText":"a", "newText":"A"}, {"oldText":"missing", "newText":"B"}]),
@@ -334,7 +334,7 @@ async fn edit_batch_contract_and_failures_leave_original_untouched() {
         json!([{"oldText":"a", "newText":"A", "replace_all":true}]),
     ] {
         std::fs::write(&path, "abc").unwrap();
-        assert!(edit.call(json!({"path":"file", "edits":batch}), cx.clone()).await.is_err());
+        assert!(edit.call(json!({"file_path":"file", "edits":batch}), cx.clone()).await.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -343,12 +343,12 @@ async fn edit_batch_contract_and_failures_leave_original_untouched() {
             .await
             .is_err()
     );
-    let out = edit.call(json!({"path":"file", "edits":[{"oldText":"a", "newText":"c"},{"oldText":"c", "newText":"a"}]}), cx.clone()).await.unwrap();
+    let out = edit.call(json!({"file_path":"file", "edits":[{"oldText":"a", "newText":"c"},{"oldText":"c", "newText":"a"}]}), cx.clone()).await.unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "cba");
     assert!(out.to_string().contains("Successfully replaced 2 block(s)"));
     cx.cancel_token().cancel();
     assert!(
-        edit.call(json!({"path":"file", "edits":[{"oldText":"c", "newText":"C"}]}), cx)
+        edit.call(json!({"file_path":"file", "edits":[{"oldText":"c", "newText":"C"}]}), cx)
             .await
             .is_err()
     );
@@ -372,7 +372,7 @@ async fn edit_rejects_missing_nonregular_binary_and_oversized_files() {
         ("large", "file_too_large"),
     ] {
         let error = edit
-            .call(json!({"path":path,"edits":[{"oldText":"a","newText":"b"}]}), cx.clone())
+            .call(json!({"file_path":path,"edits":[{"oldText":"a","newText":"b"}]}), cx.clone())
             .await
             .unwrap_err();
         assert!(error.to_string().contains(kind), "{error}");

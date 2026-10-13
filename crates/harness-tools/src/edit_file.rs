@@ -22,7 +22,7 @@ const DESCRIPTION: &str = "Apply targeted replacements to one UTF-8 file. Match 
 pub struct EditFileInput {
     /// File path, absolute or relative to the configured working directory. Used literally; no ~
     /// or environment-variable expansion.
-    pub path: PathBuf,
+    pub file_path: PathBuf,
     /// One or more targeted replacements. Each edit is matched against the original file, not
     /// incrementally. Do not include overlapping or nested edits. If two changes touch the same
     /// block or nearby lines, merge them into one edit instead.
@@ -64,11 +64,11 @@ impl Tool for EditFileTool {
     }
 
     async fn call(&self, input: EditFileInput, cx: Cx) -> Result<String, ToolError> {
-        let EditFileInput { path, edits } = input;
+        let EditFileInput { file_path, edits } = input;
         if edits.is_empty() {
             return Err(filesystem::invalid("edits must contain at least one replacement").into());
         }
-        let path = filesystem::resolve_path(&self.cwd, &path)?;
+        let path = filesystem::resolve_path(&self.cwd, &file_path)?;
         let max_bytes = self.options.max_file_bytes;
         filesystem::mutate(cx.cancel_token(), move |cancel| {
             let contents = filesystem::read_text(&path, max_bytes)?;
