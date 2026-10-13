@@ -15,14 +15,12 @@ use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
 use harness_core::Next;
-use harness_core::ObserverLagged;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
-use harness_core::TextDelta;
 use harness_core::ToolUse;
 use harness_core::transcript;
 use harness_testing::EchoTool;
@@ -124,29 +122,27 @@ async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
     assert_eq!(history.len(), 2, "nothing is appended after the unanswered tool use");
 }
 
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Progress {
+    done: u32,
+}
+
+impl harness_core::CustomEvent for Progress {
+    const KIND: &'static str = "session_test.progress";
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn emit_accepts_own_telemetry_and_rejects_durable_or_foreign_events() {
+async fn emit_sends_the_agents_custom_event_as_telemetry() {
     let harness = Harness::builder().build();
     let mut events = harness.subscribe();
     let cx = Cx::for_test(&harness);
-    let me = cx.agent_id();
 
-    cx.emit(TextDelta { agent: me, call: 1, text: "hi".into() }).unwrap();
+    cx.emit(&Progress { done: 3 }).unwrap();
     let received = events.recv().await.unwrap();
-    assert!(received.as_any().downcast_ref::<TextDelta>().is_some());
-
-    let durable = cx.emit(MessageAppended {
-        agent: me,
-        message: Arc::new(Message::user("x")),
-        usage: None,
-        stop: None,
-    });
-    assert!(matches!(durable, Err(Error::InvalidEvent(_))), "{durable:?}");
-    let foreign = cx.emit(TextDelta { agent: AgentId::new(), call: 1, text: "hi".into() });
-    assert!(matches!(foreign, Err(Error::InvalidEvent(_))), "{foreign:?}");
-    let runtime_wide = cx.emit(ObserverLagged { dropped: 1 });
-    assert!(matches!(runtime_wide, Err(Error::InvalidEvent(_))), "{runtime_wide:?}");
-    assert!(events.try_recv().is_err(), "rejected events are not emitted");
+    let custom = received.as_any().downcast_ref::<harness_core::Custom>().unwrap();
+    assert_eq!((custom.agent, custom.durable), (cx.agent_id(), false));
+    assert_eq!(custom.parse::<Progress>().unwrap().unwrap(), Progress { done: 3 });
+    assert!(!received.durable());
     harness.shutdown().await;
 }
 

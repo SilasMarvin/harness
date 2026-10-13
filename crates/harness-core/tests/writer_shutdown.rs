@@ -266,20 +266,11 @@ async fn failed_session_append_reports_journal_error_and_is_not_observed() {
     assert_eq!(journal.inner.records().len(), 2);
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct CustomRecord(AgentId);
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Marker;
 
-#[typetag::serde(name = "writer_custom_record")]
-impl Event for CustomRecord {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.0)
-    }
-    fn durable(&self) -> bool {
-        true
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
+impl harness_core::CustomEvent for Marker {
+    const KIND: &'static str = "writer_shutdown.marker";
 }
 
 struct DropRecord {
@@ -292,7 +283,7 @@ struct DropRecord {
 impl Policy for DropRecord {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         self.journal.armed.store(true, Ordering::SeqCst);
-        let mut record = Box::pin(session.cx().record(CustomRecord(session.cx().agent_id())));
+        let mut record = Box::pin(session.cx().record(&Marker));
         tokio::select! {
             _ = self.journal.entered.notified() => {},
             result = &mut record => panic!("write settled before its gate: {result:?}"),

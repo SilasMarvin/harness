@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -22,16 +23,15 @@ use crate::provider::Usage;
 /// [`AgentFinished`], and an agent records its own custom durable events. Every other event is
 /// telemetry, delivered to observers and subscribers best-effort and never journaled.
 ///
-/// Implement it with `#[typetag::serde]` to define a custom event. Emit a telemetry event with
-/// [`Cx::emit`](crate::Cx::emit) and record a durable one with [`Cx::record`](crate::Cx::record).
+/// Only core defines event types; an extension defines a [`CustomEvent`], which travels as a
+/// [`Custom`] event.
 #[typetag::serde(tag = "event")]
-pub trait Event: std::fmt::Debug + Send + Sync + 'static {
+pub trait Event: sealed::Sealed + std::fmt::Debug + Send + Sync + 'static {
     /// The agent the event belongs to; `None` for an event about the runtime as a whole, such as
     /// [`ObserverLagged`].
     fn agent(&self) -> Option<AgentId>;
 
-    /// Whether the runtime journals this event. [`Cx::emit`](crate::Cx::emit) rejects durable
-    /// events; [`Cx::record`](crate::Cx::record) accepts only durable ones.
+    /// Whether the runtime journals this event.
     fn durable(&self) -> bool {
         false
     }
@@ -39,6 +39,35 @@ pub trait Event: std::fmt::Debug + Send + Sync + 'static {
     /// The event as `Any`, for downcasting to its concrete type.
     fn as_any(&self) -> &dyn Any;
 }
+
+mod sealed {
+    /// Implemented only by core's event types, so no other crate can implement
+    /// [`Event`](super::Event).
+    pub trait Sealed {}
+}
+
+macro_rules! sealed {
+    ($($event:ty),* $(,)?) => { $(impl sealed::Sealed for $event {})* };
+}
+
+sealed!(
+    AgentSpawned,
+    ContextCheckpoint,
+    AgentFinished,
+    ModelCallStarted,
+    ModelAttempt,
+    ModelAttemptFailed,
+    ThinkingDelta,
+    TextDelta,
+    MessageAppended,
+    ToolCallRequested,
+    ToolCallCompleted,
+    ModelCallCompleted,
+    ModelCallFailed,
+    ObserverLagged,
+    Custom,
+    Unknown,
+);
 
 /// The serialized `event` tag of `event`, such as `message_appended`.
 pub fn event_type(event: &dyn Event) -> &'static str {
@@ -427,21 +456,44 @@ impl Event for ObserverLagged {
     }
 }
 
-/// Telemetry defined by an extension, carrying arbitrary JSON.
+/// An event type an extension defines: a value it sends with [`Cx::emit`](crate::Cx::emit) as
+/// telemetry, or journals with [`Cx::record`](crate::Cx::record). It travels as a [`Custom`]
+/// event holding its JSON, which readers turn back into it with [`Custom::parse`] or
+/// [`Record::custom`](crate::Record::custom); each of them parses the JSON again.
+pub trait CustomEvent: Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// The name that tells this event from other custom events, unique in the process. Two types
+    /// with one name parse as each other, so namespace it, as in `"my_crate.approval"`.
+    const KIND: &'static str;
+}
+
+/// A [`CustomEvent`] an agent sent: telemetry from [`Cx::emit`](crate::Cx::emit), or durable from
+/// [`Cx::record`](crate::Cx::record).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Custom {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// Extension-chosen name distinguishing kinds of custom event.
+    /// The event's [`CustomEvent::KIND`].
     pub kind: String,
-    /// The payload.
-    pub data: serde_json::Value,
+    /// The event as JSON.
+    pub data: Value,
+    /// Whether it was recorded, and so journaled, rather than emitted.
+    pub durable: bool,
+}
+
+impl Custom {
+    /// The event as `E`; `None` when it is another kind of custom event.
+    pub fn parse<E: CustomEvent>(&self) -> Option<serde_json::Result<E>> {
+        (self.kind == E::KIND).then(|| E::deserialize(&self.data))
+    }
 }
 
 #[typetag::serde(name = "custom")]
 impl Event for Custom {
     fn agent(&self) -> Option<AgentId> {
         Some(self.agent)
+    }
+    fn durable(&self) -> bool {
+        self.durable
     }
     fn as_any(&self) -> &dyn Any {
         self

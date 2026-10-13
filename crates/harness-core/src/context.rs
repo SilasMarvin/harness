@@ -17,11 +17,9 @@ use crate::content::Content;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
-use crate::event::AgentFinished;
-use crate::event::AgentSpawned;
+use crate::event::Custom;
+use crate::event::CustomEvent;
 use crate::event::Event;
-use crate::event::MessageAppended;
-use crate::event::Unknown;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::mailbox::Address;
@@ -320,59 +318,30 @@ impl Cx {
         }
     }
 
-    /// Send a telemetry event to observers and subscribers. Fails with [`Error::InvalidEvent`]
-    /// for a [durable](Event::durable) event, which [`record`](Self::record) takes, and for an
-    /// event that does not belong to this agent.
-    pub fn emit<E: Event>(&self, event: E) -> Result<()> {
-        if event.durable() {
-            return Err(Error::InvalidEvent(format!(
-                "`{}` is durable; record it with Cx::record",
-                event.typetag_name()
-            )));
-        }
-        self.check_owner(&event)?;
-        self.telemetry(event);
+    /// Send `event` to observers and subscribers as telemetry: a [`Custom`] event of this agent,
+    /// never journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON.
+    pub fn emit<E: CustomEvent>(&self, event: &E) -> Result<()> {
+        self.telemetry(self.custom(event, false)?);
         Ok(())
     }
 
-    /// Journal a custom durable event of this agent, then send it to observers and subscribers.
-    /// It takes its place in the agent's order: the journal and every observer see it in the same
-    /// position relative to the agent's other durable events. Returns once it is journaled; a
+    /// Journal `event` as a durable [`Custom`] event of this agent, then send it to observers and
+    /// subscribers. It takes its place in the agent's order: the journal and every observer see
+    /// it in the same position relative to the agent's other durable events. Journal readers get
+    /// it back with [`Record::custom`](crate::Record::custom). Returns once it is journaled; a
     /// failed write is an [`Error::Journal`]. A write that has started completes even if this
     /// future is dropped, as when a cancel stops the calling tool.
     ///
-    /// Fails with [`Error::InvalidEvent`] for a telemetry event, an event that does not belong to
-    /// this agent, and the runtime's own durable events ([`AgentSpawned`], [`MessageAppended`],
-    /// [`AgentFinished`], [`ContextCheckpoint`](crate::ContextCheckpoint),
-    /// [`Unknown`](crate::Unknown)). Fails with [`Error::Closed`] once the
-    /// agent's `AgentFinished` is recorded.
-    pub async fn record<E: Event>(&self, event: E) -> Result<()> {
-        if !event.durable() {
-            return Err(Error::InvalidEvent(format!(
-                "`{}` is telemetry; send it with Cx::emit",
-                event.typetag_name()
-            )));
-        }
-        if is_core_event::<E>() {
-            return Err(Error::InvalidEvent(format!(
-                "`{}` is recorded only by the runtime",
-                event.typetag_name()
-            )));
-        }
-        self.check_owner(&event)?;
+    /// Fails with [`Error::Serde`] if `event` cannot be represented as JSON, and with
+    /// [`Error::Closed`] once the agent's `AgentFinished` is recorded.
+    pub async fn record<E: CustomEvent>(&self, event: &E) -> Result<()> {
+        let event = self.custom(event, true)?;
         self.inner.writer.record(&self.inner.rt, vec![Arc::new(event)]).await
     }
 
-    fn check_owner(&self, event: &dyn Event) -> Result<()> {
-        if event.agent() == Some(self.agent_id()) {
-            return Ok(());
-        }
-        Err(Error::InvalidEvent(format!(
-            "`{}` belongs to {:?}, not to agent {}",
-            event.typetag_name(),
-            event.agent(),
-            self.agent_id()
-        )))
+    fn custom<E: CustomEvent>(&self, event: &E, durable: bool) -> Result<Custom> {
+        let data = serde_json::to_value(event)?;
+        Ok(Custom { agent: self.agent_id(), kind: E::KIND.to_string(), data, durable })
     }
 
     /// Send an event the runtime built for this agent.
@@ -473,19 +442,6 @@ impl Cx {
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx
     }
-}
-
-/// Whether `E` is one of the durable events only the runtime records.
-fn is_core_event<E: Event>() -> bool {
-    let id = TypeId::of::<E>();
-    [
-        TypeId::of::<AgentSpawned>(),
-        TypeId::of::<crate::ContextCheckpoint>(),
-        TypeId::of::<MessageAppended>(),
-        TypeId::of::<AgentFinished>(),
-        TypeId::of::<Unknown>(),
-    ]
-    .contains(&id)
 }
 
 /// A type map of shared values, one per type.

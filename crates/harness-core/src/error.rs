@@ -59,11 +59,6 @@ pub enum Error {
     #[error("tool uses {0:?} have no results; dispatch them first")]
     UnansweredToolUses(Vec<String>),
 
-    /// [`Cx::emit`](crate::Cx::emit) or [`Cx::record`](crate::Cx::record) was given an event it
-    /// does not accept.
-    #[error("invalid event: {0}")]
-    InvalidEvent(String),
-
     /// Bytes given as an image are not a PNG, JPEG, GIF or WebP image.
     #[error("not a PNG, JPEG, GIF or WebP image")]
     UnsupportedImage,
