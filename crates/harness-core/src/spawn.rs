@@ -327,7 +327,7 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
 
     /// Spawn the agent into a mailbox reserved with [`Harness::mailbox`](crate::Harness::mailbox)
     /// or [`Cx::mailbox`](crate::Cx::mailbox).
-    /// The agent takes the mailbox's id, so addresses handed out before the spawn reach it. A
+    /// The agent takes the mailbox's id, so sends to that id made before the spawn reach it. A
     /// spawn that fails before the agent takes the mailbox leaves it reserved for a retry; one
     /// into a mailbox an agent already took fails with [`Error::InvalidSpawn`]. See [`Mailbox`].
     pub fn inbox(mut self, m: &'a Mailbox) -> Self {

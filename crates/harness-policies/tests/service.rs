@@ -10,7 +10,6 @@ use harness_core::Harness;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::Role;
-use harness_core::Signal;
 use harness_core::Text;
 use harness_policies::Service;
 use harness_testing::EchoTool;
@@ -47,11 +46,7 @@ async fn service_two_agents_exchange_messages() {
     let b_handle = harness.spawn(b_agent).execute().await.unwrap();
     let a_id = a_handle.id();
     let b_id = b_handle.id();
-    let a_addr = a_handle.address().clone();
-    let b_addr = b_handle.address().clone();
-    harness.send(&a_addr, text("hi a")).await.unwrap();
-    drop(a_addr);
-    drop(b_addr);
+    harness.send(a_id, text("hi a")).await.unwrap();
     a_handle.close();
     b_handle.close();
     let events = harness_testing::drain_bus(rx, 2, Duration::from_secs(3)).await;
@@ -82,11 +77,11 @@ async fn service_calls_model_again_after_tool_dispatch() {
         Step::text("done"),
     ]);
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let agent = Agent::new(provider.clone(), Arc::new(Service::new())).tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
-    let addr = handle.address();
-    harness.send(addr, text("use echo")).await.unwrap();
-    addr.send(Signal::Interrupt).await.unwrap();
+    harness.send(handle.id(), text("use echo")).await.unwrap();
+    main.interrupt(handle.id()).unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -103,9 +98,9 @@ async fn close_then_join_ends_a_service_after_its_queued_work() {
     let harness = Harness::builder().build();
     let handle = harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await;
     let mut handle = handle.unwrap();
-    harness.send(handle.address(), text("question")).await.unwrap();
+    harness.send(handle.id(), text("question")).await.unwrap();
     handle.close();
-    let err = harness.send(handle.address(), text("too late")).await.unwrap_err();
+    let err = harness.send(handle.id(), text("too late")).await.unwrap_err();
     assert!(matches!(err, harness_core::Error::UnknownAgent(_)), "{err:?}");
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
@@ -123,7 +118,7 @@ async fn a_service_answers_requests_and_keeps_serving_after_a_failed_turn() {
     let main = harness.endpoint();
     let service = harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await;
     let service = service.unwrap();
-    let to = service.address();
+    let to = service.id();
 
     let failed = main.request(to, text("first"), Duration::from_secs(3)).await;
     assert!(
@@ -146,7 +141,7 @@ async fn max_turns_per_delivery_fails_only_that_delivery() {
     let agent = Agent::new(provider, Arc::new(Service::new().max_turns_per_delivery(1)))
         .tool(Arc::new(EchoTool));
     let service = harness.spawn(agent).execute().await.unwrap();
-    let to = service.address();
+    let to = service.id();
 
     let limited = main.request(to, text("loop"), Duration::from_secs(3)).await;
     assert!(
@@ -165,7 +160,7 @@ async fn a_service_answers_its_seed_before_any_delivery() {
     let main = harness.endpoint();
     let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
     let service = harness.spawn(agent).prompt("first").execute().await.unwrap();
-    let reply = main.request(service.address(), text("next"), Duration::from_secs(3)).await;
+    let reply = main.request(service.id(), text("next"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "second");
     let roles: Vec<harness_core::Role> =
         provider.requests()[1].messages.iter().map(|m| m.role).collect();
@@ -181,13 +176,13 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     let mut events = harness.subscribe();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
-    let to = mailbox.address();
-    let gave_up = main.request(&to, text("early"), Duration::from_millis(10)).await;
+    let to = mailbox.id();
+    let gave_up = main.request(to, text("early"), Duration::from_millis(10)).await;
     assert!(matches!(gave_up, Err(harness_core::Error::TimedOut)));
 
     let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
     let service = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
-    let reply = main.request(&to, text("late"), Duration::from_secs(3)).await.unwrap();
+    let reply = main.request(to, text("late"), Duration::from_secs(3)).await.unwrap();
     assert_eq!(reply.text(), "served");
     assert_eq!(provider.calls(), 1, "the withdrawn request was never served");
     assert!(service.snapshot().messages.iter().all(|m| m.text() != "early"));
@@ -284,8 +279,7 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
     let provider = ScriptedProvider::new([Step::text("cut short").stop(StopReason::MaxTokens)]);
     let mut first =
         harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await.unwrap();
-    let failed =
-        harness.endpoint().request(first.address(), text("one"), Duration::from_secs(3)).await;
+    let failed = harness.endpoint().request(first.id(), text("one"), Duration::from_secs(3)).await;
     assert!(matches!(failed, Err(harness_core::Error::ErrorReply(_))));
     first.close();
     first.join().await.unwrap();
@@ -297,8 +291,7 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
         .execute()
         .await
         .unwrap();
-    let reply =
-        harness.endpoint().request(resumed.address(), text("two"), Duration::from_secs(3)).await;
+    let reply = harness.endpoint().request(resumed.id(), text("two"), Duration::from_secs(3)).await;
     assert_eq!(harness_core::render_text(reply.unwrap().content()), "two answered");
     resumed.close();
     assert_eq!(resumed.join().await.unwrap().text(), "two answered");
@@ -320,7 +313,7 @@ async fn a_service_with_only_instructions_waits_for_a_delivery() {
     assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
 
     let main = harness.endpoint();
-    let reply = main.request(service.address(), text("hi"), Duration::from_secs(3)).await;
+    let reply = main.request(service.id(), text("hi"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "hello");
     let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
     assert_eq!(roles, [Role::System, Role::User]);
@@ -333,7 +326,7 @@ async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
     let provider = ScriptedProvider::new([rate_limited()]);
     let agent = Agent::new(provider, Arc::new(Service::new()));
     let mut first = harness.spawn(agent).execute().await.unwrap();
-    harness.send(first.address(), text("one")).await.unwrap();
+    harness.send(first.id(), text("one")).await.unwrap();
     first.close();
     first.join().await.unwrap();
 
@@ -341,7 +334,7 @@ async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
     let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
     let mut resumed = harness.spawn(agent).resume_from(first.id()).execute().await.unwrap();
     let main = harness.endpoint();
-    let reply = main.request(resumed.address(), text("two"), Duration::from_secs(3)).await;
+    let reply = main.request(resumed.id(), text("two"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "two answered");
     resumed.close();
     assert_eq!(resumed.join().await.unwrap().text(), "two answered");

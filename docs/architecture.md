@@ -263,12 +263,13 @@ After a cancel, the history is still valid model input: any tool use that was ru
 
 ## Talking between agents
 
-Agents address each other by id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, and reply.
+Agents address each other by `AgentId`: `send`, `request`, and `interrupt` take the recipient's id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, reply, and interrupt.
 
 - **`send`** is fire-and-forget. The message lands in the recipient's inbox. One still queued there when the recipient finishes is discarded, and subscribers see a `DeliveryDropped` event for it.
 - **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
+- **`interrupt`** queues `Signal::Interrupt`: a request to stop, which the recipient's policy interprets.
 
-To give peers an agent's address before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its address, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.
+To give peers an agent's id before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its id, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.
 
 What an agent does with inbox messages is its policy's choice. `Service` runs a turn on each one and answers requests with the turn's final message; `Collaborative` folds them into its history as it works.
 

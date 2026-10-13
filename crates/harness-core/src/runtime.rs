@@ -30,7 +30,6 @@ use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::journal::NoopJournal;
 use crate::journal::Record;
-use crate::mailbox::Address;
 use crate::mailbox::Delivery;
 use crate::mailbox::Endpoint;
 use crate::mailbox::Mailbox;
@@ -83,10 +82,6 @@ impl RuntimeShared {
 
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn address_of(&self, id: AgentId) -> Address {
-        Address::new(id, self.router.clone())
     }
 
     /// Count one more live agent until the returned reservation drops. Returns the count
@@ -164,14 +159,9 @@ impl Harness {
         Endpoint::new(self.shared.router.clone())
     }
 
-    /// The address of agent `id`.
-    pub fn address_of(&self, id: AgentId) -> Address {
-        self.shared.address_of(id)
-    }
-
     /// Send `content` to `to` from outside any agent; the delivery's `from` is `None`.
-    pub async fn send(&self, to: &Address, content: Content) -> Result<()> {
-        to.send(Signal::Deliver(Delivery::new(None, content, None, None))).await
+    pub async fn send(&self, to: AgentId, content: Content) -> Result<()> {
+        self.shared.router.deliver(to, Signal::Deliver(Delivery::new(None, content, None, None)))
     }
 
     /// A subscription to every event emitted from now on; see [`Events`]. Subscribe before

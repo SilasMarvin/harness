@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = me.request(handle.address(), text_content(line), Duration::from_secs(300));
+        let reply = me.request(handle.id(), text_content(line), Duration::from_secs(300));
         match reply.await {
             Ok(reply) => println!("{}", reply.text()),
             Err(e) => eprintln!("error: {e}"),

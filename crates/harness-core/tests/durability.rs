@@ -436,7 +436,6 @@ async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
         .await
         .unwrap();
     assert_eq!(second.id(), id);
-    assert_eq!(second.address().id(), id);
     second.join().await.unwrap();
 
     let third_provider = ScriptedProvider::new(vec![Step::text("three")]);
@@ -567,7 +566,7 @@ async fn a_rejected_resume_releases_the_id() {
     let rejected = agent().layer_spawn(Arc::new(Reject));
     let result = harness.spawn(rejected).resume_from(id).execute().await;
     assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
-    let err = harness.address_of(id).send(harness_core::Signal::Interrupt).await.unwrap_err();
+    let err = harness.endpoint().interrupt(id).unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
 
     let mut resumed = harness.spawn(agent()).resume_from(id).execute().await.unwrap();
@@ -578,6 +577,7 @@ async fn a_rejected_resume_releases_the_id() {
 #[tokio::test(flavor = "multi_thread")]
 async fn finished_agents_are_unreachable_by_id() {
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     for _ in 0..20 {
         let mut handle = harness
             .spawn(tool_agent(ScriptedProvider::new(vec![Step::text("x")])))
@@ -585,9 +585,8 @@ async fn finished_agents_are_unreachable_by_id() {
             .execute()
             .await
             .unwrap();
-        let address = handle.address().clone();
         handle.join().await.unwrap();
-        let err = address.send(harness_core::Signal::Interrupt).await.unwrap_err();
+        let err = main.interrupt(handle.id()).unwrap_err();
         assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     }
     harness.shutdown().await;
