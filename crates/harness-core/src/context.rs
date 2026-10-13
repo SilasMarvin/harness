@@ -85,12 +85,18 @@ pub(crate) struct CxInner {
     _endpoint: Option<Endpoint>,
 }
 
+/// Who an agent is: its id, its [`name`](crate::Agent::name), and its ancestors.
+pub(crate) struct Identity {
+    pub(crate) id: AgentId,
+    pub(crate) name: Option<String>,
+    pub(crate) lineage: Lineage,
+}
+
 impl Cx {
     /// A `Cx` for a new agent whose turn counter starts at `turn`. Every agent sees the runtime's
     /// extensions.
     pub(crate) fn for_agent(
-        agent_id: AgentId,
-        lineage: Lineage,
+        Identity { id: agent_id, name, lineage }: Identity,
         turn: u32,
         scope: CancelScope,
         runtime: Arc<RuntimeShared>,
@@ -100,7 +106,7 @@ impl Cx {
         Self {
             inner: Arc::new(CxInner {
                 agent_id,
-                name: None,
+                name,
                 lineage,
                 children: SpawnScope::new(scope.child()),
                 scope,
@@ -120,12 +126,6 @@ impl Cx {
             spawn_scope: None,
             tool_depth: 0,
         }
-    }
-
-    /// This `Cx` for an agent named `name`. Only a `Cx` nothing else holds yet can be named.
-    pub(crate) fn named(mut self, name: Option<String>) -> Self {
-        Arc::get_mut(&mut self.inner).expect("a new Cx is unshared").name = name;
-        self
     }
 
     /// A `Cx` for a new model call, with the call's id.
@@ -445,7 +445,8 @@ impl Cx {
         let (id, inbox) = (endpoint.id(), endpoint.shared().clone());
         let scope = shared.root.child();
         let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
-        let mut cx = Self::for_agent(id, Lineage::root(), 0, scope, shared, inbox, tool_chain);
+        let identity = Identity { id, name: None, lineage: Lineage::root() };
+        let mut cx = Self::for_agent(identity, 0, scope, shared, inbox, tool_chain);
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx
     }

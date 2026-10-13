@@ -18,7 +18,7 @@ implemented and tested.
 |---|---|---|
 | B1 | Two runtimes could write one JSONL file and corrupt it | `JsonlJournal::open` takes an exclusive file lock (`File::try_lock`, so MSRV is now 1.89); `Drop for Harness` stops its agents; `shutdown` releases the journal so it can be reopened |
 | B2 | A request to an agent that finished without replying waited forever | `request` fails with `Error::NoReply(id)` when the recipient's inbox owner stops; `Service` answers requests with its turn's final message |
-| B3 | Subscribers stayed open after shutdown | The event bus holds the only strong broadcast sender; receivers see `Closed` once it stops |
+| B3 | Subscribers stayed open after shutdown | `shutdown` closes the event bus once the agents have stopped; each `Events` subscription ends after receiving what was queued for it |
 | B4 | `Cache` replayed usage, so `Budget` double-counted | A hit reports zero usage |
 | B5 | `Budget` threw away a reply it had paid for | The crossing call returns its reply; later calls are rejected |
 | B6 | `Collaborative::exit_on_tool` exited on a failed call | Exits only when that call's result is not an error |

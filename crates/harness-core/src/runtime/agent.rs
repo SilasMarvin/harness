@@ -12,6 +12,7 @@ use crate::cancel::CancelScope;
 use crate::content::Message;
 use crate::content::Role;
 use crate::context::Cx;
+use crate::context::Identity;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::Stop;
@@ -261,15 +262,13 @@ impl Terminal<Spawn> for SpawnTerminal {
         let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
 
         let child_cx = Cx::for_agent(
-            child_id,
-            req.lineage.clone(),
+            Identity { id: child_id, name: name.clone(), lineage: req.lineage.clone() },
             turn,
             scope.clone(),
             shared.clone(),
             inbox.shared().clone(),
             compose(&shared.tool_mw, &tool_mw, shared.tool_terminal.clone()),
-        )
-        .named(name.clone());
+        );
         let writer = child_cx.inner.writer.clone();
         let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();
