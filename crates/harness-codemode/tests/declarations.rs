@@ -96,7 +96,6 @@ struct Extra {
 /// A typed tool over every shape above, returning a tree.
 struct Typed;
 
-#[async_trait]
 impl Tool for Typed {
     type Input = Everything;
     type Output = Vec<Shape>;

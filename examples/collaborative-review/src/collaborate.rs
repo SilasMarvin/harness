@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Agent;
 use harness_core::Cx;
@@ -51,7 +50,6 @@ pub struct ReviewArgs {
     task: String,
 }
 
-#[async_trait]
 impl Tool for ReviewTool {
     type Input = ReviewArgs;
     type Output = String;

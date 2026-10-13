@@ -1,7 +1,6 @@
 //! `edit`: apply a batch of targeted text replacements to one file.
 use std::path::PathBuf;
 
-use async_trait::async_trait;
 use harness_core::Cx;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -52,7 +51,6 @@ impl EditFileTool {
     }
 }
 
-#[async_trait]
 impl Tool for EditFileTool {
     type Input = EditFileInput;
     type Output = String;

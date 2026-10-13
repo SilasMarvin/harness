@@ -18,7 +18,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use declarations::description;
 pub use error::Error;
 use harness_core::Cx;
@@ -139,7 +138,6 @@ impl ToolOutput for ScriptOutput {
     }
 }
 
-#[async_trait]
 impl Tool for CodeTool {
     type Input = CodeInput;
     type Output = ScriptOutput;

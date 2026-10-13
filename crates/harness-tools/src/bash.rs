@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use harness_core::Cx;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -123,7 +122,6 @@ impl BashTool {
     }
 }
 
-#[async_trait]
 impl Tool for BashTool {
     type Input = BashInput;
     type Output = BashOutput;

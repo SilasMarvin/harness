@@ -34,7 +34,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Tool;
@@ -173,7 +172,6 @@ struct ReadSkillInput {
     name: String,
 }
 
-#[async_trait]
 impl Tool for ReadSkill {
     type Input = ReadSkillInput;
     type Output = String;

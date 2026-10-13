@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use async_trait::async_trait;
 use harness_core::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -44,7 +43,6 @@ struct SearchTool {
     ran: AtomicBool,
 }
 
-#[async_trait]
 impl Tool for SearchTool {
     type Input = Search;
     type Output = Hits;
@@ -103,7 +101,6 @@ struct Nothing {}
 /// Returns a clone of its value.
 struct Fixed<O>(O);
 
-#[async_trait]
 impl<O: ToolOutput + Clone + Sync> Tool for Fixed<O> {
     type Input = Nothing;
     type Output = O;
@@ -174,7 +171,6 @@ async fn a_result_that_does_not_serialize_fails_the_call() {
 /// Searches with a configured maximum for `limit`.
 struct Configured(u32);
 
-#[async_trait]
 impl Tool for Configured {
     type Input = Search;
     type Output = Hits;
@@ -203,7 +199,6 @@ fn a_tool_can_refine_its_derived_schema() {
 /// Fails with text and an image.
 struct Shows;
 
-#[async_trait]
 impl Tool for Shows {
     type Input = Nothing;
     type Output = String;

@@ -3,7 +3,6 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use async_trait::async_trait;
 use harness_core::Cx;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -89,7 +88,6 @@ impl ReadFileTool {
     }
 }
 
-#[async_trait]
 impl Tool for ReadFileTool {
     type Input = ReadFileInput;
     type Output = String;
