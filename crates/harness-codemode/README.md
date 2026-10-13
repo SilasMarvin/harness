@@ -68,9 +68,10 @@ calls in flight past `pending_bytes`, waits and starts, in the order the calls w
 earlier ones finish; a call beyond `max_calls`, or whose arguments alone exceed `pending_bytes`,
 is refused. So `Promise.all` over more calls than `max_pending` runs them all, but over more than
 `max_calls` fails at the first call past it, when the calls before it may already have started.
-Waiting calls keep their arguments in the QuickJS heap, so `pending_bytes` still bounds the
-arguments the host holds. The program has no filesystem, network, timers or process, but the
-tools it calls act with their own authority: this is not an OS sandbox.
+Waiting calls keep their arguments in the guest's memory, so `pending_bytes` still bounds the
+arguments the host holds; many large waiting arguments can exhaust the guest's memory and fail the
+run. The program has no filesystem, network, timers or process, but the tools it calls act with
+their own authority: this is not an OS sandbox.
 
 ## The guest
 
