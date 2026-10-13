@@ -36,6 +36,7 @@ use crate::provider::Provider;
 use crate::router::Router;
 use crate::session::HistorySnapshot;
 use crate::session::Session;
+use crate::spawn::check_unchanged;
 use crate::tool::ToolSet;
 
 /// What to spawn: a provider, a policy, instructions, tools, per-agent middleware, and model
@@ -286,7 +287,27 @@ impl Terminal<Spawn> for SpawnTerminal {
             Arc::new(MessageAppended { agent: child_id, message, usage: None, stop: None })
                 as Arc<dyn Event>
         });
-        writer.record(&shared, std::iter::once(spawned).chain(appended_events).collect()).await?;
+        match req.resumed_through {
+            None => {
+                let events = std::iter::once(spawned).chain(appended_events).collect();
+                writer.record(&shared, events).await?;
+            }
+            // The resume's own messages are journaled only once its read is known to be current,
+            // so a stale resume adds nothing to the history but its spawn and finish.
+            Some(through) => {
+                writer.record(&shared, vec![spawned]).await?;
+                let messages: Vec<_> = appended_events.collect();
+                let journaled = match check_unchanged(&shared, child_id, through).await {
+                    Ok(()) if messages.is_empty() => Ok(()),
+                    Ok(()) => writer.record(&shared, messages).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = journaled {
+                    let _ = writer.finish(&shared, child_id, None, Err(e.clone())).await;
+                    return Err(e);
+                }
+            }
+        }
 
         let restored = resumed.len() + usize::from(has_repair);
         let mut history = resumed;

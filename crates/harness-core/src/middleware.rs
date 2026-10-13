@@ -121,6 +121,8 @@ pub struct SpawnReq {
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
     pub(crate) repair: Option<Arc<Message>>,
     pub(crate) resumed_turn: Option<u32>,
+    /// For a resumed agent, the sequence of the last journal record its history was read from.
+    pub(crate) resumed_through: Option<u64>,
     pub(crate) last_reply: Option<LastReply>,
     pub(crate) lineage: Lineage,
     pub(crate) tool_use: Option<String>,

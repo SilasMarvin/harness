@@ -93,8 +93,9 @@ impl Spawner for Harness {
                             "a resumed agent keeps its id and cannot adopt a mailbox".into(),
                         ));
                     }
-                    // Claim the id before reading its journal, so no other writer can append to
-                    // it between the read and the claim.
+                    // Claim the id before reading its journal, so nothing in this runtime appends
+                    // to it between the read and the claim. Another runtime sharing the journal
+                    // is caught by `check_unchanged` once the resume is journaled.
                     let events = Some(Arc::downgrade(&self.shared.events));
                     let mailbox = Mailbox::adopt(self.shared.router.clone(), id, events)?;
                     let records = load_records(&self.shared, id).await?;
@@ -182,7 +183,27 @@ fn first_lineage(records: &[Record]) -> Lineage {
 fn resume_context(records: &[Record], agent: AgentId) -> Result<Resume> {
     let Replay { history, last_reply, turn } = replay(records, Some(agent))?;
     let repair = interrupted_results(agent, &history)?.map(Arc::new);
-    Ok(Resume { history, repair, last_reply, turn })
+    let through = records.iter().map(|r| r.seq).max().unwrap_or(0);
+    Ok(Resume { history, repair, last_reply, turn, through })
+}
+
+/// Fails if `agent`'s journal holds anything after record `through`, the last one a resume read,
+/// but the `AgentSpawned` the resume has just journaled: another runtime wrote to the agent
+/// between the resume's read and its `AgentSpawned`, so the history it read is stale.
+pub(crate) async fn check_unchanged(
+    runtime: &RuntimeShared,
+    agent: AgentId,
+    through: u64,
+) -> Result<()> {
+    let records = load_records(runtime, agent).await?;
+    let mut later = records.iter().filter(|r| r.seq > through);
+    match (later.next(), later.next()) {
+        (Some(only), None) if only.event.as_any().is::<AgentSpawned>() => Ok(()),
+        _ => Err(Error::Journal(format!(
+            "agent {agent} was written to by another runtime while it was being resumed; resume \
+             it again"
+        ))),
+    }
 }
 
 /// A tool message answering, with an `interrupted` error result, each tool use at the end of
@@ -227,6 +248,8 @@ struct Resume {
     repair: Option<Arc<Message>>,
     last_reply: Option<LastReply>,
     turn: u32,
+    /// The sequence of the last record read.
+    through: u64,
 }
 
 /// Where a new agent sits in the agent tree: its lineage, the scope its own is a child of, its
@@ -256,11 +279,11 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, repair, last_reply, resumed_turn) = match resume {
-        Some(Resume { history, repair, last_reply, turn }) => {
-            (Some(history), repair, last_reply, Some(turn))
+    let (resumed, repair, last_reply, resumed_turn, resumed_through) = match resume {
+        Some(Resume { history, repair, last_reply, turn, through }) => {
+            (Some(history), repair, last_reply, Some(turn), Some(through))
         }
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
     };
     let req = SpawnReq {
         agent,
@@ -269,6 +292,7 @@ async fn run_spawn(
         repair,
         last_reply,
         resumed_turn,
+        resumed_through,
         lineage: parent.lineage,
         tool_use: parent.tool_use,
         live_agents,
@@ -350,7 +374,10 @@ impl<'a> SpawnBuilder<'a, Harness> {
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered (the agent is still running
     /// or its mailbox is reserved) and with [`Error::Journal`] when the journal holds nothing for
-    /// `id`, and with [`Error::InvalidSpawn`] when combined with [`inbox`](Self::inbox).
+    /// `id`, and with [`Error::InvalidSpawn`] when combined with [`inbox`](Self::inbox). Also
+    /// fails with [`Error::Journal`] when another runtime sharing the journal wrote to the agent
+    /// after this resume read it; the resume then journals only its `AgentSpawned` and an
+    /// `AgentFinished` holding the error, and resuming again reads the newer records.
     pub fn resume_from(mut self, id: AgentId) -> Self {
         self.resume = Some(id);
         self

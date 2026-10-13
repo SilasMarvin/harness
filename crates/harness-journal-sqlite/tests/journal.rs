@@ -532,6 +532,60 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     second.shutdown().await;
 }
 
+/// Holds each spawn until released, after saying it has arrived.
+#[derive(Default)]
+struct Gate {
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl harness_core::Middleware<harness_core::Spawn> for Gate {
+    async fn handle(
+        &self,
+        req: harness_core::SpawnReq,
+        next: harness_core::Next<harness_core::Spawn>,
+    ) -> Result<harness_core::AgentHandle, Error> {
+        self.arrived.notify_one();
+        self.release.notified().await;
+        next.run(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
+    use harness_core::Agent;
+    use harness_core::Harness;
+    use harness_testing::ScriptedProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let agent = || Agent::new(ScriptedProvider::new(vec![]), Arc::new(WaitForInterrupt));
+    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let mut running = first.spawn(agent()).prompt("hello").execute().await.unwrap();
+    let id = running.id();
+
+    let gate = Arc::new(Gate::default());
+    let stale = agent().layer_spawn(gate.clone());
+    let resume = tokio::spawn(async move {
+        let result = second.spawn(stale).resume_from(id).execute().await;
+        (second, result.map(|_| ()))
+    });
+    gate.arrived.notified().await;
+    first.endpoint().interrupt(id).unwrap();
+    running.join().await.unwrap();
+    gate.release.notify_one();
+    let (second, result) = resume.await.unwrap();
+    let message = format!("agent {id} was written to by another runtime");
+    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
+
+    let mut resumed = second.spawn(agent()).resume_from(id).execute().await.unwrap();
+    second.endpoint().interrupt(id).unwrap();
+    resumed.join().await.unwrap();
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
 #[tokio::test]
 async fn dropping_a_journal_releases_its_agents() {
     use harness_core::AgentSpawned;

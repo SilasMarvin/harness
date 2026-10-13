@@ -574,6 +574,91 @@ async fn a_rejected_resume_releases_the_id() {
     harness.shutdown().await;
 }
 
+/// Waits for a signal, then appends its last message and returns it.
+struct LastWord;
+
+#[async_trait]
+impl Policy for LastWord {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        session.next_signal().await?;
+        let last = Arc::new(Message::assistant("last word"));
+        session.push(last.clone()).await?;
+        Ok(last)
+    }
+}
+
+/// Answers with its history's texts, joined by `|`.
+struct Recite;
+
+#[async_trait]
+impl Policy for Recite {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        let texts: Vec<String> = session.history().iter().map(|m| m.text()).collect();
+        Ok(Arc::new(Message::assistant(texts.join("|"))))
+    }
+}
+
+/// Holds each spawn until released, after saying it has arrived.
+#[derive(Default)]
+struct Gate {
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl harness_core::Middleware<harness_core::Spawn> for Gate {
+    async fn handle(
+        &self,
+        req: harness_core::SpawnReq,
+        next: harness_core::Next<harness_core::Spawn>,
+    ) -> Result<harness_core::AgentHandle> {
+        self.arrived.notify_one();
+        self.release.notified().await;
+        next.run(req).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
+    let journal = MemoryJournal::new();
+    let first = Harness::builder().journal(journal.clone()).build();
+    let second = Harness::builder().journal(journal.clone()).build();
+    let provider = || ScriptedProvider::new(Vec::new());
+    let mut running = first
+        .spawn(Agent::new(provider(), Arc::new(LastWord)))
+        .prompt("hello")
+        .execute()
+        .await
+        .unwrap();
+    let id = running.id();
+
+    let gate = Arc::new(Gate::default());
+    let stale = Agent::new(provider(), Arc::new(Recite)).layer_spawn(gate.clone());
+    let resume = tokio::spawn(async move {
+        let result = second.spawn(stale).resume_from(id).execute().await;
+        (second, result.map(|_| ()))
+    });
+    gate.arrived.notified().await;
+    first.endpoint().interrupt(id).unwrap();
+    running.join().await.unwrap();
+    gate.release.notify_one();
+    let (second, result) = resume.await.unwrap();
+    let message = format!("agent {id} was written to by another runtime");
+    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
+    let resumed: Vec<_> = journal.events_of(id).iter().map(|e| label(&**e)).collect();
+    assert_eq!(
+        resumed[resumed.len() - 2..],
+        ["agent_spawned", "agent_finished"],
+        "the stale resume journals nothing but its spawn and finish"
+    );
+
+    let fresh = Agent::new(provider(), Arc::new(Recite));
+    let mut fresh = second.spawn(fresh).resume_from(id).execute().await.unwrap();
+    assert_eq!(fresh.join().await.unwrap().text(), "hello|last word");
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn finished_agents_are_unreachable_by_id() {
     let harness = Harness::builder().build();

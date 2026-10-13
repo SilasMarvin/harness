@@ -4,8 +4,10 @@
 //! Several journals, in this process or others, may append to one file, as long as each agent
 //! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds an
 //! exclusive advisory lock on that agent until it appends the agent's `AgentFinished` or is
-//! dropped, so a second runtime spawning or resuming the agent meanwhile fails. The lock files
-//! live in a directory beside the database, named after it with an `-agents` suffix.
+//! dropped, so a second runtime spawning or resuming the agent meanwhile fails. A resume that
+//! read the journal before another runtime's last writes to the agent fails too, by core's check
+//! after its `AgentSpawned`. The lock files live in a directory beside the database, named after
+//! it with an `-agents` suffix.
 //!
 //! The locks have costs. Each running agent, sub-agents included, holds one open file, so the
 //! process's open-file limit bounds how many agents can run at once. On Unix a lock file is
