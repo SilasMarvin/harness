@@ -553,15 +553,16 @@ impl Endpoint {
         self.mailbox.router().deliver(to, Signal::Deliver(delivery))
     }
 
-    /// Queue [`Signal::Interrupt`] in agent `to`'s inbox, for its policy to interpret. Fails with
-    /// [`Error::UnknownAgent`] when nothing at `to` accepts signals.
+    /// Queue [`Signal::Interrupt`] in the inbox of agent or endpoint `to`; an agent's policy
+    /// interprets it. Fails with [`Error::UnknownAgent`] when nothing at `to` accepts signals.
     pub fn interrupt(&self, to: AgentId) -> Result<()> {
         self.mailbox.router().deliver(to, Signal::Interrupt)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
     /// [`Cx::reply`](crate::Cx::reply). Pass [`Duration::MAX`] to wait as long as the recipient
-    /// runs. The reply is handed straight to this call and never enters this endpoint's inbox.
+    /// runs. The request is queued when the returned future is first polled. The reply is handed
+    /// straight to this call and never enters this endpoint's inbox.
     ///
     /// Fails with [`Error::NoReply`] if the recipient stops without replying,
     /// [`Error::ErrorReply`] if it answers with [`reply_error`](crate::Cx::reply_error), and

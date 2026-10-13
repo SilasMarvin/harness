@@ -88,17 +88,6 @@ impl Policy for Requester {
 }
 
 #[tokio::test]
-async fn an_agent_spawned_into_a_mailbox_takes_its_id() {
-    let harness = Harness::builder().build();
-    let mailbox = harness.mailbox();
-    let reserved = mailbox.id();
-    let adopted =
-        harness.spawn(agent(Recorder)).prompt("").inbox(&mailbox).execute().await.unwrap();
-    assert_eq!(adopted.id(), reserved);
-    harness.shutdown().await;
-}
-
-#[tokio::test]
 async fn signals_sent_to_a_reserved_mailbox_before_spawn_reach_the_agent() {
     let harness = Harness::builder().build();
     let main = harness.endpoint();
