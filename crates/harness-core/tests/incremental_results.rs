@@ -190,8 +190,7 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("resumed")]));
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut handle = harness
-        .spawn(Agent::new(provider.clone(), Arc::new(ToolLoop)))
-        .resume_from(id)
+        .resume(id, Agent::new(provider.clone(), Arc::new(ToolLoop)))
         .execute()
         .await
         .unwrap();
@@ -552,8 +551,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
     let before = results(&harness_core::transcript(journal.inner.records()));
     let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
     let mut resumed = harness
-        .spawn(Agent::new(provider.clone(), Arc::new(ToolLoop)))
-        .resume_from(handle.id())
+        .resume(handle.id(), Agent::new(provider.clone(), Arc::new(ToolLoop)))
         .execute()
         .await
         .unwrap();
@@ -700,7 +698,7 @@ struct Redispatch;
 
 #[async_trait]
 impl harness_core::Policy for Redispatch {
-    async fn run(&self, mut session: harness_core::Session) -> Result<Arc<harness_core::Message>> {
+    async fn run(&self, session: &mut harness_core::Session) -> Result<Arc<harness_core::Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
         let first = tokio::time::timeout(Duration::from_millis(50), session.dispatch()).await;

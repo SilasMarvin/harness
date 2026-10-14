@@ -54,8 +54,8 @@ impl Collaborative {
 
 #[async_trait]
 impl Policy for Collaborative {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let mut waiting = match start(&session) {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let mut waiting = match start(session) {
             Start::NoInput => true,
             Start::Answered(answer) => return Ok(answer),
             Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
@@ -94,15 +94,13 @@ impl Policy for Collaborative {
             request.params.tool_choice = ToolChoice::Required;
             let outcome = session.step(request).await?;
             unseen = false;
-            let exit = self
-                .exit_on_tool
-                .as_deref()
-                .is_some_and(|name| succeeded(&session, &outcome, name));
+            let exit =
+                self.exit_on_tool.as_deref().is_some_and(|name| succeeded(session, &outcome, name));
             if exit || next_action(&outcome)? == Action::Finish {
                 break;
             }
         }
-        Ok(last_assistant(&session))
+        Ok(last_assistant(session))
     }
 }
 

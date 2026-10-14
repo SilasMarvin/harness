@@ -19,7 +19,7 @@ struct WaitForClose;
 
 #[async_trait]
 impl Policy for WaitForClose {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>, Error> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>, Error> {
         match session.recv().await {
             Ok(_) | Err(Error::Closed) => {}
             Err(e) => return Err(e),

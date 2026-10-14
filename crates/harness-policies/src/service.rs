@@ -60,15 +60,15 @@ impl Service {
 
 #[async_trait]
 impl Policy for Service {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let mut last_answer = match start(&session) {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let mut last_answer = match start(session) {
             Start::NoInput => None,
             Start::Answered(answer) => Some(answer),
             // A reply that stopped short was reported when its turn failed. It is not an answer,
             // and asking again would repeat the turn.
             Start::Failed(_) => None,
-            Start::Pending { restored: false } => Some(self.serve(&mut session).await?),
-            Start::Pending { restored: true } => match self.serve(&mut session).await {
+            Start::Pending { restored: false } => Some(self.serve(session).await?),
+            Start::Pending { restored: true } => match self.serve(session).await {
                 Ok(answer) => Some(answer),
                 Err(e) if can_serve_past(&e) => None,
                 Err(e) => return Err(e),
@@ -85,7 +85,7 @@ impl Policy for Service {
                 continue;
             }
             session.push(Message::new(Role::User, clone_content(delivery.content()))).await?;
-            let result = self.serve(&mut session).await;
+            let result = self.serve(session).await;
             match &result {
                 Ok(answer) => last_answer = Some(answer.clone()),
                 Err(e) if !can_serve_past(e) => return result,

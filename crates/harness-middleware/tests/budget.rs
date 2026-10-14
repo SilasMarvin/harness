@@ -75,13 +75,8 @@ async fn turn_limit_counts_turns_from_before_a_resume() {
     first.join().await.unwrap();
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("two")]));
-    let mut resumed = harness
-        .spawn(agent(provider.clone()))
-        .resume_from(id)
-        .prompt("again")
-        .execute()
-        .await
-        .unwrap();
+    let mut resumed =
+        harness.resume(id, agent(provider.clone())).prompt("again").execute().await.unwrap();
     let result = resumed.join().await;
     assert!(is_exceeded(&result, Limit::Turns), "got: {result:?}");
     assert_eq!(provider.calls(), 0);
@@ -295,7 +290,7 @@ async fn max_depth_applies_to_a_resumed_sub_agent() {
             .journal(journal.clone())
             .layer_spawn(Arc::new(Budget::new().max_depth(max_depth)))
             .build();
-        let result = restarted.spawn(agent()).resume_from(id).execute().await;
+        let result = restarted.resume(id, agent()).execute().await;
         match allowed {
             true => assert!(result.unwrap().join().await.is_ok(), "max_depth {max_depth}"),
             false => assert!(is_exceeded(&result, Limit::Depth), "max_depth {max_depth}"),

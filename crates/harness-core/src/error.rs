@@ -78,13 +78,18 @@ pub enum Error {
     Closed,
 
     /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting deliveries: it never
-    /// existed, has finished, or its inbox is closed.
+    /// existed, has finished, or its inbox is closed. Resuming or abandoning an id the journal
+    /// holds nothing for fails with it too.
     #[error("no route to agent {0}")]
     UnknownAgent(AgentId),
 
     /// An agent with this id is already running, or a mailbox reserves it.
     #[error("agent {0} is already registered")]
     DuplicateAgent(AgentId),
+
+    /// The agent's last `AgentSpawned` in the journal has an `AgentFinished` after it.
+    #[error("agent {0} has already finished")]
+    AlreadyFinished(AgentId),
 
     /// Replying to a delivery whose sender did not ask for a reply.
     #[error("delivery has no reply_to")]
@@ -178,14 +183,17 @@ pub enum ToolError {
     Stopped(Stop),
 }
 
-/// What stopped an agent or a tool call: a cancel or a shutdown. An agent reads its own with
-/// [`Cx::cancel_cause`](crate::Cx::cancel_cause).
+/// What stopped an agent or a tool call: a cancel, its parent finishing, or a shutdown. An agent
+/// reads its own with [`Cx::cancel_cause`](crate::Cx::cancel_cause).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
     /// The agent or one of its ancestors was cancelled, or, for a tool call, the call the tool
     /// ran under.
     Cancelled,
+    /// The sub-agent's parent finished: sub-agents never outlive their parent. The sub-agent
+    /// finishes with [`Error::Cancelled`].
+    ParentFinished,
     /// The harness shut down. An agent it stops finishes with [`Error::ShutDown`] rather than
     /// [`Error::Cancelled`].
     ShutDown,
@@ -226,7 +234,7 @@ impl From<Error> for ToolError {
 impl From<Stop> for Error {
     fn from(stop: Stop) -> Self {
         match stop {
-            Stop::Cancelled => Error::Cancelled,
+            Stop::Cancelled | Stop::ParentFinished => Error::Cancelled,
             Stop::ShutDown => Error::ShutDown,
         }
     }

@@ -4,7 +4,7 @@ An agent's history grows with every message. A context checkpoint replaces it wi
 
 ## Mechanism
 
-`Session::checkpoint_context(replacement)` journals a `ContextCheckpoint` event holding the new history, then adopts it. Resuming an agent replays from its newest checkpoint: the checkpoint's messages, then every message appended after it. `Journal::load_resume` supplies those records. Its default reads the agent's full stream and drops what precedes the newest checkpoint; a backend can override it to skip that work, as the SQLite journal does with an index.
+`Session::checkpoint_context(replacement)` journals a `ContextCheckpoint` event holding the new history, then adopts it. A resume whose agent's instructions differ from the restored history's leading system message journals one too. Resuming an agent replays from its newest checkpoint: the checkpoint's messages, then every message appended after it. `Journal::load_resume` supplies those records. Its default reads the agent's full stream and drops what precedes the newest checkpoint; a backend can override it to skip that work, as the SQLite journal does with an index.
 
 Core checks only that the replacement is structurally valid:
 
@@ -66,6 +66,6 @@ The summary is written by a short-lived child agent that samples once, with no t
 
 The summarizer's output budget defaults to 2,048 tokens; an explicit `ModelParams::max_tokens` is used as given, and zero is an error. Its reply may include reasoning blocks, which are left out of the summary; any other non-text block, an empty or oversized summary, or an incomplete stop is an error.
 
-Because the summarizer is an agent, its spawn and finish records appear in the journal under its own id. A consumer that projects one agent's conversation should filter by agent id. If the process stops while it summarizes, only its spawn is journaled: the summarizer stays open in the journal, nothing resumes it, and the parent, whose history is unchanged, summarizes again after its own resume.
+Because the summarizer is an agent, its spawn and finish records appear in the journal under its own id. A consumer that projects one agent's conversation should filter by agent id. If the process stops while it summarizes, only its spawn is journaled: the summarizer stays open in the journal until `Harness::abandon` closes it out, nothing resumes it, and the parent, whose history is unchanged, summarizes again after its own resume.
 
 Applications with other needs write their own context middleware; core accepts any structurally valid replacement.

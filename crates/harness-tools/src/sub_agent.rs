@@ -368,7 +368,7 @@ mod tests {
 
     #[async_trait]
     impl Policy for Reports {
-        async fn run(&self, _session: Session) -> harness_core::Result<Arc<Message>> {
+        async fn run(&self, _session: &mut Session) -> harness_core::Result<Arc<Message>> {
             let content: Content = vec![
                 Box::new(Thinking { text: "private".into(), signature: None }),
                 Box::new(Text { text: "done".into() }),
@@ -393,7 +393,7 @@ mod tests {
 
     #[async_trait]
     impl Policy for Waits {
-        async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+        async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             self.0.notify_one();
             session.cx().cancel_token().cancelled().await;
             Err(harness_core::Error::Cancelled)

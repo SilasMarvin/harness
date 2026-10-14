@@ -145,10 +145,32 @@ impl Harness {
 
     /// Begin spawning a root agent. Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt), [`seed`](crate::SpawnBuilder::seed), or
-    /// [`resume_from`](crate::SpawnBuilder::resume_from), then
-    /// [`execute`](crate::SpawnBuilder::execute) it.
+    /// [`inbox`](crate::SpawnBuilder::inbox), then [`execute`](crate::SpawnBuilder::execute) it.
     pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
         crate::spawn::SpawnBuilder::new(self, agent)
+    }
+
+    /// Begin resuming agent `id` from the journal as `agent`; see
+    /// [`ResumeBuilder`](crate::ResumeBuilder). Give it new input with
+    /// [`prompt`](crate::ResumeBuilder::prompt) or [`seed`](crate::ResumeBuilder::seed), then
+    /// [`execute`](crate::ResumeBuilder::execute) it.
+    pub fn resume(&self, id: AgentId, agent: Agent) -> crate::spawn::ResumeBuilder<'_> {
+        crate::spawn::ResumeBuilder::new(self, id, agent)
+    }
+
+    /// Close out agent `id`, open in the journal but not running, without running it: journal an
+    /// `AgentFinished` for it whose error says it was abandoned, as for a sub-agent a crash
+    /// orphaned that nothing will resume. An agent is open when [`is_open`](crate::is_open) holds
+    /// for its records. Subscribers see the `AgentFinished`.
+    ///
+    /// Fails with [`Error::DuplicateAgent`] while `id` is registered in this runtime (the agent
+    /// is running or its mailbox is reserved), with [`Error::UnknownAgent`] when the journal
+    /// holds nothing for `id`, with [`Error::AlreadyFinished`] when the agent is not open, and with
+    /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called. With a journal
+    /// several runtimes share, it fails with [`Error::Journal`] when the journal refuses to finish
+    /// an agent another runtime holds, as the SQLite journal does.
+    pub async fn abandon(&self, id: AgentId) -> Result<()> {
+        crate::spawn::abandon(&self.shared, id).await
     }
 
     /// Reserve an inbox under a fresh id for an agent about to be spawned. See [`Mailbox`].

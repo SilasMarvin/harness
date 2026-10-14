@@ -4,6 +4,7 @@ use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::cancel::CancelScope;
+use crate::error::Stop;
 
 /// Sub-agents that end together: a cancel scope that stops them, and a tracker that waits for
 /// them. Scopes nest, and closing one also stops and waits for the agents of the scopes inside
@@ -66,7 +67,12 @@ impl SpawnScope {
     /// Cancel the scope's agents, refuse new ones, and wait until every admitted agent has
     /// finished.
     pub(crate) async fn close(&self) {
-        self.0.cancel.cancel();
+        self.close_for(Stop::Cancelled).await;
+    }
+
+    /// [`close`](Self::close), cancelling the scope's agents with `cause`.
+    pub(crate) async fn close_for(&self, cause: Stop) {
+        self.0.cancel.cancel_for(cause);
         self.0.agents.close();
         self.0.agents.wait().await;
     }

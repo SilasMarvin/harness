@@ -26,7 +26,7 @@ pub struct ToolLoop;
 
 #[async_trait]
 impl Policy for ToolLoop {
-    async fn run(&self, mut session: Session) -> harness_core::Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         loop {
             let request = session.build_request().await?;
             let outcome = session.step(request).await?;

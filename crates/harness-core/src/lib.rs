@@ -55,7 +55,7 @@
 //!
 //! #[async_trait]
 //! impl Policy for UntilDone {
-//!     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+//!     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
 //!         loop {
 //!             let request = session.build_request().await?;
 //!             let outcome = session.step(request).await?;
@@ -160,6 +160,7 @@ pub use journal::JournalRead;
 pub use journal::NoopJournal;
 pub use journal::Record;
 pub use journal::history;
+pub use journal::is_open;
 pub use journal::now_millis;
 pub use journal::transcript;
 pub use lineage::Lineage;
@@ -200,6 +201,7 @@ pub use schemars;
 pub use session::HistorySnapshot;
 pub use session::Session;
 pub use spawn::PendingSpawn;
+pub use spawn::ResumeBuilder;
 pub use spawn::SpawnBuilder;
 pub use spawn::Spawner;
 pub use tool::DynTool;

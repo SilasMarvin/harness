@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
 
+use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
@@ -29,6 +30,7 @@ use crate::event::ModelCallFailed;
 use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallRequested;
+use crate::journal::Record;
 use crate::mailbox::Delivery;
 use crate::mailbox::Inbox;
 use crate::middleware::ContextUpdate;
@@ -47,7 +49,7 @@ use crate::runtime::run_tool_chain;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
-/// An agent's running state, owned by its [`Policy`](crate::Policy): its history, model and tool
+/// An agent's running state, driven by its [`Policy`](crate::Policy): its history, model and tool
 /// chains, and inbox.
 ///
 /// The history is always valid provider input: [`call`](Self::call) refuses to run while tool
@@ -104,11 +106,20 @@ impl Session {
     }
 
     /// How many messages at the head of the history the agent was spawned with came from its
-    /// journal: the resumed history, plus the message answering the tool uses it left unanswered.
-    /// The messages after them, if any, are the seed this spawn brought. 0 for an agent that was
+    /// journal: the resumed history, plus the message answering the tool uses it left unanswered,
+    /// with changed [`instructions`](crate::Agent::instructions) applied. The messages after
+    /// them, if any, are the seed this spawn brought. 0 for an agent that was
     /// not resumed. Fixed at spawn: a context checkpoint does not change it.
     pub fn restored(&self) -> usize {
         self.restored
+    }
+
+    /// Every journal record of this agent, in sequence order, as
+    /// [`Journal::load`](crate::Journal::load) returns them: those of earlier runs, before a
+    /// resume, and of this one. A policy reads back the custom events it recorded with
+    /// [`Cx::record`] with [`Record::custom`]. Empty without a journal.
+    pub fn records(&self) -> BoxStream<'static, Result<Record>> {
+        self.cx.inner.rt.journal().load(self.cx.agent_id())
     }
 
     /// The agent's tools.

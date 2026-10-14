@@ -78,7 +78,7 @@ impl Approver for Gate {
 struct Batch;
 #[async_trait]
 impl Policy for Batch {
-    async fn run(&self, mut session: Session) -> harness_core::Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.step(request).await?;
         let results = session
@@ -537,7 +537,7 @@ struct RunsCode(Arc<harness_core::ToolSet>);
 
 #[async_trait]
 impl Policy for RunsCode {
-    async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let source = json!({"source": "return await tools.echo({text: 'from a policy'});"});
         let value = session
             .cx()

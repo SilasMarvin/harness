@@ -42,14 +42,14 @@ struct Prepare {
 }
 #[async_trait]
 impl Policy for Prepare {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
         assert_eq!(session.cx().turn(), 3);
-        let compacted = replacement(&session);
+        let compacted = replacement(session);
         session.checkpoint_context(compacted).await?;
         assert_eq!(session.cx().turn(), 3);
-        assert_eq!(final_stop(&session), Some(StopReason::EndTurn));
+        assert_eq!(final_stop(session), Some(StopReason::EndTurn));
         if self.suffix {
             session.push(Message::user("suffix")).await?;
         }
@@ -63,9 +63,9 @@ impl Policy for Prepare {
 struct Continue;
 #[async_trait]
 impl Policy for Continue {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), 3);
-        assert_eq!(final_stop(&session), None, "the suffix resets the checkpoint's stop state");
+        assert_eq!(final_stop(session), None, "the suffix resets the checkpoint's stop state");
         assert_eq!(session.history().last().unwrap().text(), "suffix");
         let request = session.build_request().await?;
         Ok(session.call(request).await?.message)
@@ -105,8 +105,8 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     let mut events = resumed.subscribe();
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text("next")])), Arc::new(Continue))
-            .instructions("must not replace restored instructions");
-    let mut handle = resumed.spawn(agent).resume_from(id).execute().await.unwrap();
+            .instructions("trusted");
+    let mut handle = resumed.resume(id, agent).execute().await.unwrap();
     handle.join().await.unwrap();
     assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
     let before_next = &handle.snapshot().messages[..handle.snapshot().messages.len() - 1];
@@ -130,9 +130,9 @@ struct Inspect {
 }
 #[async_trait]
 impl Policy for Inspect {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), self.turn);
-        assert_eq!(final_stop(&session), self.stop.clone());
+        assert_eq!(final_stop(session), self.stop.clone());
         assert_eq!(session.history()[0].text(), "trusted");
         assert_eq!(session.history().iter().any(|m| m.text() == "summary"), self.compacted);
         if self.tools {
@@ -169,16 +169,18 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
     let harness = Harness::builder().journal(journal).build();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut h = harness
-        .spawn(Agent::new(
-            provider.clone(),
-            Arc::new(Inspect {
-                compacted: true,
-                turn: 3,
-                stop: Some(StopReason::EndTurn),
-                tools: false,
-            }),
-        ))
-        .resume_from(id)
+        .resume(
+            id,
+            Agent::new(
+                provider.clone(),
+                Arc::new(Inspect {
+                    compacted: true,
+                    turn: 3,
+                    stop: Some(StopReason::EndTurn),
+                    tools: false,
+                }),
+            ),
+        )
         .execute()
         .await
         .unwrap();
@@ -190,10 +192,10 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
 struct InvalidReplacements;
 #[async_trait]
 impl Policy for InvalidReplacements {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let original = serde_json::to_value(session.history()).unwrap();
         assert!(session.checkpoint_context(vec![]).await.is_err());
-        let mut bad = replacement(&session);
+        let mut bad = replacement(session);
         bad.insert(
             1,
             Arc::new(Message::tool_results(vec![ToolResult {
@@ -204,12 +206,12 @@ impl Policy for InvalidReplacements {
         );
         assert!(session.checkpoint_context(bad).await.is_err());
         assert_eq!(serde_json::to_value(session.history()).unwrap(), original);
-        let mut bad = replacement(&session);
+        let mut bad = replacement(session);
         for _ in 0..3 {
             bad.insert(1, Arc::new(Message::assistant("invented turn")));
         }
         assert!(session.checkpoint_context(bad).await.is_err());
-        let good = replacement(&session);
+        let good = replacement(session);
         session.checkpoint_context(good).await?;
         Ok(Arc::new(Message::assistant("validated")))
     }
@@ -242,8 +244,8 @@ async fn invalid_context_and_forged_checkpoint_are_rejected_without_poisoning() 
 struct LeaveTool;
 #[async_trait]
 impl Policy for LeaveTool {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let good = replacement(&session);
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let good = replacement(session);
         session.checkpoint_context(good).await?;
         let request = session.build_request().await?;
         session.call(request).await?;
@@ -280,11 +282,13 @@ async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_o
     harness.shutdown().await;
     let harness = Harness::builder().journal(journal).build();
     let mut h = harness
-        .spawn(Agent::new(
-            Arc::new(ScriptedProvider::new(vec![])),
-            Arc::new(Inspect { compacted: true, turn: 3, stop: None, tools: true }),
-        ))
-        .resume_from(id)
+        .resume(
+            id,
+            Agent::new(
+                Arc::new(ScriptedProvider::new(vec![])),
+                Arc::new(Inspect { compacted: true, turn: 3, stop: None, tools: true }),
+            ),
+        )
         .execute()
         .await
         .unwrap();
@@ -351,9 +355,9 @@ impl Middleware<ContextUpdate> for ReplaceContext {
 }
 #[async_trait]
 impl Policy for FaultPolicy {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(session.history()).unwrap();
-        let proposed = replacement(&session);
+        let proposed = replacement(session);
         if matches!(self.0.mode, Failure::Pause) {
             let cx = session.cx().clone();
             let mut pending = Box::pin(async {
@@ -392,7 +396,7 @@ impl Policy for FaultPolicy {
         assert!(matches!(session.sample(request).await, Err(Error::Journal(_))));
         assert!(matches!(session.dispatch().await, Err(Error::Journal(_))));
         assert!(matches!(session.build_request().await, Err(Error::Journal(_))));
-        let proposed = replacement(&session);
+        let proposed = replacement(session);
         assert!(matches!(session.checkpoint_context(proposed).await, Err(Error::Journal(_))));
         Err(Error::Cancelled)
     }
@@ -435,16 +439,18 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
         harness.shutdown().await;
         let harness = Harness::builder().journal(inner).build();
         let mut h = harness
-            .spawn(Agent::new(
-                Arc::new(ScriptedProvider::new(vec![])),
-                Arc::new(Inspect {
-                    compacted: !matches!(mode, Failure::Before),
-                    turn: 2,
-                    stop: None,
-                    tools: false,
-                }),
-            ))
-            .resume_from(id)
+            .resume(
+                id,
+                Agent::new(
+                    Arc::new(ScriptedProvider::new(vec![])),
+                    Arc::new(Inspect {
+                        compacted: !matches!(mode, Failure::Before),
+                        turn: 2,
+                        stop: None,
+                        tools: false,
+                    }),
+                ),
+            )
             .execute()
             .await
             .unwrap();
@@ -495,8 +501,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
             .unwrap();
         let harness = Harness::builder().journal(journal).build();
         let result = harness
-            .spawn(Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Continue)))
-            .resume_from(id)
+            .resume(id, Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Continue)))
             .execute()
             .await;
         assert!(matches!(result, Err(Error::Journal(_))), "{kind}");
@@ -507,7 +512,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
 struct ChildCheckpoint(std::sync::Mutex<Option<AgentId>>);
 #[async_trait]
 impl Policy for ChildCheckpoint {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut child = session
             .cx()
             .spawn(
@@ -528,7 +533,7 @@ impl Policy for ChildCheckpoint {
 struct InspectLineage(Lineage);
 #[async_trait]
 impl Policy for InspectLineage {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().lineage(), &self.0);
         assert_eq!(session.cx().turn(), 3);
         let context = session.history().to_vec();
@@ -554,11 +559,13 @@ async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
     for _ in 0..2 {
         let harness = Harness::builder().journal(journal.clone()).build();
         let mut handle = harness
-            .spawn(Agent::new(
-                Arc::new(ScriptedProvider::new(vec![])),
-                Arc::new(InspectLineage(lineage.clone())),
-            ))
-            .resume_from(id)
+            .resume(
+                id,
+                Agent::new(
+                    Arc::new(ScriptedProvider::new(vec![])),
+                    Arc::new(InspectLineage(lineage.clone())),
+                ),
+            )
             .execute()
             .await
             .unwrap();
@@ -590,7 +597,7 @@ fn checkpoint_serialization_requires_all_runtime_metadata() {
 struct CancelDuringPreparation(Arc<FaultJournal>);
 #[async_trait]
 impl Policy for CancelDuringPreparation {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         let mut pending = Box::pin(session.build_request());
         tokio::select! {

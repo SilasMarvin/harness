@@ -134,7 +134,7 @@ async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_agai
 
         let provider = Arc::new(ScriptedProvider::new(Vec::new()));
         let resumed = Agent::new(provider.clone(), Arc::new(Chat));
-        let mut resumed = harness.spawn(resumed).resume_from(handle.id()).execute().await.unwrap();
+        let mut resumed = harness.resume(handle.id(), resumed).execute().await.unwrap();
         let result = resumed.join().await;
         assert_eq!(provider.calls(), 0, "the journaled reply is read, not asked for again");
         match expected {

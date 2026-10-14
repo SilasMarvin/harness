@@ -255,7 +255,7 @@ async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
 
         let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
-        let mut resumed = harness.spawn(agent).resume_from(first.id()).execute().await.unwrap();
+        let mut resumed = harness.resume(first.id(), agent).execute().await.unwrap();
         resumed.close();
         let resumed_result = resumed.join().await;
         assert_eq!(provider.calls(), 0, "a saved reply must not be sampled again");
@@ -292,8 +292,7 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("two answered")]));
     let mut resumed = harness
-        .spawn(Agent::new(provider.clone(), Arc::new(Service::new())))
-        .resume_from(first.id())
+        .resume(first.id(), Agent::new(provider.clone(), Arc::new(Service::new())))
         .execute()
         .await
         .unwrap();
@@ -340,7 +339,7 @@ async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
 
     let provider = Arc::new(ScriptedProvider::new([rate_limited(), Step::text("two answered")]));
     let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
-    let mut resumed = harness.spawn(agent).resume_from(first.id()).execute().await.unwrap();
+    let mut resumed = harness.resume(first.id(), agent).execute().await.unwrap();
     let reply = main.request(resumed.id(), text("two"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "two answered");
     resumed.close();
@@ -363,7 +362,7 @@ async fn a_resumed_service_fails_when_the_input_it_was_resumed_with_fails() {
 
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new([rate_limited()])), Arc::new(Service::new()));
-    let resumed = harness.spawn(agent).resume_from(first.id()).prompt("again").execute().await;
+    let resumed = harness.resume(first.id(), agent).prompt("again").execute().await;
     let result = resumed.unwrap().join().await;
     assert!(matches!(result, Err(harness_core::Error::Provider(_))), "{result:?}");
     harness.shutdown().await;

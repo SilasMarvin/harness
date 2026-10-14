@@ -42,7 +42,7 @@ struct Recorder;
 
 #[async_trait]
 impl Policy for Recorder {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut senders = Vec::new();
         while let Ok(d) = session.recv().await {
             senders.push(d.from().to_string());
@@ -56,7 +56,7 @@ struct Responder;
 
 #[async_trait]
 impl Policy for Responder {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         while let Ok(d) = session.recv().await {
             let reply = format!("re: {}", render_text(d.content()));
             session.cx().reply(&d, text(&reply))?;
@@ -72,7 +72,7 @@ struct Requester {
 
 #[async_trait]
 impl Policy for Requester {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let reply = session.cx().request(self.to, text("ping"), Duration::MAX).await?;
         if session.try_recv()?.is_some() {
             return Err(harness_core::Error::Policy(
@@ -204,7 +204,7 @@ struct SelfRequester;
 
 #[async_trait]
 impl Policy for SelfRequester {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx();
         cx.request(cx.agent_id(), text("ping"), Duration::MAX).await?;
         Ok(Arc::new(Message::assistant("answered")))
@@ -241,7 +241,7 @@ struct FinishWhenTold(Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl Policy for FinishWhenTold {
-    async fn run(&self, _session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
         self.0.notified().await;
         Ok(Arc::new(Message::assistant("")))
     }
@@ -320,7 +320,7 @@ struct DiscardAll;
 
 #[async_trait]
 impl Policy for DiscardAll {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         while let Ok(d) = session.recv().await {
             session.discard(d);
         }
@@ -507,7 +507,7 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     struct SlowResponder;
     #[async_trait]
     impl Policy for SlowResponder {
-        async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             while let Ok(d) = session.recv().await {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 session.cx().reply(&d, text("late"))?;
@@ -523,7 +523,7 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     }
     #[async_trait]
     impl Policy for ReportingRequester {
-        async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             let reply = session.cx().request(self.to, text("ping"), Duration::MAX).await;
             let reply = reply.map(|d| render_text(d.content()));
             let _ = self.done.lock().unwrap().take().unwrap().send(reply);
@@ -550,7 +550,7 @@ struct TakeOneAndQuit;
 
 #[async_trait]
 impl Policy for TakeOneAndQuit {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.recv().await?;
         Ok(Arc::new(Message::assistant("")))
     }

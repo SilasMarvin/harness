@@ -38,7 +38,7 @@ struct UntilCancelled;
 
 #[async_trait]
 impl Policy for UntilCancelled {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         Err(Error::Cancelled)
     }
@@ -95,7 +95,7 @@ struct SpawnAndReturn;
 
 #[async_trait]
 impl Policy for SpawnAndReturn {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let child = session.cx().spawn(idle()).execute().await?;
         let id = child.id().to_string();
         drop(child);
@@ -119,7 +119,7 @@ async fn sub_agents_are_cancelled_when_their_parent_finishes() {
         _ => None,
     });
     let finished = finished.expect("the child finished without being joined or cancelled");
-    assert_eq!(finished.cancel_cause, Some(Stop::Cancelled));
+    assert_eq!(finished.cancel_cause, Some(Stop::ParentFinished));
     assert_eq!(finished.error.as_deref(), Some("cancelled"));
     harness.shutdown().await;
 }
@@ -135,33 +135,137 @@ async fn a_root_agent_outlives_the_code_that_spawned_it() {
     harness.shutdown().await;
 }
 
+fn instructed(reply: &str, instructions: Option<&str>) -> Agent {
+    let agent =
+        Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text(reply)])), Arc::new(ToolLoop));
+    match instructions {
+        Some(instructions) => agent.instructions(instructions),
+        None => agent,
+    }
+}
+
+fn texts(messages: &[Arc<Message>]) -> Vec<(Role, String)> {
+    messages.iter().map(|m| (m.role, m.text())).collect()
+}
+
+/// The messages of every context checkpoint journaled for `agent`.
+fn checkpoints(journal: &MemoryJournal, agent: harness_core::AgentId) -> Vec<Vec<(Role, String)>> {
+    let events = journal.events_of(agent);
+    let checkpoints = events.iter().filter_map(|e| match e.as_ref() {
+        Event::ContextCheckpoint(c) => Some(texts(&c.messages)),
+        _ => None,
+    });
+    checkpoints.collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn instructions_head_a_new_history_and_are_not_reapplied_on_resume() {
-    let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
-    let agent = |reply: &str, instructions: &str| {
-        Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text(reply)])), Arc::new(ToolLoop))
-            .instructions(instructions)
-    };
-    let mut first = harness.spawn(agent("one", "be brief")).prompt("go").execute().await.unwrap();
+async fn instructions_head_a_new_history_and_changed_ones_are_applied_on_resume() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let first = harness.spawn(instructed("one", Some("be brief"))).prompt("go");
+    let mut first = first.execute().await.unwrap();
     let id = first.id();
     first.join().await.unwrap();
 
-    let resumed = harness.spawn(agent("two", "be verbose")).resume_from(id).prompt("again");
+    let resumed = harness.resume(id, instructed("two", Some("be verbose"))).prompt("again");
     let mut resumed = resumed.execute().await.unwrap();
     resumed.join().await.unwrap();
-    let history: Vec<(Role, String)> =
-        resumed.snapshot().messages.iter().map(|m| (m.role, m.text())).collect();
-    assert_eq!(
-        history,
-        [
-            (Role::System, "be brief".to_string()),
-            (Role::User, "go".to_string()),
-            (Role::Assistant, "one".to_string()),
-            (Role::User, "again".to_string()),
-            (Role::Assistant, "two".to_string()),
-        ]
-    );
+    let system = |text: &str| (Role::System, text.to_string());
+    let (user, assistant) =
+        (|t: &str| (Role::User, t.to_string()), |t: &str| (Role::Assistant, t.to_string()));
+    let expected =
+        [system("be verbose"), user("go"), assistant("one"), user("again"), assistant("two")];
+    assert_eq!(texts(&resumed.snapshot().messages), expected);
     assert_eq!(resumed.snapshot().turn, 2);
+    assert_eq!(checkpoints(&journal, id), [[system("be verbose"), user("go"), assistant("one")]]);
+
+    let again = harness.resume(id, instructed("three", None)).prompt("more");
+    let mut again = again.execute().await.unwrap();
+    again.join().await.unwrap();
+    assert_eq!(texts(&again.snapshot().messages[..5]), expected, "the checkpoint is what resumes");
+    assert_eq!(checkpoints(&journal, id).len(), 1, "absent instructions journal nothing");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unchanged_instructions_journal_nothing_on_resume() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let first = harness.spawn(instructed("one", Some("be brief"))).prompt("go");
+    let mut first = first.execute().await.unwrap();
+    first.join().await.unwrap();
+    let resumed = harness.resume(first.id(), instructed("two", Some("be brief"))).prompt("again");
+    let mut resumed = resumed.execute().await.unwrap();
+    resumed.join().await.unwrap();
+    assert_eq!(resumed.snapshot().messages.len(), 5);
+    assert!(checkpoints(&journal, first.id()).is_empty());
+    harness.shutdown().await;
+}
+
+/// Reports the stop reason of the latest reply it was resumed with.
+struct ReportLastReply;
+
+#[async_trait]
+impl Policy for ReportLastReply {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let stop = session.last_reply().map(|r| r.outcome.stop.clone());
+        Ok(Arc::new(Message::assistant(format!("{stop:?}"))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instructions_given_on_resume_to_an_agent_without_them_head_its_history() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let mut first = harness.spawn(instructed("one", None)).prompt("go").execute().await.unwrap();
+    let id = first.id();
+    first.join().await.unwrap();
+
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ReportLastReply))
+        .instructions("be brief");
+    let mut resumed = harness.resume(id, agent.clone()).execute().await.unwrap();
+    let kept = resumed.join().await.unwrap().text();
+    assert_eq!(kept, "Some(EndTurn)", "the reply the history ends with is still its last reply");
+    let history = texts(&resumed.snapshot().messages);
+    let expected = [
+        (Role::System, "be brief".to_string()),
+        (Role::User, "go".to_string()),
+        (Role::Assistant, "one".to_string()),
+    ];
+    assert_eq!(history, expected);
+    assert_eq!(checkpoints(&journal, id), vec![expected.to_vec()]);
+
+    let mut again = harness.resume(id, agent).execute().await.unwrap();
+    assert_eq!(again.join().await.unwrap().text(), "Some(EndTurn)", "and after a later resume");
+    assert_eq!(checkpoints(&journal, id).len(), 1);
+    harness.shutdown().await;
+}
+
+/// Runs `inner`, then appends a note to the history it leaves.
+struct Noted<P>(P);
+
+#[async_trait]
+impl<P: Policy> Policy for Noted<P> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let answer = self.0.run(session).await?;
+        session.push(Message::user("noted")).await?;
+        Ok(answer)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapping_policy_acts_on_the_session_after_the_inner_policy_returns() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("answer")]));
+    let agent = Agent::new(provider, Arc::new(Noted(ToolLoop)));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "answer");
+    let history = harness_core::transcript(
+        journal.records().into_iter().filter(|r| r.event.agent() == Some(handle.id())),
+    );
+    let texts: Vec<String> = history.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, ["go", "answer", "noted"]);
     harness.shutdown().await;
 }
 
@@ -260,7 +364,7 @@ struct LeakCx(tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Cx>>>);
 
 #[async_trait]
 impl Policy for LeakCx {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let sender = self.0.lock().await.take().unwrap();
         let _ = sender.send(session.cx().clone());
         Ok(Arc::new(Message::assistant("done")))
@@ -287,7 +391,7 @@ struct TakeOne;
 
 #[async_trait]
 impl Policy for TakeOne {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.recv().await?;
         Ok(Arc::new(Message::assistant("")))
     }

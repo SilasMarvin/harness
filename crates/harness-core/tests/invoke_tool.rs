@@ -124,7 +124,7 @@ struct EchoFromPolicy;
 
 #[async_trait]
 impl Policy for EchoFromPolicy {
-    async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let tools = session.tools().clone();
         let result = session.cx().invoke_tool(tools, "echo", json!({"text": "own"})).await;
         let value = result.map_err(|e| Error::Policy(e.to_string()))?;
@@ -177,7 +177,7 @@ struct Wait;
 
 #[async_trait]
 impl Policy for Wait {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         Err(Error::Cancelled)
     }
@@ -433,7 +433,7 @@ struct PolicyCalls(Arc<ToolSet>);
 
 #[async_trait]
 impl Policy for PolicyCalls {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let content = session
             .cx()
             .invoke_tool(self.0.clone(), "echo", json!({"text": "policy"}))

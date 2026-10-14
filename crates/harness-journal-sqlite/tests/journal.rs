@@ -383,7 +383,7 @@ struct Answer;
 impl harness_core::Policy for Answer {
     async fn run(
         &self,
-        mut session: harness_core::Session,
+        session: &mut harness_core::Session,
     ) -> Result<Arc<harness_core::Message>, Error> {
         let answered = session.history().last().filter(|m| m.role == harness_core::Role::Assistant);
         if let Some(answer) = answered {
@@ -422,12 +422,8 @@ async fn runtime_resume_and_trait_objects_work_with_sqlite() {
     assert_eq!(cursors.advance_cursor("reader", 0).await.unwrap(), 0);
     let harness = Harness::builder().journal(db).build();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut resumed = harness
-        .spawn(Agent::new(provider.clone(), Arc::new(Answer)))
-        .resume_from(id)
-        .execute()
-        .await
-        .unwrap();
+    let mut resumed =
+        harness.resume(id, Agent::new(provider.clone(), Arc::new(Answer))).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "answer");
     assert_eq!(provider.calls(), 0);
     harness.shutdown().await;
@@ -477,7 +473,7 @@ struct CheckpointContext;
 impl harness_core::Policy for CheckpointContext {
     async fn run(
         &self,
-        mut session: harness_core::Session,
+        session: &mut harness_core::Session,
     ) -> Result<Arc<harness_core::Message>, Error> {
         use harness_core::Message;
         assert_eq!(session.cx().turn(), 2);
@@ -533,8 +529,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
         assert_eq!(serde_json::to_value(&history).unwrap(), expected);
         let harness = Harness::builder().journal(db.clone()).build();
         let mut handle = harness
-            .spawn(Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Answer)))
-            .resume_from(id)
+            .resume(id, Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Answer)))
             .execute()
             .await
             .unwrap();
@@ -594,7 +589,7 @@ struct WaitForClose;
 impl harness_core::Policy for WaitForClose {
     async fn run(
         &self,
-        mut session: harness_core::Session,
+        session: &mut harness_core::Session,
     ) -> Result<Arc<harness_core::Message>, Error> {
         match session.recv().await {
             Ok(_) | Err(Error::Closed) => {}
@@ -617,18 +612,47 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
 
     let mut running = first.spawn(agent()).execute().await.unwrap();
     let id = running.id();
-    let err = second.spawn(agent()).resume_from(id).execute().await.err().unwrap();
+    let err = second.resume(id, agent()).execute().await.err().unwrap();
     let still_running = format!("agent {id} is still running, in this process or another");
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
     first.endpoint().close(id).unwrap();
     running.join().await.unwrap();
-    let mut resumed = second.spawn(agent()).resume_from(id).execute().await.unwrap();
-    let err = first.spawn(agent()).resume_from(id).execute().await.err().unwrap();
+    let mut resumed = second.resume(id, agent()).execute().await.unwrap();
+    let err = first.resume(id, agent()).execute().await.err().unwrap();
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
     second.endpoint().close(id).unwrap();
     resumed.join().await.unwrap();
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
+#[tokio::test]
+async fn abandoning_an_agent_another_runtime_runs_fails() {
+    use harness_core::Agent;
+    use harness_core::Harness;
+    use harness_testing::ScriptedProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
+    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let reader = open(&path).await;
+    let second = Harness::builder().journal(Arc::new(reader.clone())).build();
+
+    let mut running = first.spawn(agent()).execute().await.unwrap();
+    let id = running.id();
+    let err = second.abandon(id).await.unwrap_err();
+    let elsewhere = format!("agent {id} is running in another runtime");
+    assert!(matches!(&err, Error::Journal(e) if e.contains(&elsewhere)), "got: {err:?}");
+
+    first.endpoint().close(id).unwrap();
+    running.join().await.unwrap();
+    let records: Vec<Record> = reader.load(id).map(Result::unwrap).collect().await;
+    let finished = records.iter().filter(|r| matches!(*r.event, Event::AgentFinished(_))).count();
+    assert_eq!(finished, 1, "the agent finishes once, in the runtime that ran it");
+    let err = second.abandon(id).await.unwrap_err();
+    assert!(matches!(err, Error::AlreadyFinished(_)), "got: {err:?}");
     first.shutdown().await;
     second.shutdown().await;
 }
@@ -669,7 +693,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     let gate = Arc::new(Gate::default());
     let stale = agent().layer_spawn(gate.clone());
     let resume = tokio::spawn(async move {
-        let result = second.spawn(stale).resume_from(id).prompt("again").execute().await;
+        let result = second.resume(id, stale).prompt("again").execute().await;
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
@@ -680,7 +704,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     let message = format!("agent {id} was written to by another runtime");
     assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
 
-    let mut resumed = second.spawn(agent()).resume_from(id).execute().await.unwrap();
+    let mut resumed = second.resume(id, agent()).execute().await.unwrap();
     second.endpoint().close(id).unwrap();
     resumed.join().await.unwrap();
     first.shutdown().await;

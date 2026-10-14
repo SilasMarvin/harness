@@ -643,7 +643,7 @@ async fn harness_resume_replays_journal_into_history() {
     assert!(spawned.is_none(), "a root spawn has no parent");
 
     let agent2 = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ToolLoop));
-    let handle2 = harness.spawn(agent2).resume_from(id).execute().await.unwrap();
+    let handle2 = harness.resume(id, agent2).execute().await.unwrap();
     let history = handle2.snapshot().messages.clone();
     assert_eq!(history.len(), 4, "user, tool use, tool result, final reply");
     assert_eq!(history.last().unwrap().text(), "done-1");

@@ -290,14 +290,14 @@ struct Loop {
 
 #[async_trait]
 impl Policy for Loop {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         *self.probe.lineage.lock().unwrap() = Some((cx.lineage().clone(), cx.lineage().depth()));
         *self.probe.agent_token.lock().unwrap() = Some(cx.cancel_token());
         if self.probe.pause_at_start.load(Ordering::SeqCst) {
             wait_for_driver(&self.probe.released, &cx.cancel_token()).await;
         }
-        let result = drive(&mut session).await;
+        let result = drive(session).await;
         *self.probe.live.lock().unwrap() = Some(session.history().to_vec());
         result
     }
@@ -699,8 +699,7 @@ async fn run_case(plan: Plan) {
     let (resumed_probe, _) = Probe::new(None);
     let harness = Harness::builder().journal(memory.clone()).build();
     let mut resumed = harness
-        .spawn(agent(resumed_provider.clone(), &resumed_probe))
-        .resume_from(id)
+        .resume(id, agent(resumed_provider.clone(), &resumed_probe))
         .execute()
         .await
         .unwrap();

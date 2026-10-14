@@ -39,7 +39,7 @@ struct Capture(Arc<Mutex<Vec<Arc<Message>>>>);
 
 #[async_trait]
 impl Policy for Capture {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         *self.0.lock().unwrap() = session.history().to_vec();
         Ok(Arc::new(Message::assistant("")))
     }
@@ -67,7 +67,7 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Capture(seen.clone())));
-    restarted.spawn(agent).resume_from(id).execute().await.unwrap().join().await.unwrap();
+    restarted.resume(id, agent).execute().await.unwrap().join().await.unwrap();
     restarted.shutdown().await;
 
     let history = seen.lock().unwrap().clone();
@@ -81,7 +81,7 @@ async fn dropping_the_harness_releases_the_journal_once_its_agents_stop() {
     struct Idle;
     #[async_trait::async_trait]
     impl Policy for Idle {
-        async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+        async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             session.cx().cancel_token().cancelled().await;
             Err(harness_core::Error::Cancelled)
         }

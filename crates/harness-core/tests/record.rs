@@ -188,7 +188,7 @@ struct LeakCx(Arc<Mutex<Option<Cx>>>);
 
 #[async_trait]
 impl Policy for LeakCx {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         *self.0.lock().unwrap() = Some(session.cx().clone());
         Ok(Arc::new(Message::assistant("")))
     }
@@ -227,10 +227,58 @@ async fn resume_ignores_custom_and_unknown_durable_events() {
 
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("two")]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop));
-    harness.spawn(agent).resume_from(id).execute().await.unwrap().join().await.unwrap();
+    harness.resume(id, agent).execute().await.unwrap().join().await.unwrap();
     let roles: Vec<_> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
     assert_eq!(roles.len(), 4, "user, tool use, tool result, reply: {roles:?}");
     harness.shutdown().await;
+}
+
+/// Records `label` unless it recorded one before a resume, and returns every label it has
+/// recorded, read back from its journal.
+struct RecallsLabels(&'static str);
+
+#[async_trait]
+impl Policy for RecallsLabels {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let recall = |records: Vec<Result<Record>>| -> Result<Vec<String>> {
+            let mut labels = Vec::new();
+            for record in records {
+                if let Some(parsed) = record?.custom::<Checkpoint>() {
+                    labels.push(parsed?.label);
+                }
+            }
+            Ok(labels)
+        };
+        if recall(session.records().collect().await)?.is_empty() {
+            session.cx().record(&checkpoint(self.0)).await?;
+        }
+        let labels = recall(session.records().collect().await)?;
+        Ok(Arc::new(Message::assistant(labels.join(","))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_policy_reads_back_the_records_of_its_earlier_runs() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let agent = |label| {
+        Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(RecallsLabels(label)))
+    };
+    let mut first = harness.spawn(agent("first")).execute().await.unwrap();
+    assert_eq!(first.join().await.unwrap().text(), "first");
+    // Changed instructions journal a checkpoint, which precedes this run's reads.
+    let changed = agent("second").instructions("changed");
+    let mut resumed = harness.resume(first.id(), changed).execute().await.unwrap();
+    assert_eq!(resumed.join().await.unwrap().text(), "first");
+    let checkpointed = journal.events_of(first.id());
+    assert!(checkpointed.iter().any(|e| matches!(e.as_ref(), Event::ContextCheckpoint(_))));
+
+    harness.shutdown().await;
+
+    let unjournaled = Harness::builder().build();
+    let mut handle = unjournaled.spawn(agent("lost")).execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "", "nothing is read back without a journal");
+    unjournaled.shutdown().await;
 }
 
 /// A [`MemoryJournal`] that, once armed, stores the next append and then waits for `release`

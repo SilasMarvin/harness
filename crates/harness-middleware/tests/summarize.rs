@@ -36,7 +36,7 @@ impl Middleware<ModelCall> for Clock {
 struct Rolling;
 #[async_trait]
 impl Policy for Rolling {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.build_request().await?;
         let saved = serde_json::to_value(session.history()).unwrap();
         session.build_request().await?;
@@ -59,7 +59,7 @@ impl Policy for Rolling {
 struct InspectResume;
 #[async_trait]
 impl Policy for InspectResume {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(session.history()).unwrap();
         session.build_request().await?;
         assert_eq!(serde_json::to_value(session.history()).unwrap(), before);
@@ -93,8 +93,7 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     let id = parent.id();
     let expected = serde_json::to_value(&parent.snapshot().messages).unwrap();
     let mut resumed = h
-        .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(InspectResume)))
-        .resume_from(id)
+        .resume(id, Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(InspectResume)))
         .execute()
         .await
         .unwrap();
@@ -142,7 +141,7 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
 struct Failure;
 #[async_trait]
 impl Policy for Failure {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let original = serde_json::to_value(session.history()).unwrap();
         assert!(session.build_request().await.is_err());
         assert_eq!(serde_json::to_value(session.history()).unwrap(), original);
@@ -222,7 +221,7 @@ struct DropPreparation {
 }
 #[async_trait]
 impl Policy for DropPreparation {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut pending = Box::pin(session.build_request());
         tokio::select! { r = &mut pending => panic!("unexpected finish: {}", r.is_ok()), _ = self.started.notified() => {} }
         drop(pending);
@@ -288,7 +287,7 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
 struct RetainSuffix;
 #[async_trait]
 impl Policy for RetainSuffix {
-    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+    async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = s.history().to_vec();
         let request = s.build_request().await?;
         assert!(
@@ -427,7 +426,7 @@ async fn a_single_aged_out_original_message_is_summarized() {
     struct PrepareOnce;
     #[async_trait]
     impl Policy for PrepareOnce {
-        async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+        async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
             s.build_request().await?;
             s.build_request().await?;
             Ok(Arc::new(Message::assistant("ready")))
@@ -458,7 +457,7 @@ struct TriggerCheck {
 }
 #[async_trait]
 impl Policy for TriggerCheck {
-    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+    async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(s.history()).unwrap();
         s.build_request().await?;
         assert_eq!(serde_json::to_value(s.history()).unwrap() != before, self.changed);
@@ -514,7 +513,7 @@ async fn crossed_trigger_with_no_eligible_prefix_keeps_history_and_skips_model()
 struct PreserveImages;
 #[async_trait]
 impl Policy for PreserveImages {
-    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+    async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = s.history().to_vec();
         let request = s.build_request().await?;
         assert!(
@@ -647,7 +646,7 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
 struct TwoTurns;
 #[async_trait]
 impl Policy for TwoTurns {
-    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+    async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
         s.step(request).await?;
         s.push(Message::user("follow-up")).await?;
@@ -700,7 +699,7 @@ impl Middleware<ModelCall> for ResponseShape {
 struct AcceptReasonedSummary;
 #[async_trait]
 impl Policy for AcceptReasonedSummary {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let summary = &request.messages[0];
         assert_eq!(summary.role, Role::User);
