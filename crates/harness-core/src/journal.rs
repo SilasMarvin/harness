@@ -290,18 +290,15 @@ mod tests {
     #[test]
     fn unregistered_tag_loads_as_unknown_and_saves_back_unchanged() {
         let agent = AgentId::new();
-        let line = json!({
-            "seq": 3, "ts_millis": 1,
-            "event": {"event": "gone_event", "agent": agent, "x": {"nested": [1, 2]}},
-        });
-        let record: Record = serde_json::from_value(line.clone()).unwrap();
+        let event = json!({"event": "gone_event", "agent": agent, "x": {"nested": [1, 2]}});
+        let line = json!({"seq": 3, "ts_millis": 1, "event": event}).to_string();
+        let record: Record = serde_json::from_str(&line).unwrap();
         let Event::Unknown(unknown) = &*record.event else { panic!("{:?}", record.event) };
         assert_eq!(unknown.tag(), "gone_event");
         assert_eq!(unknown.data()["x"]["nested"], json!([1, 2]));
         assert_eq!(record.event.agent(), Some(agent));
-        assert_eq!(serde_json::to_value(&record).unwrap(), line);
-
-        assert_eq!(serde_json::to_value(&record.event).unwrap(), line["event"]);
+        assert_eq!(serde_json::to_string(&record).unwrap(), line);
+        assert_eq!(serde_json::to_string(&record.event).unwrap(), event.to_string());
     }
 
     #[test]

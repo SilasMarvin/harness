@@ -121,7 +121,17 @@ impl Event {
             | Event::MessageAppended(_)
             | Event::Unknown(_) => true,
             Event::Custom(custom) => custom.durable,
-            _ => false,
+            Event::ModelCallStarted(_)
+            | Event::ModelAttempt(_)
+            | Event::ModelAttemptFailed(_)
+            | Event::ThinkingDelta(_)
+            | Event::TextDelta(_)
+            | Event::ToolCallRequested(_)
+            | Event::ToolCallCompleted(_)
+            | Event::ModelCallCompleted(_)
+            | Event::ModelCallFailed(_)
+            | Event::DeliveryDropped(_)
+            | Event::Lagged(_) => false,
         }
     }
 }
@@ -142,7 +152,7 @@ impl<'de> Deserialize<'de> for Event {
             Some(other) => {
                 return Err(D::Error::custom(format!("event tag must be a string, got: {other}")));
             }
-            None => return Err(D::Error::missing_field("event")),
+            None => return Err(D::Error::custom("event has no `event` tag")),
         };
         Event::from_tagged(tag, data).map_err(D::Error::custom)
     }
@@ -442,8 +452,8 @@ impl Custom {
     }
 }
 
-/// An event whose tag this build does not know, kept verbatim: it serializes back to the JSON it
-/// was read from, original tag included. It is durable.
+/// An event whose tag this build does not know. It serializes back to the JSON it was read from,
+/// with its tag first and its other fields in their original order. It is durable.
 #[derive(Debug)]
 pub struct UnknownEvent {
     agent: Option<AgentId>,

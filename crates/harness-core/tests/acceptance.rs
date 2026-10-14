@@ -583,19 +583,15 @@ fn last_tool_result(provider: &ScriptedProvider) -> (String, bool) {
 fn unknown_event_fallback() {
     // A journal line whose event tag is not registered loads as `UnknownEvent { tag, data }`.
     let agent = AgentId::new();
-    let event_data = json!({"event": "missing_event", "agent": agent, "x": 42});
-    let line = json!({"seq": 0, "ts_millis": 0, "event": event_data});
-    let record: Record = serde_json::from_value(line).unwrap();
+    let event_data = json!({"event": "missing_event", "agent": agent, "x": 42, "y": "z"});
+    let line = json!({"seq": 0, "ts_millis": 0, "event": event_data}).to_string();
+    let record: Record = serde_json::from_str(&line).unwrap();
     let Event::Unknown(unknown) = &*record.event else {
         panic!("an unregistered tag must load as UnknownEvent");
     };
     assert_eq!(unknown.tag(), "missing_event", "tag captured from the JSON");
     assert_eq!(unknown.data()["x"], 42);
-    assert_eq!(
-        serde_json::to_value(&record.event).unwrap(),
-        event_data,
-        "serializes back verbatim"
-    );
+    assert_eq!(serde_json::to_string(&record).unwrap(), line, "serializes back unchanged");
 }
 
 #[tokio::test(flavor = "multi_thread")]

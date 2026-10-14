@@ -481,16 +481,21 @@ mod tests {
     #[test]
     fn an_unregistered_block_round_trips_verbatim_even_inside_a_tool_result() {
         let json = serde_json::json!({"role": "tool", "content": [{
-            "type": "tool_result", "id": "t1", "is_error": false,
-            "content": [{"type": "gone_block", "x": {"nested": [1, 2]}}, {"type": "text", "text": "hi"}],
-        }]});
-        let message: Message = serde_json::from_value(json.clone()).unwrap();
+            "type": "tool_result", "id": "t1",
+            "content": [
+                {"type": "gone_block", "x": {"nested": [1, 2]}, "y": "z"},
+                {"type": "text", "text": "hi"},
+            ],
+            "is_error": false,
+        }]})
+        .to_string();
+        let message: Message = serde_json::from_str(&json).unwrap();
         let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
         let unknown = result.content[0].as_any().downcast_ref::<UnknownBlock>().unwrap();
         assert_eq!(unknown.tag(), "gone_block");
         assert_eq!(block_type(unknown), "gone_block");
         assert_eq!(render_text(&result.content), "hi");
-        assert_eq!(serde_json::to_value(&message).unwrap(), json);
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
     }
 
     #[test]
