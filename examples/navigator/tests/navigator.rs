@@ -1,70 +1,55 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use harness_core::Delta;
-use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
 use harness_core::Request;
 use harness_core::Role;
-use harness_core::ToolResult;
-use harness_core::render_text;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
-use harness_testing::check_tool_pairing;
 use navigator::Pairing;
 use navigator::Report;
 use serde_json::json;
 
-const CORRECTION: &str = "Put the test in tests/test_book.py; no new files.";
+const NOTE: &str = "In ledger/money.py, say whole cents only once.";
 
-/// Types its first reply's tool call, the input JSON text of a `write_file`, in small pieces and
-/// never finishes it; later calls go to `rest`.
-struct Typist {
-    first: Mutex<Option<String>>,
-    rest: Arc<ScriptedProvider>,
+type Open = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// A provider whose calls from number `from` on, counting from 0, wait until `open()`.
+struct Gate {
+    inner: Arc<ScriptedProvider>,
+    from: usize,
+    calls: AtomicUsize,
+    open: Open,
 }
 
-impl Provider for Typist {
+fn gate(inner: &Arc<ScriptedProvider>, from: usize, open: Open) -> Arc<Gate> {
+    Arc::new(Gate { inner: inner.clone(), from, calls: AtomicUsize::new(0), open })
+}
+
+impl Provider for Gate {
     fn default_model(&self) -> &str {
-        "typist"
+        "gate"
     }
 
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
-        let Some(json) = self.first.lock().unwrap().take() else {
-            return self.rest.complete(request);
+        if self.calls.fetch_add(1, Ordering::SeqCst) < self.from {
+            return self.inner.complete(request);
+        }
+        let (inner, open) = (self.inner.clone(), self.open.clone());
+        let held = async move {
+            while !open() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            inner.complete(request)
         };
-        let json: Vec<char> = json.chars().collect();
-        let pieces: Vec<ProviderEvent> = json
-            .chunks(16)
-            .map(|chunk| {
-                ProviderEvent::Delta(Delta::ToolInput {
-                    tool_use: "w1".into(),
-                    name: "write_file".into(),
-                    json: chunk.iter().collect(),
-                })
-            })
-            .collect();
-        futures::stream::iter(pieces).chain(futures::stream::pending()).boxed()
+        futures::stream::once(held).flatten().boxed()
     }
-}
-
-/// A navigator that objects to every draft naming `tests/test_extra.py` and passes the rest.
-fn navigator() -> Arc<ScriptedProvider> {
-    let cut = json!({"ok": false, "correction": CORRECTION}).to_string();
-    let ok = json!({"ok": true, "correction": ""}).to_string();
-    Arc::new(ScriptedProvider::keyed(
-        |request| {
-            let prompt = request.messages.iter().find(|m| m.role == Role::User);
-            let new_file = prompt.is_some_and(|m| m.text().contains("tests/test_extra.py"));
-            if new_file { "cut" } else { "ok" }.to_string()
-        },
-        [("cut", vec![Step::text(cut); 20]), ("ok", vec![Step::text(ok); 20])],
-    ))
 }
 
 fn repo() -> tempfile::TempDir {
@@ -75,28 +60,18 @@ fn repo() -> tempfile::TempDir {
     repo
 }
 
-/// A `write_file` call's input JSON text, its path first.
-fn new_test_file() -> String {
-    let body = "import unittest\n\n\nclass ExtraTest(unittest.TestCase):\n    pass\n".repeat(12);
-    let body = serde_json::to_string(&body).unwrap();
-    format!(r#"{{"file_path": "tests/test_extra.py", "content": {body}}}"#)
+fn edit(id: &str, old: &str, new: &str) -> Step {
+    let edits = [json!({"oldText": old, "newText": new})];
+    Step::tool_call(id, "edit", json!({"file_path": "ledger/money.py", "edits": edits}))
 }
 
-/// An `edit` call's input the navigator passes.
-fn fix_money() -> serde_json::Value {
-    let edit = json!({"oldText": "in cents", "newText": "in whole cents"});
-    json!({"file_path": "ledger/money.py", "edits": [edit]})
-}
-
-async fn pair(repo: &Path, driver: Arc<dyn Provider>) -> Report {
+async fn pair(repo: &Path, driver: Arc<dyn Provider>, navigator: Arc<dyn Provider>) -> Report {
     let pairing = Pairing {
         repo: repo.to_path_buf(),
-        task: "Test report --csv.".into(),
-        rules: "Tests go in the existing modules.".into(),
+        task: "Document Money.".into(),
+        rules: "Say things once.".into(),
         driver,
-        driver_params: ModelParams::default(),
-        navigator: navigator(),
-        navigator_params: ModelParams::default(),
+        navigator,
     };
     tokio::time::timeout(Duration::from_secs(20), navigator::run(pairing))
         .await
@@ -104,71 +79,72 @@ async fn pair(repo: &Path, driver: Arc<dyn Provider>) -> Report {
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_navigator_cuts_an_edit_while_it_is_being_typed() {
-    let repo = repo();
-    let rest = Arc::new(ScriptedProvider::new([
-        Step::tool_call("e1", "edit", fix_money()),
-        Step::text("done"),
-    ]));
-    let typist = Typist { first: Mutex::new(Some(new_test_file())), rest: rest.clone() };
-
-    let report = pair(repo.path(), Arc::new(typist)).await;
-
-    assert_eq!(report.reply.unwrap(), "done");
-    assert_eq!(report.cuts, [CORRECTION]);
-    assert_eq!(report.mid_stream, 1);
-    assert!(!repo.path().join("tests/test_extra.py").exists());
-    let money = std::fs::read_to_string(repo.path().join("ledger/money.py")).unwrap();
-    assert!(money.contains("in whole cents"), "{money}");
-
-    let after_cut = &rest.requests()[0].messages;
-    let correction = after_cut.last().unwrap();
-    assert_eq!(correction.role, Role::User);
-    assert!(
-        correction.text().starts_with(&format!(
-            "Navigator, stopping your write_file of tests/test_extra.py: {CORRECTION}"
-        )),
-        "{}",
-        correction.text()
-    );
-    assert!(after_cut.iter().all(|m| m.tool_uses().is_empty()), "the cut reply was appended");
+/// The role and text of the last message of `provider`'s request number `n`.
+fn last_message(provider: &ScriptedProvider, n: usize) -> (Role, String) {
+    let last = provider.requests()[n].messages.last().cloned().unwrap();
+    (last.role, last.text())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_call_waits_at_the_gate_and_is_refused_alone() {
+async fn an_edit_reaches_the_navigator_and_its_note_the_drivers_next_turn() {
     let repo = repo();
-    let input = serde_json::from_str(&new_test_file()).unwrap();
     let driver = Arc::new(ScriptedProvider::new([
-        Step::tool_calls([("w1", "write_file", input), ("e1", "edit", fix_money())]),
+        edit("e1", "in cents", "in whole cents, cents only"),
+        Step::tool_call("r1", "read_file", json!({"file_path": "ledger/money.py"})),
         Step::text("done"),
     ]));
+    let navigator = Arc::new(ScriptedProvider::new([
+        Step::tool_call("n1", "tell_driver", json!({"message": NOTE})),
+        Step::text("ok"),
+    ]));
+    // The driver's second call waits for the navigator's note, so its third turn is the first
+    // that can see it.
+    let reviewed = navigator.clone();
+    let held = gate(&driver, 1, Arc::new(move || reviewed.calls() >= 2));
 
-    let report = pair(repo.path(), driver.clone()).await;
+    let report = pair(repo.path(), held, navigator.clone()).await;
 
+    let (role, edit) = last_message(&navigator, 0);
+    assert_eq!(role, Role::User);
+    assert!(edit.starts_with("Edit 1, to ledger/money.py:"), "{edit}");
+    assert!(edit.contains("-\"\"\"An amount in cents.\"\"\""), "{edit}");
+    assert!(edit.contains("+\"\"\"An amount in whole cents, cents only.\"\"\""), "{edit}");
+
+    assert_eq!(last_message(&driver, 2), (Role::User, format!("navigator: {NOTE}")));
     assert_eq!(report.reply.unwrap(), "done");
-    assert_eq!(report.cuts, [CORRECTION]);
-    assert_eq!(report.mid_stream, 0);
-    assert!(!repo.path().join("tests/test_extra.py").exists());
-    let money = std::fs::read_to_string(repo.path().join("ledger/money.py")).unwrap();
-    assert!(money.contains("in whole cents"), "the approved sibling did not run: {money}");
+    assert_eq!(report.edits, 1);
+    assert_eq!(report.notes, [NOTE]);
+}
 
-    assert_eq!(driver.calls(), 2, "a refusal at the gate needs no extra round");
-    let after = &driver.requests()[1].messages;
-    check_tool_pairing(after).unwrap();
-    let results: Vec<&ToolResult> = after
-        .iter()
-        .flat_map(|m| m.content.iter())
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        .collect();
-    let refused = results.iter().find(|r| r.id == "w1").expect("w1 has a result");
-    assert!(refused.is_error);
-    assert!(
-        render_text(&refused.content).contains(CORRECTION),
-        "{}",
-        render_text(&refused.content)
-    );
-    let fixed = results.iter().find(|r| r.id == "e1").expect("e1 has a result");
-    assert!(!fixed.is_error, "{}", render_text(&fixed.content));
-    assert_eq!(after.last().unwrap().role, Role::Tool);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_after_the_final_answer_reopens_the_driver() {
+    let repo = repo();
+    let driver = Arc::new(ScriptedProvider::new([
+        edit("e1", "in cents", "in whole cents, cents only"),
+        Step::text("done"),
+        edit("e2", "whole cents, cents only", "whole cents"),
+        Step::text("fixed"),
+    ]));
+    let navigator = Arc::new(ScriptedProvider::new([
+        Step::tool_call("n1", "tell_driver", json!({"message": NOTE})),
+        Step::text("ok"),
+        Step::text("ok"),
+    ]));
+    let answered = driver.clone();
+    let held = gate(&navigator, 0, Arc::new(move || answered.calls() >= 2));
+
+    let report = pair(repo.path(), driver.clone(), held).await;
+
+    assert_eq!(report.reply.unwrap(), "fixed");
+    let reopened = &driver.requests()[2].messages;
+    let [.., answer, note] = &reopened[..] else { panic!("{reopened:?}") };
+    assert_eq!((answer.role, answer.text()), (Role::Assistant, "done".into()));
+    assert_eq!((note.role, note.text()), (Role::User, format!("navigator: {NOTE}")));
+
+    assert_eq!(navigator.calls(), 3, "the run ended before the fix was reviewed");
+    let (_, fix) = last_message(&navigator, 2);
+    assert!(fix.starts_with("Edit 2, to ledger/money.py:"), "{fix}");
+    assert_eq!(report.edits, 2);
+    let money = std::fs::read_to_string(repo.path().join("ledger/money.py")).unwrap();
+    assert_eq!(money, "\"\"\"An amount in whole cents.\"\"\"\n");
 }

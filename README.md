@@ -136,8 +136,8 @@ Python project; each README shows a real run.
   code, its engineers build each approved step, and it sends back work the plan did not ask for.
 - [`plan-guard`](examples/plan-guard): every write a coding agent makes is checked against the
   plan by a judge model; a refused write needs an amendment you approve.
-- [`navigator`](examples/navigator): a second model reads the driver's edits as they stream and
-  interrupts mid-edit with a correction.
+- [`navigator`](examples/navigator): a second agent reviews each edit the driver makes and
+  messages it when one needs changing, reopening the driver if it had already finished.
 - [`tournament`](examples/tournament): engineers race on one task in separate worktrees; the
   first to pass the tests wins and the rest are cancelled.
 - [`rewind`](examples/rewind): an agent that rewinds its own context after a failed attempt and
