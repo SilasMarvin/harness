@@ -136,14 +136,16 @@ impl DynTool for Gate {
 async fn closed_while_working_it_answers_what_was_queued_then_ends() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "gate", json!({})),
-        Step::text("answered the peer"),
+        Step::tool_call("c2", "close_own_inbox", json!({})),
     ]));
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let gate = Gate { entered: entered.clone(), release: release.clone() };
-    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(gate));
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()))
+        .tool(Arc::new(gate))
+        .tool(Arc::new(CloseOwnInbox));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
@@ -152,10 +154,32 @@ async fn closed_while_working_it_answers_what_was_queued_then_ends() {
     release.notify_one();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
-    assert_eq!(msg.text(), "answered the peer");
+    assert_eq!(msg.tool_uses()[0].id, "c2", "it ends after the turn that saw the delivery");
     assert_eq!(provider.calls(), 2);
     let last_input = provider.requests()[1].messages.last().unwrap().text();
     assert_eq!(last_input, "from peer", "the delivery queued before the close is answered");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn closed_while_waiting_it_answers_what_was_queued_then_ends() {
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "close_own_inbox", json!({}))]));
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let mailbox = harness.mailbox();
+    main.send(mailbox.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
+    main.close(mailbox.id()).unwrap();
+
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()))
+        .instructions("be brief")
+        .tool(Arc::new(CloseOwnInbox));
+    let mut handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
+    assert_eq!(provider.calls(), 1);
+    let last_input = provider.requests()[0].messages.last().unwrap().text();
+    assert_eq!(last_input, "from peer");
     harness.shutdown().await;
 }
 

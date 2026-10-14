@@ -28,9 +28,9 @@ use serde_json::Value;
 /// receives it ([`ToolValue::to_json`]); a result that does not fails the call, listing the
 /// violations the same way.
 ///
-/// Validators are compiled on first use and cached by tool name. The cached entry is recompiled
-/// if a tool of the same name has a different schema, so one instance can be shared by agents
-/// whose tool sets differ.
+/// Validators are compiled on first use and cached by tool name. A tool of the same name with a
+/// different schema gets its own validator, so one instance can be shared by agents whose tool
+/// sets differ.
 ///
 /// [`ToolSet`]: harness_core::ToolSet
 #[derive(Default)]

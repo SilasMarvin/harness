@@ -158,10 +158,10 @@ impl AgentHandle {
     }
 
     /// Close the agent's inbox, so it takes no more input: the agent still receives the
-    /// deliveries already queued, then [`Session::recv`] fails with [`Error::Closed`], and its
-    /// policy ends where it would wait for more. Further sends fail with
-    /// [`Error::UnknownAgent`]; replies to the agent's in-flight [`Cx::request`]s still arrive.
-    /// Closing it again does nothing. [`cancel`](Self::cancel) stops the agent at once.
+    /// deliveries already queued, then [`Session::recv`] fails with [`Error::Closed`]; what the
+    /// agent does then is up to its policy. Further sends fail with [`Error::UnknownAgent`];
+    /// replies to the agent's in-flight [`Cx::request`]s still arrive. Closing it again does
+    /// nothing. [`cancel`](Self::cancel) stops the agent at once.
     pub fn close(&self) {
         self.inbox.close();
     }

@@ -147,6 +147,12 @@ fn events_round_trip_with_stable_tags() {
 }
 
 #[test]
+fn an_event_without_a_tag_names_the_missing_tag() {
+    let err = serde_json::from_str::<Event>(r#"{"agent": null}"#).unwrap_err();
+    assert!(err.to_string().contains("event has no `event` tag"), "{err}");
+}
+
+#[test]
 fn arc_message_round_trips_inside_message_appended() {
     let m =
         Arc::new(Message { role: Role::User, content: vec![Box::new(Text { text: "hi".into() })] });

@@ -376,11 +376,12 @@ fn unwrapped(text: &str) -> String {
 /// not known until run time, such as one that forwards to a remote server.
 #[async_trait]
 pub trait DynTool: Send + Sync {
-    /// The tool's name, description and input schema, as shown to the model. The name is unique
-    /// within an agent: a [`ToolSet`] refuses two tools with one name.
+    /// The tool's name, description and input schema. The name is unique within an agent: a
+    /// [`ToolSet`] refuses two tools with one name. It must not change over the tool's lifetime.
     fn spec(&self) -> ToolSpec;
     /// JSON Schema for what a successful call returns, as a program calling the tool receives it
     /// (see [`ToolValue::to_json`]). `{}` describes any value, for a tool that cannot say more.
+    /// It must not change over the tool's lifetime.
     fn output_schema(&self) -> Value;
     /// Run the tool. A [`ToolError::Failed`] is the error result its caller sees: the model, or
     /// a tool that called it with [`Cx::invoke_tool`].

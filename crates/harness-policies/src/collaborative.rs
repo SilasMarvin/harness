@@ -25,9 +25,10 @@ use crate::start;
 ///
 /// The policy ends when a reply ends the turn without a tool use, or, if
 /// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded. Closing
-/// its inbox ends it at the first drain after the model has had a turn on every delivery queued
-/// before the close; cancel the agent to stop it at once. Its result is the latest assistant
-/// message.
+/// its inbox ends it at the first drain after the model has had a turn on all its input,
+/// including deliveries queued before the close; the tool calls of that last turn run, but the
+/// model does not see their results. Cancel the agent to stop it at once. Its result is the
+/// latest assistant message.
 #[derive(Debug, Default)]
 pub struct Collaborative {
     exit_on_tool: Option<String>,
