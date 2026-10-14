@@ -3,23 +3,25 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::Content;
+use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Limit;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
-use harness_core::Role;
 use harness_core::Session;
 use harness_core::clone_content;
 
 use crate::Action;
+use crate::DeliveryContent;
 use crate::Start;
 use crate::next_action;
 use crate::start;
 
-/// Serves deliveries one at a time, in the order they arrive: each becomes a user message, and
-/// the model is called, its tool calls dispatched, until it answers. The history keeps every
-/// delivery and answer.
+/// Serves deliveries one at a time, in the order they arrive: each becomes a user message
+/// ([`delivery_content`](Self::delivery_content)), and the model is called, its tool calls
+/// dispatched, until it answers. The history keeps every delivery and answer.
 ///
 /// A request ([`Cx::request`](harness_core::Cx::request)) is answered with the model's final
 /// message, or with [`reply_error`](harness_core::Cx::reply_error) if serving it fails. A request
@@ -42,6 +44,7 @@ use crate::start;
 #[derive(Debug, Default)]
 pub struct Service {
     max_turns_per_delivery: Option<u32>,
+    delivery_content: DeliveryContent,
 }
 
 impl Service {
@@ -57,6 +60,17 @@ impl Service {
     /// later delivery while the service keeps running.
     pub fn max_turns_per_delivery(mut self, max: u32) -> Self {
         self.max_turns_per_delivery = Some(max);
+        self
+    }
+
+    /// Append a user message holding `f(delivery)` for each delivery served, as to show the
+    /// model who sent it ([`Delivery::from`]). By default the message holds the delivery's
+    /// content.
+    pub fn delivery_content(
+        mut self,
+        f: impl Fn(&Delivery) -> Content + Send + Sync + 'static,
+    ) -> Self {
+        self.delivery_content = DeliveryContent::new(f);
         self
     }
 }
@@ -91,7 +105,7 @@ impl Policy for Service {
                 session.discard(delivery);
                 continue;
             }
-            session.push(Message::new(Role::User, clone_content(delivery.content()))).await?;
+            session.push(self.delivery_content.message(&delivery)).await?;
             let result = self.serve(session).await;
             match &result {
                 Ok(answer) => last_answer = Some(answer.clone()),
