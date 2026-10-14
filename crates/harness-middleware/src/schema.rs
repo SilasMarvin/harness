@@ -35,7 +35,6 @@ use serde_json::Value;
 /// sets differ.
 ///
 /// [`ToolSet`]: harness_core::ToolSet
-#[derive(Default)]
 pub struct SchemaValidation {
     inputs: RwLock<HashMap<String, Compiled>>,
     outputs: RwLock<HashMap<String, Output>>,
@@ -55,8 +54,9 @@ struct Output {
 
 impl SchemaValidation {
     /// A validator with nothing compiled yet.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self::default()
+        Self { inputs: RwLock::default(), outputs: RwLock::default() }
     }
 }
 

@@ -34,7 +34,7 @@ use harness_core::SpawnReq;
 /// Each limit is unset (unlimited) until configured. Exceeding one fails with
 /// [`Error::BudgetExceeded`] naming it: `depth`, where `spent` is the depth the agent would be at;
 /// `live`, where it is the live agents the spawn would make; or `tokens`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Budget {
     max_depth: Option<u32>,
     max_live: Option<usize>,
@@ -44,8 +44,9 @@ pub struct Budget {
 
 impl Budget {
     /// A budget with no limits set.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self::default()
+        Self { max_depth: None, max_live: None, max_tokens: None, tokens: AtomicU64::new(0) }
     }
 
     /// Reject spawning an agent deeper than `max`. A root agent has depth 1, so `max_depth(1)`
