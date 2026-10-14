@@ -55,19 +55,17 @@ impl SpawnTool {
 
 #[async_trait]
 impl DynTool for SpawnTool {
-    fn name(&self) -> &str {
-        "spawn"
-    }
-    fn description(&self) -> &str {
-        "Spawn a sub-agent."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn".into(),
+            description: "Spawn a sub-agent.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let mut spawn = cx.spawn(linger(&self.started));
         if self.detached {
             spawn = spawn.detached();
@@ -185,19 +183,17 @@ struct SpawnSlowStop(Arc<Notify>);
 
 #[async_trait]
 impl DynTool for SpawnSlowStop {
-    fn name(&self) -> &str {
-        "spawn"
-    }
-    fn description(&self) -> &str {
-        "Spawn a sub-agent."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn".into(),
+            description: "Spawn a sub-agent.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let child =
             Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(SlowStop(self.0.clone())));
         cx.spawn(child).execute().await?;
@@ -285,19 +281,17 @@ struct SpawnNoticing {
 
 #[async_trait]
 impl DynTool for SpawnNoticing {
-    fn name(&self) -> &str {
-        "spawn"
-    }
-    fn description(&self) -> &str {
-        "Spawn a sub-agent."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn".into(),
+            description: "Spawn a sub-agent.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let agent = Agent::new(
             Arc::new(ScriptedProvider::new([])),
             Arc::new(NoticeCancel(self.cancelled.clone())),
@@ -341,19 +335,17 @@ struct KeepCx(Arc<Mutex<Option<Cx>>>);
 
 #[async_trait]
 impl DynTool for KeepCx {
-    fn name(&self) -> &str {
-        "keep"
-    }
-    fn description(&self) -> &str {
-        "Keep the call's context."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "keep".into(),
+            description: "Keep the call's context.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         *self.0.lock().unwrap() = Some(cx);
         Ok(ToolValue::text("kept"))
     }
@@ -432,19 +424,17 @@ struct SpawnForAgent(Arc<Mutex<Option<AgentId>>>);
 
 #[async_trait]
 impl DynTool for SpawnForAgent {
-    fn name(&self) -> &str {
-        "helper"
-    }
-    fn description(&self) -> &str {
-        "Start a helper."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "helper".into(),
+            description: "Start a helper.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let handle = cx.spawn(linger(&Arc::new(Notify::new()))).outlive_call().execute().await?;
         *self.0.lock().unwrap() = Some(handle.id());
         Ok(ToolValue::text("started"))
@@ -516,19 +506,17 @@ struct SpawnNested(Arc<Mutex<Vec<AgentId>>>);
 
 #[async_trait]
 impl DynTool for SpawnNested {
-    fn name(&self) -> &str {
-        "nested"
-    }
-    fn description(&self) -> &str {
-        "Spawn a sub-agent that spawns another."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "nested".into(),
+            description: "Spawn a sub-agent that spawns another.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let inner = Arc::new(SpawnTool::new(false, false));
         let provider = Arc::new(ScriptedProvider::new([
             Step::tool_calls(vec![("g1", "spawn", json!({}))]),
@@ -569,19 +557,17 @@ struct SpawnInBackground(Arc<Mutex<Vec<AgentId>>>);
 
 #[async_trait]
 impl DynTool for SpawnInBackground {
-    fn name(&self) -> &str {
-        "flood"
-    }
-    fn description(&self) -> &str {
-        "Keep spawning after returning."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "flood".into(),
+            description: "Keep spawning after returning.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let ids = self.0.clone();
         tokio::spawn(async move {
             while let Ok(handle) = cx.spawn(linger(&Arc::new(Notify::new()))).execute().await {

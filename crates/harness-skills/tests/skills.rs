@@ -178,21 +178,21 @@ async fn reader_returns_exact_bodies_and_rejects_unknown_or_invalid_arguments() 
     let reader: Arc<dyn DynTool> = Arc::new(catalog(false, REVIEW));
     let cx = Cx::for_test(&harness);
     assert_eq!(
-        reader.call(json!({"name": "review"}), cx.clone()).await.unwrap().to_string(),
+        reader.invoke(json!({"name": "review"}), cx.clone()).await.unwrap().to_string(),
         REVIEW
     );
     assert_eq!(
-        reader.call(json!({"name": "release-notes"}), cx.clone()).await.unwrap().to_string(),
+        reader.invoke(json!({"name": "release-notes"}), cx.clone()).await.unwrap().to_string(),
         NOTES
     );
     for invalid in
         [json!({}), json!({"name": 42}), json!({"name": "review", "extra": true}), json!("review")]
     {
-        let error = reader.call(invalid, cx.clone()).await.unwrap_err();
+        let error = reader.invoke(invalid, cx.clone()).await.unwrap_err();
         assert!(matches!(error, ToolError::Failed(_)), "{error:?}");
         assert!(error.to_string().starts_with("invalid arguments:"), "{error}");
     }
-    let error = reader.call(json!({"name": "Review"}), cx).await.unwrap_err();
+    let error = reader.invoke(json!({"name": "Review"}), cx).await.unwrap_err();
     assert!(matches!(&error, ToolError::Failed(_)) && error.to_string() == "unknown skill: Review");
     harness.shutdown().await;
 }

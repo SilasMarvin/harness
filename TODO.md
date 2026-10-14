@@ -53,9 +53,6 @@ Each needs a design before code. The evidence is in
   `Session` by value.
 - **`Service` and `Collaborative` drop `Delivery::from`**, so a group-chat or swarm agent cannot
   tell who spoke.
-- **`Tool` and `DynTool` share method names** (`name`, `description`, `schema`, `call`), so a call
-  with both traits in scope is ambiguous (E0034) and must name the trait, as in
-  `Tool::schema(&t)`. Distinct `DynTool` method names would remove the trap.
 
 ## Smaller
 

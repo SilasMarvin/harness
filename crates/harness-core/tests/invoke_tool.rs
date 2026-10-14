@@ -20,19 +20,17 @@ struct Program(Arc<ToolSet>);
 
 #[async_trait]
 impl DynTool for Program {
-    fn name(&self) -> &str {
-        "program"
-    }
-    fn description(&self) -> &str {
-        "Call another tool."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "program".into(),
+            description: "Call another tool.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let name = input["tool"].as_str().unwrap_or_default();
         cx.invoke_tool(self.0.clone(), name, input["input"].clone()).await
     }
@@ -189,19 +187,17 @@ struct SpawnWaiting(Arc<Mutex<Option<AgentId>>>);
 
 #[async_trait]
 impl DynTool for SpawnWaiting {
-    fn name(&self) -> &str {
-        "spawn"
-    }
-    fn description(&self) -> &str {
-        "Spawn a sub-agent."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn".into(),
+            description: "Spawn a sub-agent.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let handle =
             cx.spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Wait))).execute();
         *self.0.lock().unwrap() = Some(handle.await?.id());
@@ -249,19 +245,17 @@ struct Misbehave(Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl DynTool for Misbehave {
-    fn name(&self) -> &str {
-        "misbehave"
-    }
-    fn description(&self) -> &str {
-        "Misbehave."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "misbehave".into(),
+            description: "Misbehave.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         match input["how"].as_str() {
             Some("panic") => panic!("nested panic"),
             Some("fail") => Err(ToolError::message("nested failure")),
@@ -278,19 +272,17 @@ struct Report(Arc<ToolSet>);
 
 #[async_trait]
 impl DynTool for Report {
-    fn name(&self) -> &str {
-        "report"
-    }
-    fn description(&self) -> &str {
-        "Report on a nested call."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "report".into(),
+            description: "Report on a nested call.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         match cx.invoke_tool(self.0.clone(), "misbehave", input).await {
             Ok(_) => Ok(ToolValue::text("ok")),
             Err(stopped @ ToolError::Stopped(_)) => Err(stopped),
@@ -360,19 +352,17 @@ impl Drop for Blocking {
 
 #[async_trait]
 impl DynTool for SlowDrop {
-    fn name(&self) -> &str {
-        "slow_drop"
-    }
-    fn description(&self) -> &str {
-        "Wait, and take a while to stop."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "slow_drop".into(),
+            description: "Wait, and take a while to stop.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let _blocking = Blocking;
         self.0.notify_one();
         std::future::pending().await
@@ -391,19 +381,17 @@ struct Background {
 
 #[async_trait]
 impl DynTool for Background {
-    fn name(&self) -> &str {
-        "background"
-    }
-    fn description(&self) -> &str {
-        "Call a tool in the background."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "background".into(),
+            description: "Call a tool in the background.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let (tools, journal, ended) =
             (self.tools.clone(), self.journal.clone(), self.ended.clone());
         tokio::spawn(async move {

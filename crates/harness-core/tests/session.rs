@@ -228,19 +228,17 @@ struct Noop;
 
 #[async_trait]
 impl harness_core::DynTool for Noop {
-    fn name(&self) -> &str {
-        "noop"
-    }
-    fn description(&self) -> &str {
-        "Does nothing."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object"})
+    fn spec(&self) -> harness_core::ToolSpec {
+        harness_core::ToolSpec {
+            name: "noop".into(),
+            description: "Does nothing.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(
+    async fn invoke(
         &self,
         _input: serde_json::Value,
         _cx: Cx,
@@ -557,19 +555,17 @@ struct Hang(Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl harness_core::DynTool for Hang {
-    fn name(&self) -> &str {
-        "hang"
-    }
-    fn description(&self) -> &str {
-        "Never return."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object"})
+    fn spec(&self) -> harness_core::ToolSpec {
+        harness_core::ToolSpec {
+            name: "hang".into(),
+            description: "Never return.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(
+    async fn invoke(
         &self,
         _input: serde_json::Value,
         _cx: Cx,

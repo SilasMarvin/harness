@@ -52,17 +52,18 @@ fn validator(
     cache: &RwLock<HashMap<String, Compiled>>,
     name: &str,
     which: &str,
-    schema: Value,
+    schema: &Value,
 ) -> Result<Arc<Validator>, ToolError> {
-    if let Some(c) = cache.read().get(name).filter(|c| c.schema == schema) {
+    if let Some(c) = cache.read().get(name).filter(|c| c.schema == *schema) {
         return Ok(c.validator.clone());
     }
     let validator =
-        jsonschema::options().with_draft(jsonschema::Draft::Draft7).build(&schema).map_err(
-            |e| ToolError::message(format!("tool `{name}` has an invalid {which} schema: {e}")),
-        )?;
+        jsonschema::options().with_draft(jsonschema::Draft::Draft7).build(schema).map_err(|e| {
+            ToolError::message(format!("tool `{name}` has an invalid {which} schema: {e}"))
+        })?;
     let validator = Arc::new(validator);
-    cache.write().insert(name.to_string(), Compiled { schema, validator: validator.clone() });
+    let compiled = Compiled { schema: schema.clone(), validator: validator.clone() };
+    cache.write().insert(name.to_string(), compiled);
     Ok(validator)
 }
 
@@ -81,15 +82,17 @@ fn violations(validator: &Validator, value: &Value) -> Option<String> {
 #[async_trait]
 impl Middleware<ToolCall> for SchemaValidation {
     async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
-        let Some(tool) = req.tools.get(&req.name) else {
+        let (Some(tool), Some(spec)) =
+            (req.tools.get(&req.name), req.tools.specs().iter().find(|s| s.name == req.name))
+        else {
             return next.run(req).await;
         };
         let name = req.name.clone();
-        let input = validator(&self.inputs, &name, "input", tool.schema())?;
+        let input = validator(&self.inputs, &name, "input", &spec.schema)?;
         if let Some(errors) = violations(&input, &req.input) {
             return Err(ToolError::message(format!("invalid input for tool `{name}`:\n{errors}")));
         }
-        let output = validator(&self.outputs, &name, "output", tool.output_schema())?;
+        let output = validator(&self.outputs, &name, "output", &tool.output_schema())?;
         let value = next.run(req).await?;
         // The tool has already run, so these are its faults, not the caller's to retry.
         let json = value.to_json().map_err(|e| {

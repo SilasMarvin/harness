@@ -27,6 +27,7 @@ use harness_core::ToolCall;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
@@ -62,7 +63,7 @@ impl Middleware<ToolCall> for Audit {
         self.0.calls.lock().unwrap().push(json!({
             "layer": self.1, "name": req.name, "id": req.id(), "parent": common::parent(&req),
             "agent": req.cx.agent_id().to_string(), "cx_id": req.cx.tool_use_id(),
-            "selected": req.tools.get(&req.name).map(|tool| tool.description().to_owned())
+            "selected": req.tools.get(&req.name).map(|tool| tool.spec().description)
         }));
         next.run(req).await
     }
@@ -99,23 +100,21 @@ struct ValueTool {
 }
 #[async_trait]
 impl DynTool for ValueTool {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn description(&self) -> &str {
-        self.instance
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object","required":["value"],"additionalProperties":false,
-            "properties":{"value":{"type":if self.integer {"integer"} else {"string"}},
-                "bad_output":{"type":"boolean"},"deny":{"type":"boolean"},"hold":{"type":"boolean"}}})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.into(),
+            description: self.instance.into(),
+            schema: json!({"type":"object","required":["value"],"additionalProperties":false,
+                "properties":{"value":{"type":if self.integer {"integer"} else {"string"}},
+                    "bad_output":{"type":"boolean"},"deny":{"type":"boolean"},"hold":{"type":"boolean"}}}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({"type":"object","required":["instance","value"],"additionalProperties":false,
             "properties":{"instance":{"const":self.instance},
                 "value":{"type":if self.integer {"integer"} else {"string"}}}})
     }
-    async fn call(&self, input: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
         self.trace.active.fetch_add(1, Ordering::SeqCst);
         let _active = Active(self.trace.clone());
         self.trace.hits.lock().unwrap().push(self.instance.into());
@@ -133,19 +132,17 @@ impl DynTool for ValueTool {
 struct Renamed(&'static str);
 #[async_trait]
 impl DynTool for Renamed {
-    fn name(&self) -> &str {
-        self.0
-    }
-    fn description(&self) -> &str {
-        "renamed fixture"
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.0.into(),
+            description: "renamed fixture".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
         Err(ToolError::message("a renamed call ran under its old name"))
     }
 }

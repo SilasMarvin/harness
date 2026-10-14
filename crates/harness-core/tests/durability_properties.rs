@@ -46,6 +46,7 @@ use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_testing::MemoryJournal;
@@ -331,19 +332,17 @@ struct PlanTool {
 
 #[async_trait]
 impl DynTool for PlanTool {
-    fn name(&self) -> &str {
-        self.kind.name()
-    }
-    fn description(&self) -> &str {
-        "A tool of the generated plan."
-    }
-    fn schema(&self) -> Value {
-        json!({"type": "object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.kind.name().into(),
+            description: "A tool of the generated plan.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let tag = input["tag"].as_str().expect("a tag").to_string();
         match self.probe.due(|at| *at == StopAt::InTool(tag.clone())) {
             Some(StopKind::Cancel) => cx.cancel(),

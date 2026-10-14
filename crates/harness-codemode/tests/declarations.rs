@@ -13,6 +13,7 @@ use harness_core::Image;
 use harness_core::Tool;
 use harness_core::ToolError;
 use harness_core::ToolOutput;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -119,19 +120,17 @@ struct Raw(&'static str, Value, Option<Value>);
 
 #[async_trait]
 impl DynTool for Raw {
-    fn name(&self) -> &str {
-        self.0
-    }
-    fn description(&self) -> &str {
-        "A hand-written schema."
-    }
-    fn schema(&self) -> Value {
-        self.1.clone()
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.0.into(),
+            description: "A hand-written schema.".into(),
+            schema: self.1.clone(),
+        }
     }
     fn output_schema(&self) -> Value {
         self.2.clone().unwrap_or_else(|| json!({"type": "string"}))
     }
-    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
         unreachable!()
     }
 }
@@ -210,7 +209,7 @@ fn description(tools: Vec<Arc<dyn DynTool>>) -> String {
         .fold(CodeTool::builder(Arc::new(Vm::new().unwrap())), |code, tool| code.tool(tool))
         .build()
         .unwrap();
-    DynTool::description(&code).to_string()
+    code.description().to_string()
 }
 
 /// The TypeScript in a code tool's description as one program `tsc` can check: each tool's

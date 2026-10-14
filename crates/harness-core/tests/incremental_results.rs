@@ -33,6 +33,7 @@ use harness_core::ToolCallCompleted;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolUse;
 use harness_core::ToolValue;
 use harness_core::render_text;
@@ -54,22 +55,19 @@ struct GatedCalls {
 
 #[async_trait]
 impl DynTool for GatedCalls {
-    fn name(&self) -> &str {
-        "controlled"
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "controlled".into(),
+            description: "Return a result, with an explicit gate for b.".into(),
+            schema: json!({"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]}),
+        }
     }
 
-    fn description(&self) -> &str {
-        "Return a result, with an explicit gate for b."
-    }
-
-    fn schema(&self) -> Value {
-        json!({"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]})
-    }
     fn output_schema(&self) -> Value {
         json!({})
     }
 
-    async fn call(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         let id = input["id"].as_str().unwrap();
         match id {
             "b" => {
@@ -375,19 +373,17 @@ struct Pending;
 
 #[async_trait]
 impl DynTool for Pending {
-    fn name(&self) -> &str {
-        "pending"
-    }
-    fn description(&self) -> &str {
-        "Never returns."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "pending".into(),
+            description: "Never returns.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         std::future::pending().await
     }
 }
@@ -580,19 +576,17 @@ struct StoppedByShutdown;
 
 #[async_trait]
 impl DynTool for StoppedByShutdown {
-    fn name(&self) -> &str {
-        "stopped"
-    }
-    fn description(&self) -> &str {
-        "Fail with ShutDown once cancelled."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "stopped".into(),
+            description: "Fail with ShutDown once cancelled.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         cx.cancel_token().cancelled().await;
         Err(Error::ShutDown.into())
     }
@@ -647,19 +641,17 @@ struct Gated {
 
 #[async_trait]
 impl DynTool for Gated {
-    fn name(&self) -> &str {
-        "gated"
-    }
-    fn description(&self) -> &str {
-        "Wait to be released."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "gated".into(),
+            description: "Wait to be released.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         let label = input["label"].as_str().unwrap_or_default().to_string();
         self.calls.lock().unwrap().push(label.clone());
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;

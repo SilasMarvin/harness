@@ -31,6 +31,7 @@ use harness_core::ToolCall;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_core::transcript;
@@ -140,23 +141,22 @@ async fn tool_error_surfaces_as_is_error_result() {
     use harness_core::Cx;
     use harness_core::DynTool;
     use harness_core::Result;
+    use harness_core::ToolSpec;
 
     struct ErrTool;
     #[async_trait]
     impl DynTool for ErrTool {
-        fn name(&self) -> &str {
-            "errtool"
-        }
-        fn description(&self) -> &str {
-            "Always fail."
-        }
-        fn schema(&self) -> serde_json::Value {
-            json!({"type": "object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "errtool".into(),
+                description: "Always fail.".into(),
+                schema: json!({"type": "object"}),
+            }
         }
         fn output_schema(&self) -> serde_json::Value {
             json!({})
         }
-        async fn call(&self, _: serde_json::Value, _: Cx) -> Result<ToolValue, ToolError> {
+        async fn invoke(&self, _: serde_json::Value, _: Cx) -> Result<ToolValue, ToolError> {
             Err(ToolError::message("oops"))
         }
     }
@@ -184,19 +184,17 @@ struct Strict;
 
 #[async_trait]
 impl DynTool for Strict {
-    fn name(&self) -> &str {
-        "strict"
-    }
-    fn description(&self) -> &str {
-        "Return the input."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "strict".into(),
+            description: "Return the input.".into(),
+            schema: json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(&self, input: serde_json::Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: serde_json::Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         Ok(ToolValue::text(input.to_string()))
     }
 }
@@ -479,19 +477,17 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
     struct ReadGreeting;
     #[async_trait]
     impl DynTool for ReadGreeting {
-        fn name(&self) -> &str {
-            "greeting"
-        }
-        fn description(&self) -> &str {
-            "Return a greeting."
-        }
-        fn schema(&self) -> serde_json::Value {
-            json!({"type": "object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "greeting".into(),
+                description: "Return a greeting.".into(),
+                schema: json!({"type": "object"}),
+            }
         }
         fn output_schema(&self) -> serde_json::Value {
             json!({})
         }
-        async fn call(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        async fn invoke(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
             let greeting = cx.get::<Greeting>().map_or("missing", |g| g.0);
             Ok(ToolValue::text(greeting))
         }
@@ -501,19 +497,17 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
     struct Delegate(Agent);
     #[async_trait]
     impl DynTool for Delegate {
-        fn name(&self) -> &str {
-            "delegate"
-        }
-        fn description(&self) -> &str {
-            "Delegate to a sub-agent."
-        }
-        fn schema(&self) -> serde_json::Value {
-            json!({"type": "object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "delegate".into(),
+                description: "Delegate to a sub-agent.".into(),
+                schema: json!({"type": "object"}),
+            }
         }
         fn output_schema(&self) -> serde_json::Value {
             json!({})
         }
-        async fn call(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        async fn invoke(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
             let msg = cx.spawn(self.0.clone()).prompt("go").execute().await?.join().await?;
             Ok(ToolValue::text(msg.text()))
         }

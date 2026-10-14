@@ -47,19 +47,17 @@ pub struct PanicTool;
 
 #[async_trait::async_trait]
 impl harness_core::DynTool for PanicTool {
-    fn name(&self) -> &str {
-        "boom"
-    }
-    fn description(&self) -> &str {
-        "Panic."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object"})
+    fn spec(&self) -> harness_core::ToolSpec {
+        harness_core::ToolSpec {
+            name: "boom".into(),
+            description: "Panic.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(
+    async fn invoke(
         &self,
         _input: serde_json::Value,
         _cx: harness_core::Cx,
@@ -74,19 +72,17 @@ pub struct SlowTool {
 
 #[async_trait::async_trait]
 impl harness_core::DynTool for SlowTool {
-    fn name(&self) -> &str {
-        "slow"
-    }
-    fn description(&self) -> &str {
-        "Sleep, then return."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object"})
+    fn spec(&self) -> harness_core::ToolSpec {
+        harness_core::ToolSpec {
+            name: "slow".into(),
+            description: "Sleep, then return.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(
+    async fn invoke(
         &self,
         _input: serde_json::Value,
         _cx: harness_core::Cx,

@@ -134,7 +134,7 @@ impl Terminal<ToolCall> for ToolCallTerminal {
             .tools
             .get(&req.name)
             .ok_or_else(|| ToolError::message(unknown_tool(&req.name, &req.tools)))?;
-        tool.call(req.input, req.cx).await
+        tool.invoke(req.input, req.cx).await
     }
 }
 

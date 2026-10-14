@@ -10,6 +10,7 @@ use harness_core::Message;
 use harness_core::Role;
 use harness_core::Text;
 use harness_core::ToolError;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_policies::Collaborative;
 use harness_testing::ScriptedProvider;
@@ -22,19 +23,17 @@ struct InterruptSelf;
 
 #[async_trait]
 impl DynTool for InterruptSelf {
-    fn name(&self) -> &str {
-        "interrupt_self"
-    }
-    fn description(&self) -> &str {
-        "Send an interrupt to the calling agent."
-    }
-    fn schema(&self) -> Value {
-        json!({"type": "object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "interrupt_self".into(),
+            description: "Send an interrupt to the calling agent.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         cx.interrupt(cx.agent_id())?;
         Ok(ToolValue::text("interrupt sent"))
     }
@@ -111,19 +110,17 @@ struct Submit;
 
 #[async_trait]
 impl DynTool for Submit {
-    fn name(&self) -> &str {
-        "submit"
-    }
-    fn description(&self) -> &str {
-        "Submit the answer."
-    }
-    fn schema(&self) -> Value {
-        json!({"type": "object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "submit".into(),
+            description: "Submit the answer.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         if input["ok"] == json!(true) {
             Ok(ToolValue::text("accepted"))
         } else {
@@ -154,19 +151,17 @@ struct GatedSibling {
 
 #[async_trait]
 impl DynTool for GatedSibling {
-    fn name(&self) -> &str {
-        "sibling"
-    }
-    fn description(&self) -> &str {
-        "Finish after the terminal result is appended."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "sibling".into(),
+            description: "Finish after the terminal result is appended.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
         self.entered.notify_one();
         self.release.notified().await;
         Ok(ToolValue::text("sibling result"))

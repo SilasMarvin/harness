@@ -201,19 +201,17 @@ struct SpawnTool {
 
 #[async_trait]
 impl harness_core::DynTool for SpawnTool {
-    fn name(&self) -> &str {
-        "spawn"
-    }
-    fn description(&self) -> &str {
-        "Start a helper."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object"})
+    fn spec(&self) -> harness_core::ToolSpec {
+        harness_core::ToolSpec {
+            name: "spawn".into(),
+            description: "Start a helper.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let spawn = cx.spawn(idle());
         let spawn = if self.detached { spawn.detached() } else { spawn };
         let child = spawn.execute().await?;
@@ -307,19 +305,17 @@ struct StopsOnCancel;
 
 #[async_trait]
 impl harness_core::DynTool for StopsOnCancel {
-    fn name(&self) -> &str {
-        "wait"
-    }
-    fn description(&self) -> &str {
-        "Wait for a cancel."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object"})
+    fn spec(&self) -> harness_core::ToolSpec {
+        harness_core::ToolSpec {
+            name: "wait".into(),
+            description: "Wait for a cancel.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
         cx.cancel_token().cancelled().await;
         Err(Error::Cancelled.into())
     }

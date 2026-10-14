@@ -32,6 +32,7 @@ use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSet;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_core::text_content;
@@ -71,17 +72,15 @@ struct FixtureTool {
 }
 #[async_trait]
 impl DynTool for FixtureTool {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn description(&self) -> &str {
-        "Harmless local fixture"
-    }
-    fn schema(&self) -> Value {
-        if self.name == "echo" {
-            json!({"type":"object","required":["text"],"properties":{"text":{"type":"string"}},"additionalProperties":false})
-        } else {
-            json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.into(),
+            description: "Harmless local fixture".into(),
+            schema: if self.name == "echo" {
+                json!({"type":"object","required":["text"],"properties":{"text":{"type":"string"}},"additionalProperties":false})
+            } else {
+                json!({"type":"object"})
+            },
         }
     }
     fn output_schema(&self) -> Value {
@@ -98,7 +97,7 @@ impl DynTool for FixtureTool {
             _ => json!({"type": "string"}),
         }
     }
-    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         match self.name {
             "echo" => {
                 self.trace.effects.fetch_add(1, Ordering::SeqCst);
@@ -759,7 +758,8 @@ async fn output_cap_counts_content_bytes_without_transport_wrapping() -> Result<
     ] {
         let cap = serde_json::to_vec(&content)?.len();
         for (cap, fits) in [(cap, true), (cap - 1, false)] {
-            let result = capped(cap)?.call(json!({"source":source}), Cx::for_test(&harness)).await;
+            let result =
+                capped(cap)?.invoke(json!({"source":source}), Cx::for_test(&harness)).await;
             ensure!(result.is_ok() == fits, "{source:?} under a {cap}-byte cap: {result:?}");
         }
     }
@@ -781,7 +781,7 @@ async fn output_emissions_reject_exact_byte_overflow_without_spending_budget() -
                 json!(rejected),
             );
             let content =
-                capped(cap)?.call(json!({"source":source}), Cx::for_test(&harness)).await?;
+                capped(cap)?.invoke(json!({"source":source}), Cx::for_test(&harness)).await?;
             let text = common::body(&content);
             ensure!(
                 text.ends_with("ok") && !text.contains(rejected),
@@ -801,9 +801,10 @@ async fn returned_numbers_are_their_javascript_text_within_the_cap() -> Result<(
     {
         let cap = serde_json::to_vec(&text_content(written))?.len();
         let source = format!("return {number};");
-        let content = capped(cap)?.call(json!({"source":source}), Cx::for_test(&harness)).await?;
+        let content = capped(cap)?.invoke(json!({"source":source}), Cx::for_test(&harness)).await?;
         ensure!(common::body(&content) == written, "{number} was not written as JavaScript does");
-        let result = capped(cap - 1)?.call(json!({"source":source}), Cx::for_test(&harness)).await;
+        let result =
+            capped(cap - 1)?.invoke(json!({"source":source}), Cx::for_test(&harness)).await;
         ensure!(result.is_err(), "canonical numeric output exceeded its byte cap");
     }
     harness.shutdown().await;
@@ -822,10 +823,11 @@ async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
         let limits = Limits { qjs_stack, ..fixture_limits() };
         let code = common::code_tool(Arc::new(Vm::with_limits(limits)?), vec![]).build()?;
         let source = "function f(n){return n===0?0:1+f(n-1);} return f(1e7);";
-        let error = code.call(json!({"source": source}), Cx::for_test(&harness)).await.unwrap_err();
+        let error =
+            code.invoke(json!({"source": source}), Cx::for_test(&harness)).await.unwrap_err();
         let error = error.to_string();
         ensure!(error.contains(expected) && error.len() <= 4096, "unexpected failure: {error}");
-        let after = code.call(json!({"source": "return 1;"}), Cx::for_test(&harness)).await?;
+        let after = code.invoke(json!({"source": "return 1;"}), Cx::for_test(&harness)).await?;
         ensure!(common::body(&after) == "1", "the next run failed");
     }
     harness.shutdown().await;
@@ -843,7 +845,7 @@ async fn invalid_inputs_are_reported_as_such() -> Result<()> {
         (json!({"source": "return 1;", "timeout_ms": 600_001}), "from 1 to 600000"),
         (json!({"source": "return 1;", "qjs_memory": 1}), "unknown field `qjs_memory`"),
     ] {
-        let error = code.call(input, Cx::for_test(&harness)).await.unwrap_err().to_string();
+        let error = code.invoke(input, Cx::for_test(&harness)).await.unwrap_err().to_string();
         ensure!(error.contains("invalid arguments") && error.contains(expected), "{error}");
     }
     harness.shutdown().await;
@@ -858,7 +860,7 @@ async fn results_a_program_never_read_are_reported() -> Result<()> {
     let harness = Harness::builder().build();
     let source =
         "tools.echo({text:'unread'}); const t=Date.now(); while(Date.now()-t<100){} return 1;";
-    let content = code.call(json!({"source": source}), Cx::for_test(&harness)).await?;
+    let content = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await?;
     let text = shown(&content);
     ensure!(
         text.contains("cancelled 0 unfinished tool calls and discarded 1 unread results"),
@@ -876,7 +878,7 @@ async fn runs_sharing_a_vm_do_not_share_state() -> Result<()> {
     let run = |n: u32| {
         let (code, cx) = (code.clone(), Cx::for_test(&harness));
         let source = format!("globalThis.n = (globalThis.n ?? 0) + {n}; return n;");
-        async move { code.call(json!({"source": source}), cx).await }
+        async move { code.invoke(json!({"source": source}), cx).await }
     };
     let (a, b) = tokio::join!(run(3), run(4));
     ensure!(common::body(&a?) == "3" && common::body(&b?) == "4", "runs shared a global");
@@ -890,12 +892,12 @@ async fn the_item_limit_is_named_when_reached() -> Result<()> {
     let code = common::code_tool(Arc::new(vm), vec![]).build()?;
     let harness = Harness::builder().build();
     let source = "try { for (let i = 0; i < 10; i++) console.log(i); } catch (e) { exit(); }";
-    let error = DynTool::call(&code, json!({"source": source}), Cx::for_test(&harness)).await;
+    let error = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await;
     harness.shutdown().await;
     ensure!(error.is_ok(), "{:?}", error.err());
     let source = "for (let i = 0; i < 10; i++) console.log(i);";
     let harness = Harness::builder().build();
-    let error = DynTool::call(&code, json!({"source": source}), Cx::for_test(&harness)).await;
+    let error = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await;
     harness.shutdown().await;
     let text = error.err().map(|e| e.to_string()).unwrap_or_default();
     ensure!(
@@ -917,7 +919,7 @@ async fn positions_on_the_first_line_count_from_the_start_of_the_program() -> Re
         "const a = 1; const a = 2;",
         "\nconst a = 1; const a = 2;",
     ] {
-        let error = code.call(json!({"source": source}), Cx::for_test(&harness)).await;
+        let error = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await;
         let text = error.err().map(|e| e.to_string()).unwrap_or_default();
         errors.push(text.split_once("Script error:\n").map(|(_, e)| e.to_string()).unwrap_or(text));
     }

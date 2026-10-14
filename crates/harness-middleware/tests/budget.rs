@@ -13,6 +13,7 @@ use harness_core::Limit;
 use harness_core::Role;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::Usage;
 use harness_core::render_text;
@@ -235,19 +236,17 @@ struct SpawnChild;
 
 #[async_trait]
 impl DynTool for SpawnChild {
-    fn name(&self) -> &str {
-        "spawn_child"
-    }
-    fn description(&self) -> &str {
-        "Spawn a sub-agent."
-    }
-    fn schema(&self) -> Value {
-        json!({"type": "object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn_child".into(),
+            description: "Spawn a sub-agent.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let child =
             Agent::new(Arc::new(ScriptedProvider::new([Step::text("child done")])), Arc::new(Chat));
         let reply = cx.spawn(child).prompt("go").execute().await?.join().await?;

@@ -293,9 +293,8 @@ pub struct ToolSpec {
     pub name: String,
     /// What the tool does and when to use it.
     pub description: String,
-    /// JSON Schema for the tool's input. In a [`ToolSet`](crate::ToolSet)'s specs it is the
-    /// tool's [`DynTool::schema`](crate::DynTool::schema), given `"type": "object"` if its root
-    /// had no `type`.
+    /// JSON Schema for the tool's input. In a [`ToolSet`](crate::ToolSet)'s specs, it has
+    /// `"type": "object"` if the tool's own schema had no `type` at its root.
     pub schema: Value,
 }
 

@@ -138,15 +138,15 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat));
         let tool = TaskTool::new("review", "Review a draft passed in full.", agent);
-        assert_eq!(DynTool::name(&tool), "review");
-        assert_eq!(DynTool::description(&tool), "Review a draft passed in full.");
+        assert_eq!(tool.name(), "review");
+        assert_eq!(tool.description(), "Review a draft passed in full.");
     }
 
     #[test]
     fn task_schema_requires_prompt() {
         let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat));
-        let schema = DynTool::schema(&TaskTool::new("task", "Delegate a task.", agent));
+        let schema = TaskTool::new("task", "Delegate a task.", agent).schema();
         let required: Vec<&str> = schema["required"]
             .as_array()
             .expect("required array")
@@ -320,8 +320,7 @@ mod tests {
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let out =
-            DynTool::call(&tool, json!({ "prompt": "do the thing" }), cx).await.expect("task call");
+        let out = tool.invoke(json!({ "prompt": "do the thing" }), cx).await.expect("task call");
         assert_eq!(out.to_string(), "sub-agent reply");
         harness.shutdown().await;
     }
@@ -341,7 +340,8 @@ mod tests {
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let harness = Harness::builder().build();
-        let error = DynTool::call(&tool, json!({ "prompt": "x" }), Cx::for_test(&harness))
+        let error = tool
+            .invoke(json!({ "prompt": "x" }), Cx::for_test(&harness))
             .await
             .expect_err("provider error must surface");
         let value = failure(error);
@@ -356,7 +356,8 @@ mod tests {
         ]));
         let agent = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(harness_testing::EchoTool));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
-        let error = DynTool::call(&tool, json!({ "prompt": "x" }), Cx::for_test(&harness))
+        let error = tool
+            .invoke(json!({ "prompt": "x" }), Cx::for_test(&harness))
             .await
             .expect_err("provider error must surface");
         assert_eq!(failure(error)["last_reply"], "halfway there");
@@ -383,8 +384,7 @@ mod tests {
         let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Reports));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
         let harness = Harness::builder().build();
-        let out =
-            DynTool::call(&tool, json!({ "prompt": "x" }), Cx::for_test(&harness)).await.unwrap();
+        let out = tool.invoke(json!({ "prompt": "x" }), Cx::for_test(&harness)).await.unwrap();
         assert_eq!(out.to_string(), "done\n{\"passed\":3}");
         harness.shutdown().await;
     }
@@ -409,7 +409,7 @@ mod tests {
         let tool = TaskTool::new("task", "Delegate a task.", agent);
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let call = DynTool::call(&tool, json!({ "prompt": "x" }), cx.clone());
+        let call = tool.invoke(json!({ "prompt": "x" }), cx.clone());
         let (result, ()) = tokio::join!(call, async {
             started.notified().await;
             cx.cancel();
@@ -426,8 +426,7 @@ mod tests {
         let budget = Arc::new(harness_middleware::Budget::new().max_depth(0));
         let harness = Harness::builder().layer_spawn(budget).build();
         let cx = Cx::for_test(&harness);
-        let err =
-            DynTool::call(&tool, json!({ "prompt": "x" }), cx).await.expect_err("spawn must fail");
+        let err = tool.invoke(json!({ "prompt": "x" }), cx).await.expect_err("spawn must fail");
         let msg = err.to_string();
         assert!(msg.starts_with("execution failed: could not spawn the sub-agent:"), "{msg}");
         assert!(msg.contains("depth"), "the cause must be kept: {msg}");
@@ -442,8 +441,7 @@ mod tests {
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let err =
-            DynTool::call(&tool, json!({}), cx).await.expect_err("missing prompt must be rejected");
+        let err = tool.invoke(json!({}), cx).await.expect_err("missing prompt must be rejected");
         let msg = err.to_string();
         assert!(
             msg.contains("missing field") || msg.contains("prompt"),
@@ -460,7 +458,8 @@ mod tests {
 
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let err = DynTool::call(&tool, json!({ "prompt": "   " }), cx)
+        let err = tool
+            .invoke(json!({ "prompt": "   " }), cx)
             .await
             .expect_err("whitespace-only prompt must be rejected");
         assert!(err.to_string().contains("non-empty"));

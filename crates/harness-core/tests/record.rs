@@ -28,6 +28,7 @@ use harness_core::Record;
 use harness_core::Result;
 use harness_core::Session;
 use harness_core::ToolError;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -55,19 +56,17 @@ struct CheckpointTool;
 
 #[async_trait]
 impl DynTool for CheckpointTool {
-    fn name(&self) -> &str {
-        "checkpoint"
-    }
-    fn description(&self) -> &str {
-        "Record checkpoints."
-    }
-    fn schema(&self) -> Value {
-        json!({"type": "object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "checkpoint".into(),
+            description: "Record checkpoints.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let tag = input["tag"].as_str().unwrap_or_default().to_string();
         let count = input["count"].as_u64().unwrap_or(1);
         for i in 0..count {
@@ -276,19 +275,17 @@ struct ArmThenRecord(Arc<StoresThenStalls>);
 
 #[async_trait]
 impl DynTool for ArmThenRecord {
-    fn name(&self) -> &str {
-        "checkpoint"
-    }
-    fn description(&self) -> &str {
-        "Record a checkpoint."
-    }
-    fn schema(&self) -> Value {
-        json!({"type": "object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "checkpoint".into(),
+            description: "Record a checkpoint.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         self.0.armed.store(true, std::sync::atomic::Ordering::SeqCst);
         cx.record(&checkpoint("a")).await?;
         Ok(ToolValue::text("ok"))

@@ -94,7 +94,7 @@ impl CodeToolBuilder {
     /// a [`ToolSet`].
     pub fn build(self) -> Result<CodeTool, BuildError> {
         check_name(&self.name)?;
-        let names = self.tools.iter().map(|tool| tool.name().to_string()).collect::<Vec<_>>();
+        let names = self.tools.iter().map(|tool| tool.spec().name).collect::<Vec<_>>();
         for name in &names {
             check_name(name)?;
         }
