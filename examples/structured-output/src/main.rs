@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
     let city = std::env::args().nth(1).unwrap_or_else(|| "Lisbon".to_string());
 
     let policy =
-        StructuredOutput::<Itinerary>::new().check(|itinerary| match itinerary.days.len() {
+        StructuredOutput::<Itinerary>::new().check(|itinerary, _| match itinerary.days.len() {
             DAYS => Ok(()),
             n => Err(format!("the itinerary has {n} days; it must have exactly {DAYS}")),
         });

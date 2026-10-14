@@ -19,7 +19,7 @@ use crate::needs_prompt;
 use crate::run_until_end_turn;
 use crate::start;
 
-type Check<T> = dyn Fn(&T) -> std::result::Result<(), String> + Send + Sync;
+type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send + Sync;
 
 /// Runs like [`Chat`](crate::Chat), tools included, until the model ends its turn, then requires
 /// the reply's text to be a JSON value of type `T` that passes the optional
@@ -74,10 +74,12 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
         }
     }
 
-    /// Also require `check` to accept the parsed value. Its error is shown to the model.
+    /// Also require `check` to accept the parsed value. It is given the agent's session, for data
+    /// that differs between runs, such as the prompt in its history or the agent's
+    /// [`Cx`](harness_core::Cx). Its error is shown to the model.
     pub fn check(
         mut self,
-        check: impl Fn(&T) -> std::result::Result<(), String> + Send + Sync + 'static,
+        check: impl Fn(&T, &Session) -> std::result::Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         self.check = Some(Box::new(check));
         self
@@ -101,11 +103,11 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
         serde_json::from_str(unfenced(&message.text()))
     }
 
-    fn accept(&self, message: &Message) -> std::result::Result<(), String> {
+    fn accept(&self, message: &Message, session: &Session) -> std::result::Result<(), String> {
         let value = Self::parse(message)
             .map_err(|e| format!("it is not valid JSON of the required shape ({e})"))?;
         match &self.check {
-            Some(check) => check(&value),
+            Some(check) => check(&value, session),
             None => Ok(()),
         }
     }
@@ -138,7 +140,7 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
                 }
             };
             attempts += 1;
-            let problem = match self.accept(&reply) {
+            let problem = match self.accept(&reply, session) {
                 Ok(()) => return Ok(reply),
                 Err(problem) => problem,
             };

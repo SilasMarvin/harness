@@ -19,7 +19,7 @@ struct Count {
 
 fn positive() -> StructuredOutput<Count> {
     StructuredOutput::<Count>::new()
-        .check(|c| if c.n > 0 { Ok(()) } else { Err("n must be positive".into()) })
+        .check(|c, _| if c.n > 0 { Ok(()) } else { Err("n must be positive".into()) })
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -186,4 +186,24 @@ async fn a_cut_off_reply_is_continued_up_to_the_bound() {
         }
         harness.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_check_reads_each_run_from_its_session() {
+    let policy = Arc::new(StructuredOutput::<Count>::new().check(|c, session| {
+        let wanted: u32 = session.history()[0].text().parse().unwrap();
+        if c.n == wanted { Ok(()) } else { Err(format!("n must be {wanted}")) }
+    }));
+    let harness = Harness::builder().build();
+    for (prompt, accepted) in [("2", 2), ("3", 3)] {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Step::text("{\"n\": 2}"),
+            Step::text("{\"n\": 3}"),
+        ]));
+        let agent = Agent::new(provider.clone(), policy.clone());
+        let mut handle = harness.spawn(agent).prompt(prompt).execute().await.unwrap();
+        let reply = handle.join().await.unwrap();
+        assert_eq!(StructuredOutput::<Count>::parse(&reply).unwrap().n, accepted);
+    }
+    harness.shutdown().await;
 }
