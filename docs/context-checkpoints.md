@@ -64,7 +64,7 @@ let agent = agent.layer_context(Arc::new(Summarize::new(summary_provider, 100_00
 
 The summary is written by a short-lived child agent that samples once, with no tools and a request it builds itself, so context middleware never runs for it and it never recurses. Runtime model middleware applies to it; the parent agent's own model layers do not, so use `Summarize::layer_model` to add any. Native images in the source become text placeholders, since the summarizer reads the source as text. Any failure, including a timeout or an oversized source or summary, fails the request and leaves the history unchanged.
 
-The summarizer's output budget defaults to 2,048 tokens; an explicit `ModelParams::max_tokens` is used as given, and zero is an error. Its reply may include reasoning blocks, which are left out of the summary; any other non-text block, an empty or oversized summary, or an incomplete stop is an error.
+The summarizer's provider sets its model and output token limit. Its reply may include reasoning blocks, which are left out of the summary; any other non-text block, an empty or oversized summary, or an incomplete stop is an error.
 
 Because the summarizer is an agent, its spawn and finish records appear in the journal under its own id. A consumer that projects one agent's conversation should filter by agent id. If the process stops while it summarizes, only its spawn is journaled: the summarizer stays open in the journal until `Harness::abandon` closes it out, nothing resumes it, and the parent, whose history is unchanged, summarizes again after its own resume.
 

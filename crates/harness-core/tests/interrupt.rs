@@ -106,8 +106,8 @@ impl Hanging {
 }
 
 impl Provider for Hanging {
-    fn default_model(&self) -> &str {
-        self.then.default_model()
+    fn model(&self) -> &str {
+        self.then.model()
     }
 
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {

@@ -177,10 +177,10 @@ impl Operation for ModelCall {
     type Error = Error;
 }
 
-/// A model call. The terminal streams `request` through `provider`; middleware may replace
-/// either. A middleware that replaces `provider` also decides what to do with
-/// [`ModelParams::extra`](crate::ModelParams::extra), which was written for the agent's own
-/// provider.
+/// A model call. The terminal streams `request` through `provider`, to the provider's
+/// [`model`](Provider::model); middleware may replace either. A middleware that replaces
+/// `provider` also decides what to do with [`ModelParams::extra`](crate::ModelParams::extra),
+/// which was written for the agent's own provider.
 ///
 /// Which of the reply's tool uses run is bound by the request the policy made, not by this one:
 /// a middleware that removes a tool from `request.tools` only stops offering it, and a model

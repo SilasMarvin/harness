@@ -259,8 +259,7 @@ pub struct ModelAttemptStarted {
     pub call: u64,
     /// 1 for the first attempt of the call, counting up with each retry.
     pub attempt: u32,
-    /// The model requested: the request's [`ModelParams::model`](crate::ModelParams::model), or
-    /// the provider's [`default_model`](crate::Provider::default_model) when that is unset.
+    /// The model requested: the provider's [`model`](crate::Provider::model).
     pub model: String,
 }
 

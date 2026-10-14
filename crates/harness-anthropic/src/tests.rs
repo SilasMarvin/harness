@@ -36,17 +36,23 @@ use crate::wire::StreamEvent;
 use crate::wire::{self};
 
 fn provider() -> Anthropic {
-    Anthropic::builder().api_key("test").default_model("claude-test").build().unwrap()
+    Anthropic::builder().api_key("test").model("claude-test").max_tokens(4096).build().unwrap()
 }
 
 fn provider_at(url: &str) -> Anthropic {
-    Anthropic::builder().api_key("test").default_model("claude-test").base_url(url).build().unwrap()
+    Anthropic::builder()
+        .api_key("test")
+        .model("claude-test")
+        .max_tokens(4096)
+        .base_url(url)
+        .build()
+        .unwrap()
 }
 
 #[test]
-fn default_model_is_the_builders() {
+fn model_is_the_builders() {
     use harness_core::Provider;
-    assert_eq!(provider().default_model(), "claude-test");
+    assert_eq!(provider().model(), "claude-test");
 }
 
 fn request(messages: Vec<Arc<Message>>) -> Request {
@@ -247,13 +253,12 @@ fn stream_event_round_trip_content_delta() {
 // -----------------------------------------------------------------------------
 
 #[test]
-fn max_tokens_is_sent_as_given_or_defaulted() {
-    let mut req = request(vec![Arc::new(Message::user("hi"))]);
-    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["max_tokens"], 4096);
-    req.params.max_tokens = Some(u64::from(u32::MAX) + 1);
-    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["max_tokens"], u64::from(u32::MAX) + 1);
+fn max_tokens_is_the_builders() {
+    let req = request(vec![Arc::new(Message::user("hi"))]);
+    let max = u64::from(u32::MAX) + 1;
+    let p = Anthropic::builder().api_key("test").model("claude-test").max_tokens(max).build();
+    let v = serde_json::to_value(p.unwrap().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["max_tokens"], max);
 }
 
 #[test]
@@ -1017,7 +1022,8 @@ async fn auth_token_requests_send_anthropic_version() {
     let (url, server) = harness_testing::serve_once("400 Bad Request", "{}").await;
     let p = Anthropic::builder()
         .auth_token("tok")
-        .default_model("claude-test")
+        .model("claude-test")
+        .max_tokens(4096)
         .base_url(&url)
         .build()
         .unwrap();
@@ -1172,18 +1178,20 @@ fn fields_lists_every_serialized_field() {
 }
 
 #[test]
-fn build_requires_a_credential_and_a_model() {
+fn build_requires_a_credential_a_model_and_an_output_limit() {
     use crate::BuildError;
-    let err = Anthropic::builder().default_model("m").build().unwrap_err();
+    let err = Anthropic::builder().model("m").max_tokens(1).build().unwrap_err();
     assert!(matches!(err, BuildError::MissingCredential), "{err}");
-    let err = Anthropic::builder().api_key("k").build().unwrap_err();
+    let err = Anthropic::builder().api_key("k").max_tokens(1).build().unwrap_err();
     assert!(matches!(err, BuildError::MissingModel), "{err}");
-    assert!(Anthropic::builder().auth_token("t").default_model("m").build().is_ok());
+    let err = Anthropic::builder().api_key("k").model("m").build().unwrap_err();
+    assert!(matches!(err, BuildError::MissingMaxTokens), "{err}");
+    assert!(Anthropic::builder().auth_token("t").model("m").max_tokens(1).build().is_ok());
 }
 
 #[test]
 fn debug_output_redacts_the_credential() {
-    let p = Anthropic::builder().api_key("sk-secret").default_model("m").build().unwrap();
+    let p = Anthropic::builder().api_key("sk-secret").model("m").max_tokens(1).build().unwrap();
     assert!(!format!("{p:?}").contains("sk-secret"));
 }
 
@@ -1197,7 +1205,8 @@ fn from_vars(vars: &[(&str, &str)]) -> Result<crate::AnthropicBuilder, crate::Bu
 fn from_env_reads_the_conventional_variables() {
     let p = from_vars(&[("ANTHROPIC_API_KEY", "k"), ("ANTHROPIC_BASE_URL", "http://x")])
         .unwrap()
-        .default_model("m")
+        .model("m")
+        .max_tokens(1)
         .build()
         .unwrap();
     assert!(matches!(&p.credential, crate::Credential::ApiKey(k) if k == "k"));
@@ -1205,7 +1214,8 @@ fn from_env_reads_the_conventional_variables() {
 
     let p = from_vars(&[("ANTHROPIC_AUTH_TOKEN", "t"), ("ANTHROPIC_API_KEY", "")])
         .unwrap()
-        .default_model("m")
+        .model("m")
+        .max_tokens(1)
         .build()
         .unwrap();
     assert!(matches!(&p.credential, crate::Credential::AuthToken(t) if t == "t"));
@@ -1217,6 +1227,6 @@ fn from_env_rejects_two_credentials_and_leaves_missing_ones_to_build() {
     let conflict = from_vars(&[("ANTHROPIC_API_KEY", "k"), ("ANTHROPIC_AUTH_TOKEN", "t")]);
     let Err(err) = conflict else { panic!("two credentials must be rejected") };
     assert!(matches!(err, crate::BuildError::ConflictingCredentials), "{err}");
-    let err = from_vars(&[]).unwrap().default_model("m").build().unwrap_err();
+    let err = from_vars(&[]).unwrap().model("m").max_tokens(1).build().unwrap_err();
     assert!(matches!(err, crate::BuildError::MissingCredential), "{err}");
 }

@@ -44,7 +44,7 @@ impl Tool for Adder {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let model = std::env::var("HARNESS_MODEL")?;
-    let provider = AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(16_000);
+    let provider = AnthropicBuilder::from_env()?.model(model).max_tokens(16_000);
     let agent =
         Agent::new(Arc::new(provider.build()?), Arc::new(Chat::new())).tool(Arc::new(Adder));
 

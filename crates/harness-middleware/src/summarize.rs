@@ -80,15 +80,15 @@ pub struct Summarize {
 }
 
 impl Summarize {
-    /// Summarize once the history reaches `trigger_tokens`. Defaults: keep about 20,000 tokens of
-    /// recent messages, no bound on the source, an 8 KiB summary bound, at most 2,048 output
-    /// tokens, and a 30-second timeout.
+    /// Summarize once the history reaches `trigger_tokens`, with `provider`, whose model and
+    /// output token limit write the summary. Defaults: keep about 20,000 tokens of recent
+    /// messages, no bound on the source, an 8 KiB summary bound, and a 30-second timeout.
     pub fn new(provider: Arc<dyn Provider>, trigger_tokens: u64) -> Self {
         Self {
             provider,
             trigger_tokens,
             keep_recent_tokens: 20_000,
-            params: ModelParams { max_tokens: Some(2048), ..Default::default() },
+            params: ModelParams::default(),
             max_input_bytes: usize::MAX,
             max_summary_bytes: 8 * 1024,
             timeout: Duration::from_secs(30),
@@ -103,8 +103,7 @@ impl Summarize {
         self
     }
 
-    /// Summarizer model settings. Tools are disabled. An unset output budget defaults to 2,048
-    /// tokens, and a zero budget is rejected before sampling.
+    /// Summarizer model settings. Tools are disabled.
     pub fn params(mut self, params: ModelParams) -> Self {
         self.params = params;
         self
@@ -236,11 +235,6 @@ impl Middleware<ModelCall> for BoundedSample {
             return Err(Error::Policy("summary request must be tool-free".into()));
         }
         input.request.params.tool_choice = ToolChoice::None;
-        let max_tokens = input.request.params.max_tokens.unwrap_or(2048);
-        if max_tokens == 0 {
-            return Err(Error::Policy("summary max_tokens must be positive".into()));
-        }
-        input.request.params.max_tokens = Some(max_tokens);
         input_size(&input.request.messages, self.0)?;
         next.run(input).await
     }

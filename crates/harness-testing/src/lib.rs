@@ -242,7 +242,7 @@ pub struct ScriptedProvider {
 type KeyFn = Box<dyn Fn(&Request) -> String + Send + Sync>;
 
 impl ScriptedProvider {
-    /// The provider's [`default_model`](Provider::default_model).
+    /// The provider's [`model`](Provider::model).
     pub const MODEL: &str = "scripted";
 
     pub fn new(steps: impl IntoIterator<Item = Step>) -> Self {
@@ -314,7 +314,7 @@ impl ScriptedProvider {
 }
 
 impl Provider for ScriptedProvider {
-    fn default_model(&self) -> &str {
+    fn model(&self) -> &str {
         Self::MODEL
     }
 

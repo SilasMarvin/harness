@@ -34,9 +34,8 @@ async fn main() -> Result<()> {
     let prompt = std::env::args().nth(1).context("usage: collaborative-review <prompt>")?;
 
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
-    let provider: Arc<dyn Provider> = Arc::new(
-        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(16_000).build()?,
-    );
+    let provider: Arc<dyn Provider> =
+        Arc::new(AnthropicBuilder::from_env()?.model(model).max_tokens(16_000).build()?);
 
     let review = Arc::new(ReviewTool::new(provider.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
     let agent = Agent::new(provider, Arc::new(Chat::new())).name("main").tool(review);

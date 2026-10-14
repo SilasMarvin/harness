@@ -102,9 +102,7 @@ async fn cache_misses_when_anything_in_the_request_differs() {
             req.messages = vec![Arc::new(Message::assistant("go"))];
             req
         },
-        with_params(|p| p.model = Some("m".into())),
         with_params(|p| p.temperature = Some(0.5)),
-        with_params(|p| p.max_tokens = Some(10)),
         with_params(|p| p.stop = vec!["x".into()]),
         with_params(|p| p.tool_choice = ToolChoice::Named("t".into())),
         with_params(|p| p.tool_choice = ToolChoice::Required),

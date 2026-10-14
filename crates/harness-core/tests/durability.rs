@@ -100,7 +100,7 @@ impl Policy for WaitForever {
 struct Hang;
 
 impl Provider for Hang {
-    fn default_model(&self) -> &str {
+    fn model(&self) -> &str {
         "hang"
     }
 

@@ -882,43 +882,6 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
     }
 }
 
-#[tokio::test]
-async fn summary_preserves_explicit_output_budgets_and_rejects_zero_before_sampling() {
-    for requested in [None, Some(8192), Some(32_768), Some(65_536), Some(0)] {
-        let provider = Arc::new(ScriptedProvider::new([Step::text("old request pending")]));
-        let h = Harness::builder().build();
-        let mut handle = h
-            .spawn(
-                Agent::new(
-                    Arc::new(ScriptedProvider::new([])),
-                    Arc::new(TriggerCheck { changed: true }),
-                )
-                .layer_context(Arc::new(
-                    Summarize::new(provider.clone(), 0)
-                        .keep_recent_tokens(0)
-                        .params(ModelParams { max_tokens: requested, ..Default::default() }),
-                )),
-            )
-            .seed(history())
-            .execute()
-            .await
-            .unwrap();
-        let result = handle.join().await;
-        if requested == Some(0) {
-            assert!(matches!(result, Err(Error::Policy(_))));
-            assert_eq!(provider.calls(), 0);
-        } else {
-            result.unwrap();
-            let requests = provider.requests();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].params.max_tokens, Some(requested.unwrap_or(2048)));
-            assert!(requests[0].tools.is_empty());
-            assert!(matches!(requests[0].params.tool_choice, ToolChoice::None));
-        }
-        h.shutdown().await;
-    }
-}
-
 #[test]
 fn a_json_block_counts_as_its_json_text() {
     let value = serde_json::json!({"key": "value", "n": [1, 2, 3]});

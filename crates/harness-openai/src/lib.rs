@@ -10,7 +10,7 @@
 //! use harness_openai::OpenAIBuilder;
 //!
 //! // Reads OPENAI_API_KEY and OPENAI_BASE_URL.
-//! let provider = Arc::new(OpenAIBuilder::from_env()?.default_model("your-model-id").build()?);
+//! let provider = Arc::new(OpenAIBuilder::from_env()?.model("your-model-id").build()?);
 //! # Ok(())
 //! # }
 //! ```
@@ -67,17 +67,17 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// [`Thinking`] block and is sent back the same way; signed or redacted thinking is unsupported.
 /// For a server that rejects `reasoning_content` in its input, drop `Thinking` blocks from
 /// requests with `harness_middleware::LowerBlocks`.
-/// Every [`ModelParams`] field is sent (`max_tokens` as
-/// `max_completion_tokens`, `disable_thinking` as `"reasoning_effort": "none"`), each `extra` entry
-/// as a top-level request field. An `extra` key naming a field the provider already sets fails the
-/// call as unsupported.
+/// Every [`ModelParams`] field is sent (`disable_thinking` as `"reasoning_effort": "none"`, each
+/// `extra` entry as a top-level request field), and the builder's
+/// [`max_tokens`](OpenAIBuilder::max_tokens) as `max_completion_tokens`. An `extra` key naming a
+/// field the provider already sets fails the call as unsupported.
 #[derive(Clone)]
 pub struct OpenAI {
     client: Client,
     base_url: String,
     api_key: String,
-    default_model: String,
-    default_max_tokens: Option<u64>,
+    model: String,
+    max_tokens: Option<u64>,
     include_usage: bool,
 }
 
@@ -85,8 +85,8 @@ impl std::fmt::Debug for OpenAI {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenAI")
             .field("base_url", &self.base_url)
-            .field("default_model", &self.default_model)
-            .field("default_max_tokens", &self.default_max_tokens)
+            .field("model", &self.model)
+            .field("max_tokens", &self.max_tokens)
             .field("include_usage", &self.include_usage)
             .finish_non_exhaustive()
     }
@@ -115,16 +115,15 @@ impl OpenAI {
                 },
             })
             .collect();
-        let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
         let tool_choice = wire_tool_choice(&req.params.tool_choice);
         Ok(wire::Request {
-            model,
+            model: self.model.clone(),
             messages,
             tools,
             stream: true,
             stream_options: self.include_usage.then_some(StreamOptions { include_usage: true }),
             temperature: req.params.temperature,
-            max_completion_tokens: req.params.max_tokens.or(self.default_max_tokens),
+            max_completion_tokens: self.max_tokens,
             tool_choice,
             stop: req.params.stop.clone(),
             extra: extra_fields(&req.params)?,
@@ -154,8 +153,8 @@ pub enum BuildError {
     /// No API key was set.
     #[error("no API key: call `api_key` or set OPENAI_API_KEY")]
     MissingCredential,
-    /// No default model was set.
-    #[error("no model: call `default_model`")]
+    /// No model was set.
+    #[error("no model: call `model`")]
     MissingModel,
     /// An environment variable read by `from_env` is not valid unicode.
     #[error("environment variable {0} is not valid unicode")]
@@ -165,13 +164,13 @@ pub enum BuildError {
     HttpClient(#[source] reqwest::Error),
 }
 
-/// Configures an [`OpenAI`] provider. An API key and a default model are required.
+/// Configures an [`OpenAI`] provider. An API key and a model are required.
 #[derive(Default)]
 pub struct OpenAIBuilder {
     api_key: Option<String>,
     base_url: Option<String>,
-    default_model: Option<String>,
-    default_max_tokens: Option<u64>,
+    model: Option<String>,
+    max_tokens: Option<u64>,
     include_usage: Option<bool>,
     http_client: Option<Client>,
 }
@@ -180,7 +179,7 @@ impl OpenAIBuilder {
     /// A builder configured from the environment: `OPENAI_API_KEY` for the API key and
     /// `OPENAI_BASE_URL` to replace the default `https://api.openai.com/v1`. Unset or empty
     /// variables are left unconfigured. The model is never read from the environment; set it with
-    /// [`default_model`](Self::default_model).
+    /// [`model`](Self::model).
     pub fn from_env() -> Result<Self, BuildError> {
         Self::from_vars(|name| match std::env::var(name) {
             Ok(v) => Ok(Some(v)),
@@ -212,16 +211,16 @@ impl OpenAIBuilder {
         self
     }
 
-    /// The model for requests whose `ModelParams::model` is unset. Required.
-    pub fn default_model(mut self, model: impl Into<String>) -> Self {
-        self.default_model = Some(model.into());
+    /// The model every request is sent to. Required.
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
         self
     }
 
-    /// `max_completion_tokens` for requests whose `ModelParams::max_tokens` is unset. Without it,
-    /// such requests send none and the server's limit applies.
-    pub fn default_max_tokens(mut self, max_tokens: u64) -> Self {
-        self.default_max_tokens = Some(max_tokens);
+    /// The `max_completion_tokens` every request sends: the most tokens a reply may hold. Without
+    /// it, requests send none and the server's limit applies.
+    pub fn max_tokens(mut self, max_tokens: u64) -> Self {
+        self.max_tokens = Some(max_tokens);
         self
     }
 
@@ -239,11 +238,11 @@ impl OpenAIBuilder {
         self
     }
 
-    /// The configured provider. Fails without an API key or a default model, or if the default
+    /// The configured provider. Fails without an API key or a model, or if the default
     /// HTTP client cannot be built.
     pub fn build(self) -> Result<OpenAI, BuildError> {
         let api_key = self.api_key.ok_or(BuildError::MissingCredential)?;
-        let default_model = self.default_model.ok_or(BuildError::MissingModel)?;
+        let model = self.model.ok_or(BuildError::MissingModel)?;
         let client = match self.http_client {
             Some(client) => client,
             None => Client::builder().build().map_err(BuildError::HttpClient)?,
@@ -252,8 +251,8 @@ impl OpenAIBuilder {
             client,
             base_url: self.base_url.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key,
-            default_model,
-            default_max_tokens: self.default_max_tokens,
+            model,
+            max_tokens: self.max_tokens,
             include_usage: self.include_usage.unwrap_or(true),
         })
     }
@@ -394,8 +393,8 @@ fn wire_tool_choice(c: &ToolChoice) -> Option<WireToolChoice> {
 }
 
 impl Provider for OpenAI {
-    fn default_model(&self) -> &str {
-        &self.default_model
+    fn model(&self) -> &str {
+        &self.model
     }
 
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {

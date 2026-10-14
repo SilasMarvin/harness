@@ -10,7 +10,8 @@
 //! use harness_anthropic::AnthropicBuilder;
 //!
 //! // Reads ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, and ANTHROPIC_BASE_URL.
-//! let provider = Arc::new(AnthropicBuilder::from_env()?.default_model("your-model-id").build()?);
+//! let provider =
+//!     Arc::new(AnthropicBuilder::from_env()?.model("your-model-id").max_tokens(4096).build()?);
 //! # Ok(())
 //! # }
 //! ```
@@ -52,7 +53,6 @@ use crate::wire::ImageSource;
 use crate::wire::ToolChoice as WireToolChoice;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const DEFAULT_MAX_TOKENS: u64 = 4096;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// A [`Provider`] for the Anthropic Messages API. Build one with [`Anthropic::builder`] or
@@ -74,8 +74,8 @@ pub struct Anthropic {
     client: Client,
     base_url: String,
     credential: Credential,
-    default_model: String,
-    default_max_tokens: u64,
+    model: String,
+    max_tokens: u64,
 }
 
 #[derive(Clone)]
@@ -112,13 +112,11 @@ impl Anthropic {
                 input_schema: t.schema.clone(),
             })
             .collect();
-        let model = req.params.model.clone().unwrap_or_else(|| self.default_model.clone());
-        let max_tokens = req.params.max_tokens.unwrap_or(self.default_max_tokens);
         let tool_choice = wire_tool_choice(&req.params.tool_choice);
 
         Ok(wire::Request {
-            model,
-            max_tokens,
+            model: self.model.clone(),
+            max_tokens: self.max_tokens,
             system,
             messages,
             tools,
@@ -161,9 +159,12 @@ pub enum BuildError {
     /// `from_env` found both credential variables set.
     #[error("both ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN are set; set only one")]
     ConflictingCredentials,
-    /// No default model was set.
-    #[error("no model: call `default_model`")]
+    /// No model was set.
+    #[error("no model: call `model`")]
     MissingModel,
+    /// No output token limit was set.
+    #[error("no output token limit: call `max_tokens`")]
+    MissingMaxTokens,
     /// An environment variable read by `from_env` is not valid unicode.
     #[error("environment variable {0} is not valid unicode")]
     InvalidEnv(&'static str),
@@ -172,13 +173,14 @@ pub enum BuildError {
     HttpClient(#[source] reqwest::Error),
 }
 
-/// Configures an [`Anthropic`] provider. A credential and a default model are required.
+/// Configures an [`Anthropic`] provider. A credential, a model, and an output token limit are
+/// required.
 #[derive(Default)]
 pub struct AnthropicBuilder {
     credential: Option<Credential>,
     base_url: Option<String>,
-    default_model: Option<String>,
-    default_max_tokens: Option<u64>,
+    model: Option<String>,
+    max_tokens: Option<u64>,
     http_client: Option<Client>,
 }
 
@@ -191,7 +193,7 @@ impl AnthropicBuilder {
     /// - `ANTHROPIC_BASE_URL`: replaces the default `https://api.anthropic.com`.
     ///
     /// Unset or empty variables are left unconfigured. The model is never read from the
-    /// environment; set it with [`default_model`](Self::default_model).
+    /// environment; set it with [`model`](Self::model).
     pub fn from_env() -> Result<Self, BuildError> {
         Self::from_vars(|name| match std::env::var(name) {
             Ok(v) => Ok(Some(v)),
@@ -232,15 +234,15 @@ impl AnthropicBuilder {
         self
     }
 
-    /// The model for requests whose `ModelParams::model` is unset. Required.
-    pub fn default_model(mut self, model: impl Into<String>) -> Self {
-        self.default_model = Some(model.into());
+    /// The model every request is sent to. Required.
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
         self
     }
 
-    /// `max_tokens` for requests whose `ModelParams::max_tokens` is unset. Defaults to 4096.
-    pub fn default_max_tokens(mut self, max_tokens: u64) -> Self {
-        self.default_max_tokens = Some(max_tokens);
+    /// The `max_tokens` every request sends: the most tokens a reply may hold. Required.
+    pub fn max_tokens(mut self, max_tokens: u64) -> Self {
+        self.max_tokens = Some(max_tokens);
         self
     }
 
@@ -250,11 +252,12 @@ impl AnthropicBuilder {
         self
     }
 
-    /// The configured provider. Fails without a credential or a default model, or if the default
-    /// HTTP client cannot be built.
+    /// The configured provider. Fails without a credential, a model, or an output token limit, or
+    /// if the default HTTP client cannot be built.
     pub fn build(self) -> Result<Anthropic, BuildError> {
         let credential = self.credential.ok_or(BuildError::MissingCredential)?;
-        let default_model = self.default_model.ok_or(BuildError::MissingModel)?;
+        let model = self.model.ok_or(BuildError::MissingModel)?;
+        let max_tokens = self.max_tokens.ok_or(BuildError::MissingMaxTokens)?;
         let client = match self.http_client {
             Some(client) => client,
             None => Client::builder().build().map_err(BuildError::HttpClient)?,
@@ -263,8 +266,8 @@ impl AnthropicBuilder {
             client,
             base_url: self.base_url.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             credential,
-            default_model,
-            default_max_tokens: self.default_max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            model,
+            max_tokens,
         })
     }
 }
@@ -381,8 +384,8 @@ fn wire_tool_choice(c: &ToolChoice) -> Option<WireToolChoice> {
 }
 
 impl Provider for Anthropic {
-    fn default_model(&self) -> &str {
-        &self.default_model
+    fn model(&self) -> &str {
+        &self.model
     }
 
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {

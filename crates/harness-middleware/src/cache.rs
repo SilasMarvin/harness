@@ -24,8 +24,8 @@ use serde_json::json;
 /// Two requests are identical when their canonical JSON is: every message serialized through
 /// serde, every tool's name, description, and schema, and every [`ModelParams`] field, with object
 /// keys sorted. The JSON string itself is the key, so distinct requests never share an entry. The
-/// provider is not part of the key; share one `Cache` only among agents whose providers answer
-/// the same request the same way. Entries are never evicted.
+/// provider, and so its model, is not part of the key; share one `Cache` only among agents whose
+/// providers answer the same request the same way. Entries are never evicted.
 ///
 /// The key is the request as it reaches the cache, so the cache must sit inside every layer that
 /// rewrites the request, such as [`Rag`](crate::Rag), [`LowerBlocks`](crate::LowerBlocks),
@@ -73,9 +73,7 @@ fn params(p: &ModelParams) -> Value {
         ToolChoice::Named(name) => json!({"named": name}),
     };
     json!({
-        "model": p.model,
         "temperature": p.temperature,
-        "max_tokens": p.max_tokens,
         "stop": p.stop,
         "tool_choice": tool_choice,
         "extra": p.extra,
