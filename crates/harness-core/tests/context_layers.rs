@@ -36,7 +36,7 @@ impl Middleware<ContextUpdate> for Layer {
 struct Prepare(Arc<MemoryJournal>);
 #[async_trait]
 impl Policy for Prepare {
-    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+    async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = s.cx().turn();
         let req = s.build_request().await?;
         assert_eq!(req.messages[1].text(), "summary");
@@ -102,7 +102,7 @@ async fn runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write(
 struct Boundaries(Arc<Mutex<Vec<String>>>);
 #[async_trait]
 impl Policy for Boundaries {
-    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+    async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
         assert_eq!(self.0.lock().unwrap().len(), 2);
         let out = s.sample(request).await?;
@@ -159,7 +159,7 @@ impl Middleware<ContextUpdate> for Invalid {
 struct Recover;
 #[async_trait]
 impl Policy for Recover {
-    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+    async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(s.history()).unwrap();
         assert!(s.build_request().await.is_err());
         assert!(s.build_request().await.is_err());
@@ -204,7 +204,7 @@ impl Middleware<ContextUpdate> for Rewrite {
 struct AcceptRewrite(usize);
 #[async_trait]
 impl Policy for AcceptRewrite {
-    async fn run(&self, mut s: Session) -> Result<Arc<Message>> {
+    async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
         let expected = if self.0 == 0 { "forged" } else { "rewritten latest" };
         assert_eq!(request.messages[self.0].text(), expected);

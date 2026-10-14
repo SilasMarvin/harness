@@ -383,7 +383,7 @@ struct Answer;
 impl harness_core::Policy for Answer {
     async fn run(
         &self,
-        mut session: harness_core::Session,
+        session: &mut harness_core::Session,
     ) -> Result<Arc<harness_core::Message>, Error> {
         let answered = session.history().last().filter(|m| m.role == harness_core::Role::Assistant);
         if let Some(answer) = answered {
@@ -477,7 +477,7 @@ struct CheckpointContext;
 impl harness_core::Policy for CheckpointContext {
     async fn run(
         &self,
-        mut session: harness_core::Session,
+        session: &mut harness_core::Session,
     ) -> Result<Arc<harness_core::Message>, Error> {
         use harness_core::Message;
         assert_eq!(session.cx().turn(), 2);
@@ -594,7 +594,7 @@ struct WaitForClose;
 impl harness_core::Policy for WaitForClose {
     async fn run(
         &self,
-        mut session: harness_core::Session,
+        session: &mut harness_core::Session,
     ) -> Result<Arc<harness_core::Message>, Error> {
         match session.recv().await {
             Ok(_) | Err(Error::Closed) => {}

@@ -105,7 +105,7 @@ struct ImmediatelyDone;
 
 #[async_trait]
 impl Policy for ImmediatelyDone {
-    async fn run(&self, _session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
         Ok(Arc::new(Message::assistant("done")))
     }
 }
@@ -152,7 +152,7 @@ struct FinishWhenReleased(Arc<Notify>);
 
 #[async_trait]
 impl Policy for FinishWhenReleased {
-    async fn run(&self, _session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
         self.0.notified().await;
         Ok(Arc::new(Message::assistant("done")))
     }
@@ -200,7 +200,7 @@ struct PushUntilCancel(Arc<GatedJournal>);
 
 #[async_trait]
 impl Policy for PushUntilCancel {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         self.0.armed.store(true, Ordering::SeqCst);
         let cancel = session.cx().cancel_token();
         tokio::select! {
@@ -269,7 +269,7 @@ struct DropRecord {
 
 #[async_trait]
 impl Policy for DropRecord {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         self.journal.armed.store(true, Ordering::SeqCst);
         let mut record = Box::pin(session.cx().record(&Marker));
         tokio::select! {

@@ -700,7 +700,7 @@ struct Redispatch;
 
 #[async_trait]
 impl harness_core::Policy for Redispatch {
-    async fn run(&self, mut session: harness_core::Session) -> Result<Arc<harness_core::Message>> {
+    async fn run(&self, session: &mut harness_core::Session) -> Result<Arc<harness_core::Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
         let first = tokio::time::timeout(Duration::from_millis(50), session.dispatch()).await;

@@ -89,7 +89,7 @@ flowchart LR
 
 ## Inside one agent
 
-A running agent is a task that runs its policy. The policy owns a `Session` and drives it: `call` goes to the model, `dispatch` runs the tools the model asked for, `push` appends a message, and `recv` reads the inbox. Tools and policies reach the rest of the system through `Cx`.
+A running agent is a task that runs its policy. The runtime owns the agent's `Session`, and the policy drives it: `call` goes to the model, `dispatch` runs the tools the model asked for, `push` appends a message, and `recv` reads the inbox. Tools and policies reach the rest of the system through `Cx`.
 
 ```mermaid
 flowchart LR

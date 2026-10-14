@@ -43,7 +43,7 @@ struct Nest {
 
 #[async_trait]
 impl Policy for Nest {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx();
         self.seen.lock().unwrap().push((cx.agent_id(), cx.lineage().clone(), cx.lineage().depth()));
         if self.levels > 1 {
@@ -66,7 +66,7 @@ struct AwaitCancel {
 
 #[async_trait]
 impl Policy for AwaitCancel {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         let child = match self.child {
             true => {
@@ -266,7 +266,7 @@ struct SwallowCancel;
 
 #[async_trait]
 impl Policy for SwallowCancel {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         Ok(Arc::new(Message::assistant("")))
     }

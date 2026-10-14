@@ -318,7 +318,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         history.extend(appended);
         let _ = snap_tx.send(HistorySnapshot { messages: history.clone(), turn });
 
-        let session = Session {
+        let mut session = Session {
             cx: child_cx,
             provider,
             params,
@@ -342,12 +342,13 @@ impl Terminal<Spawn> for SpawnTerminal {
         let join = shared.tasks.spawn({
             let shared = shared.clone();
             async move {
-                let result = AssertUnwindSafe(policy.run(session))
+                let result = AssertUnwindSafe(policy.run(&mut session))
                     .catch_unwind()
                     .await
                     .unwrap_or_else(|panic| {
                         Err(Error::Join(format!("policy panicked: {}", panic_message(&panic))))
                     });
+                drop(session);
                 running.inbox.close();
                 // Reported now so the events precede the agent's `AgentFinished`.
                 for dropped in running.inbox.discard_queued(child_id) {

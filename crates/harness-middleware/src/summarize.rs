@@ -256,7 +256,7 @@ struct SummaryPolicy {
 }
 #[async_trait]
 impl Policy for SummaryPolicy {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = Request {
             messages: vec![Arc::new(Message::system(INSTRUCTIONS)), self.source.clone()],
             tools: Vec::new(),

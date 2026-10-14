@@ -35,7 +35,7 @@ struct StepOnce;
 
 #[async_trait]
 impl Policy for StepOnce {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         Ok(session.step(request).await?.message)
     }
@@ -97,7 +97,7 @@ struct ShapedStep(fn(&mut harness_core::Request));
 
 #[async_trait]
 impl Policy for ShapedStep {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut request = session.build_request().await?;
         (self.0)(&mut request);
         session.step(request).await?;
@@ -110,7 +110,7 @@ struct CommitEdited;
 
 #[async_trait]
 impl Policy for CommitEdited {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut request = session.build_request().await?;
         request.tools.retain(|t| t.name == "noop");
         let mut edited = session.sample(request).await?;
@@ -127,7 +127,7 @@ struct PushAfterNarrowed;
 
 #[async_trait]
 impl Policy for PushAfterNarrowed {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut request = session.build_request().await?;
         request.tools.retain(|t| t.name == "noop");
         session.step(request).await?;
@@ -142,7 +142,7 @@ struct CommitBuilt;
 
 #[async_trait]
 impl Policy for CommitBuilt {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let usage = harness_core::Usage::default();
         session.commit(&Outcome::new(Arc::new(echo_use("c1")), StopReason::ToolUse, usage)).await?;
         session.dispatch().await?;
@@ -253,7 +253,7 @@ async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
     struct CallTwice;
     #[async_trait]
     impl Policy for CallTwice {
-        async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             let request = session.build_request().await?;
             session.call(request).await?;
             let pushed = session.push(Message::user("more")).await;
@@ -306,7 +306,7 @@ struct CallUntilOk;
 
 #[async_trait]
 impl Policy for CallUntilOk {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut turns = Vec::new();
         loop {
             let request = session.build_request().await?;
@@ -390,7 +390,7 @@ struct SampleTwice;
 
 #[async_trait]
 impl Policy for SampleTwice {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let first = session.sample(request).await?;
         let request = session.build_request().await?;
@@ -450,7 +450,7 @@ struct TwoSamples;
 
 #[async_trait]
 impl Policy for TwoSamples {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let (a, b) = tokio::join!(session.sample(request.clone()), session.sample(request));
         let (a, _b) = (a?, b?);
@@ -549,7 +549,7 @@ struct AbandonPush;
 
 #[async_trait]
 impl Policy for AbandonPush {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let abandoned = std::time::Duration::from_millis(10);
         let first = tokio::time::timeout(abandoned, session.push(Message::user("a"))).await;
         assert!(first.is_err(), "the push is still journaling");
@@ -601,7 +601,7 @@ struct AnswerThreeWays;
 
 #[async_trait]
 impl Policy for AnswerThreeWays {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let results = |session: &Session, outcome: &Outcome| -> Vec<(String, String, bool)> {
             let results = session.tool_results(outcome).into_iter();
             results
@@ -611,8 +611,8 @@ impl Policy for AnswerThreeWays {
         let request = session.build_request().await?;
         let sampled = session.sample(request.clone()).await?;
         let outcome = session.call(request).await?;
-        assert!(results(&session, &sampled).is_empty(), "a sample is not in the history");
-        assert!(results(&session, &outcome).is_empty(), "nothing is answered yet");
+        assert!(results(session, &sampled).is_empty(), "a sample is not in the history");
+        assert!(results(session, &outcome).is_empty(), "nothing is answered yet");
 
         let pushed = harness_core::ToolResult {
             id: "p".into(),
@@ -620,11 +620,11 @@ impl Policy for AnswerThreeWays {
             is_error: false,
         };
         session.push(Message::tool_results(vec![pushed])).await?;
-        assert_eq!(results(&session, &outcome), [("p".into(), "pushed".into(), false)]);
+        assert_eq!(results(session, &outcome), [("p".into(), "pushed".into(), false)]);
 
         assert!(matches!(session.dispatch().await, Err(Error::Cancelled)));
         assert_eq!(
-            results(&session, &outcome),
+            results(session, &outcome),
             [
                 ("e".into(), "echoed: hi".into(), false),
                 ("p".into(), "pushed".into(), false),
@@ -668,7 +668,7 @@ struct ReportRestored;
 
 #[async_trait]
 impl Policy for ReportRestored {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let report = format!("{} of {}", session.restored(), session.history().len());
         Ok(Arc::new(Message::assistant(report)))
     }
@@ -679,7 +679,7 @@ struct CallOnce;
 
 #[async_trait]
 impl Policy for CallOnce {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         Ok(session.call(request).await?.message)
     }

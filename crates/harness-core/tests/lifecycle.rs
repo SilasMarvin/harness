@@ -38,7 +38,7 @@ struct UntilCancelled;
 
 #[async_trait]
 impl Policy for UntilCancelled {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         Err(Error::Cancelled)
     }
@@ -95,7 +95,7 @@ struct SpawnAndReturn;
 
 #[async_trait]
 impl Policy for SpawnAndReturn {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let child = session.cx().spawn(idle()).execute().await?;
         let id = child.id().to_string();
         drop(child);
@@ -162,6 +162,34 @@ async fn instructions_head_a_new_history_and_are_not_reapplied_on_resume() {
         ]
     );
     assert_eq!(resumed.snapshot().turn, 2);
+    harness.shutdown().await;
+}
+
+/// Runs `inner`, then appends a note to the history it leaves.
+struct Noted<P>(P);
+
+#[async_trait]
+impl<P: Policy> Policy for Noted<P> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let answer = self.0.run(session).await?;
+        session.push(Message::user("noted")).await?;
+        Ok(answer)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapping_policy_acts_on_the_session_after_the_inner_policy_returns() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("answer")]));
+    let agent = Agent::new(provider, Arc::new(Noted(ToolLoop)));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "answer");
+    let history = harness_core::transcript(
+        journal.records().into_iter().filter(|r| r.event.agent() == Some(handle.id())),
+    );
+    let texts: Vec<String> = history.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, ["go", "answer", "noted"]);
     harness.shutdown().await;
 }
 
@@ -260,7 +288,7 @@ struct LeakCx(tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Cx>>>);
 
 #[async_trait]
 impl Policy for LeakCx {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let sender = self.0.lock().await.take().unwrap();
         let _ = sender.send(session.cx().clone());
         Ok(Arc::new(Message::assistant("done")))
@@ -287,7 +315,7 @@ struct TakeOne;
 
 #[async_trait]
 impl Policy for TakeOne {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.recv().await?;
         Ok(Arc::new(Message::assistant("")))
     }

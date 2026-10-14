@@ -19,13 +19,13 @@ fn measures(session: &Session) -> bool {
 struct Measure;
 #[async_trait]
 impl Policy for Measure {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert!(session.last_reply().is_none());
 
         // The history as built.
         let request = session.build_request().await?;
         session.step(request).await?;
-        assert!(measures(&session));
+        assert!(measures(session));
         assert_eq!(session.last_reply().unwrap().outcome.usage, usage(100));
 
         // Extra messages around the history still measure it.
@@ -34,21 +34,21 @@ impl Policy for Measure {
         request.messages.insert(0, Arc::new(Message::system("injected prompt")));
         request.messages.push(Arc::new(Message::user("retrieved context")));
         session.call(request).await?;
-        assert!(measures(&session));
+        assert!(measures(session));
 
         // A request missing part of the history does not.
         session.push(Message::user("third")).await?;
         let mut request = session.build_request().await?;
         request.messages.remove(0);
         session.call(request).await?;
-        assert!(!measures(&session));
+        assert!(!measures(session));
 
         // A sample of the history, committed unchanged, measures it.
         session.push(Message::user("fourth")).await?;
         let request = session.build_request().await?;
         let outcome = session.sample(request).await?;
         session.commit(&outcome).await?;
-        assert!(measures(&session));
+        assert!(measures(session));
 
         // A sample whose history grew before its commit does not.
         session.push(Message::user("fifth")).await?;
@@ -56,20 +56,20 @@ impl Policy for Measure {
         let outcome = session.sample(request).await?;
         session.push(Message::user("sixth")).await?;
         session.commit(&outcome).await?;
-        assert!(!measures(&session));
+        assert!(!measures(session));
 
         // Zero usage, as from a cache hit, measures nothing.
         session.push(Message::user("seventh")).await?;
         let request = session.build_request().await?;
         session.call(request).await?;
-        assert!(!measures(&session));
+        assert!(!measures(session));
 
         // Messages after the reply leave it the latest reply, still measuring.
         session.push(Message::user("eighth")).await?;
         let request = session.build_request().await?;
         session.call(request).await?;
         session.push(Message::user("ninth")).await?;
-        assert!(measures(&session));
+        assert!(measures(session));
         let reply = session.last_reply().unwrap().outcome.message.clone();
         assert!(!Arc::ptr_eq(session.history().last().unwrap(), &reply));
 
@@ -81,17 +81,17 @@ impl Policy for Measure {
         replacement[0] = Arc::new(Message::user("summary"));
         session.checkpoint_context(replacement).await?;
         session.commit(&outcome).await?;
-        assert!(!measures(&session));
+        assert!(!measures(session));
 
         // A checkpoint ending in the reply ends the measurement but keeps the reply.
         session.push(Message::user("tenth")).await?;
         let request = session.build_request().await?;
         session.call(request).await?;
-        assert!(measures(&session));
+        assert!(measures(session));
         let reply = session.last_reply().unwrap().outcome.message.clone();
         let replacement = session.history()[session.history().len() - 2..].to_vec();
         session.checkpoint_context(replacement).await?;
-        assert!(!measures(&session));
+        assert!(!measures(session));
         assert!(Arc::ptr_eq(&session.last_reply().unwrap().outcome.message, &reply));
 
         // A checkpoint not ending in it clears it, as a resume from that checkpoint would.
@@ -130,7 +130,7 @@ async fn usage_measures_the_history_only_when_the_request_held_it() {
 struct Inspect(Option<StopReason>);
 #[async_trait]
 impl Policy for Inspect {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let reply = session.last_reply().expect("restored");
         assert!(!reply.measures_context, "nothing records what request a journaled reply answered");
         assert_eq!(Some(reply.outcome.stop.clone()), self.0);
@@ -143,7 +143,7 @@ impl Policy for Inspect {
 struct Answer;
 #[async_trait]
 impl Policy for Answer {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         Ok(session.step(request).await?.message)
     }
@@ -152,7 +152,7 @@ impl Policy for Answer {
 struct AnswerAndCheckpoint;
 #[async_trait]
 impl Policy for AnswerAndCheckpoint {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let outcome = session.step(request).await?;
         let replacement = vec![Arc::new(Message::user("summary")), outcome.message.clone()];
@@ -188,7 +188,7 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
 struct SampleFromNothing;
 #[async_trait]
 impl Policy for SampleFromNothing {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert!(session.history().is_empty());
         let request = Request {
             messages: vec![Arc::new(Message::user("not in the history"))],
@@ -196,7 +196,7 @@ impl Policy for SampleFromNothing {
         };
         let outcome = session.sample(request).await?;
         session.commit(&outcome).await?;
-        assert!(!measures(&session), "an empty history is not measured by a request around it");
+        assert!(!measures(session), "an empty history is not measured by a request around it");
         Ok(outcome.message)
     }
 }

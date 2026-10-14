@@ -42,14 +42,14 @@ struct Prepare {
 }
 #[async_trait]
 impl Policy for Prepare {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
         assert_eq!(session.cx().turn(), 3);
-        let compacted = replacement(&session);
+        let compacted = replacement(session);
         session.checkpoint_context(compacted).await?;
         assert_eq!(session.cx().turn(), 3);
-        assert_eq!(final_stop(&session), Some(StopReason::EndTurn));
+        assert_eq!(final_stop(session), Some(StopReason::EndTurn));
         if self.suffix {
             session.push(Message::user("suffix")).await?;
         }
@@ -63,9 +63,9 @@ impl Policy for Prepare {
 struct Continue;
 #[async_trait]
 impl Policy for Continue {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), 3);
-        assert_eq!(final_stop(&session), None, "the suffix resets the checkpoint's stop state");
+        assert_eq!(final_stop(session), None, "the suffix resets the checkpoint's stop state");
         assert_eq!(session.history().last().unwrap().text(), "suffix");
         let request = session.build_request().await?;
         Ok(session.call(request).await?.message)
@@ -130,9 +130,9 @@ struct Inspect {
 }
 #[async_trait]
 impl Policy for Inspect {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), self.turn);
-        assert_eq!(final_stop(&session), self.stop.clone());
+        assert_eq!(final_stop(session), self.stop.clone());
         assert_eq!(session.history()[0].text(), "trusted");
         assert_eq!(session.history().iter().any(|m| m.text() == "summary"), self.compacted);
         if self.tools {
@@ -190,10 +190,10 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
 struct InvalidReplacements;
 #[async_trait]
 impl Policy for InvalidReplacements {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let original = serde_json::to_value(session.history()).unwrap();
         assert!(session.checkpoint_context(vec![]).await.is_err());
-        let mut bad = replacement(&session);
+        let mut bad = replacement(session);
         bad.insert(
             1,
             Arc::new(Message::tool_results(vec![ToolResult {
@@ -204,12 +204,12 @@ impl Policy for InvalidReplacements {
         );
         assert!(session.checkpoint_context(bad).await.is_err());
         assert_eq!(serde_json::to_value(session.history()).unwrap(), original);
-        let mut bad = replacement(&session);
+        let mut bad = replacement(session);
         for _ in 0..3 {
             bad.insert(1, Arc::new(Message::assistant("invented turn")));
         }
         assert!(session.checkpoint_context(bad).await.is_err());
-        let good = replacement(&session);
+        let good = replacement(session);
         session.checkpoint_context(good).await?;
         Ok(Arc::new(Message::assistant("validated")))
     }
@@ -242,8 +242,8 @@ async fn invalid_context_and_forged_checkpoint_are_rejected_without_poisoning() 
 struct LeaveTool;
 #[async_trait]
 impl Policy for LeaveTool {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let good = replacement(&session);
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let good = replacement(session);
         session.checkpoint_context(good).await?;
         let request = session.build_request().await?;
         session.call(request).await?;
@@ -351,9 +351,9 @@ impl Middleware<ContextUpdate> for ReplaceContext {
 }
 #[async_trait]
 impl Policy for FaultPolicy {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(session.history()).unwrap();
-        let proposed = replacement(&session);
+        let proposed = replacement(session);
         if matches!(self.0.mode, Failure::Pause) {
             let cx = session.cx().clone();
             let mut pending = Box::pin(async {
@@ -392,7 +392,7 @@ impl Policy for FaultPolicy {
         assert!(matches!(session.sample(request).await, Err(Error::Journal(_))));
         assert!(matches!(session.dispatch().await, Err(Error::Journal(_))));
         assert!(matches!(session.build_request().await, Err(Error::Journal(_))));
-        let proposed = replacement(&session);
+        let proposed = replacement(session);
         assert!(matches!(session.checkpoint_context(proposed).await, Err(Error::Journal(_))));
         Err(Error::Cancelled)
     }
@@ -507,7 +507,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
 struct ChildCheckpoint(std::sync::Mutex<Option<AgentId>>);
 #[async_trait]
 impl Policy for ChildCheckpoint {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut child = session
             .cx()
             .spawn(
@@ -528,7 +528,7 @@ impl Policy for ChildCheckpoint {
 struct InspectLineage(Lineage);
 #[async_trait]
 impl Policy for InspectLineage {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().lineage(), &self.0);
         assert_eq!(session.cx().turn(), 3);
         let context = session.history().to_vec();
@@ -590,7 +590,7 @@ fn checkpoint_serialization_requires_all_runtime_metadata() {
 struct CancelDuringPreparation(Arc<FaultJournal>);
 #[async_trait]
 impl Policy for CancelDuringPreparation {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         let mut pending = Box::pin(session.build_request());
         tokio::select! {

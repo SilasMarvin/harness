@@ -55,7 +55,7 @@
 //!
 //! #[async_trait]
 //! impl Policy for UntilDone {
-//!     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+//!     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
 //!         loop {
 //!             let request = session.build_request().await?;
 //!             let outcome = session.step(request).await?;

@@ -23,7 +23,7 @@ struct Linger(Arc<Notify>);
 
 #[async_trait]
 impl Policy for Linger {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         self.0.notify_one();
         session.cx().cancel_token().cancelled().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -172,7 +172,7 @@ struct SlowStop(Arc<Notify>);
 
 #[async_trait]
 impl Policy for SlowStop {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         self.0.notify_one();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -231,7 +231,7 @@ struct RaceDispatch {
 
 #[async_trait]
 impl Policy for RaceDispatch {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
         let raced = tokio::time::timeout(Duration::from_millis(50), session.dispatch()).await;
@@ -247,7 +247,7 @@ struct NoticeCancel(Arc<Notify>);
 
 #[async_trait]
 impl Policy for NoticeCancel {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         self.0.notify_one();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -309,7 +309,7 @@ struct SpawnAndFinish(Arc<Notify>);
 
 #[async_trait]
 impl Policy for SpawnAndFinish {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let handle = session.cx().spawn(linger(&self.0)).execute().await?;
         Ok(Arc::new(Message::assistant(handle.id().to_string())))
     }

@@ -49,12 +49,12 @@ pub struct Chat;
 
 #[async_trait]
 impl Policy for Chat {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        match start(&session) {
-            Start::NoInput => Err(needs_prompt(&session, "Chat")),
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        match start(session) {
+            Start::NoInput => Err(needs_prompt(session, "Chat")),
             Start::Answered(answer) => Ok(answer),
             Start::Failed(stop) => Err(Error::UnexpectedStop(stop)),
-            Start::Pending { .. } => run_until_end_turn(&mut session, |_| {}).await,
+            Start::Pending { .. } => run_until_end_turn(session, |_| {}).await,
         }
     }
 }

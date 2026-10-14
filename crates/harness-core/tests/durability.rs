@@ -87,7 +87,7 @@ struct WaitForever;
 
 #[async_trait]
 impl Policy for WaitForever {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         loop {
             session.recv().await?;
         }
@@ -197,7 +197,7 @@ struct ReturnsUnappended;
 
 #[async_trait]
 impl Policy for ReturnsUnappended {
-    async fn run(&self, _session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
         Ok(Arc::new(Message::assistant("not in the history")))
     }
 }
@@ -491,7 +491,7 @@ struct SayName;
 
 #[async_trait]
 impl Policy for SayName {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         Ok(Arc::new(Message::assistant(session.cx().agent_name().unwrap_or("unnamed"))))
     }
 }
@@ -595,7 +595,7 @@ struct LastWord;
 
 #[async_trait]
 impl Policy for LastWord {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         loop {
             match session.recv().await {
                 Ok(_) => {}
@@ -614,7 +614,7 @@ struct Recite;
 
 #[async_trait]
 impl Policy for Recite {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let texts: Vec<String> = session.history().iter().map(|m| m.text()).collect();
         Ok(Arc::new(Message::assistant(texts.join("|"))))
     }
@@ -907,7 +907,7 @@ async fn resume_continues_the_turn_counter() {
     struct ReportTurn;
     #[async_trait]
     impl Policy for ReportTurn {
-        async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             let before = session.cx().turn();
             let request = session.build_request().await?;
             session.step(request).await?;

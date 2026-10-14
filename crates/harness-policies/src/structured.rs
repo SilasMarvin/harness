@@ -103,9 +103,9 @@ impl<T: DeserializeOwned + JsonSchema> Default for StructuredOutput<T> {
 
 #[async_trait]
 impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
-    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let mut reply = match start(&session) {
-            Start::NoInput => return Err(needs_prompt(&session, "StructuredOutput")),
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let mut reply = match start(session) {
+            Start::NoInput => return Err(needs_prompt(session, "StructuredOutput")),
             Start::Answered(answer) => Some(answer),
             Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
             Start::Pending { .. } => None,
@@ -115,7 +115,7 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
             let reply = match reply.take() {
                 Some(reply) => reply,
                 None => {
-                    run_until_end_turn(&mut session, |request| {
+                    run_until_end_turn(session, |request| {
                         request.messages.extend(self.schema.clone())
                     })
                     .await?

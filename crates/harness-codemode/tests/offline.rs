@@ -180,7 +180,7 @@ impl Approver for Gate {
 struct RunOnce;
 #[async_trait]
 impl Policy for RunOnce {
-    async fn run(&self, mut session: harness_core::Session) -> harness_core::Result<Arc<Message>> {
+    async fn run(&self, session: &mut harness_core::Session) -> harness_core::Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
         session.dispatch().await?;

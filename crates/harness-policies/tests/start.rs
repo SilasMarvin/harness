@@ -20,8 +20,8 @@ struct ReportStart;
 
 #[async_trait]
 impl Policy for ReportStart {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
-        let start = format!("{:?}", harness_policies::start(&session));
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let start = format!("{:?}", harness_policies::start(session));
         Ok(Arc::new(Message::assistant(start)))
     }
 }

@@ -576,7 +576,7 @@ struct RolePrompt(Skills);
 
 #[async_trait]
 impl Policy for RolePrompt {
-    async fn run(&self, mut session: Session) -> harness_core::Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         loop {
             let mut request = session.build_request().await?;
             request

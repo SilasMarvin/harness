@@ -188,7 +188,7 @@ struct LeakCx(Arc<Mutex<Option<Cx>>>);
 
 #[async_trait]
 impl Policy for LeakCx {
-    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         *self.0.lock().unwrap() = Some(session.cx().clone());
         Ok(Arc::new(Message::assistant("")))
     }

@@ -47,7 +47,7 @@ use crate::runtime::run_tool_chain;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
-/// An agent's running state, owned by its [`Policy`](crate::Policy): its history, model and tool
+/// An agent's running state, driven by its [`Policy`](crate::Policy): its history, model and tool
 /// chains, and inbox.
 ///
 /// The history is always valid provider input: [`call`](Self::call) refuses to run while tool
