@@ -250,8 +250,8 @@ impl Middleware<ToolCall> for Handoff {
             Some(before) => {
                 let after = std::fs::read_to_string(path).unwrap_or_default();
                 let diff = TextDiff::from_lines(before.as_deref().unwrap_or_default(), &after);
-                let path = path.display().to_string();
-                diff.unified_diff().header(&path, &path).to_string()
+                let name = path.strip_prefix(&self.repo).unwrap_or(path).display().to_string();
+                diff.unified_diff().header(&name, &name).to_string()
             }
         };
         if !diff.is_empty() {
