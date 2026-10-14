@@ -309,9 +309,9 @@ impl Cx {
     /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding `message`. Fails as [`reply`](Self::reply) does.
     ///
-    /// The requester sees only `message`. Answering a turn that [`Error::Cancelled`] or
-    /// [`Error::ShutDown`] stopped turns that stop into an `ErrorReply`, where the requester would
-    /// otherwise fail with [`Error::NoReply`] once this agent finishes.
+    /// The requester sees only `message`. Replying with the error of a turn that
+    /// [`Error::Cancelled`] or [`Error::ShutDown`] stopped gives the requester an `ErrorReply`;
+    /// without the reply it fails with [`Error::NoReply`] once this agent finishes.
     pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
         let content = crate::content::text_content(message);
         crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, true)

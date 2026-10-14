@@ -27,9 +27,9 @@ pub struct TaskInput {
 /// A sub-agent that cannot be spawned, or whose final message has no text, fails the call with a
 /// message. One that fails fails the call with a structured failure,
 /// `{"kind":"sub_agent_failed","error":…,"last_reply":…}`, where `last_reply` is the text of its
-/// last assistant message that had any, or null. A cancelled
-/// or shut down sub-agent stops the call instead. The sub-agent runs with whatever tools `agent`
-/// holds, unconfined, with the host process's authority.
+/// last assistant message that had any, or null. A cancelled or shut down sub-agent stops the call
+/// instead. The sub-agent runs with whatever tools `agent` holds, unconfined, with the host
+/// process's authority.
 pub struct TaskTool {
     name: String,
     description: String,

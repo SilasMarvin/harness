@@ -56,12 +56,12 @@ pub trait Journal: Send + Sync {
     /// Every record of `agent`, in sequence order.
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>>;
 
-    /// Core context replay: the newest context checkpoint and every later record, or the full
-    /// agent stream when no checkpoint exists. Select the newest regardless of version; core
-    /// rejects unsupported or malformed checkpoints rather than silently using older context.
-    /// Selection and replay must share a committed upper bound. A reader that needs records
-    /// before the checkpoint, such as a policy's own custom events, uses [`load`](Self::load).
-    /// The default reads the full stream; indexed backends may override it.
+    /// The records a resume of `agent` reads: its newest context checkpoint, whatever its
+    /// version, and every record after it, or every record of `agent` when it has none. The
+    /// checkpoint and the records after it come from one committed state of the journal. A reader
+    /// that needs records before the checkpoint, such as a policy's own custom events, uses
+    /// [`load`](Self::load). The default reads every record of `agent`; a backend that can find
+    /// the checkpoint directly may override it.
     fn load_resume(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
         let mut records = self.load(agent);
         Box::pin(async_stream::try_stream! {

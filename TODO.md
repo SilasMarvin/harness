@@ -65,3 +65,7 @@ Each needs a design before code. The evidence is in
   ACLs, extended attributes or security labels.
 - Unverified: the Anthropic provider sends unsigned `Thinking` blocks back, which the Anthropic API
   itself may reject with a 400 (MiniMax accepts them).
+- The JSONL journal accepts telemetry events; the SQLite journal refuses them.
+- `TaskTool` does not expose a worker's id, so a coordinator cannot message its workers.
+- Every copy of an agent a `TaskTool` spawns shares its `ScriptedProvider`, so scripting several
+  workers needs a provider that picks a script per prompt.

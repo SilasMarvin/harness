@@ -253,8 +253,7 @@ impl Usage {
 /// Whether and which tools the model must call.
 #[derive(Clone, Debug, Default)]
 pub enum ToolChoice {
-    /// No tool choice is sent, so the provider's default applies, which usually lets the model
-    /// decide.
+    /// Nothing is sent, so the provider's default applies.
     #[default]
     Auto,
     /// The model must call at least one tool.

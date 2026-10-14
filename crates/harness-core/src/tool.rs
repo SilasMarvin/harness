@@ -273,8 +273,7 @@ impl ToolOutput for Image {
 }
 
 /// Parts in order, such as text and images together, which become [`ToolValue::Parts`]. Its
-/// schema says only that it is an array. A `Vec<Part>` cannot be an output itself, as it would
-/// overlap the outputs every `Serialize + JsonSchema` type is.
+/// schema says only that it is an array.
 pub struct Parts(pub Vec<Part>);
 
 impl ToolOutput for Parts {
@@ -297,10 +296,9 @@ impl ToolOutput for ToolValue {
 }
 
 /// The JSON Schema (draft 7) of the values `T` deserializes from, whatever their JSON type:
-/// subschemas inlined, and without the `$schema`, `title` and top-level `description` keywords,
-/// which name and document the Rust type rather than its use. Descriptions come from doc
-/// comments, with their line wrapping undone. Use it for a tool's input and any other value the
-/// model writes; a tool's output takes [`output_schema_for`].
+/// subschemas inlined, and without the `$schema`, `title` and top-level `description` keywords.
+/// Descriptions come from doc comments, with their line wrapping undone. Use it for a tool's input
+/// and any other value the model writes; a tool's output takes [`output_schema_for`].
 pub fn input_schema_for<T: JsonSchema>() -> Value {
     generate::<T>(SchemaSettings::draft07())
 }
