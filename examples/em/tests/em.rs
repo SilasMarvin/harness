@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_core::Request;
 use harness_core::Role;
 use harness_core::input_schema_for;
@@ -102,8 +104,8 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
         engineers: workers.clone(),
         board: board.clone(),
     });
-    let harness = Harness::builder().build();
-    let mut events = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(4096).unwrap());
     let mut em = harness.spawn(team.em()).execute().await.unwrap();
     let me = harness.endpoint();
     let ask = |text: &str| me.request(em.id(), text_content(text), Duration::from_secs(30));
@@ -183,8 +185,8 @@ async fn proposing_a_new_plan_withdraws_the_approval() {
         engineers: workers.clone(),
         board: board.clone(),
     });
-    let harness = Harness::builder().build();
-    let mut events = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(4096).unwrap());
     let mut em = harness.spawn(team.em()).execute().await.unwrap();
     let me = harness.endpoint();
     let ask = |text: &str| me.request(em.id(), text_content(text), Duration::from_secs(30));
@@ -209,7 +211,7 @@ async fn proposing_a_new_plan_withdraws_the_approval() {
 }
 
 #[test]
-fn optional_arguments_are_plain_strings_in_the_schema() {
+fn optional_arguments_are_strings_without_null_in_the_schema() {
     let build = input_schema_for::<BuildInput>();
     assert_eq!(build["properties"]["feedback"]["type"], "string");
     assert_eq!(build["required"], json!(["step"]));
@@ -226,7 +228,7 @@ async fn scout_tools_pass_arguments_to_git_and_never_to_a_shell() {
     assert!(
         Command::new("git").arg("init").arg("-q").current_dir(&dir).status().unwrap().success()
     );
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = || Cx::for_test(&harness);
 
     let grep = GrepTool(dir.clone());

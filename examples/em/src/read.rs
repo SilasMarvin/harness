@@ -49,9 +49,8 @@ fn clip(text: &str, max: usize) -> String {
 pub struct GrepInput {
     /// An extended regular expression, matched against each line.
     pub pattern: String,
-    /// A file or directory in the repository to search; the whole repository when empty.
-    #[serde(default)]
-    pub path: String,
+    /// A file or directory in the repository to search; the whole repository when omitted.
+    pub path: Option<String>,
 }
 
 /// `grep`: `git grep` over tracked and untracked files that are not ignored.
@@ -71,7 +70,7 @@ impl Tool for GrepTool {
     }
 
     async fn call(&self, input: GrepInput, cx: Cx) -> Result<String, ToolError> {
-        let path = if input.path.is_empty() { "." } else { &input.path };
+        let path = input.path.as_deref().unwrap_or(".");
         let args = ["grep", "-n", "-I", "--untracked", "-E", "-e", &input.pattern, "--", path];
         match run(&self.0, "git", &args, OUTPUT_MAX, &cx).await? {
             (0, matches) => Ok(matches),
@@ -84,9 +83,8 @@ impl Tool for GrepTool {
 /// What `list` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListInput {
-    /// A directory in the repository; the whole repository when empty.
-    #[serde(default)]
-    pub path: String,
+    /// A directory in the repository; the whole repository when omitted.
+    pub path: Option<String>,
 }
 
 /// `list`: the repository's files, tracked and untracked, that are not ignored.
@@ -105,7 +103,7 @@ impl Tool for ListTool {
     }
 
     async fn call(&self, input: ListInput, cx: Cx) -> Result<String, ToolError> {
-        let path = if input.path.is_empty() { "." } else { &input.path };
+        let path = input.path.as_deref().unwrap_or(".");
         let args = ["ls-files", "--cached", "--others", "--exclude-standard", "--", path];
         match run(&self.0, "git", &args, OUTPUT_MAX, &cx).await? {
             (0, files) if files.is_empty() => Ok("(no files)".into()),

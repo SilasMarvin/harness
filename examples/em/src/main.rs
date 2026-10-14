@@ -10,6 +10,8 @@
 //! Anthropic-compatible API at `ANTHROPIC_BASE_URL` with `ANTHROPIC_API_KEY` or
 //! `ANTHROPIC_AUTH_TOKEN`.
 
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +21,7 @@ use anyhow::bail;
 use em::Board;
 use em::Team;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_core::text_content;
 use harness_middleware::Retry;
 use showcase_term as term;
@@ -50,13 +53,13 @@ async fn main() -> anyhow::Result<()> {
         board: board.clone(),
     });
     let retry =
-        Retry::new().max_attempts(5).backoff(Duration::from_secs(2), Duration::from_secs(30));
-    let harness = Harness::builder().layer_model(Arc::new(retry)).build();
+        Retry::new(NonZeroU32::new(5).unwrap(), Duration::from_secs(2), Duration::from_secs(30));
+    let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(Arc::new(retry)).build();
     let mut printer = term::Printer::new();
     if !args.thinking {
         printer = printer.hide_thinking();
     }
-    let printer = printer.spawn(harness.subscribe());
+    let printer = printer.spawn(harness.subscribe(NonZeroUsize::new(4096).unwrap()));
     let mut em = harness.spawn(team.em()).execute().await?;
     let me = harness.endpoint();
 

@@ -8,18 +8,19 @@ against the plan and [Ponytail](https://github.com/DietrichGebert/ponytail).
 ## What makes it work
 
 - Role separation by tool set: the `em` agent holds `scout`, `propose_plan` and `build`; scouts
-  hold `read_file`, `grep` and `list` (typed tools that run `git grep` and `git ls-files` with
-  fixed arguments, no shell); engineers hold `read_file`, `edit`, `write_file` and `bash`.
-- Sub-agents as tools: `scout` and `build` are `Tool`s that `Cx::spawn` named `Chat` agents
-  (`scout-1`, `engineer-2`) and return their reports; one `scout` call runs its questions in
-  parallel.
+  hold `ReadFileTool` and `grep` and `list` (typed tools that run `git grep` and `git ls-files`
+  with fixed arguments, no shell); engineers hold `ReadFileTool`, `EditFileTool`, `WriteFileTool`
+  and `BashTool`.
+- Sub-agents as tools: `scout` and `build` are `Tool`s that `cx.spawn(agent, Lifetime::Call)`
+  named `Chat` agents (`scout-1`, `engineer-2`) and return their reports; one `scout` call runs
+  its questions in parallel. Each `Chat` caps its model calls with `Turns::max_turns`.
 - The gate is in the harness, not the prompt: `propose_plan` writes the plan to a `Board` shared
   with `main`, `/approve` approves that version, and `build` refuses unless the current version is
   approved. A new plan withdraws the approval.
 - `build` reports what the engineer cannot fake: the step's diff (`git write-tree` through a
   scratch index before and after, so your own index is left alone) and the test command's result.
-  The EM sends a step back by calling `build` again with `feedback`.
-- The EM is a `Service` agent that `main` talks to through an `Endpoint` request per line;
+  The EM sends a step back by calling `build` again with `feedback` (an `Option<String>`).
+- The EM is `Service::new(Chat)`, which `main` talks to through an `Endpoint` request per line;
   `showcase-term` prints who is talking, and `Retry` on the runtime absorbs rate limits.
 
 ## Run
@@ -38,42 +39,42 @@ under its MIT license ([`PONYTAIL_LICENSE`](PONYTAIL_LICENSE)).
 
 ## A run
 
-MiMo v2.6 pro as the EM, flash as scouts and engineers, on TASKS.md item 2 (trimmed):
+MiMo v2.6 pro as the EM, flash as scouts and engineers, on TASKS.md item 1, answers piped
+(trimmed). The first answer was not `/approve`, and the EM's `build` was refused:
 
 ```
-you> TASKS.md item 2, the CSV report.
-[em] → scout {"questions":["What does TASKS.md say exactly, especially item 2? Quote the full item …
-[scout-1] → grep {"pattern":"TASKS.md"}
-[scout-3] → grep {"pattern":"csv|CSV|export|report|Report|Export"}
-[scout-3] → read_file {"file_path":"ledger/cli.py"}
-[scout-3] **No CSV generation or export code exists in the repo.** …
-[em] Scout findings: `report` is `Book.report()` (ledger/book.py:42) plus a `--month` flag
-     (ledger/cli.py:42-43); amounts are integer cents in `Money`, tests are stdlib `unittest`. Nothing CSV exists yet.
-[em] Calls I'm making unless you object: the output includes the `category,amount` header, the balance
-     row is labeled `balance`, and `--csv` composes with `--month`. …
-[em] Plan's up — two steps: `Book.report_csv()` + exact-output test, then the `--csv` flag + one CLI
-     test. Approve and I'll build it.
+» you> TASKS.md item 1, the month filter bug.
+[em] → scout {"questions":["What does TASKS.md item 1 say verbatim about the month filter bug?","Where is the month filter implemente…
+[scout-2] → grep {"pattern":"month"}
+[scout-2] **Filter logic:** `ledger/book.py:36-40` — `Book.month()` builds `start = date(year, month, 1)` and `end = next-month
+          first`, returning `Book([e for e in self.entries if start < e.day < end])` (exclusive bounds, so day 1 is dropped — TASKS.md:3).
+[scout-3] **Only one test covers the month filter:** `tests/test_book.py:20-21` …
+[em] Scout found the root cause: `Book.month` (ledger/book.py:40) filters with `start < e.day < end`, strict on both ends, so an
+     entry on the 1st is dropped. …
+[em] Two steps: fix the comparison bounds, add the regression test. Approve and I'll build it.
 » plan v1
-» 1. Add `Book.report_csv() -> str` in ledger/book.py: header row, then one row per `by_category()` entry, …
-» 2. In ledger/cli.py add `--csv` to the `report` subparser … No other changes.
-/approve, or say what to change> /approve
-» plan v1 approved
+» 1. In ledger/book.py `Book.month`, change the filter to the half-open interval `start <= e.day < end` …
+» 2. Add one regression test in tests/test_book.py: an entry on the first of a month shows up in that month's filter and not in
+»    the neighbouring ones …
+/approve, or say what to change> Just the fix and one regression test. Nothing else.
 [em] → build {"step":1}
-[engineer-1] Added `Book.report_csv()` … All 8 tests pass.
-[em] Step 1 accepted: `report_csv()` with sign-aware integer formatting, exact-output test, 8 tests green.
+[em] ✗ build not approved: the user has not approved the current plan. Propose it with propose_plan, end your turn, and wait for /app…
+[em] → propose_plan {"goal":"Fix `report --month` dropping entries on the first of the month — fix plus one regression test, nothing else.",…
+[em] Scope locked: one-line fix, one regression test. Waiting on /approve.
+/approve, or say what to change> /approve
+» plan v2 approved
+[em] → build {"step":1}
+[engineer-1] - Changed `ledger/book.py` `Book.month` filter from `start < e.day < end` to `start <= e.day < end` (one line, nothing else).
+[engineer-1] - Skipped: the regression test in tests/test_book.py — that is step 2 of the plan, not this step.
+[em] Step 1 is clean — one-line diff, tests pass. Building step 2.
 [em] → build {"step":2}
-[engineer-2] Changed `ledger/cli.py`: added `--csv` … Note: output ends with a blank line because
-     `report_csv()` already ends in `\n` and `print` adds another (per plan); the test rstrips newlines …
-[em] Step 2 has one wart: `print(book.report_csv())` adds a blank trailing line after the final CSV row,
-     and the test papered over it with a comment. A trailing empty row is wrong for CSV. Sending it back.
-[em] → build {"step":2,"feedback":"Fix the trailing blank line: `print(book.report_csv(), end=\"\")` …
-[engineer-3] Changed `ledger/cli.py` report dispatch to `print(book.report_csv(), end="")` … Tightened
-     `tests/test_cli.py` to assert full stdout equality with the expected CSV.
-[em] Step 2 accepted. Done. …
-[em] Rejected along the way: a double trailing newline from `print()` plus a comment explaining it.
+[engineer-2] Test result: `python3 -m unittest discover -s tests` → 8 tests, OK; reverting the fix makes the new test fail (0 != 1),
+             fix restored afterwards.
+[em] Done. `Book.month` (ledger/book.py:40) now uses `start <= e.day < end`, so a 2026-04-01 rent payment lands in April's report
+     and still stays out of March and May. …
 ```
 
-A send-back is not the usual run: in five recorded runs the EM sent a step back with `feedback`
-once, this one (one earlier attempt failed on a nullable `feedback` schema MiMo cannot call). It caught a real defect, not gold-plating; no run so far has had an engineer add
-something the plan did not ask for. The approval gate shows more often: when the user answers a
-plan without `/approve`, the EM tends to call `build` anyway and gets `not approved`.
+The approval gate shows often: when the user answers a plan without `/approve`, the EM tends to
+call `build` anyway and gets `not approved`. A send-back is rarer: in six recorded runs the EM
+sent a step back with `feedback` once, for a real defect (a trailing blank CSV row), not
+gold-plating; no run so far has had an engineer add something the plan did not ask for.

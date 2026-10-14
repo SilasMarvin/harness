@@ -7,6 +7,8 @@ mod read;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -17,14 +19,20 @@ use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::Cx;
 use harness_core::Error;
+use harness_core::Lifetime;
 use harness_core::Provider;
 use harness_core::Tool;
 use harness_core::ToolError;
-use harness_middleware::TurnLimit;
+use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
 use harness_policies::Service;
+use harness_policies::Turns;
+use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use harness_tools::EditFileTool;
+use harness_tools::FileOptions;
+use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use harness_tools::WriteFileTool;
 pub use read::GrepInput;
@@ -88,7 +96,8 @@ impl Team {
     /// The EM: a [`Service`] agent named `em` with `scout`, `propose_plan` and `build`.
     pub fn em(self: &Arc<Self>) -> Agent {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
-        Agent::new(self.em.clone(), Arc::new(Service::new().max_turns_per_delivery(30)))
+        let chat = Arc::new(Chat::new(turns(30)));
+        Agent::new(self.em.clone(), Arc::new(Service::new(chat)))
             .name("em")
             .instructions(format!("{EM}{PONYTAIL}"))
             .tool(Arc::new(Scout { team: self.clone(), count: AtomicU32::new(0) }))
@@ -97,23 +106,21 @@ impl Team {
     }
 
     fn scout(&self, name: &str) -> anyhow::Result<Agent> {
-        Ok(Agent::new(self.engineers.clone(), Arc::new(Chat))
+        Ok(Agent::new(self.engineers.clone(), Arc::new(Chat::new(turns(16))))
             .name(name)
-            .tool(Arc::new(ReadFileTool::new(&self.dir)?))
+            .tool(Arc::new(ReadFileTool::new(&self.dir, ReadFileOptions::default())?))
             .tool(Arc::new(GrepTool(self.dir.clone())))
-            .tool(Arc::new(ListTool(self.dir.clone())))
-            .layer_model(Arc::new(TurnLimit::new(16))))
+            .tool(Arc::new(ListTool(self.dir.clone()))))
     }
 
     fn engineer(&self, name: &str) -> anyhow::Result<Agent> {
-        Ok(Agent::new(self.engineers.clone(), Arc::new(Chat))
+        Ok(Agent::new(self.engineers.clone(), Arc::new(Chat::new(turns(40))))
             .name(name)
             .instructions(PONYTAIL)
-            .tool(Arc::new(ReadFileTool::new(&self.dir)?))
-            .tool(Arc::new(EditFileTool::new(&self.dir)?))
-            .tool(Arc::new(WriteFileTool::new(&self.dir)?))
-            .tool(Arc::new(BashTool::new(&self.dir)?))
-            .layer_model(Arc::new(TurnLimit::new(40))))
+            .tool(Arc::new(ReadFileTool::new(&self.dir, ReadFileOptions::default())?))
+            .tool(Arc::new(EditFileTool::new(&self.dir, FileOptions::default())?))
+            .tool(Arc::new(WriteFileTool::new(&self.dir, FileOptions::default())?))
+            .tool(Arc::new(BashTool::new(&self.dir, BashOptions::default())?)))
     }
 
     /// Run the shell `command` in the repository; its exit code and combined output, cut to
@@ -242,7 +249,7 @@ impl Tool for Scout {
                  the facts, with file:line evidence. Say plainly what you could not find."
             );
             let agent = self.team.scout(&name).map_err(ToolError::message)?;
-            let handle = cx.spawn(agent).prompt(prompt).execute().await?;
+            let handle = cx.spawn(agent, Lifetime::Call).prompt(prompt).execute().await?;
             scouts.push((name, question, handle));
         }
         let mut reports = String::new();
@@ -288,9 +295,8 @@ impl Tool for ProposePlan {
 pub struct BuildInput {
     /// The plan step to build, from 1.
     pub step: usize,
-    /// For a step sent back: what to change or revert. Empty for a first build.
-    #[serde(default)]
-    pub feedback: String,
+    /// For a step sent back: what to change or revert.
+    pub feedback: Option<String>,
 }
 
 struct Build {
@@ -336,9 +342,9 @@ impl Tool for Build {
         };
 
         let name = format!("engineer-{}", self.count.fetch_add(1, Ordering::Relaxed) + 1);
-        let feedback = match input.feedback.trim() {
-            "" => String::new(),
-            feedback => format!(
+        let feedback = match input.feedback.as_deref().map(str::trim) {
+            None | Some("") => String::new(),
+            Some(feedback) => format!(
                 "\nYour EM sent this step back: {feedback}\nThe previous attempt's changes are \
                  in the working tree.\n"
             ),
@@ -356,7 +362,7 @@ impl Tool for Build {
             self.team.test,
         );
         let agent = self.team.engineer(&name).map_err(ToolError::message)?;
-        let handle = cx.spawn(agent).prompt(prompt).execute().await?;
+        let handle = cx.spawn(agent, Lifetime::Call).prompt(prompt).execute().await?;
         let report = report(handle).await?;
 
         let tree = self.team.snapshot(&cx).await?;
@@ -381,5 +387,17 @@ async fn report(mut handle: AgentHandle) -> Result<String, ToolError> {
         Ok(reply) => Ok(reply.text()),
         Err(e @ (Error::Cancelled | Error::ShutDown)) => Err(e.into()),
         Err(e) => Ok(format!("(failed: {e})")),
+    }
+}
+
+/// Turns that continue a cut-off reply and fail after `max` model calls.
+fn turns(max: u32) -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Continue {
+            in_a_row: NonZeroU32::new(3).unwrap(),
+            prompt: CONTINUE_PROMPT.into(),
+        },
+        max_turns: NonZeroU32::new(max),
+        max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
     }
 }
