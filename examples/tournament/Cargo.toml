@@ -1,0 +1,23 @@
+[package]
+name = "tournament"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "N engineers race on one task in N git worktrees; the first green submission wins and the referee cancels the rest."
+
+[dependencies]
+harness-core       = { workspace = true }
+harness-middleware = { workspace = true }
+harness-policies   = { workspace = true }
+harness-tools      = { workspace = true }
+showcase-term      = { path = "../showcase-term" }
+tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "time", "sync", "signal"] }
+anyhow             = { workspace = true }
+async-trait        = { workspace = true }
+serde_json         = { workspace = true }
+tempfile           = { workspace = true }
+
+[dev-dependencies]
+harness-testing    = { workspace = true }
