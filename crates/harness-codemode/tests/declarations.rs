@@ -259,7 +259,7 @@ declare const tools: {
     count: number;
     ratio: number;
     flag: boolean;
-    maybe?: string | null;
+    maybe?: string;
     items: Array<{ name: string; }>;
     scores: Record<string, number>;
     pair: [string, number];
@@ -285,8 +285,8 @@ declare const tools: {
     };
     class: string;
     // @integer @minimum 0 @maximum 255
-    "a b"?: number | null;
-    note?: string | null;
+    "a b"?: number;
+    note?: string;
   }): Promise<Array<
     // A circle.
     | { kind: "Circle"; radius: number; }

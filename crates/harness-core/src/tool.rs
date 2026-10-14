@@ -297,10 +297,14 @@ impl ToolOutput for ToolValue {
 
 /// The JSON Schema (draft 7) of the values `T` deserializes from, whatever their JSON type:
 /// subschemas inlined, and without the `$schema`, `title` and top-level `description` keywords.
-/// Descriptions come from doc comments, with their line wrapping undone. Use it for a tool's input
-/// and any other value the model writes; a tool's output takes [`output_schema_for`].
+/// Descriptions come from doc comments, with their line wrapping undone. A field that may be left
+/// out, such as an `Option<T>`, is described by its inner type, without `null`, and is not
+/// `required`; `T` still accepts it absent or `null`. Use it for a tool's input and any other value
+/// the model writes; a tool's output takes [`output_schema_for`].
 pub fn input_schema_for<T: JsonSchema>() -> Value {
-    generate::<T>(SchemaSettings::draft07())
+    let mut schema = generate::<T>(SchemaSettings::draft07());
+    drop_optional_nulls(&mut schema);
+    schema
 }
 
 /// The JSON Schema of the value a tool's output `T` serializes to, as [`input_schema_for`] gives
@@ -344,6 +348,80 @@ fn unwrap_descriptions(schema: &mut Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(unwrap_descriptions),
         _ => {}
+    }
+}
+
+/// Remove `null` from the schema of every property in `schema` that is not `required`, so that
+/// leaving the property out is the only way the schema offers to say "none".
+fn drop_optional_nulls(schema: &mut Value) {
+    let Value::Object(fields) = schema else {
+        if let Value::Array(items) = schema {
+            items.iter_mut().for_each(drop_optional_nulls);
+        }
+        return;
+    };
+    let required: Vec<String> = match fields.get("required") {
+        Some(Value::Array(names)) => {
+            names.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+        }
+        _ => Vec::new(),
+    };
+    if let Some(Value::Object(properties)) = fields.get_mut("properties") {
+        for (name, property) in properties.iter_mut() {
+            if !required.contains(name) {
+                without_null(property);
+            }
+        }
+    }
+    for (key, value) in fields.iter_mut() {
+        match (key.as_str(), value) {
+            ("default" | "const" | "enum" | "examples", _) => {}
+            ("properties" | "patternProperties" | "$defs" | "definitions", value) => {
+                if let Value::Object(schemas) = value {
+                    schemas.values_mut().for_each(drop_optional_nulls);
+                }
+            }
+            (_, value) => drop_optional_nulls(value),
+        }
+    }
+}
+
+/// `schema` without the `null` that schemars adds for an `Option`: as a `"null"` in `type`, a
+/// `null` in `enum`, or an `anyOf` alternative `{"type": "null"}`. A `null` default goes too.
+fn without_null(schema: &mut Value) {
+    let Value::Object(fields) = schema else { return };
+    let null = Value::from("null");
+    if let Some(Value::Array(types)) = fields.get_mut("type") {
+        if types.len() > 1 {
+            types.retain(|t| *t != null);
+        }
+        if let [only] = types.as_slice() {
+            let only = only.clone();
+            fields.insert("type".into(), only);
+        }
+    }
+    if let Some(Value::Array(values)) = fields.get_mut("enum")
+        && values.len() > 1
+    {
+        values.retain(|v| !v.is_null());
+    }
+    if fields.get("default").is_some_and(Value::is_null) {
+        fields.remove("default");
+    }
+    let Some(Value::Array(alternatives)) = fields.get_mut("anyOf") else { return };
+    let is_null = |alt: &Value| {
+        alt.as_object().is_some_and(|alt| alt.len() == 1 && alt.get("type") == Some(&null))
+    };
+    if alternatives.len() < 2 || !alternatives.iter().any(is_null) {
+        return;
+    }
+    alternatives.retain(|alt| !is_null(alt));
+    if let [Value::Object(_)] = alternatives.as_slice()
+        && let Some(Value::Object(mut inner)) = alternatives.pop()
+    {
+        fields.remove("anyOf");
+        inner.append(fields);
+        *fields = inner;
     }
 }
 
