@@ -116,5 +116,6 @@ The QuickJS runtime is a Rust crate in
 [`guests/codemode`](https://github.com/SilasMarvin/harness/tree/main/guests/codemode), compiled to
 WebAssembly and checked in as `guest.wasm`, which `Vm::new` embeds. Building this crate needs no
 WebAssembly toolchain. After changing the guest, rebuild it with `mise run build-guest`, which
-fetches the Clang it needs. `Vm::from_guest` loads another build, after checking its imports,
-exports and memory.
+fetches the Clang it needs. The checked-in `guest.wasm` is built on x86_64 Linux; a rebuild
+on another host gives different bytes. `Vm::from_guest` loads another build, after checking
+its imports, exports and memory.
