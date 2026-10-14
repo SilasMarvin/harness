@@ -16,5 +16,7 @@ pub use budget::TurnLimit;
 pub use lower_blocks::LowerBlocks;
 pub use retry::Retry;
 pub use schema::SchemaValidation;
+pub use summarize::SUMMARY_INSTRUCTIONS;
 pub use summarize::Summarize;
+pub use summarize::SummarizeConfig;
 pub use summarize::estimate_tokens;

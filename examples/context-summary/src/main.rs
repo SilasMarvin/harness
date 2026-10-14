@@ -1,12 +1,16 @@
 //! Offline rolling-summary composition using scripted providers; no credentials or network.
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use harness_core::Agent;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::ModelParams;
+use harness_middleware::SUMMARY_INSTRUCTIONS;
 use harness_middleware::Summarize;
+use harness_middleware::SummarizeConfig;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
 use harness_policies::Turns;
@@ -31,7 +35,16 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(Chat::new(turns)),
     )
     .instructions("Be concise and preserve outstanding requests.")
-    .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(0)));
+    .layer_context(Arc::new(Summarize::new(SummarizeConfig {
+        provider: summarizer.clone(),
+        trigger_tokens: 0,
+        keep_recent_tokens: 0,
+        params: ModelParams::new(),
+        max_input_bytes: None,
+        max_summary_bytes: 8 * 1024,
+        timeout: Duration::from_secs(30),
+        instructions: SUMMARY_INSTRUCTIONS.into(),
+    })));
     let mut handle = harness
         .spawn(agent)
         .seed(vec![
