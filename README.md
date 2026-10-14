@@ -115,12 +115,12 @@ text; replace the streamed text with it.
 
 ## Examples
 
-Each reads its provider from the environment, as above, except `context-summary`, which runs
-offline.
+In learning order; each reads its provider from the environment, as above. For a first run with no
+API key, `cargo test -p harness-core --doc` runs the crate's example: an agent with a custom policy
+on a scripted provider.
 
-- [`single-agent`](examples/single-agent): one prompt, one answer, with a token budget and a turn
-  limit.
-- [`typed-tool`](examples/typed-tool): two typed tools, one of them keeping state.
+- [`typed-tool`](examples/typed-tool): two typed tools, one of them keeping state, under a token
+  budget and a turn limit.
 - [`structured-output`](examples/structured-output): a result that is a validated Rust value.
 - [`service-chat`](examples/service-chat): a terminal chat with a long-lived agent.
 - [`agent-cli`](examples/agent-cli): a coding agent with the file and shell tools and a
@@ -128,10 +128,6 @@ offline.
 - [`collaborative-review`](examples/collaborative-review): several agents. A parent's `review`
   tool starts two named peers that discuss the task under `Collaborative`, messaging each other
   through reserved mailboxes, until each calls `finish_review`.
-- [`context-summary`](examples/context-summary): `Summarize` compacting a history, with scripted
-  providers.
-- [`provider-smoke`](examples/provider-smoke): one streamed request through the Anthropic or
-  OpenAI provider.
 
 Run one with `cargo run -p <name>`, as in `cargo run -p typed-tool`.
 

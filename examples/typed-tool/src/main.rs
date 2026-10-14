@@ -1,5 +1,5 @@
 //! Two typed tools: `FileSize`, which reads a file's size, and `Notepad`, which keeps the notes
-//! the model writes across calls.
+//! the model writes across calls. A token budget and a turn limit bound what the agent can spend.
 //!
 //! Environment:
 //! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required): sent as `x-api-key` or as a
@@ -21,6 +21,7 @@ use harness_core::Harness;
 use harness_core::NoopJournal;
 use harness_core::Tool;
 use harness_core::ToolError;
+use harness_middleware::Budget;
 use harness_middleware::TurnLimit;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
@@ -121,6 +122,7 @@ async fn main() -> Result<()> {
     let agent = Agent::new(provider, Arc::new(Chat::new(turns)))
         .tool(Arc::new(FileSize))
         .tool(notepad.clone())
+        .layer_model(Arc::new(Budget::new().max_tokens(100_000)))
         .layer_model(Arc::new(TurnLimit::new(8)));
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
