@@ -233,7 +233,7 @@ struct Probe {
     pause_at_start: AtomicBool,
     recorded: Mutex<Vec<String>>,
     live: Mutex<Option<Vec<Arc<Message>>>>,
-    lineage: Mutex<Option<(Lineage, usize)>>,
+    lineage: Mutex<Option<(Lineage, u32)>>,
 }
 
 impl Probe {

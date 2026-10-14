@@ -1148,9 +1148,9 @@ fn extra_param_naming_a_provider_field_is_unsupported() {
 #[test]
 fn max_tokens_is_sent_as_max_completion_tokens() {
     let mut req = request(vec![Arc::new(Message::user("hi"))]);
-    req.params.max_tokens = Some(10);
+    req.params.max_tokens = Some(u64::from(u32::MAX) + 1);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["max_completion_tokens"], 10);
+    assert_eq!(v["max_completion_tokens"], u64::from(u32::MAX) + 1);
     assert!(v.get("max_tokens").is_none(), "{v}");
 }
 

@@ -246,6 +246,16 @@ fn stream_event_round_trip_content_delta() {
 // -----------------------------------------------------------------------------
 
 #[test]
+fn max_tokens_is_sent_as_given_or_defaulted() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["max_tokens"], 4096);
+    req.params.max_tokens = Some(u64::from(u32::MAX) + 1);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["max_tokens"], u64::from(u32::MAX) + 1);
+}
+
+#[test]
 fn user_image_emits_base64_source_block() {
     let p = provider();
     let req = request(vec![Arc::new(Message {

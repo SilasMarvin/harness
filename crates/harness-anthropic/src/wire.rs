@@ -13,7 +13,7 @@ use serde_json::Value;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
     pub model: String,
-    pub max_tokens: u32,
+    pub max_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub system: Option<String>,
     pub messages: Vec<Message>,
