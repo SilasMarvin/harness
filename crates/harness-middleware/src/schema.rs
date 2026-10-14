@@ -20,8 +20,10 @@ use serde_json::Value;
 
 /// Validates each tool call's input against the input schema its [`ToolSet`] shows the model.
 /// Invalid input fails the call before the tool runs, listing every violation, one per line, each
-/// prefixed with the JSON Pointer of the offending value (`/` for the whole input). A tool whose
-/// schema does not compile fails every call. Calls naming no known tool pass through untouched.
+/// prefixed with the JSON Pointer of the offending value (`/` for the whole input). A `null` for a
+/// property its object does not require counts as absent, and the tool receives the input as
+/// sent. A tool whose schema does not compile fails every call. Calls naming no known tool pass
+/// through untouched.
 ///
 /// A successful call's result must match the tool's
 /// [`output_schema`](harness_core::DynTool::output_schema), as a program calling the tool
@@ -119,6 +121,42 @@ fn violations(validator: &Validator, value: &Value) -> Option<String> {
     (!errors.is_empty()).then(|| errors.join("\n"))
 }
 
+/// Remove from `value` each `null` property that `schema` declares but does not require, at every
+/// depth `schema` describes. `root` resolves local `$ref`s.
+fn drop_optional_nulls(root: &Value, schema: &Value, value: &mut Value) {
+    let schema = match schema.get("$ref").and_then(Value::as_str) {
+        Some(pointer) => match pointer.strip_prefix('#').and_then(|p| root.pointer(p)) {
+            Some(target) => target,
+            None => return,
+        },
+        None => schema,
+    };
+    match value {
+        Value::Object(object) => {
+            let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+                return;
+            };
+            let required = schema.get("required").and_then(Value::as_array);
+            let required = |key: &str| required.is_some_and(|r| r.iter().any(|k| k == key));
+            object
+                .retain(|key, v| !(v.is_null() && properties.contains_key(key) && !required(key)));
+            for (key, v) in object.iter_mut() {
+                if let Some(property) = properties.get(key) {
+                    drop_optional_nulls(root, property, v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item) = schema.get("items") {
+                for v in items {
+                    drop_optional_nulls(root, item, v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[async_trait]
 impl Middleware<ToolCall> for SchemaValidation {
     async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
@@ -128,7 +166,13 @@ impl Middleware<ToolCall> for SchemaValidation {
         let name = req.name.clone();
         let input = validator(&self.inputs, &name, "input", &spec.schema)?;
         if let Some(errors) = violations(&input, &req.input) {
-            return Err(ToolError::message(format!("invalid input for tool `{name}`:\n{errors}")));
+            let mut present = req.input.clone();
+            drop_optional_nulls(&spec.schema, &spec.schema, &mut present);
+            if violations(&input, &present).is_some() {
+                return Err(ToolError::message(format!(
+                    "invalid input for tool `{name}`:\n{errors}"
+                )));
+            }
         }
         let output = output_validator(&self.outputs, &name, &tool)?;
         let value = next.run(req).await?;

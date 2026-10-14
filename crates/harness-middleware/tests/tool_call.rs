@@ -399,6 +399,65 @@ async fn schema_validation_reports_every_violation_with_its_path() {
     assert!(lines[1..].iter().any(|l| l.starts_with("- /tags/3: ")), "{text}");
 }
 
+/// Takes `{"name": string, "note"?: string, "items"?: [{"id": integer, "label"?: string}]}`, the
+/// item shape behind a `$ref`, and echoes its input.
+struct Optional;
+
+#[async_trait]
+impl DynTool for Optional {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "optional".into(),
+            description: "Takes a name and optional fields.".into(),
+            schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "note": {"type": "string"},
+                    "items": {"type": "array", "items": {"$ref": "#/$defs/Item"}},
+                },
+                "$defs": {"Item": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {"id": {"type": "integer"}, "label": {"type": "string"}},
+                }},
+            }),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        Ok(ToolValue::text(input.to_string()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_validation_reads_null_for_an_optional_property_as_absent() {
+    let input = json!({"name": "a", "note": null, "items": [{"id": 1, "label": null}]});
+    let (text, is_error) = run_one_call(
+        vec![Arc::new(Optional)],
+        Arc::new(SchemaValidation::new()),
+        "optional",
+        input.clone(),
+    )
+    .await;
+    assert!(!is_error, "got: {text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), input);
+
+    for input in [json!({"name": null}), json!({"name": "a", "items": [{"id": null}]})] {
+        let (text, is_error) = run_one_call(
+            vec![Arc::new(Optional)],
+            Arc::new(SchemaValidation::new()),
+            "optional",
+            input,
+        )
+        .await;
+        assert!(is_error, "a null for a required property is still invalid, got: {text}");
+    }
+}
+
 /// Declares the input schema `{"properties": {}}`, which has no root `type`.
 struct Untyped;
 
