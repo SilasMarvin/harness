@@ -26,9 +26,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use harness_core::AgentFinished;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
 use harness_core::ConsumerCursors;
 use harness_core::Error;
 use harness_core::Event;
@@ -384,7 +382,7 @@ async fn poll(weak: Weak<Inner>, interval: Duration) {
 
 #[async_trait]
 impl Journal for SqliteJournal {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<(), Error> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
         let mut spawned = Vec::new();
         let mut finished = Vec::new();
         let events = events
@@ -395,10 +393,10 @@ impl Journal for SqliteJournal {
                 if !event.durable() {
                     return Err(error("journal event must be durable"));
                 }
-                if event.as_any().is::<AgentSpawned>() {
-                    spawned.push(agent);
-                } else if event.as_any().is::<AgentFinished>() {
-                    finished.push(agent);
+                match **event {
+                    Event::AgentSpawned(_) => spawned.push(agent),
+                    Event::AgentFinished(_) => finished.push(agent),
+                    _ => {}
                 }
                 Ok((agent.to_string(), serde_json::to_string(event.as_ref()).map_err(error)?))
             })

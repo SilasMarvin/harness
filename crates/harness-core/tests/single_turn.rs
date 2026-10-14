@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use common::ToolLoop;
 use harness_core::Agent;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -40,7 +41,7 @@ async fn chat_emits_expected_event_sequence() {
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
-    let kinds: Vec<&str> = events.iter().map(|e| common::event_kind(&**e)).collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e.tag()).collect();
     let _ = handle.join().await.unwrap();
 
     for needed in [
@@ -113,9 +114,7 @@ async fn argument_progress_is_consumed_without_becoming_content_or_a_completed_r
             assert!(matches!(result, Err(harness_core::Error::Provider(_))));
         }
         assert_eq!(handle.snapshot().messages.len(), if completed { 2 } else { 1 });
-        assert!(
-            !journal.records().iter().any(|r| r.event.as_any().is::<harness_core::TextDelta>())
-        );
+        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::TextDelta(_))));
         harness.shutdown().await;
     }
 }

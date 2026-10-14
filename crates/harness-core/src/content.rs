@@ -1,7 +1,10 @@
 use std::any::Any;
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -11,7 +14,6 @@ use serde_json::Value;
 
 use crate::error::Error;
 use crate::error::Result;
-use crate::event::intern;
 
 /// The content of a message or tool result: an ordered list of blocks.
 pub type Content = Vec<Box<dyn Block>>;
@@ -318,6 +320,20 @@ impl Block for UnknownBlock {
     fn typetag_deserialize(&self) {}
 }
 
+/// A `'static` copy of `tag`, allocated once per distinct tag.
+fn intern(tag: &str) -> &'static str {
+    static TAGS: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
+    let mut tags = TAGS.lock();
+    match tags.get(tag) {
+        Some(interned) => interned,
+        None => {
+            let interned: &'static str = Box::leak(tag.to_owned().into_boxed_str());
+            tags.insert(interned);
+            interned
+        }
+    }
+}
+
 /// The serialized `type` tag of `block`, for naming it in errors.
 pub fn block_type(block: &dyn Block) -> &'static str {
     block.typetag_name()
@@ -443,6 +459,24 @@ mod tests {
         ];
         assert_eq!(render_text(&content), "hi\n{\"a\":[1,\"b\"]}\nscore: 3");
         assert_eq!(render_text(&[]), "");
+    }
+
+    #[test]
+    fn unregistered_tag_detection() {
+        let err = Box::<dyn Block>::deserialize(&serde_json::json!({"type": "no_such_block"}))
+            .err()
+            .unwrap();
+        assert!(is_unregistered_tag(&err, "no_such_block"), "serde/typetag message changed: {err}");
+
+        let malformed = serde_json::json!({"type": "text", "text": 1});
+        let err = Box::<dyn Block>::deserialize(&malformed).err().unwrap();
+        assert!(!is_unregistered_tag(&err, "text"), "{err}");
+
+        // A malformed block nested in a known one is not an unregistered tag.
+        let nested = serde_json::json!({"type": "tool_result", "id": "t", "is_error": false,
+            "content": [{"type": "text"}]});
+        let err = Box::<dyn Block>::deserialize(&nested).err().unwrap();
+        assert!(!is_unregistered_tag(&err, "tool_result"), "{err}");
     }
 
     #[test]

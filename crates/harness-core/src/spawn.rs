@@ -22,7 +22,7 @@ use crate::content::ToolResult;
 use crate::content::ToolUse;
 use crate::error::Error;
 use crate::error::Result;
-use crate::event::AgentSpawned;
+use crate::event::Event;
 use crate::id::AgentId;
 use crate::journal::Record;
 use crate::journal::Replay;
@@ -169,12 +169,10 @@ fn journal_error(e: Error) -> Error {
 fn first_lineage(records: &[Record]) -> Lineage {
     records
         .iter()
-        .find_map(|r| {
-            if let Some(checkpoint) = r.event.as_any().downcast_ref::<crate::ContextCheckpoint>() {
-                Some(checkpoint.lineage.clone())
-            } else {
-                r.event.as_any().downcast_ref::<AgentSpawned>().map(|s| s.lineage.clone())
-            }
+        .find_map(|r| match &*r.event {
+            Event::ContextCheckpoint(checkpoint) => Some(checkpoint.lineage.clone()),
+            Event::AgentSpawned(spawned) => Some(spawned.lineage.clone()),
+            _ => None,
         })
         .unwrap_or_default()
 }
@@ -198,7 +196,7 @@ pub(crate) async fn check_unchanged(
     let records = load_records(runtime, agent).await?;
     let mut later = records.iter().filter(|r| r.seq > through);
     match (later.next(), later.next()) {
-        (Some(only), None) if only.event.as_any().is::<AgentSpawned>() => Ok(()),
+        (Some(only), None) if matches!(*only.event, Event::AgentSpawned(_)) => Ok(()),
         (None, _) => Err(Error::Journal(format!(
             "agent {agent}: the journal did not return the resume's AgentSpawned after appending it"
         ))),

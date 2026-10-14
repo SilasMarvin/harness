@@ -483,7 +483,7 @@ impl Drop for Reservation {
             self.inbox.shared.finish();
             if let Some(events) = self.events.as_ref().and_then(Weak::upgrade) {
                 for event in dropped {
-                    events.emit(Arc::new(event));
+                    events.emit(Arc::new(event.into()));
                 }
             }
         }

@@ -345,7 +345,7 @@ impl Cx {
     /// [`Error::Closed`] once the agent's `AgentFinished` is recorded.
     pub async fn record<E: CustomEvent>(&self, event: &E) -> Result<()> {
         let event = self.custom(event, true)?;
-        self.inner.writer.record(&self.inner.rt, vec![Arc::new(event)]).await
+        self.inner.writer.record(&self.inner.rt, vec![Arc::new(event.into())]).await
     }
 
     fn custom<E: CustomEvent>(&self, event: &E, durable: bool) -> Result<Custom> {
@@ -354,8 +354,8 @@ impl Cx {
     }
 
     /// Send an event the runtime built for this agent.
-    pub(crate) fn telemetry<E: Event>(&self, event: E) {
-        self.inner.events.emit(Arc::new(event));
+    pub(crate) fn telemetry(&self, event: impl Into<Event>) {
+        self.inner.events.emit(Arc::new(event.into()));
     }
 
     /// The runtime extension of type `T`, registered with

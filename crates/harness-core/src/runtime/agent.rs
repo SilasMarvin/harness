@@ -200,7 +200,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.router.unregister(self.id);
         for dropped in self.inbox.discard_queued(self.id) {
-            self.events.emit(Arc::new(dropped));
+            self.events.emit(Arc::new(dropped.into()));
         }
         self.inbox.finish();
     }
@@ -273,18 +273,22 @@ impl Terminal<Spawn> for SpawnTerminal {
         let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();
 
-        let spawned: Arc<dyn Event> = Arc::new(AgentSpawned {
+        let spawned = Arc::new(Event::from(AgentSpawned {
             agent: child_id,
             lineage: req.lineage,
             policy: policy.name().into_owned(),
             name,
             resumed: is_resumed,
             tool_use: req.tool_use,
-        });
+        }));
         let appended_events = appended.iter().map(|m| {
             let message = m.clone();
-            Arc::new(MessageAppended { agent: child_id, message, usage: None, stop: None })
-                as Arc<dyn Event>
+            Arc::new(Event::from(MessageAppended {
+                agent: child_id,
+                message,
+                usage: None,
+                stop: None,
+            }))
         });
         match req.resumed_through {
             None => {

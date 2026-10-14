@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use common::ToolLoop;
+use harness_core::Event;
 use harness_core::*;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -111,7 +112,7 @@ async fn a_nested_call_runs_through_the_tool_chain_and_stays_out_of_the_history(
     assert_eq!(requests[1].messages.len(), 3, "user, tool use, one tool result");
     let mut completed = Vec::new();
     while let Some(event) = events.recv().await {
-        if let Some(done) = event.as_any().downcast_ref::<ToolCallCompleted>() {
+        if let Event::ToolCallCompleted(done) = event.as_ref() {
             completed.push(done.tool_use.clone());
         }
     }
@@ -224,18 +225,17 @@ async fn a_nested_calls_sub_agents_record_the_model_tool_use_and_end_with_the_ca
     let records = journal.records();
     let spawned_event = records
         .iter()
-        .find_map(|r| r.event.as_any().downcast_ref::<AgentSpawned>().filter(|s| s.agent == child))
+        .find_map(|r| match &*r.event {
+            Event::AgentSpawned(s) if s.agent == child => Some(s),
+            _ => None,
+        })
         .unwrap();
     assert_eq!(spawned_event.tool_use.as_deref(), Some("c1"));
     let seq = |is: &dyn Fn(&Record) -> bool| records.iter().find(|r| is(r)).unwrap().seq;
-    let child_finished = seq(&|r| {
-        r.event.as_any().downcast_ref::<AgentFinished>().is_some_and(|f| f.agent == child)
-    });
-    let result_appended = seq(&|r| {
-        r.event
-            .as_any()
-            .downcast_ref::<MessageAppended>()
-            .is_some_and(|m| m.agent == handle.id() && m.message.role == Role::Tool)
+    let child_finished = seq(&|r| matches!(&*r.event, Event::AgentFinished(f) if f.agent == child));
+    let result_appended = seq(&|r| match &*r.event {
+        Event::MessageAppended(m) => m.agent == handle.id() && m.message.role == Role::Tool,
+        _ => false,
     });
     assert!(child_finished < result_appended);
 }

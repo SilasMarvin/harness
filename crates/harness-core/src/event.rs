@@ -1,12 +1,11 @@
-use std::any::Any;
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::LazyLock;
 
-use parking_lot::Mutex;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::de::Error as _;
+use serde::ser::SerializeMap as _;
 use serde_json::Map;
 use serde_json::Value;
 use uuid::Uuid;
@@ -19,61 +18,134 @@ use crate::lineage::Lineage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
 
-/// Something that happened in the runtime. A [durable](Event::durable) event is journaled before
-/// the agent proceeds: the runtime records [`AgentSpawned`], [`MessageAppended`], and
-/// [`AgentFinished`], and an agent records its own custom durable events. Every other event is
-/// telemetry, delivered to subscribers best-effort and never journaled.
-///
-/// Only core defines event types; an extension defines a [`CustomEvent`], which travels as a
-/// [`Custom`] event.
-#[typetag::serde(tag = "event")]
-pub trait Event: sealed::Sealed + std::fmt::Debug + Send + Sync + 'static {
+macro_rules! events {
+    ($($variant:ident = $tag:literal,)*) => {
+        /// Something that happened in the runtime, serialized as a JSON object of its payload's
+        /// fields and its [`tag`](Self::tag) under `event`. A [durable](Self::durable) event is
+        /// journaled before the agent proceeds; every other event is telemetry, sent to
+        /// subscribers best-effort and never journaled. An extension's events travel as
+        /// [`Custom`].
+        #[derive(Debug, Serialize)]
+        #[serde(tag = "event")]
+        #[non_exhaustive]
+        pub enum Event {
+            $(
+                #[doc = concat!("A [`", stringify!($variant), "`] event.")]
+                #[serde(rename = $tag)]
+                $variant($variant),
+            )*
+            /// An event with a tag this build does not know.
+            #[serde(untagged)]
+            Unknown(UnknownEvent),
+        }
+
+        impl Event {
+            /// The event's serialized tag, such as `"message_appended"`.
+            pub fn tag(&self) -> &str {
+                match self {
+                    $(Event::$variant(_) => $tag,)*
+                    Event::Unknown(event) => event.tag(),
+                }
+            }
+
+            /// The event tagged `tag` with fields `data`, [`Event::Unknown`] for an unknown tag.
+            fn from_tagged(tag: String, data: Map<String, Value>) -> Result<Self, String> {
+                let known = match tag.as_str() {
+                    $($tag => $variant::deserialize(Value::Object(data)).map(Event::$variant),)*
+                    _ => return UnknownEvent::new(tag, data).map(Event::Unknown),
+                };
+                known.map_err(|e| format!("event `{tag}`: {e}"))
+            }
+        }
+
+        $(
+            impl From<$variant> for Event {
+                fn from(event: $variant) -> Self {
+                    Event::$variant(event)
+                }
+            }
+        )*
+    };
+}
+
+events! {
+    AgentSpawned = "agent_spawned",
+    ContextCheckpoint = "context_checkpoint",
+    AgentFinished = "agent_finished",
+    ModelCallStarted = "model_call_started",
+    ModelAttempt = "model_attempt",
+    ModelAttemptFailed = "model_attempt_failed",
+    ThinkingDelta = "thinking_delta",
+    TextDelta = "text_delta",
+    MessageAppended = "message_appended",
+    ToolCallRequested = "tool_call_requested",
+    ToolCallCompleted = "tool_call_completed",
+    ModelCallCompleted = "model_call_completed",
+    ModelCallFailed = "model_call_failed",
+    DeliveryDropped = "delivery_dropped",
+    Lagged = "lagged",
+    Custom = "custom",
+}
+
+impl Event {
     /// The agent the event belongs to; `None` for an event about the runtime as a whole, such as
     /// [`Lagged`].
-    fn agent(&self) -> Option<AgentId>;
-
-    /// Whether the runtime journals this event.
-    fn durable(&self) -> bool {
-        false
+    pub fn agent(&self) -> Option<AgentId> {
+        match self {
+            Event::AgentSpawned(AgentSpawned { agent, .. })
+            | Event::ContextCheckpoint(ContextCheckpoint { agent, .. })
+            | Event::AgentFinished(AgentFinished { agent, .. })
+            | Event::ModelCallStarted(ModelCallStarted { agent, .. })
+            | Event::ModelAttempt(ModelAttempt { agent, .. })
+            | Event::ModelAttemptFailed(ModelAttemptFailed { agent, .. })
+            | Event::ThinkingDelta(ThinkingDelta { agent, .. })
+            | Event::TextDelta(TextDelta { agent, .. })
+            | Event::MessageAppended(MessageAppended { agent, .. })
+            | Event::ToolCallRequested(ToolCallRequested { agent, .. })
+            | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
+            | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
+            | Event::ModelCallFailed(ModelCallFailed { agent, .. })
+            | Event::DeliveryDropped(DeliveryDropped { agent, .. })
+            | Event::Custom(Custom { agent, .. }) => Some(*agent),
+            Event::Lagged(_) => None,
+            Event::Unknown(event) => event.agent,
+        }
     }
 
-    /// The event as `Any`, for downcasting to its concrete type.
-    fn as_any(&self) -> &dyn Any;
+    /// Whether the runtime journals this event.
+    pub fn durable(&self) -> bool {
+        match self {
+            Event::AgentSpawned(_)
+            | Event::ContextCheckpoint(_)
+            | Event::AgentFinished(_)
+            | Event::MessageAppended(_)
+            | Event::Unknown(_) => true,
+            Event::Custom(custom) => custom.durable,
+            _ => false,
+        }
+    }
 }
 
-mod sealed {
-    /// Implemented only by core's event types, so no other crate can implement
-    /// [`Event`](super::Event).
-    pub trait Sealed {}
-}
-
-macro_rules! sealed {
-    ($($event:ty),* $(,)?) => { $(impl sealed::Sealed for $event {})* };
-}
-
-sealed!(
-    AgentSpawned,
-    ContextCheckpoint,
-    AgentFinished,
-    ModelCallStarted,
-    ModelAttempt,
-    ModelAttemptFailed,
-    ThinkingDelta,
-    TextDelta,
-    MessageAppended,
-    ToolCallRequested,
-    ToolCallCompleted,
-    ModelCallCompleted,
-    ModelCallFailed,
-    DeliveryDropped,
-    Lagged,
-    Custom,
-    UnknownEvent,
-);
-
-/// The serialized `event` tag of `event`, such as `message_appended`.
-pub fn event_type(event: &dyn Event) -> &'static str {
-    event.typetag_name()
+/// An unknown tag reads as [`Event::Unknown`]; any other malformed event is an error.
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let mut data = match Value::deserialize(de)? {
+            Value::Object(data) => data,
+            other => {
+                return Err(D::Error::custom(format!(
+                    "an event must be a JSON object, got: {other}"
+                )));
+            }
+        };
+        let tag = match data.shift_remove("event") {
+            Some(Value::String(tag)) => tag,
+            Some(other) => {
+                return Err(D::Error::custom(format!("event tag must be a string, got: {other}")));
+            }
+            None => return Err(D::Error::missing_field("event")),
+        };
+        Event::from_tagged(tag, data).map_err(D::Error::custom)
+    }
 }
 
 /// Durable: an agent was spawned or resumed.
@@ -95,19 +167,6 @@ pub struct AgentSpawned {
     /// The parent's tool use whose call spawned the agent, if a tool spawned it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use: Option<String>,
-}
-
-#[typetag::serde(name = "agent_spawned")]
-impl Event for AgentSpawned {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn durable(&self) -> bool {
-        true
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// Durable: an agent's history was replaced, by
@@ -132,19 +191,6 @@ pub struct ContextCheckpoint {
     /// The usage of the call that produced that reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<Usage>,
-}
-
-#[typetag::serde(name = "context_checkpoint")]
-impl Event for ContextCheckpoint {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn durable(&self) -> bool {
-        true
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// Durable: an agent's policy returned and the agent stopped running.
@@ -172,19 +218,6 @@ where
     Option::<T>::deserialize(de)
 }
 
-#[typetag::serde(name = "agent_finished")]
-impl Event for AgentFinished {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn durable(&self) -> bool {
-        true
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
 /// Telemetry: a model call is starting: a [`Session::call`](crate::Session::call) or a
 /// [`Session::sample`](crate::Session::sample). Every call then ends with exactly one
 /// [`ModelCallCompleted`] or [`ModelCallFailed`].
@@ -198,16 +231,6 @@ pub struct ModelCallStarted {
     /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
     /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
     pub turn: Option<u32>,
-}
-
-#[typetag::serde(name = "model_call_started")]
-impl Event for ModelCallStarted {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// Telemetry: the model terminal is sending a request to the provider. A middleware that retries
@@ -228,16 +251,6 @@ pub struct ModelAttempt {
     pub model: Option<String>,
 }
 
-#[typetag::serde(name = "model_attempt")]
-impl Event for ModelAttempt {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
 /// Telemetry: an attempt reported by [`ModelAttempt`] failed. Its streamed deltas are void; a
 /// middleware may retry with a new attempt.
 #[derive(Debug, Serialize, Deserialize)]
@@ -253,16 +266,6 @@ pub struct ModelAttemptFailed {
     pub error: String,
 }
 
-#[typetag::serde(name = "model_attempt_failed")]
-impl Event for ModelAttemptFailed {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
 /// Telemetry: a piece of streamed model reasoning.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ThinkingDelta {
@@ -275,16 +278,6 @@ pub struct ThinkingDelta {
     pub text: String,
 }
 
-#[typetag::serde(name = "thinking_delta")]
-impl Event for ThinkingDelta {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
 /// Telemetry: a piece of streamed model text.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TextDelta {
@@ -295,16 +288,6 @@ pub struct TextDelta {
     pub call: u64,
     /// The streamed text.
     pub text: String,
-}
-
-#[typetag::serde(name = "text_delta")]
-impl Event for TextDelta {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// Durable: a message was appended to an agent's history.
@@ -323,19 +306,6 @@ pub struct MessageAppended {
     pub stop: Option<StopReason>,
 }
 
-#[typetag::serde(name = "message_appended")]
-impl Event for MessageAppended {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn durable(&self) -> bool {
-        true
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
 /// Telemetry: the model asked for a tool call.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ToolCallRequested {
@@ -347,16 +317,6 @@ pub struct ToolCallRequested {
     pub name: String,
     /// The tool's arguments.
     pub input: serde_json::Value,
-}
-
-#[typetag::serde(name = "tool_call_requested")]
-impl Event for ToolCallRequested {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// Telemetry: a tool call finished, successfully or not, and its result was appended.
@@ -374,16 +334,6 @@ pub struct ToolCallCompleted {
     pub content: Content,
     /// Whether the tool result is an error.
     pub is_error: bool,
-}
-
-#[typetag::serde(name = "tool_call_completed")]
-impl Event for ToolCallCompleted {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// Telemetry: a model call succeeded. For a [`Session::call`](crate::Session::call) its reply has
@@ -404,16 +354,6 @@ pub struct ModelCallCompleted {
     pub usage: Usage,
 }
 
-#[typetag::serde(name = "model_call_completed")]
-impl Event for ModelCallCompleted {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
 /// Telemetry: a model call failed or was cancelled, and appended nothing.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModelCallFailed {
@@ -429,16 +369,6 @@ pub struct ModelCallFailed {
     pub error: String,
 }
 
-#[typetag::serde(name = "model_call_failed")]
-impl Event for ModelCallFailed {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
 /// Telemetry: a delivery queued in an agent's inbox was discarded without being handled, though
 /// its `send` had succeeded. A request's sender also learns of it from its failed `request`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -451,16 +381,6 @@ pub struct DeliveryDropped {
     pub correlation: Option<Uuid>,
     /// Why it was discarded.
     pub reason: DropReason,
-}
-
-#[typetag::serde(name = "delivery_dropped")]
-impl Event for DeliveryDropped {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// Why a [`DeliveryDropped`] delivery was discarded.
@@ -490,16 +410,6 @@ pub enum DropReason {
 pub struct Lagged {
     /// Number of events discarded.
     pub dropped: u64,
-}
-
-#[typetag::serde(name = "lagged")]
-impl Event for Lagged {
-    fn agent(&self) -> Option<AgentId> {
-        None
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// An event type an extension defines: a value it sends with [`Cx::emit`](crate::Cx::emit) as
@@ -533,39 +443,18 @@ impl Custom {
     }
 }
 
-#[typetag::serde(name = "custom")]
-impl Event for Custom {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn durable(&self) -> bool {
-        self.durable
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// An event whose tag is not registered in this process, kept verbatim. It serializes back to the
-/// JSON it was read from, original tag included, so re-saving or forwarding it loses nothing.
-/// Deserializing a [`Record`](crate::Record) produces it for an unregistered tag.
+/// An event whose tag this build does not know, kept verbatim: it serializes back to the JSON it
+/// was read from, original tag included. It is durable.
 #[derive(Debug)]
 pub struct UnknownEvent {
     agent: Option<AgentId>,
-    tag: &'static str,
+    tag: String,
     data: Map<String, Value>,
 }
 
 impl UnknownEvent {
-    /// `data` is the event's JSON object, holding its `event` tag and, optionally, `agent`.
-    pub(crate) fn from_json(data: Value) -> Result<Self, String> {
-        let Value::Object(mut data) = data else {
-            return Err(format!("an event must be a JSON object, got: {data}"));
-        };
-        let tag = match data.remove("event") {
-            Some(Value::String(tag)) => intern(&tag),
-            other => return Err(format!("event tag must be a string, got: {other:?}")),
-        };
+    /// `data` is the event's JSON object without its tag.
+    fn new(tag: String, data: Map<String, Value>) -> Result<Self, String> {
         let agent = data.get("agent").cloned().unwrap_or(Value::Null);
         let agent =
             serde_json::from_value(agent).map_err(|e| format!("event `{tag}`: agent: {e}"))?;
@@ -574,7 +463,7 @@ impl UnknownEvent {
 
     /// The event's original tag.
     pub fn tag(&self) -> &str {
-        self.tag
+        &self.tag
     }
 
     /// The event's fields, excluding its tag.
@@ -583,42 +472,13 @@ impl UnknownEvent {
     }
 }
 
-// Writes the event's fields; the `Event` serializer adds the `event` tag.
 impl Serialize for UnknownEvent {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-        self.data.serialize(ser)
-    }
-}
-
-// Implemented by hand rather than with `#[typetag::serde]`: the tag written on serialization is
-// the original one, and `UnknownEvent` is never looked up by tag when deserializing. It is durable
-// because only journals, which hold durable events, produce it.
-impl Event for UnknownEvent {
-    fn agent(&self) -> Option<AgentId> {
-        self.agent
-    }
-    fn durable(&self) -> bool {
-        true
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn typetag_name(&self) -> &'static str {
-        self.tag
-    }
-    fn typetag_deserialize(&self) {}
-}
-
-/// A `'static` copy of `tag`, allocated once per distinct tag.
-pub(crate) fn intern(tag: &str) -> &'static str {
-    static TAGS: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
-    let mut tags = TAGS.lock();
-    match tags.get(tag) {
-        Some(interned) => interned,
-        None => {
-            let interned: &'static str = Box::leak(tag.to_owned().into_boxed_str());
-            tags.insert(interned);
-            interned
+        let mut map = ser.serialize_map(Some(self.data.len() + 1))?;
+        map.serialize_entry("event", &self.tag)?;
+        for (key, value) in &self.data {
+            map.serialize_entry(key, value)?;
         }
+        map.end()
     }
 }

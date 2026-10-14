@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_core::Event;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Session;
@@ -36,11 +35,6 @@ impl Policy for ToolLoop {
             }
         }
     }
-}
-
-/// The event's typetag name.
-pub fn event_kind(ev: &dyn Event) -> &'static str {
-    harness_core::event_type(ev)
 }
 
 pub struct PanicTool;

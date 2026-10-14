@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::DynTool;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Role;
@@ -222,10 +223,8 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
     let terminal_finished = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let event = events.recv().await.unwrap();
-            if event
-                .as_any()
-                .downcast_ref::<harness_core::ToolCallCompleted>()
-                .is_some_and(|done| done.tool_use == "terminal")
+            if let Event::ToolCallCompleted(done) = event.as_ref()
+                && done.tool_use == "terminal"
             {
                 break;
             }

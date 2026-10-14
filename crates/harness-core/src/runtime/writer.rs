@@ -37,11 +37,7 @@ impl Writer {
     /// the agent has finished; any journal failure is an [`Error::Journal`]. After one write has
     /// failed, every later write fails with that error, so nothing is journaled after a gap but
     /// the agent's `AgentFinished`.
-    pub(crate) async fn record(
-        &self,
-        rt: &RuntimeShared,
-        events: Vec<Arc<dyn Event>>,
-    ) -> Result<()> {
+    pub(crate) async fn record(&self, rt: &RuntimeShared, events: Vec<Arc<Event>>) -> Result<()> {
         let state = self.state.clone().lock_owned().await;
         if state.finished {
             return Err(Error::Closed);
@@ -78,7 +74,7 @@ impl Writer {
         let message = result.as_ref().ok().cloned();
         let error = result.as_ref().err().map(ToString::to_string);
         let finished = AgentFinished { agent, message, error: error.clone(), cancel_cause };
-        match Self::write(rt, state, vec![Arc::new(finished)]).await {
+        match Self::write(rt, state, vec![Arc::new(finished.into())]).await {
             Ok(()) => result,
             Err(Error::Journal(e)) => Err(Error::Journal(match error {
                 Some(agent_error) => format!("{e} (the agent had failed: {agent_error})"),
@@ -91,7 +87,7 @@ impl Writer {
     async fn write(
         rt: &RuntimeShared,
         mut state: tokio::sync::OwnedMutexGuard<WriteState>,
-        events: Vec<Arc<dyn Event>>,
+        events: Vec<Arc<Event>>,
     ) -> Result<()> {
         let journal = rt.journal();
         let bus = rt.events.clone();

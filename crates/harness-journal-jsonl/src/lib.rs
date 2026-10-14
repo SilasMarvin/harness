@@ -160,7 +160,7 @@ impl Journal for JsonlJournal {
     ///
     /// Cancel-safe: once the journal's lock is acquired, the write, `fsync`, and index update run
     /// to completion on their own task even if this future is dropped.
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<(), Error> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
         if events.is_empty() {
             return Ok(());
         }
@@ -171,7 +171,7 @@ impl Journal for JsonlJournal {
                 None => Err(Error::Journal(format!(
                     "{}: `{}` belongs to no agent and cannot be journaled",
                     self.path.display(),
-                    event.typetag_name()
+                    event.tag()
                 ))),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -233,7 +233,7 @@ fn open_state(state: &Weak<Mutex<State>>, path: &Path) -> Result<Arc<Mutex<State
 async fn append_locked(
     mut state: OwnedMutexGuard<State>,
     path: PathBuf,
-    events: Vec<(AgentId, Arc<dyn Event>)>,
+    events: Vec<(AgentId, Arc<Event>)>,
 ) -> Result<(), Error> {
     if state.poisoned {
         return Err(Error::Journal(format!(

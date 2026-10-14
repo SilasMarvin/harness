@@ -29,7 +29,6 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
-use harness_core::ToolCallCompleted;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
@@ -120,10 +119,10 @@ async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued()
     let early = tokio::time::timeout(Duration::from_millis(250), async {
         while !completed || !appended {
             let event = events.recv().await.unwrap();
-            if let Some(done) = event.as_any().downcast_ref::<ToolCallCompleted>() {
+            if let Event::ToolCallCompleted(done) = event.as_ref() {
                 completed |= done.tool_use == "a";
             }
-            if let Some(append) = event.as_any().downcast_ref::<MessageAppended>() {
+            if let Event::MessageAppended(append) = event.as_ref() {
                 appended |= results(std::slice::from_ref(&append.message))
                     == [("a".into(), "a".into(), false)];
             }
@@ -171,17 +170,21 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
             is_error: false,
         }]),
     ];
-    let mut events: Vec<Arc<dyn Event>> = vec![Arc::new(AgentSpawned {
+    let mut events: Vec<Arc<Event>> = vec![Arc::new(Event::from(AgentSpawned {
         agent: id,
         lineage: Lineage::root(),
         policy: "tool_loop".into(),
         name: None,
         resumed: false,
         tool_use: None,
-    })];
+    }))];
     events.extend(messages.into_iter().map(|message| {
-        Arc::new(MessageAppended { agent: id, message: Arc::new(message), usage: None, stop: None })
-            as Arc<dyn Event>
+        Arc::new(Event::from(MessageAppended {
+            agent: id,
+            message: Arc::new(message),
+            usage: None,
+            stop: None,
+        }))
     }));
     journal.append(&events).await.unwrap();
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("resumed")]));
@@ -281,7 +284,7 @@ async fn reversed_completions_are_appended_once_in_observed_completion_order() {
     let early = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let event = events.recv().await.unwrap();
-            if event.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
+            if matches!(event.as_ref(), Event::MessageAppended(m) if {
                 results(std::slice::from_ref(&m.message)) == [("b".into(), "a".into(), false)]
             }) {
                 break;
@@ -346,12 +349,9 @@ struct FailingToolAppend {
 
 #[async_trait]
 impl Journal for FailingToolAppend {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
         if events.iter().any(|event| {
-            event
-                .as_any()
-                .downcast_ref::<MessageAppended>()
-                .is_some_and(|m| m.message.role == Role::Tool)
+            matches!(event.as_ref(), Event::MessageAppended(m) if m.message.role == Role::Tool)
         }) && !self.failed.swap(true, Ordering::SeqCst)
         {
             self.entered.notify_one();
@@ -425,13 +425,10 @@ struct HeldToolAppend {
 
 #[async_trait]
 impl Journal for HeldToolAppend {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
         self.inner.append(events).await?;
         if events.iter().any(|event| {
-            event
-                .as_any()
-                .downcast_ref::<MessageAppended>()
-                .is_some_and(|m| m.message.role == Role::Tool)
+            matches!(event.as_ref(), Event::MessageAppended(m) if m.message.role == Role::Tool)
         }) && !self.held.swap(true, Ordering::SeqCst)
         {
             self.entered.notify_one();

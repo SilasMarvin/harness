@@ -17,6 +17,7 @@ use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Middleware;
@@ -180,8 +181,9 @@ async fn execute(
     let parents = journal.events_of(parent);
     let history = parents
         .iter()
-        .filter_map(|e| {
-            e.as_any().downcast_ref::<harness_core::MessageAppended>().map(|e| e.message.clone())
+        .filter_map(|e| match e.as_ref() {
+            Event::MessageAppended(e) => Some(e.message.clone()),
+            _ => None,
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -576,17 +578,12 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
     let seq = |found: &dyn Fn(&harness_core::Record) -> bool| {
         records.iter().find(|r| found(r)).map(|r| r.seq).expect("recorded")
     };
-    let child_finished = seq(&|r| {
-        r.event
-            .as_any()
-            .downcast_ref::<harness_core::AgentFinished>()
-            .is_some_and(|f| f.agent == child)
-    });
-    let code_result = seq(&|r| {
-        r.event
-            .as_any()
-            .downcast_ref::<harness_core::MessageAppended>()
-            .is_some_and(|m| m.agent == handle.id() && m.message.role == harness_core::Role::Tool)
+    let child_finished = seq(&|r| matches!(&*r.event, Event::AgentFinished(f) if f.agent == child));
+    let code_result = seq(&|r| match &*r.event {
+        Event::MessageAppended(m) => {
+            m.agent == handle.id() && m.message.role == harness_core::Role::Tool
+        }
+        _ => false,
     });
     ensure!(child_finished < code_result, "the sub-agent outlived the code tool's call");
     Ok(())

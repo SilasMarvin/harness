@@ -94,7 +94,7 @@ struct Released;
 
 #[async_trait]
 impl Journal for Released {
-    async fn append(&self, _events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, _events: &[Arc<Event>]) -> Result<()> {
         Err(Error::ShutDown)
     }
     fn load(&self, _agent: AgentId) -> futures::stream::BoxStream<'static, Result<Record>> {

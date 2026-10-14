@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use harness_core::AgentFinished;
 use harness_core::AgentSpawned;
+use harness_core::Event;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
@@ -67,11 +68,11 @@ fn blocks_round_trip() {
 #[test]
 fn events_round_trip_with_stable_tags() {
     let agent = harness_core::AgentId::new();
-    let cases: Vec<(&str, serde_json::Value, Box<dyn harness_core::Event>)> = vec![
+    let cases: Vec<(&str, serde_json::Value, Event)> = vec![
         (
             "agent_spawned",
             json!({}),
-            Box::new(AgentSpawned {
+            Event::from(AgentSpawned {
                 agent,
                 lineage: Lineage::root(),
                 policy: "Chat".into(),
@@ -83,22 +84,22 @@ fn events_round_trip_with_stable_tags() {
         (
             "agent_finished",
             json!({}),
-            Box::new(AgentFinished { agent, message: None, error: None, cancel_cause: None }),
+            Event::from(AgentFinished { agent, message: None, error: None, cancel_cause: None }),
         ),
         (
             "model_call_started",
             json!({"turn": 1}),
-            Box::new(ModelCallStarted { agent, call: 1, turn: Some(1) }),
+            Event::from(ModelCallStarted { agent, call: 1, turn: Some(1) }),
         ),
         (
             "text_delta",
             json!({"text": "x"}),
-            Box::new(TextDelta { agent, call: 1, text: "x".into() }),
+            Event::from(TextDelta { agent, call: 1, text: "x".into() }),
         ),
         (
             "message_appended",
             json!({}),
-            Box::new(MessageAppended {
+            Event::from(MessageAppended {
                 agent,
                 message: Arc::new(Message::user("hi")),
                 usage: None,
@@ -108,7 +109,7 @@ fn events_round_trip_with_stable_tags() {
         (
             "tool_call_requested",
             json!({"id": "c1", "name": "echo"}),
-            Box::new(ToolCallRequested {
+            Event::from(ToolCallRequested {
                 agent,
                 tool_use: "c1".into(),
                 name: "echo".into(),
@@ -118,7 +119,7 @@ fn events_round_trip_with_stable_tags() {
         (
             "tool_call_completed",
             json!({"id": "c1", "is_error": false}),
-            Box::new(ToolCallCompleted {
+            Event::from(ToolCallCompleted {
                 agent,
                 tool_use: "c1".into(),
                 name: "echo".into(),
@@ -129,7 +130,7 @@ fn events_round_trip_with_stable_tags() {
         (
             "model_call_completed",
             json!({"turn": 1, "stop": "end_turn"}),
-            Box::new(ModelCallCompleted {
+            Event::from(ModelCallCompleted {
                 agent,
                 call: 1,
                 turn: Some(1),
@@ -139,7 +140,7 @@ fn events_round_trip_with_stable_tags() {
         ),
     ];
     for (tag, _expected_extras, ev) in cases {
-        let trait_obj: &dyn harness_core::Event = ev.as_ref();
+        let trait_obj: &Event = &ev;
         let serialized = serde_json::to_value(trait_obj).unwrap();
         assert_eq!(serialized["event"], tag, "tag mismatch for {tag}");
     }
@@ -155,8 +156,8 @@ fn arc_message_round_trips_inside_message_appended() {
         usage: None,
         stop: None,
     };
-    let boxed: Box<dyn harness_core::Event> = Box::new(ev);
-    let trait_obj: &dyn harness_core::Event = boxed.as_ref();
+    let event = Event::from(ev);
+    let trait_obj: &Event = &event;
     let v = serde_json::to_value(trait_obj).unwrap();
     assert_eq!(v["event"], "message_appended", "got: {v}");
     let s = serde_json::to_string(trait_obj).unwrap();
@@ -234,7 +235,7 @@ fn usage_total_input_counts_cached_tokens() {
 fn agent_spawned_written_with_a_parent_fails_to_load() {
     let (agent, parent) = (harness_core::AgentId::new(), harness_core::AgentId::new());
     let old = json!({"event": "agent_spawned", "agent": agent, "parent": parent, "policy": "p"});
-    let err = serde_json::from_value::<Box<dyn harness_core::Event>>(old).err().unwrap();
+    let err = serde_json::from_value::<Event>(old).err().unwrap();
     assert!(err.to_string().contains("lineage"), "got: {err}");
 }
 
@@ -242,7 +243,7 @@ fn agent_spawned_written_with_a_parent_fails_to_load() {
 fn agent_spawned_round_trips_its_lineage() {
     let (agent, parent) = (harness_core::AgentId::new(), harness_core::AgentId::new());
     let lineage = Lineage::root().child(parent);
-    let event: Box<dyn harness_core::Event> = Box::new(AgentSpawned {
+    let event = Event::from(AgentSpawned {
         agent,
         lineage: lineage.clone(),
         policy: "p".into(),
@@ -250,10 +251,11 @@ fn agent_spawned_round_trips_its_lineage() {
         resumed: true,
         tool_use: Some("toolu_1".into()),
     });
-    let json = serde_json::to_value(&*event).unwrap();
+    let json = serde_json::to_value(&event).unwrap();
     assert_eq!(json["lineage"], json!({"ancestors": [parent]}));
-    let back: Box<dyn harness_core::Event> = serde_json::from_value(json).unwrap();
-    assert_eq!(back.as_any().downcast_ref::<AgentSpawned>().unwrap().lineage, lineage);
+    let back: Event = serde_json::from_value(json).unwrap();
+    let Event::AgentSpawned(back) = back else { panic!("{back:?}") };
+    assert_eq!(back.lineage, lineage);
 }
 
 #[test]
@@ -261,31 +263,32 @@ fn agent_spawned_journaled_without_a_name_loads_unnamed() {
     let agent = harness_core::AgentId::new();
     let old = json!({"event": "agent_spawned", "agent": agent, "lineage": {"ancestors": []},
         "policy": "p"});
-    let event: Box<dyn harness_core::Event> = serde_json::from_value(old).unwrap();
-    assert_eq!(event.as_any().downcast_ref::<AgentSpawned>().unwrap().name, None);
+    let event: Event = serde_json::from_value(old).unwrap();
+    let Event::AgentSpawned(event) = event else { panic!("{event:?}") };
+    assert_eq!(event.name, None);
 }
 
 #[test]
 fn agent_finished_requires_its_message_and_cancel_cause() {
     let agent = harness_core::AgentId::new();
     let old = json!({"event": "agent_finished", "agent": agent, "message": null, "error": null});
-    let err = serde_json::from_value::<Box<dyn harness_core::Event>>(old).err().unwrap();
+    let err = serde_json::from_value::<Event>(old).err().unwrap();
     assert!(err.to_string().contains("cancel_cause"), "got: {err}");
     let old =
         json!({"event": "agent_finished", "agent": agent, "error": null, "cancel_cause": null});
-    let err = serde_json::from_value::<Box<dyn harness_core::Event>>(old).err().unwrap();
+    let err = serde_json::from_value::<Event>(old).err().unwrap();
     assert!(err.to_string().contains("message"), "got: {err}");
 
-    let finished: Box<dyn harness_core::Event> = Box::new(AgentFinished {
+    let finished = Event::from(AgentFinished {
         agent,
         message: None,
         error: Some("the harness is shut down".into()),
         cancel_cause: Some(Stop::ShutDown),
     });
-    let json = serde_json::to_value(&*finished).unwrap();
+    let json = serde_json::to_value(&finished).unwrap();
     assert_eq!(json["cancel_cause"], "shut_down");
-    let back: Box<dyn harness_core::Event> = serde_json::from_value(json).unwrap();
-    let back = back.as_any().downcast_ref::<AgentFinished>().unwrap();
+    let back: Event = serde_json::from_value(json).unwrap();
+    let Event::AgentFinished(back) = back else { panic!("{back:?}") };
     assert_eq!(back.cancel_cause, Some(Stop::ShutDown));
 }
 
@@ -296,7 +299,7 @@ fn a_journaled_agent_finished_with_a_cancel_cause_loads_and_saves_unchanged() {
             r#"{{"seq":3,"ts_millis":1700000000000,"event":{{"event":"agent_finished","agent":"0191e4f2-7c1a-7d3e-8a55-2b6f0c9d1e47","message":null,"error":"cancelled","cancel_cause":"{name}"}}}}"#
         );
         let record: Record = serde_json::from_str(&line).unwrap();
-        let finished = record.event.as_any().downcast_ref::<AgentFinished>().unwrap();
+        let Event::AgentFinished(finished) = &*record.event else { panic!("{:?}", record.event) };
         assert_eq!(finished.cancel_cause, Some(cause));
         assert_eq!(serde_json::to_string(&record).unwrap(), line);
     }

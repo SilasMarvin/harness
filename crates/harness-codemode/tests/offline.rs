@@ -20,6 +20,7 @@ use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Image;
 use harness_core::Message;
@@ -394,11 +395,9 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
     let history = journal
         .records()
         .iter()
-        .filter_map(|r| {
-            r.event
-                .as_any()
-                .downcast_ref::<harness_core::MessageAppended>()
-                .map(|e| e.message.clone())
+        .filter_map(|r| match &*r.event {
+            Event::MessageAppended(e) => Some(e.message.clone()),
+            _ => None,
         })
         .collect::<Vec<_>>();
     let uses = history.iter().flat_map(|m| m.tool_uses()).collect::<Vec<_>>();

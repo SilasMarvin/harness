@@ -14,21 +14,20 @@ use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::Record;
-use harness_core::UnknownEvent;
 use harness_core::transcript;
 use harness_journal_jsonl::JsonlJournal;
 
-fn message(agent: AgentId, text: &str) -> Arc<dyn Event> {
-    Arc::new(MessageAppended {
+fn message(agent: AgentId, text: &str) -> Arc<Event> {
+    Arc::new(Event::from(MessageAppended {
         agent,
         message: Arc::new(Message::user(text)),
         usage: None,
         stop: None,
-    })
+    }))
 }
 
-fn finished(agent: AgentId) -> Arc<dyn Event> {
-    Arc::new(AgentFinished { agent, message: None, error: None, cancel_cause: None })
+fn finished(agent: AgentId) -> Arc<Event> {
+    Arc::new(Event::from(AgentFinished { agent, message: None, error: None, cancel_cause: None }))
 }
 
 async fn load(journal: &JsonlJournal, agent: AgentId) -> Result<Vec<Record>, Error> {
@@ -59,9 +58,9 @@ async fn journal_round_trips_known_events_and_falls_back_for_unknown() {
     let journal = JsonlJournal::open(&path).await.unwrap();
     let loaded = load(&journal, agent).await.unwrap();
     assert_eq!(loaded.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 1, 2]);
-    assert!(loaded[0].event.as_any().downcast_ref::<MessageAppended>().is_some());
-    assert!(loaded[1].event.as_any().downcast_ref::<AgentFinished>().is_some());
-    let unknown = loaded[2].event.as_any().downcast_ref::<UnknownEvent>().unwrap();
+    assert!(matches!(*loaded[0].event, Event::MessageAppended(_)));
+    assert!(matches!(*loaded[1].event, Event::AgentFinished(_)));
+    let Event::Unknown(unknown) = &*loaded[2].event else { panic!("{:?}", loaded[2].event) };
     assert_eq!(unknown.tag(), "custom_plugin_event");
     assert_eq!(unknown.data()["data"]["x"], 42);
     let original: serde_json::Value =
@@ -158,14 +157,14 @@ async fn load_returns_only_that_agents_records_in_order() {
     let (a, b) = (AgentId::new(), AgentId::new());
     let journal = JsonlJournal::open(&path).await.unwrap();
     journal
-        .append(&[Arc::new(AgentSpawned {
+        .append(&[Arc::new(Event::from(AgentSpawned {
             agent: a,
             lineage: Lineage::root(),
             policy: "p".into(),
             name: None,
             resumed: false,
             tool_use: None,
-        })])
+        }))])
         .await
         .unwrap();
     journal.append(&[message(b, "b1"), message(a, "a1")]).await.unwrap();
@@ -206,7 +205,7 @@ async fn dropping_appends_midway_leaves_file_and_index_consistent() {
     journal.append(&[finished(agent)]).await.unwrap();
 
     let loaded = load(&journal, agent).await.unwrap();
-    assert!(loaded.last().unwrap().event.as_any().downcast_ref::<AgentFinished>().is_some());
+    assert!(matches!(*loaded.last().unwrap().event, Event::AgentFinished(_)));
     drop(journal);
 
     let reopened = JsonlJournal::open(&path).await.unwrap();

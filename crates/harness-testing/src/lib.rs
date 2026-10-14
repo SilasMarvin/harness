@@ -16,7 +16,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::Content;
 use harness_core::Cx;
@@ -256,7 +255,7 @@ impl MemoryJournal {
     }
 
     /// The events journaled for `agent`, in order.
-    pub fn events_of(&self, agent: AgentId) -> Vec<Arc<dyn Event>> {
+    pub fn events_of(&self, agent: AgentId) -> Vec<Arc<Event>> {
         self.records
             .lock()
             .unwrap()
@@ -269,7 +268,7 @@ impl MemoryJournal {
 
 #[async_trait]
 impl Journal for MemoryJournal {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> harness_core::Result<()> {
+    async fn append(&self, events: &[Arc<Event>]) -> harness_core::Result<()> {
         if let Some(remaining) = self.remaining_appends.lock().unwrap().as_mut() {
             if *remaining == 0 {
                 return Err(Error::Journal("MemoryJournal: injected failure".into()));
@@ -349,17 +348,13 @@ pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
 
 /// Collect events from `events` until `finished` `AgentFinished` events have been seen or the
 /// subscription ends. Lag markers are collected like any other event. Panics after `timeout`.
-pub async fn drain_bus(
-    mut events: Events,
-    finished: usize,
-    timeout: Duration,
-) -> Vec<Arc<dyn Event>> {
+pub async fn drain_bus(mut events: Events, finished: usize, timeout: Duration) -> Vec<Arc<Event>> {
     let drain = async {
         let mut out = Vec::new();
         let mut seen = 0;
         while seen < finished {
             let Some(ev) = events.recv().await else { break };
-            if ev.as_any().downcast_ref::<AgentFinished>().is_some() {
+            if matches!(*ev, Event::AgentFinished(_)) {
                 seen += 1;
             }
             out.push(ev);

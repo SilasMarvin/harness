@@ -47,11 +47,11 @@ impl Terminal<ModelCall> for ModelCallTerminal {
         cx.telemetry(ModelAttempt { agent, call, attempt, model });
         let events = cx.inner.events.clone();
         let on_delta = move |delta: Delta| {
-            let event: Arc<dyn Event> = match delta {
-                Delta::Text(text) => Arc::new(TextDelta { agent, call, text }),
-                Delta::Thinking(text) => Arc::new(ThinkingDelta { agent, call, text }),
+            let event = match delta {
+                Delta::Text(text) => Event::from(TextDelta { agent, call, text }),
+                Delta::Thinking(text) => Event::from(ThinkingDelta { agent, call, text }),
             };
-            events.emit(event);
+            events.emit(Arc::new(event));
         };
 
         let streamed = run_provider_stream(provider, request, cx.cancel_token(), on_delta).await;

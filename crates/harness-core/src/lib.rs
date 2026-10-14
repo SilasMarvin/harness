@@ -151,7 +151,6 @@ pub use event::ThinkingDelta;
 pub use event::ToolCallCompleted;
 pub use event::ToolCallRequested;
 pub use event::UnknownEvent;
-pub use event::event_type;
 pub use event_bus::Events;
 pub use id::AgentId;
 pub use journal::ConsumerCursors;

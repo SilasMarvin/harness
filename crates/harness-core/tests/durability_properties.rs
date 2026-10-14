@@ -23,8 +23,6 @@ use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentFinished;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
-use harness_core::Custom;
 use harness_core::CustomEvent;
 use harness_core::Cx;
 use harness_core::DynTool;
@@ -34,7 +32,6 @@ use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::MessageAppended;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
@@ -380,10 +377,10 @@ struct StopJournal {
 
 #[async_trait]
 impl Journal for StopJournal {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
         let n = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.append(events).await?;
-        if events.iter().any(|e| e.as_any().is::<AgentFinished>()) {
+        if events.iter().any(|e| matches!(e.as_ref(), Event::AgentFinished(_))) {
             return Ok(());
         }
         match self.probe.due(|at| *at == StopAt::AfterAppend(n)) {
@@ -509,15 +506,18 @@ fn check_results(
 
 /// Every checkpoint lies after the message holding the tool use that recorded it and before the
 /// tool message answering that use. Returns the checkpoint tags in journal order.
-fn check_checkpoints(events: &[Arc<dyn Event>]) -> std::result::Result<Vec<String>, String> {
+fn check_checkpoints(events: &[Arc<Event>]) -> std::result::Result<Vec<String>, String> {
     let position = |found: &dyn Fn(&Message) -> bool| {
-        events.iter().position(|e| {
-            e.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| found(&m.message))
-        })
+        events
+            .iter()
+            .position(|e| matches!(e.as_ref(), Event::MessageAppended(m) if found(&m.message)))
     };
     let mut tags = Vec::new();
     for (i, event) in events.iter().enumerate() {
-        let checkpoint = event.as_any().downcast_ref::<Custom>().and_then(|c| c.parse());
+        let checkpoint = match event.as_ref() {
+            Event::Custom(c) => c.parse(),
+            _ => None,
+        };
         let Some(Ok(Checkpoint { tag })) = checkpoint else { continue };
         let asked = position(&|m| m.tool_uses().iter().any(|u| u.id == tag));
         let answered = position(&|m| results_of(m).iter().any(|r| r.id == tag));
@@ -554,8 +554,14 @@ fn repair(history: &[Arc<Message>]) -> Option<Message> {
     Some(Message::tool_results(results))
 }
 
-fn finished_of(events: &[Arc<dyn Event>]) -> Vec<&AgentFinished> {
-    events.iter().filter_map(|e| e.as_any().downcast_ref::<AgentFinished>()).collect()
+fn finished_of(events: &[Arc<Event>]) -> Vec<&AgentFinished> {
+    events
+        .iter()
+        .filter_map(|e| match e.as_ref() {
+            Event::AgentFinished(e) => Some(e),
+            _ => None,
+        })
+        .collect()
 }
 
 fn describe(result: &Result<Arc<Message>>) -> String {
@@ -652,7 +658,10 @@ async fn run_case(plan: Plan) {
         let finished = finished_of(&events);
         assert_eq!(finished.len(), 1);
         let finished = finished[0];
-        assert!(events.last().unwrap().as_any().is::<AgentFinished>(), "AgentFinished is last");
+        assert!(
+            matches!(events.last().unwrap().as_ref(), Event::AgentFinished(_)),
+            "AgentFinished is last"
+        );
         assert_eq!(finished.error, result.as_ref().err().map(|e| e.to_string()));
         let expected_cause = match fired {
             Some(StopKind::Cancel) => Some(harness_core::Stop::Cancelled),
@@ -711,7 +720,10 @@ async fn run_case(plan: Plan) {
     let events = memory.events_of(id);
     let spawns: Vec<(Lineage, bool)> = events
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<AgentSpawned>())
+        .filter_map(|e| match e.as_ref() {
+            Event::AgentSpawned(e) => Some(e),
+            _ => None,
+        })
         .map(|s| (s.lineage.clone(), s.resumed))
         .collect();
     assert_eq!(spawns, vec![(lineage.clone(), false), (lineage, true)]);

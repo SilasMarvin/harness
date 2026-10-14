@@ -18,7 +18,7 @@ Core never holds or installs a concrete middleware, policy, tool, provider, jour
 Users can supply their own implementation of every one of these without forking core:
 
 - providers, tools, policies, middleware (spawn, model call, tool call, context preparation), journals
-- content block types, and custom events (`CustomEvent` values, which travel as core's `Custom` event; only core defines event types)
+- content block types, and custom events (`CustomEvent` values, which travel as `Event::Custom`; the `Event` enum itself is core's)
 
 Core assumes a single process: a runtime's agents all live in it and message each other in memory. Agent ids are unique and stable across restarts, and all content and events are serializable, so agents can be journaled and resumed.
 

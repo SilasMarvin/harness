@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use harness_core::Agent;
-use harness_core::ContextCheckpoint;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_middleware::Summarize;
@@ -38,7 +38,7 @@ async fn main() -> anyhow::Result<()> {
         .records()
         .into_iter()
         .filter(|r| {
-            r.event.agent() == Some(handle.id()) && r.event.as_any().is::<ContextCheckpoint>()
+            r.event.agent() == Some(handle.id()) && matches!(*r.event, Event::ContextCheckpoint(_))
         })
         .count();
     println!("Summary model calls: {}; parent checkpoints: {checkpoints}", summarizer.calls());

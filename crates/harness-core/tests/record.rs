@@ -9,11 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::ToolLoop;
-use common::event_kind;
 use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::AgentId;
-use harness_core::Custom;
 use harness_core::CustomEvent;
 use harness_core::Cx;
 use harness_core::DynTool;
@@ -22,7 +20,6 @@ use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Message;
-use harness_core::MessageAppended;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
@@ -84,28 +81,24 @@ fn checkpoint_agent(steps: Vec<Step>) -> Agent {
 }
 
 /// An event's kind, with the label for a checkpoint and the role for an appended message.
-fn describe(ev: &dyn Event) -> String {
-    if let Some(Some(Ok(c))) = ev.as_any().downcast_ref::<Custom>().map(Custom::parse::<Checkpoint>)
-    {
-        return format!("checkpoint:{}", c.label);
+fn describe(ev: &Event) -> String {
+    match ev {
+        Event::Custom(custom) => match custom.parse::<Checkpoint>() {
+            Some(Ok(c)) => format!("checkpoint:{}", c.label),
+            _ => ev.tag().to_string(),
+        },
+        Event::MessageAppended(m) => format!("message:{:?}", m.message.role).to_lowercase(),
+        _ => ev.tag().to_string(),
     }
-    if let Some(m) = ev.as_any().downcast_ref::<MessageAppended>() {
-        return format!("message:{:?}", m.message.role).to_lowercase();
-    }
-    event_kind(ev).to_string()
 }
 
 /// `agent`'s durable events among `events`, described.
-fn durable_of(events: &[Arc<dyn Event>], agent: AgentId) -> Vec<String> {
-    events
-        .iter()
-        .filter(|e| e.durable() && e.agent() == Some(agent))
-        .map(|e| describe(&**e))
-        .collect()
+fn durable_of(events: &[Arc<Event>], agent: AgentId) -> Vec<String> {
+    events.iter().filter(|e| e.durable() && e.agent() == Some(agent)).map(|e| describe(e)).collect()
 }
 
 fn journaled(journal: &MemoryJournal, agent: AgentId) -> Vec<String> {
-    journal.events_of(agent).iter().map(|e| describe(&**e)).collect()
+    journal.events_of(agent).iter().map(|e| describe(e)).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -252,7 +245,7 @@ struct StoresThenStalls {
 
 #[async_trait]
 impl Journal for StoresThenStalls {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
         self.inner.append(events).await?;
         if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.stored.notify_one();

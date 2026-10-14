@@ -17,9 +17,6 @@
 Each needs a design before code. The evidence is in
 [exploration findings](docs/dev/exploration-findings.md).
 
-- **Events as an enum.** Only core defines event types now, so `Event` could be a
-  `#[non_exhaustive]` enum that subscribers `match`, instead of downcasting `Arc<dyn Event>`.
-  Touches `Events`, `Journal::append`, `Record` and the journals' tagged JSON.
 - **Stopping a long-lived agent's turn without ending it.** `Service` reads its inbox only between
   turns, so a close takes effect after the turn, and ends the service; `AgentHandle::cancel` ends
   the agent at once. A UI's stop button has no way to abandon the current turn and keep the

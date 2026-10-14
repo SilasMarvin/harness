@@ -23,32 +23,37 @@ use harness_testing::MemoryJournal;
 use serde_json::Value;
 use serde_json::json;
 
-fn spawned(agent: AgentId, lineage: Lineage) -> Arc<dyn Event> {
-    Arc::new(AgentSpawned {
+fn spawned(agent: AgentId, lineage: Lineage) -> Arc<Event> {
+    Arc::new(Event::from(AgentSpawned {
         agent,
         lineage,
         policy: "p".into(),
         name: None,
         resumed: false,
         tool_use: None,
-    })
+    }))
 }
 
-fn appended(agent: AgentId, message: Message) -> Arc<dyn Event> {
-    Arc::new(MessageAppended { agent, message: Arc::new(message), usage: None, stop: None })
+fn appended(agent: AgentId, message: Message) -> Arc<Event> {
+    Arc::new(Event::from(MessageAppended {
+        agent,
+        message: Arc::new(message),
+        usage: None,
+        stop: None,
+    }))
 }
 
-fn finished(agent: AgentId, error: Option<&str>) -> Arc<dyn Event> {
-    Arc::new(AgentFinished {
+fn finished(agent: AgentId, error: Option<&str>) -> Arc<Event> {
+    Arc::new(Event::from(AgentFinished {
         agent,
         message: None,
         error: error.map(Into::into),
         cancel_cause: None,
-    })
+    }))
 }
 
 /// Batches of events for three agents, appended one batch per `append` call.
-fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<dyn Event>>> {
+fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<Event>>> {
     let tool_use = ToolUse { id: "t1".into(), name: "read".into(), input: json!({"path": "ä"}) };
     let tool_result = ToolResult { id: "t1".into(), content: Vec::new(), is_error: false };
     vec![
@@ -58,12 +63,12 @@ fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<dyn Event>>> {
             appended(b, Message { role: Role::Assistant, content: vec![Box::new(tool_use)] }),
             appended(b, Message::tool_results(vec![tool_result])),
         ],
-        vec![Arc::new(Custom {
+        vec![Arc::new(Event::from(Custom {
             agent: c,
             kind: "test.note".into(),
             data: json!({"ok": "✓"}),
             durable: true,
-        })],
+        }))],
         vec![finished(b, Some("boom"))],
         vec![appended(a, Message::assistant("done ✅")), finished(a, None)],
     ]
@@ -82,7 +87,7 @@ async fn load(journal: &dyn Journal, agent: AgentId) -> Vec<(u64, Value)> {
 /// A complete journal file and the events it holds, one per line.
 struct Written {
     agents: [AgentId; 3],
-    events: Vec<Arc<dyn Event>>,
+    events: Vec<Arc<Event>>,
     bytes: Vec<u8>,
     /// Offset just past each line's newline.
     line_ends: Vec<usize>,

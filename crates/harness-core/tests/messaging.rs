@@ -7,12 +7,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use harness_core::Agent;
-use harness_core::AgentFinished;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Content;
 use harness_core::Cx;
-use harness_core::DeliveryDropped;
 use harness_core::DropReason;
 use harness_core::Error;
 use harness_core::Event;
@@ -250,7 +248,7 @@ impl Policy for FinishWhenTold {
 }
 
 /// Every event the subscription yields until it ends.
-async fn received(events: Events) -> Vec<Arc<dyn Event>> {
+async fn received(events: Events) -> Vec<Arc<Event>> {
     events.collect().await
 }
 
@@ -277,7 +275,10 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
         received(rx).await.into_iter().filter(|e| e.agent() == Some(handle.id())).collect();
     let dropped: Vec<_> = mine
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .filter_map(|e| match e.as_ref() {
+            Event::DeliveryDropped(e) => Some(e),
+            _ => None,
+        })
         .map(|d| (d.from, d.correlation.is_some(), d.reason))
         .collect();
     let main_id = main.id();
@@ -285,7 +286,10 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
         dropped,
         [(main_id, false, DropReason::Finished), (main_id, true, DropReason::Finished)]
     );
-    assert!(mine.last().unwrap().as_any().is::<AgentFinished>(), "AgentFinished comes last");
+    assert!(
+        matches!(mine.last().unwrap().as_ref(), Event::AgentFinished(_)),
+        "AgentFinished comes last"
+    );
 }
 
 #[tokio::test]
@@ -302,7 +306,10 @@ async fn deliveries_left_in_a_dropped_mailbox_are_reported() {
     let dropped: Vec<_> = received(rx)
         .await
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .filter_map(|e| match e.as_ref() {
+            Event::DeliveryDropped(e) => Some(e),
+            _ => None,
+        })
         .map(|d| (d.agent, d.from, d.reason))
         .collect();
     assert_eq!(dropped, [(id, main.id(), DropReason::Finished)]);
@@ -342,7 +349,10 @@ async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
     let dropped: Vec<_> = received(rx)
         .await
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .filter_map(|e| match e.as_ref() {
+            Event::DeliveryDropped(e) => Some(e),
+            _ => None,
+        })
         .map(|d| (d.correlation.is_some(), d.reason))
         .collect();
     assert_eq!(
@@ -371,7 +381,10 @@ async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
     let dropped: Vec<_> = received(rx)
         .await
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .filter_map(|e| match e.as_ref() {
+            Event::DeliveryDropped(e) => Some(e),
+            _ => None,
+        })
         .map(|d| (d.agent, d.reason))
         .collect();
     assert_eq!(dropped, [(mailbox.id(), DropReason::Finished)]);

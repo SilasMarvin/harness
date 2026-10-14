@@ -7,12 +7,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Agent;
-use harness_core::AgentFinished;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
 use harness_core::Cx;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Limit;
 use harness_core::Lineage;
@@ -89,7 +88,10 @@ fn finish_error(journal: &MemoryJournal, id: AgentId) -> Option<String> {
     journal
         .events_of(id)
         .iter()
-        .find_map(|e| e.as_any().downcast_ref::<AgentFinished>())
+        .find_map(|e| match e.as_ref() {
+            Event::AgentFinished(e) => Some(e),
+            _ => None,
+        })
         .expect("AgentFinished is journaled")
         .error
         .clone()
@@ -119,7 +121,10 @@ fn spawned_lineages(journal: &MemoryJournal, id: AgentId) -> Vec<(Lineage, bool)
     journal
         .events_of(id)
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<AgentSpawned>())
+        .filter_map(|e| match e.as_ref() {
+            Event::AgentSpawned(e) => Some(e),
+            _ => None,
+        })
         .map(|s| (s.lineage.clone(), s.resumed))
         .collect()
 }
@@ -201,7 +206,7 @@ async fn shutdown_is_journaled_as_shut_down_and_a_cancel_as_cancelled() {
     let stopped = harness.spawn(agent(policy)).prompt("").execute().await.unwrap();
     let stopped_id = stopped.id();
     let spawned =
-        || journal.records().iter().filter(|r| r.event.as_any().is::<AgentSpawned>()).count();
+        || journal.records().iter().filter(|r| matches!(*r.event, Event::AgentSpawned(_))).count();
     tokio::time::timeout(Duration::from_secs(3), async {
         while spawned() < 4 {
             tokio::task::yield_now().await;
@@ -228,7 +233,10 @@ async fn shutdown_is_journaled_as_shut_down_and_a_cancel_as_cancelled() {
         let parent_cancelled = journal
             .events_of(*child)
             .iter()
-            .filter_map(|e| e.as_any().downcast_ref::<AgentSpawned>())
+            .filter_map(|e| match e.as_ref() {
+                Event::AgentSpawned(e) => Some(e),
+                _ => None,
+            })
             .any(|s| s.lineage.parent() == Some(cancelled_id));
         let expected = if parent_cancelled { Stop::Cancelled } else { Stop::ShutDown };
         assert_eq!(*cause, Some(expected), "child {child}");
@@ -268,7 +276,10 @@ fn finish_cause(journal: &MemoryJournal, id: AgentId) -> Option<Stop> {
     journal
         .events_of(id)
         .iter()
-        .find_map(|e| e.as_any().downcast_ref::<AgentFinished>())
+        .find_map(|e| match e.as_ref() {
+            Event::AgentFinished(e) => Some(e),
+            _ => None,
+        })
         .expect("AgentFinished is journaled")
         .cancel_cause
 }
@@ -308,7 +319,12 @@ async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
     let parent = first.spawn(agent(policy)).prompt("").execute().await.unwrap();
     let parent_id = parent.id();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while journal.records().iter().filter(|r| r.event.as_any().is::<AgentSpawned>()).count() < 2
+        while journal
+            .records()
+            .iter()
+            .filter(|r| matches!(*r.event, Event::AgentSpawned(_)))
+            .count()
+            < 2
         {
             tokio::task::yield_now().await;
         }
@@ -345,7 +361,10 @@ async fn agent_spawned_names_the_concrete_policy() {
     let names: Vec<String> = journal
         .events_of(id)
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<AgentSpawned>())
+        .filter_map(|e| match e.as_ref() {
+            Event::AgentSpawned(e) => Some(e),
+            _ => None,
+        })
         .map(|s| s.policy.clone())
         .collect();
     assert_eq!(names, vec!["Nest".to_string()]);

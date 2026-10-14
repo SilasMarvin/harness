@@ -3,11 +3,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentId;
-use harness_core::ContextCheckpoint;
 use harness_core::ContextUpdate;
 use harness_core::ContextUpdateReq;
 use harness_core::Cx;
 use harness_core::DynTool;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Middleware;
@@ -393,7 +393,10 @@ async fn changed_skills_after_restart_restore_the_reader_but_keep_the_journaled_
     );
     assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), BUILD);
     assert!(
-        !journal.records().iter().any(|record| record.event.as_any().is::<ContextCheckpoint>())
+        !journal
+            .records()
+            .iter()
+            .any(|record| matches!(*record.event, Event::ContextCheckpoint(_)))
     );
     harness.shutdown().await;
 }
@@ -474,7 +477,7 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
         journal
             .records()
             .iter()
-            .filter(|record| record.event.as_any().is::<ContextCheckpoint>())
+            .filter(|record| matches!(*record.event, Event::ContextCheckpoint(_)))
             .count(),
         1
     );
@@ -498,7 +501,7 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
         journal
             .records()
             .iter()
-            .filter(|record| record.event.as_any().is::<ContextCheckpoint>())
+            .filter(|record| matches!(*record.event, Event::ContextCheckpoint(_)))
             .count(),
         1
     );
@@ -562,7 +565,7 @@ async fn explicit_catalog_revision_refreshes_loaded_bodies_once_without_cache_ch
         journal
             .records()
             .iter()
-            .filter(|record| record.event.as_any().is::<ContextCheckpoint>())
+            .filter(|record| matches!(*record.event, Event::ContextCheckpoint(_)))
             .count(),
         1
     );
@@ -635,7 +638,10 @@ async fn a_policy_owned_prompt_refreshes_on_resume_without_touching_history() {
     assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), BUILD);
     assert!(new_handle.snapshot().messages.iter().all(|message| message.role != Role::System));
     assert!(
-        !journal.records().iter().any(|record| record.event.as_any().is::<ContextCheckpoint>())
+        !journal
+            .records()
+            .iter()
+            .any(|record| matches!(*record.event, Event::ContextCheckpoint(_)))
     );
     restarted.shutdown().await;
 }

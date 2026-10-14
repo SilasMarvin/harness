@@ -12,9 +12,9 @@ use common::SlowTool;
 use common::ToolLoop;
 use futures::StreamExt;
 use harness_core::Agent;
-use harness_core::AgentFinished;
 use harness_core::Cx;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Policy;
@@ -69,7 +69,10 @@ async fn a_subscription_ends_with_the_last_event_after_shutdown() {
     let received = tokio::time::timeout(Duration::from_secs(3), events.collect::<Vec<_>>())
         .await
         .expect("the subscription must end");
-    let last = received.last().unwrap().as_any().downcast_ref::<AgentFinished>();
+    let last = match received.last().unwrap().as_ref() {
+        Event::AgentFinished(e) => Some(e),
+        _ => None,
+    };
     assert_eq!(last.map(|f| f.agent), Some(handle.id()), "AgentFinished is queued before the end");
     assert!(harness.subscribe().recv().await.is_none(), "a later subscription has already ended");
 }
@@ -111,7 +114,10 @@ async fn sub_agents_are_cancelled_when_their_parent_finishes() {
 
     drain_bus(rx, 2, Duration::from_secs(3)).await;
     let events = journal.events_of(child);
-    let finished = events.iter().find_map(|e| e.as_any().downcast_ref::<AgentFinished>());
+    let finished = events.iter().find_map(|e| match e.as_ref() {
+        Event::AgentFinished(e) => Some(e),
+        _ => None,
+    });
     let finished = finished.expect("the child finished without being joined or cancelled");
     assert_eq!(finished.cancel_cause, Some(Stop::Cancelled));
     assert_eq!(finished.error.as_deref(), Some("cancelled"));
@@ -237,12 +243,13 @@ async fn a_detached_sub_agent_outlives_its_parent_and_names_the_tool_use_that_sp
         let child: harness_core::AgentId = render_text(&result.content).parse().unwrap();
 
         let spawned = journal.events_of(child);
-        let spawned = spawned[0].as_any().downcast_ref::<harness_core::AgentSpawned>().unwrap();
+        let Event::AgentSpawned(spawned) = spawned[0].as_ref() else { panic!("{:?}", spawned[0]) };
         assert_eq!(spawned.tool_use.as_deref(), Some("toolu_7"));
         assert_eq!(spawned.lineage.parent(), Some(parent.id()));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let finished = journal.events_of(child).iter().any(|e| e.as_any().is::<AgentFinished>());
+        let finished =
+            journal.events_of(child).iter().any(|e| matches!(e.as_ref(), Event::AgentFinished(_)));
         assert_eq!(finished, !detached, "only the attached child stops with its parent");
     }
     harness.shutdown().await;
@@ -295,7 +302,10 @@ async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
     let main = harness.endpoint();
     let result = main.request(handle.id(), harness_core::text_content("q"), Duration::MAX).await;
     assert!(matches!(result, Err(Error::NoReply(_))), "{result:?}");
-    let finished = journal.events_of(handle.id()).iter().any(|e| e.as_any().is::<AgentFinished>());
+    let finished = journal
+        .events_of(handle.id())
+        .iter()
+        .any(|e| matches!(e.as_ref(), Event::AgentFinished(_)));
     assert!(finished, "so resuming the agent now journals after its AgentFinished");
     harness.shutdown().await;
 }
