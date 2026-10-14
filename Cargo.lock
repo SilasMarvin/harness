@@ -2227,9 +2227,14 @@ name = "service-chat"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "harness-anthropic",
  "harness-core",
+ "harness-journal-jsonl",
+ "harness-middleware",
  "harness-policies",
+ "harness-testing",
+ "tempfile",
  "tokio",
 ]
 

@@ -122,14 +122,16 @@ on a scripted provider.
 - [`typed-tool`](examples/typed-tool): two typed tools, one of them keeping state, under a token
   budget and a turn limit.
 - [`structured-output`](examples/structured-output): a result that is a validated Rust value.
-- [`service-chat`](examples/service-chat): a terminal chat with a long-lived agent.
+- [`service-chat`](examples/service-chat): a terminal chat with a long-lived agent, journaled to
+  a file and resumed from it on the next run, with `Summarize` compacting its history.
 - [`agent-cli`](examples/agent-cli): a coding agent with the file and shell tools and a
   `TaskTool` sub-agent, printing every event.
 - [`collaborative-review`](examples/collaborative-review): several agents. A parent's `review`
   tool starts two named peers that discuss the task under `Collaborative`, messaging each other
   through reserved mailboxes, until each calls `finish_review`.
 
-Run one with `cargo run -p <name>`, as in `cargo run -p typed-tool`.
+Run one with `cargo run -p <name>`, as in `cargo run -p typed-tool`. service-chat also takes its
+journal's path: `cargo run -p service-chat -- chat.jsonl`.
 
 ## Docs
 
