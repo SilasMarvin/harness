@@ -24,6 +24,7 @@ use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
+use harness_core::UnknownBlock;
 use serde_json::json;
 
 use crate::Anthropic;
@@ -881,16 +882,63 @@ async fn assembler_keeps_start_input_when_no_json_deltas_follow() {
 }
 
 #[tokio::test]
-async fn assembler_errors_on_unknown_content_block_type() {
-    let events = vec![
+async fn assembler_keeps_unknown_blocks_and_sends_them_back_verbatim() {
+    let mut events = vec![
         sse(MESSAGE_START),
         sse(
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"s","name":"web_search","input":{}}}"#,
         ),
+        sse(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}"#,
+        ),
+        sse(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"rust\"}"}}"#,
+        ),
+        sse(r#"{"type":"content_block_stop","index":0}"#),
+        sse(
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"s","content":[{"type":"web_search_result","url":"https://example.com"}]}}"#,
+        ),
+        sse(r#"{"type":"content_block_stop","index":1}"#),
+        sse(
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":"found"}}"#,
+        ),
+    ];
+    events.extend(stop_events("end_turn").into_iter().skip(1));
+    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    assert!(tool_input_deltas(&received).is_empty(), "{received:?}");
+    let (content, _, _) = done(stream::iter(received)).await;
+    assert_eq!(content.len(), 3);
+    let server_use = content[0].as_any().downcast_ref::<UnknownBlock>().expect("unknown block");
+    assert_eq!(server_use.tag(), "server_tool_use");
+    assert_eq!(server_use.data()["input"], json!({"query": "rust"}));
+
+    let req = request(vec![Arc::new(Message { role: Role::Assistant, content })]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(
+        v["messages"][0]["content"],
+        json!([
+            {"type": "server_tool_use", "id": "s", "name": "web_search", "input": {"query": "rust"}},
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "s",
+                "content": [{"type": "web_search_result", "url": "https://example.com"}],
+            },
+            {"type": "text", "text": "found"},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn assembler_errors_on_a_malformed_known_block() {
+    let events = vec![
+        sse(MESSAGE_START),
+        sse(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t"}}"#,
+        ),
     ];
     let err = stream_error(assemble(sse_stream(events))).await;
     assert_eq!(err.kind, ProviderErrorKind::Stream);
-    assert!(err.message.contains("server_tool_use"), "{err}");
+    assert!(err.message.contains("malformed tool_use block"), "{err}");
 }
 
 #[tokio::test]

@@ -1,8 +1,10 @@
 //! SSE event → `ProviderEvent` assembly.
 //!
 //! Drives a stream of SSE events into the harness `ProviderEvent` stream. Unknown event types are
-//! skipped. Anything else the assembler does not understand (an unknown block or delta type, a
-//! delta that does not match its block, or a missing stop reason) ends the stream with an error.
+//! skipped. A block of an unknown type is kept as an [`UnknownBlock`]; `input_json_delta`s build
+//! its `input` field, as for `tool_use`. Anything else the assembler does not understand (an
+//! unknown delta type, a delta that does not match its block, or a missing stop reason) ends the
+//! stream with an error.
 
 use futures::stream::Stream;
 use futures::stream::StreamExt;
@@ -17,6 +19,8 @@ use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolUse;
+use harness_core::UnknownBlock;
+use serde_json::Map;
 use serde_json::Value;
 
 use crate::wire::ContentBlock;
@@ -122,7 +126,14 @@ where
             yield ProviderEvent::Error(ProviderError::stream("stream ended without a stop_reason"));
             return;
         };
-        let content: Content = blocks.into_iter().flatten().map(StreamingBlock::finish).collect();
+        let content: Content =
+            match blocks.into_iter().flatten().map(StreamingBlock::finish).collect() {
+                Ok(content) => content,
+                Err(e) => {
+                    yield ProviderEvent::Error(e);
+                    return;
+                }
+            };
         yield ProviderEvent::Done { content, stop: stop_reason_of(stop_reason), usage };
     }
 }
@@ -169,6 +180,7 @@ enum StreamingBlock {
     Thinking { text: String, signature: Option<String> },
     RedactedThinking(String),
     ToolUse { id: String, name: String, input: Value, partial_json: String },
+    Other { data: Map<String, Value>, partial_json: String },
 }
 
 impl StreamingBlock {
@@ -191,6 +203,12 @@ impl StreamingBlock {
             ContentBlock::ToolResult { .. } => {
                 return Err(ProviderError::unsupported("tool_result block in model output"));
             }
+            ContentBlock::Other(data) => match data.get("type").and_then(Value::as_str) {
+                Some(tag) if ContentBlock::TAGS.contains(&tag) => {
+                    return Err(ProviderError::stream(format!("malformed {tag} block")));
+                }
+                _ => StreamingBlock::Other { data, partial_json: String::new() },
+            },
         })
     }
 
@@ -205,7 +223,8 @@ impl StreamingBlock {
                 ContentDelta::SignatureDelta { signature: sig },
             ) => *signature = Some(sig),
             (
-                StreamingBlock::ToolUse { partial_json, .. },
+                StreamingBlock::ToolUse { partial_json, .. }
+                | StreamingBlock::Other { partial_json, .. },
                 ContentDelta::InputJsonDelta { partial_json: pj },
             ) => partial_json.push_str(&pj),
             (block, delta) => {
@@ -224,11 +243,12 @@ impl StreamingBlock {
             StreamingBlock::Thinking { .. } => "thinking",
             StreamingBlock::RedactedThinking(_) => "redacted_thinking",
             StreamingBlock::ToolUse { .. } => "tool_use",
+            StreamingBlock::Other { .. } => "unknown",
         }
     }
 
-    fn finish(self) -> Box<dyn Block> {
-        match self {
+    fn finish(self) -> Result<Box<dyn Block>, ProviderError> {
+        Ok(match self {
             StreamingBlock::Text(text) => Box::new(Text { text }),
             StreamingBlock::Thinking { text, signature } => Box::new(Thinking { text, signature }),
             StreamingBlock::RedactedThinking(data) => Box::new(RedactedThinking { data }),
@@ -236,16 +256,25 @@ impl StreamingBlock {
             // their concatenated `partial_json` is the real input. Input that is not a JSON object
             // is kept as the raw string, for the tool call to reject.
             StreamingBlock::ToolUse { id, name, input, partial_json } => {
-                let input = if partial_json.is_empty() {
-                    input
-                } else {
-                    match serde_json::from_str::<Value>(&partial_json) {
-                        Ok(object @ Value::Object(_)) => object,
-                        _ => Value::String(partial_json),
-                    }
-                };
+                let input =
+                    if partial_json.is_empty() { input } else { streamed_input(partial_json) };
                 Box::new(ToolUse { id, name, input })
             }
-        }
+            StreamingBlock::Other { mut data, partial_json } => {
+                if !partial_json.is_empty() {
+                    data.insert("input".into(), streamed_input(partial_json));
+                }
+                Box::new(
+                    UnknownBlock::from_json(Value::Object(data)).map_err(ProviderError::stream)?,
+                )
+            }
+        })
+    }
+}
+
+fn streamed_input(partial_json: String) -> Value {
+    match serde_json::from_str::<Value>(&partial_json) {
+        Ok(object @ Value::Object(_)) => object,
+        _ => Value::String(partial_json),
     }
 }

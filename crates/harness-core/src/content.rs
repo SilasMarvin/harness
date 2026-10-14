@@ -266,7 +266,7 @@ impl Block for RedactedThinking {
 
 /// A block whose `type` is not registered in this process, kept verbatim. It serializes back to
 /// the JSON it was read from, so a journal holding it stays readable and re-saving it loses
-/// nothing. Providers cannot represent it and fail the request, as for any unsupported block.
+/// nothing. A provider that cannot represent it fails the request, as for any unsupported block.
 ///
 /// Each distinct tag is kept in memory for the life of the process, so reading untrusted input
 /// with many distinct tags grows memory.
@@ -277,8 +277,8 @@ pub struct UnknownBlock {
 }
 
 impl UnknownBlock {
-    /// `data` is the block's JSON object, holding its `type` tag.
-    fn from_json(data: Value) -> Result<Self, String> {
+    /// The block `data` holds: a JSON object with a string `type` tag. Fails on anything else.
+    pub fn from_json(data: Value) -> Result<Self, String> {
         let Value::Object(mut data) = data else {
             return Err(format!("a block must be a JSON object, got: {data}"));
         };

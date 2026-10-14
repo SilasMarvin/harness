@@ -39,6 +39,7 @@ use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
+use harness_core::UnknownBlock;
 use harness_core::block_type;
 use reqwest::Client;
 use serde_json::Map;
@@ -65,6 +66,9 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// [`Thinking`] blocks are sent as given. The Anthropic API rejects one without a signature with a
 /// 400, so for history from another provider, drop or convert unsigned `Thinking` blocks in
 /// requests with `harness_middleware::LowerBlocks`.
+///
+/// A model output block of a type this provider does not parse, such as `server_tool_use`, is kept
+/// as an [`UnknownBlock`], and any `UnknownBlock` is sent as the JSON it holds.
 #[derive(Clone, Debug)]
 pub struct Anthropic {
     client: Client,
@@ -322,6 +326,11 @@ fn block_to_wire(b: &dyn Block) -> Result<ContentBlock, ProviderError> {
         Ok(ContentBlock::Thinking { thinking: th.text.clone(), signature: th.signature.clone() })
     } else if let Some(rt) = any.downcast_ref::<RedactedThinking>() {
         Ok(ContentBlock::RedactedThinking { data: rt.data.clone() })
+    } else if let Some(unknown) = any.downcast_ref::<UnknownBlock>() {
+        let mut data = Map::with_capacity(unknown.data().len() + 1);
+        data.insert("type".into(), unknown.tag().into());
+        data.extend(unknown.data().iter().map(|(k, v)| (k.clone(), v.clone())));
+        Ok(ContentBlock::Other(data))
     } else {
         Err(unsupported(b, "message"))
     }
