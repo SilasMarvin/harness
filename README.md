@@ -89,15 +89,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ## Watching agents
 
 `Harness::subscribe` returns an `Events` that receives every event emitted after it, from every
-agent. Each is an `Arc<Event>`, an enum to `match`, as in
-`if let Event::TextDelta(delta) = &*event`. To show one agent's reply as it streams, keep the
-`TextDelta`s whose `agent` is that agent's id; `ThinkingDelta` and `ToolInputDelta` stream its
-reasoning and its tool calls' input the same way. A later `ModelAttemptStarted` for the same `call`
-means the call is being retried, and the deltas streamed before it are void. Deltas are the raw
-stream: a subscriber that falls behind may miss some (it receives a `Lagged` saying how many), and
-middleware may rewrite the reply after it streamed. The reply's `MessageAppended` is the final
-text; replace the streamed text with it.
-[Architecture](docs/architecture.md) has the rest of the event model.
+agent: streamed text, tool calls and results, spawns and finishes. The
+[`agent-cli`](examples/agent-cli/src/printer.rs) example prints them as they stream, and
+[Architecture](docs/architecture.md) says which are durable and what a retry does to streamed text.
 
 ## Crates
 

@@ -32,6 +32,7 @@ mod repo_context;
 use collaborate::DEFAULT_REVIEW_SYSTEM_PROMPT;
 use collaborate::ReviewTool;
 
+#[path = "../../agent-cli/src/printer.rs"]
 mod printer;
 use printer::print_events;
 
@@ -55,7 +56,7 @@ async fn main() -> Result<()> {
     let agent = Agent::new(provider, Arc::new(Chat::new(turns))).name("main").tool(review);
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let printer = print_events(harness.subscribe(NonZeroUsize::new(1024).unwrap()), "");
+    let printer = print_events(harness.subscribe(NonZeroUsize::new(1024).unwrap()));
 
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;

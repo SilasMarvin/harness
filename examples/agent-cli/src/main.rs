@@ -1,7 +1,7 @@
-//! Minimal agent CLI: takes one prompt, runs an agent equipped with
-//! read_file, write_file, edit, bash, and task tools, prints the final
-//! assistant text. No flags, no streaming UI, no interactive loop —
-//! just one prompt in, one response out.
+//! A coding agent for one prompt: an agent with the read_file, write_file, edit and bash tools,
+//! and a task tool that hands work to a sub-agent with the same tools and a fresh context. Every
+//! event is printed to stderr as it happens, with the replies streamed; the final reply goes to
+//! stdout.
 //!
 //! Environment:
 //! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required): sent as `x-api-key` or as a
@@ -55,6 +55,7 @@ async fn main() -> Result<()> {
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
     let sub = Agent::new(provider.clone(), Arc::new(Chat::new(turns.clone())))
+        .name("worker")
         .tool(Arc::new(ReadFileTool::new(&cwd, ReadFileOptions::default())?))
         .tool(Arc::new(EditFileTool::new(&cwd, FileOptions::default())?))
         .tool(Arc::new(WriteFileTool::new(&cwd, FileOptions::default())?))
@@ -67,6 +68,7 @@ async fn main() -> Result<()> {
     ));
 
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns)))
+        .name("main")
         .tool(Arc::new(ReadFileTool::new(&cwd, ReadFileOptions::default())?))
         .tool(Arc::new(EditFileTool::new(&cwd, FileOptions::default())?))
         .tool(Arc::new(WriteFileTool::new(&cwd, FileOptions::default())?))
@@ -74,7 +76,7 @@ async fn main() -> Result<()> {
         .tool(task);
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let printer = print_events(harness.subscribe(NonZeroUsize::new(1024).unwrap()), "");
+    let printer = print_events(harness.subscribe(NonZeroUsize::new(1024).unwrap()));
 
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
