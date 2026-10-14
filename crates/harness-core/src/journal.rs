@@ -21,7 +21,8 @@ use crate::provider::Usage;
 /// An unknown event tag loads as [`Event::Unknown`]; any other malformed record is an error.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
-    /// Position in the journal; increases monotonically.
+    /// Position in the journal: opaque and increasing within one journal, possibly with gaps,
+    /// from no promised starting value.
     pub seq: u64,
     /// When the event was appended, from [`now_millis`].
     pub ts_millis: u64,
