@@ -537,7 +537,7 @@ async fn cancellation(vm: Arc<Vm>) -> Result<()> {
     ensure!(matches!(result, Err(Error::Cancelled)), "unexpected cancel: {:?}", result.err());
     let snapshot = handle.snapshot();
     ensure!(
-        snapshot.messages.last().is_some_and(|m| m.content.iter().any(|b| b
+        snapshot.history.last().is_some_and(|m| m.content.iter().any(|b| b
             .as_any()
             .downcast_ref::<ToolResult>()
             .is_some_and(|r| r.id == "code-1" && r.is_error))),
@@ -574,7 +574,7 @@ async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> 
         "CPU cancel did not settle"
     );
     ensure!(
-        handle.snapshot().messages.last().is_some_and(|m| m.content.iter().any(|block| block
+        handle.snapshot().history.last().is_some_and(|m| m.content.iter().any(|block| block
             .as_any()
             .downcast_ref::<ToolResult>()
             .is_some_and(|r| r.is_error && r.id == "code-1"))),
@@ -648,9 +648,9 @@ async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() 
     ensure!(trace.active.load(Ordering::SeqCst) == 0, "shutdown left host work running");
 
     let snapshot = handle.snapshot();
-    harness_testing::check_tool_pairing(&snapshot.messages).map_err(anyhow::Error::msg)?;
+    harness_testing::check_tool_pairing(&snapshot.history).map_err(anyhow::Error::msg)?;
     ensure!(
-        snapshot.messages.last().is_some_and(|message| message.content.iter().any(|block| block
+        snapshot.history.last().is_some_and(|message| message.content.iter().any(|block| block
             .as_any()
             .downcast_ref::<ToolResult>()
             .is_some_and(|result| result.id == "code-1"

@@ -76,7 +76,7 @@ impl Tool for TaskTool {
             Err(e) => {
                 let last_reply = handle
                     .snapshot()
-                    .messages
+                    .history
                     .iter()
                     .rev()
                     .filter(|message| message.role == Role::Assistant)

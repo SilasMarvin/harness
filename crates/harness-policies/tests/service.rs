@@ -187,7 +187,7 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     let reply = main.request(to, text("late"), Duration::from_secs(3)).await.unwrap();
     assert_eq!(reply.text(), "served");
     assert_eq!(provider.calls(), 1, "the withdrawn request was never served");
-    assert!(service.snapshot().messages.iter().all(|m| m.text() != "early"));
+    assert!(service.snapshot().history.iter().all(|m| m.text() != "early"));
     harness.shutdown().await;
     let mut dropped = Vec::new();
     while let Ok(event) = events.recv().await {

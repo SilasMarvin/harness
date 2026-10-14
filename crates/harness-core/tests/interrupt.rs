@@ -162,8 +162,8 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
     assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
     assert!(hang.all_stopped(), "the tool saw the interrupt through its cancel token");
     let snapshot = handle.snapshot();
-    check_tool_pairing(&snapshot.messages).unwrap();
-    assert_eq!(result_of(&snapshot.messages, "c1"), ("cancelled".into(), true));
+    check_tool_pairing(&snapshot.history).unwrap();
+    assert_eq!(result_of(&snapshot.history, "c1"), ("cancelled".into(), true));
     assert_eq!(snapshot.turn, 2);
     let last = provider.requests().pop().unwrap();
     assert_eq!(last.messages.last().unwrap().text(), "go on");
@@ -183,7 +183,7 @@ async fn an_interrupted_model_call_appends_nothing() {
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let snapshot = handle.snapshot();
-    let texts: Vec<String> = snapshot.messages.iter().map(|m| m.text()).collect();
+    let texts: Vec<String> = snapshot.history.iter().map(|m| m.text()).collect();
     assert_eq!(texts, ["go", "go on", "done"]);
     assert_eq!(snapshot.turn, 1, "the interrupted call counts no turn");
     loop {
@@ -216,7 +216,7 @@ async fn an_interrupt_keeps_finished_tool_results_and_never_starts_waiting_calls
     handle.interrupt();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
-    let history = handle.snapshot().messages.clone();
+    let history = handle.snapshot().history.clone();
     check_tool_pairing(&history).unwrap();
     assert_eq!(result_of(&history, "c1"), ("echoed: a".into(), false));
     assert_eq!(result_of(&history, "c2"), ("cancelled".into(), true));
@@ -263,7 +263,7 @@ async fn an_interrupt_between_session_calls_fails_the_next_one() {
 
     assert_eq!(handle.join().await.unwrap().text(), "ok");
     assert_eq!(hang.calls(), 0, "the interrupted tool use was never run");
-    assert_eq!(result_of(&handle.snapshot().messages, "c1"), ("cancelled".into(), true));
+    assert_eq!(result_of(&handle.snapshot().history, "c1"), ("cancelled".into(), true));
     harness.shutdown().await;
 }
 
@@ -359,7 +359,7 @@ async fn a_tool_can_interrupt_its_own_agent() {
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
-    assert_eq!(result_of(&handle.snapshot().messages, "c1"), ("cancelled".into(), true));
+    assert_eq!(result_of(&handle.snapshot().history, "c1"), ("cancelled".into(), true));
     harness.shutdown().await;
 }
 
@@ -527,7 +527,7 @@ async fn an_interrupted_tool_call_ends_its_nested_calls_and_the_sub_agents_of_it
     assert!(finished_seq(&journal, call) < result.unwrap(), "the call waited for its sub-agent");
     assert_eq!(finished(&journal, call).1, Some(Stop::Cancelled));
     assert_eq!(finished(&journal, kept).1, Some(Stop::ParentFinished));
-    assert_eq!(result_of(&handle.snapshot().messages, "c1"), ("cancelled".into(), true));
+    assert_eq!(result_of(&handle.snapshot().history, "c1"), ("cancelled".into(), true));
     harness.shutdown().await;
 }
 
@@ -588,7 +588,7 @@ async fn a_tool_cancelling_its_own_token_stops_only_its_call() {
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     assert_eq!(policy.interrupts.load(Ordering::SeqCst), 0, "nothing was interrupted");
-    let history = handle.snapshot().messages.clone();
+    let history = handle.snapshot().history.clone();
     assert_eq!(result_of(&history, "q1"), ("cancelled".into(), true));
     assert_eq!(result_of(&history, "k1"), ("kept".into(), false));
     let token = keep.0.lock().unwrap().clone().unwrap();
@@ -640,7 +640,7 @@ async fn a_nested_call_has_its_own_token_that_ends_with_it() {
     let agent = Agent::new(provider, Arc::new(Persist::default())).tool(Arc::new(outer));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
-    let result = result_of(&handle.snapshot().messages, "o1");
+    let result = result_of(&handle.snapshot().history, "o1");
     assert_eq!(result, ("outer false nested true".into(), false));
     harness.shutdown().await;
 }
@@ -741,7 +741,7 @@ async fn an_interrupt_after_a_call_returned_leaves_its_result() {
     release.notify_one();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
-    assert_eq!(result_of(&handle.snapshot().messages, "k1"), ("kept".into(), false));
+    assert_eq!(result_of(&handle.snapshot().history, "k1"), ("kept".into(), false));
     assert_eq!(
         provider.calls(),
         2,
@@ -957,7 +957,7 @@ async fn an_interrupt_during_a_checkpoint_write_lets_it_complete_and_fails_the_n
         1,
         "the call after the checkpoint was interrupted before the model"
     );
-    let texts: Vec<String> = handle.snapshot().messages.iter().map(|m| m.text()).collect();
+    let texts: Vec<String> = handle.snapshot().history.iter().map(|m| m.text()).collect();
     assert_eq!(texts, ["summary", "go on", "done"]);
     let events = journal.inner.events_of(handle.id());
     assert!(events.iter().any(|e| matches!(e.as_ref(), Event::ContextCheckpoint(_))));

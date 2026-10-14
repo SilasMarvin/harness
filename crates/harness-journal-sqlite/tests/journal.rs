@@ -519,7 +519,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
         .unwrap();
     handle.join().await.unwrap();
     let id = handle.id();
-    let expected = serde_json::to_value(&handle.snapshot().messages).unwrap();
+    let expected = serde_json::to_value(&handle.snapshot().history).unwrap();
     harness.shutdown().await;
     drop(db);
     for _ in 0..2 {
@@ -539,7 +539,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
             .unwrap();
         handle.join().await.unwrap();
         assert_eq!(handle.snapshot().turn, 2);
-        assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
+        assert_eq!(serde_json::to_value(&handle.snapshot().history).unwrap(), expected);
         harness.shutdown().await;
     }
     let connection = rusqlite::Connection::open(&path).unwrap();

@@ -316,7 +316,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         let live = req.reservation;
         let scopes = req.scopes;
         let usage = Arc::new(parking_lot::Mutex::new(AgentUsage::default()));
-        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
+        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { history: Vec::new(), turn: 0 });
 
         let child_cx = Cx::for_agent(
             Identity { id: child_id, name: name.clone(), lineage: req.lineage.clone() },
@@ -393,7 +393,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         let mut history = reinstructed.unwrap_or(restored);
         let restored = history.len();
         history.extend(appended);
-        let _ = snap_tx.send(HistorySnapshot { messages: history.clone(), turn });
+        let _ = snap_tx.send(HistorySnapshot { history: history.clone(), turn });
 
         let mut session = Session {
             cx: child_cx,

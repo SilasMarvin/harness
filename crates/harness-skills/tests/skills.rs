@@ -132,7 +132,7 @@ async fn descriptions_are_in_one_system_prompt_and_bodies_load_only_when_read() 
     assert_eq!(final_results[1].id, "unknown");
     assert!(final_results[1].is_error);
     assert_eq!(render_text(&final_results[1].content), "unknown skill: missing");
-    assert_eq!(handle.snapshot().messages[0].text(), prompt);
+    assert_eq!(handle.snapshot().history[0].text(), prompt);
     let records: Vec<_> = journal
         .records()
         .iter()
@@ -350,7 +350,7 @@ async fn journaled_history() -> (Arc<MemoryJournal>, AgentId, Vec<Arc<Message>>)
     let mut handle = harness.spawn(agent).prompt("original request").execute().await.unwrap();
     handle.join().await.unwrap();
     let id = handle.id();
-    let history = handle.snapshot().messages.clone();
+    let history = handle.snapshot().history.clone();
     harness.shutdown().await;
     (journal, id, history)
 }
@@ -585,7 +585,7 @@ async fn a_policy_owned_prompt_refreshes_on_resume_without_touching_history() {
     let mut old_handle = harness.spawn(old_agent).prompt("old request").execute().await.unwrap();
     old_handle.join().await.unwrap();
     let id = old_handle.id();
-    let history = old_handle.snapshot().messages.clone();
+    let history = old_handle.snapshot().history.clone();
     assert!(history.iter().all(|message| message.role != Role::System));
     assert!(!serde_json::to_string(&history).unwrap().contains("Available skills"));
     harness.shutdown().await;
@@ -617,7 +617,7 @@ async fn a_policy_owned_prompt_refreshes_on_resume_without_touching_history() {
     assert!(wire(&requests[0]).contains(REVIEW));
     assert!(!wire(&requests[0]).contains(BUILD));
     assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), BUILD);
-    assert!(new_handle.snapshot().messages.iter().all(|message| message.role != Role::System));
+    assert!(new_handle.snapshot().history.iter().all(|message| message.role != Role::System));
     assert!(
         !journal
             .records()

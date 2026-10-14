@@ -175,14 +175,14 @@ async fn instructions_head_a_new_history_and_changed_ones_are_applied_on_resume(
         (|t: &str| (Role::User, t.to_string()), |t: &str| (Role::Assistant, t.to_string()));
     let expected =
         [system("be verbose"), user("go"), assistant("one"), user("again"), assistant("two")];
-    assert_eq!(texts(&resumed.snapshot().messages), expected);
+    assert_eq!(texts(&resumed.snapshot().history), expected);
     assert_eq!(resumed.snapshot().turn, 2);
     assert_eq!(checkpoints(&journal, id), [[system("be verbose"), user("go"), assistant("one")]]);
 
     let again = harness.resume(id, instructed("three", None)).prompt("more");
     let mut again = again.execute().await.unwrap();
     again.join().await.unwrap();
-    assert_eq!(texts(&again.snapshot().messages[..5]), expected, "the checkpoint is what resumes");
+    assert_eq!(texts(&again.snapshot().history[..5]), expected, "the checkpoint is what resumes");
     assert_eq!(checkpoints(&journal, id).len(), 1, "absent instructions journal nothing");
     harness.shutdown().await;
 }
@@ -197,7 +197,7 @@ async fn unchanged_instructions_journal_nothing_on_resume() {
     let resumed = harness.resume(first.id(), instructed("two", Some("be brief"))).prompt("again");
     let mut resumed = resumed.execute().await.unwrap();
     resumed.join().await.unwrap();
-    assert_eq!(resumed.snapshot().messages.len(), 5);
+    assert_eq!(resumed.snapshot().history.len(), 5);
     assert!(checkpoints(&journal, first.id()).is_empty());
     harness.shutdown().await;
 }
@@ -226,7 +226,7 @@ async fn instructions_given_on_resume_to_an_agent_without_them_head_its_history(
     let mut resumed = harness.resume(id, agent.clone()).execute().await.unwrap();
     let kept = resumed.join().await.unwrap().text();
     assert_eq!(kept, "Some(EndTurn)", "the reply the history ends with is still its last reply");
-    let history = texts(&resumed.snapshot().messages);
+    let history = texts(&resumed.snapshot().history);
     let expected = [
         (Role::System, "be brief".to_string()),
         (Role::User, "go".to_string()),

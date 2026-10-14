@@ -250,7 +250,7 @@ async fn result_waits_for_outer_middleware_and_persists_its_output() {
         results(&harness_core::transcript(journal.records())),
         [("a".into(), "middleware output".into(), false)]
     );
-    assert_eq!(results(&provider.requests()[1].messages), results(&handle.snapshot().messages));
+    assert_eq!(results(&provider.requests()[1].messages), results(&handle.snapshot().history));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -510,7 +510,7 @@ async fn held_result_append_survives_stop(shutdown: bool) {
         ]
     );
     assert_eq!(provider.calls(), 1);
-    assert_eq!(results(&handle.snapshot().messages), results(&history));
+    assert_eq!(results(&handle.snapshot().history), results(&history));
 }
 
 #[tokio::test]

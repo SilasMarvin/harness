@@ -91,14 +91,14 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
         .unwrap();
     parent.join().await.unwrap();
     let id = parent.id();
-    let expected = serde_json::to_value(&parent.snapshot().messages).unwrap();
+    let expected = serde_json::to_value(&parent.snapshot().history).unwrap();
     let mut resumed = h
         .resume(id, Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(InspectResume)))
         .execute()
         .await
         .unwrap();
     resumed.join().await.unwrap();
-    assert_eq!(serde_json::to_value(&resumed.snapshot().messages).unwrap(), expected);
+    assert_eq!(serde_json::to_value(&resumed.snapshot().history).unwrap(), expected);
     assert_eq!(count.load(Ordering::SeqCst), 3);
     assert_eq!(provider.calls(), 3, "runtime context layer must not recurse or churn");
     let requests = provider.requests();
@@ -452,7 +452,7 @@ async fn an_interrupt_cancels_the_summary_and_keeps_the_history() {
     handle.interrupt();
     assert_eq!(handle.join().await.unwrap().text(), Error::Interrupted.to_string());
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
-    let kept = serde_json::to_value(&handle.snapshot().messages).unwrap();
+    let kept = serde_json::to_value(&handle.snapshot().history).unwrap();
     assert_eq!(kept, serde_json::to_value(history()).unwrap());
     h.shutdown().await;
 }
@@ -483,7 +483,7 @@ async fn a_single_aged_out_original_message_is_summarized() {
         .await
         .unwrap();
     handle.join().await.unwrap();
-    assert!(handle.snapshot().messages[0].text().contains("Summary of the earlier conversation"));
+    assert!(handle.snapshot().history[0].text().contains("Summary of the earlier conversation"));
     assert_eq!(provider.calls(), 1);
     h.shutdown().await;
 }

@@ -95,8 +95,8 @@ pub struct Session {
 /// A copy of an agent's history, published by its session after every append.
 #[derive(Clone, Debug)]
 pub struct HistorySnapshot {
-    /// The history.
-    pub messages: Vec<Arc<Message>>,
+    /// The history, as [`Session::history`] returns it.
+    pub history: Vec<Arc<Message>>,
     /// The agent's turn counter, [`Cx::turn`].
     pub turn: u32,
 }
@@ -241,7 +241,7 @@ impl Session {
     }
 
     fn publish_snapshot(&self) {
-        let snap = HistorySnapshot { messages: self.history.clone(), turn: self.cx.turn() };
+        let snap = HistorySnapshot { history: self.history.clone(), turn: self.cx.turn() };
         let _ = self.snapshot_tx.send(snap);
     }
 

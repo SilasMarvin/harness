@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .count();
     println!("Summary model calls: {}; parent checkpoints: {checkpoints}", summarizer.calls());
-    for message in &handle.snapshot().messages {
+    for message in &handle.snapshot().history {
         println!("{:?}: {}", message.role, message.text());
     }
     harness.shutdown().await;

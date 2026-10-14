@@ -80,6 +80,6 @@ async fn an_interrupt_during_the_backoff_ends_the_call_without_retrying() {
     let result = tokio::time::timeout(Duration::from_secs(5), handle.join()).await.unwrap();
     assert!(matches!(result, Err(harness_core::Error::Interrupted)), "got: {result:?}");
     assert_eq!(provider.calls(), 1);
-    assert_eq!(handle.snapshot().messages.len(), 1, "the interrupted call appended nothing");
+    assert_eq!(handle.snapshot().history.len(), 1, "the interrupted call appended nothing");
     harness.shutdown().await;
 }

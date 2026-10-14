@@ -317,10 +317,10 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
     assert_eq!(provider.calls(), if terminal_ok { 1 } else { 2 });
     let snapshot = handle.snapshot();
     let requests = provider.requests();
-    harness_testing::check_tool_pairing(&snapshot.messages).unwrap();
+    harness_testing::check_tool_pairing(&snapshot.history).unwrap();
     let batch = if terminal_ok {
         assert_eq!(answer.tool_uses().len(), 2);
-        &snapshot.messages
+        &snapshot.history
     } else {
         assert_eq!(answer.text(), "continued");
         &requests[1].messages

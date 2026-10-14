@@ -35,7 +35,7 @@ async fn rejected_replies_are_answered_with_the_reason_until_one_is_accepted() {
     let reply = handle.join().await.unwrap();
     assert_eq!(StructuredOutput::<Count>::parse(&reply).unwrap(), Count { n: 2 });
 
-    let history = handle.snapshot().messages.clone();
+    let history = handle.snapshot().history.clone();
     let feedback: Vec<String> =
         history.iter().skip(1).filter(|m| m.role == Role::User).map(|m| m.text()).collect();
     assert_eq!(feedback.len(), 2, "each rejected reply stays in history with the reason");
@@ -94,7 +94,7 @@ async fn new_states_the_schema_in_every_request_but_not_in_the_history() {
         let schema = last.text();
         assert!(schema.contains("JSON Schema") && schema.contains("\"How many.\""), "{schema}");
     }
-    let history = handle.snapshot().messages.clone();
+    let history = handle.snapshot().history.clone();
     let system = history.iter().filter(|m| m.role == Role::System).count();
     assert_eq!(system, 1, "only the instructions are kept");
     harness.shutdown().await;

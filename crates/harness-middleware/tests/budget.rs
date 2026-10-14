@@ -116,7 +116,7 @@ async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
         .map(|request| request.messages.last().filter(|m| m.role == Role::System).map(|m| m.text()))
         .collect();
     assert_eq!(notes, [None, Some("2 turns left".into()), Some("1 turns left".into())]);
-    let history = handle.snapshot().messages.clone();
+    let history = handle.snapshot().history.clone();
     assert!(history.iter().all(|m| m.role != Role::System), "the history keeps no note");
     harness.shutdown().await;
 }
