@@ -93,8 +93,7 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     let id = parent.id();
     let expected = serde_json::to_value(&parent.snapshot().messages).unwrap();
     let mut resumed = h
-        .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(InspectResume)))
-        .resume_from(id)
+        .resume(id, Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(InspectResume)))
         .execute()
         .await
         .unwrap();

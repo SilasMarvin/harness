@@ -106,7 +106,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text("next")])), Arc::new(Continue))
             .instructions("must not replace restored instructions");
-    let mut handle = resumed.spawn(agent).resume_from(id).execute().await.unwrap();
+    let mut handle = resumed.resume(id, agent).execute().await.unwrap();
     handle.join().await.unwrap();
     assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
     let before_next = &handle.snapshot().messages[..handle.snapshot().messages.len() - 1];
@@ -169,16 +169,18 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
     let harness = Harness::builder().journal(journal).build();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut h = harness
-        .spawn(Agent::new(
-            provider.clone(),
-            Arc::new(Inspect {
-                compacted: true,
-                turn: 3,
-                stop: Some(StopReason::EndTurn),
-                tools: false,
-            }),
-        ))
-        .resume_from(id)
+        .resume(
+            id,
+            Agent::new(
+                provider.clone(),
+                Arc::new(Inspect {
+                    compacted: true,
+                    turn: 3,
+                    stop: Some(StopReason::EndTurn),
+                    tools: false,
+                }),
+            ),
+        )
         .execute()
         .await
         .unwrap();
@@ -280,11 +282,13 @@ async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_o
     harness.shutdown().await;
     let harness = Harness::builder().journal(journal).build();
     let mut h = harness
-        .spawn(Agent::new(
-            Arc::new(ScriptedProvider::new(vec![])),
-            Arc::new(Inspect { compacted: true, turn: 3, stop: None, tools: true }),
-        ))
-        .resume_from(id)
+        .resume(
+            id,
+            Agent::new(
+                Arc::new(ScriptedProvider::new(vec![])),
+                Arc::new(Inspect { compacted: true, turn: 3, stop: None, tools: true }),
+            ),
+        )
         .execute()
         .await
         .unwrap();
@@ -435,16 +439,18 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
         harness.shutdown().await;
         let harness = Harness::builder().journal(inner).build();
         let mut h = harness
-            .spawn(Agent::new(
-                Arc::new(ScriptedProvider::new(vec![])),
-                Arc::new(Inspect {
-                    compacted: !matches!(mode, Failure::Before),
-                    turn: 2,
-                    stop: None,
-                    tools: false,
-                }),
-            ))
-            .resume_from(id)
+            .resume(
+                id,
+                Agent::new(
+                    Arc::new(ScriptedProvider::new(vec![])),
+                    Arc::new(Inspect {
+                        compacted: !matches!(mode, Failure::Before),
+                        turn: 2,
+                        stop: None,
+                        tools: false,
+                    }),
+                ),
+            )
             .execute()
             .await
             .unwrap();
@@ -495,8 +501,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
             .unwrap();
         let harness = Harness::builder().journal(journal).build();
         let result = harness
-            .spawn(Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Continue)))
-            .resume_from(id)
+            .resume(id, Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Continue)))
             .execute()
             .await;
         assert!(matches!(result, Err(Error::Journal(_))), "{kind}");
@@ -554,11 +559,13 @@ async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
     for _ in 0..2 {
         let harness = Harness::builder().journal(journal.clone()).build();
         let mut handle = harness
-            .spawn(Agent::new(
-                Arc::new(ScriptedProvider::new(vec![])),
-                Arc::new(InspectLineage(lineage.clone())),
-            ))
-            .resume_from(id)
+            .resume(
+                id,
+                Agent::new(
+                    Arc::new(ScriptedProvider::new(vec![])),
+                    Arc::new(InspectLineage(lineage.clone())),
+                ),
+            )
             .execute()
             .await
             .unwrap();

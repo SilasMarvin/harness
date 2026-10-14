@@ -78,7 +78,8 @@ pub enum Error {
     Closed,
 
     /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting deliveries: it never
-    /// existed, has finished, or its inbox is closed.
+    /// existed, has finished, or its inbox is closed. Resuming an id the journal holds nothing
+    /// for fails with it too.
     #[error("no route to agent {0}")]
     UnknownAgent(AgentId),
 

@@ -227,7 +227,7 @@ async fn resume_ignores_custom_and_unknown_durable_events() {
 
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("two")]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop));
-    harness.spawn(agent).resume_from(id).execute().await.unwrap().join().await.unwrap();
+    harness.resume(id, agent).execute().await.unwrap().join().await.unwrap();
     let roles: Vec<_> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
     assert_eq!(roles.len(), 4, "user, tool use, tool result, reply: {roles:?}");
     harness.shutdown().await;

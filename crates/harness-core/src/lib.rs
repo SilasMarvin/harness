@@ -200,6 +200,7 @@ pub use schemars;
 pub use session::HistorySnapshot;
 pub use session::Session;
 pub use spawn::PendingSpawn;
+pub use spawn::ResumeBuilder;
 pub use spawn::SpawnBuilder;
 pub use spawn::Spawner;
 pub use tool::DynTool;

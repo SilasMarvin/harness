@@ -699,11 +699,10 @@ async fn restored_counts_the_journaled_history_and_its_repair_but_not_new_input(
     first.join().await.unwrap();
     let id = first.id();
 
-    let mut repaired = harness.spawn(report()).resume_from(id).execute().await.unwrap();
+    let mut repaired = harness.resume(id, report()).execute().await.unwrap();
     let text = repaired.join().await.unwrap().text();
     assert_eq!(text, "4 of 4", "instructions, prompt, reply, and the repair answering its call");
-    let mut prompted =
-        harness.spawn(report()).resume_from(id).prompt("again").execute().await.unwrap();
+    let mut prompted = harness.resume(id, report()).prompt("again").execute().await.unwrap();
     assert_eq!(prompted.join().await.unwrap().text(), "4 of 5", "the prompt is new input");
     harness.shutdown().await;
 }

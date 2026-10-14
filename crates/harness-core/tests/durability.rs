@@ -358,8 +358,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
     );
 
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("resumed")]));
-    let mut resumed =
-        harness.spawn(tool_agent(provider.clone())).resume_from(id).execute().await.unwrap();
+    let mut resumed = harness.resume(id, tool_agent(provider.clone())).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "resumed");
     let first = &provider.requests()[0].messages;
     assert_eq!(first.len(), 4, "user, tool uses, two individual results");
@@ -439,8 +438,7 @@ async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
     first.join().await.unwrap();
 
     let mut second = harness
-        .spawn(tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("two")]))))
-        .resume_from(id)
+        .resume(id, tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("two")]))))
         .execute()
         .await
         .unwrap();
@@ -448,8 +446,7 @@ async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
     second.join().await.unwrap();
 
     let third_provider = Arc::new(ScriptedProvider::new(vec![Step::text("three")]));
-    let mut third =
-        harness.spawn(tool_agent(third_provider.clone())).resume_from(id).execute().await.unwrap();
+    let mut third = harness.resume(id, tool_agent(third_provider.clone())).execute().await.unwrap();
     assert_eq!(third.id(), id);
     third.join().await.unwrap();
 
@@ -505,9 +502,9 @@ async fn each_spawn_journals_the_name_it_was_given() {
     let mut first = harness.spawn(agent().name("scout")).execute().await.unwrap();
     assert_eq!(first.join().await.unwrap().text(), "scout");
     let id = first.id();
-    let mut renamed = harness.spawn(agent().name("lead")).resume_from(id).execute().await.unwrap();
+    let mut renamed = harness.resume(id, agent().name("lead")).execute().await.unwrap();
     assert_eq!(renamed.join().await.unwrap().text(), "lead");
-    let mut unnamed = harness.spawn(agent()).resume_from(id).execute().await.unwrap();
+    let mut unnamed = harness.resume(id, agent()).execute().await.unwrap();
     assert_eq!(unnamed.join().await.unwrap().text(), "unnamed");
 
     let names: Vec<Option<String>> = journal
@@ -530,19 +527,21 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     let waiter = || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForever));
     let running = harness.spawn(waiter()).prompt("wait").execute().await.unwrap();
 
-    let result = harness.spawn(waiter()).resume_from(running.id()).execute().await;
+    let result = harness.resume(running.id(), waiter()).execute().await;
     assert!(
         matches!(result, Err(Error::DuplicateAgent(got)) if got == running.id()),
         "got: {:?}",
         result.err()
     );
 
-    let result = harness.spawn(waiter()).resume_from(AgentId::new()).execute().await;
-    assert!(matches!(result, Err(Error::Journal(_))), "got: {:?}", result.err());
+    let unknown = AgentId::new();
+    let result = harness.resume(unknown, waiter()).execute().await;
+    assert!(
+        matches!(result, Err(Error::UnknownAgent(got)) if got == unknown),
+        "got: {:?}",
+        result.err()
+    );
 
-    let mailbox = harness.mailbox();
-    let result = harness.spawn(waiter()).resume_from(running.id()).inbox(&mailbox).execute().await;
-    assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
     harness.shutdown().await;
 
     let unjournaled = Harness::builder().build();
@@ -551,8 +550,8 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     let mut handle = handle.prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
-    let result = unjournaled.spawn(waiter()).resume_from(id).execute().await;
-    assert!(matches!(result, Err(Error::Journal(_))), "without a journal: {:?}", result.err());
+    let result = unjournaled.resume(id, waiter()).execute().await;
+    assert!(matches!(result, Err(Error::UnknownAgent(_))), "without a journal: {:?}", result.err());
     unjournaled.shutdown().await;
 }
 
@@ -580,12 +579,12 @@ async fn a_rejected_resume_releases_the_id() {
     handle.join().await.unwrap();
 
     let rejected = agent().layer_spawn(Arc::new(Reject));
-    let result = harness.spawn(rejected).resume_from(id).execute().await;
+    let result = harness.resume(id, rejected).execute().await;
     assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
     let err = harness.endpoint().close(id).unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
 
-    let mut resumed = harness.spawn(agent()).resume_from(id).execute().await.unwrap();
+    let mut resumed = harness.resume(id, agent()).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "x");
     harness.shutdown().await;
 }
@@ -657,7 +656,7 @@ async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
     let gate = Arc::new(Gate::default());
     let stale = Agent::new(provider(), Arc::new(Recite)).layer_spawn(gate.clone());
     let resume = tokio::spawn(async move {
-        let result = second.spawn(stale).resume_from(id).prompt("again").execute().await;
+        let result = second.resume(id, stale).prompt("again").execute().await;
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
@@ -675,7 +674,7 @@ async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
     );
 
     let fresh = Agent::new(provider(), Arc::new(Recite));
-    let mut fresh = second.spawn(fresh).resume_from(id).execute().await.unwrap();
+    let mut fresh = second.resume(id, fresh).execute().await.unwrap();
     assert_eq!(fresh.join().await.unwrap().text(), "hello|last word");
     first.shutdown().await;
     second.shutdown().await;
@@ -757,8 +756,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
         let id = crashed_run(&journal, messages).await;
 
         let provider = Arc::new(ScriptedProvider::new(vec![Step::text("after")]));
-        let mut handle =
-            harness.spawn(tool_agent(provider.clone())).resume_from(id).execute().await.unwrap();
+        let mut handle = harness.resume(id, tool_agent(provider.clone())).execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "after");
 
         let first = &provider.requests()[0].messages;
@@ -790,8 +788,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
 
         let again = Arc::new(ScriptedProvider::new(vec![Step::text("again")]));
         harness
-            .spawn(tool_agent(again.clone()))
-            .resume_from(id)
+            .resume(id, tool_agent(again.clone()))
             .execute()
             .await
             .unwrap()
@@ -810,11 +807,8 @@ async fn resume_fails_when_unanswered_tool_uses_are_not_at_the_end() {
     let id =
         crashed_run(&journal, vec![Message::user("go"), tool_uses(&["a"]), Message::user("more")])
             .await;
-    let result = harness
-        .spawn(tool_agent(Arc::new(ScriptedProvider::new(Vec::new()))))
-        .resume_from(id)
-        .execute()
-        .await;
+    let result =
+        harness.resume(id, tool_agent(Arc::new(ScriptedProvider::new(Vec::new())))).execute().await;
     assert!(matches!(result, Err(Error::Journal(_))), "got: {:?}", result.err());
     harness.shutdown().await;
 }
@@ -883,13 +877,13 @@ async fn resume_claims_the_id_before_reading_the_journal() {
         let harness = harness.clone();
         async move {
             let agent = tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("two")])));
-            harness.spawn(agent).resume_from(id).execute().await
+            harness.resume(id, agent).execute().await
         }
     });
     journal.loading.notified().await;
 
     let agent = tool_agent(Arc::new(ScriptedProvider::new(Vec::new())));
-    let second = harness.spawn(agent).resume_from(id).execute();
+    let second = harness.resume(id, agent).execute();
     let second = tokio::time::timeout(Duration::from_secs(2), second)
         .await
         .expect("a second resume is refused without reading the journal");
@@ -925,7 +919,7 @@ async fn resume_continues_the_turn_counter() {
 
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text("two")])), Arc::new(ReportTurn));
-    let mut resumed = harness.spawn(agent).resume_from(id).execute().await.unwrap();
+    let mut resumed = harness.resume(id, agent).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "2->3", "resumed at turn 2");
     harness.shutdown().await;
 }

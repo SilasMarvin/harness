@@ -145,10 +145,17 @@ impl Harness {
 
     /// Begin spawning a root agent. Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt), [`seed`](crate::SpawnBuilder::seed), or
-    /// [`resume_from`](crate::SpawnBuilder::resume_from), then
-    /// [`execute`](crate::SpawnBuilder::execute) it.
+    /// [`inbox`](crate::SpawnBuilder::inbox), then [`execute`](crate::SpawnBuilder::execute) it.
     pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
         crate::spawn::SpawnBuilder::new(self, agent)
+    }
+
+    /// Begin resuming agent `id` from the journal as `agent`; see
+    /// [`ResumeBuilder`](crate::ResumeBuilder). Give it new input with
+    /// [`prompt`](crate::ResumeBuilder::prompt) or [`seed`](crate::ResumeBuilder::seed), then
+    /// [`execute`](crate::ResumeBuilder::execute) it.
+    pub fn resume(&self, id: AgentId, agent: Agent) -> crate::spawn::ResumeBuilder<'_> {
+        crate::spawn::ResumeBuilder::new(self, id, agent)
     }
 
     /// Reserve an inbox under a fresh id for an agent about to be spawned. See [`Mailbox`].

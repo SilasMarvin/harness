@@ -181,7 +181,7 @@ async fn resume_restores_the_lineage_of_a_sub_agent() {
 
     let resumed_seen = Seen::default();
     let policy = Nest { seen: resumed_seen.clone(), levels: 2 };
-    let mut resumed = harness.spawn(agent(policy)).resume_from(child).execute().await.unwrap();
+    let mut resumed = harness.resume(child, agent(policy)).execute().await.unwrap();
     resumed.join().await.unwrap();
 
     let resumed_seen = resumed_seen.lock().unwrap().clone();
@@ -338,8 +338,8 @@ async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
     let restarted = Harness::builder().journal(journal.clone()).build();
     let causes = Causes::default();
     let waiting = || agent(AwaitCancel { child: false, causes: causes.clone() });
-    let mut parent = restarted.spawn(waiting()).resume_from(parent_id).execute().await.unwrap();
-    let mut child = restarted.spawn(waiting()).resume_from(child_id).execute().await.unwrap();
+    let mut parent = restarted.resume(parent_id, waiting()).execute().await.unwrap();
+    let mut child = restarted.resume(child_id, waiting()).execute().await.unwrap();
     assert_eq!(spawned_lineages(&journal, child_id)[1].0.parent(), Some(parent_id));
 
     parent.cancel();

@@ -67,7 +67,7 @@ async fn a_resumed_structured_output_checks_its_journaled_reply_before_asking_ag
 
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("{\"n\": 5}")]));
     let agent = Agent::new(provider.clone(), Arc::new(positive()));
-    let mut resumed = harness.spawn(agent).resume_from(handle.id()).execute().await.unwrap();
+    let mut resumed = harness.resume(handle.id(), agent).execute().await.unwrap();
     let reply = resumed.join().await.unwrap();
     assert_eq!(StructuredOutput::<Count>::parse(&reply).unwrap(), Count { n: 5 });
     assert_eq!(provider.calls(), 1, "the journaled reply counted as the first attempt");

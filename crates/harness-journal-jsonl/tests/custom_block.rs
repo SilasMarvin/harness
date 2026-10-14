@@ -67,7 +67,7 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Capture(seen.clone())));
-    restarted.spawn(agent).resume_from(id).execute().await.unwrap().join().await.unwrap();
+    restarted.resume(id, agent).execute().await.unwrap().join().await.unwrap();
     restarted.shutdown().await;
 
     let history = seen.lock().unwrap().clone();

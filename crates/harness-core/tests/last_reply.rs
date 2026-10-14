@@ -179,7 +179,7 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
             Arc::new(ScriptedProvider::new([])),
             Arc::new(Inspect(Some(StopReason::EndTurn))),
         );
-        let mut handle = harness.spawn(agent).resume_from(id).execute().await.unwrap();
+        let mut handle = harness.resume(id, agent).execute().await.unwrap();
         handle.join().await.unwrap();
         harness.shutdown().await;
     }

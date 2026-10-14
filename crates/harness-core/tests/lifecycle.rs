@@ -146,7 +146,7 @@ async fn instructions_head_a_new_history_and_are_not_reapplied_on_resume() {
     let id = first.id();
     first.join().await.unwrap();
 
-    let resumed = harness.spawn(agent("two", "be verbose")).resume_from(id).prompt("again");
+    let resumed = harness.resume(id, agent("two", "be verbose")).prompt("again");
     let mut resumed = resumed.execute().await.unwrap();
     resumed.join().await.unwrap();
     let history: Vec<(Role, String)> =

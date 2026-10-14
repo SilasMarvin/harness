@@ -52,13 +52,13 @@ flowchart LR
     chains -- "model calls" --> provider
     chains -- "tool calls" --> tools
     writer -- "1. journal, wait<br/>until durable" --> journal
-    journal -. "history, when you<br/>spawn with resume_from(id)" .-> spawn
+    journal -. "history, when you<br/>resume(id, agent)" .-> spawn
     bus -- "never blocks agents" --> subscribers
 ```
 
 What each connection promises:
 
-- **Journal.** Each durable event is journaled before it is emitted, and a message is journaled before the agent takes its next step. A failed write fails the agent. A journaled event whose tag this build does not know loads as `Event::Unknown` and saves back unchanged. Resuming is explicit: after a crash or shutdown, your program spawns the agent again with `resume_from(id)`, and the runtime rebuilds its history from the journal.
+- **Journal.** Each durable event is journaled before it is emitted, and a message is journaled before the agent takes its next step. A failed write fails the agent. A journaled event whose tag this build does not know loads as `Event::Unknown` and saves back unchanged. Resuming is explicit: after a crash or shutdown, your program starts the agent again with `Harness::resume(id, agent)`, and the runtime rebuilds its history from the journal.
 - **Subscriptions.** `Harness::subscribe()` returns an `Events`, which receives every event emitted after it was created through a bounded queue. Each is an `Arc<Event>`, an enum with one variant per kind of event. A slow subscriber misses events, telemetry before durable events, and is told how many it missed; the agent never waits for it. Every subscription ends once `shutdown` has emitted the last event; shutdown does not wait for subscribers to handle them.
 - **Messages.** Agents reach each other by id, in memory. Harness runs in a single process; agents in other processes are out of scope.
 
@@ -290,11 +290,11 @@ sequenceDiagram
 
 ## After a crash
 
-Resuming is explicit and per agent: the program spawns each agent it wants back with `resume_from(id)`, and the agent's policy runs again from its journaled history. The JSONL journal's file lock and the SQLite journal's per-agent locks are released by the OS when a process dies, so a restarted process can resume at once. What a crash loses:
+Resuming is explicit and per agent: the program starts each agent it wants back with `Harness::resume(id, agent)`, and the agent's policy runs again from its journaled history. The JSONL journal's file lock and the SQLite journal's per-agent locks are released by the OS when a process dies, so a restarted process can resume at once. What a crash loses:
 
 - **A tool call may run twice.** A call whose result was not journaled when the process stopped is answered on resume with an error result reading `interrupted: the process stopped while this call ran; it may or may not have taken effect`. The model may call the tool again, with a new tool-use id, so a tool whose effect must not repeat needs an idempotency key of its own; `Cx::tool_use_id` is not one.
 - **`interrupted` means unknown.** The call may have finished, failed, or not started its effect. Shutdown writes the same result for calls it stops.
 - **Messages in flight are lost.** Inboxes are not journaled, so queued deliveries are gone, and so are pending requests: their requesters were in the same process. A resumed `Service` serves a restored delivery it had not answered, but its reply reaches nobody.
-- **Sub-agents are not resumed with their parent.** `resume_from` resumes one agent. The parent's tool calls that were waiting on sub-agents read `interrupted`, and the model may start the work again. To keep a sub-agent's work, resume it first and pass its answer to the parent, for example with `resume_from(parent).prompt(..)`. Each sub-agent's `AgentSpawned` records its lineage and the tool use that spawned it.
+- **Sub-agents are not resumed with their parent.** `resume` resumes one agent. The parent's tool calls that were waiting on sub-agents read `interrupted`, and the model may start the work again. To keep a sub-agent's work, resume it first and pass its answer to the parent, for example with `resume(parent, agent).prompt(..)`. Each sub-agent's `AgentSpawned` records its lineage and the tool use that spawned it.
 - **Orphans stay open.** An agent the process stopped has an `AgentSpawned` and no `AgentFinished`, and nothing closes it but a resume. Sub-agents nobody resumes, and helpers such as `Summarize`'s summarizer, stay open in the journal. `Journal::agents` lists every agent; one whose last `AgentSpawned` has no `AgentFinished` after it is open.
 - **Policy state outside the history is lost** unless the policy recorded it as a custom event with `Cx::record`; the program reads such records back with `Journal::load` and `Record::custom`.

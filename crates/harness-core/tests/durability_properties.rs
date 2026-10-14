@@ -699,8 +699,7 @@ async fn run_case(plan: Plan) {
     let (resumed_probe, _) = Probe::new(None);
     let harness = Harness::builder().journal(memory.clone()).build();
     let mut resumed = harness
-        .spawn(agent(resumed_provider.clone(), &resumed_probe))
-        .resume_from(id)
+        .resume(id, agent(resumed_provider.clone(), &resumed_probe))
         .execute()
         .await
         .unwrap();
