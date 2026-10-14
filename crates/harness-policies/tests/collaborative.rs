@@ -41,31 +41,31 @@ impl DynTool for CloseOwnInbox {
 }
 
 #[tokio::test]
-async fn a_closed_inbox_before_the_first_call_ends_without_calling_the_model() {
+async fn a_closed_inbox_with_no_input_ends_without_calling_the_model() {
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     let harness = Harness::builder().build();
     let mailbox = harness.mailbox();
     harness.endpoint().close(mailbox.id()).unwrap();
 
-    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()));
-    let seed = vec![Arc::new(Message::user("hi")), Arc::new(Message::assistant("earlier"))];
-    let mut handle = harness.spawn(agent).seed(seed).inbox(&mailbox).execute().await.unwrap();
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Collaborative::new())).instructions("be brief");
+    let mut handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
         .expect("Collaborative must finish once its inbox is closed")
         .expect("a closed inbox must end the policy without calling the model");
-    assert_eq!(msg.text(), "earlier");
+    assert_eq!(msg.text(), "");
     assert_eq!(provider.calls(), 0);
     harness.shutdown().await;
 }
 
 #[tokio::test]
-async fn closing_the_inbox_during_a_run_ends_before_the_next_model_call() {
-    // The only scripted step is a tool call that closes the agent's inbox. If the
-    // policy called the model again, the exhausted script would fail the agent.
-    let provider =
-        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "close_own_inbox", json!({}))]));
+async fn closed_while_working_with_nothing_queued_it_ends_at_the_next_drain() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step::tool_call("c1", "close_own_inbox", json!({})),
+        Step::tool_call("c2", "close_own_inbox", json!({})),
+    ]));
     let harness = Harness::builder().build();
     let mailbox = harness.mailbox();
 
@@ -75,18 +75,19 @@ async fn closing_the_inbox_during_a_run_ends_before_the_next_model_call() {
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
-        .expect("Collaborative must finish once its inbox is closed")
-        .expect("a closed inbox must end the policy without another model call");
-    assert_eq!(msg.tool_uses().len(), 1);
-    assert_eq!(msg.tool_uses()[0].name, "close_own_inbox");
-    assert_eq!(provider.calls(), 1);
+        .expect("a closed Collaborative must end")
+        .unwrap();
+    assert_eq!(msg.tool_uses()[0].id, "c1");
+    assert_eq!(provider.calls(), 1, "the model's next call is not made");
     harness.shutdown().await;
 }
 
 #[tokio::test]
 async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
-    let provider =
-        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "close_own_inbox", json!({}))]));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step::tool_call("c1", "close_own_inbox", json!({})),
+        Step::text("done"),
+    ]));
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
@@ -98,11 +99,63 @@ async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
 
     tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
-        .expect("Collaborative must finish once its inbox is closed")
+        .expect("Collaborative must finish its turn")
         .unwrap();
     let request = &provider.requests()[0];
     let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
     assert_eq!(texts, vec!["go", "from peer"]);
+    harness.shutdown().await;
+}
+
+/// Waits for `release` after signalling `entered`.
+struct Gate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl DynTool for Gate {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "gate".into(),
+            description: "Wait until released.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(ToolValue::text("released"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_while_working_it_answers_what_was_queued_then_ends() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step::tool_call("c1", "gate", json!({})),
+        Step::text("answered the peer"),
+    ]));
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Gate { entered: entered.clone(), release: release.clone() };
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(gate));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
+    main.send(handle.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
+    handle.close();
+    release.notify_one();
+
+    let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
+    assert_eq!(msg.text(), "answered the peer");
+    assert_eq!(provider.calls(), 2);
+    let last_input = provider.requests()[1].messages.last().unwrap().text();
+    assert_eq!(last_input, "from peer", "the delivery queued before the close is answered");
     harness.shutdown().await;
 }
 

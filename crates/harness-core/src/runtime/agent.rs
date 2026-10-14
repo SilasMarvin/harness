@@ -157,9 +157,11 @@ impl AgentHandle {
         Arc::new(self.snapshot_rx.borrow().clone())
     }
 
-    /// Close the agent's inbox: the agent still receives the deliveries already queued, then
-    /// [`Session::recv`] fails with [`Error::Closed`]. Further sends fail with
+    /// Close the agent's inbox, so it takes no more input: the agent still receives the
+    /// deliveries already queued, then [`Session::recv`] fails with [`Error::Closed`], and its
+    /// policy ends where it would wait for more. Further sends fail with
     /// [`Error::UnknownAgent`]; replies to the agent's in-flight [`Cx::request`]s still arrive.
+    /// Closing it again does nothing. [`cancel`](Self::cancel) stops the agent at once.
     pub fn close(&self) {
         self.inbox.close();
     }

@@ -255,9 +255,12 @@ impl Cx {
         self.inner.rt.router.deliver(to, delivery)
     }
 
-    /// Close the inbox of agent or endpoint `to`, which may be this agent: what is queued there
-    /// is still received, then receiving fails with [`Error::Closed`], and later sends to `to`
-    /// fail. Fails with [`Error::UnknownAgent`] when nothing is registered at `to`.
+    /// Close the inbox of agent or endpoint `to`, which may be this agent, so it takes no more
+    /// input: what is queued there is still received, then receiving fails with
+    /// [`Error::Closed`], and later sends to `to` fail. An agent's policy handles what was queued
+    /// and ends where it would wait for more; [`AgentHandle::cancel`](crate::AgentHandle::cancel)
+    /// stops an agent at once. Closing an inbox that is already closed succeeds. Fails with
+    /// [`Error::UnknownAgent`] when nothing is registered at `to`.
     pub fn close(&self, to: AgentId) -> Result<()> {
         self.inner.rt.router.close(to)
     }

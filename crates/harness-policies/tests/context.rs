@@ -18,15 +18,13 @@ impl Middleware<ContextUpdate> for CountPreparation {
 }
 #[tokio::test]
 async fn every_reference_policy_runs_context_layers_before_sampling() {
-    // Only `Service` waits for its inbox to close; `Collaborative` would end before calling the
-    // model if its inbox were closed first.
-    let policies: Vec<(Arc<dyn Policy>, bool)> = vec![
-        (Arc::new(harness_policies::Chat), false),
-        (Arc::new(harness_policies::Service::new()), true),
-        (Arc::new(harness_policies::Collaborative::new()), false),
-        (Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new()), false),
+    let policies: Vec<Arc<dyn Policy>> = vec![
+        Arc::new(harness_policies::Chat),
+        Arc::new(harness_policies::Service::new()),
+        Arc::new(harness_policies::Collaborative::new()),
+        Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new()),
     ];
-    for (policy, close) in policies {
+    for policy in policies {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let harness = Harness::builder().build();
         let provider = Arc::new(ScriptedProvider::new([harness_testing::Step::text("{}")]));
@@ -39,9 +37,7 @@ async fn every_reference_policy_runs_context_layers_before_sampling() {
             .execute()
             .await
             .unwrap();
-        if close {
-            handle.close();
-        }
+        handle.close();
         handle.join().await.unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(provider.calls(), 1);
