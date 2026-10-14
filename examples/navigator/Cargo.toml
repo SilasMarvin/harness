@@ -1,0 +1,27 @@
+[package]
+name = "navigator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Pair programming: a navigator model reads each edit as the driver types it and cuts the ones that break the rules."
+
+[dependencies]
+harness-core       = { workspace = true }
+harness-policies   = { workspace = true }
+harness-middleware = { workspace = true }
+harness-tools      = { workspace = true }
+harness-openai     = { workspace = true }
+showcase-term      = { path = "../showcase-term" }
+tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "process"] }
+anyhow             = { workspace = true }
+async-trait        = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+schemars           = { workspace = true }
+
+[dev-dependencies]
+harness-testing    = { workspace = true }
+futures            = { workspace = true }
+tempfile           = { workspace = true }
