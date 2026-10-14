@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
             "Reply with exactly one short sentence saying hello.",
         ))],
         tools: vec![],
-        params: ModelParams::default(),
+        params: ModelParams::new(),
     };
 
     let mut stream = provider.complete(req);
