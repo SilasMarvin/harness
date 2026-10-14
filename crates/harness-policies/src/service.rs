@@ -31,12 +31,11 @@ use crate::start;
 /// [`Session::discard`]. The inbox is read only between deliveries, so while one of the service's
 /// own tools waits on a request, it serves nothing.
 ///
-/// Input the model has yet to answer when the service starts ([`Start::Pending`]) is served
-/// before any delivery. If serving it fails, the agent fails, unless the input was restored from
-/// the journal with no new input: then the failure is served past and the input stays unanswered.
-/// A history with no input, or ending in an answer or a failed reply, is not served.
+/// Input the model has yet to answer when the service starts ([`Start::Pending`]), such as a
+/// prompt, is served before any delivery, as a delivery is. A history with no input, or ending in
+/// an answer or a failed reply, is not served.
 ///
-/// A delivery whose serving fails does not end the service, and neither does an interrupt
+/// Input whose serving fails does not end the service, and neither does an interrupt
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
 /// on: a request it was serving is answered with an error reply, and the service waits for the
 /// next delivery. It ends once its inbox is closed and drained, or on an error that leaves it
@@ -104,12 +103,7 @@ impl Policy for Service {
             // A reply that stopped short was reported when its turn failed. It is not an answer,
             // and asking again would repeat the turn.
             Start::Failed(_) => None,
-            Start::Pending { restored: false } => match self.serve(session).await {
-                Ok(answer) => Some(answer),
-                Err(Error::Interrupted) => None,
-                Err(e) => return Err(e),
-            },
-            Start::Pending { restored: true } => match self.serve(session).await {
+            Start::Pending { .. } => match self.serve(session).await {
                 Ok(answer) => Some(answer),
                 Err(e) if can_serve_past(&e) => None,
                 Err(e) => return Err(e),

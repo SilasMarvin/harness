@@ -199,7 +199,7 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_service_resumed_mid_tool_finishes_its_seed_and_fails_if_that_turn_fails() {
+async fn a_service_resumed_mid_tool_finishes_its_seed_and_serves_past_it_if_that_turn_fails() {
     use harness_core::Role::*;
     let harness = Harness::builder().build();
     let interrupted = vec![
@@ -225,10 +225,30 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_fails_if_that_turn_fai
     assert_eq!(service.join().await.unwrap().text(), "seed answered");
     assert_eq!(provider.calls(), 1);
 
-    let failing = Arc::new(ScriptedProvider::new(vec![Step::error("boom")]));
+    let failing = Arc::new(ScriptedProvider::new(vec![Step::error("boom"), Step::text("next")]));
     let agent = Agent::new(failing, Arc::new(Service::new()));
     let mut service = harness.spawn(agent).seed(interrupted).execute().await.unwrap();
-    assert!(matches!(service.join().await, Err(harness_core::Error::Provider(_))));
+    let reply = harness.endpoint().request(service.id(), text("q"), Duration::from_secs(3)).await;
+    assert_eq!(reply.unwrap().text(), "next", "a failed seed is served past");
+    service.close();
+    assert_eq!(service.join().await.unwrap().text(), "next");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_serves_past_a_prompt_whose_turn_fails() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step::tool_call("c1", "echo", json!({"text": "a"})),
+        Step::text("answered"),
+    ]));
+    let harness = Harness::builder().build();
+    let policy = Service::new().max_turns_per_delivery(1);
+    let agent = Agent::new(provider, Arc::new(policy)).tool(Arc::new(EchoTool));
+    let mut service = harness.spawn(agent).prompt("loop").execute().await.unwrap();
+    let reply = harness.endpoint().request(service.id(), text("q"), Duration::from_secs(3)).await;
+    assert_eq!(reply.unwrap().text(), "answered");
+    service.close();
+    assert_eq!(service.join().await.unwrap().text(), "answered");
     harness.shutdown().await;
 }
 
@@ -264,10 +284,8 @@ async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
                 assert_eq!(first_result.unwrap().text(), "saved reply");
                 assert_eq!(resumed_result.unwrap().text(), "saved reply");
             }
-            stop => {
-                assert!(
-                    matches!(first_result, Err(harness_core::Error::UnexpectedStop(ref got)) if *got == stop)
-                );
+            _ => {
+                assert_eq!(first_result.unwrap().text(), "", "the short reply is served past");
                 assert_eq!(resumed_result.unwrap().text(), "", "the short reply is not an answer");
             }
         }
@@ -351,7 +369,7 @@ async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_resumed_service_fails_when_the_input_it_was_resumed_with_fails() {
+async fn a_resumed_service_serves_past_the_input_it_was_resumed_with_when_it_fails() {
     let harness =
         Harness::builder().journal(Arc::new(harness_testing::MemoryJournal::new())).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("first answered")]));
@@ -360,11 +378,11 @@ async fn a_resumed_service_fails_when_the_input_it_was_resumed_with_fails() {
     first.close();
     first.join().await.unwrap();
 
-    let agent =
-        Agent::new(Arc::new(ScriptedProvider::new([rate_limited()])), Arc::new(Service::new()));
-    let resumed = harness.resume(first.id(), agent).prompt("again").execute().await;
-    let result = resumed.unwrap().join().await;
-    assert!(matches!(result, Err(harness_core::Error::Provider(_))), "{result:?}");
+    let provider = ScriptedProvider::new([rate_limited(), Step::text("answered")]);
+    let agent = Agent::new(Arc::new(provider), Arc::new(Service::new()));
+    let resumed = harness.resume(first.id(), agent).prompt("again").execute().await.unwrap();
+    let reply = harness.endpoint().request(resumed.id(), text("q"), Duration::from_secs(3)).await;
+    assert_eq!(reply.unwrap().text(), "answered");
     harness.shutdown().await;
 }
 
