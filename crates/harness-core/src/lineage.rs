@@ -5,7 +5,7 @@ use crate::id::AgentId;
 
 /// Where an agent sits in the agent tree: the ids of its ancestors, nearest first. A root agent has
 /// none. Recorded in [`AgentSpawned`](crate::AgentSpawned), so a resumed agent keeps its place.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Lineage {
     ancestors: Vec<AgentId>,
 }
@@ -13,12 +13,7 @@ pub struct Lineage {
 impl Lineage {
     /// The lineage of a root agent.
     pub fn root() -> Self {
-        Self::default()
-    }
-
-    /// A lineage with `ancestors`, nearest first.
-    pub fn new(ancestors: Vec<AgentId>) -> Self {
-        Self { ancestors }
+        Self { ancestors: Vec::new() }
     }
 
     /// The ancestors, nearest first.

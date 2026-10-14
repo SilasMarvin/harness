@@ -11,7 +11,7 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
 use harness_core::input_schema_for;
-use harness_core::schemars::JsonSchema;
+use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
 use crate::DEFAULT_MAX_CONTINUATIONS;

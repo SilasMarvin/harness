@@ -13,19 +13,10 @@ pub struct AgentId(Uuid);
 
 impl AgentId {
     /// A fresh id.
+    // A fresh random id is not a default value, so `AgentId` has no `Default`.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         AgentId(Uuid::now_v7())
-    }
-
-    /// The underlying UUID.
-    pub fn as_uuid(&self) -> Uuid {
-        self.0
-    }
-}
-
-impl Default for AgentId {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

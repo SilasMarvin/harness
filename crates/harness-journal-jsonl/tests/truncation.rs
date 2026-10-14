@@ -58,7 +58,7 @@ fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<Event>>> {
     let tool_result = ToolResult { id: "t1".into(), content: Vec::new(), is_error: false };
     vec![
         vec![spawned(a, Lineage::root())],
-        vec![spawned(b, Lineage::new(vec![a])), appended(a, Message::user("héllo — 日本語 🦀"))],
+        vec![spawned(b, Lineage::root().child(a)), appended(a, Message::user("héllo — 日本語 🦀"))],
         vec![
             appended(b, Message { role: Role::Assistant, content: vec![Box::new(tool_use)] }),
             appended(b, Message::tool_results(vec![tool_result])),

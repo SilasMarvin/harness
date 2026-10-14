@@ -151,7 +151,7 @@ fn first_lineage(records: &[Record]) -> Lineage {
             Event::AgentSpawned(spawned) => Some(spawned.lineage.clone()),
             _ => None,
         })
-        .unwrap_or_default()
+        .unwrap_or_else(Lineage::root)
 }
 
 /// The history, latest reply, turn count and repair to resume from.

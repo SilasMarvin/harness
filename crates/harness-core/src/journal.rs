@@ -220,7 +220,7 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
                 ));
             }
         } else if let Event::ContextCheckpoint(checkpoint) = &*record.event {
-            if checkpoint.version != 1 {
+            if checkpoint.version != crate::event::ContextCheckpoint::VERSION {
                 return Err(Error::Journal(format!(
                     "unsupported context checkpoint version {}",
                     checkpoint.version

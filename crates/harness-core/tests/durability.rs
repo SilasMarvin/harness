@@ -810,7 +810,7 @@ async fn abandon_closes_out_an_agent_that_stopped_after_a_checkpoint() {
     let id = crashed_run(&journal, vec![Message::user("go")]).await;
     let checkpoint = harness_core::ContextCheckpoint {
         agent: id,
-        version: 1,
+        version: harness_core::ContextCheckpoint::VERSION,
         lineage: Lineage::root(),
         messages: vec![Arc::new(Message::user("summary"))],
         turn: 0,

@@ -190,7 +190,7 @@ pub struct AgentSpawned {
 pub struct ContextCheckpoint {
     /// The owning agent.
     pub agent: AgentId,
-    /// Serialization version. Currently one; unsupported versions fail resume.
+    /// Serialization version, [`ContextCheckpoint::VERSION`]; other versions fail resume.
     pub version: u32,
     /// The agent's lineage, unchanged by compaction.
     pub lineage: Lineage,
@@ -204,6 +204,11 @@ pub struct ContextCheckpoint {
     /// The usage of the call that produced that reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<Usage>,
+}
+
+impl ContextCheckpoint {
+    /// The version this build writes and reads.
+    pub const VERSION: u32 = 1;
 }
 
 /// Durable: an agent's policy returned and the agent stopped running.
@@ -238,8 +243,7 @@ where
 pub struct ModelCallStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent; see
-    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    /// The model call, numbered from 1 in each run of the agent.
     pub call: u64,
     /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
     /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
@@ -254,8 +258,7 @@ pub struct ModelCallStarted {
 pub struct ModelAttemptStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent; see
-    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    /// The model call, numbered from 1 in each run of the agent.
     pub call: u64,
     /// 1 for the first attempt of the call, counting up with each retry.
     pub attempt: u32,
@@ -269,8 +272,7 @@ pub struct ModelAttemptStarted {
 pub struct ModelAttemptFailed {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent; see
-    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    /// The model call, numbered from 1 in each run of the agent.
     pub call: u64,
     /// The attempt, as in [`ModelAttemptStarted`].
     pub attempt: u32,
@@ -283,8 +285,7 @@ pub struct ModelAttemptFailed {
 pub struct ThinkingDelta {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent; see
-    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    /// The model call, numbered from 1 in each run of the agent.
     pub call: u64,
     /// The streamed reasoning text.
     pub text: String,
@@ -295,8 +296,7 @@ pub struct ThinkingDelta {
 pub struct TextDelta {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent; see
-    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    /// The model call, numbered from 1 in each run of the agent.
     pub call: u64,
     /// The streamed text.
     pub text: String,
@@ -308,8 +308,7 @@ pub struct TextDelta {
 pub struct ToolInputDelta {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent; see
-    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    /// The model call, numbered from 1 in each run of the agent.
     pub call: u64,
     /// The tool use the input belongs to.
     pub tool_use: String,
@@ -373,8 +372,7 @@ pub struct ToolCallCompleted {
 pub struct ModelCallCompleted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent; see
-    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    /// The model call, numbered from 1 in each run of the agent.
     pub call: u64,
     /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
     /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
@@ -390,8 +388,7 @@ pub struct ModelCallCompleted {
 pub struct ModelCallFailed {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent; see
-    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    /// The model call, numbered from 1 in each run of the agent.
     pub call: u64,
     /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
     /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
@@ -408,7 +405,7 @@ pub struct DeliveryDropped {
     pub agent: AgentId,
     /// The sender, as [`Delivery::from`](crate::Delivery::from) reports it.
     pub from: AgentId,
-    /// The request's [`correlation`](crate::Delivery::correlation); `None` for a plain send.
+    /// The id pairing the request with its reply; `None` for a plain send.
     pub correlation: Option<Uuid>,
     /// Why it was discarded.
     pub reason: DropReason,

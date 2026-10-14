@@ -366,10 +366,10 @@ fn runtime_errors_stop_a_call_only_when_it_was_cancelled_or_shut_down() {
 
 #[test]
 fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
-    let value = ToolValue::block(Text { text: "hi".into() });
+    let value = ToolValue::Block(Box::new(Text { text: "hi".into() }));
     assert_eq!(value.to_json().unwrap(), json!({"type": "text", "text": "hi"}));
     assert_eq!(value.to_string(), "hi");
-    let json = ToolValue::block(Json { value: json!({"a": 1}) });
+    let json = ToolValue::Block(Box::new(Json { value: json!({"a": 1}) }));
     assert_eq!(json.to_string(), ToolValue::Json(json!({"a": 1})).to_string());
     let png = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
     let image = ToolValue::from(png.clone());

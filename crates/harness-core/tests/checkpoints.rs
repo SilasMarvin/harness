@@ -496,7 +496,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
         journal
             .append(&[Arc::new(Event::from(ContextCheckpoint {
                 agent: id,
-                version: if kind == "version" { 999 } else { 1 },
+                version: if kind == "version" { 999 } else { ContextCheckpoint::VERSION },
                 lineage: Lineage::root(),
                 messages,
                 turn: if kind == "turn" { 0 } else { 3 },
@@ -561,7 +561,7 @@ async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
         .unwrap();
     parent.join().await.unwrap();
     let id = parent_policy.0.lock().unwrap().unwrap();
-    let lineage = Lineage::new(vec![parent.id()]);
+    let lineage = Lineage::root().child(parent.id());
     harness.shutdown().await;
     for _ in 0..2 {
         let harness = Harness::builder(journal.clone()).build();
@@ -585,7 +585,7 @@ async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
 fn checkpoint_serialization_requires_all_runtime_metadata() {
     let checkpoint: Arc<Event> = Arc::new(Event::from(ContextCheckpoint {
         agent: AgentId::new(),
-        version: 1,
+        version: ContextCheckpoint::VERSION,
         lineage: Lineage::root(),
         messages: vec![Arc::new(Message::user("current"))],
         turn: 0,

@@ -75,7 +75,7 @@ impl Delivery {
     }
 
     /// Pairs a request with its reply.
-    pub fn correlation(&self) -> Option<Uuid> {
+    pub(crate) fn correlation(&self) -> Option<Uuid> {
         self.correlation
     }
 
@@ -90,15 +90,6 @@ impl Delivery {
     /// `false` for a delivery that is not a request.
     pub fn is_withdrawn(&self) -> bool {
         self.withdrawn.as_ref().is_some_and(CancellationToken::is_cancelled)
-    }
-
-    /// Completes once [`is_withdrawn`](Self::is_withdrawn) is true, so a policy can stop serving
-    /// a request nobody waits for. Never completes for a delivery that is not a request.
-    pub async fn withdrawn(&self) {
-        match &self.withdrawn {
-            Some(token) => token.cancelled().await,
-            None => std::future::pending().await,
-        }
     }
 
     /// A reply answers a request: it carries the request's correlation and asks for no reply.

@@ -620,7 +620,6 @@ async fn a_request_shows_its_recipient_when_the_requester_stops_waiting() {
     assert!(matches!(result, Err(Error::TimedOut)));
     let request = answerer.recv().await.unwrap();
     assert!(request.is_withdrawn());
-    request.withdrawn().await;
 
     asker.send(answerer.id(), text("note")).unwrap();
     let note = answerer.recv().await.unwrap();

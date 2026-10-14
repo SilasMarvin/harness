@@ -173,7 +173,7 @@ impl Session {
         }
         let event = crate::ContextCheckpoint {
             agent: self.cx.agent_id(),
-            version: 1,
+            version: crate::ContextCheckpoint::VERSION,
             lineage: self.cx.lineage().clone(),
             messages: replacement.clone(),
             turn: self.cx.turn(),

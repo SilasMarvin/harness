@@ -184,12 +184,6 @@ impl Cx {
         }
     }
 
-    /// The id of the model call this `Cx` was handed to middleware for: it numbers the agent's
-    /// model calls from 1, and events of the call carry it. `None` outside model-call middleware.
-    pub fn model_call_id(&self) -> Option<u64> {
-        self.call.as_ref().map(|c| c.id)
-    }
-
     /// The id of the tool use this `Cx` was handed to a tool for; `None` outside a tool call. A
     /// sub-agent spawned with this `Cx` records it in
     /// [`AgentSpawned::tool_use`](crate::AgentSpawned::tool_use).
