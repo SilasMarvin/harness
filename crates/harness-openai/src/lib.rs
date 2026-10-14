@@ -77,6 +77,8 @@ pub struct OpenAI {
     base_url: String,
     api_key: String,
     default_model: String,
+    default_max_tokens: Option<u64>,
+    include_usage: bool,
 }
 
 impl std::fmt::Debug for OpenAI {
@@ -84,6 +86,8 @@ impl std::fmt::Debug for OpenAI {
         f.debug_struct("OpenAI")
             .field("base_url", &self.base_url)
             .field("default_model", &self.default_model)
+            .field("default_max_tokens", &self.default_max_tokens)
+            .field("include_usage", &self.include_usage)
             .finish_non_exhaustive()
     }
 }
@@ -118,9 +122,9 @@ impl OpenAI {
             messages,
             tools,
             stream: true,
-            stream_options: StreamOptions { include_usage: true },
+            stream_options: self.include_usage.then_some(StreamOptions { include_usage: true }),
             temperature: req.params.temperature,
-            max_completion_tokens: req.params.max_tokens,
+            max_completion_tokens: req.params.max_tokens.or(self.default_max_tokens),
             tool_choice,
             stop: req.params.stop.clone(),
             extra: extra_fields(&req.params)?,
@@ -167,6 +171,8 @@ pub struct OpenAIBuilder {
     api_key: Option<String>,
     base_url: Option<String>,
     default_model: Option<String>,
+    default_max_tokens: Option<u64>,
+    include_usage: Option<bool>,
     http_client: Option<Client>,
 }
 
@@ -212,6 +218,21 @@ impl OpenAIBuilder {
         self
     }
 
+    /// `max_completion_tokens` for requests whose `ModelParams::max_tokens` is unset. Without it,
+    /// such requests send none and the server's limit applies.
+    pub fn default_max_tokens(mut self, max_tokens: u64) -> Self {
+        self.default_max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Whether requests send `stream_options.include_usage`, which asks the server for the call's
+    /// usage. Defaults to true. When false, `stream_options` is left out, for servers that reject
+    /// it, and calls report no usage.
+    pub fn include_usage(mut self, include: bool) -> Self {
+        self.include_usage = Some(include);
+        self
+    }
+
     /// Send requests with `client` instead of a default one.
     pub fn http_client(mut self, client: Client) -> Self {
         self.http_client = Some(client);
@@ -232,6 +253,8 @@ impl OpenAIBuilder {
             base_url: self.base_url.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key,
             default_model,
+            default_max_tokens: self.default_max_tokens,
+            include_usage: self.include_usage.unwrap_or(true),
         })
     }
 }
