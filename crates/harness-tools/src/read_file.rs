@@ -74,16 +74,8 @@ impl Default for ReadFileOptions {
 }
 
 impl ReadFileTool {
-    /// Creates an unconfined reader with default limits and an absolute working directory.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, BuildError> {
-        Self::with_options(cwd, ReadFileOptions::default())
-    }
-
-    /// Creates a reader with explicit resource limits.
-    pub fn with_options(
-        cwd: impl Into<PathBuf>,
-        options: ReadFileOptions,
-    ) -> Result<Self, BuildError> {
+    /// Creates an unconfined reader with an absolute working directory and `options`.
+    pub fn new(cwd: impl Into<PathBuf>, options: ReadFileOptions) -> Result<Self, BuildError> {
         options.files.validate()?;
         if options.max_lines == 0 || options.max_output_bytes < 128 {
             return Err(BuildError::InvalidOptions(

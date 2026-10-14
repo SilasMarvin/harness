@@ -143,10 +143,19 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
     }
     vec![
         Arc::new(Typed),
-        Arc::new(harness_tools::ReadFileTool::new(&dir).unwrap()),
-        Arc::new(harness_tools::BashTool::new(&dir).unwrap()),
-        Arc::new(harness_tools::EditFileTool::new(&dir).unwrap()),
-        Arc::new(harness_tools::WriteFileTool::new(&dir).unwrap()),
+        Arc::new(
+            harness_tools::ReadFileTool::new(&dir, harness_tools::ReadFileOptions::default())
+                .unwrap(),
+        ),
+        Arc::new(
+            harness_tools::BashTool::new(&dir, harness_tools::BashOptions::default()).unwrap(),
+        ),
+        Arc::new(
+            harness_tools::EditFileTool::new(&dir, harness_tools::FileOptions::default()).unwrap(),
+        ),
+        Arc::new(
+            harness_tools::WriteFileTool::new(&dir, harness_tools::FileOptions::default()).unwrap(),
+        ),
         Arc::new(Raw(
             "mcp-search",
             json!({

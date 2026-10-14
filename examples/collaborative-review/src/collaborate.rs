@@ -11,7 +11,9 @@ use harness_core::Provider;
 use harness_core::Tool;
 use harness_core::ToolError;
 use harness_policies::Collaborative;
+use harness_tools::BashOptions;
 use harness_tools::BashTool;
+use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -131,8 +133,10 @@ fn build_agent(
         .name(name)
         .tool(Arc::new(BroadcastTool::new(vec![peer])))
         .tool(Arc::new(FinishReviewTool))
-        .tool(Arc::new(ReadFileTool::new(&cwd).map_err(ToolError::message)?))
-        .tool(Arc::new(BashTool::new(&cwd).map_err(ToolError::message)?)))
+        .tool(Arc::new(
+            ReadFileTool::new(&cwd, ReadFileOptions::default()).map_err(ToolError::message)?,
+        ))
+        .tool(Arc::new(BashTool::new(&cwd, BashOptions::default()).map_err(ToolError::message)?)))
 }
 
 /// `s` cut to its first 200 characters, marked with `…` when cut.

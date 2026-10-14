@@ -29,13 +29,8 @@ pub struct WriteFileTool {
 }
 
 impl WriteFileTool {
-    /// Creates a writer with an absolute working directory and a 10 MiB file limit.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, BuildError> {
-        Self::with_options(cwd, FileOptions::default())
-    }
-
-    /// Creates a writer with explicit file limits.
-    pub fn with_options(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, BuildError> {
+    /// Creates a writer with an absolute working directory and `options`.
+    pub fn new(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, BuildError> {
         options.validate()?;
         Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options })
     }

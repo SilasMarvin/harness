@@ -20,8 +20,11 @@ use harness_core::Harness;
 use harness_core::NoopJournal;
 use harness_core::Provider;
 use harness_policies::Chat;
+use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use harness_tools::EditFileTool;
+use harness_tools::FileOptions;
+use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use harness_tools::TaskTool;
 use harness_tools::WriteFileTool;
@@ -40,10 +43,10 @@ async fn main() -> Result<()> {
     let cwd = std::env::current_dir()?;
 
     let sub = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-        .tool(Arc::new(ReadFileTool::new(&cwd)?))
-        .tool(Arc::new(EditFileTool::new(&cwd)?))
-        .tool(Arc::new(WriteFileTool::new(&cwd)?))
-        .tool(Arc::new(BashTool::new(&cwd)?));
+        .tool(Arc::new(ReadFileTool::new(&cwd, ReadFileOptions::default())?))
+        .tool(Arc::new(EditFileTool::new(&cwd, FileOptions::default())?))
+        .tool(Arc::new(WriteFileTool::new(&cwd, FileOptions::default())?))
+        .tool(Arc::new(BashTool::new(&cwd, BashOptions::default())?));
     let task = Arc::new(TaskTool::new(
         "task",
         "Hand a self-contained task to a sub-agent that can read, edit and write files and run \
@@ -52,10 +55,10 @@ async fn main() -> Result<()> {
     ));
 
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-        .tool(Arc::new(ReadFileTool::new(&cwd)?))
-        .tool(Arc::new(EditFileTool::new(&cwd)?))
-        .tool(Arc::new(WriteFileTool::new(&cwd)?))
-        .tool(Arc::new(BashTool::new(&cwd)?))
+        .tool(Arc::new(ReadFileTool::new(&cwd, ReadFileOptions::default())?))
+        .tool(Arc::new(EditFileTool::new(&cwd, FileOptions::default())?))
+        .tool(Arc::new(WriteFileTool::new(&cwd, FileOptions::default())?))
+        .tool(Arc::new(BashTool::new(&cwd, BashOptions::default())?))
         .tool(task);
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

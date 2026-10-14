@@ -330,8 +330,10 @@ fn setup(
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
         .build();
     let provider = Arc::new(ScriptedProvider::new([Step::tool_call("code-1", "code", input)]));
-    let mut native: Vec<Arc<dyn DynTool>> =
-        vec![Arc::new(harness_tools::BashTool::new(std::env::temp_dir()).unwrap())];
+    let mut native: Vec<Arc<dyn DynTool>> = vec![Arc::new(
+        harness_tools::BashTool::new(std::env::temp_dir(), harness_tools::BashOptions::default())
+            .unwrap(),
+    )];
     for name in [
         "echo",
         "deny",

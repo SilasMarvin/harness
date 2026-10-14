@@ -98,13 +98,8 @@ impl Default for BashOptions {
 }
 
 impl BashTool {
-    /// Creates an unconfined shell tool with default limits.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, BuildError> {
-        Self::with_options(cwd, BashOptions::default())
-    }
-
-    /// Creates a shell tool with an absolute working directory and explicit execution limits.
-    pub fn with_options(cwd: impl Into<PathBuf>, options: BashOptions) -> Result<Self, BuildError> {
+    /// Creates an unconfined shell tool with an absolute working directory and `options`.
+    pub fn new(cwd: impl Into<PathBuf>, options: BashOptions) -> Result<Self, BuildError> {
         if options.max_output_bytes == 0
             || options.default_timeout_ms == 0
             || options.default_timeout_ms > options.max_timeout_ms
@@ -182,7 +177,7 @@ async fn run_bash(
         command,
         timeout,
         cancel,
-        &BashTool::new(cwd).map_err(ToolError::message)?,
+        &BashTool::new(cwd, BashOptions::default()).map_err(ToolError::message)?,
     )
     .await
 }

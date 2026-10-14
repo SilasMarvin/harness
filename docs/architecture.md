@@ -235,7 +235,7 @@ let events = harness.subscribe(NonZeroUsize::new(1024).unwrap()); // every event
 
 let chat = Chat::new(NonZeroUsize::new(16).unwrap());   // up to 16 tool calls at once
 let agent = Agent::new(provider, Arc::new(chat))
-    .tool(Arc::new(ReadFileTool::new(std::env::current_dir()?)?))
+    .tool(Arc::new(ReadFileTool::new(std::env::current_dir()?, ReadFileOptions::default())?))
     .layer_model(Arc::new(TurnLimit::new(16)))              // only this agent's model calls
     .layer_tool(Arc::new(Approval::new(approver)));         // only this agent's tool calls
 
