@@ -36,9 +36,6 @@ use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
-use harness_middleware::Approval;
-use harness_middleware::Approver;
-use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_policies::OnMaxTokens;
 use harness_policies::Turns;
@@ -86,15 +83,19 @@ impl Middleware<ToolCall> for Audit {
         next.run(call).await
     }
 }
+/// Refuses the calls the fixture marks as denied.
 struct Gate;
 #[async_trait]
-impl Approver for Gate {
-    async fn approve(&self, call: &ToolCallReq) -> Decision {
+impl Middleware<ToolCall> for Gate {
+    async fn handle(
+        &self,
+        call: ToolCallReq,
+        next: Next<ToolCall>,
+    ) -> harness_core::Result<ToolValue, ToolError> {
         if call.name == "deny" {
-            Decision::Deny("fixture denied".into())
-        } else {
-            Decision::Approve
+            return Err(ToolError::message("fixture denied"));
         }
+        next.run(call).await
     }
 }
 struct Once;
@@ -133,7 +134,7 @@ fn setup(
     let harness = Harness::builder(journal.clone())
         .layer_tool(Arc::new(Audit(trace.clone(), "runtime")))
         .layer_tool(Arc::new(SchemaValidation::new()))
-        .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
+        .layer_tool(Arc::new(Gate))
         .build();
     let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
         "async-code",

@@ -105,7 +105,7 @@ text; replace the streamed text with it.
 |---|---|
 | [`harness-core`](crates/harness-core) | The runtime, the traits, and the guarantees |
 | [`harness-policies`](crates/harness-policies) | Control loops: `Chat`, `StructuredOutput`, `Service`, `Collaborative` |
-| [`harness-middleware`](crates/harness-middleware) | `Budget`, `TurnLimit`, `Retry`, `Cache`, `Summarize`, `Rag`, `LowerBlocks`, `Approval`, `SchemaValidation` |
+| [`harness-middleware`](crates/harness-middleware) | `Budget`, `TurnLimit`, `Retry`, `Cache`, `Summarize`, `Rag`, `LowerBlocks`, `SchemaValidation` |
 | [`harness-tools`](crates/harness-tools) | `read_file`, `write_file`, `edit`, `bash`, and `TaskTool` for sub-agents |
 | [`harness-codemode`](crates/harness-codemode) | `CodeTool`: the model writes JavaScript that calls other tools |
 | [`harness-skills`](crates/harness-skills) | Named skills: descriptions in the system prompt, full instructions loaded on demand |

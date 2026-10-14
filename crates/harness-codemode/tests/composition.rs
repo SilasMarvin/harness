@@ -31,9 +31,6 @@ use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
-use harness_middleware::Approval;
-use harness_middleware::Approver;
-use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -71,15 +68,19 @@ impl Middleware<ToolCall> for Audit {
         next.run(req).await
     }
 }
+/// Refuses the calls the fixture marks as denied.
 struct Gate;
 #[async_trait]
-impl Approver for Gate {
-    async fn approve(&self, req: &ToolCallReq) -> Decision {
+impl Middleware<ToolCall> for Gate {
+    async fn handle(
+        &self,
+        req: ToolCallReq,
+        next: Next<ToolCall>,
+    ) -> harness_core::Result<ToolValue, ToolError> {
         if req.input["deny"] == true {
-            Decision::Deny("scope fixture denied".into())
-        } else {
-            Decision::Approve
+            return Err(ToolError::message("scope fixture denied"));
         }
+        next.run(req).await
     }
 }
 struct Batch;
@@ -194,10 +195,7 @@ fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> H
     if rewrite {
         builder = builder.layer_tool(Arc::new(Rewrite));
     }
-    builder
-        .layer_tool(Arc::new(SchemaValidation::new()))
-        .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
-        .build()
+    builder.layer_tool(Arc::new(SchemaValidation::new())).layer_tool(Arc::new(Gate)).build()
 }
 fn agent(
     provider: &Arc<ScriptedProvider>,

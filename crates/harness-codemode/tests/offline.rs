@@ -38,9 +38,6 @@ use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_core::text_content;
-use harness_middleware::Approval;
-use harness_middleware::Approver;
-use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -172,15 +169,19 @@ impl Middleware<ToolCall> for Observe {
         next.run(req).await
     }
 }
+/// Refuses the calls the fixture marks as denied.
 struct Gate;
 #[async_trait]
-impl Approver for Gate {
-    async fn approve(&self, req: &ToolCallReq) -> Decision {
+impl Middleware<ToolCall> for Gate {
+    async fn handle(
+        &self,
+        req: ToolCallReq,
+        next: Next<ToolCall>,
+    ) -> harness_core::Result<ToolValue, ToolError> {
         if req.name == "deny" {
-            Decision::Deny("fixture approval denied".into())
-        } else {
-            Decision::Approve
+            return Err(ToolError::message("fixture approval denied"));
         }
+        next.run(req).await
     }
 }
 struct RunOnce;
@@ -327,7 +328,7 @@ fn setup(
     let harness = Harness::builder(journal.clone())
         .layer_tool(Arc::new(Observe(trace.clone(), "runtime")))
         .layer_tool(Arc::new(SchemaValidation::new()))
-        .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
+        .layer_tool(Arc::new(Gate))
         .build();
     let provider = Arc::new(ScriptedProvider::new([Step::tool_call("code-1", "code", input)]));
     let mut native: Vec<Arc<dyn DynTool>> = vec![Arc::new(

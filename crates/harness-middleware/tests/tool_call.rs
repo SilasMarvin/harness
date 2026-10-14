@@ -1,4 +1,4 @@
-//! `ToolCall` middleware: schema validation, approval, and output validation.
+//! `ToolCall` middleware: schema validation of input and output.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -15,15 +15,11 @@ use harness_core::NoopJournal;
 use harness_core::Part;
 use harness_core::Role;
 use harness_core::ToolCall;
-use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
-use harness_middleware::Approval;
-use harness_middleware::Approver;
-use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
@@ -57,29 +53,6 @@ async fn run_one_call(
     assert_eq!(tool_msg.role, Role::Tool);
     let result = tool_msg.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
     (render_text(&result.content), result.is_error)
-}
-
-#[derive(Default)]
-struct CountingTool {
-    calls: AtomicUsize,
-}
-
-#[async_trait]
-impl DynTool for CountingTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "count".into(),
-            description: "Count how many times it is called.".into(),
-            schema: json!({"type": "object"}),
-        }
-    }
-    fn output_schema(&self) -> Value {
-        json!({})
-    }
-    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(ToolValue::text("counted"))
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -287,75 +260,6 @@ async fn schema_validation_fails_calls_to_a_tool_with_an_invalid_schema() {
     .await;
     assert!(is_error);
     assert!(text.contains("invalid input schema"), "got: {text}");
-}
-
-struct AllowOnly(&'static str);
-
-#[async_trait]
-impl Approver for AllowOnly {
-    async fn approve(&self, req: &ToolCallReq) -> Decision {
-        if req.name == self.0 {
-            Decision::Approve
-        } else {
-            Decision::Deny(format!("only `{}` may run", self.0))
-        }
-    }
-}
-
-/// Cannot decide: cancelled if it holds `true`, otherwise offline.
-struct Fails(bool);
-
-#[async_trait]
-impl Approver for Fails {
-    async fn approve(&self, _req: &ToolCallReq) -> Decision {
-        if self.0 {
-            Decision::Fail(harness_core::Error::Cancelled)
-        } else {
-            Decision::Fail(harness_core::Error::Policy("approver offline".into()))
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn approval_denial_is_an_error_and_skips_the_tool() {
-    let tool = Arc::new(CountingTool::default());
-    let (text, is_error) = run_one_call(
-        vec![tool.clone()],
-        Arc::new(Approval::new(Arc::new(AllowOnly("other")))),
-        "count",
-        json!({}),
-    )
-    .await;
-    assert!(is_error);
-    assert_eq!(text, "only `other` may run", "the denial is the approver's text");
-    assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_approver_that_cannot_decide_fails_the_call_with_its_error() {
-    for (cancelled, expected) in [(true, "cancelled"), (false, "approver offline")] {
-        let tool = Arc::new(CountingTool::default());
-        let mw = Arc::new(Approval::new(Arc::new(Fails(cancelled))));
-        let (text, is_error) = run_one_call(vec![tool.clone()], mw, "count", json!({})).await;
-        assert!(is_error);
-        assert!(text.contains(expected), "{text}");
-        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn approval_grant_runs_the_tool() {
-    let tool = Arc::new(CountingTool::default());
-    let (text, is_error) = run_one_call(
-        vec![tool.clone()],
-        Arc::new(Approval::new(Arc::new(AllowOnly("count")))),
-        "count",
-        json!({}),
-    )
-    .await;
-    assert!(!is_error);
-    assert_eq!(text, "counted");
-    assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
 }
 
 /// Takes `{"name": string, "tags": [integer]}`.
