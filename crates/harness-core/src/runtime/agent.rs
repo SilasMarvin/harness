@@ -239,6 +239,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         let resumed = req.resumed.unwrap_or_default();
         let instructions =
             instructions.filter(|_| !is_resumed).map(|i| Arc::new(Message::system(i)));
+        let has_repair = req.repair.is_some();
         let appended: Vec<Arc<Message>> =
             req.repair.into_iter().chain(instructions).chain(req.seed).collect();
         let added_turns =
@@ -276,6 +277,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         });
         writer.record(&shared, std::iter::once(spawned).chain(appended_events).collect()).await?;
 
+        let restored = resumed.len() + usize::from(has_repair);
         let mut history = resumed;
         history.extend(appended);
         let _ = snap_tx.send(HistorySnapshot { messages: history.clone(), turn });
@@ -292,6 +294,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             ),
             model_chain: compose(&shared.model_mw, &model_mw, shared.model_terminal.clone()),
             history,
+            restored,
             inbox,
             snapshot_tx: snap_tx,
             config: shared.config.clone(),

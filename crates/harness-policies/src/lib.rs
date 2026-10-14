@@ -14,10 +14,10 @@
 //! [`Error::UnexpectedStop`]; a reply with tool uses continues so the model sees their results;
 //! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` end the turn; and a
 //! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
-//! successful terminal tool before interpreting the stop reason. Each reads a history it is
-//! spawned or resumed with through [`answered`] first, so a finished answer is not asked again
-//! and, except in [`Service`], a failed one fails again. Custom policies can reuse
-//! [`run_until_end_turn`], [`next_action`], and [`answered`].
+//! successful terminal tool before interpreting the stop reason. Each reads the history it is
+//! spawned or resumed with through [`start`] first: instructions alone are not input, a finished
+//! answer is not asked again, and, except in [`Service`], a reply that stopped short fails again.
+//! Custom policies can reuse [`run_until_end_turn`], [`next_action`], and [`start`].
 
 mod collaborative;
 mod service;
@@ -31,7 +31,9 @@ use harness_core::Error;
 use harness_core::Message;
 use harness_core::Outcome;
 use harness_core::Policy;
+use harness_core::Request;
 use harness_core::Result;
+use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
 pub use service::Service;
@@ -39,26 +41,34 @@ pub use structured::StructuredOutput;
 
 /// Calls the model and dispatches tool calls until the model ends its turn.
 ///
-/// A history that already ends with a finished answer, as when a finished agent is resumed with
-/// no new input, is returned without calling the model; see [`answered`]. An empty history fails
-/// with [`Error::Policy`].
+/// A history that already ends with a finished answer, as when a finished agent is resumed with no
+/// new input, is returned without calling the model, and one ending in a reply that stopped short
+/// fails as that turn did; see [`start`]. A history with no input, empty or holding only
+/// instructions, fails with [`Error::Policy`].
 pub struct Chat;
 
 #[async_trait]
 impl Policy for Chat {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        require_history(&session, "Chat")?;
-        if let Some(answer) = answered(&session)? {
-            return Ok(answer);
+        match start(&session) {
+            Start::Nothing => Err(needs_prompt(&session, "Chat")),
+            Start::Answered(answer) => Ok(answer),
+            Start::StoppedShort(stop) => Err(Error::UnexpectedStop(stop)),
+            Start::Unanswered { .. } => run_until_end_turn(&mut session, |_| {}).await,
         }
-        run_until_end_turn(&mut session).await
     }
 }
 
-/// Step the session until [`next_action`] says the turn is over, and return the final reply.
-pub async fn run_until_end_turn(session: &mut Session) -> Result<Arc<Message>> {
+/// Step the session until [`next_action`] says the turn is over, and return the final reply. Each
+/// request is passed to `shape` before it is sent, as to add a message or narrow its tools; only
+/// the request changes, not the history. Pass `|_| {}` to send requests as built.
+pub async fn run_until_end_turn(
+    session: &mut Session,
+    mut shape: impl FnMut(&mut Request),
+) -> Result<Arc<Message>> {
     loop {
-        let request = session.build_request().await?;
+        let mut request = session.build_request().await?;
+        shape(&mut request);
         let outcome = session.step(request).await?;
         if let Action::Finish = next_action(&outcome)? {
             return Ok(outcome.message);
@@ -94,28 +104,55 @@ fn action(stop: &StopReason, used_tools: bool) -> Result<Action> {
     }
 }
 
-/// The finished answer a history already ends with, as when a finished agent is resumed with no
-/// new input: its last message is a model reply ([`Session::last_reply`]) that [`next_action`]
-/// reads as finished. `None` when the model has more to do: the last message is anything else
-/// (including an assistant message a policy pushed itself, which the next call continues), or a
-/// reply that paused or used tools. Fails as `next_action` does for a reply that stopped short.
-pub fn answered(session: &Session) -> Result<Option<Arc<Message>>> {
-    let (Some(last), Some(reply)) = (session.history().last(), session.last_reply()) else {
-        return Ok(None);
-    };
-    if !Arc::ptr_eq(last, &reply.outcome.message) {
-        return Ok(None);
-    }
-    match action(&reply.outcome.stop, !last.tool_uses().is_empty())? {
-        Action::Finish => Ok(Some(last.clone())),
-        Action::Continue => Ok(None),
-    }
+/// What a history asks of the policy given it; see [`start`].
+#[derive(Clone, Debug)]
+pub enum Start {
+    /// No input: the history is empty or holds only system messages, such as the agent's
+    /// instructions, which configure the model but ask it nothing.
+    Nothing,
+    /// The history ends with a finished answer, as when a finished agent is resumed with no new
+    /// input: its last message is a model reply ([`Session::last_reply`]) that [`next_action`]
+    /// reads as finished.
+    Answered(Arc<Message>),
+    /// The model has more to do: the last message is anything else (including an assistant
+    /// message a policy pushed itself, which the next call continues), or a reply that paused or
+    /// used tools.
+    Unanswered {
+        /// The input came from the journal: this spawn added nothing but system messages after the
+        /// [restored](Session::restored) history.
+        restored: bool,
+    },
+    /// The history ends with a model reply that stopped short with this stop reason, which
+    /// [`next_action`] fails with [`Error::UnexpectedStop`]. Its turn has already failed.
+    StoppedShort(StopReason),
 }
 
-/// Fails with [`Error::Policy`] for an empty history, which gives the model nothing to answer.
-pub(crate) fn require_history(session: &Session, policy: &str) -> Result<()> {
-    if session.history().is_empty() {
-        return Err(Error::Policy(format!("{policy} needs a prompt; the history is empty")));
+/// Classify the history `session` holds, as a policy does when it starts: whether it has input,
+/// and whether the model has already answered it.
+pub fn start(session: &Session) -> Start {
+    let history = session.history();
+    if history.iter().all(|m| m.role == Role::System) {
+        return Start::Nothing;
     }
-    Ok(())
+    if let (Some(last), Some(reply)) = (history.last(), session.last_reply())
+        && Arc::ptr_eq(last, &reply.outcome.message)
+    {
+        match action(&reply.outcome.stop, !last.tool_uses().is_empty()) {
+            Ok(Action::Finish) => return Start::Answered(last.clone()),
+            Ok(Action::Continue) => {}
+            Err(_) => return Start::StoppedShort(reply.outcome.stop.clone()),
+        }
+    }
+    let restored = history.iter().skip(session.restored()).all(|m| m.role == Role::System);
+    Start::Unanswered { restored }
+}
+
+/// The [`Error::Policy`] for a history with no input ([`Start::Nothing`]).
+pub(crate) fn needs_prompt(session: &Session, policy: &str) -> Error {
+    let why = if session.history().is_empty() {
+        "the history is empty"
+    } else {
+        "the history holds only instructions"
+    };
+    Error::Policy(format!("{policy} needs a prompt; {why}"))
 }

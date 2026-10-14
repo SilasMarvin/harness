@@ -392,3 +392,141 @@ async fn an_append_dropped_mid_write_fails_every_later_append() {
     assert!(matches!(&result, Err(Error::Journal(m)) if m.contains("dropped")), "{result:?}");
     harness.shutdown().await;
 }
+
+/// Signals that it was called, then never returns.
+struct Hang(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl harness_core::DynTool for Hang {
+    fn name(&self) -> &str {
+        "hang"
+    }
+    fn description(&self) -> &str {
+        "Never return."
+    }
+    fn schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> serde_json::Value {
+        json!({})
+    }
+    async fn call(
+        &self,
+        _input: serde_json::Value,
+        _cx: Cx,
+    ) -> Result<harness_core::ToolValue, harness_core::ToolError> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Answers the tool uses `e`, `p` and `h` of one reply three ways: `p` with `push` first, then `e`
+/// by `dispatch`, and `h`, which hangs until the agent is cancelled, with the result the cancel
+/// writes. Checks `tool_results` along the way.
+struct AnswerThreeWays;
+
+#[async_trait]
+impl Policy for AnswerThreeWays {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let results = |session: &Session, outcome: &Outcome| -> Vec<(String, String, bool)> {
+            let results = session.tool_results(outcome).into_iter();
+            results.map(|r| (r.id.clone(), harness_core::text_of(&r.content), r.is_error)).collect()
+        };
+        let request = session.build_request().await?;
+        let sampled = session.sample(request.clone()).await?;
+        let outcome = session.call(request).await?;
+        assert!(results(&session, &sampled).is_empty(), "a sample is not in the history");
+        assert!(results(&session, &outcome).is_empty(), "nothing is answered yet");
+
+        let pushed = harness_core::ToolResult {
+            id: "p".into(),
+            content: harness_core::text_content("pushed"),
+            is_error: false,
+        };
+        session.push(Message::tool_results(vec![Box::new(pushed)])).await?;
+        assert_eq!(results(&session, &outcome), [("p".into(), "pushed".into(), false)]);
+
+        assert!(matches!(session.dispatch().await, Err(Error::Cancelled)));
+        assert_eq!(
+            results(&session, &outcome),
+            [
+                ("e".into(), "echoed: hi".into(), false),
+                ("p".into(), "pushed".into(), false),
+                ("h".into(), "cancelled".into(), true),
+            ],
+            "in tool-use order, not the order they were appended"
+        );
+        Ok(outcome.message)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_results_answer_a_reply_in_tool_use_order_however_each_was_added() {
+    let uses = || {
+        Step::tool_calls(vec![
+            ("e", "echo", json!({"text": "hi"})),
+            ("p", "echo", json!({"text": "unused"})),
+            ("h", "hang", json!({})),
+        ])
+    };
+    let provider = ScriptedProvider::new(vec![uses(), uses()]);
+    let one_at_a_time = harness_core::RuntimeConfig {
+        max_tool_concurrency: std::num::NonZeroUsize::MIN,
+        ..Default::default()
+    };
+    let harness = Harness::builder().config(one_at_a_time).build();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let agent = Agent::new(provider, Arc::new(AnswerThreeWays))
+        .tool(Arc::new(EchoTool))
+        .tool(Arc::new(Hang(entered.clone())));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let timeout = std::time::Duration::from_secs(3);
+    tokio::time::timeout(timeout, entered.notified()).await.expect("`h` runs after `e`");
+    handle.cancel();
+    tokio::time::timeout(timeout, handle.join()).await.unwrap().unwrap();
+    harness.shutdown().await;
+}
+
+/// Reports how many messages the agent was restored with, and the length of its history.
+struct ReportRestored;
+
+#[async_trait]
+impl Policy for ReportRestored {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        let report = format!("{} of {}", session.restored(), session.history().len());
+        Ok(Arc::new(Message::assistant(report)))
+    }
+}
+
+/// Calls the model once and leaves its tool uses unanswered.
+struct CallOnce;
+
+#[async_trait]
+impl Policy for CallOnce {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        Ok(session.call(request).await?.message)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restored_counts_the_journaled_history_and_its_repair_but_not_new_input() {
+    let harness = Harness::builder().journal(MemoryJournal::new()).build();
+    let report = || Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ReportRestored));
+    let fresh = harness.spawn(report().instructions("be brief")).prompt("go").execute().await;
+    assert_eq!(fresh.unwrap().join().await.unwrap().text(), "0 of 2");
+
+    let provider = ScriptedProvider::new(vec![Step::tool_call("c1", "echo", json!({}))]);
+    let agent = Agent::new(provider, Arc::new(CallOnce)).instructions("be brief");
+    let mut first = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    first.join().await.unwrap();
+    let id = first.id();
+
+    let mut repaired = harness.spawn(report()).resume_from(id).execute().await.unwrap();
+    let text = repaired.join().await.unwrap().text();
+    assert_eq!(text, "4 of 4", "instructions, prompt, reply, and the repair answering its call");
+    let mut prompted =
+        harness.spawn(report()).resume_from(id).prompt("again").execute().await.unwrap();
+    assert_eq!(prompted.join().await.unwrap().text(), "4 of 5", "the prompt is new input");
+    harness.shutdown().await;
+}

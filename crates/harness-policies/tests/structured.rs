@@ -3,14 +3,17 @@ use std::sync::Arc;
 use harness_core::Agent;
 use harness_core::Error;
 use harness_core::Harness;
+use harness_core::Message;
 use harness_core::Role;
 use harness_policies::StructuredOutput;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
+use schemars::JsonSchema;
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, JsonSchema, PartialEq)]
 struct Count {
+    /// How many.
     n: u32,
 }
 
@@ -70,5 +73,94 @@ async fn a_resumed_structured_output_checks_its_journaled_reply_before_asking_ag
     let empty = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(positive()));
     let mut empty = harness.spawn(empty).execute().await.unwrap();
     assert!(matches!(empty.join().await, Err(Error::Policy(_))));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_states_the_schema_in_every_request_but_not_in_the_history() {
+    let provider = ScriptedProvider::new(vec![Step::text("three"), Step::text("{\"n\": 3}")]);
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider.clone(), Arc::new(positive())).instructions("count");
+    let mut handle = harness.spawn(agent).prompt("how many?").execute().await.unwrap();
+    handle.join().await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let last = request.messages.last().unwrap();
+        assert_eq!(last.role, Role::System);
+        let schema = last.text();
+        assert!(schema.contains("JSON Schema") && schema.contains("\"How many.\""), "{schema}");
+    }
+    let history = handle.snapshot().messages.clone();
+    let system = history.iter().filter(|m| m.role == Role::System).count();
+    assert_eq!(system, 1, "only the instructions are kept");
+    harness.shutdown().await;
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum NumberOrText {
+    Number(u32),
+    Text(String),
+}
+
+#[derive(Deserialize, JsonSchema)]
+enum Mixed {
+    Unknown,
+    Known(u32),
+}
+
+/// Runs `StructuredOutput::<T>::new()` on a reply of `reply` and returns the schema it sent and
+/// the value it accepted.
+async fn schema_sent<T>(reply: &str) -> (serde_json::Value, T)
+where
+    T: serde::de::DeserializeOwned + JsonSchema + 'static,
+{
+    let provider = ScriptedProvider::new(vec![Step::text(reply)]);
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider.clone(), Arc::new(StructuredOutput::<T>::new()));
+    let mut handle = harness.spawn(agent).prompt("answer").execute().await.unwrap();
+    let accepted = handle.join().await.expect("the reply is accepted");
+    harness.shutdown().await;
+    let note = provider.requests()[0].messages.last().unwrap().text();
+    let (_, schema) = note.split_once("JSON Schema: ").unwrap();
+    (serde_json::from_str(schema).unwrap(), StructuredOutput::<T>::parse(&accepted).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_need_not_be_an_object_gets_a_schema_that_allows_it() {
+    let (untagged, value) = schema_sent::<NumberOrText>("3").await;
+    assert!(matches!(value, NumberOrText::Number(3)));
+    assert!(untagged.get("type").is_none(), "{untagged}");
+    assert_eq!(untagged["anyOf"][0]["type"], "integer", "{untagged}");
+    let (mixed, value) = schema_sent::<Mixed>("\"Unknown\"").await;
+    assert!(matches!(value, Mixed::Unknown));
+    assert!(mixed.get("type").is_none(), "{mixed}");
+    assert_eq!(mixed["oneOf"][0]["enum"][0], "Unknown", "{mixed}");
+
+    let parse_text = StructuredOutput::<NumberOrText>::parse(&Message::assistant("\"x\""));
+    assert!(matches!(parse_text, Ok(NumberOrText::Text(t)) if t == "x"));
+    let parse_known = StructuredOutput::<Mixed>::parse(&Message::assistant("{\"Known\": 2}"));
+    assert!(matches!(parse_known, Ok(Mixed::Known(2))));
+}
+
+/// A value with no JSON Schema.
+#[derive(Deserialize)]
+struct Plain {
+    n: u32,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn described_by_prompt_adds_nothing_to_the_request() {
+    let provider = ScriptedProvider::new(vec![Step::text("{\"n\": 3}")]);
+    let harness = Harness::builder().build();
+    let policy = StructuredOutput::<Plain>::described_by_prompt();
+    let agent = Agent::new(provider.clone(), Arc::new(policy));
+    let mut handle = harness.spawn(agent).prompt("reply with {\"n\": 3}").execute().await.unwrap();
+    let reply = handle.join().await.unwrap();
+    assert_eq!(StructuredOutput::<Plain>::parse(&reply).unwrap().n, 3);
+    let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::User]);
     harness.shutdown().await;
 }

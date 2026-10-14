@@ -310,23 +310,30 @@ impl ToolOutput for ToolValue {
     }
 }
 
-/// The JSON Schema (draft 7) of a tool's input `T`: subschemas inlined, and without the
-/// `$schema`, `title` and top-level `description` keywords, which name and document the Rust
-/// type rather than the tool. Model APIs take only an object as a tool's input, so `T` must
-/// deserialize from a JSON object; a schema with no `type` of its own, as an internally tagged
-/// enum's, is given `"type": "object"`. Descriptions come from doc comments, with their line
-/// wrapping undone.
+/// The JSON Schema (draft 7) of a tool's input `T`: [`input_schema_for`], with `"type": "object"`
+/// given to a root that has no `type` of its own, as an internally tagged enum's. Model APIs take
+/// only an object as a tool's input, so `T` must deserialize from a JSON object.
 pub fn schema_for<T: JsonSchema>() -> Value {
-    let mut schema = generate::<T>(SchemaSettings::draft07());
+    let mut schema = input_schema_for::<T>();
     if let Some(fields) = schema.as_object_mut() {
         fields.entry("type").or_insert_with(|| "object".into());
     }
     schema
 }
 
-/// The JSON Schema of the value a tool's output `T` serializes to, as [`schema_for`] gives an
-/// input's but following `T`'s serialization, so that fields it skips or renames when
-/// serializing are described as they are sent.
+/// The JSON Schema (draft 7) of the values `T` deserializes from, whatever their JSON type:
+/// subschemas inlined, and without the `$schema`, `title` and top-level `description` keywords,
+/// which name and document the Rust type rather than its use. Descriptions come from doc
+/// comments, with their line wrapping undone. Use it for a value the model writes that is not a
+/// tool's input, such as a reply parsed as `T`. A tool's input takes [`schema_for`], and a tool's
+/// output, which the model reads rather than writes, takes [`output_schema_for`].
+pub fn input_schema_for<T: JsonSchema>() -> Value {
+    generate::<T>(SchemaSettings::draft07())
+}
+
+/// The JSON Schema of the value a tool's output `T` serializes to, as [`input_schema_for`] gives
+/// the values it deserializes from but following `T`'s serialization, so that fields it skips or
+/// renames when serializing are described as they are sent.
 pub fn output_schema_for<T: JsonSchema>() -> Value {
     generate::<T>(SchemaSettings::draft07().for_serialize())
 }

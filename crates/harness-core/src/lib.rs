@@ -138,5 +138,6 @@ pub use tool::Tool;
 pub use tool::ToolOutput;
 pub use tool::ToolSet;
 pub use tool::ToolValue;
+pub use tool::input_schema_for;
 pub use tool::output_schema_for;
 pub use tool::schema_for;

@@ -20,6 +20,7 @@ use harness_middleware::Budget;
 use harness_middleware::TurnLimit;
 use harness_policies::Chat;
 use harness_policies::Service;
+use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -93,6 +94,32 @@ async fn turn_limit_counts_each_agent_separately() {
         let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
         assert!(result.is_ok(), "each agent gets its own turn: {:?}", result.err());
     }
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
+    let provider = ScriptedProvider::builder()
+        .tool_call("c1", "echo", json!({"text": "a"}))
+        .tool_call("c2", "echo", json!({"text": "b"}))
+        .text("done")
+        .build();
+    let limit = TurnLimit::new(3).warn_within(2, |left| format!("{left} turns left"));
+    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+        .tool(Arc::new(EchoTool))
+        .layer_model(Arc::new(limit));
+    let harness = Harness::builder().build();
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+
+    let notes: Vec<Option<String>> = provider
+        .requests()
+        .iter()
+        .map(|request| request.messages.last().filter(|m| m.role == Role::System).map(|m| m.text()))
+        .collect();
+    assert_eq!(notes, [None, Some("2 turns left".into()), Some("1 turns left".into())]);
+    let history = handle.snapshot().messages.clone();
+    assert!(history.iter().all(|m| m.role != Role::System), "the history keeps no note");
     harness.shutdown().await;
 }
 

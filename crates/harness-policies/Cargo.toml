@@ -15,5 +15,6 @@ serde_json    = { workspace = true }
 
 [dev-dependencies]
 harness-testing = { workspace = true }
+schemars      = { workspace = true }
 tokio         = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 serde_json    = { workspace = true }

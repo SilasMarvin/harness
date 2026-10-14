@@ -63,6 +63,8 @@ pub struct Session {
     pub(crate) context_chain: Next<ContextUpdate>,
     pub(crate) model_chain: Next<ModelCall>,
     pub(crate) history: Vec<Arc<Message>>,
+    /// See [`restored`](Self::restored).
+    pub(crate) restored: usize,
     pub(crate) inbox: Inbox,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
     pub(crate) config: Arc<RuntimeConfig>,
@@ -95,6 +97,14 @@ impl Session {
     /// The agent's history.
     pub fn history(&self) -> &[Arc<Message>] {
         &self.history
+    }
+
+    /// How many messages at the head of the history the agent was spawned with came from its
+    /// journal: the resumed history, plus the message answering the tool uses it left unanswered.
+    /// The messages after them, if any, are the seed this spawn brought. 0 for an agent that was
+    /// not resumed. Fixed at spawn: a context checkpoint does not change it.
+    pub fn restored(&self) -> usize {
+        self.restored
     }
 
     /// The latest assistant message.
@@ -269,6 +279,28 @@ impl Session {
             }
         }
         pending
+    }
+
+    /// The tool results in the history that answer `outcome`'s tool uses, in tool-use order,
+    /// however they were added: by [`dispatch`](Self::dispatch), including the `cancelled` and
+    /// `interrupted` results it appends when stopped, or with [`push`](Self::push). A tool use not
+    /// answered yet has no entry. Empty when `outcome`'s message is not in the history, as for a
+    /// [`sample`](Self::sample) that was not committed.
+    pub fn tool_results(&self, outcome: &Outcome) -> Vec<&ToolResult> {
+        let Some(at) = self.history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message)) else {
+            return Vec::new();
+        };
+        let results: Vec<&ToolResult> = self.history[at + 1..]
+            .iter()
+            .take_while(|m| m.role != Role::Assistant)
+            .flat_map(|m| &m.content)
+            .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+            .collect();
+        outcome
+            .tool_uses()
+            .into_iter()
+            .filter_map(|tu| results.iter().find(|r| r.id == tu.id).copied())
+            .collect()
     }
 
     /// The latest reply that [`call`](Self::call) or [`commit`](Self::commit) appended, in this run

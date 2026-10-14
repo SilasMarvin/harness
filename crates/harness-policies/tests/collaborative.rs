@@ -8,6 +8,7 @@ use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::Role;
 use harness_core::Signal;
 use harness_core::Text;
 use harness_core::ToolError;
@@ -289,5 +290,22 @@ async fn collaborative_with_no_history_waits_for_a_delivery() {
     harness.send(&handle.address(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collaborative_with_only_instructions_waits_for_a_delivery() {
+    let provider = ScriptedProvider::new(vec![Step::text("got it")]);
+    let harness = Harness::builder().build();
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Collaborative::new())).instructions("be brief");
+    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
+    harness.send(&handle.address(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
+    assert_eq!(msg.text(), "got it");
+    let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::System, Role::User]);
     harness.shutdown().await;
 }

@@ -14,8 +14,9 @@ use harness_core::Signal;
 use harness_core::clone_content;
 
 use crate::Action;
-use crate::answered;
+use crate::Start;
 use crate::next_action;
+use crate::start;
 
 /// Serves deliveries one at a time: each becomes a user message, followed by a full turn.
 ///
@@ -25,10 +26,14 @@ use crate::next_action;
 /// [`Error::ErrorReply`]. A request whose sender stopped waiting before its turn
 /// ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn)) is skipped.
 ///
-/// A history the service is spawned or resumed with that the model has yet to answer (see
-/// [`answered`]) is served first, before any delivery; if that turn fails, the agent fails, since
-/// nobody else would learn of it. One ending in a reply that stopped short is not served again:
-/// that turn already failed.
+/// Input the service is spawned with that the model has yet to answer ([`Start::Unanswered`]) is
+/// served first, before any delivery; if that turn fails, the agent fails, since nobody else would
+/// learn of it. Unanswered input a resume restored from the journal, with no new input, is served
+/// first too, but a failure is served past as a delivery's is: its sender is gone, and failing
+/// would fail every later resume the same way. It stays unanswered, so each resume tries it again
+/// until a later turn succeeds. A history holding only instructions has nothing to serve, and one
+/// ending in an answer or in a reply that stopped short is not served again: that turn already
+/// ran.
 ///
 /// A failed delivery's turn does not end the service; it waits for the next delivery. It ends on
 /// [`Signal::Interrupt`], once its inbox closes, or on an error that leaves it unable to continue:
@@ -57,13 +62,18 @@ impl Service {
 #[async_trait]
 impl Policy for Service {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        let mut last_answer = match answered(&session) {
-            Ok(Some(answer)) => Some(answer),
+        let mut last_answer = match start(&session) {
+            Start::Nothing => None,
+            Start::Answered(answer) => Some(answer),
             // A reply that stopped short was reported when its turn failed. It is not an answer,
             // and asking again would repeat the turn.
-            Err(_) => None,
-            Ok(None) if session.history().is_empty() => None,
-            Ok(None) => Some(self.serve(&mut session).await?),
+            Start::StoppedShort(_) => None,
+            Start::Unanswered { restored: false } => Some(self.serve(&mut session).await?),
+            Start::Unanswered { restored: true } => match self.serve(&mut session).await {
+                Ok(answer) => Some(answer),
+                Err(e) if can_serve_past(&e) => None,
+                Err(e) => return Err(e),
+            },
         };
         loop {
             let delivery = match session.next_signal().await {
