@@ -628,6 +628,35 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     second.shutdown().await;
 }
 
+#[tokio::test]
+async fn abandoning_an_agent_another_runtime_runs_fails() {
+    use harness_core::Agent;
+    use harness_core::Harness;
+    use harness_testing::ScriptedProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
+    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let reader = open(&path).await;
+    let second = Harness::builder().journal(Arc::new(reader.clone())).build();
+
+    let mut running = first.spawn(agent()).execute().await.unwrap();
+    let id = running.id();
+    let err = second.abandon(id).await.unwrap_err();
+    let elsewhere = format!("agent {id} is running in another runtime");
+    assert!(matches!(&err, Error::Journal(e) if e.contains(&elsewhere)), "got: {err:?}");
+
+    first.endpoint().close(id).unwrap();
+    running.join().await.unwrap();
+    let records: Vec<Record> = reader.load(id).map(Result::unwrap).collect().await;
+    let finished = records.iter().filter(|r| matches!(*r.event, Event::AgentFinished(_))).count();
+    assert_eq!(finished, 1, "the agent finishes once, in the runtime that ran it");
+    let err = second.abandon(id).await.unwrap_err();
+    assert!(matches!(err, Error::AlreadyFinished(_)), "got: {err:?}");
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
 /// Holds each spawn until released, after saying it has arrived.
 #[derive(Default)]
 struct Gate {

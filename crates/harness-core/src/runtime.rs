@@ -158,6 +158,21 @@ impl Harness {
         crate::spawn::ResumeBuilder::new(self, id, agent)
     }
 
+    /// Close out agent `id`, open in the journal but not running, without running it: journal an
+    /// `AgentFinished` for it whose error says it was abandoned, as for a sub-agent a crash
+    /// orphaned that nothing will resume. An agent is open when [`is_open`](crate::is_open) holds
+    /// for its records. Subscribers see the `AgentFinished`.
+    ///
+    /// Fails with [`Error::DuplicateAgent`] while `id` is registered in this runtime (the agent
+    /// is running or its mailbox is reserved), with [`Error::UnknownAgent`] when the journal
+    /// holds nothing for `id`, with [`Error::AlreadyFinished`] when the agent is not open, and with
+    /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called. With a journal
+    /// several runtimes share, it fails with [`Error::Journal`] when the journal refuses to finish
+    /// an agent another runtime holds, as the SQLite journal does.
+    pub async fn abandon(&self, id: AgentId) -> Result<()> {
+        crate::spawn::abandon(&self.shared, id).await
+    }
+
     /// Reserve an inbox under a fresh id for an agent about to be spawned. See [`Mailbox`].
     pub fn mailbox(&self) -> Mailbox {
         self.shared.mailbox()

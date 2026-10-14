@@ -160,6 +160,7 @@ pub use journal::JournalRead;
 pub use journal::NoopJournal;
 pub use journal::Record;
 pub use journal::history;
+pub use journal::is_open;
 pub use journal::now_millis;
 pub use journal::transcript;
 pub use lineage::Lineage;

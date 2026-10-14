@@ -23,10 +23,12 @@ use crate::content::ToolResult;
 use crate::content::ToolUse;
 use crate::error::Error;
 use crate::error::Result;
+use crate::event::AgentFinished;
 use crate::event::Event;
 use crate::id::AgentId;
 use crate::journal::Record;
 use crate::journal::Replay;
+use crate::journal::is_open;
 use crate::journal::replay;
 use crate::lineage::Lineage;
 use crate::mailbox::Mailbox;
@@ -37,6 +39,7 @@ use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::Harness;
 use crate::runtime::RuntimeShared;
+use crate::runtime::Writer;
 use crate::session::INTERRUPTED;
 
 /// Something agents can be spawned from: [`Harness`] for root agents and
@@ -123,6 +126,35 @@ impl Spawner for crate::context::Cx {
             run_spawn(&self.inner.rt, agent, seed, None, parent, inbox).await
         })
     }
+}
+
+/// The error an abandoned agent's `AgentFinished` holds.
+const ABANDONED: &str = "abandoned: closed out without running after its process stopped";
+
+/// See [`Harness::abandon`].
+pub(crate) async fn abandon(runtime: &RuntimeShared, id: AgentId) -> Result<()> {
+    let _running = runtime.tasks.token();
+    if runtime.tasks.is_closed() {
+        return Err(Error::ShutDown);
+    }
+    // Held until the `AgentFinished` is journaled, so nothing in this runtime resumes the agent
+    // meanwhile.
+    let events = Some(Arc::downgrade(&runtime.events));
+    let _claim = Mailbox::adopt(runtime.router.clone(), id, events)?;
+    let records = load_records(runtime, id).await?;
+    if records.is_empty() {
+        return Err(Error::UnknownAgent(id));
+    }
+    if !is_open(records) {
+        return Err(Error::AlreadyFinished(id));
+    }
+    let finished = AgentFinished {
+        agent: id,
+        message: None,
+        error: Some(ABANDONED.into()),
+        cancel_cause: None,
+    };
+    Writer::new().record(runtime, vec![Arc::new(finished.into())]).await
 }
 
 /// The latest context checkpoint and its suffix, or the complete agent stream.

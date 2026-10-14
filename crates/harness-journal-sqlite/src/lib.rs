@@ -3,9 +3,9 @@
 //!
 //! Several journals, in this process or others, may append to one file, as long as each agent
 //! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds that
-//! agent until it appends the agent's `AgentFinished` or is dropped, so a second runtime spawning
-//! or resuming the agent meanwhile fails. A resume that read the journal before another runtime's
-//! last writes to the agent fails too.
+//! agent until it appends the agent's `AgentFinished` or is dropped, so a second runtime spawning,
+//! resuming or finishing the agent meanwhile fails. A resume that read the journal before another
+//! runtime's last writes to the agent fails too.
 //!
 //! A journal records the agents it holds in the database under an owner id, and holds an
 //! exclusive advisory lock on the owner file `<database>-owners/<id>.lock`. An agent is held while
@@ -134,20 +134,17 @@ impl Owners {
     }
 
     /// Take `spawned` for this journal and release `finished`, inside `tx`. Fails, taking none,
-    /// if a live journal holds any of `spawned`.
+    /// if a live journal holds any of `spawned`, or a live journal other than this one holds any
+    /// of `finished`.
     fn update(
         &self,
         tx: &rusqlite::Transaction<'_>,
         spawned: &[AgentId],
         finished: &[AgentId],
     ) -> Result<(), Error> {
-        let me = match (spawned.is_empty(), self.held()) {
-            (false, _) => self.take(tx)?,
-            (true, Some(me)) => me,
-            // A journal with no owner id holds no agents to release.
-            (true, None) => return Ok(()),
-        };
+        let me = if spawned.is_empty() { self.held() } else { Some(self.take(tx)?) };
         for agent in spawned {
+            let me = me.as_deref().expect("spawning takes an owner id");
             let owner: Option<String> = tx
                 .query_row(
                     "SELECT owner FROM harness_running WHERE agent = ?1",
@@ -173,11 +170,27 @@ impl Owners {
             .map_err(error)?;
         }
         for agent in finished {
-            tx.execute(
-                "DELETE FROM harness_running WHERE agent = ?1 AND owner = ?2",
-                params![agent.to_string(), me],
-            )
-            .map_err(error)?;
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT owner FROM harness_running WHERE agent = ?1",
+                    [agent.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(error)?;
+            match owner {
+                Some(owner) if me.as_deref() == Some(owner.as_str()) => {
+                    tx.execute("DELETE FROM harness_running WHERE agent = ?1", [agent.to_string()])
+                        .map_err(error)?;
+                }
+                Some(owner) if self.alive(&owner)? => {
+                    return Err(error(format!(
+                        "{}: agent {agent} is running in another runtime",
+                        self.path.display()
+                    )));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

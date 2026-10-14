@@ -13,6 +13,7 @@ use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
 use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
@@ -34,6 +35,7 @@ use harness_core::Result;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolResult;
+use harness_core::is_open;
 use harness_core::render_text;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -742,6 +744,110 @@ async fn crashed_run(journal: &MemoryJournal, messages: Vec<Message>) -> AgentId
     }));
     journal.append(&events).await.unwrap();
     agent
+}
+
+/// The `AgentFinished` events journaled for `agent`.
+fn finishes(
+    journal: &MemoryJournal,
+    agent: AgentId,
+) -> Vec<(Option<String>, Option<harness_core::Stop>)> {
+    let events = journal.events_of(agent);
+    let finished = events.iter().filter_map(|e| match e.as_ref() {
+        Event::AgentFinished(f) => Some((f.error.clone(), f.cancel_cause)),
+        _ => None,
+    });
+    finished.collect()
+}
+
+/// What `is_open` says of `agent`'s records as `load` and as `load_resume` return them.
+async fn open_in(journal: &MemoryJournal, agent: AgentId) -> (bool, bool) {
+    let all: Vec<Record> = journal.load(agent).try_collect().await.unwrap();
+    let resume: Vec<Record> = journal.load_resume(agent).try_collect().await.unwrap();
+    (is_open(all), is_open(resume))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abandon_closes_out_an_open_agent_without_running_it() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let id = crashed_run(&journal, vec![Message::user("go"), tool_uses(&["a"])]).await;
+    let mut events = harness.subscribe();
+    assert_eq!(open_in(&journal, id).await, (true, true));
+
+    harness.abandon(id).await.unwrap();
+    assert_eq!(open_in(&journal, id).await, (false, false));
+    let abandoned = Some("abandoned: closed out without running after its process stopped".into());
+    assert_eq!(finishes(&journal, id), [(abandoned.clone(), None)]);
+    let seen = events.recv().await.unwrap();
+    assert!(matches!(seen.as_ref(), Event::AgentFinished(f) if f.agent == id), "{seen:?}");
+    let result = harness.abandon(id).await;
+    assert!(matches!(result, Err(Error::AlreadyFinished(got)) if got == id), "{result:?}");
+
+    // Resumed after it finished, then stopped again without finishing: open once more.
+    journal
+        .append(&[Arc::new(Event::from(AgentSpawned {
+            agent: id,
+            lineage: Lineage::root(),
+            policy: "p".into(),
+            name: None,
+            resumed: true,
+            tool_use: None,
+        }))])
+        .await
+        .unwrap();
+    assert_eq!(open_in(&journal, id).await, (true, true));
+    harness.abandon(id).await.unwrap();
+    assert_eq!(finishes(&journal, id).len(), 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abandon_closes_out_an_agent_that_stopped_after_a_checkpoint() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let id = crashed_run(&journal, vec![Message::user("go")]).await;
+    let checkpoint = harness_core::ContextCheckpoint {
+        agent: id,
+        version: 1,
+        lineage: Lineage::root(),
+        messages: vec![Arc::new(Message::user("summary"))],
+        turn: 0,
+        last_stop: None,
+        last_usage: None,
+    };
+    journal.append(&[Arc::new(checkpoint.into())]).await.unwrap();
+    // The resume read starts at the checkpoint, after the `AgentSpawned`.
+    assert_eq!(open_in(&journal, id).await, (true, true));
+    harness.abandon(id).await.unwrap();
+    assert_eq!(finishes(&journal, id).len(), 1);
+    assert_eq!(open_in(&journal, id).await, (false, false));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abandon_fails_for_a_running_unknown_finished_or_shut_down_agent() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let waiter = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForever));
+    let running = harness.spawn(waiter).prompt("wait").execute().await.unwrap();
+    let result = harness.abandon(running.id()).await;
+    assert!(matches!(result, Err(Error::DuplicateAgent(got)) if got == running.id()), "{result:?}");
+    assert!(finishes(&journal, running.id()).is_empty(), "the running agent is untouched");
+
+    let unknown = AgentId::new();
+    let result = harness.abandon(unknown).await;
+    assert!(matches!(result, Err(Error::UnknownAgent(got)) if got == unknown), "{result:?}");
+
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("done")]));
+    let mut finished = harness.spawn(tool_agent(provider)).prompt("go").execute().await.unwrap();
+    finished.join().await.unwrap();
+    let result = harness.abandon(finished.id()).await;
+    assert!(matches!(result, Err(Error::AlreadyFinished(_))), "{result:?}");
+
+    let open = crashed_run(&journal, vec![Message::user("go")]).await;
+    harness.shutdown().await;
+    let result = harness.abandon(open).await;
+    assert!(matches!(result, Err(Error::ShutDown)), "{result:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

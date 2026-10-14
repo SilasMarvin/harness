@@ -189,6 +189,17 @@ pub fn transcript(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>
     out
 }
 
+/// Whether the agent whose records these are, as [`Journal::load`] or [`Journal::load_resume`]
+/// return them, is open: its last `AgentSpawned` or context checkpoint has no `AgentFinished`
+/// after it.
+pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
+    records.into_iter().fold(false, |open, record| match &*record.event {
+        Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => true,
+        Event::AgentFinished(_) => false,
+        _ => open,
+    })
+}
+
 /// An agent's model context rebuilt from its records: its history, latest reply and lifetime turn
 /// count.
 pub(crate) struct Replay {

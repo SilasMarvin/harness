@@ -78,14 +78,18 @@ pub enum Error {
     Closed,
 
     /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting deliveries: it never
-    /// existed, has finished, or its inbox is closed. Resuming an id the journal holds nothing
-    /// for fails with it too.
+    /// existed, has finished, or its inbox is closed. Resuming or abandoning an id the journal
+    /// holds nothing for fails with it too.
     #[error("no route to agent {0}")]
     UnknownAgent(AgentId),
 
     /// An agent with this id is already running, or a mailbox reserves it.
     #[error("agent {0} is already registered")]
     DuplicateAgent(AgentId),
+
+    /// The agent's last `AgentSpawned` in the journal has an `AgentFinished` after it.
+    #[error("agent {0} has already finished")]
+    AlreadyFinished(AgentId),
 
     /// Replying to a delivery whose sender did not ask for a reply.
     #[error("delivery has no reply_to")]
