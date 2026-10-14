@@ -31,7 +31,7 @@ use crate::provider::ToolSpec;
 ///
 /// This is how to write a typed tool; implement [`DynTool`] directly only for a tool whose schemas
 /// are known only at run time. Implement [`call`](Self::call) as a plain `async fn`, without
-/// `#[async_trait]` (unlike [`DynTool`]), whose future must be `Send`.
+/// `#[async_trait]`; its future must be `Send`.
 ///
 /// ```
 /// # use harness_core::{Cx, Result, Tool, ToolError};
@@ -298,9 +298,8 @@ impl ToolOutput for ToolValue {
 /// The JSON Schema (draft 7) of the values `T` deserializes from, whatever their JSON type:
 /// subschemas inlined, and without the `$schema`, `title` and top-level `description` keywords,
 /// which name and document the Rust type rather than its use. Descriptions come from doc
-/// comments, with their line wrapping undone. A tool's input schema is this, and so is that of
-/// any other value the model writes, such as a reply parsed as `T`; a tool's output, which the
-/// model reads rather than writes, takes [`output_schema_for`].
+/// comments, with their line wrapping undone. Use it for a tool's input and any other value the
+/// model writes; a tool's output takes [`output_schema_for`].
 pub fn input_schema_for<T: JsonSchema>() -> Value {
     generate::<T>(SchemaSettings::draft07())
 }
@@ -416,12 +415,10 @@ pub struct ToolSet {
 }
 
 impl ToolSet {
-    /// A set holding `tools`. Model APIs take only an object as a tool's input, so a spec's
-    /// schema is given `"type": "object"` when its root has no `type` of its own, as an
-    /// internally tagged enum's or a remote tool's `anyOf`. Fails with [`Error::InvalidTools`] if
-    /// two tools share a name, or a tool's input schema has any other `type` or is not a JSON
-    /// object at all, as a boolean schema such as `true` is not; an agent given such tools fails
-    /// to spawn with it.
+    /// A set holding `tools`. A spec's schema is given `"type": "object"` when its root has no
+    /// `type`, as an internally tagged enum's has none. Fails with [`Error::InvalidTools`] if two
+    /// tools share a name, or a tool's input schema is not a JSON object, such as `true`, or has a
+    /// `type` other than `"object"`; an agent given such tools fails to spawn with it.
     pub fn new(tools: Vec<Arc<dyn DynTool>>) -> Result<Self> {
         let mut specs: Vec<ToolSpec> = Vec::with_capacity(tools.len());
         for tool in &tools {

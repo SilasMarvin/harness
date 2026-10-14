@@ -253,8 +253,8 @@ impl Usage {
 /// Whether and which tools the model must call.
 #[derive(Clone, Debug, Default)]
 pub enum ToolChoice {
-    /// No tool choice is sent, so the provider's or server's default applies; for the
-    /// Anthropic and OpenAI APIs, the model decides whether to call the tools offered.
+    /// No tool choice is sent, so the provider's default applies, which usually lets the model
+    /// decide.
     #[default]
     Auto,
     /// The model must call at least one tool.
@@ -303,9 +303,8 @@ pub struct ToolSpec {
 pub struct Request {
     /// The conversation so far.
     pub messages: Vec<Arc<Message>>,
-    /// Tools the model may call. Model APIs take only an object as a tool's input, so a spec
-    /// added here, outside a [`ToolSet`](crate::ToolSet), needs a schema whose root is
-    /// `"type": "object"`.
+    /// Tools the model may call. A spec added here, outside a [`ToolSet`](crate::ToolSet), needs
+    /// a schema whose root is `"type": "object"`.
     pub tools: Vec<ToolSpec>,
     /// Model settings.
     pub params: ModelParams,

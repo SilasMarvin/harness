@@ -7,8 +7,7 @@ pub enum BuildError {
     /// A tool name is empty or longer than 128 bytes.
     #[error("invalid tool name `{0}`: tool names are 1 to 128 bytes")]
     ToolName(String),
-    /// The tools do not form a [`ToolSet`](harness_core::ToolSet): two share a name, or one
-    /// takes input that is not a JSON object. Holds the
+    /// The tools do not form a [`ToolSet`](harness_core::ToolSet). Holds the
     /// [`ToolSet::new`](harness_core::ToolSet::new) error.
     #[error(transparent)]
     Tools(harness_core::Error),

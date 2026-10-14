@@ -50,8 +50,7 @@ impl Record {
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. A failed
     /// append may have persisted a prefix of `events`. Once it returns `Ok`, `load` and
-    /// `load_resume` include the events: a resume re-reads the agent's records to check that
-    /// nothing but its own `AgentSpawned` followed what it read.
+    /// `load_resume` include the events.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error>;
 
     /// Every record of `agent`, in sequence order.
@@ -83,8 +82,8 @@ pub trait Journal: Send + Sync {
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>>;
 }
 
-/// Ordered reads across every agent, for a consumer that follows the journal. A journal
-/// implements it only if it can. Nothing in it removes records.
+/// Optional ordered reads across every agent, for a consumer that follows the journal. Nothing in
+/// it removes records.
 pub trait JournalRead: Journal {
     /// A finite, ascending scan including records with `seq >= from_seq`, bounded by a committed
     /// high-water mark captured when the stream starts. No uncommitted record may be returned.

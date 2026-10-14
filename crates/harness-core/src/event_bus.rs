@@ -2,10 +2,9 @@
 //! journals; the runtime journals durable events before emitting them.
 //!
 //! Subscription queues are bounded. On overflow a queue drops its oldest telemetry event, or its
-//! oldest event when it holds only durable ones, so a slow subscriber keeps lifecycle and message
-//! events for as long as it has telemetry to lose. The subscriber then receives a
-//! [`Lagged`] counting the dropped events before the events that survived. Agents never
-//! block on a subscriber.
+//! oldest event when it holds only durable ones. The subscriber then receives a [`Lagged`]
+//! counting the dropped events before the events that survived. Agents never block on a
+//! subscriber.
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;

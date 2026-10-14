@@ -306,11 +306,9 @@ impl Cx {
     /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding `message`. Fails as [`reply`](Self::reply) does.
     ///
-    /// The requester sees only `message`. A policy that answers a failed turn with its error
-    /// should first check that the error ended only that turn: answering a turn stopped by
-    /// [`Error::Cancelled`] or [`Error::ShutDown`] turns the stop into an `ErrorReply` holding its
-    /// text, such as `cancelled`, where the requester would otherwise fail with
-    /// [`Error::NoReply`] once this agent finishes.
+    /// The requester sees only `message`. Answering a turn that [`Error::Cancelled`] or
+    /// [`Error::ShutDown`] stopped turns that stop into an `ErrorReply`, where the requester would
+    /// otherwise fail with [`Error::NoReply`] once this agent finishes.
     pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
         let content = crate::content::text_content(message);
         crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, true)
@@ -327,8 +325,8 @@ impl Cx {
         }
     }
 
-    /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent,
-    /// never journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON.
+    /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent, never
+    /// journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON.
     pub fn emit<E: CustomEvent>(&self, event: &E) -> Result<()> {
         self.telemetry(self.custom(event, false)?);
         Ok(())

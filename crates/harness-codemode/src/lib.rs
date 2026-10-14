@@ -84,7 +84,7 @@ impl CodeToolBuilder {
     }
 
     /// Let programs call `tool`. A code tool given here is declared like any other, but every
-    /// call a program makes to it is refused, as a code tool runs only when the model calls it.
+    /// call a program makes to it is refused.
     pub fn tool(mut self, tool: Arc<dyn DynTool>) -> Self {
         self.tools.push(tool);
         self

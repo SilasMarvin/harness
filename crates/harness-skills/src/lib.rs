@@ -75,7 +75,7 @@ struct Catalog {
 /// Why a catalog could not be built.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum BuildError {
-    /// The catalog holds no skills, so its `read_skill` tool could never succeed.
+    /// The catalog holds no skills.
     #[error("a skill catalog must hold at least one skill")]
     Empty,
     /// A lookup name is empty or contains only whitespace.
@@ -126,8 +126,6 @@ impl Skills {
     /// This does not update an agent: pass the text to
     /// [`Agent::instructions`](harness_core::Agent::instructions), which journals it at spawn, or
     /// have a policy put it in each request so a resumed agent sees the current catalog.
-    /// Applications migrating a resumed agent's journaled instructions can use this text in a
-    /// durable context update while retaining its conversation history.
     pub fn instructions(&self, base: impl Into<String>) -> String {
         let mut instructions = base.into();
         if !instructions.is_empty() {

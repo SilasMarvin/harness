@@ -72,10 +72,9 @@ impl Agent {
         }
     }
 
-    /// Give the agent a name, for people and tools reading its events: it is journaled on the
-    /// agent's [`AgentSpawned`] and read with [`Cx::agent_name`]. A name is a label, not an
-    /// identity: names need not be unique, and agents are addressed by id. A resumed agent takes
-    /// the name of the `Agent` it is resumed with.
+    /// Give the agent a name, journaled on its [`AgentSpawned`] and read with
+    /// [`Cx::agent_name`]. Names need not be unique; agents are addressed by id. A resumed agent
+    /// takes the name of the `Agent` it is resumed with.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self

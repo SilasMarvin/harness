@@ -82,8 +82,8 @@ pub trait Block: std::fmt::Debug + Send + Sync + 'static {
     fn as_any(&self) -> &dyn Any;
     /// A boxed deep copy of the block.
     fn clone_box(&self) -> Box<dyn Block>;
-    /// The block as text, as [`render_text`] shows it, or `None`, the default, for a block without
-    /// a text form, which [`render_text`] leaves out.
+    /// The block as text for [`render_text`], or `None`, the default, for a block without a text
+    /// form.
     fn render_text(&self) -> Option<String> {
         None
     }
@@ -120,8 +120,7 @@ pub struct Image {
 
 impl Image {
     /// An image of `bytes`, base64-encoded, with the media type their signature shows. Fails with
-    /// [`Error::UnsupportedImage`] unless they start like a PNG, JPEG, GIF or WebP image, the
-    /// formats model APIs accept.
+    /// [`Error::UnsupportedImage`] unless they start like a PNG, JPEG, GIF or WebP image.
     pub fn from_bytes(bytes: &[u8]) -> Result<Image> {
         let media_type = media_type(bytes).ok_or(Error::UnsupportedImage)?;
         Ok(Image { media_type: media_type.into(), data: STANDARD.encode(bytes) })

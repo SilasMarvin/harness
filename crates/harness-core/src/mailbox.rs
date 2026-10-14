@@ -501,9 +501,8 @@ impl std::fmt::Debug for Mailbox {
 /// with [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent: nothing journals its
 /// messages, and it has no lineage, middleware, or cancellation.
 ///
-/// Inboxes are unbounded, so sending, replying, and closing never wait and can be called from
-/// synchronous code, such as a GUI's event handler; only [`recv`](Self::recv) and
-/// [`request`](Self::request) wait.
+/// Inboxes are unbounded, so sending, replying, and closing never wait; only
+/// [`recv`](Self::recv) and [`request`](Self::request) wait.
 ///
 /// Dropping it unregisters its id. Requests agents made to it then fail with [`Error::NoReply`],
 /// and replies to its own requests are refused.

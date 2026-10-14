@@ -352,9 +352,8 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
 
     /// Spawn the agent into a mailbox reserved with [`Harness::mailbox`](crate::Harness::mailbox)
     /// or [`Cx::mailbox`](crate::Cx::mailbox).
-    /// The agent takes the mailbox's id, so sends to that id made before the spawn reach it. A
-    /// spawn that fails before the agent takes the mailbox leaves it reserved for a retry; one
-    /// into a mailbox an agent already took fails with [`Error::InvalidSpawn`]. See [`Mailbox`].
+    /// The agent takes the mailbox's id, so sends to that id made before the spawn reach it. See
+    /// [`Mailbox`] for what a failed spawn leaves and when a spawn into it fails.
     pub fn inbox(mut self, m: &'a Mailbox) -> Self {
         self.inbox = Some(m);
         self
@@ -371,8 +370,7 @@ impl<'a> SpawnBuilder<'a, Harness> {
     /// [`instructions`](crate::Agent::instructions) are not applied again: it keeps the ones
     /// journaled when it was first spawned. Its lifetime turn counter is restored independently
     /// of the number of messages retained in checkpoint context. It reads the journal with
-    /// `Journal::load_resume`, which an indexed backend answers without reading records a
-    /// checkpoint covers.
+    /// `Journal::load_resume`.
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered (the agent is still running
     /// or its mailbox is reserved) and with [`Error::Journal`] when the journal holds nothing for

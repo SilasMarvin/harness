@@ -5,17 +5,15 @@
 //! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds that
 //! agent until it appends the agent's `AgentFinished` or is dropped, so a second runtime spawning
 //! or resuming the agent meanwhile fails. A resume that read the journal before another runtime's
-//! last writes to the agent fails too, by core's check after its `AgentSpawned`.
+//! last writes to the agent fails too.
 //!
-//! A journal records the agents it holds in the database, under an owner id, and holds an
-//! exclusive advisory lock on one owner file named after that id, in a directory beside the
-//! database named after it with an `-owners` suffix. An agent is held while its owner's file is
-//! locked, so the operating system releases a crashed process's agents, and a journal taking an
-//! owner id removes the rows of owners that are gone. Each journal that has spawned an agent keeps
-//! one file open, however many agents it runs. On Unix an owner file is removed when its journal
-//! drops, or when a claim finds that its journal crashed; elsewhere it stays, one empty file per
-//! journal that spawned. Where the platform does not support file locks, appending an
-//! `AgentSpawned` fails, so no agent can be spawned.
+//! A journal records the agents it holds in the database under an owner id, and holds an
+//! exclusive advisory lock on the owner file `<database>-owners/<id>.lock`. An agent is held while
+//! its owner's file is locked, so the operating system releases a crashed process's agents. Each
+//! journal that has spawned an agent keeps one file open, however many agents it runs. On Unix an
+//! owner file is removed when its journal drops, or when a claim finds that its journal crashed;
+//! elsewhere it stays, one empty file per journal that spawned. Where the platform does not
+//! support file locks, appending an `AgentSpawned` fails, so no agent can be spawned.
 
 use std::fs::File;
 use std::path::Path;

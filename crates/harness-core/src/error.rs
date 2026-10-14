@@ -98,8 +98,7 @@ pub enum Error {
     #[error("the recipient replied with an error: {0}")]
     ErrorReply(String),
 
-    /// [`Cx::request`](crate::Cx::request) was addressed to the requesting agent, which could
-    /// answer only by reading its own inbox while it waits for the reply.
+    /// [`Cx::request`](crate::Cx::request) was addressed to the requesting agent.
     #[error("an agent cannot request a reply from itself")]
     RequestToSelf,
 
@@ -192,10 +191,8 @@ pub enum Stop {
 }
 
 impl ToolError {
-    /// A failure the model sees as `text`, such as an error's message:
-    /// `.map_err(ToolError::message)?` fails a call with any error. A harness
-    /// [`Error`](enum@Error) needs no conversion: `?` alone keeps a cancellation a stop, which
-    /// this would turn into a failure.
+    /// A failure the model sees as `text`, such as an error's message. Convert a harness
+    /// [`Error`](enum@Error) with `?` instead, which keeps a cancellation a stop.
     pub fn message(text: impl std::fmt::Display) -> Self {
         ToolError::Failed(ToolValue::text(text.to_string()))
     }

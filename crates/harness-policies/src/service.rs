@@ -50,9 +50,8 @@ impl Service {
     /// Fail a delivery's turn with [`Error::BudgetExceeded`] once it has made `max` model calls
     /// without ending. The service then serves the next delivery.
     ///
-    /// Prefer this to a lifetime cap such as `harness_middleware::TurnLimit` for a long-lived
-    /// service: once a lifetime cap is spent, the service keeps running but fails every delivery
-    /// after it.
+    /// A lifetime cap such as `harness_middleware::TurnLimit`, once spent, instead fails every
+    /// later delivery while the service keeps running.
     pub fn max_turns_per_delivery(mut self, max: u32) -> Self {
         self.max_turns_per_delivery = Some(max);
         self

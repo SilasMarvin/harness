@@ -124,9 +124,7 @@ impl Drop for LiveReservation {
 /// [`shutdown`](Self::shutdown) does, so an agent's [`join`](crate::AgentHandle::join) returns
 /// [`Error::ShutDown`], but without waiting for them: their `AgentFinished` events may be lost.
 /// Once they have stopped, the runtime releases the journal and ends every subscription.
-/// Call `shutdown` first, and keep the harness alive until its agents have finished. A harness
-/// built and dropped in one statement, as in `Harness::builder().build().spawn(..)`, stops its
-/// agent at the end of that statement.
+/// Call `shutdown` first, and keep the harness alive until its agents have finished.
 pub struct Harness {
     pub(crate) shared: Arc<RuntimeShared>,
 }

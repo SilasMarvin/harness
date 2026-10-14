@@ -396,7 +396,7 @@ pub enum DropReason {
     /// it ([`Delivery::is_withdrawn`](crate::Delivery::is_withdrawn)).
     Withdrawn,
     /// The recipient's policy discarded it with
-    /// [`Session::discard`](crate::Session::discard). A request among them was answered with an
+    /// [`Session::discard`](crate::Session::discard). A discarded request is answered with an
     /// error reply.
     Discarded,
 }
@@ -404,8 +404,7 @@ pub enum DropReason {
 /// Telemetry sent only to an [`Events`](crate::Events) subscription whose queue overflowed:
 /// `dropped` events were discarded from its queue since it last received one of these. The queue
 /// drops telemetry before any durable event, oldest first, so the dropped events need not be
-/// contiguous: events it receives next may have been emitted before some of them. It concerns the
-/// runtime rather than one agent, so [`agent`](Event::agent) is `None`.
+/// contiguous: events it receives next may have been emitted before some of them.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Lagged {
     /// Number of events discarded.
