@@ -31,7 +31,7 @@ use harness_testing::ScriptedProvider;
 type Seen = Arc<Mutex<Vec<(AgentId, Lineage, usize)>>>;
 
 fn agent(policy: impl Policy + 'static) -> Agent {
-    Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(policy))
+    Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(policy))
 }
 
 /// Records its id, lineage, and depth, then spawns a local child with the same policy until
@@ -46,7 +46,7 @@ struct Nest {
 impl Policy for Nest {
     async fn run(&self, session: Session) -> Result<Arc<Message>> {
         let cx = session.cx();
-        self.seen.lock().unwrap().push((cx.agent_id(), cx.lineage().clone(), cx.depth()));
+        self.seen.lock().unwrap().push((cx.agent_id(), cx.lineage().clone(), cx.lineage().depth()));
         if self.levels > 1 {
             let child = Nest { seen: self.seen.clone(), levels: self.levels - 1 };
             cx.spawn(agent(child)).prompt("").execute().await?.join().await?;
@@ -106,9 +106,9 @@ struct MaxDepth {
 #[async_trait]
 impl Middleware<Spawn> for MaxDepth {
     async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
-        self.seen.lock().unwrap().push((req.parent(), req.depth()));
-        assert_eq!(req.lineage().depth(), req.depth());
-        if req.depth() > self.max {
+        let depth = req.lineage().depth();
+        self.seen.lock().unwrap().push((req.lineage().parent(), depth));
+        if depth > self.max {
             return Err(Error::BudgetExceeded { limit: Limit::Depth, max: 0, spent: 0 });
         }
         next.run(req).await
@@ -126,7 +126,7 @@ fn spawned_lineages(journal: &MemoryJournal, id: AgentId) -> Vec<(Lineage, bool)
 
 #[tokio::test(flavor = "multi_thread")]
 async fn local_children_and_grandchildren_carry_their_lineage() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let seen = Seen::default();
     let policy = Nest { seen: seen.clone(), levels: 3 };
@@ -166,7 +166,7 @@ async fn spawn_middleware_sees_each_sub_agents_depth_and_can_reject_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_restores_the_lineage_of_a_sub_agent() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let seen = Seen::default();
     let policy = Nest { seen: seen.clone(), levels: 2 };
@@ -192,7 +192,7 @@ async fn resume_restores_the_lineage_of_a_sub_agent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_is_journaled_as_shut_down_and_a_cancel_as_cancelled() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let causes = Causes::default();
     let policy = AwaitCancel { child: true, causes: causes.clone() };
@@ -275,7 +275,7 @@ fn finish_cause(journal: &MemoryJournal, id: AgentId) -> Option<Stop> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_finished_records_the_cancel_cause_whatever_the_policy_returned() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
 
     let normal = agent(Nest { seen: Seen::default(), levels: 1 });
@@ -301,7 +301,7 @@ async fn agent_finished_records_the_cancel_cause_whatever_the_policy_returned() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let first = Harness::builder().journal(journal.clone()).build();
     let causes = Causes::default();
     let policy = AwaitCancel { child: true, causes: causes.clone() };
@@ -335,7 +335,7 @@ async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_spawned_names_the_concrete_policy() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let policy = Nest { seen: Seen::default(), levels: 1 };
     let mut handle = harness.spawn(agent(policy)).prompt("").execute().await.unwrap();

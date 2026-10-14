@@ -24,8 +24,8 @@ use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolCall;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
@@ -56,22 +56,22 @@ struct Audit(Arc<Trace>, &'static str);
 impl Middleware<ToolCall> for Audit {
     async fn handle(
         &self,
-        invoke: ToolInvoke,
+        req: ToolCallReq,
         next: Next<ToolCall>,
     ) -> harness_core::Result<ToolValue, ToolError> {
         self.0.calls.lock().unwrap().push(json!({
-            "layer": self.1, "name": invoke.name, "id": invoke.id(), "parent": common::parent(&invoke),
-            "agent": invoke.cx.agent_id().to_string(), "cx_id": invoke.cx.tool_use_id(),
-            "selected": invoke.tools.get(&invoke.name).map(|tool| tool.description().to_owned())
+            "layer": self.1, "name": req.name, "id": req.id(), "parent": common::parent(&req),
+            "agent": req.cx.agent_id().to_string(), "cx_id": req.cx.tool_use_id(),
+            "selected": req.tools.get(&req.name).map(|tool| tool.description().to_owned())
         }));
-        next.run(invoke).await
+        next.run(req).await
     }
 }
 struct Gate;
 #[async_trait]
 impl Approver for Gate {
-    async fn approve(&self, invoke: &ToolInvoke) -> std::result::Result<(), String> {
-        if invoke.input["deny"] == true { Err("scope fixture denied".into()) } else { Ok(()) }
+    async fn approve(&self, req: &ToolCallReq) -> std::result::Result<(), String> {
+        if req.input["deny"] == true { Err("scope fixture denied".into()) } else { Ok(()) }
     }
 }
 struct Batch;
@@ -154,15 +154,15 @@ struct Rewrite;
 impl Middleware<ToolCall> for Rewrite {
     async fn handle(
         &self,
-        mut invoke: ToolInvoke,
+        mut req: ToolCallReq,
         next: Next<ToolCall>,
     ) -> harness_core::Result<ToolValue, ToolError> {
-        match invoke.name.as_str() {
-            "redirect" => invoke.name = "lookup".into(),
-            "escape" => invoke.name = "echo".into(),
+        match req.name.as_str() {
+            "redirect" => req.name = "lookup".into(),
+            "escape" => req.name = "echo".into(),
             _ => {}
         }
-        next.run(invoke).await
+        next.run(req).await
     }
 }
 fn vm() -> Result<Arc<Vm>> {
@@ -224,7 +224,7 @@ async fn execute(
     tools: Vec<Arc<dyn DynTool>>,
     rewrite: bool,
 ) -> Result<(Arc<Message>, Arc<MemoryJournal>)> {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = harness(trace, &journal, rewrite);
     let mut handle = harness.spawn(agent(provider, trace, tools)).execute().await?;
     let result = tokio::time::timeout(Duration::from_secs(5), handle.join()).await?;
@@ -263,11 +263,11 @@ async fn one_collection_drives_description_execution_and_native_ownership() -> R
     let tools: Vec<Arc<dyn DynTool>> = vec![first, second];
     let code = Arc::new(common::code_tool(vm, tools).build()?);
     ensure!(weak.upgrade().is_some(), "wrapper did not retain its native tool");
-    let provider = ScriptedProvider::new([Step::tool_call(
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
         "outer",
         "code",
         json!({"source":"const [a,b] = await Promise.all([tools.code({value:7}), tools.lookup({value:'ok'})]); return [Object.keys(tools),a.value,b.value];"}),
-    )]);
+    )]));
     let (message, _) = execute(&trace, &provider, vec![code], false).await?;
     ensure!(
         values(&message)? == vec![("outer".into(), false, json!([["code", "lookup"], 7, "ok"]))],
@@ -322,11 +322,11 @@ async fn named_wrappers_and_ordinary_tool_compose_with_same_name_native_schemas(
     )?;
     let b =
         wrapper(&vm, "other_code", &[native("lookup", "strings", false, &trace, Some(barrier))])?;
-    let provider = ScriptedProvider::new([Step::tool_calls([
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls([
         ("a", "data_code", json!({"source":"return await tools.lookup({value:42});"})),
         ("b", "other_code", json!({"source":"return await tools.lookup({value:'text'});"})),
         ("c", "echo", json!({"text":"ordinary"})),
-    ])]);
+    ])]));
     let (message, journal) =
         execute(&trace, &provider, vec![a, b, Arc::new(EchoTool)], false).await?;
     let mut actual = values(&message)?;
@@ -375,7 +375,7 @@ async fn each_wrapper_uses_its_own_input_output_and_approval_middleware() -> Res
     let trace = Arc::new(Trace::default());
     let a = wrapper(&vm, "a_code", &[native("lookup", "numbers", true, &trace, None)])?;
     let b = wrapper(&vm, "b_code", &[native("lookup", "strings", false, &trace, None)])?;
-    let provider = ScriptedProvider::new([Step::tool_calls([
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls([
         (
             "a",
             "a_code",
@@ -386,7 +386,7 @@ async fn each_wrapper_uses_its_own_input_output_and_approval_middleware() -> Res
             "b_code",
             json!({"source":"return (await Promise.allSettled([tools.lookup({value:'ok'}),tools.lookup({value:9}),tools.lookup({value:'bad',bad_output:true}),tools.lookup({value:'denied',deny:true})])).map(r=>r.status);"}),
         ),
-    ])]);
+    ])]));
     let (message, _) = execute(&trace, &provider, vec![a, b], false).await?;
     for (_, error, value) in values(&message)? {
         ensure!(
@@ -412,12 +412,12 @@ async fn middleware_renames_resolve_in_the_code_tools_own_tools() -> Result<()> 
         Arc::new(Renamed("escape")),
     ];
     let code = wrapper(&vm, "scoped_code", &private)?;
-    let provider = ScriptedProvider::new([Step::tool_call(
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
         "outer",
         "scoped_code",
         json!({"source":
         "const b=await tools.redirect({value:2}); const errors=await Promise.allSettled([tools.escape({text:'escape'}),callTool('echo',{text:'escape'})]); return [b.instance,...errors.map(r=>r.reason.message)];"}),
-    )]);
+    )]));
     let (message, _) = execute(
         &trace,
         &provider,
@@ -449,11 +449,11 @@ async fn a_code_tool_runs_only_when_the_model_calls_it() -> Result<()> {
     let trace = Arc::new(Trace::default());
     let inner = wrapper(&vm, "inner_code", &[native("lookup", "inner", true, &trace, None)])?;
     let outer = wrapper(&vm, "outer_code", &[inner])?;
-    let provider = ScriptedProvider::new([Step::tool_call(
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
         "outer",
         "outer_code",
         json!({"source":"try { await tools.inner_code({source:'return 1;'}); } catch (e) { return e.message; }"}),
-    )]);
+    )]));
     let (message, _) = execute(&trace, &provider, vec![outer], false).await?;
     let actual = values(&message)?;
     ensure!(
@@ -480,11 +480,11 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
         "b_code",
         &[native("lookup", "strings", false, &trace, Some(barrier.clone()))],
     )?;
-    let provider = ScriptedProvider::new([Step::tool_calls([
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls([
         ("a", "a_code", json!({"source":"return await tools.lookup({value:1,hold:true});"})),
         ("b", "b_code", json!({"source":"return await tools.lookup({value:'x',hold:true});"})),
-    ])]);
-    let journal = MemoryJournal::new();
+    ])]));
+    let journal = Arc::new(MemoryJournal::new());
     let harness = harness(&trace, &journal, false);
     let mut handle = harness.spawn(agent(&provider, &trace, vec![a, b])).execute().await?;
     tokio::time::timeout(Duration::from_secs(2), barrier.wait()).await?;
@@ -556,7 +556,7 @@ async fn a_policy_can_run_a_code_tool() -> Result<()> {
     let code = harness_codemode::CodeTool::builder(vm()?).tool(Arc::new(EchoTool)).build()?;
     let tools = Arc::new(harness_core::ToolSet::new(vec![Arc::new(code)]).unwrap());
     let harness = Harness::builder().build();
-    let agent = Agent::new(ScriptedProvider::new([]), Arc::new(RunsCode(tools)));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(RunsCode(tools)));
     let answer = harness.spawn(agent).execute().await?.join().await?;
     harness.shutdown().await;
     ensure!(answer.text().ends_with("echoed: from a policy"), "{}", answer.text());

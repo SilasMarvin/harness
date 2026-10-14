@@ -36,7 +36,7 @@ fn text(t: &str) -> Content {
 }
 
 fn agent(policy: impl Policy + 'static) -> Agent {
-    Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(policy))
+    Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(policy))
 }
 
 /// Records the sender of each delivery until interrupted or closed, then returns them
@@ -359,7 +359,7 @@ async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
 
 #[tokio::test]
 async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
-    let journal = harness_testing::MemoryJournal::new();
+    let journal = Arc::new(harness_testing::MemoryJournal::new());
     journal.fail_after(0);
     let harness = Harness::builder().journal(journal).build();
     let main = harness.endpoint();

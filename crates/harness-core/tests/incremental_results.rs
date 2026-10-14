@@ -30,8 +30,8 @@ use harness_core::Role;
 use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
 use harness_core::ToolCallCompleted;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use harness_core::ToolValue;
@@ -94,7 +94,7 @@ fn results(messages: &[Arc<Message>]) -> Vec<(String, String, bool)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder()
         .journal(journal.clone())
         .config(RuntimeConfig { max_tool_concurrency: NonZeroUsize::MIN, ..Default::default() })
@@ -103,11 +103,11 @@ async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued()
     let b_entered = Arc::new(Notify::new());
     let b_release = Arc::new(Notify::new());
     let c_entered = Arc::new(AtomicBool::new(false));
-    let provider = ScriptedProvider::new(vec![Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
         ("a", "controlled", json!({"id":"a"})),
         ("b", "controlled", json!({"id":"b"})),
         ("c", "controlled", json!({"id":"c"})),
-    ])]);
+    ])]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(GatedCalls {
         b_entered: b_entered.clone(),
         b_release,
@@ -153,7 +153,7 @@ async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued()
 
 #[tokio::test]
 async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missing_ids() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let id = AgentId::new();
     let messages = [
         Message::user("go"),
@@ -186,7 +186,7 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
             as Arc<dyn Event>
     }));
     journal.append(&events).await.unwrap();
-    let provider = ScriptedProvider::new(vec![Step::text("resumed")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("resumed")]));
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut handle = harness
         .spawn(Agent::new(provider.clone(), Arc::new(ToolLoop)))
@@ -217,12 +217,8 @@ struct AfterTerminal {
 
 #[async_trait]
 impl Middleware<ToolCall> for AfterTerminal {
-    async fn handle(
-        &self,
-        invoke: ToolInvoke,
-        next: Next<ToolCall>,
-    ) -> Result<ToolValue, ToolError> {
-        next.run(invoke).await?;
+    async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
+        next.run(req).await?;
         self.entered.notify_one();
         self.release.notified().await;
         Ok(ToolValue::text("middleware output"))
@@ -231,14 +227,14 @@ impl Middleware<ToolCall> for AfterTerminal {
 
 #[tokio::test]
 async fn result_waits_for_outer_middleware_and_persists_its_output() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("a", "echo", json!({"text":"native output"})),
         Step::text("done"),
-    ]);
+    ]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(EchoTool))
         .layer_tool(Arc::new(AfterTerminal { entered: entered.clone(), release: release.clone() }));
@@ -259,7 +255,7 @@ async fn result_waits_for_outer_middleware_and_persists_its_output() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reversed_completions_are_appended_once_in_observed_completion_order() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder()
         .journal(journal.clone())
         .config(RuntimeConfig {
@@ -270,13 +266,13 @@ async fn reversed_completions_are_appended_once_in_observed_completion_order() {
     let mut events = harness.subscribe();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![
             ("a", "controlled", json!({"id":"b"})),
             ("b", "controlled", json!({"id":"a"})),
         ]),
         Step::text("done"),
-    ]);
+    ]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(GatedCalls {
         b_entered: entered.clone(),
         b_release: release.clone(),
@@ -318,7 +314,7 @@ struct FailWith(Error);
 impl Middleware<ToolCall> for FailWith {
     async fn handle(
         &self,
-        _invoke: ToolInvoke,
+        _invoke: ToolCallReq,
         _next: Next<ToolCall>,
     ) -> Result<ToolValue, ToolError> {
         Err(self.0.clone().into())
@@ -328,12 +324,12 @@ impl Middleware<ToolCall> for FailWith {
 #[tokio::test]
 async fn a_tools_journal_or_shutdown_error_is_its_result_while_the_agents_journal_is_healthy() {
     for error in [Error::Journal("a sub-agent's journal failed".into()), Error::ShutDown] {
-        let journal = MemoryJournal::new();
+        let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder().journal(journal.clone()).build();
-        let provider = ScriptedProvider::new([
+        let provider = Arc::new(ScriptedProvider::new([
             Step::tool_calls(vec![("a", "unused", json!({}))]),
             Step::text("continued"),
-        ]);
+        ]));
         let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
             .layer_tool(Arc::new(FailWith(error.clone())));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -399,15 +395,15 @@ impl DynTool for Pending {
 #[tokio::test]
 async fn a_failed_result_append_aborts_the_other_calls_and_fails_the_agent() {
     let journal = Arc::new(FailingToolAppend {
-        inner: MemoryJournal::new(),
+        inner: Arc::new(MemoryJournal::new()),
         failed: AtomicBool::new(false),
         entered: Notify::new(),
     });
     let harness = Harness::builder().journal(journal.clone()).build();
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![("a", "echo", json!({"text":"a"})), ("b", "pending", json!({}))]),
         Step::text("must not continue"),
-    ]);
+    ]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(EchoTool))
         .tool(Arc::new(Pending));
@@ -469,18 +465,18 @@ impl Drop for ReleaseAppend {
 }
 
 fn two_echoes() -> Arc<ScriptedProvider> {
-    ScriptedProvider::new([
+    Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![
             ("a", "echo", json!({"text":"a"})),
             ("b", "echo", json!({"text":"b"})),
         ]),
         Step::text("done"),
-    ])
+    ]))
 }
 
 async fn held_result_append_survives_stop(shutdown: bool) {
     let journal = Arc::new(HeldToolAppend {
-        inner: MemoryJournal::new(),
+        inner: Arc::new(MemoryJournal::new()),
         held: AtomicBool::new(false),
         entered: Notify::new(),
         release: Notify::new(),
@@ -538,7 +534,7 @@ async fn shutdown_waits_for_the_admitted_result_append_and_preserves_success() {
 #[tokio::test]
 async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
     let journal = Arc::new(HeldToolAppend {
-        inner: MemoryJournal::new(),
+        inner: Arc::new(MemoryJournal::new()),
         held: AtomicBool::new(false),
         entered: Notify::new(),
         release: Notify::new(),
@@ -561,7 +557,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
     let failure =
         tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap().unwrap_err();
     let before = results(&harness_core::transcript(journal.inner.records()));
-    let provider = ScriptedProvider::new([Step::text("resumed")]);
+    let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
     let mut resumed = harness
         .spawn(Agent::new(provider.clone(), Arc::new(ToolLoop)))
         .resume_from(handle.id())
@@ -605,7 +601,7 @@ impl DynTool for StoppedByShutdown {
 #[tokio::test]
 async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first() {
     let journal = Arc::new(HeldToolAppend {
-        inner: MemoryJournal::new(),
+        inner: Arc::new(MemoryJournal::new()),
         held: AtomicBool::new(false),
         entered: Notify::new(),
         release: Notify::new(),
@@ -619,10 +615,10 @@ async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first(
             ..Default::default()
         })
         .build();
-    let provider = ScriptedProvider::new([Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls(vec![
         ("a", "echo", json!({"text":"a"})),
         ("b", "stopped", json!({})),
-    ])]);
+    ])]));
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(EchoTool))
         .tool(Arc::new(StoppedByShutdown));
@@ -685,14 +681,14 @@ async fn no_more_calls_run_at_once_than_the_concurrency_limit() {
         })
         .build();
     let gated = Arc::new(Gated::default());
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![
             ("c1", "gated", json!({"label":"one"})),
             ("c2", "gated", json!({"label":"two"})),
             ("c3", "gated", json!({"label":"three"})),
         ]),
         Step::text("done"),
-    ]);
+    ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(gated.clone());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     while gated.calls.lock().unwrap().len() < 2 {
@@ -731,13 +727,13 @@ impl harness_core::Policy for Redispatch {
 async fn a_dispatch_dropped_between_results_leaves_them_and_runs_only_the_rest_again() {
     let harness = Harness::builder().build();
     let gated = Arc::new(Gated::default());
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![
             ("c1", "gated", json!({"label":"fast"})),
             ("c2", "gated", json!({"label":"slow"})),
         ]),
         Step::text("done"),
-    ]);
+    ]));
     let agent = Agent::new(provider.clone(), Arc::new(Redispatch)).tool(gated.clone());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     while gated.calls.lock().unwrap().len() < 3 {

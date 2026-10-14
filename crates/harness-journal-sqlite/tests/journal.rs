@@ -385,8 +385,9 @@ impl harness_core::Policy for Answer {
         &self,
         mut session: harness_core::Session,
     ) -> Result<Arc<harness_core::Message>, Error> {
-        if let Some(answer) = session.last_assistant() {
-            return Ok(answer);
+        let answered = session.history().last().filter(|m| m.role == harness_core::Role::Assistant);
+        if let Some(answer) = answered {
+            return Ok(answer.clone());
         }
         let request = session.build_request().await?;
         Ok(session.step(request).await?.message)
@@ -404,7 +405,10 @@ async fn runtime_resume_and_trait_objects_work_with_sqlite() {
     let id = {
         let journal: Arc<dyn Journal> = Arc::new(open(&path).await);
         let harness = Harness::builder().journal(journal).build();
-        let agent = Agent::new(ScriptedProvider::new(vec![Step::text("answer")]), Arc::new(Answer));
+        let agent = Agent::new(
+            Arc::new(ScriptedProvider::new(vec![Step::text("answer")])),
+            Arc::new(Answer),
+        );
         let mut handle = harness.spawn(agent).prompt("question").execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "answer");
         let id = handle.id();
@@ -417,7 +421,7 @@ async fn runtime_resume_and_trait_objects_work_with_sqlite() {
     assert!(!reader.scan(0).try_collect::<Vec<_>>().await.unwrap().is_empty());
     assert_eq!(cursors.advance_cursor("reader", 0).await.unwrap(), 0);
     let harness = Harness::builder().journal(db).build();
-    let provider = ScriptedProvider::new(vec![]);
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut resumed = harness
         .spawn(Agent::new(provider.clone(), Arc::new(Answer)))
         .resume_from(id)
@@ -484,7 +488,7 @@ impl harness_core::Policy for CheckpointContext {
             session.history().last().unwrap().clone(),
         ];
         session.checkpoint_context(context).await?;
-        Ok(session.last_assistant().unwrap())
+        Ok(session.history().last().unwrap().clone())
     }
 }
 
@@ -507,10 +511,10 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
     ];
     let mut handle = harness
         .spawn(
-            Agent::new(ScriptedProvider::new(vec![]), Arc::new(CheckpointContext))
+            Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(CheckpointContext))
                 .instructions("trusted"),
         )
-        .history(seed.into_iter().map(Arc::new).collect())
+        .seed(seed.into_iter().map(Arc::new).collect())
         .execute()
         .await
         .unwrap();
@@ -530,7 +534,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
         assert_eq!(serde_json::to_value(&history).unwrap(), expected);
         let harness = Harness::builder().journal(db.clone()).build();
         let mut handle = harness
-            .spawn(Agent::new(ScriptedProvider::new(vec![]), Arc::new(Answer)))
+            .spawn(Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Answer)))
             .resume_from(id)
             .execute()
             .await
@@ -604,7 +608,7 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     use harness_testing::ScriptedProvider;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
-    let agent = || Agent::new(ScriptedProvider::new(vec![]), Arc::new(WaitForInterrupt));
+    let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForInterrupt));
     let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
     let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
 
@@ -653,7 +657,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     use harness_testing::ScriptedProvider;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
-    let agent = || Agent::new(ScriptedProvider::new(vec![]), Arc::new(WaitForInterrupt));
+    let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForInterrupt));
     let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
     let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
     let mut running = first.spawn(agent()).prompt("hello").execute().await.unwrap();

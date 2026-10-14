@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn task_tool_has_the_name_and_description_it_is_given() {
-        let provider = ScriptedProvider::new([]);
+        let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat));
         let tool = TaskTool::new("review", "Review a draft passed in full.", agent);
         assert_eq!(DynTool::name(&tool), "review");
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn task_schema_requires_prompt() {
-        let provider = ScriptedProvider::new([]);
+        let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat));
         let schema = DynTool::schema(&TaskTool::new("task", "Delegate a task.", agent));
         let required: Vec<&str> = schema["required"]
@@ -200,7 +200,7 @@ mod tests {
         let sub_hits: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         let sub_mw = Arc::new(RecordingMw { hits: sub_hits.clone() });
 
-        let sub_provider = ScriptedProvider::new(vec![Step::text("sub-agent reply")]);
+        let sub_provider = Arc::new(ScriptedProvider::new(vec![Step::text("sub-agent reply")]));
 
         let sub = Agent::new(sub_provider, Arc::new(Chat))
             .params(Default::default())
@@ -210,10 +210,10 @@ mod tests {
 
         // The parent provider yields a `task` tool call on the first
         // model call, then a plain text reply on the second.
-        let parent_provider = ScriptedProvider::new(vec![
+        let parent_provider = Arc::new(ScriptedProvider::new(vec![
             Step::tool_call("test-call-id", "task", json!({ "prompt": "do the thing" })),
             Step::text("parent done"),
-        ]);
+        ]));
 
         let parent =
             Agent::new(parent_provider, Arc::new(Chat)).params(Default::default()).tool(task);
@@ -263,16 +263,16 @@ mod tests {
         let sub_hits: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
         let sub_mw = Arc::new(RecordingSpawnMw { hits: sub_hits.clone() });
 
-        let sub_provider = ScriptedProvider::new(vec![Step::text("sub-agent reply")]);
+        let sub_provider = Arc::new(ScriptedProvider::new(vec![Step::text("sub-agent reply")]));
 
         let sub = Agent::new(sub_provider, Arc::new(Chat)).layer_spawn(sub_mw.clone());
 
         let task = Arc::new(TaskTool::new("task", "Delegate a task.", sub));
 
-        let parent_provider = ScriptedProvider::new(vec![
+        let parent_provider = Arc::new(ScriptedProvider::new(vec![
             Step::tool_call("test-call-id", "task", json!({ "prompt": "do it" })),
             Step::text("parent done"),
-        ]);
+        ]));
 
         let parent =
             Agent::new(parent_provider, Arc::new(Chat)).params(Default::default()).tool(task);
@@ -294,7 +294,7 @@ mod tests {
         // Per-agent `Budget` depth/live-agents enforcement fires for any
         // Agent that layers it on, including a root spawn.
         let budget = Arc::new(harness_middleware::Budget::new().max_depth(0));
-        let provider = ScriptedProvider::new([]);
+        let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat)).layer_spawn(budget);
 
         let harness = Harness::builder().build();
@@ -314,7 +314,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn task_returns_sub_agent_text() {
-        let provider = ScriptedProvider::new(vec![Step::text("sub-agent reply")]);
+        let provider = Arc::new(ScriptedProvider::new(vec![Step::text("sub-agent reply")]));
         let agent = Agent::new(provider, Arc::new(Chat));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
@@ -336,7 +336,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_sub_agent_fails_the_call_with_its_error_and_last_reply() {
-        let provider = ScriptedProvider::new(vec![Step::error("upstream 503")]);
+        let provider = Arc::new(ScriptedProvider::new(vec![Step::error("upstream 503")]));
         let agent = Agent::new(provider, Arc::new(Chat));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
@@ -349,11 +349,11 @@ mod tests {
         assert!(value["error"].as_str().unwrap().contains("upstream 503"), "{value}");
         assert_eq!(value["last_reply"], serde_json::Value::Null);
 
-        let provider = ScriptedProvider::new(vec![
+        let provider = Arc::new(ScriptedProvider::new(vec![
             Step::tool_call("c1", "echo", json!({"text": "a"})).with_text("halfway there"),
             Step::tool_call("c2", "echo", json!({"text": "b"})),
             Step::error("upstream 503"),
-        ]);
+        ]));
         let agent = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(harness_testing::EchoTool));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
         let error = DynTool::call(&tool, json!({ "prompt": "x" }), Cx::for_test(&harness))
@@ -380,7 +380,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn task_returns_the_final_message_as_text() {
-        let agent = Agent::new(ScriptedProvider::new([]), Arc::new(Reports));
+        let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Reports));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
         let harness = Harness::builder().build();
         let out =
@@ -404,7 +404,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_sub_agent_stops_the_call() {
         let started = Arc::new(tokio::sync::Notify::new());
-        let agent = Agent::new(ScriptedProvider::new([]), Arc::new(Waits(started.clone())));
+        let agent =
+            Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Waits(started.clone())));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
@@ -419,7 +420,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn task_fails_when_the_sub_agent_cannot_be_spawned() {
-        let agent = Agent::new(ScriptedProvider::new([]), Arc::new(Chat));
+        let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Chat));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let budget = Arc::new(harness_middleware::Budget::new().max_depth(0));
@@ -435,7 +436,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn task_rejects_missing_prompt() {
-        let provider = ScriptedProvider::new([]);
+        let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
@@ -453,7 +454,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn task_rejects_empty_prompt() {
-        let provider = ScriptedProvider::new([]);
+        let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 

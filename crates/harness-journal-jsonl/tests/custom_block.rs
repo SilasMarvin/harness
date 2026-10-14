@@ -53,9 +53,11 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     let first =
         Harness::builder().journal(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
     let message = Message { role: Role::User, content: vec![Box::new(pin.clone())] };
-    let agent =
-        Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(Capture(Default::default())));
-    let mut handle = first.spawn(agent).history(vec![Arc::new(message)]).execute().await.unwrap();
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        Arc::new(Capture(Default::default())),
+    );
+    let mut handle = first.spawn(agent).seed(vec![Arc::new(message)]).execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
     first.shutdown().await;
@@ -63,7 +65,8 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     let restarted =
         Harness::builder().journal(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(Capture(seen.clone())));
+    let agent =
+        Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Capture(seen.clone())));
     restarted.spawn(agent).resume_from(id).execute().await.unwrap().join().await.unwrap();
     restarted.shutdown().await;
 
@@ -87,7 +90,7 @@ async fn dropping_the_harness_releases_the_journal_once_its_agents_stop() {
     let path = dir.path().join("journal.jsonl");
     let harness =
         Harness::builder().journal(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
-    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(Idle));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Idle));
     let _running = harness.spawn(agent).execute().await.unwrap();
     drop(harness);
     let reopened = async {

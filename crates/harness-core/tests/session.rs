@@ -43,7 +43,7 @@ impl Policy for StepOnce {
 
 /// Runs `agent` under a journal and returns its result and journaled history.
 async fn run(agent: Agent) -> (Result<Arc<Message>>, Vec<Arc<Message>>) {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
@@ -56,9 +56,9 @@ async fn run(agent: Agent) -> (Result<Arc<Message>>, Vec<Arc<Message>>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn step_dispatches_tool_uses_whatever_the_stop_reason() {
     for stop in [StopReason::EndTurn, StopReason::MaxTokens, StopReason::Other("x".into())] {
-        let provider = ScriptedProvider::new(vec![
+        let provider = Arc::new(ScriptedProvider::new(vec![
             Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(stop.clone()),
-        ]);
+        ]));
         let agent = Agent::new(provider, Arc::new(StepOnce)).tool(Arc::new(EchoTool));
         let (result, history) = run(agent).await;
         assert_eq!(result.unwrap().tool_uses().len(), 1, "{stop}");
@@ -82,7 +82,7 @@ async fn tool_uses_added_by_middleware_are_dispatched() {
         }
     }
 
-    let provider = ScriptedProvider::new(vec![Step::text("plain")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("plain")]));
     let agent = Agent::new(provider, Arc::new(StepOnce))
         .tool(Arc::new(EchoTool))
         .layer_model(Arc::new(AddToolUse));
@@ -180,8 +180,12 @@ async fn the_request_binds_which_tool_uses_run() {
     use harness_core::ToolChoice;
     let echo = || Step::tool_call("c1", "echo", json!({"text": "x"}));
     let tools = |agent: Agent| agent.tool(Arc::new(EchoTool)).tool(Arc::new(Noop));
-    let shaped =
-        |shape| tools(Agent::new(ScriptedProvider::new(vec![echo()]), Arc::new(ShapedStep(shape))));
+    let shaped = |shape| {
+        tools(Agent::new(
+            Arc::new(ScriptedProvider::new(vec![echo()])),
+            Arc::new(ShapedStep(shape)),
+        ))
+    };
     let ran = ("echoed: x".to_string(), false);
     let refused =
         |(text, is_error): (String, bool)| is_error && text.starts_with("unknown tool: echo");
@@ -190,27 +194,27 @@ async fn the_request_binds_which_tool_uses_run() {
     assert_eq!(answer(&result.unwrap()), ran, "every listed tool runs");
     let (result, _) = run(shaped(|r| r.tools.retain(|t| t.name == "noop"))).await;
     assert!(refused(answer(&result.unwrap())), "an unlisted tool does not run");
-    let (result, _) = run(shaped(|r| r.params.tool_choice = Some(ToolChoice::None))).await;
+    let (result, _) = run(shaped(|r| r.params.tool_choice = ToolChoice::None)).await;
     assert!(refused(answer(&result.unwrap())), "no tool runs under ToolChoice::None");
-    let named = |r: &mut harness_core::Request| {
-        r.params.tool_choice = Some(ToolChoice::Named("noop".into()))
-    };
+    let named =
+        |r: &mut harness_core::Request| r.params.tool_choice = ToolChoice::Named("noop".into());
     let (result, _) = run(shaped(named)).await;
     assert!(refused(answer(&result.unwrap())), "only the named tool runs");
-    let named = |r: &mut harness_core::Request| {
-        r.params.tool_choice = Some(ToolChoice::Named("echo".into()))
-    };
+    let named =
+        |r: &mut harness_core::Request| r.params.tool_choice = ToolChoice::Named("echo".into());
     let (result, _) = run(shaped(named)).await;
     assert_eq!(answer(&result.unwrap()), ran, "the named tool runs");
 
-    let committed = Agent::new(ScriptedProvider::new(vec![echo()]), Arc::new(CommitEdited));
+    let committed =
+        Agent::new(Arc::new(ScriptedProvider::new(vec![echo()])), Arc::new(CommitEdited));
     let (result, _) = run(tools(committed)).await;
     assert!(refused(answer(&result.unwrap())), "an edited sample keeps its request's tools");
 
-    let pushed = Agent::new(ScriptedProvider::new(vec![echo()]), Arc::new(PushAfterNarrowed));
+    let pushed =
+        Agent::new(Arc::new(ScriptedProvider::new(vec![echo()])), Arc::new(PushAfterNarrowed));
     let (result, _) = run(tools(pushed)).await;
     assert_eq!(answer(&result.unwrap()), ran, "a pushed message runs every tool");
-    let built = Agent::new(ScriptedProvider::new(vec![]), Arc::new(CommitBuilt));
+    let built = Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(CommitBuilt));
     let (result, _) = run(tools(built)).await;
     assert_eq!(answer(&result.unwrap()), ran, "an outcome built with Outcome::new runs every tool");
 
@@ -261,10 +265,10 @@ async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
         }
     }
 
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "echo", json!({"text": "hi"})),
         Step::text("never"),
-    ]);
+    ]));
     let agent = Agent::new(provider.clone(), Arc::new(CallTwice)).tool(Arc::new(EchoTool));
     let (result, history) = run(agent).await;
     match result {
@@ -320,7 +324,7 @@ impl Policy for CallUntilOk {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_call_counts_no_turn_and_reports_the_turn_it_attempted() {
-    let provider = ScriptedProvider::new(vec![Step::error("boom"), Step::text("ok")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::error("boom"), Step::text("ok")]));
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(CallUntilOk));
@@ -339,11 +343,11 @@ async fn a_failed_call_counts_no_turn_and_reports_the_turn_it_attempted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
     let usage = harness_core::Usage { input_tokens: 7, output_tokens: 3, ..Default::default() };
-    let provider = ScriptedProvider::new(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "echo", json!({"text": "hi"})).usage(usage),
         Step::text("done"),
-    ]);
-    let journal = MemoryJournal::new();
+    ]));
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(StepOnce)).tool(Arc::new(EchoTool));
@@ -397,7 +401,8 @@ impl Policy for SampleTwice {
 #[tokio::test(flavor = "multi_thread")]
 async fn sample_calls_the_model_without_appending() {
     let usage = harness_core::Usage { input_tokens: 2, output_tokens: 1, ..Default::default() };
-    let provider = ScriptedProvider::new(vec![Step::text("a").usage(usage), Step::text("b")]);
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![Step::text("a").usage(usage), Step::text("b")]));
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(SampleTwice));
@@ -422,7 +427,7 @@ struct FailFirstAttempt;
 #[async_trait]
 impl Middleware<ModelCall> for FailFirstAttempt {
     async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
-        let failing = ScriptedProvider::new(vec![Step::error("transient")]);
+        let failing = Arc::new(ScriptedProvider::new(vec![Step::error("transient")]));
         let first = next.clone().run(ModelCallReq { provider: failing, ..req.clone() }).await;
         assert!(first.is_err());
         next.run(req).await
@@ -446,9 +451,11 @@ impl Policy for TwoSamples {
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_samples_number_their_attempts_separately_and_commit_keeps_usage() {
     let usage = harness_core::Usage { input_tokens: 4, output_tokens: 2, ..Default::default() };
-    let provider =
-        ScriptedProvider::new(vec![Step::text("a").usage(usage), Step::text("b").usage(usage)]);
-    let journal = MemoryJournal::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step::text("a").usage(usage),
+        Step::text("b").usage(usage),
+    ]));
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(TwoSamples)).layer_model(Arc::new(FailFirstAttempt));
@@ -490,7 +497,7 @@ impl Middleware<ModelCall> for Stuck {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_ends_a_model_call_whatever_its_middleware_waits_on() {
     let harness = Harness::builder().build();
-    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(StepOnce))
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(StepOnce))
         .layer_model(Arc::new(Stuck));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -536,9 +543,9 @@ impl Policy for AbandonPush {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_append_dropped_mid_write_fails_every_later_append() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(Arc::new(SlowJournal(journal.clone()))).build();
-    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(AbandonPush));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(AbandonPush));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     let result = handle.join().await;
     assert!(matches!(&result, Err(Error::Journal(m)) if m.contains("dropped")), "{result:?}");
@@ -623,7 +630,7 @@ async fn tool_results_answer_a_reply_in_tool_use_order_however_each_was_added() 
             ("h", "hang", json!({})),
         ])
     };
-    let provider = ScriptedProvider::new(vec![uses(), uses()]);
+    let provider = Arc::new(ScriptedProvider::new(vec![uses(), uses()]));
     let one_at_a_time = harness_core::RuntimeConfig {
         max_tool_concurrency: std::num::NonZeroUsize::MIN,
         ..Default::default()
@@ -665,12 +672,13 @@ impl Policy for CallOnce {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_counts_the_journaled_history_and_its_repair_but_not_new_input() {
-    let harness = Harness::builder().journal(MemoryJournal::new()).build();
-    let report = || Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ReportRestored));
+    let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
+    let report =
+        || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ReportRestored));
     let fresh = harness.spawn(report().instructions("be brief")).prompt("go").execute().await;
     assert_eq!(fresh.unwrap().join().await.unwrap().text(), "0 of 2");
 
-    let provider = ScriptedProvider::new(vec![Step::tool_call("c1", "echo", json!({}))]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "echo", json!({}))]));
     let agent = Agent::new(provider, Arc::new(CallOnce)).instructions("be brief");
     let mut first = harness.spawn(agent).prompt("go").execute().await.unwrap();
     first.join().await.unwrap();

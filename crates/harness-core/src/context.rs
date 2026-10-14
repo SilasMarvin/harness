@@ -29,7 +29,7 @@ use crate::mailbox::Mailbox;
 use crate::mailbox::Signal;
 use crate::middleware::Next;
 use crate::middleware::ToolCall;
-use crate::middleware::ToolInvoke;
+use crate::middleware::ToolCallReq;
 use crate::middleware::compose;
 use crate::runtime::Agent;
 use crate::runtime::RuntimeShared;
@@ -52,7 +52,8 @@ pub struct Cx {
     /// The scope of the call this `Cx` was handed to, if it has one; otherwise sub-agents join
     /// the agent's own.
     spawn_scope: Option<SpawnScope>,
-    /// The [`depth`](ToolInvoke::depth) of the tool call this `Cx` was handed to; 0 outside one.
+    /// How deeply the tool call this `Cx` was handed to is nested (see [`Cx::tool_depth`]); 0
+    /// outside one.
     tool_depth: u32,
 }
 
@@ -202,11 +203,6 @@ impl Cx {
     /// The lineage of a child of this agent, which sub-agents spawned with [`Cx::spawn`] get.
     pub(crate) fn child_lineage(&self) -> Lineage {
         self.inner.lineage.child(self.inner.agent_id)
-    }
-
-    /// 1 for a root agent, parent depth + 1 for any other. Derived from [`lineage`](Self::lineage).
-    pub fn depth(&self) -> usize {
-        self.inner.lineage.depth()
     }
 
     /// Turns this agent has completed: the assistant messages it has appended over its life,
@@ -362,19 +358,14 @@ impl Cx {
         self.inner.extensions.get::<T>()
     }
 
-    /// Every runtime extension.
-    pub fn extensions(&self) -> &Extensions {
-        &self.inner.extensions
-    }
-
     /// Call the tool `name` from `tools` with `input` through this agent's tool chain, as a tool
     /// answering the model is called, and return its result, so a tool can call other tools.
-    /// Tool middleware sees the call, with a fresh [`id`](ToolInvoke::id) and a
-    /// [`depth`](ToolInvoke::depth) one more than this `Cx`'s if a tool makes it, and 0 otherwise;
-    /// its `Cx` keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not part of the
-    /// history: nothing is appended or journaled for it, and no tool-call events are sent. A
-    /// caller outside a tool, such as a policy, converts a failure to its own error: a
-    /// stop into [`Error`] with `From<Stop>`, and a failure as it sees fit.
+    /// Tool middleware sees the call, with a fresh [`id`](ToolCallReq::id) and a `Cx` whose
+    /// [`tool_depth`](Self::tool_depth) is one more than this one's if a tool makes it, and 0
+    /// otherwise, and which keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not
+    /// part of the history: nothing is appended or journaled for it, and no tool-call events
+    /// are sent. A caller outside a tool, such as a policy, converts a failure to its own
+    /// error: a stop into [`Error`] with `From<Stop>`, and a failure as it sees fit.
     ///
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
     /// call. Fails with [`Stop::Cancelled`](crate::Stop::Cancelled) as soon as the agent is
@@ -394,7 +385,7 @@ impl Cx {
         let tool_depth = if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 };
         let cx = Cx { call: None, tool_depth, ..self.clone() };
         let (cx, scope) = cx.scoped();
-        let invoke = ToolInvoke {
+        let req = ToolCallReq {
             id: format!("invoke-{}", uuid::Uuid::new_v4()),
             name: name.to_string(),
             input,
@@ -404,7 +395,7 @@ impl Cx {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled.into()),
-            result = run_tool_chain(self.inner.tool_chain.clone(), invoke) => result,
+            result = run_tool_chain(self.inner.tool_chain.clone(), req) => result,
         };
         scope.close().await;
         result
@@ -424,7 +415,7 @@ impl Cx {
     /// runtime's shutdown ended it.
     ///
     /// Configure the returned builder with
-    /// [`prompt`](crate::SpawnBuilder::prompt) or [`history`](crate::SpawnBuilder::history), then
+    /// [`prompt`](crate::SpawnBuilder::prompt) or [`seed`](crate::SpawnBuilder::seed), then
     /// [`execute`](crate::SpawnBuilder::execute) it.
     pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
         crate::spawn::SpawnBuilder::new(self, agent)
@@ -454,31 +445,20 @@ impl Cx {
 
 /// A type map of shared values, one per type.
 #[derive(Default, Clone)]
-pub struct Extensions {
+pub(crate) struct Extensions {
     map: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
 impl Extensions {
-    /// An empty map.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Store `value`, replacing any value of the same type.
-    pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
+    pub(crate) fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
         let map = Arc::make_mut(&mut self.map);
         map.insert(TypeId::of::<T>(), Arc::new(value));
     }
 
     /// The value of type `T`.
-    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.map.get(&TypeId::of::<T>()).and_then(|v| v.downcast_ref::<T>())
-    }
-}
-
-impl std::fmt::Debug for Extensions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Extensions").field("entries", &self.map.len()).finish()
     }
 }
 

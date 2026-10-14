@@ -450,12 +450,27 @@ fn multimodal_tool_result_emits_array_content() {
 }
 
 #[test]
+fn tool_choice_auto_sends_no_tool_choice() {
+    let req = Request {
+        messages: vec![],
+        tools: vec![ToolSpec {
+            name: "search".into(),
+            description: "Search the web.".into(),
+            schema: json!({"type": "object"}),
+        }],
+        params: ModelParams { tool_choice: ToolChoice::Auto, ..ModelParams::default() },
+    };
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert!(v.get("tool_choice").is_none(), "{v}");
+}
+
+#[test]
 fn tool_choice_required_serializes_as_required() {
     let p = provider();
     let req = Request {
         messages: vec![],
         tools: vec![],
-        params: ModelParams { tool_choice: Some(ToolChoice::Required), ..ModelParams::default() },
+        params: ModelParams { tool_choice: ToolChoice::Required, ..ModelParams::default() },
     };
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
@@ -469,7 +484,7 @@ fn tool_choice_named_serializes_as_object() {
         messages: vec![],
         tools: vec![],
         params: ModelParams {
-            tool_choice: Some(ToolChoice::Named("search".into())),
+            tool_choice: ToolChoice::Named("search".into()),
             ..ModelParams::default()
         },
     };
@@ -887,7 +902,6 @@ async fn assembler_classifies_in_stream_errors() {
         let chunk = format!(r#"{{"error":{error}}}"#);
         let err = assemble_result(vec![sse(&chunk)]).await.unwrap_err();
         assert_eq!(err.kind, expected, "{error}");
-        assert_eq!(err.retryable(), expected.is_transient(), "{error}");
         assert!(err.message.contains(error), "{err} must carry {error}");
     }
 }
@@ -1108,7 +1122,7 @@ fn fields_lists_every_serialized_field() {
     req.params = ModelParams {
         temperature: Some(0.5),
         max_tokens: Some(10),
-        tool_choice: Some(ToolChoice::Auto),
+        tool_choice: ToolChoice::Required,
         stop: vec!["x".into()],
         ..ModelParams::default()
     };

@@ -1,7 +1,7 @@
 //! Spawn builder and [`Spawner`] trait.
 //!
 //! `Harness::spawn(agent)` and `Cx::spawn(agent)` both return a
-//! [`SpawnBuilder`]. The builder collects the seed (a prompt or history), the agent to resume,
+//! [`SpawnBuilder`]. The builder collects the seed (a prompt or messages), the agent to resume,
 //! and an optional inbox, then dispatches via the [`Spawner`] trait at `execute()` time.
 //! `Harness` and `Cx` each implement `Spawner`; the implementations differ in
 //! the lineage and cancel token they give the new agent.
@@ -312,7 +312,7 @@ async fn run_spawn(
 /// Builder for a pending spawn. Constructed by
 /// [`Harness::spawn`](crate::runtime::Harness::spawn) or
 /// [`Cx::spawn`](crate::context::Cx::spawn). Optionally build the seed with
-/// [`prompt`](Self::prompt) and [`history`](Self::history), and set [`inbox`](Self::inbox),
+/// [`prompt`](Self::prompt) and [`seed`](Self::seed), and set [`inbox`](Self::inbox),
 /// [`resume_from`](Self::resume_from), or [`detached`](Self::detached), then call
 /// [`execute`](Self::execute) to dispatch.
 ///
@@ -346,9 +346,9 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
         self
     }
 
-    /// Append `h` to the seed.
-    pub fn history(mut self, h: Vec<Arc<Message>>) -> Self {
-        self.seed.extend(h);
+    /// Append `messages` to the seed.
+    pub fn seed(mut self, messages: Vec<Arc<Message>>) -> Self {
+        self.seed.extend(messages);
         self
     }
 

@@ -136,13 +136,6 @@ pub enum ProviderErrorKind {
     Other,
 }
 
-impl ProviderErrorKind {
-    /// Kinds that a later identical request may succeed at.
-    pub fn is_transient(self) -> bool {
-        matches!(self, Self::RateLimited | Self::Overloaded | Self::Server | Self::Transport)
-    }
-}
-
 /// A failed model call.
 #[derive(Clone, Debug)]
 pub struct ProviderError {
@@ -163,10 +156,18 @@ impl ProviderError {
         Self { kind, status: None, message: message.into() }
     }
 
-    /// Whether an identical request may succeed later: the kind
-    /// [is transient](ProviderErrorKind::is_transient).
+    /// Whether an identical request may succeed later: the kind is
+    /// [`RateLimited`](ProviderErrorKind::RateLimited),
+    /// [`Overloaded`](ProviderErrorKind::Overloaded), [`Server`](ProviderErrorKind::Server) or
+    /// [`Transport`](ProviderErrorKind::Transport).
     pub fn retryable(&self) -> bool {
-        self.kind.is_transient()
+        matches!(
+            self.kind,
+            ProviderErrorKind::RateLimited
+                | ProviderErrorKind::Overloaded
+                | ProviderErrorKind::Server
+                | ProviderErrorKind::Transport
+        )
     }
 
     /// An [`Unsupported`](ProviderErrorKind::Unsupported) error.
@@ -250,9 +251,11 @@ impl Usage {
 }
 
 /// Whether and which tools the model must call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum ToolChoice {
-    /// The model decides.
+    /// No tool choice is sent, so the provider's or server's default applies; for the
+    /// Anthropic and OpenAI APIs, the model decides whether to call the tools offered.
+    #[default]
     Auto,
     /// The model must call at least one tool.
     Required,
@@ -262,8 +265,9 @@ pub enum ToolChoice {
     Named(String),
 }
 
-/// Per-agent model settings. `None` and empty fields leave the provider's default.
-#[derive(Clone, Debug)]
+/// Per-agent model settings. `None` and empty fields, and [`ToolChoice::Auto`], leave the
+/// provider's default.
+#[derive(Clone, Debug, Default)]
 pub struct ModelParams {
     /// Model name. Like `extra`, it belongs to the agent: a middleware that sends the request to
     /// a different provider should set the model that provider expects.
@@ -275,24 +279,11 @@ pub struct ModelParams {
     /// Stop sequences.
     pub stop: Vec<String>,
     /// Tool choice.
-    pub tool_choice: Option<ToolChoice>,
+    pub tool_choice: ToolChoice,
     /// Provider-specific request fields, merged into the request body. They belong to the agent,
     /// not to a provider: a middleware that sends the request to a different provider (a
     /// fallback, say) sends these fields too, so it should rewrite them for that provider.
     pub extra: Map<String, Value>,
-}
-
-impl Default for ModelParams {
-    fn default() -> Self {
-        Self {
-            model: None,
-            temperature: None,
-            max_tokens: None,
-            stop: Vec::new(),
-            tool_choice: None,
-            extra: Map::new(),
-        }
-    }
 }
 
 /// A tool as described to the model.
@@ -319,16 +310,6 @@ pub struct Request {
     pub tools: Vec<ToolSpec>,
     /// Model settings.
     pub params: ModelParams,
-}
-
-impl Request {
-    /// Force the model to call at least one tool on this turn.
-    /// Maps to the provider's `tool_choice: any` (Anthropic) /
-    /// `tool_choice: required` (OpenAI) at the wire layer.
-    pub fn force_tool_call(mut self) -> Self {
-        self.params.tool_choice = Some(ToolChoice::Required);
-        self
-    }
 }
 
 /// A model backend.

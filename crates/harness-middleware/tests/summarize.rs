@@ -67,12 +67,12 @@ impl Policy for InspectResume {
 }
 #[tokio::test]
 async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_only_projection() {
-    let provider = ScriptedProvider::new([
+    let provider = Arc::new(ScriptedProvider::new([
         Step::text("A pending"),
         Step::text("A pending; B fulfilled"),
         Step::text("A cancelled; B fulfilled; C pending"),
-    ]);
-    let journal = MemoryJournal::new();
+    ]));
+    let journal = Arc::new(MemoryJournal::new());
     let count = Arc::new(AtomicUsize::new(0));
     let h = Harness::builder()
         .journal(journal.clone())
@@ -80,8 +80,11 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
         .layer_context(Arc::new(Summarize::new(provider.clone(), 0).keep_recent_tokens(0)))
         .build();
     let mut parent = h
-        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Rolling)).instructions("trusted"))
-        .history(history())
+        .spawn(
+            Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Rolling))
+                .instructions("trusted"),
+        )
+        .seed(history())
         .execute()
         .await
         .unwrap();
@@ -89,7 +92,7 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     let id = parent.id();
     let expected = serde_json::to_value(&parent.snapshot().messages).unwrap();
     let mut resumed = h
-        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(InspectResume)))
+        .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(InspectResume)))
         .resume_from(id)
         .execute()
         .await
@@ -101,7 +104,7 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     let requests = provider.requests();
     for (i, request) in requests.iter().enumerate() {
         assert!(request.tools.is_empty());
-        assert!(matches!(request.params.tool_choice, Some(ToolChoice::None)));
+        assert!(matches!(request.params.tool_choice, ToolChoice::None));
         assert_eq!(request.messages[0].text(), format!("Current time: {i}"));
     }
     assert!(requests[1].messages.last().unwrap().text().contains("A pending"));
@@ -150,17 +153,19 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
         Step::text("partial").stop(StopReason::MaxTokens),
         Step::tool_call("x", "must never execute", serde_json::json!({})),
     ] {
-        let journal = MemoryJournal::new();
+        let journal = Arc::new(MemoryJournal::new());
         let h = Harness::builder().journal(journal.clone()).build();
         let mut handle = h
             .spawn(
-                Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(Arc::new(
-                    Summarize::new(ScriptedProvider::new([step]), 0)
-                        .keep_recent_tokens(0)
-                        .max_summary_bytes(100),
-                )),
+                Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure)).layer_context(
+                    Arc::new(
+                        Summarize::new(Arc::new(ScriptedProvider::new([step])), 0)
+                            .keep_recent_tokens(0)
+                            .max_summary_bytes(100),
+                    ),
+                ),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -172,13 +177,13 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
 }
 #[tokio::test]
 async fn oversized_source_fails_before_model_call() {
-    let provider = ScriptedProvider::new([]);
+    let provider = Arc::new(ScriptedProvider::new([]));
     let h = Harness::builder().build();
     let mut handle = h
-        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(Arc::new(
-            Summarize::new(provider.clone(), 0).keep_recent_tokens(0).max_input_bytes(10),
-        )))
-        .history(history())
+        .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure)).layer_context(
+            Arc::new(Summarize::new(provider.clone(), 0).keep_recent_tokens(0).max_input_bytes(10)),
+        ))
+        .seed(history())
         .execute()
         .await
         .unwrap();
@@ -228,7 +233,7 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
         let dropped = Arc::new(AtomicUsize::new(0));
         let abandoned = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let layer = Summarize::new(ScriptedProvider::new([]), 0)
+        let layer = Summarize::new(Arc::new(ScriptedProvider::new([])), 0)
             .keep_recent_tokens(0)
             .timeout(if drop_preparation {
                 Duration::from_secs(60)
@@ -247,8 +252,11 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
         };
         let h = Harness::builder().build();
         let mut handle = h
-            .spawn(Agent::new(ScriptedProvider::new([]), policy).layer_context(Arc::new(layer)))
-            .history(history())
+            .spawn(
+                Agent::new(Arc::new(ScriptedProvider::new([])), policy)
+                    .layer_context(Arc::new(layer)),
+            )
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -330,14 +338,17 @@ async fn recent_suffix_extends_over_parallel_tool_results_and_preserves_all_syst
     ]);
     let mut handle = h
         .spawn(
-            Agent::new(ScriptedProvider::new([]), Arc::new(RetainSuffix))
+            Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(RetainSuffix))
                 .instructions("trusted")
                 .layer_context(Arc::new(
-                    Summarize::new(ScriptedProvider::new([Step::text("older summary")]), 0)
-                        .keep_recent_tokens(0),
+                    Summarize::new(
+                        Arc::new(ScriptedProvider::new([Step::text("older summary")])),
+                        0,
+                    )
+                    .keep_recent_tokens(0),
                 )),
         )
-        .history(seed)
+        .seed(seed)
         .execute()
         .await
         .unwrap();
@@ -357,13 +368,15 @@ impl Middleware<ModelCall> for Enrich {
 }
 #[tokio::test]
 async fn bound_is_checked_after_runtime_request_enrichment() {
-    let provider = ScriptedProvider::new([]);
+    let provider = Arc::new(ScriptedProvider::new([]));
     let h = Harness::builder().layer_model(Arc::new(Enrich)).build();
     let mut handle = h
-        .spawn(Agent::new(ScriptedProvider::new([]), Arc::new(Failure)).layer_context(Arc::new(
-            Summarize::new(provider.clone(), 0).keep_recent_tokens(5).max_input_bytes(5000),
-        )))
-        .history(history())
+        .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure)).layer_context(
+            Arc::new(
+                Summarize::new(provider.clone(), 0).keep_recent_tokens(5).max_input_bytes(5000),
+            ),
+        ))
+        .seed(history())
         .execute()
         .await
         .unwrap();
@@ -376,16 +389,16 @@ async fn attached_summary_is_cancelled_by_parent_cancel_or_runtime_shutdown() {
     for shutdown in [false, true] {
         let started = Arc::new(tokio::sync::Notify::new());
         let dropped = Arc::new(AtomicUsize::new(0));
-        let layer = Summarize::new(ScriptedProvider::new([]), 0)
+        let layer = Summarize::new(Arc::new(ScriptedProvider::new([])), 0)
             .keep_recent_tokens(0)
             .layer_model(Arc::new(Blocking { started: started.clone(), dropped: dropped.clone() }));
         let h = Harness::builder().build();
         let mut handle = h
             .spawn(
-                Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
+                Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure))
                     .layer_context(Arc::new(layer)),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -414,14 +427,14 @@ async fn a_single_aged_out_original_message_is_summarized() {
             Ok(Arc::new(Message::assistant("ready")))
         }
     }
-    let provider = ScriptedProvider::new([Step::text("older request remains pending")]);
+    let provider = Arc::new(ScriptedProvider::new([Step::text("older request remains pending")]));
     let h = Harness::builder().build();
     let mut handle = h
         .spawn(
-            Agent::new(ScriptedProvider::new([]), Arc::new(PrepareOnce))
+            Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareOnce))
                 .layer_context(Arc::new(Summarize::new(provider.clone(), 0).keep_recent_tokens(0))),
         )
-        .history(vec![
+        .seed(vec![
             Arc::new(Message::user("older request")),
             Arc::new(Message::user("current request")),
         ])
@@ -453,16 +466,16 @@ async fn estimated_trigger_is_exactly_below_at_or_above_shared_estimate() {
     let expected: usize = seed.iter().map(|m| m.text().chars().count().div_ceil(4)).sum();
     assert_eq!(estimate, expected);
     for (threshold, changed) in [(estimate + 1, false), (estimate, true), (estimate - 1, true)] {
-        let provider = ScriptedProvider::new([Step::text("old request pending")]);
+        let provider = Arc::new(ScriptedProvider::new([Step::text("old request pending")]));
         let h = Harness::builder().build();
         let mut handle = h
             .spawn(
-                Agent::new(ScriptedProvider::new([]), Arc::new(TriggerCheck { changed }))
+                Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(TriggerCheck { changed }))
                     .layer_context(Arc::new(
                         Summarize::new(provider.clone(), threshold).keep_recent_tokens(0),
                     )),
             )
-            .history(seed.clone())
+            .seed(seed.clone())
             .execute()
             .await
             .unwrap();
@@ -473,13 +486,16 @@ async fn estimated_trigger_is_exactly_below_at_or_above_shared_estimate() {
 }
 #[tokio::test]
 async fn crossed_trigger_with_no_eligible_prefix_keeps_history_and_skips_model() {
-    let provider = ScriptedProvider::new([]);
+    let provider = Arc::new(ScriptedProvider::new([]));
     let h = Harness::builder().build();
     let mut handle = h
         .spawn(
-            Agent::new(ScriptedProvider::new([]), Arc::new(TriggerCheck { changed: false }))
-                .instructions("trusted")
-                .layer_context(Arc::new(Summarize::new(provider.clone(), 0).keep_recent_tokens(0))),
+            Agent::new(
+                Arc::new(ScriptedProvider::new([])),
+                Arc::new(TriggerCheck { changed: false }),
+            )
+            .instructions("trusted")
+            .layer_context(Arc::new(Summarize::new(provider.clone(), 0).keep_recent_tokens(0))),
         )
         .prompt("current user unit".repeat(1000))
         .execute()
@@ -565,19 +581,19 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
         (4 * 1_200..4 * 1_200 + 100).contains(&estimate),
         "each image counts 1,200 tokens whatever its payload size: {estimate}"
     );
-    let provider = ScriptedProvider::new([Step::text(
+    let provider = Arc::new(ScriptedProvider::new([Step::text(
         "Earlier images were omitted; no visual content inferred. Comparison request pending.",
-    )]);
+    )]));
     let h = Harness::builder().build();
     let mut handle = h
         .spawn(
-            Agent::new(ScriptedProvider::new([]), Arc::new(PreserveImages))
+            Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PreserveImages))
                 .instructions("trusted")
                 .layer_context(Arc::new(
                     Summarize::new(provider.clone(), 0).keep_recent_tokens(5).max_input_bytes(5000),
                 )),
         )
-        .history(seed)
+        .seed(seed)
         .execute()
         .await
         .unwrap();
@@ -596,14 +612,14 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
 
 #[tokio::test]
 async fn a_long_single_request_turn_is_summarized_including_the_request() {
-    let summarizer = ScriptedProvider::new(
+    let summarizer = Arc::new(ScriptedProvider::new(
         (0..20).map(|i| Step::text(format!("request: do it; {i} tool calls so far"))),
-    );
+    ));
     let mut steps: Vec<Step> = (0..20)
         .map(|i| Step::tool_call(format!("t{i}"), "echo", serde_json::json!({"text": "x"})))
         .collect();
     steps.push(Step::text("done"));
-    let provider = ScriptedProvider::new(steps);
+    let provider = Arc::new(ScriptedProvider::new(steps));
     let h = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat))
         .instructions("trusted")
@@ -638,20 +654,20 @@ async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_h
     // A few dozen tokens by estimate, but the provider counted 50,000, as with a large system
     // prompt or tool schemas the history does not hold.
     for (input_tokens, summarized) in [(50_000, true), (0, false)] {
-        let summarizer = ScriptedProvider::new([Step::text("summary")]);
+        let summarizer = Arc::new(ScriptedProvider::new([Step::text("summary")]));
         let usage = Usage { input_tokens, output_tokens: 10, ..Default::default() };
         let h = Harness::builder().build();
         let mut handle = h
             .spawn(
                 Agent::new(
-                    ScriptedProvider::new([Step::text("answer").usage(usage)]),
+                    Arc::new(ScriptedProvider::new([Step::text("answer").usage(usage)])),
                     Arc::new(TwoTurns),
                 )
                 .layer_context(Arc::new(
                     Summarize::new(summarizer.clone(), 10_000).keep_recent_tokens(0),
                 )),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -714,22 +730,23 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
         ),
     ];
     for (content, expected) in cases {
-        let journal = MemoryJournal::new();
+        let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder().journal(journal.clone()).build();
-        let summary = Summarize::new(ScriptedProvider::new([Step::text("provider reply")]), 0)
-            .keep_recent_tokens(0)
-            .max_summary_bytes("Final summary.".len())
-            .layer_model(Arc::new(ResponseShape {
-                content,
-                stop: StopReason::EndTurn,
-                role: Role::Assistant,
-            }));
+        let summary =
+            Summarize::new(Arc::new(ScriptedProvider::new([Step::text("provider reply")])), 0)
+                .keep_recent_tokens(0)
+                .max_summary_bytes("Final summary.".len())
+                .layer_model(Arc::new(ResponseShape {
+                    content,
+                    stop: StopReason::EndTurn,
+                    role: Role::Assistant,
+                }));
         let mut handle = harness
             .spawn(
-                Agent::new(ScriptedProvider::new([]), Arc::new(AcceptReasonedSummary))
+                Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(AcceptReasonedSummary))
                     .layer_context(Arc::new(summary)),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -798,18 +815,19 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
         ),
     ];
     for (content, stop, role) in cases {
-        let journal = MemoryJournal::new();
+        let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder().journal(journal.clone()).build();
-        let summary = Summarize::new(ScriptedProvider::new([Step::text("provider reply")]), 0)
-            .keep_recent_tokens(0)
-            .max_summary_bytes("Final summary.".len())
-            .layer_model(Arc::new(ResponseShape { content, stop, role }));
+        let summary =
+            Summarize::new(Arc::new(ScriptedProvider::new([Step::text("provider reply")])), 0)
+                .keep_recent_tokens(0)
+                .max_summary_bytes("Final summary.".len())
+                .layer_model(Arc::new(ResponseShape { content, stop, role }));
         let mut handle = harness
             .spawn(
-                Agent::new(ScriptedProvider::new([]), Arc::new(Failure))
+                Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure))
                     .layer_context(Arc::new(summary)),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -823,18 +841,21 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
 #[tokio::test]
 async fn summary_preserves_explicit_output_budgets_and_rejects_zero_before_sampling() {
     for requested in [None, Some(8192), Some(32_768), Some(65_536), Some(0)] {
-        let provider = ScriptedProvider::new([Step::text("old request pending")]);
+        let provider = Arc::new(ScriptedProvider::new([Step::text("old request pending")]));
         let h = Harness::builder().build();
         let mut handle = h
             .spawn(
-                Agent::new(ScriptedProvider::new([]), Arc::new(TriggerCheck { changed: true }))
-                    .layer_context(Arc::new(
-                        Summarize::new(provider.clone(), 0)
-                            .keep_recent_tokens(0)
-                            .params(ModelParams { max_tokens: requested, ..Default::default() }),
-                    )),
+                Agent::new(
+                    Arc::new(ScriptedProvider::new([])),
+                    Arc::new(TriggerCheck { changed: true }),
+                )
+                .layer_context(Arc::new(
+                    Summarize::new(provider.clone(), 0)
+                        .keep_recent_tokens(0)
+                        .params(ModelParams { max_tokens: requested, ..Default::default() }),
+                )),
             )
-            .history(history())
+            .seed(history())
             .execute()
             .await
             .unwrap();
@@ -848,7 +869,7 @@ async fn summary_preserves_explicit_output_budgets_and_rejects_zero_before_sampl
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].params.max_tokens, Some(requested.unwrap_or(2048)));
             assert!(requests[0].tools.is_empty());
-            assert!(matches!(requests[0].params.tool_choice, Some(ToolChoice::None)));
+            assert!(matches!(requests[0].params.tool_choice, ToolChoice::None));
         }
         h.shutdown().await;
     }

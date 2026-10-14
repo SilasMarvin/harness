@@ -58,12 +58,12 @@ impl Cache {
 }
 
 fn params(p: &ModelParams) -> Value {
-    let tool_choice = p.tool_choice.as_ref().map(|c| match c {
-        ToolChoice::Auto => json!("auto"),
+    let tool_choice = match &p.tool_choice {
+        ToolChoice::Auto => Value::Null,
         ToolChoice::Required => json!("required"),
         ToolChoice::None => json!("none"),
         ToolChoice::Named(name) => json!({"named": name}),
-    });
+    };
     json!({
         "model": p.model,
         "temperature": p.temperature,

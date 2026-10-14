@@ -9,8 +9,8 @@ use harness_core::Middleware;
 use harness_core::Next;
 use harness_core::Result;
 use harness_core::ToolCall;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolValue;
 use jsonschema::Validator;
 use parking_lot::RwLock;
@@ -80,21 +80,17 @@ fn violations(validator: &Validator, value: &Value) -> Option<String> {
 
 #[async_trait]
 impl Middleware<ToolCall> for SchemaValidation {
-    async fn handle(
-        &self,
-        invoke: ToolInvoke,
-        next: Next<ToolCall>,
-    ) -> Result<ToolValue, ToolError> {
-        let Some(tool) = invoke.tools.get(&invoke.name) else {
-            return next.run(invoke).await;
+    async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
+        let Some(tool) = req.tools.get(&req.name) else {
+            return next.run(req).await;
         };
-        let name = invoke.name.clone();
+        let name = req.name.clone();
         let input = validator(&self.inputs, &name, "input", tool.schema())?;
-        if let Some(errors) = violations(&input, &invoke.input) {
+        if let Some(errors) = violations(&input, &req.input) {
             return Err(ToolError::message(format!("invalid input for tool `{name}`:\n{errors}")));
         }
         let output = validator(&self.outputs, &name, "output", tool.output_schema())?;
-        let value = next.run(invoke).await?;
+        let value = next.run(req).await?;
         // The tool has already run, so these are its faults, not the caller's to retry.
         let json = value.to_json().map_err(|e| {
             ToolError::message(format!(

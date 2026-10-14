@@ -120,10 +120,10 @@ fn two_echo_calls() -> Vec<Step> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn durable_events_are_journaled_in_order_and_telemetry_is_not() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut handle = harness
-        .spawn(tool_agent(ScriptedProvider::new(two_echo_calls())))
+        .spawn(tool_agent(Arc::new(ScriptedProvider::new(two_echo_calls()))))
         .prompt("go")
         .execute()
         .await
@@ -150,10 +150,10 @@ async fn durable_events_are_journaled_in_order_and_telemetry_is_not() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_fails_when_agent_spawned_cannot_be_journaled() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     journal.fail_after(0);
     let harness = Harness::builder().journal(journal.clone()).build();
-    let provider = ScriptedProvider::new(vec![Step::text("unreachable")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("unreachable")]));
     let result = harness.spawn(tool_agent(provider.clone())).prompt("go").execute().await;
     assert!(matches!(result, Err(Error::Journal(_))), "got: {:?}", result.err());
     assert_eq!(provider.calls(), 0);
@@ -163,11 +163,11 @@ async fn spawn_fails_when_agent_spawned_cannot_be_journaled() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_message_write_fails_the_agent_before_its_next_step() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     // The spawn batch succeeds; journaling the first assistant message fails.
     journal.fail_after(1);
     let harness = Harness::builder().journal(journal.clone()).build();
-    let provider = ScriptedProvider::new(two_echo_calls());
+    let provider = Arc::new(ScriptedProvider::new(two_echo_calls()));
     let mut handle =
         harness.spawn(tool_agent(provider.clone())).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
@@ -178,11 +178,11 @@ async fn a_failed_message_write_fails_the_agent_before_its_next_step() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_finish_write_surfaces_through_join() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     // Spawn batch and the assistant message succeed; `AgentFinished` fails.
     journal.fail_after(2);
     let harness = Harness::builder().journal(journal.clone()).build();
-    let provider = ScriptedProvider::new(vec![Step::text("hi")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hi")]));
     let mut handle = harness.spawn(tool_agent(provider)).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
     assert!(matches!(result, Err(Error::Journal(_))), "got: {:?}", result.map(|m| m.text()));
@@ -201,9 +201,10 @@ impl Policy for ReturnsUnappended {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_finished_records_the_returned_message() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
-    let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(ReturnsUnappended));
+    let agent =
+        Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ReturnsUnappended));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
@@ -217,13 +218,13 @@ async fn agent_finished_records_the_returned_message() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn subscriptions_see_each_agents_events_in_order() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let log = Log::record(harness.subscribe(), Duration::ZERO);
 
     let mut handles = Vec::new();
     for _ in 0..8 {
-        let agent = tool_agent(ScriptedProvider::new(two_echo_calls()));
+        let agent = tool_agent(Arc::new(ScriptedProvider::new(two_echo_calls())));
         handles.push(harness.spawn(agent).prompt("go").execute().await.unwrap());
     }
     let ids: Vec<AgentId> = handles.iter().map(|h| h.id()).collect();
@@ -266,19 +267,19 @@ async fn subscriptions_see_each_agents_events_in_order() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_queues_every_agents_last_event_then_ends_subscriptions() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let log = Log::record(harness.subscribe(), Duration::from_millis(2));
 
     let mut ids = Vec::new();
     for _ in 0..3 {
-        let agent = tool_agent(ScriptedProvider::new(vec![Step::text("hi")]));
+        let agent = tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("hi")])));
         let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         ids.push(handle.id());
         drop(handle);
     }
     let waiter = harness
-        .spawn(Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(WaitForever)))
+        .spawn(Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForever)))
         .prompt("wait")
         .execute()
         .await
@@ -305,13 +306,13 @@ async fn shutdown_queues_every_agents_last_event_then_ends_subscriptions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut rx = harness.subscribe();
-    let provider = ScriptedProvider::new(vec![Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
         ("fast", "echo", json!({"text": "x"})),
         ("stuck", "slow", json!({})),
-    ])]);
+    ])]));
     let agent = tool_agent(provider).tool(Arc::new(SlowTool { delay: Duration::from_secs(30) }));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
@@ -348,7 +349,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
         ]
     );
 
-    let provider = ScriptedProvider::new(vec![Step::text("resumed")]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("resumed")]));
     let mut resumed =
         harness.spawn(tool_agent(provider.clone())).resume_from(id).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "resumed");
@@ -360,15 +361,15 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_before_a_call_starts_still_answers_it() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder()
         .journal(journal.clone())
         .config(RuntimeConfig { max_tool_concurrency: NonZeroUsize::MIN, ..Default::default() })
         .build();
-    let provider = ScriptedProvider::new(vec![Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
         ("stuck", "slow", json!({})),
         ("queued", "echo", json!({"text": "never"})),
-    ])]);
+    ])]));
     let agent = tool_agent(provider).tool(Arc::new(SlowTool { delay: Duration::from_secs(30) }));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
@@ -396,7 +397,7 @@ async fn cancel_before_a_call_starts_still_answers_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_during_a_model_call_appends_nothing() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut handle = harness
         .spawn(Agent::new(Arc::new(Hang), Arc::new(ToolLoop)))
@@ -418,10 +419,10 @@ async fn cancel_during_a_model_call_appends_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let mut first = harness
-        .spawn(tool_agent(ScriptedProvider::new(vec![Step::text("one")])))
+        .spawn(tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("one")]))))
         .prompt("go")
         .execute()
         .await
@@ -430,7 +431,7 @@ async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
     first.join().await.unwrap();
 
     let mut second = harness
-        .spawn(tool_agent(ScriptedProvider::new(vec![Step::text("two")])))
+        .spawn(tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("two")]))))
         .resume_from(id)
         .execute()
         .await
@@ -438,7 +439,7 @@ async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
     assert_eq!(second.id(), id);
     second.join().await.unwrap();
 
-    let third_provider = ScriptedProvider::new(vec![Step::text("three")]);
+    let third_provider = Arc::new(ScriptedProvider::new(vec![Step::text("three")]));
     let mut third =
         harness.spawn(tool_agent(third_provider.clone())).resume_from(id).execute().await.unwrap();
     assert_eq!(third.id(), id);
@@ -486,9 +487,9 @@ impl Policy for SayName {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_spawn_journals_the_name_it_was_given() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
-    let agent = || Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(SayName));
+    let agent = || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(SayName));
 
     let mut first = harness.spawn(agent().name("scout")).execute().await.unwrap();
     assert_eq!(first.join().await.unwrap().text(), "scout");
@@ -510,9 +511,9 @@ async fn each_spawn_journals_the_name_it_was_given() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_fails_for_a_running_or_unknown_agent() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
-    let waiter = || Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(WaitForever));
+    let waiter = || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForever));
     let running = harness.spawn(waiter()).prompt("wait").execute().await.unwrap();
 
     let result = harness.spawn(waiter()).resume_from(running.id()).execute().await;
@@ -531,7 +532,8 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     harness.shutdown().await;
 
     let unjournaled = Harness::builder().build();
-    let handle = unjournaled.spawn(tool_agent(ScriptedProvider::new(vec![Step::text("x")])));
+    let handle =
+        unjournaled.spawn(tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("x")]))));
     let mut handle = handle.prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
@@ -556,9 +558,9 @@ impl harness_core::Middleware<harness_core::Spawn> for Reject {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejected_resume_releases_the_id() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
-    let agent = || tool_agent(ScriptedProvider::new(vec![Step::text("x")]));
+    let agent = || tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("x")])));
     let mut handle = harness.spawn(agent()).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
@@ -620,10 +622,10 @@ impl harness_core::Middleware<harness_core::Spawn> for Gate {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let first = Harness::builder().journal(journal.clone()).build();
     let second = Harness::builder().journal(journal.clone()).build();
-    let provider = || ScriptedProvider::new(Vec::new());
+    let provider = || Arc::new(ScriptedProvider::new(Vec::new()));
     let mut running = first
         .spawn(Agent::new(provider(), Arc::new(LastWord)))
         .prompt("hello")
@@ -665,7 +667,7 @@ async fn finished_agents_are_unreachable_by_id() {
     let main = harness.endpoint();
     for _ in 0..20 {
         let mut handle = harness
-            .spawn(tool_agent(ScriptedProvider::new(vec![Step::text("x")])))
+            .spawn(tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("x")]))))
             .prompt("go")
             .execute()
             .await
@@ -724,13 +726,13 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
     for (answered_before_crash, interrupted) in
         [(None, vec!["a", "b"]), (Some(answered(&["a"])), vec!["b"])]
     {
-        let journal = MemoryJournal::new();
+        let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder().journal(journal.clone()).build();
         let mut messages = vec![Message::user("go"), tool_uses(&["a", "b"])];
         messages.extend(answered_before_crash);
         let id = crashed_run(&journal, messages).await;
 
-        let provider = ScriptedProvider::new(vec![Step::text("after")]);
+        let provider = Arc::new(ScriptedProvider::new(vec![Step::text("after")]));
         let mut handle =
             harness.spawn(tool_agent(provider.clone())).resume_from(id).execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "after");
@@ -762,7 +764,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
             "the repair is journaled under the resumed id"
         );
 
-        let again = ScriptedProvider::new(vec![Step::text("again")]);
+        let again = Arc::new(ScriptedProvider::new(vec![Step::text("again")]));
         harness
             .spawn(tool_agent(again.clone()))
             .resume_from(id)
@@ -779,13 +781,13 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_fails_when_unanswered_tool_uses_are_not_at_the_end() {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let id =
         crashed_run(&journal, vec![Message::user("go"), tool_uses(&["a"]), Message::user("more")])
             .await;
     let result = harness
-        .spawn(tool_agent(ScriptedProvider::new(Vec::new())))
+        .spawn(tool_agent(Arc::new(ScriptedProvider::new(Vec::new()))))
         .resume_from(id)
         .execute()
         .await;
@@ -804,7 +806,7 @@ struct GatedJournal {
 impl GatedJournal {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: MemoryJournal::new(),
+            inner: Arc::new(MemoryJournal::new()),
             armed: false.into(),
             loading: tokio::sync::Notify::new(),
             gate: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -847,7 +849,7 @@ impl Journal for GatedJournal {
 async fn resume_claims_the_id_before_reading_the_journal() {
     let journal = GatedJournal::new();
     let harness = Arc::new(Harness::builder().journal(journal.clone()).build());
-    let first = harness.spawn(tool_agent(ScriptedProvider::new(vec![Step::text("one")])));
+    let first = harness.spawn(tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("one")]))));
     let mut first = first.prompt("go").execute().await.unwrap();
     let id = first.id();
     first.join().await.unwrap();
@@ -856,13 +858,13 @@ async fn resume_claims_the_id_before_reading_the_journal() {
     let resuming = tokio::spawn({
         let harness = harness.clone();
         async move {
-            let agent = tool_agent(ScriptedProvider::new(vec![Step::text("two")]));
+            let agent = tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("two")])));
             harness.spawn(agent).resume_from(id).execute().await
         }
     });
     journal.loading.notified().await;
 
-    let agent = tool_agent(ScriptedProvider::new(Vec::new()));
+    let agent = tool_agent(Arc::new(ScriptedProvider::new(Vec::new())));
     let second = harness.spawn(agent).resume_from(id).execute();
     let second = tokio::time::timeout(Duration::from_secs(2), second)
         .await
@@ -889,15 +891,16 @@ async fn resume_continues_the_turn_counter() {
         }
     }
 
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
     let steps = vec![Step::tool_call("c1", "echo", json!({"text": "hi"})), Step::text("one")];
-    let first = harness.spawn(tool_agent(ScriptedProvider::new(steps)));
+    let first = harness.spawn(tool_agent(Arc::new(ScriptedProvider::new(steps))));
     let mut first = first.prompt("go").execute().await.unwrap();
     let id = first.id();
     first.join().await.unwrap();
 
-    let agent = Agent::new(ScriptedProvider::new(vec![Step::text("two")]), Arc::new(ReportTurn));
+    let agent =
+        Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text("two")])), Arc::new(ReportTurn));
     let mut resumed = harness.spawn(agent).resume_from(id).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "2->3", "resumed at turn 2");
     harness.shutdown().await;
@@ -909,7 +912,7 @@ async fn spawning_after_shutdown_fails() {
     let cx = harness_core::Cx::for_test(&harness);
     harness.shutdown().await;
 
-    let agent = || tool_agent(ScriptedProvider::new(vec![Step::text("late")]));
+    let agent = || tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("late")])));
     let result = harness.spawn(agent()).prompt("go").execute().await;
     assert!(matches!(result, Err(Error::ShutDown)), "{:?}", result.err());
     let result = cx.spawn(agent()).prompt("go").execute().await;
@@ -921,7 +924,7 @@ async fn a_lagging_subscription_is_told_how_many_events_it_missed() {
     let config = RuntimeConfig { subscription_capacity: NonZeroUsize::MIN, ..Default::default() };
     let harness = Harness::builder().config(config).build();
     let log = Log::record(harness.subscribe(), Duration::from_millis(20));
-    let handle = harness.spawn(tool_agent(ScriptedProvider::new(two_echo_calls())));
+    let handle = harness.spawn(tool_agent(Arc::new(ScriptedProvider::new(two_echo_calls()))));
     handle.prompt("go").execute().await.unwrap().join().await.unwrap();
     harness.shutdown().await;
 

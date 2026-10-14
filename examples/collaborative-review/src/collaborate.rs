@@ -85,8 +85,8 @@ impl Tool for ReviewTool {
             format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
         let kickoff_msg = Arc::new(Message::user(kickoff));
 
-        let mut h1 = cx.spawn(a1).history(vec![kickoff_msg.clone()]).inbox(&m1).execute().await?;
-        let mut h2 = cx.spawn(a2).history(vec![kickoff_msg.clone()]).inbox(&m2).execute().await?;
+        let mut h1 = cx.spawn(a1).seed(vec![kickoff_msg.clone()]).inbox(&m1).execute().await?;
+        let mut h2 = cx.spawn(a2).seed(vec![kickoff_msg.clone()]).inbox(&m2).execute().await?;
 
         // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.
@@ -241,12 +241,12 @@ mod tests {
         // when done. With a script of two finish_review steps,
         // whichever agent calls complete() first gets the first
         // step. The synthesis joins both summaries.
-        let combined = ScriptedProvider::new(vec![
+        let combined = Arc::new(ScriptedProvider::new(vec![
             Step::tool_call("t", "finish_review", json!({ "summary": "summary 1" }))
                 .with_text("summary 1"),
             Step::tool_call("t", "finish_review", json!({ "summary": "summary 2" }))
                 .with_text("summary 2"),
-        ]);
+        ]));
         let tool = ReviewTool::new(combined, ModelParams::default(), DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
@@ -264,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn review_tool_validates_task_non_empty() {
-        let provider = ScriptedProvider::new([]);
+        let provider = Arc::new(ScriptedProvider::new([]));
         let tool = ReviewTool::new(provider, ModelParams::default(), DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);

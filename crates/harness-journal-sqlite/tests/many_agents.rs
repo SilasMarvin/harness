@@ -42,7 +42,8 @@ async fn a_thousand_agents_run_under_a_low_open_file_limit() {
     let harness = Harness::builder().journal(journal).build();
     limit_open_files(64);
 
-    let agent = || Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(WaitForInterrupt));
+    let agent =
+        || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForInterrupt));
     let mut running = Vec::new();
     for _ in 0..1000 {
         running.push(harness.spawn(agent()).execute().await.unwrap());

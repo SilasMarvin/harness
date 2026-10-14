@@ -28,8 +28,8 @@ use harness_core::Next;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
@@ -162,19 +162,19 @@ struct Observe(Arc<Trace>, &'static str);
 impl Middleware<ToolCall> for Observe {
     async fn handle(
         &self,
-        invoke: ToolInvoke,
+        req: ToolCallReq,
         next: Next<ToolCall>,
     ) -> harness_core::Result<ToolValue, ToolError> {
-        self.0.calls.lock().map_err(|e| ToolError::message(e.to_string()))?.push(json!({"layer":self.1,"name":invoke.name,"agent":invoke.cx.agent_id().to_string(),"call_id":invoke.id(),"parent_id":common::parent(&invoke),"cx_id":invoke.cx.tool_use_id(),"input":invoke.input}));
+        self.0.calls.lock().map_err(|e| ToolError::message(e.to_string()))?.push(json!({"layer":self.1,"name":req.name,"agent":req.cx.agent_id().to_string(),"call_id":req.id(),"parent_id":common::parent(&req),"cx_id":req.cx.tool_use_id(),"input":req.input}));
         tokio::time::sleep(Duration::from_millis(1)).await;
-        next.run(invoke).await
+        next.run(req).await
     }
 }
 struct Gate;
 #[async_trait]
 impl Approver for Gate {
-    async fn approve(&self, invoke: &ToolInvoke) -> std::result::Result<(), String> {
-        if invoke.name == "deny" { Err("fixture approval denied".into()) } else { Ok(()) }
+    async fn approve(&self, req: &ToolCallReq) -> std::result::Result<(), String> {
+        if req.name == "deny" { Err("fixture approval denied".into()) } else { Ok(()) }
     }
 }
 struct RunOnce;
@@ -313,7 +313,7 @@ fn setup(
     input: Value,
     trace: Arc<Trace>,
 ) -> (Harness, Agent, Arc<ScriptedProvider>, Arc<MemoryJournal>) {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let config = RuntimeConfig {
         max_tool_concurrency: std::num::NonZeroUsize::new(1).unwrap(),
         ..Default::default()
@@ -325,7 +325,7 @@ fn setup(
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
         .build();
-    let provider = ScriptedProvider::new([Step::tool_call("code-1", "code", input)]);
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_call("code-1", "code", input)]));
     let mut native: Vec<Arc<dyn DynTool>> =
         vec![Arc::new(harness_tools::BashTool::new(std::env::temp_dir()).unwrap())];
     for name in [
@@ -590,9 +590,11 @@ async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> 
 #[tokio::test]
 async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
     let trace = Arc::new(Trace::default());
-    let provider = ScriptedProvider::builder()
-        .tool_call("direct", "echo", json!({"text":"should not execute"}))
-        .build();
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+        "direct",
+        "echo",
+        json!({"text":"should not execute"}),
+    )]));
     let harness = Harness::builder().build();
     let agent = Agent::new(provider.clone(), Arc::new(RunOnce));
     let mut handle = harness.spawn(agent).prompt("direct native gate").execute().await?;

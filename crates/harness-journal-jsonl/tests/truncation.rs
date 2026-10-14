@@ -100,7 +100,7 @@ async fn check_prefix(written: &Written, path: &Path, cut: usize) {
     let journal = JsonlJournal::open(path).await.unwrap_or_else(|e| panic!("cut {cut}: {e}"));
     assert_eq!(std::fs::metadata(path).unwrap().len(), complete_len as u64, "cut {cut}");
 
-    let reference = MemoryJournal::new();
+    let reference = Arc::new(MemoryJournal::new());
     reference.append(&events[..complete]).await.unwrap();
     for &agent in agents {
         let expected = load(reference.as_ref(), agent).await;

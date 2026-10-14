@@ -13,7 +13,7 @@ use harness_testing::Step;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn single_turn_no_tools() {
-    let provider = ScriptedProvider::new(vec![Step::text("hello world").streamed()]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello world").streamed()]));
 
     let harness = Harness::builder().build();
     let agent = Agent::new(provider, Arc::new(ToolLoop));
@@ -31,7 +31,7 @@ async fn single_turn_no_tools() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_emits_expected_event_sequence() {
-    let provider = ScriptedProvider::new(vec![Step::text("ok").streamed()]);
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").streamed()]));
 
     let harness = Harness::builder().build();
     let rx = harness.subscribe();
@@ -94,7 +94,7 @@ async fn argument_progress_is_consumed_without_becoming_content_or_a_completed_r
     }
     for completed in [true, false] {
         let consumed = Arc::new(AtomicUsize::new(0));
-        let journal = harness_testing::MemoryJournal::new();
+        let journal = Arc::new(harness_testing::MemoryJournal::new());
         let harness = Harness::builder().journal(journal.clone()).build();
         let provider = Arc::new(ProgressOnly { completed, consumed: consumed.clone() });
         let mut handle = harness

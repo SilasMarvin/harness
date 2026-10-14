@@ -25,7 +25,7 @@ use crate::middleware::Next;
 use crate::middleware::Outcome;
 use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
-use crate::middleware::ToolInvoke;
+use crate::middleware::ToolCallReq;
 use crate::provider::Delta;
 use crate::provider::Provider;
 use crate::provider::ProviderError;
@@ -111,9 +111,9 @@ async fn run_provider_stream(
 /// Run a tool call through `chain`, turning a panic into a failed call.
 pub(crate) async fn run_tool_chain(
     chain: Next<ToolCall>,
-    invoke: ToolInvoke,
+    req: ToolCallReq,
 ) -> Result<ToolValue, ToolError> {
-    match AssertUnwindSafe(chain.run(invoke)).catch_unwind().await {
+    match AssertUnwindSafe(chain.run(req)).catch_unwind().await {
         Ok(result) => result,
         Err(panic) => Err(ToolError::message(format!("tool panicked: {}", panic_message(&panic)))),
     }
@@ -123,18 +123,18 @@ pub(super) struct ToolCallTerminal;
 
 #[async_trait]
 impl Terminal<ToolCall> for ToolCallTerminal {
-    async fn run(&self, invoke: ToolInvoke) -> Result<ToolValue, ToolError> {
-        if !invoke.input.is_object() {
+    async fn run(&self, req: ToolCallReq) -> Result<ToolValue, ToolError> {
+        if !req.input.is_object() {
             return Err(ToolError::message(format!(
                 "invalid tool arguments: expected a JSON object, got: {}",
-                truncated_raw(&invoke.input)
+                truncated_raw(&req.input)
             )));
         }
-        let tool = invoke
+        let tool = req
             .tools
-            .get(&invoke.name)
-            .ok_or_else(|| ToolError::message(unknown_tool(&invoke.name, &invoke.tools)))?;
-        tool.call(invoke.input, invoke.cx).await
+            .get(&req.name)
+            .ok_or_else(|| ToolError::message(unknown_tool(&req.name, &req.tools)))?;
+        tool.call(req.input, req.cx).await
     }
 }
 

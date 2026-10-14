@@ -13,8 +13,8 @@ use harness_core::Middleware;
 use harness_core::Part;
 use harness_core::Role;
 use harness_core::ToolCall;
+use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_core::render_text;
@@ -24,6 +24,7 @@ use harness_middleware::SchemaValidation;
 use harness_policies::Chat;
 use harness_testing::EchoTool;
 use harness_testing::ScriptedProvider;
+use harness_testing::Step;
 use serde_json::Value;
 use serde_json::json;
 
@@ -35,7 +36,8 @@ async fn run_one_call(
     name: &str,
     input: Value,
 ) -> (String, bool) {
-    let provider = ScriptedProvider::builder().tool_call("c1", name, input).text("done").build();
+    let provider =
+        Arc::new(ScriptedProvider::new([Step::tool_call("c1", name, input), Step::text("done")]));
     let mut agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_tool(mw);
     for tool in tools {
         agent = agent.tool(tool);
@@ -283,8 +285,8 @@ struct AllowOnly(&'static str);
 
 #[async_trait]
 impl Approver for AllowOnly {
-    async fn approve(&self, invoke: &ToolInvoke) -> Result<(), String> {
-        if invoke.name == self.0 { Ok(()) } else { Err(format!("only `{}` may run", self.0)) }
+    async fn approve(&self, req: &ToolCallReq) -> Result<(), String> {
+        if req.name == self.0 { Ok(()) } else { Err(format!("only `{}` may run", self.0)) }
     }
 }
 

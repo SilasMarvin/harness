@@ -13,20 +13,20 @@ use harness_testing::Step;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let journal = MemoryJournal::new();
+    let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal.clone()).build();
-    let summarizer = ScriptedProvider::new([Step::text(
+    let summarizer = Arc::new(ScriptedProvider::new([Step::text(
         "The user requested a draft itinerary. It remains pending; the assistant only acknowledged it.",
-    )]);
+    )]));
     let agent = Agent::new(
-        ScriptedProvider::new([Step::text("I will include a quiet afternoon.")]),
+        Arc::new(ScriptedProvider::new([Step::text("I will include a quiet afternoon.")])),
         Arc::new(Chat),
     )
     .instructions("Be concise and preserve outstanding requests.")
     .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(0)));
     let mut handle = harness
         .spawn(agent)
-        .history(vec![
+        .seed(vec![
             Arc::new(Message::user("Please draft an itinerary.")),
             Arc::new(Message::assistant("I will draft it.")),
             Arc::new(Message::user("Include a quiet afternoon.")),
