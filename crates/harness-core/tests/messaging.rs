@@ -624,3 +624,45 @@ async fn a_request_shows_its_recipient_when_the_requester_stops_waiting() {
     assert!(!note.is_withdrawn(), "only requests can be withdrawn");
     harness.shutdown().await;
 }
+
+/// Sends `done` to `to`, then waits until cancelled.
+struct SendThenWait {
+    to: AgentId,
+}
+
+#[async_trait]
+impl Policy for SendThenWait {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        session.cx().send(self.to, text("done"))?;
+        session.cx().cancel_token().cancelled().await;
+        Err(Error::Cancelled)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_closes_every_endpoint_after_the_agents_stop() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let idle = harness.endpoint();
+    let mut handle =
+        harness.spawn(agent(SendThenWait { to: main.id() })).prompt("").execute().await.unwrap();
+    let waiting = tokio::spawn(async move { idle.recv().await });
+    tokio::task::yield_now().await;
+
+    harness.shutdown().await;
+    assert!(matches!(handle.join().await, Err(Error::ShutDown)));
+    assert_eq!(main.recv().await.unwrap().text(), "done", "what was queued is still received");
+    assert!(matches!(main.recv().await, Err(Error::Closed)));
+    let waited = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+    assert!(matches!(waited, Err(Error::Closed)), "a waiting recv ends");
+    assert!(matches!(harness.endpoint().recv().await, Err(Error::Closed)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_harness_closes_every_endpoint_once_the_agents_stop() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    drop(harness);
+    let received = tokio::time::timeout(Duration::from_secs(5), main.recv()).await;
+    assert!(matches!(received, Ok(Err(Error::Closed))), "got: {received:?}");
+}

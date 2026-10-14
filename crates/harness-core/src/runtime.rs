@@ -77,6 +77,14 @@ impl RuntimeShared {
         *self.journal.write() = Arc::new(Released);
     }
 
+    /// Close what outlives the runtime's agents, once they have stopped: every endpoint's inbox,
+    /// the journal, and every subscription.
+    fn stopped(&self) {
+        self.router.close_endpoints();
+        self.release_journal();
+        self.events.close();
+    }
+
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
     }
@@ -123,7 +131,8 @@ impl Drop for LiveReservation {
 /// Its agents live only as long as it does. Dropping it stops them as
 /// [`shutdown`](Self::shutdown) does, so an agent's [`join`](crate::AgentHandle::join) returns
 /// [`Error::ShutDown`], but without waiting for them: their `AgentFinished` events may be lost.
-/// Once they have stopped, the runtime releases the journal and ends every subscription.
+/// Once they have stopped, the runtime closes every endpoint's inbox, releases the journal, and
+/// ends every subscription.
 /// Call `shutdown` first, and keep the harness alive until its agents have finished.
 pub struct Harness {
     pub(crate) shared: Arc<RuntimeShared>,
@@ -180,8 +189,13 @@ impl Harness {
 
     /// Register an [`Endpoint`] under a fresh id, for code outside any agent to receive
     /// deliveries, send, make requests, reply, close inboxes, cancel agents, and interrupt them.
+    /// Once [`shutdown`](Self::shutdown) has been called, its inbox starts closed.
     pub fn endpoint(&self) -> Endpoint {
-        Endpoint::new(self.shared.router.clone())
+        let endpoint = Endpoint::new(self.shared.router.clone());
+        if self.shared.is_shutting_down() {
+            endpoint.shared().close();
+        }
+        endpoint
     }
 
     /// A subscription to every event emitted from now on; see [`Events`]. Subscribe before
@@ -192,8 +206,10 @@ impl Harness {
     }
 
     /// Cancel every agent and wait for each to finish, so its `AgentFinished` is journaled and
-    /// queued for every subscription, then drop the runtime's reference to the journal, so it can
-    /// be reopened once no other code holds it, and end every subscription. A subscription still
+    /// queued for every subscription, then close every [`Endpoint`]'s inbox, so its
+    /// [`recv`](Endpoint::recv) returns what agents sent it and then fails with
+    /// [`Error::Closed`], drop the runtime's reference to the journal, so it can be reopened
+    /// once no other code holds it, and end every subscription. A subscription still
     /// yields the events queued for it before it ends; shutdown does not wait for subscribers to
     /// receive them, so a program that must handle the last events awaits its consumer after
     /// shutdown. Spawning afterwards fails with [`Error::ShutDown`]. Idempotent and cancel-safe:
@@ -209,8 +225,7 @@ impl Harness {
     pub async fn shutdown(&self) {
         self.stop_agents();
         self.shared.tasks.wait().await;
-        self.shared.release_journal();
-        self.shared.events.close();
+        self.shared.stopped();
     }
 
     fn stop_agents(&self) {
@@ -227,8 +242,7 @@ impl Drop for Harness {
             let shared = self.shared.clone();
             runtime.spawn(async move {
                 shared.tasks.wait().await;
-                shared.release_journal();
-                shared.events.close();
+                shared.stopped();
             });
         }
     }

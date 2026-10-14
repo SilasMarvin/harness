@@ -30,6 +30,8 @@ struct Registered {
 pub(crate) enum Owner {
     /// A mailbox reserved for an agent not yet spawned.
     Reserved,
+    /// An [`Endpoint`](crate::Endpoint).
+    Endpoint,
     /// A running agent.
     Agent(Control),
 }
@@ -90,6 +92,15 @@ impl Router {
     pub(crate) fn close(&self, to: AgentId) -> Result<()> {
         self.route(to)?.close();
         Ok(())
+    }
+
+    /// Close the inbox of every endpoint.
+    pub(crate) fn close_endpoints(&self) {
+        for registered in self.routes.read().values() {
+            if let Owner::Endpoint = registered.owner {
+                registered.route.close();
+            }
+        }
     }
 
     /// Cancel agent `to` and its descendants. Fails with [`Error::UnknownAgent`] when no agent is

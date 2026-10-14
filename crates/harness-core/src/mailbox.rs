@@ -28,6 +28,7 @@ use crate::event::DeliveryDropped;
 use crate::event::DropReason;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
+use crate::router::Owner;
 use crate::router::Router;
 
 /// A message for an agent, built by [`Cx::send`](crate::Cx::send),
@@ -517,7 +518,9 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub(crate) fn new(router: Arc<Router>) -> Self {
-        Self { mailbox: Mailbox::reserve(router, None) }
+        let mailbox = Mailbox::reserve(router, None);
+        mailbox.router().set_owner(mailbox.id(), Owner::Endpoint);
+        Self { mailbox }
     }
 
     fn inbox(&self) -> &Inbox {
@@ -534,7 +537,7 @@ impl Endpoint {
     }
 
     /// The next delivery sent to it, waiting for one. Fails with [`Error::Closed`] once its inbox
-    /// is closed and drained. Shutdown does not end the wait.
+    /// is closed and drained, as [`Harness::shutdown`](crate::Harness::shutdown) leaves it.
     pub async fn recv(&self) -> Result<Delivery> {
         self.inbox().recv().await
     }
