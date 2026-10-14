@@ -109,6 +109,21 @@ async fn tool_input_deltas_skip_empty_fragments() {
 }
 
 #[tokio::test]
+async fn tool_input_that_arrives_before_the_name_streams_once_the_name_is_known() {
+    let events = vec![
+        sse(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t","function":{"arguments":"{\"te"}}]}}]}"#,
+        ),
+        sse(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"echo","arguments":"xt\":1}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ),
+        sse("[DONE]"),
+    ];
+    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), r#"{"text":1}"#.into())]);
+}
+
+#[tokio::test]
 async fn tool_input_that_arrives_before_the_id_streams_once_the_id_is_known() {
     let events = vec![
         sse(

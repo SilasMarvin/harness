@@ -177,8 +177,7 @@ impl Step {
 }
 
 /// A [`Provider`] that answers each `complete` call with the next scripted [`Step`]. Once the
-/// script is exhausted, every call yields a "script exhausted" error. Its default model is
-/// [`ScriptedProvider::MODEL`].
+/// script is exhausted, every call yields a "script exhausted" error.
 pub struct ScriptedProvider {
     steps: Mutex<VecDeque<Step>>,
     requests: Mutex<Vec<Request>>,
