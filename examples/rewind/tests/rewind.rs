@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,9 +11,13 @@ use harness_core::Harness;
 use harness_core::Role;
 use harness_core::StopReason;
 use harness_core::ToolChoice;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
+use harness_tools::FileOptions;
+use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use harness_tools::WriteFileTool;
 use rewind::Lesson;
@@ -19,6 +25,14 @@ use rewind::Rewind;
 use rewind::Verdict;
 use rewind::Workspace;
 use serde_json::json;
+
+fn turns(max: u32) -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: NonZeroU32::new(max),
+        max_tool_concurrency: NonZeroUsize::MIN,
+    }
+}
 
 const LESSON: &str = "The check wants `right` in answer.txt, not `wrong`.";
 
@@ -42,14 +56,14 @@ async fn run(
     rewind: bool,
 ) -> (Arc<ScriptedProvider>, Arc<MemoryJournal>, String) {
     let workspace = Workspace::open(dir, "grep -qx right answer.txt").await.unwrap();
-    let policy = Rewind { workspace, attempts: 3, turns: 5, rewind };
+    let policy = Rewind { workspace, attempts: 3, turns: turns(5), rewind };
     let provider = Arc::new(ScriptedProvider::new(steps));
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let agent = Agent::new(provider.clone(), Arc::new(policy))
         .instructions("You are an engineer.")
-        .tool(Arc::new(ReadFileTool::new(dir).unwrap()))
-        .tool(Arc::new(WriteFileTool::new(dir).unwrap()));
+        .tool(Arc::new(ReadFileTool::new(dir, ReadFileOptions::default()).unwrap()))
+        .tool(Arc::new(WriteFileTool::new(dir, FileOptions::default()).unwrap()));
     let mut handle =
         harness.spawn(agent).prompt("Put the answer in answer.txt.").execute().await.unwrap();
     let reply = handle.join().await.unwrap();
@@ -181,12 +195,12 @@ async fn a_check_that_hangs_times_out_as_a_failed_attempt() {
     let policy = Rewind {
         workspace: workspace.timeout(Duration::from_millis(300)),
         attempts: 1,
-        turns: 5,
+        turns: turns(5),
         rewind: true,
     };
     let provider = Arc::new(ScriptedProvider::new([Step::text("Done.")]));
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let agent = Agent::new(provider, Arc::new(policy));
     let started = Instant::now();
     let mut handle = harness.spawn(agent).prompt("Do it.").execute().await.unwrap();

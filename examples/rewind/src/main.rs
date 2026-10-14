@@ -11,21 +11,27 @@
 //! Other flags: `--attempts N` (default 4), `--turns N` model turns per attempt (default 30),
 //! `--thinking` to show the model's thinking.
 
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use harness_core::Agent;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
-use harness_core::ModelParams;
 use harness_journal_jsonl::JsonlJournal;
 use harness_middleware::Retry;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use harness_tools::EditFileTool;
+use harness_tools::FileOptions;
+use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use harness_tools::WriteFileTool;
 use rewind::Lesson;
@@ -37,7 +43,6 @@ use showcase_term as term;
 const ACCEPTANCE: &str = include_str!("../accept/test_currency.py");
 const TOKENS_PER_CELL: u64 = 1000;
 const BAR_CELLS: usize = 40;
-const MAX_TOKENS: u64 = 32768;
 
 const INSTRUCTIONS: &str = "You are a software engineer working in a git repository, the \
     working directory of your tools. Read the code before changing it, make focused changes, and \
@@ -56,7 +61,7 @@ struct Args {
     task: Option<String>,
     check: Option<String>,
     attempts: u32,
-    turns: u32,
+    turns: NonZeroU32,
     rewind: bool,
     thinking: bool,
 }
@@ -72,25 +77,31 @@ async fn main() -> anyhow::Result<()> {
 
     let journal_path = run.join("journal.jsonl");
     let journal = Arc::new(JsonlJournal::open(&journal_path).await?);
-    let harness = Harness::builder().journal(journal).layer_model(Arc::new(Retry::new())).build();
+    let retry =
+        Retry::new(NonZeroU32::new(4).unwrap(), Duration::from_secs(1), Duration::from_secs(20));
+    let harness = Harness::builder(journal).layer_model(Arc::new(retry)).build();
+    let capacity = NonZeroUsize::new(1 << 16).unwrap();
     let printer =
         if args.thinking { term::Printer::new() } else { term::Printer::new().hide_thinking() };
-    let printer = printer.spawn(harness.subscribe());
-    let board = tokio::spawn(board(harness.subscribe(), args.rewind));
+    let printer = printer.spawn(harness.subscribe(capacity));
+    let board = tokio::spawn(board(harness.subscribe(capacity), args.rewind));
 
-    let policy =
-        Rewind { workspace, attempts: args.attempts, turns: args.turns, rewind: args.rewind };
+    let turns = Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: Some(args.turns),
+        max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
+    };
+    let policy = Rewind { workspace, attempts: args.attempts, turns, rewind: args.rewind };
     let agent = Agent::new(term::provider()?, Arc::new(policy))
         .name("engineer")
         .instructions(INSTRUCTIONS)
-        .params(ModelParams { max_tokens: Some(MAX_TOKENS), ..ModelParams::default() })
-        .tool(Arc::new(ReadFileTool::new(&target)?))
-        .tool(Arc::new(EditFileTool::new(&target)?))
-        .tool(Arc::new(WriteFileTool::new(&target)?))
-        .tool(Arc::new(BashTool::with_options(&target, without_secrets())?));
+        .tool(Arc::new(ReadFileTool::new(&target, ReadFileOptions::default())?))
+        .tool(Arc::new(EditFileTool::new(&target, FileOptions::default())?))
+        .tool(Arc::new(WriteFileTool::new(&target, FileOptions::default())?))
+        .tool(Arc::new(BashTool::new(&target, without_secrets())?));
     let mut handle = harness.spawn(agent).prompt(task).execute().await?;
     let result = handle.join().await;
-    let context = handle.snapshot().messages.len();
+    let context = handle.snapshot().history.len();
     harness.shutdown().await;
     printer.await?;
     let board = board.await?;
@@ -242,7 +253,7 @@ fn parse_args() -> anyhow::Result<Args> {
         task: None,
         check: None,
         attempts: 4,
-        turns: 30,
+        turns: NonZeroU32::new(30).unwrap(),
         rewind: true,
         thinking: false,
     };

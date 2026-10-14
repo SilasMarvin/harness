@@ -6,6 +6,7 @@
 //! the context is checkpointed back to the task followed by one message listing every lesson so
 //! far.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -20,8 +21,8 @@ use harness_core::Result;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::ToolChoice;
-use harness_policies::Action;
-use harness_policies::next_action;
+use harness_policies::Turns;
+use harness_policies::run_until_end_turn;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::process::Command;
@@ -131,18 +132,23 @@ async fn git(dir: &PathBuf, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Runs the agent's task in attempts of at most `turns` model turns, checking each with the
-/// workspace. With `rewind` off, a failure is reported in place and the attempt continues in the
-/// same context and files, as a plain agent loop would.
+/// Runs the agent's task in attempts, each a turn loop under `turns`, checking each with the
+/// workspace. An attempt that exceeds `turns.max_turns`, or fails on a reply cut off at the token
+/// limit, fails without a check. With `rewind` off, a failure is reported in place and the attempt
+/// continues in the same context and files, as a plain agent loop would.
 pub struct Rewind {
     pub workspace: Workspace,
     pub attempts: u32,
-    pub turns: u32,
+    pub turns: Turns,
     pub rewind: bool,
 }
 
 #[async_trait]
 impl Policy for Rewind {
+    fn name(&self) -> Cow<'static, str> {
+        "Rewind".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let task = session
             .history()
@@ -196,17 +202,16 @@ impl Rewind {
         &self,
         session: &mut Session,
     ) -> Result<std::result::Result<Arc<Message>, String>> {
-        for _ in 0..self.turns {
-            let request = session.build_request().await?;
-            let outcome = session.step(request).await?;
-            if outcome.stop == StopReason::MaxTokens {
-                return Ok(Err("A reply hit its output token limit before finishing.".into()));
+        match run_until_end_turn(session, &self.turns, |_| {}).await {
+            Ok(reply) => Ok(Ok(reply)),
+            Err(Error::BudgetExceeded { limit, max, .. }) if limit == "turns" => {
+                Ok(Err(format!("The attempt used all {max} of its model turns.")))
             }
-            if next_action(&outcome)? == Action::Finish {
-                return Ok(Ok(outcome.message));
+            Err(Error::UnexpectedStop(StopReason::MaxTokens)) => {
+                Ok(Err("A reply hit its output token limit before finishing.".into()))
             }
+            Err(e) => Err(e),
         }
-        Ok(Err(format!("The attempt used all {} of its model turns.", self.turns)))
     }
 }
 
