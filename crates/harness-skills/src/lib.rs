@@ -30,8 +30,8 @@
 //! ```
 //!
 //! Each catalog is supplied by the application and is itself its agent's `read_skill` tool.
-//! Different agents can use different catalogs in the same runtime. No filesystem discovery or
-//! runtime extension is needed.
+//! Different agents can use different catalogs in the same runtime. No filesystem discovery is
+//! needed.
 
 #![warn(missing_docs)]
 

@@ -19,7 +19,6 @@ use tokio_util::task::TaskTracker;
 pub(crate) use writer::Writer;
 
 use crate::cancel::CancelScope;
-use crate::context::Extensions;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::Event;
@@ -46,7 +45,6 @@ pub(crate) struct RuntimeShared {
     pub(crate) spawn_terminal: Arc<dyn Terminal<Spawn>>,
     pub(crate) model_terminal: Arc<dyn Terminal<ModelCall>>,
     pub(crate) tool_terminal: Arc<dyn Terminal<ToolCall>>,
-    pub(crate) extensions: Extensions,
     pub(crate) events: Arc<EventBus>,
     pub(crate) live_agents: Arc<AtomicUsize>,
     /// Every agent's scope descends from it. Shutdown cancels its token without marking it.
@@ -137,13 +135,11 @@ pub struct Harness {
 }
 
 impl Harness {
-    /// A builder that journals every agent's durable events to `journal`, with no extensions or
-    /// middleware. Pass [`NoopJournal`](crate::NoopJournal) to journal nothing, so that nothing can
-    /// be resumed.
+    /// A builder that journals every agent's durable events to `journal`, with no middleware. Pass
+    /// [`NoopJournal`](crate::NoopJournal) to journal nothing, so that nothing can be resumed.
     pub fn builder(journal: Arc<dyn Journal>) -> HarnessBuilder {
         HarnessBuilder {
             journal,
-            extensions: Extensions::default(),
             spawn_mw: Vec::new(),
             model_mw: Vec::new(),
             context_mw: Vec::new(),
@@ -252,7 +248,6 @@ impl Drop for Harness {
 /// Configures a [`Harness`].
 pub struct HarnessBuilder {
     journal: Arc<dyn Journal>,
-    extensions: Extensions,
     spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
     context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
@@ -260,13 +255,6 @@ pub struct HarnessBuilder {
 }
 
 impl HarnessBuilder {
-    /// Register a value every agent in this runtime can read via
-    /// [`Cx::extension`](crate::Cx::extension).
-    pub fn extension<T: Send + Sync + 'static>(mut self, value: T) -> Self {
-        self.extensions.insert(value);
-        self
-    }
-
     /// Wrap every agent's spawn chain in `m`. Earlier layers run outside later ones.
     pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
         self.spawn_mw.push(m);
@@ -308,7 +296,6 @@ impl HarnessBuilder {
             spawn_terminal: Arc::new(SpawnTerminal),
             model_terminal: Arc::new(ModelCallTerminal),
             tool_terminal: Arc::new(ToolCallTerminal),
-            extensions: self.extensions,
             events,
             live_agents,
             root: CancelScope::new(),

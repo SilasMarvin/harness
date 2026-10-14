@@ -1,6 +1,3 @@
-use std::any::Any;
-use std::any::TypeId;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
@@ -45,7 +42,7 @@ use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
 /// An agent's view of the runtime, shared by its policy, middleware, and tools: its identity,
-/// cancellation, messaging, events, extensions, and sub-agent spawning. Cheap to clone.
+/// cancellation, messaging, events, and sub-agent spawning. Cheap to clone.
 #[derive(Clone)]
 pub struct Cx {
     pub(crate) inner: Arc<CxInner>,
@@ -79,7 +76,6 @@ pub(crate) struct CxInner {
     /// Fixed the first time it is read after the agent is cancelled.
     pub(crate) cause: OnceLock<Stop>,
     pub(crate) events: Arc<EventBus>,
-    pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
     pub(crate) turn: AtomicU32,
     pub(crate) interrupts: Arc<Interrupts>,
@@ -101,8 +97,7 @@ pub(crate) struct Identity {
 }
 
 impl Cx {
-    /// A `Cx` for a new agent whose turn counter starts at `turn`. Every agent sees the runtime's
-    /// extensions.
+    /// A `Cx` for a new agent whose turn counter starts at `turn`.
     pub(crate) fn for_agent(
         Identity { id: agent_id, name, lineage }: Identity,
         turn: u32,
@@ -121,7 +116,6 @@ impl Cx {
                 scope,
                 cause: OnceLock::new(),
                 events: runtime.events.clone(),
-                extensions: runtime.extensions.clone(),
                 turn: AtomicU32::new(turn),
                 calls: AtomicU64::new(0),
                 rt: runtime,
@@ -401,12 +395,6 @@ impl Cx {
         self.inner.events.emit(Arc::new(event.into()));
     }
 
-    /// The runtime extension of type `T`, registered with
-    /// [`HarnessBuilder::extension`](crate::HarnessBuilder::extension).
-    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.inner.extensions.get::<T>()
-    }
-
     /// Call the tool `name` from `tools` with `input` through this agent's tool chain, as a tool
     /// answering the model is called, and return its result, so a tool can call other tools.
     /// Tool middleware sees the call, with a fresh [`id`](ToolCallReq::id) and a `Cx` whose
@@ -473,7 +461,7 @@ impl Cx {
 
     /// Build a `Cx` for testing a `Tool` outside an agent. The returned `Cx` belongs to a "test
     /// agent" that never runs: an [`Endpoint`] with a cancel token of its own that shutdown also
-    /// cancels, and the runtime's extensions, but no session or policy. Requests made through it
+    /// cancels, but no session or policy. Requests made through it
     /// receive their replies. Its id is unregistered when the last clone drops.
     ///
     /// The test agent is a root agent. Sub-agents spawned from this `Cx` have it as their parent.
@@ -496,25 +484,6 @@ impl Cx {
         shared.router.set_owner(id, Owner::Agent(cx.control()));
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx
-    }
-}
-
-/// A type map of shared values, one per type.
-#[derive(Default, Clone)]
-pub(crate) struct Extensions {
-    map: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
-}
-
-impl Extensions {
-    /// Store `value`, replacing any value of the same type.
-    pub(crate) fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
-        let map = Arc::make_mut(&mut self.map);
-        map.insert(TypeId::of::<T>(), Arc::new(value));
-    }
-
-    /// The value of type `T`.
-    pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.map.get(&TypeId::of::<T>()).and_then(|v| v.downcast_ref::<T>())
     }
 }
 
