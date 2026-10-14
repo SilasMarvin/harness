@@ -1,6 +1,6 @@
 //! A multi-turn terminal chat. A `Service` agent keeps the conversation in its history and runs
-//! one turn per delivery; `main` talks to it through an `Endpoint`, sending each line as a request
-//! and printing the reply. End the chat with Ctrl-D.
+//! `Chat` on each delivery; `main` talks to it through an `Endpoint`, sending each line as a
+//! request and printing the reply. End the chat with Ctrl-D.
 //!
 //! Environment:
 //! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required): sent as `x-api-key` or as a
@@ -22,6 +22,7 @@ use harness_core::Harness;
 use harness_core::NoopJournal;
 use harness_core::text_content;
 use harness_policies::CONTINUE_PROMPT;
+use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
 use harness_policies::Service;
 use harness_policies::Turns;
@@ -41,7 +42,7 @@ async fn main() -> Result<()> {
         max_turns: None,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
-    let agent = Agent::new(provider, Arc::new(Service::new(turns)))
+    let agent = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns)))))
         .instructions("You are a helpful assistant. Keep answers short.");
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

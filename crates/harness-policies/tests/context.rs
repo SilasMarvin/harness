@@ -24,7 +24,7 @@ impl Middleware<ContextUpdate> for CountPreparation {
 async fn every_reference_policy_runs_context_layers_before_sampling() {
     let policies: Vec<Arc<dyn Policy>> = vec![
         Arc::new(harness_policies::Chat::new(turns())),
-        Arc::new(harness_policies::Service::new(turns())),
+        Arc::new(harness_policies::Service::new(Arc::new(harness_policies::Chat::new(turns())))),
         Arc::new(harness_policies::Collaborative::new(turns())),
         Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new(turns())),
     ];

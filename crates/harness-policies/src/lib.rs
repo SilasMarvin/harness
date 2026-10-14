@@ -2,25 +2,26 @@
 //!
 //! - [`Chat`]: request/response. Calls the model, dispatches tool calls, and repeats until the
 //!   model ends its turn.
-//! - [`Service`]: inbox-driven. Idles until a peer delivers a message, calls the model on it until
-//!   it answers, replies if the sender asked for a reply, then waits again.
+//! - [`Service`]: inbox-driven. Idles until a peer delivers a message, runs an inner policy such as
+//!   `Chat` to answer it, replies if the sender asked for a reply, then waits again.
 //! - [`Collaborative`]: inbox-driven worker for multi-agent conversations. Works continuously,
 //!   folding delivered messages into history as they arrive.
 //! - [`StructuredOutput`]: like `Chat`, but the final reply must be a JSON value of a given type; a
 //!   reply that is not is sent back to the model with the reason.
 //!
-//! Each takes a [`Turns`], which says how it steps the model, and reads each model reply with a
-//! [`TurnLoop`]: [`Session::step`] has already answered any tool uses in it, whatever the stop
-//! reason. Then `Refusal` and `Other` fail with [`Error::UnexpectedStop`]; `MaxTokens` fails the
-//! same way or continues, as [`Turns::on_max_tokens`] says; a reply with tool uses continues so the
-//! model sees their results; `Pause` calls the model again to resume; `EndTurn` and
-//! `StopSequence` end the turn; and a `ToolUse` stop with no tool uses fails.
-//! [`Collaborative::exit_on_tool`] can finish on a successful terminal tool before interpreting the
-//! stop reason. An interrupt ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and
-//! sends [`Service`] and [`Collaborative`] back to waiting for a delivery. Each reads the history
-//! it is spawned or resumed with through [`start`] first: instructions alone are not input, a
-//! finished answer is not asked again, and, except in [`Service`], a reply that stopped short fails
-//! again. Custom policies can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
+//! [`Chat`], [`StructuredOutput`] and [`Collaborative`] each take a [`Turns`], which says how they
+//! step the model, and read each model reply with a [`TurnLoop`]: [`Session::step`] has already
+//! answered any tool uses in it, whatever the stop reason. Then `Refusal` and `Other` fail with
+//! [`Error::UnexpectedStop`]; `MaxTokens` fails the same way or continues, as
+//! [`Turns::on_max_tokens`] says; a reply with tool uses continues so the model sees their results;
+//! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` end the turn; and a
+//! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
+//! successful terminal tool before interpreting the stop reason. An interrupt
+//! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
+//! [`Collaborative`] back to waiting for a delivery. Each reads the history it is spawned or
+//! resumed with through [`start`] first: instructions alone are not input, a finished answer is not
+//! asked again, and, except in [`Service`], a reply that stopped short fails again. Custom policies
+//! can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
 
 mod collaborative;
 mod service;
@@ -83,7 +84,7 @@ impl Policy for Chat {
     }
 }
 
-/// How a turn loop steps the model. Every reference policy takes one.
+/// How a turn loop steps the model. Every reference policy that calls the model takes one.
 #[derive(Clone, Debug)]
 pub struct Turns {
     /// What a reply cut off at the output token limit does.

@@ -15,22 +15,21 @@ use harness_core::clone_content;
 
 use crate::DeliveryContent;
 use crate::Start;
-use crate::Turns;
-use crate::run_until_end_turn;
 use crate::start;
 
 /// Serves deliveries one at a time, in the order they arrive, or all those queued together with
 /// [`batch_deliveries`](Self::batch_deliveries): each becomes a user message
-/// ([`delivery_content`](Self::delivery_content)), and [`run_until_end_turn`] calls the model, and
-/// dispatches its tool calls, until it answers; [`Turns::max_turns`] caps each delivery. The
-/// history keeps every delivery and answer.
+/// ([`delivery_content`](Self::delivery_content)), and the inner policy runs on the session to
+/// answer it, as [`Chat`](crate::Chat) or [`StructuredOutput`](crate::StructuredOutput) answer a
+/// prompt. The history keeps every delivery and answer.
 ///
-/// A request ([`Cx::request`](harness_core::Cx::request)) is answered with the model's final
-/// message, or with [`reply_error`](harness_core::Cx::reply_error) if serving it fails. A request
-/// whose sender stopped waiting before it was served
-/// ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn)) is skipped with
-/// [`Session::discard`]. The inbox is read only between deliveries, so while one of the service's
-/// own tools waits on a request, it serves nothing.
+/// The inner policy must not read the inbox; the service reads it, between runs of the inner. So
+/// while the inner, or one of the agent's tools, waits on a request, the service serves nothing.
+///
+/// A request ([`Cx::request`](harness_core::Cx::request)) is answered with the inner's result, or
+/// with [`reply_error`](harness_core::Cx::reply_error) if it fails. A request whose sender stopped
+/// waiting before it was served ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn))
+/// is skipped with [`Session::discard`].
 ///
 /// Input the model has yet to answer when the service starts ([`Start::Pending`]), such as a
 /// prompt, is served before any delivery, as a delivery is. A history with no input, or ending in
@@ -39,20 +38,21 @@ use crate::start;
 /// Input whose serving fails does not end the service, and neither does an interrupt
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
 /// on: a request it was serving is answered with an error reply, and the service waits for the
-/// next delivery. It ends once its inbox is closed and drained, or on an error that leaves it
-/// unable to continue: cancellation, shutdown, or a journal failure. Its result is the last
-/// answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
-#[derive(Debug)]
+/// next delivery. The errors it serves past are [`Error::Provider`], [`Error::UnexpectedStop`],
+/// [`Error::BudgetExceeded`], [`Error::Policy`], [`Error::UnansweredToolUses`] and
+/// [`Error::Interrupted`]. It ends once its inbox is closed and drained, or on any other error,
+/// such as cancellation, shutdown, or a journal failure. Its result is the last answer it gave.
+/// Cancelled while idle, it fails with [`Error::Cancelled`].
 pub struct Service {
-    turns: Turns,
+    inner: Arc<dyn Policy>,
     delivery_content: DeliveryContent,
     batch_deliveries: bool,
 }
 
 impl Service {
-    /// A service that serves each delivery under `turns`.
-    pub fn new(turns: Turns) -> Self {
-        Self { turns, delivery_content: DeliveryContent::default(), batch_deliveries: false }
+    /// A service that answers each delivery by running `inner`.
+    pub fn new(inner: Arc<dyn Policy>) -> Self {
+        Self { inner, delivery_content: DeliveryContent::default(), batch_deliveries: false }
     }
 
     /// Append a user message holding `f(delivery)` for each delivery served, as to show the
@@ -66,10 +66,9 @@ impl Service {
         self
     }
 
-    /// Serve every delivery queued when the service takes one together, in one turn: each is
-    /// appended as a user message, in the order they arrived, before the model is called, and
-    /// every request among them is answered with that turn's reply or error.
-    /// [`Turns::max_turns`] then caps the turn as a whole.
+    /// Serve every delivery queued when the service takes one together, in one run of the inner
+    /// policy: each is appended as a user message, in the order they arrived, before the inner
+    /// runs, and every request among them is answered with that run's result or error.
     pub fn batch_deliveries(mut self) -> Self {
         self.batch_deliveries = true;
         self
@@ -89,7 +88,7 @@ impl Policy for Service {
             // A reply that stopped short was reported when its turn failed. It is not an answer,
             // and asking again would repeat the turn.
             Start::Failed(_) => None,
-            Start::Pending { .. } => match self.serve(session).await {
+            Start::Pending { .. } => match self.inner.run(session).await {
                 Ok(answer) => Some(answer),
                 Err(e) if can_serve_past(&e) => None,
                 Err(e) => return Err(e),
@@ -118,7 +117,7 @@ impl Policy for Service {
             if served.is_empty() {
                 continue;
             }
-            let result = self.serve(session).await;
+            let result = self.inner.run(session).await;
             match &result {
                 Ok(answer) => last_answer = Some(answer.clone()),
                 Err(e) if !can_serve_past(e) => return result,
@@ -137,9 +136,13 @@ impl Policy for Service {
     }
 }
 
-impl Service {
-    async fn serve(&self, session: &mut Session) -> Result<Arc<Message>> {
-        run_until_end_turn(session, &self.turns, |_| {}).await
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Service")
+            .field("inner", &self.inner.name())
+            .field("delivery_content", &self.delivery_content)
+            .field("batch_deliveries", &self.batch_deliveries)
+            .finish()
     }
 }
 

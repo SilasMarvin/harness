@@ -247,8 +247,10 @@ async fn max_depth_zero_rejects_a_root_agent() {
     let harness = Harness::builder(Arc::new(NoopJournal))
         .layer_spawn(Arc::new(Budget::new().max_depth(0)))
         .build();
-    let agent =
-        Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Service::new(turns())));
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        Arc::new(Service::new(Arc::new(Chat::new(turns())))),
+    );
     let result = harness.spawn(agent).execute().await;
     assert!(is_exceeded(&result, "depth"), "got: {:?}", result.err());
     let message = result.err().unwrap().to_string();
@@ -353,7 +355,7 @@ async fn concurrent_spawns_admit_exactly_max_live() {
             start.wait().await;
             let agent = Agent::new(
                 Arc::new(ScriptedProvider::new(Vec::new())),
-                Arc::new(Service::new(turns())),
+                Arc::new(Service::new(Arc::new(Chat::new(turns())))),
             );
             harness.spawn(agent).execute().await
         });
@@ -377,8 +379,12 @@ async fn concurrent_spawns_admit_exactly_max_live() {
 async fn rejected_and_finished_spawns_release_their_slot() {
     let budget = Arc::new(Budget::new().max_live(1));
     let harness = Harness::builder(Arc::new(NoopJournal)).layer_spawn(budget).build();
-    let service =
-        || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Service::new(turns())));
+    let service = || {
+        Agent::new(
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(Service::new(Arc::new(Chat::new(turns())))),
+        )
+    };
 
     let first = harness.spawn(service()).execute().await.unwrap();
     let second = harness.spawn(service()).execute().await;

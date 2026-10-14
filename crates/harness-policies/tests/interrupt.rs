@@ -131,7 +131,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
         Step::tool_call("h2", "hang", json!({})),
         Step::text("second answer"),
     ]));
-    let service = agent(&provider, Service::new(turns()), &hang);
+    let service = agent(&provider, Service::new(Arc::new(Chat::new(turns()))), &hang);
     let mut handle = harness.spawn(service).prompt("first").execute().await.unwrap();
     hang.0.notified().await;
     handle.interrupt();
@@ -233,7 +233,7 @@ async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
     let main = harness.endpoint();
     let steps = (0..120).map(|i| Step::text(format!("answer {i}")));
     let provider = Arc::new(ScriptedProvider::new(steps));
-    let service = Agent::new(provider, Arc::new(Service::new(turns())));
+    let service = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns())))));
     let mut handle = harness.spawn(service).execute().await.unwrap();
     let interrupted = Error::Interrupted.to_string();
     for i in 0..60 {

@@ -279,7 +279,7 @@ Inboxes are unbounded, so `send`, `reply`, and `close` are synchronous, as are `
 
 To give peers an agent's id before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its id, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.
 
-What an agent does with inbox messages is its policy's choice. `Service` serves each one until the model answers and replies to requests with that answer; `Collaborative` folds them into its history as it works.
+What an agent does with inbox messages is its policy's choice. `Service` serves each one by running an inner policy, such as `Chat`, and replies to requests with its answer; `Collaborative` folds them into its history as it works.
 
 ```mermaid
 sequenceDiagram
