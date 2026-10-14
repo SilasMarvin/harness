@@ -430,7 +430,8 @@ impl Session {
         let usage = outcome.usage;
         let reply = LastReply {
             outcome: outcome.clone(),
-            measures_context: measured && usage.total_input() + usage.output_tokens > 0,
+            measures_context: measured
+                && usage.total_input().saturating_add(usage.output_tokens) > 0,
         };
         self.append(outcome.message.clone(), Some(reply)).await?;
         for tu in outcome.tool_uses() {

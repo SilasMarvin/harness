@@ -244,9 +244,11 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Every input token, cached or not.
+    /// Every input token, cached or not, saturating at `u64::MAX`.
     pub fn total_input(&self) -> u64 {
-        self.input_tokens + self.cache_read_input_tokens + self.cache_creation_input_tokens
+        self.input_tokens
+            .saturating_add(self.cache_read_input_tokens)
+            .saturating_add(self.cache_creation_input_tokens)
     }
 }
 
@@ -275,7 +277,7 @@ pub struct ModelParams {
     /// Sampling temperature.
     pub temperature: Option<f32>,
     /// Output token limit.
-    pub max_tokens: Option<u32>,
+    pub max_tokens: Option<u64>,
     /// Stop sequences.
     pub stop: Vec<String>,
     /// Tool choice.

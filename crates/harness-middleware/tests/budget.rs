@@ -173,6 +173,22 @@ async fn a_call_that_exactly_reaches_the_limit_succeeds_and_exhausts_it() {
     assert_eq!(terminal.calls(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn token_counts_saturate_instead_of_wrapping() {
+    let harness = Harness::builder().build();
+    let budget = Arc::new(Budget::new().max_tokens(u64::MAX));
+    let huge = Usage { cache_read_input_tokens: u64::MAX - 1, ..usage(1, 1) };
+    assert_eq!(huge.total_input(), u64::MAX);
+    let terminal = Recorder::with_usage(usage(u64::MAX - 1, 0));
+    let call =
+        || support::call(&harness, budget.clone(), terminal.clone(), support::request(vec![]));
+
+    assert!(call().await.is_ok());
+    assert!(call().await.is_ok());
+    assert_eq!(budget.tokens_spent(), u64::MAX);
+    assert!(is_exceeded(&call().await, Limit::Tokens), "a saturated count stays exhausted");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_calls_commit_every_token() {
     const CALLS: u64 = 200;

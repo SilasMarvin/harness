@@ -17,7 +17,7 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub max_completion_tokens: Option<u32>,
+    pub max_completion_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_choice: Option<ToolChoice>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]

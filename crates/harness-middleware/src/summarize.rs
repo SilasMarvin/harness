@@ -70,8 +70,8 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 /// fails the request and leaves the history unchanged.
 pub struct Summarize {
     provider: Arc<dyn Provider>,
-    trigger_tokens: usize,
-    keep_recent_tokens: usize,
+    trigger_tokens: u64,
+    keep_recent_tokens: u64,
     params: ModelParams,
     max_input_bytes: usize,
     max_summary_bytes: usize,
@@ -83,7 +83,7 @@ impl Summarize {
     /// Summarize once the history reaches `trigger_tokens`. Defaults: keep about 20,000 tokens of
     /// recent messages, no bound on the source, an 8 KiB summary bound, at most 2,048 output
     /// tokens, and a 30-second timeout.
-    pub fn new(provider: Arc<dyn Provider>, trigger_tokens: usize) -> Self {
+    pub fn new(provider: Arc<dyn Provider>, trigger_tokens: u64) -> Self {
         Self {
             provider,
             trigger_tokens,
@@ -98,7 +98,7 @@ impl Summarize {
 
     /// Keep the most recent messages adding up to at least `tokens` by [`estimate_tokens`], and
     /// always at least the last message.
-    pub fn keep_recent_tokens(mut self, tokens: usize) -> Self {
+    pub fn keep_recent_tokens(mut self, tokens: u64) -> Self {
         self.keep_recent_tokens = tokens;
         self
     }
@@ -138,20 +138,20 @@ impl Summarize {
 
 /// Tokens an image counts for in [`estimate_tokens`]: about what providers charge for a
 /// typical one.
-const IMAGE_TOKENS: usize = 1_200;
+const IMAGE_TOKENS: u64 = 1_200;
 
 /// A rough token count for `messages`: the characters of their content divided by four, per
 /// message, rounded up, with each image counted as 1,200 tokens. Content means text, thinking,
 /// tool names and arguments, tool results, and JSON values as text; message structure is not
 /// counted. Custom blocks count their serialized size. It is a heuristic for when to compact, not a
 /// tokenizer.
-pub fn estimate_tokens(messages: &[Arc<Message>]) -> usize {
+pub fn estimate_tokens(messages: &[Arc<Message>]) -> u64 {
     messages.iter().map(|m| message_tokens(m)).sum()
 }
 
-fn message_tokens(message: &Message) -> usize {
+fn message_tokens(message: &Message) -> u64 {
     let (chars, images) = content_size(&message.content);
-    chars.div_ceil(4) + images * IMAGE_TOKENS
+    (chars as u64).div_ceil(4) + images as u64 * IMAGE_TOKENS
 }
 
 /// The characters and images in `content`, counting into tool results.
@@ -181,15 +181,13 @@ fn content_size(content: &Content) -> (usize, usize) {
 
 /// The size of `input`'s history: measured through the latest reply when that is possible,
 /// estimated otherwise.
-fn context_tokens(input: &ContextUpdateReq) -> usize {
+fn context_tokens(input: &ContextUpdateReq) -> u64 {
     let messages = &input.messages;
     let measured = input.last_reply.as_ref().filter(|r| r.measures_context).and_then(|r| {
         let at = messages.iter().rposition(|m| Arc::ptr_eq(m, &r.outcome.message))?;
         let usage = r.outcome.usage;
-        Some(
-            (usage.total_input() + usage.output_tokens) as usize
-                + estimate_tokens(&messages[at + 1..]),
-        )
+        let later = estimate_tokens(&messages[at + 1..]);
+        Some(usage.total_input().saturating_add(usage.output_tokens).saturating_add(later))
     });
     measured.unwrap_or_else(|| estimate_tokens(messages))
 }

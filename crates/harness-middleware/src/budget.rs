@@ -68,7 +68,7 @@ impl Budget {
     }
 
     /// Tokens spent so far by every model call through this budget, counted whether or not
-    /// [`max_tokens`](Self::max_tokens) is set.
+    /// [`max_tokens`](Self::max_tokens) is set, saturating at `u64::MAX`.
     pub fn tokens_spent(&self) -> u64 {
         self.tokens.load(Ordering::Acquire)
     }
@@ -101,7 +101,9 @@ impl Middleware<ModelCall> for Budget {
             return Err(Error::BudgetExceeded { limit: Limit::Tokens, max, spent });
         }
         let out = next.run(req).await?;
-        self.tokens.fetch_add(out.usage.total_input() + out.usage.output_tokens, Ordering::AcqRel);
+        let used = out.usage.total_input().saturating_add(out.usage.output_tokens);
+        self.tokens
+            .update(Ordering::AcqRel, Ordering::Acquire, |tokens| tokens.saturating_add(used));
         Ok(out)
     }
 }

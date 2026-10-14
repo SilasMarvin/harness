@@ -50,7 +50,7 @@ use crate::wire::ImageSource;
 use crate::wire::ToolChoice as WireToolChoice;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const DEFAULT_MAX_TOKENS: u32 = 4096;
+const DEFAULT_MAX_TOKENS: u64 = 4096;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// A [`Provider`] for the Anthropic Messages API. Build one with [`Anthropic::builder`] or
@@ -69,7 +69,7 @@ pub struct Anthropic {
     base_url: String,
     credential: Credential,
     default_model: String,
-    default_max_tokens: u32,
+    default_max_tokens: u64,
 }
 
 #[derive(Clone)]
@@ -163,7 +163,7 @@ pub struct AnthropicBuilder {
     credential: Option<Credential>,
     base_url: Option<String>,
     default_model: Option<String>,
-    default_max_tokens: Option<u32>,
+    default_max_tokens: Option<u64>,
     http_client: Option<Client>,
 }
 
@@ -224,7 +224,7 @@ impl AnthropicBuilder {
     }
 
     /// `max_tokens` for requests whose `ModelParams::max_tokens` is unset. Defaults to 4096.
-    pub fn default_max_tokens(mut self, max_tokens: u32) -> Self {
+    pub fn default_max_tokens(mut self, max_tokens: u64) -> Self {
         self.default_max_tokens = Some(max_tokens);
         self
     }

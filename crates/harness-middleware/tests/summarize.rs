@@ -504,7 +504,7 @@ impl Policy for TriggerCheck {
 async fn estimated_trigger_is_exactly_below_at_or_above_shared_estimate() {
     let seed = history();
     let estimate = harness_middleware::estimate_tokens(&seed);
-    let expected: usize = seed.iter().map(|m| m.text().chars().count().div_ceil(4)).sum();
+    let expected: u64 = seed.iter().map(|m| (m.text().chars().count() as u64).div_ceil(4)).sum();
     assert_eq!(estimate, expected);
     for (threshold, changed) in [(estimate + 1, false), (estimate, true), (estimate - 1, true)] {
         let provider = Arc::new(ScriptedProvider::new([Step::text("old request pending")]));
@@ -694,7 +694,7 @@ impl Policy for TwoTurns {
 async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_history() {
     // A few dozen tokens by estimate, but the provider counted 50,000, as with a large system
     // prompt or tool schemas the history does not hold.
-    for (input_tokens, summarized) in [(50_000, true), (0, false)] {
+    for (input_tokens, summarized) in [(50_000, true), (0, false), (u64::MAX, true)] {
         let summarizer = Arc::new(ScriptedProvider::new([Step::text("summary")]));
         let usage = Usage { input_tokens, output_tokens: 10, ..Default::default() };
         let h = Harness::builder().build();
@@ -925,6 +925,6 @@ fn a_json_block_counts_as_its_json_text() {
     let message = Arc::new(Message::new(Role::User, harness_core::json_content(&value).unwrap()));
     assert_eq!(
         harness_middleware::estimate_tokens(&[message]),
-        value.to_string().chars().count().div_ceil(4)
+        (value.to_string().chars().count() as u64).div_ceil(4)
     );
 }
