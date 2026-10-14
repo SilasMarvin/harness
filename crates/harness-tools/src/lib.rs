@@ -5,7 +5,7 @@
 //! A failed call reaches the model as its error result. A failure the model can act on, such as a
 //! missing file, is a JSON object whose `kind` names it, such as
 //! `{"kind":"file_not_found","path":"/tmp/x"}`; any other failure is a message. A cancelled call
-//! is reported to the runtime as stopped.
+//! returns [`ToolError::Cancelled`](harness_core::ToolError::Cancelled).
 
 mod bash;
 mod edit_file;
@@ -36,6 +36,18 @@ pub use text_edits::apply_edits;
 pub use write_file::WriteFileInput;
 pub use write_file::WriteFileOutput;
 pub use write_file::WriteFileTool;
+
+/// `bytes` as a model reads it: whole MiB or KiB where exact, else a byte count.
+fn byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    match bytes {
+        b if b >= MIB && b % MIB == 0 => format!("{} MiB", b / MIB),
+        b if b >= KIB && b % KIB == 0 => format!("{} KiB", b / KIB),
+        1 => "1 byte".into(),
+        b => format!("{b} bytes"),
+    }
+}
 
 /// `schema` with the keywords of `refinement` set on its property `name`, for constraints only a
 /// configured tool knows.

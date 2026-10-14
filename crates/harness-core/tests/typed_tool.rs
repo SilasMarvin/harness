@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use harness_core::NoopJournal;
 use harness_core::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -122,7 +123,7 @@ fn an_optional_field_is_its_inner_type_and_not_required() {
 
 #[tokio::test]
 async fn arguments_that_do_not_deserialize_fail_before_the_tool_runs() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let tool = SearchTool::default();
     let input = json!({"query": 1, "filter": {"language": "rust"}});
     let error = tool.invoke(input, Cx::for_test(&harness)).await.unwrap_err();
@@ -157,7 +158,7 @@ impl<O: ToolOutput + Clone + Sync> Tool for Fixed<O> {
 }
 
 async fn value_of<O: ToolOutput + Clone + Sync>(output: O) -> Result<ToolValue, ToolError> {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let value = Fixed(output).invoke(json!({}), Cx::for_test(&harness)).await;
     harness.shutdown().await;
     value
@@ -257,7 +258,7 @@ impl Tool for Shows {
 
 #[tokio::test]
 async fn a_failed_call_shows_the_model_its_content() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(harness_testing::ScriptedProvider::new([
         harness_testing::Step::tool_call("c1", "shows", json!({})),
         harness_testing::Step::text("done"),
@@ -350,8 +351,14 @@ fn descriptions_are_unwrapped_but_lists_and_data_are_kept() {
 
 #[test]
 fn runtime_errors_stop_a_call_only_when_it_was_cancelled_or_shut_down() {
-    assert!(matches!(ToolError::from(Error::Cancelled), ToolError::Stopped(Stop::Cancelled)));
-    assert!(matches!(ToolError::from(Error::ShutDown), ToolError::Stopped(Stop::ShutDown)));
+    assert!(matches!(
+        ToolError::from(Error::Cancelled),
+        ToolError::Cancelled(CancelCause::Cancelled)
+    ));
+    assert!(matches!(
+        ToolError::from(Error::ShutDown),
+        ToolError::Cancelled(CancelCause::ShutDown)
+    ));
     let journal = ToolError::from(Error::Journal("disk full".into()));
     assert!(matches!(&journal, ToolError::Failed(_)), "{journal:?}");
     assert!(journal.to_string().contains("disk full"));
@@ -359,10 +366,10 @@ fn runtime_errors_stop_a_call_only_when_it_was_cancelled_or_shut_down() {
 
 #[test]
 fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
-    let value = ToolValue::block(Text { text: "hi".into() });
+    let value = ToolValue::Block(Box::new(Text { text: "hi".into() }));
     assert_eq!(value.to_json().unwrap(), json!({"type": "text", "text": "hi"}));
     assert_eq!(value.to_string(), "hi");
-    let json = ToolValue::block(Json { value: json!({"a": 1}) });
+    let json = ToolValue::Block(Box::new(Json { value: json!({"a": 1}) }));
     assert_eq!(json.to_string(), ToolValue::Json(json!({"a": 1})).to_string());
     let png = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
     let image = ToolValue::from(png.clone());
@@ -378,11 +385,11 @@ fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
 
 #[tokio::test]
 async fn a_tool_can_return_parts_or_decide_its_shape_as_it_runs() {
-    let parts = Parts(vec![Part::text("caption"), Part::block(Text { text: "raw".into() })]);
-    let value = parts.into_value().unwrap();
+    let parts =
+        ToolValue::Parts(vec![Part::text("caption"), Part::block(Text { text: "raw".into() })]);
+    let value = value_of(parts).await.unwrap();
     assert_eq!(value.to_json().unwrap(), json!(["caption", {"type": "text", "text": "raw"}]));
     assert_eq!(value.into_content().len(), 2);
-    assert_eq!(<Parts as ToolOutput>::schema(), json!({"type": "array"}));
 
     let decided = value_of(ToolValue::text("either")).await.unwrap();
     assert_eq!(decided.to_json().unwrap(), json!("either"));
@@ -452,7 +459,7 @@ fn a_tool_set_rejects_shared_names_and_inputs_that_are_not_objects() {
 
 #[tokio::test]
 async fn an_agent_whose_tools_share_a_name_does_not_spawn() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(harness_testing::ScriptedProvider::new([]));
     let agent = Agent::new(provider.clone(), Arc::new(common::ToolLoop))
         .tool(Arc::new(SearchTool::default()))
@@ -486,7 +493,7 @@ async fn an_empty_input_is_an_object_without_fields() {
         input_schema_for::<Empty>(),
         json!({"type": "object", "additionalProperties": false})
     );
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let value = Clock.invoke(json!({}), Cx::for_test(&harness)).await.unwrap();
     assert_eq!(value.to_json().unwrap(), json!(0));
     let error = Clock.invoke(json!({"zone": "utc"}), Cx::for_test(&harness)).await;

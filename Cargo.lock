@@ -255,18 +255,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "context-summary"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "harness-core",
- "harness-middleware",
- "harness-policies",
- "harness-testing",
- "tokio",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2239,9 +2227,14 @@ name = "service-chat"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "harness-anthropic",
  "harness-core",
+ "harness-journal-jsonl",
+ "harness-middleware",
  "harness-policies",
+ "harness-testing",
+ "tempfile",
  "tokio",
 ]
 
@@ -2282,18 +2275,6 @@ name = "similar"
 version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f66ca1f7aca2474dc10c942eb22feffc897735f54cd1db90138c2fddb490987"
-
-[[package]]
-name = "single-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "harness-anthropic",
- "harness-core",
- "harness-middleware",
- "harness-policies",
- "tokio",
-]
 
 [[package]]
 name = "slab"

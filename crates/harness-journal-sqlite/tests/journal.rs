@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ fn spawned(agent: AgentId) -> Arc<Event> {
     }))
 }
 async fn open(path: &std::path::Path) -> SqliteJournal {
-    SqliteJournal::open(path, Duration::from_millis(10)).await.unwrap()
+    SqliteJournal::open(path, Duration::from_millis(10), Duration::from_secs(5)).await.unwrap()
 }
 async fn next(tail: &mut BoxStream<'_, Result<Record, Error>>) -> Record {
     tokio::time::timeout(Duration::from_secs(3), tail.next()).await.unwrap().unwrap().unwrap()
@@ -208,6 +209,24 @@ async fn failed_batch_rolls_back_and_uncommitted_rows_are_invisible() {
     raw.execute_batch("ROLLBACK").unwrap();
     db.append(&[event(id)]).await.unwrap();
     assert_eq!(db.scan(0).try_collect::<Vec<_>>().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_locked_database_fails_an_append_after_the_busy_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let busy_timeout = Duration::from_millis(100);
+    let db = SqliteJournal::open(&path, Duration::from_millis(10), busy_timeout).await.unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    assert!(db.append(&[event(AgentId::new())]).await.is_err());
+    let waited = started.elapsed();
+    assert!(waited >= busy_timeout && waited < Duration::from_secs(2), "{waited:?}");
+    raw.execute_batch("ROLLBACK").unwrap();
+    db.append(&[event(AgentId::new())]).await.unwrap();
+    let too_long = Duration::from_millis(i32::MAX as u64 + 1);
+    assert!(SqliteJournal::open(&path, Duration::from_millis(10), too_long).await.is_err());
 }
 
 #[tokio::test]
@@ -385,6 +404,10 @@ async fn following_reports_backend_failure_instead_of_waiting_forever() {
 struct Answer;
 #[async_trait]
 impl harness_core::Policy for Answer {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Answer".into()
+    }
+
     async fn run(
         &self,
         session: &mut harness_core::Session,
@@ -394,7 +417,7 @@ impl harness_core::Policy for Answer {
             return Ok(answer.clone());
         }
         let request = session.build_request().await?;
-        Ok(session.step(request).await?.message)
+        Ok(session.step(request, NonZeroUsize::new(16).unwrap()).await?.message)
     }
 }
 
@@ -408,7 +431,7 @@ async fn runtime_resume_and_trait_objects_work_with_sqlite() {
     let path = dir.path().join("journal.db");
     let id = {
         let journal: Arc<dyn Journal> = Arc::new(open(&path).await);
-        let harness = Harness::builder().journal(journal).build();
+        let harness = Harness::builder(journal).build();
         let agent = Agent::new(
             Arc::new(ScriptedProvider::new(vec![Step::text("answer")])),
             Arc::new(Answer),
@@ -424,7 +447,7 @@ async fn runtime_resume_and_trait_objects_work_with_sqlite() {
     let cursors: Arc<dyn ConsumerCursors> = db.clone();
     assert!(!reader.scan(0).try_collect::<Vec<_>>().await.unwrap().is_empty());
     assert_eq!(cursors.advance_cursor("reader", 0).await.unwrap(), 0);
-    let harness = Harness::builder().journal(db).build();
+    let harness = Harness::builder(db).build();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut resumed =
         harness.resume(id, Agent::new(provider.clone(), Arc::new(Answer))).execute().await.unwrap();
@@ -475,6 +498,10 @@ async fn unknown_custom_durable_events_round_trip_without_losing_payload() {
 struct CheckpointContext;
 #[async_trait]
 impl harness_core::Policy for CheckpointContext {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CheckpointContext".into()
+    }
+
     async fn run(
         &self,
         session: &mut harness_core::Session,
@@ -501,7 +528,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("checkpoint.db");
     let db = Arc::new(open(&path).await);
-    let harness = Harness::builder().journal(db.clone()).build();
+    let harness = Harness::builder(db.clone()).build();
     let seed = vec![
         Message::user("old"),
         Message::assistant("old answer"),
@@ -528,10 +555,10 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
         let resume = db.load_resume(id).try_collect::<Vec<_>>().await.unwrap();
         assert!(matches!(*resume[0].event, Event::ContextCheckpoint(_)));
         assert!(full.len() > resume.len());
-        assert!(harness_core::transcript(full).iter().any(|m| m.text() == "old"));
+        assert!(harness_testing::transcript(full).iter().any(|m| m.text() == "old"));
         let history = harness_core::history(resume).unwrap();
         assert_eq!(serde_json::to_value(&history).unwrap(), expected);
-        let harness = Harness::builder().journal(db.clone()).build();
+        let harness = Harness::builder(db.clone()).build();
         let mut handle = harness
             .resume(id, Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Answer)))
             .execute()
@@ -591,6 +618,10 @@ async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsuppor
 struct WaitForClose;
 #[async_trait]
 impl harness_core::Policy for WaitForClose {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "WaitForClose".into()
+    }
+
     async fn run(
         &self,
         session: &mut harness_core::Session,
@@ -611,8 +642,8 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
-    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
-    let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let first = Harness::builder(Arc::new(open(&path).await)).build();
+    let second = Harness::builder(Arc::new(open(&path).await)).build();
 
     let mut running = first.spawn(agent()).execute().await.unwrap();
     let id = running.id();
@@ -640,9 +671,9 @@ async fn abandoning_an_agent_another_runtime_runs_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
-    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let first = Harness::builder(Arc::new(open(&path).await)).build();
     let reader = open(&path).await;
-    let second = Harness::builder().journal(Arc::new(reader.clone())).build();
+    let second = Harness::builder(Arc::new(reader.clone())).build();
 
     let mut running = first.spawn(agent()).execute().await.unwrap();
     let id = running.id();
@@ -702,7 +733,7 @@ async fn abandoning_an_agent_another_runtime_finished_after_the_read_fails() {
     other.append(&[finished(id)]).await.unwrap();
 
     let journal = Arc::new(StaleReads { db: db.clone(), stale });
-    let harness = harness_core::Harness::builder().journal(journal).build();
+    let harness = harness_core::Harness::builder(journal).build();
     let err = harness.abandon(id).await.unwrap_err();
     let message = format!("agent {id} has already finished");
     assert!(matches!(&err, Error::Journal(e) if e.contains(&message)), "got: {err:?}");
@@ -740,8 +771,8 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
-    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
-    let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let first = Harness::builder(Arc::new(open(&path).await)).build();
+    let second = Harness::builder(Arc::new(open(&path).await)).build();
     let mut running = first.spawn(agent()).prompt("hello").execute().await.unwrap();
     let id = running.id();
 

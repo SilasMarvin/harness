@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::Weak;
 
 use futures::stream::BoxStream;
 use tokio::sync::watch;
@@ -9,7 +9,6 @@ use tokio::task::JoinError;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::RuntimeConfig;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
@@ -19,9 +18,9 @@ use crate::content::ToolUse;
 use crate::content::clone_content;
 use crate::content::text_content;
 use crate::context::Cx;
+use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
-use crate::error::Stop;
 use crate::error::ToolError;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
@@ -31,7 +30,7 @@ use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
 use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
-use crate::event::ToolCallRequested;
+use crate::event::ToolCallStarted;
 use crate::interrupt::Work;
 use crate::journal::Record;
 use crate::mailbox::Delivery;
@@ -60,7 +59,7 @@ use crate::tool::ToolValue;
 /// The history is always valid provider input: [`call`](Self::call) refuses to run while tool
 /// uses are unanswered, and [`push`](Self::push) refuses anything but a tool message then.
 ///
-/// The methods that journal (`push`, `call`, `commit`, `step`, `dispatch`, `build_request`,
+/// The methods that journal (`push`, `call`, `step`, `dispatch`, `build_request`,
 /// `checkpoint_context`) are not cancel-safe while they write: a write that has started completes
 /// even if the future is dropped, as under a timeout, but the history is not updated. A journal
 /// error is treated the same way, since the failed write may still have committed. Either way,
@@ -78,13 +77,8 @@ pub struct Session {
     pub(crate) restored: usize,
     pub(crate) inbox: Inbox,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
-    pub(crate) config: Arc<RuntimeConfig>,
     /// The latest reply appended; see [`last_reply`](Self::last_reply).
     pub(crate) last_reply: Option<LastReply>,
-    /// Replies [`sample`](Self::sample) drew from a request holding the whole history, with the
-    /// history's length then, so [`commit`](Self::commit) can tell whether their usage measures
-    /// it. Cleared by every change to the history; weak, so discarded samples are not kept alive.
-    pub(crate) measured_samples: std::sync::Mutex<Vec<(Weak<Message>, usize)>>,
     /// An append is being journaled. Still set when a session method is called, it means an
     /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
@@ -124,7 +118,7 @@ impl Session {
     /// Every journal record of this agent, in sequence order, as
     /// [`Journal::load`](crate::Journal::load) returns them: those of earlier runs, before a
     /// resume, and of this one. A policy reads back the custom events it recorded with
-    /// [`Cx::record`] with [`Record::custom`]. Empty without a journal.
+    /// [`Cx::record`] with [`Record::custom`]. Empty with a [`NoopJournal`](crate::NoopJournal).
     pub fn records(&self) -> BoxStream<'static, Result<Record>> {
         self.cx.inner.rt.journal().load(self.cx.agent_id())
     }
@@ -134,8 +128,8 @@ impl Session {
         &self.tools
     }
 
-    /// Append `message` to the history. With a journal installed, returns once the message is
-    /// journaled; a failed write is an [`Error::Journal`] and leaves the history unchanged.
+    /// Append `message` to the history. Returns once the message is journaled; a failed write is an
+    /// [`Error::Journal`] and leaves the history unchanged.
     ///
     /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses and
     /// `message` is not a [`Role::Tool`] message.
@@ -179,7 +173,7 @@ impl Session {
         }
         let event = crate::ContextCheckpoint {
             agent: self.cx.agent_id(),
-            version: 1,
+            version: crate::ContextCheckpoint::VERSION,
             lineage: self.cx.lineage().clone(),
             messages: replacement.clone(),
             turn: self.cx.turn(),
@@ -197,7 +191,6 @@ impl Session {
         } else {
             self.last_reply = None;
         }
-        self.measured_samples.lock().expect("measured samples").clear();
         self.history = replacement;
         self.appending = false;
         self.publish_snapshot();
@@ -229,7 +222,6 @@ impl Session {
         let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await;
         recorded?;
         self.appending = false;
-        self.measured_samples.lock().expect("measured samples").clear();
         if reply.is_some() {
             self.last_reply = reply;
         }
@@ -246,10 +238,10 @@ impl Session {
     }
 
     /// A request for the whole history, with the agent's tools and model params: the only way
-    /// to build one. It first runs the agent's context middleware ([`ContextUpdate`]) over the
-    /// history and, if the result differs, checkpoints it with
-    /// [`checkpoint_context`](Self::checkpoint_context), so the request reflects any compaction.
-    /// With no context layers it changes nothing.
+    /// to build a request for the history that runs context middleware. It first runs the agent's
+    /// context middleware ([`ContextUpdate`]) over the history and, if the result differs,
+    /// checkpoints it with [`checkpoint_context`](Self::checkpoint_context), so the request
+    /// reflects any compaction. With no context layers it changes nothing.
     ///
     /// Sub-agents the context middleware spawned are cancelled once the chain returns, and this
     /// waits for them. Call it outside any timeout or race: dropping it while the checkpoint is
@@ -313,7 +305,7 @@ impl Session {
     /// however they were added: by [`dispatch`](Self::dispatch), including the `cancelled` and
     /// `interrupted` results it appends when stopped, or with [`push`](Self::push). A tool use not
     /// answered yet has no entry. Empty when `outcome`'s message is not in the history, as for a
-    /// [`sample`](Self::sample) that was not committed.
+    /// [`sample`](Self::sample).
     pub fn tool_results(&self, outcome: &Outcome) -> Vec<&ToolResult> {
         let Some(at) = self.history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message)) else {
             return Vec::new();
@@ -331,7 +323,7 @@ impl Session {
             .collect()
     }
 
-    /// The latest reply that [`call`](Self::call) or [`commit`](Self::commit) appended, in this run
+    /// The latest reply that [`call`](Self::call) appended, in this run
     /// or, for a resumed agent, before it, even when other messages have followed it. A context
     /// checkpoint whose replacement does not end in the reply clears it. An assistant message
     /// added with [`push`](Self::push) is not a reply. When the reply's message
@@ -370,11 +362,15 @@ impl Session {
         }
     }
 
-    /// One model call, then [`dispatch`](Self::dispatch) of the reply's tool uses, whatever the
-    /// stop reason.
-    pub async fn step(&mut self, request: Request) -> Result<Outcome> {
+    /// One model call, then [`dispatch`](Self::dispatch) of the reply's tool uses, at most
+    /// `max_concurrency` at a time, whatever the stop reason.
+    pub async fn step(
+        &mut self,
+        request: Request,
+        max_concurrency: NonZeroUsize,
+    ) -> Result<Outcome> {
         let outcome = self.call(request).await?;
-        self.dispatch().await?;
+        self.dispatch(max_concurrency).await?;
         Ok(outcome)
     }
 
@@ -411,23 +407,6 @@ impl Session {
         result
     }
 
-    /// Append the reply of a [`sample`](Self::sample) as [`call`](Self::call) appends its own:
-    /// journaled with the sample's usage and stop reason, completing a turn, and announcing its
-    /// tool uses. The sample's [`ModelCallCompleted`] already reported the call.
-    ///
-    /// Any outcome is accepted, including one sampled before the history last changed: it is
-    /// appended as the reply to the history as it is now.
-    ///
-    /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses.
-    pub async fn commit(&mut self, outcome: &Outcome) -> Result<()> {
-        self.check_answered()?;
-        let measured =
-            self.measured_samples.lock().expect("measured samples").iter().any(|(m, len)| {
-                Weak::as_ptr(m) == Arc::as_ptr(&outcome.message) && *len == self.history.len()
-            });
-        self.append_reply(outcome, measured).await
-    }
-
     /// `measured`: the request that produced `outcome` held the whole history.
     async fn append_reply(&mut self, outcome: &Outcome, measured: bool) -> Result<()> {
         let usage = outcome.usage;
@@ -437,14 +416,6 @@ impl Session {
                 && usage.total_input().saturating_add(usage.output_tokens) > 0,
         };
         self.append(outcome.message.clone(), Some(reply)).await?;
-        for tu in outcome.tool_uses() {
-            self.cx.telemetry(ToolCallRequested {
-                agent: self.cx.agent_id(),
-                tool_use: tu.id.clone(),
-                name: tu.name.clone(),
-                input: tu.input.clone(),
-            });
-        }
         self.publish_snapshot();
         Ok(())
     }
@@ -452,25 +423,17 @@ impl Session {
     /// One model call through the model chain, as [`call`](Self::call) makes, whose reply is
     /// returned but not appended: the history, the journal, and the turn counter are unchanged.
     /// Middleware runs as for any call, so limits still apply and usage is still counted, and
-    /// [`ModelCallCompleted`] reports it. For drawing several candidate replies, concurrently if
-    /// wanted, or validating a reply before keeping it; append a kept reply with
-    /// [`commit`](Self::commit).
+    /// [`ModelCallCompleted`] reports it. For drawing candidate replies, concurrently if
+    /// wanted, or for a reply that is not part of the history, such as a summary.
     ///
     /// Unlike `call`, it does not require every tool use in `request` to be answered: the
-    /// request need not be the history. As for `call`, the tools `request` lets the model call
-    /// bind the reply, and they stay with it through clones and [`commit`](Self::commit).
+    /// request need not be the history.
     pub async fn sample(&self, request: Request) -> Result<Outcome> {
         self.check_consistent()?;
-        let measured = holds_history(&request, &self.history).then_some(self.history.len());
         let (cx, call) = self.cx.for_call();
         self.started(call, None);
         let result = self.run_model_chain(request, cx).await;
         self.ended(call, None, &result);
-        if let (Ok(outcome), Some(len)) = (&result, measured) {
-            let mut samples = self.measured_samples.lock().expect("measured samples");
-            samples.retain(|(m, _)| m.strong_count() > 0);
-            samples.push((Arc::downgrade(&outcome.message), len));
-        }
         result
     }
 
@@ -567,7 +530,7 @@ impl Session {
     }
 
     /// Answer the [unanswered tool uses](Self::unanswered_tool_uses): run them concurrently
-    /// through the tool chain, at most [`RuntimeConfig::max_tool_concurrency`] at a time, and
+    /// through the tool chain, at most `max_concurrency` at a time, and
     /// append each call's result as its own tool message as soon as the call finishes, failed
     /// calls included. Sub-agents a call spawned are cancelled when it returns, and its result
     /// waits until they have finished. Does nothing when every tool use is answered.
@@ -587,7 +550,7 @@ impl Session {
     /// the calls its journal left unanswered with `interrupted`. Either way, the sub-agents of
     /// every call have finished when this returns. Dropping this future aborts the calls, but
     /// then their sub-agents are only cancelled; the agent waits for them when it finishes.
-    pub async fn dispatch(&mut self) -> Result<()> {
+    pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {
         self.check_consistent()?;
         let calls = self.unanswered_tool_uses();
         if calls.is_empty() {
@@ -599,7 +562,7 @@ impl Session {
         // cannot be appended. A stopped task still closes its call's scope, and a call that
         // finished keeps its result while its sub-agents close.
         let stop = work.token.child_token();
-        let concurrency = self.config.max_tool_concurrency.get();
+        let concurrency = max_concurrency.get();
         let mut join_set: JoinSet<Result<ToolValue, ToolError>> = JoinSet::new();
         let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
         let mut answered = vec![false; calls.len()];
@@ -611,6 +574,12 @@ impl Session {
             }
             while next_call < calls.len() && join_set.len() < concurrency {
                 let call = &calls[next_call];
+                self.cx.telemetry(ToolCallStarted {
+                    agent: self.cx.agent_id(),
+                    tool_use: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                });
                 let chain = self.cx.inner.tool_chain.clone();
                 let call_stop = stop.child_token();
                 let cx = self.cx.for_tool_use(&call.id).stopped_by(call_stop.clone());
@@ -663,7 +632,7 @@ impl Session {
         // A shutdown is not a decision about this call; a resumed agent reads `INTERRUPTED`, as
         // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
-            Some(Stop::ShutDown) => INTERRUPTED,
+            Some(CancelCause::ShutDown) => INTERRUPTED,
             _ => "cancelled",
         };
         for (call, answered) in calls.iter().zip(answered) {
@@ -696,12 +665,12 @@ impl Session {
         let index = call_of_task[&task];
         let (content, is_error) = match result {
             // A tool that stopped because its call was stopped gets the result the stop writes.
-            Err(ToolError::Stopped(_)) if stop.is_cancelled() => {
+            Err(ToolError::Cancelled(_)) if stop.is_cancelled() => {
                 return Ok(());
             }
             Ok(value) => (value.into_content(), false),
             Err(ToolError::Failed(value)) => (value.into_content(), true),
-            Err(error @ ToolError::Stopped(_)) => (text_content(error.to_string()), true),
+            Err(error @ ToolError::Cancelled(_)) => (text_content(error.to_string()), true),
         };
         self.append_tool_result(&calls[index], content, is_error).await?;
         answered[index] = true;

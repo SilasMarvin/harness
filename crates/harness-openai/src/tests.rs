@@ -45,17 +45,17 @@ use crate::wire::ToolKind;
 use crate::wire::{self};
 
 fn provider() -> OpenAI {
-    OpenAI::builder().api_key("test").default_model("gpt-test").build().unwrap()
+    OpenAI::builder().api_key("test").model("gpt-test").build().unwrap()
 }
 
 fn provider_at(url: &str) -> OpenAI {
-    OpenAI::builder().api_key("test").default_model("gpt-test").base_url(url).build().unwrap()
+    OpenAI::builder().api_key("test").model("gpt-test").base_url(url).build().unwrap()
 }
 
 #[test]
-fn default_model_is_the_builders() {
+fn model_is_the_builders() {
     use harness_core::Provider;
-    assert_eq!(provider().default_model(), "gpt-test");
+    assert_eq!(provider().model(), "gpt-test");
 }
 
 fn request(messages: Vec<Arc<Message>>) -> Request {
@@ -796,12 +796,8 @@ fn request_asks_for_stream_usage() {
 
 #[test]
 fn request_without_stream_usage_sends_no_stream_options() {
-    let provider = OpenAI::builder()
-        .api_key("test")
-        .default_model("gpt-test")
-        .include_usage(false)
-        .build()
-        .unwrap();
+    let provider =
+        OpenAI::builder().api_key("test").model("gpt-test").include_usage(false).build().unwrap();
     let v = serde_json::to_value(provider.build_wire(&request(vec![])).unwrap()).unwrap();
     assert!(v.get("stream_options").is_none(), "{v}");
 }
@@ -1172,31 +1168,17 @@ fn extra_param_naming_a_provider_field_is_unsupported() {
 }
 
 #[test]
-fn max_tokens_is_sent_as_max_completion_tokens() {
-    let mut req = request(vec![Arc::new(Message::user("hi"))]);
-    req.params.max_tokens = Some(u64::from(u32::MAX) + 1);
-    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["max_completion_tokens"], u64::from(u32::MAX) + 1);
-    assert!(v.get("max_tokens").is_none(), "{v}");
-}
-
-#[test]
-fn max_tokens_defaults_to_the_builders() {
-    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+fn max_tokens_is_the_builders_and_sent_as_max_completion_tokens() {
+    let req = request(vec![Arc::new(Message::user("hi"))]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert!(v.get("max_completion_tokens").is_none(), "{v}");
 
-    let provider = OpenAI::builder()
-        .api_key("test")
-        .default_model("gpt-test")
-        .default_max_tokens(16_000)
-        .build()
-        .unwrap();
+    let max = u64::from(u32::MAX) + 1;
+    let provider =
+        OpenAI::builder().api_key("test").model("gpt-test").max_tokens(max).build().unwrap();
     let v = serde_json::to_value(provider.build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["max_completion_tokens"], 16_000);
-    req.params.max_tokens = Some(10);
-    let v = serde_json::to_value(provider.build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["max_completion_tokens"], 10);
+    assert_eq!(v["max_completion_tokens"], max);
+    assert!(v.get("max_tokens").is_none(), "{v}");
 }
 
 #[test]
@@ -1212,12 +1194,13 @@ fn fields_lists_every_serialized_field() {
     let mut req = request(vec![Arc::new(Message::user("hi"))]);
     req.params = ModelParams {
         temperature: Some(0.5),
-        max_tokens: Some(10),
         tool_choice: ToolChoice::Required,
         stop: vec!["x".into()],
         ..ModelParams::default()
     };
-    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    let provider =
+        OpenAI::builder().api_key("test").model("gpt-test").max_tokens(10).build().unwrap();
+    let v = serde_json::to_value(provider.build_wire(&req).unwrap()).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     let mut fields = wire::Request::FIELDS.to_vec();
     keys.sort();
@@ -1228,7 +1211,7 @@ fn fields_lists_every_serialized_field() {
 #[test]
 fn build_requires_an_api_key_and_a_model() {
     use crate::BuildError;
-    let err = OpenAI::builder().default_model("m").build().unwrap_err();
+    let err = OpenAI::builder().model("m").build().unwrap_err();
     assert!(matches!(err, BuildError::MissingCredential), "{err}");
     let err = OpenAI::builder().api_key("k").build().unwrap_err();
     assert!(matches!(err, BuildError::MissingModel), "{err}");
@@ -1236,7 +1219,7 @@ fn build_requires_an_api_key_and_a_model() {
 
 #[test]
 fn debug_output_omits_the_api_key() {
-    let p = OpenAI::builder().api_key("sk-secret").default_model("m").build().unwrap();
+    let p = OpenAI::builder().api_key("sk-secret").model("m").build().unwrap();
     assert!(!format!("{p:?}").contains("sk-secret"));
 }
 
@@ -1246,14 +1229,14 @@ fn from_env_reads_the_conventional_variables() {
         [("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", "http://x")].into();
     let p = crate::OpenAIBuilder::from_vars(|name| Ok(vars.get(name).map(|v| v.to_string())))
         .unwrap()
-        .default_model("m")
+        .model("m")
         .build()
         .unwrap();
     assert_eq!((p.api_key.as_str(), p.base_url.as_str()), ("k", "http://x"));
 
     let err = crate::OpenAIBuilder::from_vars(|_| Ok(Some(String::new())))
         .unwrap()
-        .default_model("m")
+        .model("m")
         .build()
         .unwrap_err();
     assert!(matches!(err, crate::BuildError::MissingCredential), "{err}");

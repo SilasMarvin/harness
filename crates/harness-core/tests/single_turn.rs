@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,14 +10,15 @@ use common::ToolLoop;
 use harness_core::Agent;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn single_turn_no_tools() {
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello world").streamed()]));
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello world").streamed(None)]));
 
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let mut handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
@@ -32,10 +34,10 @@ async fn single_turn_no_tools() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_emits_expected_event_sequence() {
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").streamed()]));
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").streamed(None)]));
 
-    let harness = Harness::builder().build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
 
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -58,12 +60,12 @@ async fn chat_emits_expected_event_sequence() {
 #[tokio::test]
 async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).streamed(),
+        Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).streamed(None),
         Step::text("done"),
     ]));
     let journal = Arc::new(harness_testing::MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(journal.clone()).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
@@ -82,29 +84,24 @@ async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
 }
 
 #[tokio::test]
-async fn an_unset_model_resolves_to_the_provider_default_before_the_attempt() {
-    for (model, expected) in [(None, ScriptedProvider::MODEL), (Some("chosen"), "chosen")] {
-        let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok")]));
-        let harness = Harness::builder().build();
-        let rx = harness.subscribe();
-        let params =
-            harness_core::ModelParams { model: model.map(Into::into), ..Default::default() };
-        let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).params(params);
-        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-        handle.join().await.unwrap();
-        let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+async fn each_attempt_reports_the_providers_model() {
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok")]));
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let agent = Agent::new(provider, Arc::new(ToolLoop));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
 
-        let attempted: Vec<&str> = events
-            .iter()
-            .filter_map(|e| match &**e {
-                Event::ModelAttemptStarted(a) => Some(a.model.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(attempted, [expected]);
-        assert_eq!(provider.requests()[0].params.model.as_deref(), Some(expected));
-        harness.shutdown().await;
-    }
+    let attempted: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match &**e {
+            Event::ModelAttemptStarted(a) => Some(a.model.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempted, [ScriptedProvider::MODEL]);
+    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -119,7 +116,7 @@ async fn the_handle_sums_the_agents_model_calls() {
         Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).usage(usage(10, 2, 0)),
         Step::text("done").usage(usage(5, 1, 7)),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();

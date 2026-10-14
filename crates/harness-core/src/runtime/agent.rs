@@ -13,9 +13,9 @@ use crate::content::Message;
 use crate::content::Role;
 use crate::context::Cx;
 use crate::context::Identity;
+use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
-use crate::error::Stop;
 use crate::event::AgentSpawned;
 use crate::event::ContextCheckpoint;
 use crate::event::Event;
@@ -410,9 +410,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             restored,
             inbox,
             snapshot_tx: snap_tx,
-            config: shared.config.clone(),
             last_reply,
-            measured_samples: Default::default(),
             appending: false,
             usage: usage.clone(),
         };
@@ -434,9 +432,11 @@ impl Terminal<Spawn> for SpawnTerminal {
                 }
                 let cause = agent_cx.cancel_cause();
                 // Sub-agents never outlive their parent.
-                agent_cx.inner.children.close_for(Stop::ParentFinished).await;
+                agent_cx.inner.children.close_for(CancelCause::ParentFinished).await;
                 let result = match result {
-                    Err(Error::Cancelled) if cause == Some(Stop::ShutDown) => Err(Error::ShutDown),
+                    Err(Error::Cancelled) if cause == Some(CancelCause::ShutDown) => {
+                        Err(Error::ShutDown)
+                    }
                     other => other,
                 };
                 let result = writer.finish(&shared, child_id, cause, result).await;

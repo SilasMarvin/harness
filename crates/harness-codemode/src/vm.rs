@@ -10,9 +10,9 @@ use std::time::SystemTime;
 use anyhow::anyhow;
 use anyhow::bail;
 use anyhow::ensure;
+use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Part;
-use harness_core::Stop;
 use harness_core::ToolError;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
@@ -92,14 +92,9 @@ pub struct Vm {
 }
 
 impl Vm {
-    /// Compile the embedded guest with the default [`Limits`]. Compiling takes a moment, so do it
-    /// once, during setup, and share the result.
-    pub fn new() -> Result<Self, BuildError> {
-        Self::with_limits(Limits::default())
-    }
-
-    /// Compile the embedded guest with `limits`.
-    pub fn with_limits(limits: Limits) -> Result<Self, BuildError> {
+    /// Compile the embedded guest with `limits`. Compiling takes a moment, so do it once, during
+    /// setup, and share the result.
+    pub fn new(limits: Limits) -> Result<Self, BuildError> {
         Self::from_guest(GUEST, limits)
     }
 
@@ -136,7 +131,7 @@ impl Vm {
         let failure = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                Err(ToolError::Stopped(cx.cancel_cause().unwrap_or(Stop::Cancelled)))
+                Err(ToolError::Cancelled(cx.cancel_cause().unwrap_or(CancelCause::Cancelled)))
             }
             result = tokio::time::timeout(timeout, execute) => Ok(match result {
                 Err(_) => Some(format!("the program ran past its {} ms timeout", timeout.as_millis())),

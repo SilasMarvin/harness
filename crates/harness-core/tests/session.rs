@@ -1,6 +1,7 @@
 //! Session invariants: every tool use in the history gets answered, the history stays valid
 //! provider input, and agents emit only their own telemetry.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,6 +16,7 @@ use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Result;
@@ -22,12 +24,12 @@ use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::ToolUse;
-use harness_core::transcript;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::check_tool_pairing;
+use harness_testing::transcript;
 use serde_json::json;
 
 /// Steps once and returns the reply.
@@ -35,16 +37,20 @@ struct StepOnce;
 
 #[async_trait]
 impl Policy for StepOnce {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "StepOnce".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
-        Ok(session.step(request).await?.message)
+        Ok(session.step(request, NonZeroUsize::new(16).unwrap()).await?.message)
     }
 }
 
 /// Runs `agent` under a journal and returns its result and journaled history.
 async fn run(agent: Agent) -> (Result<Arc<Message>>, Vec<Arc<Message>>) {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
     let result = handle.join().await;
@@ -97,26 +103,14 @@ struct ShapedStep(fn(&mut harness_core::Request));
 
 #[async_trait]
 impl Policy for ShapedStep {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ShapedStep".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut request = session.build_request().await?;
         (self.0)(&mut request);
-        session.step(request).await?;
-        Ok(session.history().last().unwrap().clone())
-    }
-}
-
-/// Samples with only `noop` offered, commits an edited copy of the reply, and dispatches.
-struct CommitEdited;
-
-#[async_trait]
-impl Policy for CommitEdited {
-    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let mut request = session.build_request().await?;
-        request.tools.retain(|t| t.name == "noop");
-        let mut edited = session.sample(request).await?;
-        edited.message = Arc::new((*edited.message).clone());
-        session.commit(&edited).await?;
-        session.dispatch().await?;
+        session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         Ok(session.history().last().unwrap().clone())
     }
 }
@@ -127,25 +121,16 @@ struct PushAfterNarrowed;
 
 #[async_trait]
 impl Policy for PushAfterNarrowed {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PushAfterNarrowed".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut request = session.build_request().await?;
         request.tools.retain(|t| t.name == "noop");
-        session.step(request).await?;
+        session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         session.push(echo_use("c2")).await?;
-        session.dispatch().await?;
-        Ok(session.history().last().unwrap().clone())
-    }
-}
-
-/// Commits a reply it built itself, using `echo`, and dispatches it.
-struct CommitBuilt;
-
-#[async_trait]
-impl Policy for CommitBuilt {
-    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let usage = harness_core::Usage::default();
-        session.commit(&Outcome::new(Arc::new(echo_use("c1")), StopReason::ToolUse, usage)).await?;
-        session.dispatch().await?;
+        session.dispatch(NonZeroUsize::new(16).unwrap()).await?;
         Ok(session.history().last().unwrap().clone())
     }
 }
@@ -205,18 +190,10 @@ async fn the_request_binds_which_tool_uses_run() {
     let (result, _) = run(shaped(named)).await;
     assert_eq!(answer(&result.unwrap()), ran, "the named tool runs");
 
-    let committed =
-        Agent::new(Arc::new(ScriptedProvider::new(vec![echo()])), Arc::new(CommitEdited));
-    let (result, _) = run(tools(committed)).await;
-    assert!(refused(answer(&result.unwrap())), "an edited sample keeps its request's tools");
-
     let pushed =
         Agent::new(Arc::new(ScriptedProvider::new(vec![echo()])), Arc::new(PushAfterNarrowed));
     let (result, _) = run(tools(pushed)).await;
     assert_eq!(answer(&result.unwrap()), ran, "a pushed message runs every tool");
-    let built = Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(CommitBuilt));
-    let (result, _) = run(tools(built)).await;
-    assert_eq!(answer(&result.unwrap()), ran, "an outcome built with Outcome::new runs every tool");
 
     let advisory = shaped(|_| {}).layer_model(Arc::new(DropTools));
     let (result, _) = run(advisory).await;
@@ -253,6 +230,10 @@ async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
     struct CallTwice;
     #[async_trait]
     impl Policy for CallTwice {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "CallTwice".into()
+        }
+
         async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             let request = session.build_request().await?;
             session.call(request).await?;
@@ -288,8 +269,8 @@ impl harness_core::CustomEvent for Progress {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn emit_sends_the_agents_custom_event_as_telemetry() {
-    let harness = Harness::builder().build();
-    let mut events = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let cx = Cx::for_test(&harness);
 
     cx.emit(&Progress { done: 3 }).unwrap();
@@ -306,6 +287,10 @@ struct CallUntilOk;
 
 #[async_trait]
 impl Policy for CallUntilOk {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CallUntilOk".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut turns = Vec::new();
         loop {
@@ -323,8 +308,8 @@ impl Policy for CallUntilOk {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_call_counts_no_turn_and_reports_the_turn_it_attempted() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::error("boom"), Step::text("ok")]));
-    let harness = Harness::builder().build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(CallUntilOk));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "0,1");
@@ -349,8 +334,8 @@ async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
         Step::text("done"),
     ]));
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(journal.clone()).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(StepOnce)).tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
@@ -373,9 +358,9 @@ async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
         panic!("{:?}", completed)
     };
     assert_eq!((completed.turn, completed.usage), (Some(1), usage));
-    let requested = find("tool_call_requested").unwrap();
-    let Event::ToolCallRequested(requested) = requested.as_ref() else { panic!("{:?}", requested) };
-    assert_eq!(requested.input, json!({"text": "hi"}));
+    let started = find("tool_call_started").unwrap();
+    let Event::ToolCallStarted(started) = started.as_ref() else { panic!("{:?}", started) };
+    assert_eq!(started.input, json!({"text": "hi"}));
     let done = find("tool_call_completed").unwrap();
     let Event::ToolCallCompleted(done) = done.as_ref() else { panic!("{:?}", done) };
     assert_eq!(
@@ -390,6 +375,10 @@ struct SampleTwice;
 
 #[async_trait]
 impl Policy for SampleTwice {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SampleTwice".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let first = session.sample(request).await?;
@@ -409,8 +398,8 @@ async fn sample_calls_the_model_without_appending() {
     let usage = harness_core::Usage { input_tokens: 2, output_tokens: 1, ..Default::default() };
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::text("a").usage(usage), Step::text("b")]));
-    let harness = Harness::builder().build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(SampleTwice));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "b");
@@ -445,30 +434,33 @@ impl Middleware<ModelCall> for FailFirstAttempt {
     }
 }
 
-/// Samples twice concurrently and commits the first.
+/// Samples twice concurrently and returns the first.
 struct TwoSamples;
 
 #[async_trait]
 impl Policy for TwoSamples {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "TwoSamples".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let (a, b) = tokio::join!(session.sample(request.clone()), session.sample(request));
         let (a, _b) = (a?, b?);
-        session.commit(&a).await?;
         Ok(a.message)
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_samples_number_their_attempts_separately_and_commit_keeps_usage() {
+async fn concurrent_samples_number_their_attempts_separately_and_append_nothing() {
     let usage = harness_core::Usage { input_tokens: 4, output_tokens: 2, ..Default::default() };
     let provider = Arc::new(ScriptedProvider::new(vec![
         Step::text("a").usage(usage),
         Step::text("b").usage(usage),
     ]));
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(journal.clone()).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(TwoSamples)).layer_model(Arc::new(FailFirstAttempt));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
@@ -496,8 +488,8 @@ async fn concurrent_samples_number_their_attempts_separately_and_commit_keeps_us
         })
         .map(|m| m.usage)
         .collect();
-    assert_eq!(appended, [None, Some(usage)], "the committed sample keeps its usage");
-    assert_eq!(handle.snapshot().turn, 1);
+    assert_eq!(appended, [None], "only the prompt is appended");
+    assert_eq!(handle.snapshot().turn, 0);
     harness.shutdown().await;
 }
 
@@ -513,7 +505,7 @@ impl Middleware<ModelCall> for Stuck {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_ends_a_model_call_whatever_its_middleware_waits_on() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(StepOnce))
         .layer_model(Arc::new(Stuck));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -549,6 +541,10 @@ struct AbandonPush;
 
 #[async_trait]
 impl Policy for AbandonPush {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AbandonPush".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let abandoned = std::time::Duration::from_millis(10);
         let first = tokio::time::timeout(abandoned, session.push(Message::user("a"))).await;
@@ -561,7 +557,7 @@ impl Policy for AbandonPush {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_append_dropped_mid_write_fails_every_later_append() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(Arc::new(SlowJournal(journal.clone()))).build();
+    let harness = Harness::builder(Arc::new(SlowJournal(journal.clone()))).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(AbandonPush));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     let result = handle.join().await;
@@ -601,6 +597,10 @@ struct AnswerThreeWays;
 
 #[async_trait]
 impl Policy for AnswerThreeWays {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AnswerThreeWays".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let results = |session: &Session, outcome: &Outcome| -> Vec<(String, String, bool)> {
             let results = session.tool_results(outcome).into_iter();
@@ -622,7 +622,8 @@ impl Policy for AnswerThreeWays {
         session.push(Message::tool_results(vec![pushed])).await?;
         assert_eq!(results(session, &outcome), [("p".into(), "pushed".into(), false)]);
 
-        assert!(matches!(session.dispatch().await, Err(Error::Cancelled)));
+        let one_at_a_time = NonZeroUsize::MIN;
+        assert!(matches!(session.dispatch(one_at_a_time).await, Err(Error::Cancelled)));
         assert_eq!(
             results(session, &outcome),
             [
@@ -646,11 +647,7 @@ async fn tool_results_answer_a_reply_in_tool_use_order_however_each_was_added() 
         ])
     };
     let provider = Arc::new(ScriptedProvider::new(vec![uses(), uses()]));
-    let one_at_a_time = harness_core::RuntimeConfig {
-        max_tool_concurrency: std::num::NonZeroUsize::MIN,
-        ..Default::default()
-    };
-    let harness = Harness::builder().config(one_at_a_time).build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let entered = Arc::new(tokio::sync::Notify::new());
     let agent = Agent::new(provider, Arc::new(AnswerThreeWays))
         .tool(Arc::new(EchoTool))
@@ -668,6 +665,10 @@ struct ReportRestored;
 
 #[async_trait]
 impl Policy for ReportRestored {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ReportRestored".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let report = format!("{} of {}", session.restored(), session.history().len());
         Ok(Arc::new(Message::assistant(report)))
@@ -679,6 +680,10 @@ struct CallOnce;
 
 #[async_trait]
 impl Policy for CallOnce {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CallOnce".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         Ok(session.call(request).await?.message)
@@ -687,7 +692,7 @@ impl Policy for CallOnce {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_counts_the_journaled_history_and_its_repair_but_not_new_input() {
-    let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
     let report =
         || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ReportRestored));
     let fresh = harness.spawn(report().instructions("be brief")).prompt("go").execute().await;

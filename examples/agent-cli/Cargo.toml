@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Minimal working agent CLI: takes one prompt, runs an agent equipped with read_file, write_file, edit, bash, and task tools, prints the final assistant text."
+description = "A coding agent for one prompt, with the file and shell tools, a task tool for sub-agents, and every event printed as it streams."
 
 [[bin]]
 name = "agent-cli"

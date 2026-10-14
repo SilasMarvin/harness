@@ -1,5 +1,6 @@
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -19,14 +20,15 @@ use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::Policy;
-use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolCall;
 use harness_core::ToolCallReq;
@@ -34,10 +36,9 @@ use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
-use harness_middleware::Approval;
-use harness_middleware::Approver;
-use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -82,24 +83,32 @@ impl Middleware<ToolCall> for Audit {
         next.run(call).await
     }
 }
+/// Refuses the calls the fixture marks as denied.
 struct Gate;
 #[async_trait]
-impl Approver for Gate {
-    async fn approve(&self, call: &ToolCallReq) -> Decision {
+impl Middleware<ToolCall> for Gate {
+    async fn handle(
+        &self,
+        call: ToolCallReq,
+        next: Next<ToolCall>,
+    ) -> harness_core::Result<ToolValue, ToolError> {
         if call.name == "deny" {
-            Decision::Deny("fixture denied".into())
-        } else {
-            Decision::Approve
+            return Err(ToolError::message("fixture denied"));
         }
+        next.run(call).await
     }
 }
 struct Once;
 #[async_trait]
 impl Policy for Once {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Once".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
-        session.dispatch().await?;
+        session.dispatch(NonZeroUsize::MIN).await?;
         Ok(session.history().last().unwrap().clone())
     }
 }
@@ -113,7 +122,7 @@ fn vm() -> Result<Arc<Vm>> {
         image_decoded_bytes: 12 * 1024,
         ..Default::default()
     };
-    Ok(Arc::new(Vm::with_limits(limits)?))
+    Ok(Arc::new(Vm::new(limits)?))
 }
 fn setup(
     vm: Arc<Vm>,
@@ -122,15 +131,10 @@ fn setup(
     trace: Arc<Trace>,
 ) -> (Harness, Agent, Arc<MemoryJournal>, Arc<ScriptedProvider>) {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder()
-        .journal(journal.clone())
-        .config(RuntimeConfig {
-            max_tool_concurrency: std::num::NonZeroUsize::new(1).unwrap(),
-            ..Default::default()
-        })
+    let harness = Harness::builder(journal.clone())
         .layer_tool(Arc::new(Audit(trace.clone(), "runtime")))
         .layer_tool(Arc::new(SchemaValidation::new()))
-        .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
+        .layer_tool(Arc::new(Gate))
         .build();
     let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
         "async-code",
@@ -345,7 +349,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     let trace = Arc::new(Trace::default());
     let child = Agent::new(
         Arc::new(ScriptedProvider::new([Step::text("child done"), Step::text("child done")])),
-        Arc::new(harness_policies::Chat::new()),
+        Arc::new(harness_policies::Chat::new(turns())),
     )
     .layer_model(Arc::new(ChildModel(trace.clone(), Some(Arc::new(Barrier::new(2))))));
     let task: Arc<dyn DynTool> =
@@ -372,9 +376,11 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     }
 
     let trace = Arc::new(Trace::default());
-    let child =
-        Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(harness_policies::Chat::new()))
-            .layer_model(Arc::new(ChildModel(trace.clone(), None)));
+    let child = Agent::new(
+        Arc::new(ScriptedProvider::new([])),
+        Arc::new(harness_policies::Chat::new(turns())),
+    )
+    .layer_model(Arc::new(ChildModel(trace.clone(), None)));
     let mut tools = local(&["wait_child"], trace.clone());
     tools.push(Arc::new(harness_tools::TaskTool::new("task", "Run a child agent.", child)));
     let (content, error) = execute(
@@ -506,7 +512,7 @@ async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_fills_its_output_still_reports_the_calls_it_left_running() -> Result<()> {
-    let vm = Vm::with_limits(Limits { max_blocks: 4, max_images: 4, ..Default::default() })?;
+    let vm = Vm::new(Limits { max_blocks: 4, max_images: 4, ..Default::default() })?;
     let trace = Arc::new(Trace::default());
     let (content, error) = execute(
         Arc::new(vm),
@@ -531,6 +537,10 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
     struct WaitForCancel;
     #[async_trait]
     impl Policy for WaitForCancel {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "WaitForCancel".into()
+        }
+
         async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             session.cx().cancel_token().cancelled().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -554,7 +564,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
             json!({})
         }
         async fn invoke(&self, _: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
-            let child = cx.spawn(self.child.clone()).execute().await?;
+            let child = cx.spawn(self.child.clone(), Lifetime::Call).execute().await?;
             *self.spawned.lock().unwrap() = Some(child.id());
             Ok(ToolValue::text("spawned"))
         }
@@ -562,7 +572,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
 
     let vm = vm()?;
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let child = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(WaitForCancel));
     let tool = Arc::new(SpawnAndReturn { child, spawned: Mutex::new(None) });
     let code = common::code_tool(vm, vec![tool.clone()]).build()?;
@@ -619,7 +629,7 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
 
     let finished = Arc::new(Mutex::new(None));
     let code = common::code_tool(vm()?, vec![Arc::new(Nap(finished.clone()))]).build()?;
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let started = std::time::Instant::now();
     let source =
         "const nap=tools.nap({}); const t=Date.now(); while(Date.now()-t<300){} return await nap;";
@@ -632,4 +642,12 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
         "the call waited for the program to await it: finished after {finished:?}"
     );
     Ok(())
+}
+
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    }
 }

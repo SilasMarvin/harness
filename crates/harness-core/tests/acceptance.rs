@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -17,10 +18,12 @@ use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Lifetime;
 use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::Provider;
 use harness_core::Record;
@@ -35,11 +38,11 @@ use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
-use harness_core::transcript;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
+use harness_testing::transcript;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -48,7 +51,7 @@ async fn tool_round_trip() {
         Step::tool_call("call_1", "echo", json!({"text": "ping"})),
         Step::text("done"),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut agent = Agent::new(provider, Arc::new(ToolLoop));
     agent = agent.tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).prompt("use echo").execute().await.unwrap();
@@ -68,9 +71,9 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
         Step::tool_calls(vec![("c1", "echo", json!({"text": "hi"})), ("c2", "ghost", json!({}))]),
         Step::text("done"),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mut handle = harness.spawn(agent).prompt("do both").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
@@ -126,7 +129,7 @@ async fn tool_panic_isolated() {
         Step::tool_call("call_1", "boom", json!({})),
         Step::text("survived"),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(PanicTool));
     let mut handle = harness.spawn(agent).prompt("explode").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
@@ -169,7 +172,7 @@ async fn tool_error_surfaces_as_is_error_result() {
         Step::tool_call("c1", "errtool", json!({})),
         Step::text("recovered"),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(ErrTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
@@ -209,7 +212,7 @@ async fn core_does_not_validate_tool_input() {
         Step::tool_call("c1", "strict", json!({})),
         Step::text("done"),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(Strict));
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
     let (text, is_error) = last_tool_result(&provider);
@@ -229,7 +232,7 @@ async fn tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments() {
             Step::tool_call("c1", "echo", raw.clone()),
             Step::text("done"),
         ]));
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
         harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
         let (text, is_error) = last_tool_result(&provider);
@@ -248,7 +251,7 @@ async fn parallel_tool_calls_run_concurrently() {
         Step::tool_calls(vec![("a", "slow", json!({})), ("b", "slow", json!({}))]),
         Step::text("done"),
     ]));
-    let harness = Harness::builder().config(harness_core::RuntimeConfig::default()).build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_millis(150) }));
     let start = std::time::Instant::now();
@@ -272,8 +275,8 @@ async fn parallel_tool_calls_run_concurrently() {
 #[tokio::test(flavor = "multi_thread")]
 async fn message_appended_fold_reconstructs_history() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello")]));
-    let harness = Harness::builder().build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let mut handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let _ = handle.join().await.unwrap();
@@ -313,7 +316,7 @@ async fn model_middleware_error_fails_agent() {
         async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
             if req.cx.turn() >= 1 {
                 return Err(harness_core::Error::BudgetExceeded {
-                    limit: harness_core::Limit::Turns,
+                    limit: "turns".into(),
                     max: 0,
                     spent: 0,
                 });
@@ -326,7 +329,7 @@ async fn model_middleware_error_fails_agent() {
         Step::tool_call("c1", "echo", json!({"text": "a"})),
         Step::text("b"),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(EchoTool))
         .layer_model(Arc::new(TurnLimit))
@@ -353,7 +356,7 @@ async fn middleware_order_is_runtime_then_agent() {
     }
 
     let log = Arc::new(Mutex::new(Vec::new()));
-    let harness = Harness::builder()
+    let harness = Harness::builder(Arc::new(NoopJournal))
         .layer_model(Arc::new(Record("runtime-1", log.clone())))
         .layer_model(Arc::new(Record("runtime-2", log.clone())))
         .build();
@@ -384,7 +387,7 @@ async fn a_layer_spawn_middleware_adds_runs_innermost() {
     }
 
     let log = Arc::new(Mutex::new(Vec::new()));
-    let harness = Harness::builder()
+    let harness = Harness::builder(Arc::new(NoopJournal))
         .layer_spawn(Arc::new(AddLayer(log.clone())))
         .layer_model(Arc::new(Record("runtime", log.clone())))
         .build();
@@ -411,7 +414,7 @@ async fn model_middleware_can_fall_back_to_another_provider() {
 
     let primary = Arc::new(ScriptedProvider::new([Step::error("overloaded")]));
     let backup = Arc::new(ScriptedProvider::new([Step::text("from backup")]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(primary.clone(), Arc::new(ToolLoop))
         .layer_model(Arc::new(Fallback(backup.clone())));
     let msg = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
@@ -449,7 +452,7 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
         ]),
         Step::text("done"),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(EchoTool))
         .layer_tool(Arc::new(AliasAndAnswer));
@@ -475,80 +478,6 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn runtime_extensions_reach_tools_in_every_agent() {
-    struct Greeting(&'static str);
-
-    struct ReadGreeting;
-    #[async_trait]
-    impl DynTool for ReadGreeting {
-        fn spec(&self) -> ToolSpec {
-            ToolSpec {
-                name: "greeting".into(),
-                description: "Return a greeting.".into(),
-                schema: json!({"type": "object"}),
-            }
-        }
-        fn output_schema(&self) -> serde_json::Value {
-            json!({})
-        }
-        async fn invoke(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
-            let greeting = cx.extension::<Greeting>().map_or("missing", |g| g.0);
-            Ok(ToolValue::text(greeting))
-        }
-    }
-
-    /// Spawns `agent` as a sub-agent via `cx.spawn` and returns its final text.
-    struct Delegate(Agent);
-    #[async_trait]
-    impl DynTool for Delegate {
-        fn spec(&self) -> ToolSpec {
-            ToolSpec {
-                name: "delegate".into(),
-                description: "Delegate to a sub-agent.".into(),
-                schema: json!({"type": "object"}),
-            }
-        }
-        fn output_schema(&self) -> serde_json::Value {
-            json!({})
-        }
-        async fn invoke(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
-            let msg = cx.spawn(self.0.clone()).prompt("go").execute().await?.join().await?;
-            Ok(ToolValue::text(msg.text()))
-        }
-    }
-
-    let sub_provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("s1", "greeting", json!({})),
-        Step::text("sub done"),
-    ]));
-    let sub = Agent::new(sub_provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(ReadGreeting));
-
-    let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_calls(vec![("c1", "greeting", json!({})), ("c2", "delegate", json!({}))]),
-        Step::text("done"),
-    ]));
-    let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
-        .tool(Arc::new(ReadGreeting))
-        .tool(Arc::new(Delegate(sub)));
-    let harness = Harness::builder().extension(Greeting("hello")).build();
-    harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
-
-    let requests = provider.requests();
-    let greeting = requests[1]
-        .messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        .find(|r| r.id == "c1")
-        .unwrap();
-    assert_eq!(render_text(&greeting.content), "hello");
-
-    let (sub_text, sub_error) = last_tool_result(&sub_provider);
-    assert!(!sub_error);
-    assert_eq!(sub_text, "hello");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn spawn_middleware_sees_parent_and_depth() {
     type SpawnLog = Arc<Mutex<Vec<(Option<AgentId>, u32)>>>;
     struct RecordSpawn(SpawnLog);
@@ -561,11 +490,13 @@ async fn spawn_middleware_sees_parent_and_depth() {
     }
 
     let log = Arc::new(Mutex::new(Vec::new()));
-    let harness = Harness::builder().layer_spawn(Arc::new(RecordSpawn(log.clone()))).build();
+    let harness = Harness::builder(Arc::new(NoopJournal))
+        .layer_spawn(Arc::new(RecordSpawn(log.clone())))
+        .build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ToolLoop));
     let cx = harness_core::Cx::for_test(&harness);
     let parent = cx.agent_id();
-    let handle = cx.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = cx.spawn(agent, Lifetime::Agent).prompt("go").execute().await.unwrap();
     drop(handle);
     assert_eq!(*log.lock().unwrap(), vec![(Some(parent), cx.lineage().depth() + 1)]);
     harness.shutdown().await;
@@ -599,7 +530,7 @@ async fn cancel_mid_tool() {
     // Cancelling mid-dispatch must yield Err(Cancelled) and abort the
     // in-flight tool task within a small deadline.
     let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "slow", json!({}))]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(5) }));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -626,7 +557,7 @@ async fn harness_resume_replays_journal_into_history() {
         Step::text("done-1"),
     ]));
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let agent1 = Agent::new(provider1, Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
     let mut handle1 = harness.spawn(agent1).prompt("go").execute().await.unwrap();
     let id = handle1.id();
@@ -652,7 +583,7 @@ async fn harness_resume_replays_journal_into_history() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_without_seed_starts_with_only_the_instructions() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ToolLoop));
     let handle = harness.spawn(agent.clone()).execute().await.unwrap();
     assert!(handle.snapshot().history.is_empty());

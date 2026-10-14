@@ -20,7 +20,14 @@ use crate::error::failed;
 use crate::error::invalid_arguments;
 
 // Description adapted from Pi; see THIRD_PARTY_NOTICES.
-const DESCRIPTION: &str = "Read the contents of a regular UTF-8 text file within the configured file-size limit (10 MiB by default). Returns text with one-based line numbers; offset is zero-based. Output is truncated to the configured line or byte limit (2000 lines or 64 KiB by default, whichever is hit first), plus a continuation footer. Use offset/limit for large files. If a line is partially returned, its omitted text cannot be retrieved by advancing offset.";
+fn description(options: &ReadFileOptions) -> String {
+    format!(
+        "Read the contents of a regular UTF-8 text file of at most {}. Returns text with one-based line numbers; offset is zero-based. Output is truncated to {} lines or {}, whichever is hit first, plus a continuation footer. Use offset/limit for large files. If a line is partially returned, its omitted text cannot be retrieved by advancing offset.",
+        crate::byte_size(options.files.max_file_bytes),
+        options.max_lines,
+        crate::byte_size(options.max_output_bytes as u64),
+    )
+}
 
 #[cfg(test)]
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -50,6 +57,7 @@ pub struct ReadFileInput {
 pub struct ReadFileTool {
     cwd: PathBuf,
     options: ReadFileOptions,
+    description: String,
 }
 
 /// File and rendered text limits for [`ReadFileTool`].
@@ -74,23 +82,16 @@ impl Default for ReadFileOptions {
 }
 
 impl ReadFileTool {
-    /// Creates an unconfined reader with default limits and an absolute working directory.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, BuildError> {
-        Self::with_options(cwd, ReadFileOptions::default())
-    }
-
-    /// Creates a reader with explicit resource limits.
-    pub fn with_options(
-        cwd: impl Into<PathBuf>,
-        options: ReadFileOptions,
-    ) -> Result<Self, BuildError> {
+    /// Creates an unconfined reader with an absolute working directory and `options`.
+    pub fn new(cwd: impl Into<PathBuf>, options: ReadFileOptions) -> Result<Self, BuildError> {
         options.files.validate()?;
         if options.max_lines == 0 || options.max_output_bytes < 128 {
             return Err(BuildError::InvalidOptions(
                 "max_lines must be positive and max_output_bytes at least 128".into(),
             ));
         }
-        Ok(Self { cwd: crate::filesystem::working_directory(cwd.into())?, options })
+        let description = description(&options);
+        Ok(Self { cwd: crate::filesystem::working_directory(cwd.into())?, options, description })
     }
 
     /// The path a call with `file_path` acts on: an absolute path as given, a relative one joined
@@ -109,7 +110,7 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        DESCRIPTION
+        &self.description
     }
 
     fn schema(&self) -> Value {

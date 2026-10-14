@@ -6,6 +6,7 @@
 // "never used" warnings rather than scatter `#[allow(dead_code)]` on each item.
 #![allow(dead_code)]
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,15 +22,34 @@ use serde_json::json;
 pub const INTERRUPTED: &str =
     "interrupted: the process stopped while this call ran; it may or may not have taken effect";
 
-/// Calls the model and dispatches tool calls until the model ends its turn.
+/// Calls the model and dispatches tool calls, at most 16 at a time, until the model ends its turn.
 pub struct ToolLoop;
 
 #[async_trait]
 impl Policy for ToolLoop {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ToolLoop".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        ToolLoopAt(NonZeroUsize::new(16).unwrap()).run(session).await
+    }
+}
+
+/// Calls the model and dispatches tool calls, at most the given number at a time, until the model
+/// ends its turn.
+pub struct ToolLoopAt(pub NonZeroUsize);
+
+#[async_trait]
+impl Policy for ToolLoopAt {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ToolLoopAt".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         loop {
             let request = session.build_request().await?;
-            let outcome = session.step(request).await?;
+            let outcome = session.step(request, self.0).await?;
             if outcome.stop == StopReason::EndTurn {
                 return Ok(outcome.message);
             }

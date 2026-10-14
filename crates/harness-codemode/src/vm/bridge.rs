@@ -292,7 +292,7 @@ fn encode(
             // A failure's value goes with its message when the bridge has room for both.
             let value = match &error {
                 ToolError::Failed(value) => value.to_json().unwrap_or(Value::Null),
-                ToolError::Stopped(_) => Value::Null,
+                ToolError::Cancelled(_) => Value::Null,
             };
             let room = cap.saturating_sub(message.len() * 6 + 64);
             let mut counter = ByteCounter { remaining: room, written: 0 };

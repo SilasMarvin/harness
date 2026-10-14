@@ -30,13 +30,13 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
+use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
-use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::Text;
@@ -286,10 +286,15 @@ async fn wait_for_driver(released: &Notify, token: &CancellationToken) {
 /// probe.
 struct Loop {
     probe: Arc<Probe>,
+    concurrency: NonZeroUsize,
 }
 
 #[async_trait]
 impl Policy for Loop {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Loop".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         *self.probe.lineage.lock().unwrap() = Some((cx.lineage().clone(), cx.lineage().depth()));
@@ -297,13 +302,13 @@ impl Policy for Loop {
         if self.probe.pause_at_start.load(Ordering::SeqCst) {
             wait_for_driver(&self.probe.released, &cx.cancel_token()).await;
         }
-        let result = drive(session).await;
+        let result = drive(session, self.concurrency).await;
         *self.probe.live.lock().unwrap() = Some(session.history().to_vec());
         result
     }
 }
 
-async fn drive(session: &mut Session) -> Result<Arc<Message>> {
+async fn drive(session: &mut Session, concurrency: NonZeroUsize) -> Result<Arc<Message>> {
     loop {
         if matches!(session.try_recv(), Err(Error::Closed)) {
             return Ok(session
@@ -312,7 +317,7 @@ async fn drive(session: &mut Session) -> Result<Arc<Message>> {
                 .unwrap_or_else(|| Arc::new(Message::assistant(""))));
         }
         let request = session.build_request().await?;
-        let outcome = session.step(request).await?;
+        let outcome = session.step(request, concurrency).await?;
         if outcome.stop == StopReason::EndTurn {
             return Ok(outcome.message);
         }
@@ -360,8 +365,8 @@ impl DynTool for PlanTool {
     }
 }
 
-fn agent(provider: Arc<ScriptedProvider>, probe: &Arc<Probe>) -> Agent {
-    let mut agent = Agent::new(provider, Arc::new(Loop { probe: probe.clone() }));
+fn agent(provider: Arc<ScriptedProvider>, probe: &Arc<Probe>, concurrency: NonZeroUsize) -> Agent {
+    let mut agent = Agent::new(provider, Arc::new(Loop { probe: probe.clone(), concurrency }));
     for kind in ToolKind::ALL {
         agent = agent.tool(Arc::new(PlanTool { kind, probe: probe.clone() }));
     }
@@ -407,7 +412,7 @@ impl Journal for StopJournal {
 }
 
 async fn journaled_history(journal: &MemoryJournal, id: AgentId) -> Vec<Arc<Message>> {
-    harness_core::transcript(journal.load(id).try_collect::<Vec<_>>().await.unwrap())
+    harness_testing::transcript(journal.load(id).try_collect::<Vec<_>>().await.unwrap())
 }
 
 fn as_json(messages: &[Arc<Message>]) -> Vec<Value> {
@@ -601,16 +606,17 @@ async fn run_case(plan: Plan) {
     let (probe, mut from_probe) = Probe::new(trigger.clone());
     let journal =
         Arc::new(StopJournal { inner: memory.clone(), probe: probe.clone(), attempts: 0.into() });
-    let config = RuntimeConfig {
-        max_tool_concurrency: NonZeroUsize::new(plan.concurrency).unwrap(),
-        ..Default::default()
-    };
-    let harness = Harness::builder().journal(journal.clone()).config(config).build();
+    let concurrency = NonZeroUsize::new(plan.concurrency).unwrap();
+    let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new(script(&plan.steps, 0)));
 
     let parent = probe.parent.get_or_init(|| Cx::for_test(&harness));
     let lineage = parent.lineage().child(parent.agent_id());
-    let spawned = parent.spawn(agent(provider.clone(), &probe)).prompt("go").execute().await;
+    let spawned = parent
+        .spawn(agent(provider.clone(), &probe, concurrency), Lifetime::Agent)
+        .prompt("go")
+        .execute()
+        .await;
     if fail_after == Some(0) {
         assert!(matches!(spawned, Err(Error::Journal(_))), "spawn: {:?}", spawned.err());
         assert!(memory.records().is_empty());
@@ -667,8 +673,8 @@ async fn run_case(plan: Plan) {
         );
         assert_eq!(finished.error, result.as_ref().err().map(|e| e.to_string()));
         let expected_cause = match fired {
-            Some(StopKind::Cancel) => Some(harness_core::Stop::Cancelled),
-            Some(StopKind::Shutdown) => Some(harness_core::Stop::ShutDown),
+            Some(StopKind::Cancel) => Some(harness_core::CancelCause::Cancelled),
+            Some(StopKind::Shutdown) => Some(harness_core::CancelCause::ShutDown),
             _ => None,
         };
         assert_eq!(finished.cancel_cause, expected_cause, "result {outcome}");
@@ -700,9 +706,9 @@ async fn run_case(plan: Plan) {
         script(rest, consumed).into_iter().chain([Step::text("resumed final")]),
     ));
     let (resumed_probe, _) = Probe::new(None);
-    let harness = Harness::builder().journal(memory.clone()).build();
+    let harness = Harness::builder(memory.clone()).build();
     let mut resumed = harness
-        .resume(id, agent(resumed_provider.clone(), &resumed_probe))
+        .resume(id, agent(resumed_provider.clone(), &resumed_probe, concurrency))
         .execute()
         .await
         .unwrap();

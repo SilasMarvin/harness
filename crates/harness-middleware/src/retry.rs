@@ -1,5 +1,6 @@
 //! `ModelCall` middleware that retries transient provider failures.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,43 +26,21 @@ use harness_core::Result;
 /// text streamed by a failed one.
 #[derive(Debug, Clone)]
 pub struct Retry {
-    max_attempts: u32,
+    max_attempts: NonZeroU32,
     initial_backoff: Duration,
     max_backoff: Duration,
 }
 
 impl Retry {
-    /// Make at most 3 attempts, backing off from 1 second up to 30 seconds.
-    pub fn new() -> Self {
-        Self {
-            max_attempts: 3,
-            initial_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(30),
-        }
-    }
-
-    /// Make at most `max` attempts in all. Fewer than one is treated as one.
-    pub fn max_attempts(mut self, max: u32) -> Self {
-        self.max_attempts = max.max(1);
-        self
-    }
-
-    /// Wait `initial` before the first retry, doubling for each later one up to `max`.
-    pub fn backoff(mut self, initial: Duration, max: Duration) -> Self {
-        self.initial_backoff = initial;
-        self.max_backoff = max;
-        self
+    /// Make at most `max_attempts` attempts in all, waiting `initial_backoff` before the first
+    /// retry and doubling the wait for each later one up to `max_backoff`.
+    pub fn new(max_attempts: NonZeroU32, initial_backoff: Duration, max_backoff: Duration) -> Self {
+        Self { max_attempts, initial_backoff, max_backoff }
     }
 
     fn delay(&self, retry: u32) -> Duration {
         let factor = 2u32.saturating_pow(retry.saturating_sub(1));
         self.initial_backoff.saturating_mul(factor).min(self.max_backoff)
-    }
-}
-
-impl Default for Retry {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -72,7 +51,7 @@ impl Middleware<ModelCall> for Retry {
         let mut attempt = 1;
         loop {
             match next.clone().run(req.clone()).await {
-                Err(Error::Provider(e)) if e.retryable() && attempt < self.max_attempts => {
+                Err(Error::Provider(e)) if e.retryable() && attempt < self.max_attempts.get() => {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
@@ -92,9 +71,11 @@ mod tests {
 
     #[test]
     fn backoff_doubles_up_to_the_cap() {
-        let retry = Retry::new()
-            .max_attempts(10)
-            .backoff(Duration::from_millis(100), Duration::from_millis(500));
+        let retry = Retry::new(
+            NonZeroU32::new(10).unwrap(),
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+        );
         let delays: Vec<u128> = (1..=5).map(|r| retry.delay(r).as_millis()).collect();
         assert_eq!(delays, [100, 200, 400, 500, 500]);
     }

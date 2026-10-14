@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use harness_core::Stop;
+use harness_core::CancelCause;
 use harness_core::ToolError;
 use tokio_util::sync::CancellationToken;
 
@@ -65,7 +65,7 @@ pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> Result<PathBuf, ToolError
 }
 
 pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), ToolError> {
-    if cancel.is_cancelled() { Err(ToolError::Stopped(Stop::Cancelled)) } else { Ok(()) }
+    if cancel.is_cancelled() { Err(ToolError::Cancelled(CancelCause::Cancelled)) } else { Ok(()) }
 }
 
 pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, ToolError> {
@@ -130,7 +130,7 @@ pub(crate) async fn mutate<T: Send + 'static>(
 ) -> Result<T, ToolError> {
     let guard = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(ToolError::Stopped(Stop::Cancelled)),
+        _ = cancel.cancelled() => return Err(ToolError::Cancelled(CancelCause::Cancelled)),
         guard = MUTATIONS.lock() => guard,
     };
     tokio::task::spawn_blocking(move || {
@@ -304,7 +304,7 @@ mod tests {
         cancel.cancel();
         assert!(matches!(
             atomic_write(&path, b"after", &cancel),
-            Err(ToolError::Stopped(Stop::Cancelled))
+            Err(ToolError::Cancelled(CancelCause::Cancelled))
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -478,7 +478,7 @@ mod tests {
         let waiter_cancel = cancelled.clone();
         let waiter = tokio::spawn(mutate::<()>(waiter_cancel, |_| panic!("cancelled waiter ran")));
         cancelled.cancel();
-        assert!(matches!(waiter.await.unwrap(), Err(ToolError::Stopped(Stop::Cancelled))));
+        assert!(matches!(waiter.await.unwrap(), Err(ToolError::Cancelled(CancelCause::Cancelled))));
         let mut next = tokio::spawn(mutate(CancellationToken::new(), |_| Ok(())));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut next).await.is_err()

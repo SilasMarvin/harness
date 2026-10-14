@@ -21,10 +21,14 @@
 //! `harness_anthropic` and `harness_openai` provide real ones.
 //!
 //! ```
+//! use std::borrow::Cow;
+//! use std::num::NonZeroUsize;
 //! use std::sync::Arc;
 //!
 //! use async_trait::async_trait;
-//! use harness_core::{Agent, Cx, Harness, Message, Policy, Result, Session, Tool, ToolError};
+//! use harness_core::{
+//!     Agent, Cx, Harness, Message, NoopJournal, Policy, Result, Session, Tool, ToolError,
+//! };
 //! use harness_testing::{ScriptedProvider, Step};
 //! use schemars::JsonSchema;
 //! use serde::Deserialize;
@@ -51,14 +55,20 @@
 //!     }
 //! }
 //!
-//! struct UntilDone;
+//! struct UntilDone {
+//!     max_tool_concurrency: NonZeroUsize,
+//! }
 //!
 //! #[async_trait]
 //! impl Policy for UntilDone {
+//!     fn name(&self) -> Cow<'static, str> {
+//!         "UntilDone".into()
+//!     }
+//!
 //!     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
 //!         loop {
 //!             let request = session.build_request().await?;
-//!             let outcome = session.step(request).await?;
+//!             let outcome = session.step(request, self.max_tool_concurrency).await?;
 //!             if outcome.tool_uses().is_empty() {
 //!                 return Ok(outcome.message);
 //!             }
@@ -72,9 +82,10 @@
 //!     Step::tool_call("call-1", "add", serde_json::json!({"a": 2, "b": 3})),
 //!     Step::text("2 + 3 = 5"),
 //! ]));
-//! let agent = Agent::new(provider, Arc::new(UntilDone)).tool(Arc::new(Adder));
+//! let policy = UntilDone { max_tool_concurrency: NonZeroUsize::new(4).unwrap() };
+//! let agent = Agent::new(provider, Arc::new(policy)).tool(Arc::new(Adder));
 //!
-//! let harness = Harness::builder().build();
+//! let harness = Harness::builder(Arc::new(NoopJournal)).build();
 //! let mut handle = harness.spawn(agent).prompt("What is 2 + 3?").execute().await?;
 //! assert_eq!(handle.join().await?.text(), "2 + 3 = 5");
 //! harness.shutdown().await;
@@ -86,7 +97,6 @@
 
 mod cancel;
 mod checkpoint;
-mod config;
 mod content;
 mod context;
 mod error;
@@ -107,7 +117,6 @@ mod session;
 mod spawn;
 mod tool;
 
-pub use config::RuntimeConfig;
 pub use content::Block;
 pub use content::Content;
 pub use content::Image;
@@ -127,10 +136,9 @@ pub use content::json_content;
 pub use content::render_text;
 pub use content::text_content;
 pub use context::Cx;
+pub use error::CancelCause;
 pub use error::Error;
-pub use error::Limit;
 pub use error::Result;
-pub use error::Stop;
 pub use error::ToolError;
 pub use event::AgentFinished;
 pub use event::AgentSpawned;
@@ -150,7 +158,7 @@ pub use event::ModelCallStarted;
 pub use event::TextDelta;
 pub use event::ThinkingDelta;
 pub use event::ToolCallCompleted;
-pub use event::ToolCallRequested;
+pub use event::ToolCallStarted;
 pub use event::ToolInputDelta;
 pub use event::UnknownEvent;
 pub use event_bus::Events;
@@ -163,7 +171,6 @@ pub use journal::Record;
 pub use journal::history;
 pub use journal::is_open;
 pub use journal::now_millis;
-pub use journal::transcript;
 pub use lineage::Lineage;
 pub use mailbox::Delivery;
 pub use mailbox::Endpoint;
@@ -199,20 +206,16 @@ pub use runtime::Agent;
 pub use runtime::AgentHandle;
 pub use runtime::Harness;
 pub use runtime::HarnessBuilder;
-pub use schemars;
 pub use session::HistorySnapshot;
 pub use session::Session;
-pub use spawn::PendingSpawn;
+pub use spawn::Lifetime;
 pub use spawn::ResumeBuilder;
 pub use spawn::SpawnBuilder;
-pub use spawn::Spawner;
 pub use tool::DynTool;
 pub use tool::Empty;
 pub use tool::Part;
-pub use tool::Parts;
 pub use tool::Tool;
 pub use tool::ToolOutput;
 pub use tool::ToolSet;
 pub use tool::ToolValue;
 pub use tool::input_schema_for;
-pub use tool::output_schema_for;

@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,12 +9,17 @@ use harness_core::DynTool;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::ModelParams;
+use harness_core::NoopJournal;
 use harness_core::Role;
 use harness_core::Text;
+use harness_core::ToolChoice;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_policies::Collaborative;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::Value;
@@ -43,12 +49,12 @@ impl DynTool for CloseOwnInbox {
 #[tokio::test]
 async fn a_closed_inbox_with_no_input_ends_without_calling_the_model() {
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mailbox = harness.mailbox();
     harness.endpoint().close(mailbox.id()).unwrap();
 
-    let agent =
-        Agent::new(provider.clone(), Arc::new(Collaborative::new())).instructions("be brief");
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
+        .instructions("be brief");
     let mut handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
@@ -66,11 +72,11 @@ async fn closed_while_working_with_nothing_queued_it_ends_at_the_next_drain() {
         Step::tool_call("c1", "close_own_inbox", json!({})),
         Step::tool_call("c2", "close_own_inbox", json!({})),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mailbox = harness.mailbox();
 
-    let agent =
-        Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(CloseOwnInbox));
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
+        .tool(Arc::new(CloseOwnInbox));
     let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
@@ -88,13 +94,13 @@ async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
         Step::tool_call("c1", "close_own_inbox", json!({})),
         Step::text("done"),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
 
-    let agent =
-        Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(CloseOwnInbox));
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
+        .tool(Arc::new(CloseOwnInbox));
     let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), handle.join())
@@ -138,12 +144,12 @@ async fn closed_while_working_it_answers_what_was_queued_then_ends() {
         Step::tool_call("c1", "gate", json!({})),
         Step::tool_call("c2", "close_own_inbox", json!({})),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let gate = Gate { entered: entered.clone(), release: release.clone() };
-    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()))
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .tool(Arc::new(gate))
         .tool(Arc::new(CloseOwnInbox));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -165,13 +171,13 @@ async fn closed_while_working_it_answers_what_was_queued_then_ends() {
 async fn closed_while_waiting_it_answers_what_was_queued_then_ends() {
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "close_own_inbox", json!({}))]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
     main.close(mailbox.id()).unwrap();
 
-    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()))
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .instructions("be brief")
         .tool(Arc::new(CloseOwnInbox));
     let mut handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
@@ -213,9 +219,10 @@ async fn exit_on_tool_waits_for_a_call_that_succeeds() {
         Step::tool_call("c1", "submit", json!({"ok": false})),
         Step::tool_call("c2", "submit", json!({"ok": true})),
     ]));
-    let harness = Harness::builder().build();
-    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new().exit_on_tool("submit")))
-        .tool(Arc::new(Submit));
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Collaborative::new(turns()).exit_on_tool("submit")))
+            .tool(Arc::new(Submit));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(provider.calls(), 2, "the rejected submit is shown to the model, which retries");
@@ -263,19 +270,23 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
         script.push(Step::text("continued"));
     }
     let provider = Arc::new(ScriptedProvider::new(script));
-    let harness = Harness::builder()
-        .config(harness_core::RuntimeConfig {
-            max_tool_concurrency: std::num::NonZeroUsize::new(2).unwrap(),
-            ..Default::default()
-        })
-        .build();
-    let mut events = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let _release = ReleaseSibling(release.clone());
-    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new().exit_on_tool("submit")))
-        .tool(Arc::new(Submit))
-        .tool(Arc::new(GatedSibling { entered: entered.clone(), release: release.clone() }));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(
+            Collaborative::new(Turns {
+                max_tool_concurrency: NonZeroUsize::new(2).unwrap(),
+                ..turns()
+            })
+            .exit_on_tool("submit"),
+        ),
+    )
+    .tool(Arc::new(Submit))
+    .tool(Arc::new(GatedSibling { entered: entered.clone(), release: release.clone() }));
     let mut seed = vec![Arc::new(Message::user("go"))];
     if prior_success {
         seed.extend([
@@ -349,9 +360,9 @@ async fn prior_turn_terminal_success_does_not_end_a_current_failed_terminal_turn
 #[tokio::test(flavor = "multi_thread")]
 async fn collaborative_with_no_history_waits_for_a_delivery() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("got it")]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()));
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "nothing to answer yet");
@@ -364,10 +375,10 @@ async fn collaborative_with_no_history_waits_for_a_delivery() {
 #[tokio::test(flavor = "multi_thread")]
 async fn collaborative_with_only_instructions_waits_for_a_delivery() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("got it")]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let agent =
-        Agent::new(provider.clone(), Arc::new(Collaborative::new())).instructions("be brief");
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
+        .instructions("be brief");
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
@@ -382,12 +393,12 @@ async fn collaborative_with_only_instructions_waits_for_a_delivery() {
 #[tokio::test]
 async fn deliveries_become_user_messages_holding_the_content_the_delivery_hook_builds() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("heard")]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), harness_core::text_content("hi")).unwrap();
 
-    let policy = Collaborative::new()
+    let policy = Collaborative::new(turns())
         .delivery_content(|d| harness_core::text_content(format!("{}: {}", d.from(), d.text())));
     let agent = Agent::new(provider.clone(), Arc::new(policy));
     let mut handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
@@ -400,63 +411,24 @@ async fn deliveries_become_user_messages_holding_the_content_the_delivery_hook_b
 }
 
 #[tokio::test]
-async fn the_forced_tool_call_can_be_turned_off() {
-    for (policy, forced) in
-        [(Collaborative::new(), true), (Collaborative::new().force_tool_use(false), false)]
-    {
+async fn requests_keep_the_tool_choice_the_agent_sets() {
+    for (choice, required) in [(ToolChoice::Auto, false), (ToolChoice::Required, true)] {
         let provider = Arc::new(ScriptedProvider::new(vec![Step::text("done")]));
-        let harness = Harness::builder().build();
-        let agent = Agent::new(provider.clone(), Arc::new(policy));
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
+            .params(ModelParams::new().tool_choice(choice));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "done");
-        let choice = &provider.requests()[0].params.tool_choice;
-        assert_eq!(matches!(choice, harness_core::ToolChoice::Required), forced, "{choice:?}");
+        let sent = &provider.requests()[0].params.tool_choice;
+        assert_eq!(matches!(sent, ToolChoice::Required), required, "{sent:?}");
         harness.shutdown().await;
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_held_answer_ends_the_policy_once_its_condition_holds() {
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("first"), Step::text("second")]));
-    let harness = Harness::builder().build();
-    let (done, watch) = tokio::sync::watch::channel(false);
-    let policy = Collaborative::new().hold_until(move |_| {
-        let mut watch = watch.clone();
-        async move {
-            let _ = watch.wait_for(|done| *done).await;
-        }
-    });
-    let agent = Agent::new(provider.clone(), Arc::new(policy));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-    let early = tokio::time::timeout(Duration::from_millis(50), handle.join()).await;
-    assert!(early.is_err(), "the first answer is held");
-    assert_eq!(provider.calls(), 1);
-
-    harness.endpoint().send(handle.id(), vec![Box::new(Text { text: "more".into() })]).unwrap();
-    while provider.calls() < 2 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     }
-    let early = tokio::time::timeout(Duration::from_millis(50), handle.join()).await;
-    assert!(early.is_err(), "an answer to a delivery is held too");
-
-    done.send(true).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await;
-    assert_eq!(result.expect("released").unwrap().text(), "second");
-    assert_eq!(provider.calls(), 2);
-    harness.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn closing_the_inbox_ends_a_held_policy() {
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("answer")]));
-    let harness = Harness::builder().build();
-    let policy = Collaborative::new().hold_until(|_| std::future::pending());
-    let agent = Agent::new(provider.clone(), Arc::new(policy));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-    let early = tokio::time::timeout(Duration::from_millis(50), handle.join()).await;
-    assert!(early.is_err(), "the answer is held");
-    handle.close();
-    let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await;
-    assert_eq!(result.expect("closed").unwrap().text(), "answer");
-    harness.shutdown().await;
 }

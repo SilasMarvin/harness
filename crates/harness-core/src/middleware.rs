@@ -108,16 +108,15 @@ impl Operation for Spawn {
     type Error = Error;
 }
 
-/// A spawn. Middleware may rewrite `agent` and `seed`; the other facts are read-only.
+/// A spawn. Middleware may rewrite `agent`; the other facts are read-only.
 pub struct SpawnReq {
     /// The agent to spawn. Layers a spawn middleware adds to it, as with
     /// [`Agent::layer_model`], run inside the runtime's layers and the agent's own, in the order
     /// they are added.
     pub agent: Agent,
-    /// Messages that start the agent's history after its
-    /// [`instructions`](crate::Agent::instructions), journaled with its `AgentSpawned`. For a
-    /// resumed agent they follow the resumed history.
-    pub seed: Vec<Arc<Message>>,
+    /// Messages that start the agent's history after its instructions, journaled with its
+    /// `AgentSpawned`. For a resumed agent they follow the resumed history.
+    pub(crate) seed: Vec<Arc<Message>>,
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
     pub(crate) repair: Option<Arc<Message>>,
     pub(crate) resumed_turn: Option<u32>,
@@ -137,21 +136,9 @@ pub struct SpawnReq {
 }
 
 impl SpawnReq {
-    /// For a resumed agent, the history recovered from its journal, which is not journaled again.
-    /// `None` for a new agent.
-    pub fn resumed(&self) -> Option<&[Arc<Message>]> {
-        self.resumed.as_deref()
-    }
-
     /// The new agent's ancestors, nearest first. Reported as `AgentSpawned::lineage`.
     pub fn lineage(&self) -> &Lineage {
         &self.lineage
-    }
-
-    /// The parent's tool use whose call is spawning the agent; `None` if no tool is. Reported as
-    /// `AgentSpawned::tool_use`.
-    pub fn tool_use(&self) -> Option<&str> {
-        self.tool_use.as_deref()
     }
 
     /// Live agents in this runtime, counting the one being spawned. Its slot is reserved before
@@ -159,13 +146,6 @@ impl SpawnReq {
     /// counts.
     pub fn live_agents(&self) -> usize {
         self.live_agents
-    }
-
-    /// The mailbox the agent adopts, taking its id: one reserved with
-    /// [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox), or the resumed agent's own. `None`
-    /// when the agent gets a fresh id.
-    pub fn inbox(&self) -> Option<&Mailbox> {
-        self.inbox.as_ref()
     }
 }
 
@@ -177,10 +157,10 @@ impl Operation for ModelCall {
     type Error = Error;
 }
 
-/// A model call. The terminal streams `request` through `provider`; middleware may replace
-/// either. A middleware that replaces `provider` also decides what to do with
-/// [`ModelParams::extra`](crate::ModelParams::extra), which was written for the agent's own
-/// provider.
+/// A model call. The terminal streams `request` through `provider`, to the provider's
+/// [`model`](Provider::model); middleware may replace either. A middleware that replaces
+/// `provider` also decides what to do with [`ModelParams::extra`](crate::ModelParams::extra),
+/// which was written for the agent's own provider.
 ///
 /// Which of the reply's tool uses run is bound by the request the policy made, not by this one:
 /// a middleware that removes a tool from `request.tools` only stops offering it, and a model

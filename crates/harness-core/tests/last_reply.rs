@@ -1,8 +1,10 @@
 //! `Session::last_reply` and when its usage measures the history.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -19,12 +21,16 @@ fn measures(session: &Session) -> bool {
 struct Measure;
 #[async_trait]
 impl Policy for Measure {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Measure".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert!(session.last_reply().is_none());
 
         // The history as built.
         let request = session.build_request().await?;
-        session.step(request).await?;
+        session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         assert!(measures(session));
         assert_eq!(session.last_reply().unwrap().outcome.usage, usage(100));
 
@@ -43,21 +49,6 @@ impl Policy for Measure {
         session.call(request).await?;
         assert!(!measures(session));
 
-        // A sample of the history, committed unchanged, measures it.
-        session.push(Message::user("fourth")).await?;
-        let request = session.build_request().await?;
-        let outcome = session.sample(request).await?;
-        session.commit(&outcome).await?;
-        assert!(measures(session));
-
-        // A sample whose history grew before its commit does not.
-        session.push(Message::user("fifth")).await?;
-        let request = session.build_request().await?;
-        let outcome = session.sample(request).await?;
-        session.push(Message::user("sixth")).await?;
-        session.commit(&outcome).await?;
-        assert!(!measures(session));
-
         // Zero usage, as from a cache hit, measures nothing.
         session.push(Message::user("seventh")).await?;
         let request = session.build_request().await?;
@@ -72,16 +63,6 @@ impl Policy for Measure {
         assert!(measures(session));
         let reply = session.last_reply().unwrap().outcome.message.clone();
         assert!(!Arc::ptr_eq(session.history().last().unwrap(), &reply));
-
-        // A sample whose history was checkpointed before its commit does not, even when the
-        // checkpoint kept the history's length.
-        let request = session.build_request().await?;
-        let outcome = session.sample(request).await?;
-        let mut replacement = session.history().to_vec();
-        replacement[0] = Arc::new(Message::user("summary"));
-        session.checkpoint_context(replacement).await?;
-        session.commit(&outcome).await?;
-        assert!(!measures(session));
 
         // A checkpoint ending in the reply ends the measurement but keeps the reply.
         session.push(Message::user("tenth")).await?;
@@ -109,14 +90,11 @@ async fn usage_measures_the_history_only_when_the_request_held_it() {
         Step::text("one").usage(usage(100)),
         Step::text("two").usage(usage(200)),
         Step::text("three").usage(usage(300)),
-        Step::text("four").usage(usage(400)),
-        Step::text("five").usage(usage(500)),
         Step::text("six").usage(Usage::default()),
         Step::text("seven").usage(usage(700)),
-        Step::text("eight").usage(usage(800)),
         Step::text("nine").usage(usage(900)),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness
         .spawn(Agent::new(provider, Arc::new(Measure)))
         .prompt("first")
@@ -130,6 +108,10 @@ async fn usage_measures_the_history_only_when_the_request_held_it() {
 struct Inspect(Option<StopReason>);
 #[async_trait]
 impl Policy for Inspect {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Inspect".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let reply = session.last_reply().expect("restored");
         assert!(!reply.measures_context, "nothing records what request a journaled reply answered");
@@ -143,18 +125,26 @@ impl Policy for Inspect {
 struct Answer;
 #[async_trait]
 impl Policy for Answer {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Answer".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
-        Ok(session.step(request).await?.message)
+        Ok(session.step(request, NonZeroUsize::new(16).unwrap()).await?.message)
     }
 }
 
 struct AnswerAndCheckpoint;
 #[async_trait]
 impl Policy for AnswerAndCheckpoint {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AnswerAndCheckpoint".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
-        let outcome = session.step(request).await?;
+        let outcome = session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         let replacement = vec![Arc::new(Message::user("summary")), outcome.message.clone()];
         session.checkpoint_context(replacement).await?;
         Ok(outcome.message)
@@ -166,7 +156,7 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
     let policies: [Arc<dyn Policy>; 2] = [Arc::new(Answer), Arc::new(AnswerAndCheckpoint)];
     for policy in policies {
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let provider = Arc::new(ScriptedProvider::new([Step::text("answer").usage(usage(100))]));
         let mut handle =
             harness.spawn(Agent::new(provider, policy)).prompt("question").execute().await.unwrap();
@@ -174,7 +164,7 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
         let id = handle.id();
         harness.shutdown().await;
 
-        let harness = Harness::builder().journal(journal).build();
+        let harness = Harness::builder(journal).build();
         let agent = Agent::new(
             Arc::new(ScriptedProvider::new([])),
             Arc::new(Inspect(Some(StopReason::EndTurn))),
@@ -188,14 +178,17 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
 struct SampleFromNothing;
 #[async_trait]
 impl Policy for SampleFromNothing {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SampleFromNothing".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert!(session.history().is_empty());
         let request = Request {
             messages: vec![Arc::new(Message::user("not in the history"))],
             ..session.build_request().await?
         };
-        let outcome = session.sample(request).await?;
-        session.commit(&outcome).await?;
+        let outcome = session.call(request).await?;
         assert!(!measures(session), "an empty history is not measured by a request around it");
         Ok(outcome.message)
     }
@@ -204,7 +197,7 @@ impl Policy for SampleFromNothing {
 #[tokio::test]
 async fn a_request_does_not_measure_an_empty_history() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer").usage(usage(100))]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle =
         harness.spawn(Agent::new(provider, Arc::new(SampleFromNothing))).execute().await.unwrap();
     handle.join().await.unwrap();

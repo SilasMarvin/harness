@@ -2,31 +2,34 @@
 //!
 //! - [`Chat`]: request/response. Calls the model, dispatches tool calls, and repeats until the
 //!   model ends its turn.
-//! - [`Service`]: inbox-driven. Idles until a peer delivers a message, calls the model on it until
-//!   it answers, replies if the sender asked for a reply, then waits again.
+//! - [`Service`]: inbox-driven. Idles until a peer delivers a message, runs an inner policy such as
+//!   `Chat` to answer it, replies if the sender asked for a reply, then waits again.
 //! - [`Collaborative`]: inbox-driven worker for multi-agent conversations. Works continuously,
 //!   folding delivered messages into history as they arrive.
 //! - [`StructuredOutput`]: like `Chat`, but the final reply must be a JSON value of a given type; a
 //!   reply that is not is sent back to the model with the reason.
 //!
-//! Each handles a model reply with [`Continuations::next_action`]: [`Session::step`] has already
+//! [`Chat`], [`StructuredOutput`] and [`Collaborative`] each take a [`Turns`], which says how they
+//! step the model, and read each model reply with a [`TurnLoop`]: [`Session::step`] has already
 //! answered any tool uses in it, whatever the stop reason. Then `Refusal` and `Other` fail with
-//! [`Error::UnexpectedStop`]; `MaxTokens` continues, asking the model to go on, up to each
-//! policy's `max_continuations` replies in a row (3 by default), and then fails the same way; a
-//! reply with tool uses continues so the model sees their results; `Pause` calls the model again to
-//! resume; `EndTurn` and `StopSequence` end the turn; and a `ToolUse` stop with no tool uses fails.
-//! [`Collaborative::exit_on_tool`] can finish on a successful terminal tool before interpreting the
-//! stop reason. An interrupt ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and
-//! sends [`Service`] and [`Collaborative`] back to waiting for a delivery. Each reads the history
-//! it is spawned or resumed with through [`start`] first: instructions alone are not input, a
-//! finished answer is not asked again, and, except in [`Service`], a reply that stopped short fails
-//! again. Custom policies can reuse [`run_until_end_turn`], [`next_action`], [`Continuations`], and
-//! [`start`].
+//! [`Error::UnexpectedStop`]; `MaxTokens` fails the same way or continues, as
+//! [`Turns::on_max_tokens`] says; a reply with tool uses continues so the model sees their results;
+//! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` end the turn; and a
+//! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
+//! successful terminal tool before interpreting the stop reason. An interrupt
+//! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
+//! [`Collaborative`] back to waiting for a delivery. Each reads the history it is spawned or
+//! resumed with through [`start`] first: instructions alone are not input, a finished answer is not
+//! asked again, and, except in [`Service`], a reply that stopped short fails again. Custom policies
+//! can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
 
 mod collaborative;
 mod service;
 mod structured;
 
+use std::borrow::Cow;
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -44,9 +47,11 @@ use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::clone_content;
 pub use service::Service;
+pub use structured::REJECTED_PROMPT;
+pub use structured::SCHEMA_PROMPT;
 pub use structured::StructuredOutput;
 
-/// Calls the model and dispatches tool calls until the model ends its turn.
+/// Calls the model and dispatches tool calls until the model ends its turn, under its [`Turns`].
 ///
 /// A history that already ends with a finished answer, as when a finished agent is resumed with no
 /// new input, is returned without calling the model, and one ending in a reply that stopped short
@@ -55,102 +60,138 @@ pub use structured::StructuredOutput;
 /// [`Error::Interrupted`].
 #[derive(Clone, Debug)]
 pub struct Chat {
-    max_continuations: u32,
+    turns: Turns,
 }
 
 impl Chat {
-    /// A policy that continues up to 3 cut-off replies in a row.
-    pub fn new() -> Self {
-        Self { max_continuations: DEFAULT_MAX_CONTINUATIONS }
-    }
-
-    /// Continue at most `max` replies in a row cut off at the output token limit; see
-    /// [`Continuations`]. 0 fails at the first.
-    pub fn max_continuations(mut self, max: u32) -> Self {
-        self.max_continuations = max;
-        self
-    }
-}
-
-impl Default for Chat {
-    fn default() -> Self {
-        Self::new()
+    /// A policy that runs [`run_until_end_turn`] under `turns`.
+    pub fn new(turns: Turns) -> Self {
+        Self { turns }
     }
 }
 
 #[async_trait]
 impl Policy for Chat {
+    fn name(&self) -> Cow<'static, str> {
+        "Chat".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         match start(session) {
             Start::NoInput => Err(needs_prompt(session, "Chat")),
             Start::Answered(answer) => Ok(answer),
             Start::Failed(stop) => Err(Error::UnexpectedStop(stop)),
-            Start::Pending { .. } => {
-                run_until_end_turn(session, self.max_continuations, |_| {}).await
-            }
+            Start::Pending { .. } => run_until_end_turn(session, &self.turns, |_| {}).await,
         }
     }
 }
 
-/// Step the session until [`Continuations::next_action`] says the turn is over, continuing at most
-/// `max_continuations` cut-off replies in a row, and return the final reply. Each request is passed
-/// to `shape` before it is sent, as to add a message or narrow its tools; only the request changes,
-/// not the history. Pass `|_| {}` to send requests as built.
+/// How a turn loop steps the model. Every reference policy that calls the model takes one.
+#[derive(Clone, Debug)]
+pub struct Turns {
+    /// What a reply cut off at the output token limit does.
+    pub on_max_tokens: OnMaxTokens,
+    /// The most model calls one run of the loop makes. A reply that would need one more fails the
+    /// run with [`Error::BudgetExceeded`] naming `turns`. `None` sets no cap.
+    pub max_turns: Option<NonZeroU32>,
+    /// The most tool calls run at a time for one reply.
+    pub max_tool_concurrency: NonZeroUsize,
+}
+
+/// What a turn loop does with a reply cut off at the output token limit
+/// ([`StopReason::MaxTokens`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnMaxTokens {
+    /// Fail with [`Error::UnexpectedStop`].
+    Fail,
+    /// Call the model again, for at most `in_a_row` cut-off replies in a row; the next one fails
+    /// as [`Fail`](Self::Fail) does. Unless the reply has tool uses, whose results already follow
+    /// it, `prompt` is first appended to the history as a user message.
+    Continue {
+        /// The most cut-off replies in a row that are continued.
+        in_a_row: NonZeroU32,
+        /// The user message that asks the model to go on, such as [`CONTINUE_PROMPT`].
+        prompt: String,
+    },
+}
+
+/// A user message that asks the model to go on with a cut-off reply.
+pub const CONTINUE_PROMPT: &str =
+    "Your reply was cut off at the output token limit. Continue from where it stopped.";
+
+/// Step the session until the model ends its turn, reading each outcome with a [`TurnLoop`] under
+/// `turns`, and return the final reply. Each request is passed to `shape` before it is sent, as to
+/// add a message or narrow its tools; only the request changes, not the history. Pass `|_| {}` to
+/// send requests as built.
 pub async fn run_until_end_turn(
     session: &mut Session,
-    max_continuations: u32,
+    turns: &Turns,
     mut shape: impl FnMut(&mut Request),
 ) -> Result<Arc<Message>> {
-    let mut continuations = Continuations::new(max_continuations);
+    let mut run = TurnLoop::new(turns);
     loop {
         let mut request = session.build_request().await?;
         shape(&mut request);
-        let outcome = session.step(request).await?;
-        if let Action::Finish = continuations.next_action(session, &outcome).await? {
+        let outcome = session.step(request, turns.max_tool_concurrency).await?;
+        if let Action::Finish = run.next_action(session, &outcome).await? {
             return Ok(outcome.message);
         }
     }
 }
 
-pub(crate) const DEFAULT_MAX_CONTINUATIONS: u32 = 3;
-
-/// The user message that asks the model to go on with a cut-off reply.
-pub const CONTINUE_PROMPT: &str =
-    "Your reply was cut off at the output token limit. Continue from where it stopped.";
-
-/// Continues replies cut off at the output token limit ([`StopReason::MaxTokens`]), up to a number
-/// in a row.
+/// One run of a turn loop under [`Turns`]: reads each step's outcome and says whether the run goes
+/// on.
 #[derive(Clone, Copy, Debug)]
-pub struct Continuations {
-    max: u32,
-    in_a_row: u32,
+pub struct TurnLoop<'a> {
+    turns: &'a Turns,
+    taken: u32,
+    cut_off_in_a_row: u32,
 }
 
-impl Continuations {
-    /// Continue at most `max` cut-off replies in a row.
-    pub fn new(max: u32) -> Self {
-        Self { max, in_a_row: 0 }
+impl<'a> TurnLoop<'a> {
+    /// A run that has taken no steps.
+    pub fn new(turns: &'a Turns) -> Self {
+        Self { turns, taken: 0, cut_off_in_a_row: 0 }
     }
 
-    /// Read `outcome` as [`next_action`] does, except that a reply cut off at the output token
-    /// limit continues while it is at most the `max`th in a row. Unless the reply has tool uses,
-    /// whose results already follow it, the user message [`CONTINUE_PROMPT`] is appended to the
-    /// history first. A cut-off reply past the bound fails with [`Error::UnexpectedStop`].
+    /// Read `outcome`, this run's latest step; [`Session::step`] has already answered its tool
+    /// uses, whatever the stop reason. `EndTurn` and `StopSequence` finish. A reply with tool uses
+    /// continues, so the model sees their results, and so does `Pause`. `MaxTokens` does what
+    /// [`Turns::on_max_tokens`] says. `Refusal`, `Other`, and a `ToolUse` stop with no tool uses
+    /// fail with [`Error::UnexpectedStop`]. A step that would continue once the run has made
+    /// [`Turns::max_turns`] model calls fails with [`Error::BudgetExceeded`] naming `turns`.
     pub async fn next_action(
         &mut self,
         session: &mut Session,
         outcome: &Outcome,
     ) -> Result<Action> {
-        if outcome.stop != StopReason::MaxTokens {
-            self.in_a_row = 0;
-            return next_action(outcome);
+        self.taken = self.taken.saturating_add(1);
+        let used_tools = !outcome.tool_uses().is_empty();
+        let prompt = if outcome.stop == StopReason::MaxTokens {
+            self.cut_off_in_a_row += 1;
+            match &self.turns.on_max_tokens {
+                OnMaxTokens::Continue { in_a_row, prompt }
+                    if self.cut_off_in_a_row <= in_a_row.get() =>
+                {
+                    (!used_tools).then_some(prompt)
+                }
+                _ => return Err(Error::UnexpectedStop(StopReason::MaxTokens)),
+            }
+        } else {
+            self.cut_off_in_a_row = 0;
+            if action(&outcome.stop, used_tools)? == Action::Finish {
+                return Ok(Action::Finish);
+            }
+            None
+        };
+        if let Some(max) = self.turns.max_turns
+            && self.taken >= max.get()
+        {
+            let (max, spent) = (u64::from(max.get()), u64::from(self.taken));
+            return Err(Error::BudgetExceeded { limit: "turns".into(), max, spent });
         }
-        self.in_a_row += 1;
-        if self.in_a_row > self.max {
-            return Err(Error::UnexpectedStop(StopReason::MaxTokens));
-        }
-        if outcome.tool_uses().is_empty() {
-            session.push(Message::user(CONTINUE_PROMPT)).await?;
+        if let Some(prompt) = prompt {
+            session.push(Message::user(prompt.as_str())).await?;
         }
         Ok(Action::Continue)
     }
@@ -161,17 +202,11 @@ impl Continuations {
 pub enum Action {
     /// The model ended its turn.
     Finish,
-    /// Call the model again: it used tools, or paused.
+    /// Call the model again: it used tools, paused, or was cut off.
     Continue,
 }
 
-/// How a step's outcome reads with no continuations; see the [crate docs](crate). Fails with
-/// [`Error::UnexpectedStop`] for `MaxTokens`, `Refusal`, `Other`, and a `ToolUse` stop with no tool
-/// uses.
-pub fn next_action(outcome: &Outcome) -> Result<Action> {
-    action(&outcome.stop, !outcome.tool_uses().is_empty())
-}
-
+/// How a reply with stop reason `stop` reads, `MaxTokens` aside.
 fn action(stop: &StopReason, used_tools: bool) -> Result<Action> {
     match stop {
         StopReason::MaxTokens | StopReason::Refusal | StopReason::Other(_) => {
@@ -189,7 +224,8 @@ fn action(stop: &StopReason, used_tools: bool) -> Result<Action> {
 pub enum Start {
     /// The history is empty or holds only system messages.
     NoInput,
-    /// The history ends with a model reply that [`next_action`] reads as finished.
+    /// The history ends with a model reply that finished: its stop reason is `EndTurn` or
+    /// `StopSequence`, and it has no tool uses.
     Answered(Arc<Message>),
     /// The model has more to do: the history ends with anything but a finished or failed reply.
     Pending {
@@ -197,8 +233,8 @@ pub enum Start {
         /// history.
         restored: bool,
     },
-    /// The history ends with a model reply whose stop reason [`next_action`] fails with
-    /// [`Error::UnexpectedStop`].
+    /// The history ends with a model reply that stopped short: its stop reason is `MaxTokens`,
+    /// `Refusal`, `Other`, or a `ToolUse` with no tool uses.
     Failed(StopReason),
 }
 

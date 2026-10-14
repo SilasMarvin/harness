@@ -19,6 +19,10 @@ struct WaitForClose;
 
 #[async_trait]
 impl Policy for WaitForClose {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "WaitForClose".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>, Error> {
         match session.recv().await {
             Ok(_) | Err(Error::Closed) => {}
@@ -40,9 +44,10 @@ fn limit_open_files(limit: u64) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thousand_agents_run_under_a_low_open_file_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = SqliteJournal::open(dir.path().join("journal.db"), Duration::from_millis(10));
+    let path = dir.path().join("journal.db");
+    let journal = SqliteJournal::open(path, Duration::from_millis(10), Duration::from_secs(5));
     let journal = Arc::new(journal.await.unwrap());
-    let harness = Harness::builder().journal(journal).build();
+    let harness = Harness::builder(journal).build();
     limit_open_files(64);
 
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForClose));

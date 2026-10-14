@@ -1,8 +1,10 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use harness_core::Event;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -36,6 +38,10 @@ impl Middleware<ContextUpdate> for Layer {
 struct Prepare(Arc<MemoryJournal>);
 #[async_trait]
 impl Policy for Prepare {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Prepare".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = s.cx().turn();
         let req = s.build_request().await?;
@@ -66,8 +72,7 @@ impl Policy for Prepare {
 async fn runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write() {
     let log = Arc::new(Mutex::new(vec![]));
     let journal = Arc::new(MemoryJournal::new());
-    let h = Harness::builder()
-        .journal(journal.clone())
+    let h = Harness::builder(journal.clone())
         .layer_context(Arc::new(Layer {
             name: "runtime",
             log: log.clone(),
@@ -102,15 +107,19 @@ async fn runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write(
 struct Boundaries(Arc<Mutex<Vec<String>>>);
 #[async_trait]
 impl Policy for Boundaries {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Boundaries".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
         assert_eq!(self.0.lock().unwrap().len(), 2);
-        let out = s.sample(request).await?;
+        s.sample(request.clone()).await?;
         assert_eq!(self.0.lock().unwrap().len(), 2, "sampling runs no context layers");
-        s.commit(&out).await?;
+        let out = s.call(request).await?;
         assert!(matches!(s.build_request().await, Err(Error::UnansweredToolUses(_))));
         assert_eq!(self.0.lock().unwrap().len(), 2);
-        s.dispatch().await?;
+        s.dispatch(NonZeroUsize::new(16).unwrap()).await?;
         s.build_request().await?;
         assert_eq!(self.0.lock().unwrap().len(), 4);
         Ok(out.message)
@@ -120,11 +129,14 @@ impl Policy for Boundaries {
 async fn sampling_is_pure_and_hooks_require_completed_tool_cycle() {
     let log = Arc::new(Mutex::new(vec![]));
     let journal = Arc::new(MemoryJournal::new());
-    let h = Harness::builder().journal(journal.clone()).build();
-    let p = Arc::new(ScriptedProvider::new([Step::tool_calls([
-        ("a", "missing", serde_json::json!({})),
-        ("b", "missing", serde_json::json!({})),
-    ])]));
+    let h = Harness::builder(journal.clone()).build();
+    let uses = || {
+        Step::tool_calls([
+            ("a", "missing", serde_json::json!({})),
+            ("b", "missing", serde_json::json!({})),
+        ])
+    };
+    let p = Arc::new(ScriptedProvider::new([uses(), uses()]));
     let mut handle = h
         .spawn(Agent::new(p, Arc::new(Boundaries(log.clone()))).layer_context(Arc::new(Layer {
             name: "hook",
@@ -159,6 +171,10 @@ impl Middleware<ContextUpdate> for Invalid {
 struct Recover;
 #[async_trait]
 impl Policy for Recover {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Recover".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(s.history()).unwrap();
         assert!(s.build_request().await.is_err());
@@ -170,7 +186,7 @@ impl Policy for Recover {
 }
 #[tokio::test]
 async fn hook_and_validation_errors_leave_original_session_usable() {
-    let h = Harness::builder().build();
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = h
         .spawn(
             Agent::new(Arc::new(ScriptedProvider::new([Step::text("done")])), Arc::new(Recover))
@@ -204,6 +220,10 @@ impl Middleware<ContextUpdate> for Rewrite {
 struct AcceptRewrite(usize);
 #[async_trait]
 impl Policy for AcceptRewrite {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AcceptRewrite".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
         let expected = if self.0 == 0 { "forged" } else { "rewritten latest" };
@@ -216,10 +236,7 @@ impl Policy for AcceptRewrite {
 async fn core_checkpoints_layer_rewrites_of_system_and_latest_messages() {
     for index in [0, 1] {
         let journal = Arc::new(MemoryJournal::new());
-        let h = Harness::builder()
-            .journal(journal.clone())
-            .layer_context(Arc::new(Rewrite(index)))
-            .build();
+        let h = Harness::builder(journal.clone()).layer_context(Arc::new(Rewrite(index))).build();
         let mut handle = h
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(AcceptRewrite(index)))
@@ -259,6 +276,10 @@ impl Middleware<ContextUpdate> for Stuck {
 struct PrepareError;
 #[async_trait]
 impl Policy for PrepareError {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PrepareError".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let error = s.build_request().await.expect_err("the preparation is stopped");
         Ok(Arc::new(Message::assistant(error.to_string())))
@@ -268,7 +289,7 @@ impl Policy for PrepareError {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_or_an_interrupt_ends_a_context_layer_that_ignores_it() {
     for cancel in [true, false] {
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let started = Arc::new(tokio::sync::Notify::new());
         let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareError))
             .layer_context(Arc::new(Stuck(started.clone())));

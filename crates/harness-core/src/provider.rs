@@ -294,19 +294,13 @@ pub enum ToolChoice {
 /// ```
 /// use harness_core::ModelParams;
 ///
-/// let params = ModelParams::new().model("your-model-id").max_tokens(1024).disable_thinking();
+/// let params = ModelParams::new().temperature(0.2).disable_thinking();
 /// assert!(params.disable_thinking);
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct ModelParams {
-    /// Model name; `None` for the provider's [`default_model`](Provider::default_model). A set
-    /// model belongs to the agent, like `extra`: a middleware that sends the request to a
-    /// different provider should set the model that provider expects.
-    pub model: Option<String>,
     /// Sampling temperature.
     pub temperature: Option<f32>,
-    /// Output token limit.
-    pub max_tokens: Option<u64>,
     /// Stop sequences.
     pub stop: Vec<String>,
     /// Tool choice.
@@ -326,21 +320,9 @@ impl ModelParams {
         Self::default()
     }
 
-    /// Use `model`.
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
     /// Sample at `temperature`.
     pub fn temperature(mut self, temperature: f32) -> Self {
         self.temperature = Some(temperature);
-        self
-    }
-
-    /// Generate at most `max` tokens.
-    pub fn max_tokens(mut self, max: u64) -> Self {
-        self.max_tokens = Some(max);
         self
     }
 
@@ -393,15 +375,13 @@ pub struct Request {
     pub params: ModelParams,
 }
 
-/// A model backend.
+/// A model backend, configured with one model and its output limit: a different model or limit
+/// is a different provider.
 pub trait Provider: Send + Sync {
-    /// The model for a request whose [`ModelParams::model`] is unset. The model terminal sets
-    /// that field to it before calling [`complete`](Self::complete).
-    fn default_model(&self) -> &str;
+    /// The model every request is sent to.
+    fn model(&self) -> &str;
 
     /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
-    /// yields a [`ProviderEvent::Error`]. Through the model chain, `request.params.model` is always
-    /// set; code calling `complete` directly may leave it unset, which means
-    /// [`default_model`](Self::default_model).
+    /// yields a [`ProviderEvent::Error`].
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent>;
 }

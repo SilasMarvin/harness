@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Message;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
@@ -104,7 +106,7 @@ fn journaled(journal: &MemoryJournal, agent: AgentId) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_events_are_journaled_in_the_agents_order() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let steps = vec![
         Step::tool_call("c1", "checkpoint", json!({"tag": "a", "count": 2})),
         Step::text("done"),
@@ -132,12 +134,12 @@ async fn recorded_events_are_journaled_in_the_agents_order() {
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_records_reach_the_journal_and_subscribers_in_one_order() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let calls = (0..8).map(|i| {
         (format!("c{i}"), "checkpoint".to_string(), json!({"tag": format!("t{i}"), "count": 20}))
     });
     let steps = vec![Step::tool_calls(calls), Step::text("done")];
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
@@ -161,7 +163,7 @@ impl CustomEvent for Phase {
 #[tokio::test(flavor = "multi_thread")]
 async fn records_are_durable_and_read_back_by_kind() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let cx = Cx::for_test(&harness);
 
     cx.record(&Phase { step: 2 }).await.unwrap();
@@ -188,6 +190,10 @@ struct LeakCx(Arc<Mutex<Option<Cx>>>);
 
 #[async_trait]
 impl Policy for LeakCx {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "LeakCx".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         *self.0.lock().unwrap() = Some(session.cx().clone());
         Ok(Arc::new(Message::assistant("")))
@@ -197,7 +203,7 @@ impl Policy for LeakCx {
 #[tokio::test(flavor = "multi_thread")]
 async fn record_fails_once_the_agent_has_finished() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let slot = Arc::new(Mutex::new(None));
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(LeakCx(slot.clone())));
@@ -213,7 +219,7 @@ async fn record_fails_once_the_agent_has_finished() {
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_ignores_custom_and_unknown_durable_events() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({"tag": "a"})), Step::text("one")];
     let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
@@ -239,6 +245,10 @@ struct RecallsLabels(&'static str);
 
 #[async_trait]
 impl Policy for RecallsLabels {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RecallsLabels".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let recall = |records: Vec<Result<Record>>| -> Result<Vec<String>> {
             let mut labels = Vec::new();
@@ -260,7 +270,7 @@ impl Policy for RecallsLabels {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_policy_reads_back_the_records_of_its_earlier_runs() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let agent = |label| {
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(RecallsLabels(label)))
     };
@@ -275,7 +285,7 @@ async fn a_resumed_policy_reads_back_the_records_of_its_earlier_runs() {
 
     harness.shutdown().await;
 
-    let unjournaled = Harness::builder().build();
+    let unjournaled = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = unjournaled.spawn(agent("lost")).execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "", "nothing is read back without a journal");
     unjournaled.shutdown().await;
@@ -341,8 +351,8 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_subscribers()
         stored: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
     });
-    let harness = Harness::builder().journal(journal.clone()).build();
-    let events = harness.subscribe();
+    let harness = Harness::builder(journal.clone()).build();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({})), Step::text("done")];
     let agent = Agent::new(Arc::new(ScriptedProvider::new(steps)), Arc::new(ToolLoop))
         .tool(Arc::new(ArmThenRecord(journal.clone())));
@@ -365,7 +375,7 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_subscribers()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recording_after_shutdown_fails_rather_than_journaling_nowhere() {
-    let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
     let cx = Cx::for_test(&harness);
     harness.shutdown().await;
     let result = cx.record(&checkpoint("late")).await;

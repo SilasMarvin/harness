@@ -5,7 +5,7 @@ are async functions in that program, so one call can run many tools, concurrentl
 their results before any of it reaches the model.
 
 ```rust,ignore
-let vm = Arc::new(Vm::new()?); // compile once, during setup
+let vm = Arc::new(Vm::new(Limits::default())?); // compile once, during setup
 let code = Arc::new(CodeTool::builder(vm).tool(lookup_customer).tool(list_orders).build()?);
 let agent = Agent::new(provider, policy).tool(code);
 ```
@@ -22,7 +22,7 @@ several code tools over different tools with `name`.
 `tool` adds any tool, as `Agent::tool` does. A code tool runs only when the model calls it: one
 given to `tool` is declared like any other, but a program that calls it gets an error. The
 [composition example](examples/composition.rs) runs offline:
-`mise exec -- cargo run -p harness-codemode --example composition`.
+`cargo run -p harness-codemode --example composition`.
 
 ## Debug builds
 
@@ -49,8 +49,8 @@ The program is the body of an async function, so its own declarations, even of `
 top-level `await`, `Promise.all` and `Promise.allSettled` work. A call without arguments passes
 `{}`, and a tool whose input schema takes `{}` declares its arguments optional. Each call runs
 through the agent's tool chain with `Cx::invoke_tool`, so tool middleware such as
-`SchemaValidation` or `Approval` applies, and it is not added to the history. Each runs as its own
-task, so it progresses while the program computes. A tool's error, including a cancelled
+`SchemaValidation` or a gate that refuses calls applies, and it is not added to the history. Each
+runs as its own task, so it progresses while the program computes. A tool's error, including a cancelled
 sub-agent's, rejects that call's Promise with an `Error` made where the program made the call, so
 its stack points at the program's line. Its message is `tools.name failed: ` and why, its `tool`
 the tool's name, and its `value` the tool's failure value when there is room for it; the program

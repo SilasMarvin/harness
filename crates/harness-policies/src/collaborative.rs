@@ -1,13 +1,10 @@
 //! Inbox-driven work and terminal-tool completion for collaborating agents.
 
-use std::future::Future;
-use std::pin::Pin;
+use std::borrow::Cow;
 use std::sync::Arc;
-use std::task::Poll;
 
 use async_trait::async_trait;
 use harness_core::Content;
-use harness_core::Cx;
 use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Message;
@@ -16,52 +13,46 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
-use harness_core::ToolChoice;
 
 use crate::Action;
-use crate::Continuations;
-use crate::DEFAULT_MAX_CONTINUATIONS;
 use crate::DeliveryContent;
 use crate::Start;
+use crate::TurnLoop;
+use crate::Turns;
 use crate::start;
 
 /// Inbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
 /// waiting (each delivery becomes a user message, [`delivery_content`](Self::delivery_content)),
-/// calls the model, by default with a forced tool call
-/// ([`force_tool_use`](Self::force_tool_use)), and dispatches the resulting tool calls. With no
-/// input
-/// ([`Start::NoInput`]), it first waits for a delivery. A history that already ends with a finished
-/// answer is returned without calling the model, and one ending in a failed reply fails as that
-/// turn did.
+/// calls the model with the request as built, and dispatches the resulting tool calls. With no
+/// input ([`Start::NoInput`]), it first waits for a delivery. A history that already ends with a
+/// finished answer is returned without calling the model, and one ending in a failed reply fails
+/// as that turn did.
 ///
 /// The policy ends when a reply ends the turn without a tool use, or, if
-/// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded, unless
-/// [`hold_until`](Self::hold_until) holds that answer. Closing
-/// its inbox ends it at the first drain after the model has had a turn on all its input,
-/// including deliveries queued before the close; the tool calls of that last turn run, but the
-/// model does not see their results. Cancel the agent to stop it at once. An interrupt
-/// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)) does not end it: it waits
-/// for the next delivery, then goes on with everything the model has not had a turn on. Its result
-/// is the latest assistant message.
+/// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded. It leaves
+/// the request's tool choice as the agent's [`ModelParams`](harness_core::ModelParams) set it; with
+/// [`ToolChoice::Required`](harness_core::ToolChoice::Required) there, only the exit tool or a
+/// close ends it. Closing its inbox ends it at the first drain after the model has had a turn on
+/// all its input, including deliveries queued before the close; the tool calls of that last turn
+/// run, but the model does not see their results. Cancel the agent to stop it at once. An
+/// interrupt ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)) does not end it:
+/// it waits for the next delivery, then goes on with everything the model has not had a turn on.
+/// Its result is the latest assistant message.
+///
+/// It answers no requests: a delivery sent with [`Cx::request`](harness_core::Cx::request) is
+/// folded in as any other, and its requester waits until its timeout or until the agent finishes.
 #[derive(Debug)]
 pub struct Collaborative {
     exit_on_tool: Option<String>,
     delivery_content: DeliveryContent,
-    max_continuations: u32,
-    force_tool_use: bool,
-    hold: Option<Hold>,
+    turns: Turns,
 }
 
 impl Collaborative {
-    /// A policy with no exit tool, that continues up to 3 cut-off replies in a row.
-    pub fn new() -> Self {
-        Self {
-            exit_on_tool: None,
-            delivery_content: DeliveryContent::default(),
-            max_continuations: DEFAULT_MAX_CONTINUATIONS,
-            force_tool_use: true,
-            hold: None,
-        }
+    /// A policy with no exit tool that steps the model under `turns`; [`Turns::max_turns`] caps its
+    /// whole run.
+    pub fn new(turns: Turns) -> Self {
+        Self { exit_on_tool: None, delivery_content: DeliveryContent::default(), turns }
     }
 
     /// Also end once a call to the tool `name` has returned a result that is not an error. A
@@ -85,44 +76,14 @@ impl Collaborative {
         self.delivery_content = DeliveryContent::new(f);
         self
     }
-
-    /// Whether every model call must call a tool ([`ToolChoice::Required`]), as by default. With
-    /// `false`, each request keeps the tool choice it was built with.
-    pub fn force_tool_use(mut self, force: bool) -> Self {
-        self.force_tool_use = force;
-        self
-    }
-
-    /// Hold an answer that would end the policy until the future `until(cx)` completes, `cx`
-    /// being the agent's. While the answer is held, deliveries are folded in as usual and the
-    /// model gets a turn on them, which may answer again; `until` is called afresh for each
-    /// answer, so its future should complete at once if its condition already holds. Once it
-    /// completes, the policy ends with the answer, after a turn on any deliveries queued by then.
-    /// Closing the inbox ends a held policy without waiting for `until`.
-    pub fn hold_until<F>(mut self, until: impl Fn(&Cx) -> F + Send + Sync + 'static) -> Self
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.hold = Some(Hold(Box::new(move |cx| Box::pin(until(cx)))));
-        self
-    }
-
-    /// Continue at most `max` replies in a row cut off at the output token limit; see
-    /// [`Continuations`](crate::Continuations). 0 fails at the first.
-    pub fn max_continuations(mut self, max: u32) -> Self {
-        self.max_continuations = max;
-        self
-    }
-}
-
-impl Default for Collaborative {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[async_trait]
 impl Policy for Collaborative {
+    fn name(&self) -> Cow<'static, str> {
+        "Collaborative".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut waiting = match start(session) {
             Start::NoInput => true,
@@ -132,18 +93,11 @@ impl Policy for Collaborative {
         };
         // Whether the history holds input the model has not had a turn on.
         let mut unseen = !waiting;
-        let mut continuations = Continuations::new(self.max_continuations);
-        // Whether the model has answered and `hold` keeps the policy from ending.
-        let mut held = false;
+        let mut turns = TurnLoop::new(&self.turns);
         loop {
-            let mut released = false;
             if waiting {
-                let woke = match (&self.hold, held) {
-                    (Some(hold), true) => hold.wait(session.cx()).await,
-                    _ => session.cx().wait_for_delivery().await.map(|()| false),
-                };
-                match woke {
-                    Ok(met) => released = met,
+                match session.cx().wait_for_delivery().await {
+                    Ok(()) => {}
                     Err(Error::Closed) => break,
                     Err(e) => return Err(e),
                 }
@@ -160,15 +114,15 @@ impl Policy for Collaborative {
                     Err(e) => return Err(e),
                 }
             };
-            if (closed || released) && !unseen {
+            if closed && !unseen {
                 break;
             }
             if waiting {
                 continue;
             }
-            held = false;
 
-            let outcome = match self.turn(session).await {
+            let request = session.build_request().await?;
+            let outcome = match session.step(request, self.turns.max_tool_concurrency).await {
                 Err(Error::Interrupted) => {
                     waiting = true;
                     continue;
@@ -178,52 +132,11 @@ impl Policy for Collaborative {
             unseen = false;
             let exit =
                 self.exit_on_tool.as_deref().is_some_and(|name| succeeded(session, &outcome, name));
-            if exit || continuations.next_action(session, &outcome).await? == Action::Finish {
-                if self.hold.is_none() {
-                    break;
-                }
-                held = true;
-                waiting = true;
+            if exit || turns.next_action(session, &outcome).await? == Action::Finish {
+                break;
             }
         }
         Ok(last_assistant(session))
-    }
-}
-
-impl Collaborative {
-    /// One model call, with a forced tool call if so set, and its tool calls.
-    async fn turn(&self, session: &mut Session) -> Result<Outcome> {
-        let mut request = session.build_request().await?;
-        if self.force_tool_use {
-            request.params.tool_choice = ToolChoice::Required;
-        }
-        session.step(request).await
-    }
-}
-
-type HoldFn = dyn Fn(&Cx) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
-
-/// The condition [`Collaborative::hold_until`] holds an answer until.
-struct Hold(Box<HoldFn>);
-
-impl Hold {
-    /// Wait until the condition holds, `true`, or a delivery arrives, `false`.
-    async fn wait(&self, cx: &Cx) -> Result<bool> {
-        let mut until = (self.0)(cx);
-        let mut delivery = std::pin::pin!(cx.wait_for_delivery());
-        std::future::poll_fn(|task| {
-            if until.as_mut().poll(task).is_ready() {
-                return Poll::Ready(Ok(true));
-            }
-            delivery.as_mut().poll(task).map(|ready| ready.map(|()| false))
-        })
-        .await
-    }
-}
-
-impl std::fmt::Debug for Hold {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Hold")
     }
 }
 

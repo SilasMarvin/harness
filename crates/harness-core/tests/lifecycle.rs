@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,16 +13,18 @@ use common::SlowTool;
 use common::ToolLoop;
 use futures::StreamExt;
 use harness_core::Agent;
+use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
-use harness_core::Stop;
 use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
@@ -38,6 +41,10 @@ struct UntilCancelled;
 
 #[async_trait]
 impl Policy for UntilCancelled {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "UntilCancelled".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         Err(Error::Cancelled)
@@ -50,8 +57,8 @@ fn idle() -> Agent {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_harness_stops_its_agents_as_shutdown_does() {
-    let harness = Harness::builder().build();
-    let events = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mut handle = harness.spawn(idle()).execute().await.unwrap();
     drop(harness);
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
@@ -62,8 +69,8 @@ async fn dropping_the_harness_stops_its_agents_as_shutdown_does() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_ends_with_the_last_event_after_shutdown() {
-    let harness = Harness::builder().build();
-    let events = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let handle = harness.spawn(idle()).execute().await.unwrap();
     harness.shutdown().await;
     let received = tokio::time::timeout(Duration::from_secs(3), events.collect::<Vec<_>>())
@@ -74,12 +81,15 @@ async fn a_subscription_ends_with_the_last_event_after_shutdown() {
         _ => None,
     };
     assert_eq!(last.map(|f| f.agent), Some(handle.id()), "AgentFinished is queued before the end");
-    assert!(harness.subscribe().recv().await.is_err(), "a later subscription has already ended");
+    assert!(
+        harness.subscribe(NonZeroUsize::new(1024).unwrap()).recv().await.is_err(),
+        "a later subscription has already ended"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_abandoned_by_a_timeout_leaves_the_handle_usable() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness.spawn(idle()).execute().await.unwrap();
     let waited = tokio::time::timeout(Duration::from_millis(20), handle.join()).await;
     assert!(waited.is_err(), "the agent runs until cancelled");
@@ -95,8 +105,12 @@ struct SpawnAndReturn;
 
 #[async_trait]
 impl Policy for SpawnAndReturn {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SpawnAndReturn".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let child = session.cx().spawn(idle()).execute().await?;
+        let child = session.cx().spawn(idle(), Lifetime::Agent).execute().await?;
         let id = child.id().to_string();
         drop(child);
         Ok(Arc::new(Message::assistant(id)))
@@ -106,8 +120,8 @@ impl Policy for SpawnAndReturn {
 #[tokio::test(flavor = "multi_thread")]
 async fn sub_agents_are_cancelled_when_their_parent_finishes() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(journal.clone()).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let parent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(SpawnAndReturn));
     let mut parent = harness.spawn(parent).execute().await.unwrap();
     let child = parent.join().await.unwrap().text().parse().unwrap();
@@ -119,14 +133,14 @@ async fn sub_agents_are_cancelled_when_their_parent_finishes() {
         _ => None,
     });
     let finished = finished.expect("the child finished without being joined or cancelled");
-    assert_eq!(finished.cancel_cause, Some(Stop::ParentFinished));
+    assert_eq!(finished.cancel_cause, Some(CancelCause::ParentFinished));
     assert_eq!(finished.error.as_deref(), Some("cancelled"));
     harness.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_root_agent_outlives_the_code_that_spawned_it() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let parent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(SpawnAndReturn));
     harness.spawn(parent).execute().await.unwrap().join().await.unwrap();
     let mut root = harness.spawn(idle()).execute().await.unwrap();
@@ -161,7 +175,7 @@ fn checkpoints(journal: &MemoryJournal, agent: harness_core::AgentId) -> Vec<Vec
 #[tokio::test(flavor = "multi_thread")]
 async fn instructions_head_a_new_history_and_changed_ones_are_applied_on_resume() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let first = harness.spawn(instructed("one", Some("be brief"))).prompt("go");
     let mut first = first.execute().await.unwrap();
     let id = first.id();
@@ -190,7 +204,7 @@ async fn instructions_head_a_new_history_and_changed_ones_are_applied_on_resume(
 #[tokio::test(flavor = "multi_thread")]
 async fn unchanged_instructions_journal_nothing_on_resume() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let first = harness.spawn(instructed("one", Some("be brief"))).prompt("go");
     let mut first = first.execute().await.unwrap();
     first.join().await.unwrap();
@@ -207,6 +221,10 @@ struct ReportLastReply;
 
 #[async_trait]
 impl Policy for ReportLastReply {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ReportLastReply".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let stop = session.last_reply().map(|r| r.outcome.stop.clone());
         Ok(Arc::new(Message::assistant(format!("{stop:?}"))))
@@ -216,7 +234,7 @@ impl Policy for ReportLastReply {
 #[tokio::test(flavor = "multi_thread")]
 async fn instructions_given_on_resume_to_an_agent_without_them_head_its_history() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut first = harness.spawn(instructed("one", None)).prompt("go").execute().await.unwrap();
     let id = first.id();
     first.join().await.unwrap();
@@ -246,6 +264,10 @@ struct Noted<P>(P);
 
 #[async_trait]
 impl<P: Policy> Policy for Noted<P> {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Noted".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let answer = self.0.run(session).await?;
         session.push(Message::user("noted")).await?;
@@ -256,12 +278,12 @@ impl<P: Policy> Policy for Noted<P> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wrapping_policy_acts_on_the_session_after_the_inner_policy_returns() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("answer")]));
     let agent = Agent::new(provider, Arc::new(Noted(ToolLoop)));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "answer");
-    let history = harness_core::transcript(
+    let history = harness_testing::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(handle.id())),
     );
     let texts: Vec<String> = history.iter().map(|m| m.text()).collect();
@@ -271,7 +293,7 @@ async fn a_wrapping_policy_acts_on_the_session_after_the_inner_policy_returns() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let cx = Cx::for_test(&harness);
     let id = cx.agent_id();
@@ -287,7 +309,7 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "slow", json!({}))]));
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(60) }));
@@ -296,7 +318,7 @@ async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     harness.shutdown().await;
 
-    let history = harness_core::transcript(
+    let history = harness_testing::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>().cloned();
@@ -322,9 +344,8 @@ impl harness_core::DynTool for SpawnTool {
         json!({})
     }
     async fn invoke(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
-        let spawn = cx.spawn(idle());
-        let spawn = if self.detached { spawn.detached() } else { spawn };
-        let child = spawn.execute().await?;
+        let lifetime = if self.detached { Lifetime::Detached } else { Lifetime::Call };
+        let child = cx.spawn(idle(), lifetime).execute().await?;
         Ok(ToolValue::text(child.id().to_string()))
     }
 }
@@ -332,7 +353,7 @@ impl harness_core::DynTool for SpawnTool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_detached_sub_agent_outlives_its_parent_and_names_the_tool_use_that_spawned_it() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     for detached in [false, true] {
         let provider = Arc::new(ScriptedProvider::new(vec![
             Step::tool_call("toolu_7", "spawn", json!({})),
@@ -364,6 +385,10 @@ struct LeakCx(tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Cx>>>);
 
 #[async_trait]
 impl Policy for LeakCx {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "LeakCx".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let sender = self.0.lock().await.take().unwrap();
         let _ = sender.send(session.cx().clone());
@@ -373,7 +398,7 @@ impl Policy for LeakCx {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn finishing_cancels_an_agents_children_but_not_the_agent() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new(Vec::new())),
@@ -391,6 +416,10 @@ struct TakeOne;
 
 #[async_trait]
 impl Policy for TakeOne {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "TakeOne".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.recv().await?;
         Ok(Arc::new(Message::assistant("")))
@@ -400,7 +429,7 @@ impl Policy for TakeOne {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(TakeOne));
     let handle = harness.spawn(agent).execute().await.unwrap();
     let main = harness.endpoint();
@@ -439,7 +468,7 @@ impl harness_core::DynTool for StopsOnCancel {
 async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
     for _ in 0..20 {
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let provider =
             Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "wait", json!({}))]));
         let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(StopsOnCancel));
@@ -449,7 +478,7 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
         harness.shutdown().await;
 
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
-        let history = harness_core::transcript(records);
+        let history = harness_testing::transcript(records);
         let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
         assert_eq!(render_text(&result.unwrap().content), INTERRUPTED);
     }

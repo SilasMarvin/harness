@@ -167,26 +167,10 @@ pub trait ConsumerCursors: Send + Sync {
 /// any tool uses the history ends with as `interrupted`, which this does not add.
 ///
 /// Fails with [`Error::Journal`] for messages or checkpoints of more than one agent, or a
-/// checkpoint a resume would refuse. For every message ever appended, ignoring checkpoints, use
-/// [`transcript`].
+/// checkpoint a resume would refuse.
 pub fn history(records: impl IntoIterator<Item = Record>) -> Result<Vec<Arc<Message>>, Error> {
     let records: Vec<Record> = records.into_iter().collect();
     Ok(replay(&records, None)?.history)
-}
-
-/// Every message appended to an agent's history, in order: the messages of its
-/// `MessageAppended` events. Every other event is ignored, context checkpoints included, so this
-/// keeps messages a checkpoint has since removed from the history; see [`history`]. Pass one
-/// agent's records, as [`Journal::load`] returns them: it does not check whose messages they
-/// are, so another agent's records would be interleaved.
-pub fn transcript(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>> {
-    let mut out = Vec::new();
-    for r in records {
-        if let Event::MessageAppended(ma) = &*r.event {
-            out.push(ma.message.clone());
-        }
-    }
-    out
 }
 
 /// Whether the agent whose records these are, as [`Journal::load`] or [`Journal::load_resume`]
@@ -236,7 +220,7 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
                 ));
             }
         } else if let Event::ContextCheckpoint(checkpoint) = &*record.event {
-            if checkpoint.version != 1 {
+            if checkpoint.version != crate::event::ContextCheckpoint::VERSION {
                 return Err(Error::Journal(format!(
                     "unsupported context checkpoint version {}",
                     checkpoint.version
@@ -268,7 +252,8 @@ fn restored_reply(message: Arc<Message>, stop: StopReason, usage: Usage) -> Last
     LastReply { outcome: Outcome::new(message, stop, usage), measures_context: false }
 }
 
-/// Keeps nothing and loads nothing. The runtime uses it when no journal is installed.
+/// Keeps nothing and loads nothing: a runtime built with it is not durable, and nothing it runs
+/// can be resumed.
 pub struct NoopJournal;
 
 #[async_trait]

@@ -20,8 +20,7 @@ impl BroadcastTool {
 pub struct BroadcastInput {
     /// Message to send.
     content: String,
-    /// Block until a peer replies.
-    #[serde(default)]
+    /// Whether to block until a peer replies.
     wait_for_response: bool,
 }
 
@@ -78,5 +77,29 @@ async fn wait(cx: &Cx) -> Result<String, harness_core::Error> {
         Ok(()) => Ok("; a peer message arrived".into()),
         Err(harness_core::Error::Closed) => Ok("; inbox closed, not waiting".into()),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use harness_core::DynTool;
+    use harness_core::Harness;
+    use harness_core::NoopJournal;
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_model_must_say_whether_to_wait() {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let tool = BroadcastTool::new(Vec::new());
+        let err = tool
+            .invoke(json!({ "content": "hi" }), Cx::for_test(&harness))
+            .await
+            .expect_err("wait_for_response is required");
+        assert!(err.to_string().contains("wait_for_response"), "got: {err}");
+        harness.shutdown().await;
     }
 }

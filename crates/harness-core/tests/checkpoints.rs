@@ -1,15 +1,18 @@
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use harness_core::Event;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::check_tool_pairing;
+use harness_testing::transcript;
 
 /// The stop reason of the reply the history ends with, if it ends with one.
 fn final_stop(session: &Session) -> Option<StopReason> {
@@ -42,6 +45,10 @@ struct Prepare {
 }
 #[async_trait]
 impl Policy for Prepare {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Prepare".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
@@ -63,6 +70,10 @@ impl Policy for Prepare {
 struct Continue;
 #[async_trait]
 impl Policy for Continue {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Continue".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), 3);
         assert_eq!(final_stop(session), None, "the suffix resets the checkpoint's stop state");
@@ -74,7 +85,7 @@ impl Policy for Continue {
 
 #[tokio::test]
 async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() {
-    let full = Harness::builder().build();
+    let full = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new(vec![Step::text("reply"), Step::text("next")])),
         Arc::new(Prepare { finish: true, suffix: true }),
@@ -87,7 +98,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     full.shutdown().await;
 
     let journal = Arc::new(MemoryJournal::new());
-    let first = Harness::builder().journal(journal.clone()).build();
+    let first = Harness::builder(journal.clone()).build();
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new(vec![Step::text("reply")])),
         Arc::new(Prepare { finish: false, suffix: true }),
@@ -101,8 +112,8 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     assert!(raw.iter().any(|m| m.text() == "old question"));
     assert!(!raw.iter().any(|m| m.text() == "summary"), "raw projection ignores checkpoint events");
     let rebuilt = serde_json::to_value(history(journal.records()).unwrap()).unwrap();
-    let resumed = Harness::builder().journal(journal).build();
-    let mut events = resumed.subscribe();
+    let resumed = Harness::builder(journal).build();
+    let mut events = resumed.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text("next")])), Arc::new(Continue))
             .instructions("trusted");
@@ -130,6 +141,10 @@ struct Inspect {
 }
 #[async_trait]
 impl Policy for Inspect {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Inspect".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), self.turn);
         assert_eq!(final_stop(session), self.stop.clone());
@@ -150,7 +165,7 @@ impl Policy for Inspect {
 #[tokio::test]
 async fn checkpoint_stop_state_is_restored_without_suffix() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(
@@ -166,7 +181,7 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
     h.join().await.unwrap();
     let id = h.id();
     harness.shutdown().await;
-    let harness = Harness::builder().journal(journal).build();
+    let harness = Harness::builder(journal).build();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut h = harness
         .resume(
@@ -192,6 +207,10 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
 struct InvalidReplacements;
 #[async_trait]
 impl Policy for InvalidReplacements {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "InvalidReplacements".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let original = serde_json::to_value(session.history()).unwrap();
         assert!(session.checkpoint_context(vec![]).await.is_err());
@@ -219,7 +238,7 @@ impl Policy for InvalidReplacements {
 #[tokio::test]
 async fn invalid_context_and_forged_checkpoint_are_rejected_without_poisoning() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(InvalidReplacements))
@@ -244,6 +263,10 @@ async fn invalid_context_and_forged_checkpoint_are_rejected_without_poisoning() 
 struct LeaveTool;
 #[async_trait]
 impl Policy for LeaveTool {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "LeaveTool".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let good = replacement(session);
         session.checkpoint_context(good).await?;
@@ -260,7 +283,7 @@ impl Policy for LeaveTool {
 #[tokio::test]
 async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_on_resume() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(
@@ -280,7 +303,7 @@ async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_o
     assert!(h.join().await.is_err());
     let id = h.id();
     harness.shutdown().await;
-    let harness = Harness::builder().journal(journal).build();
+    let harness = Harness::builder(journal).build();
     let mut h = harness
         .resume(
             id,
@@ -355,6 +378,10 @@ impl Middleware<ContextUpdate> for ReplaceContext {
 }
 #[async_trait]
 impl Policy for FaultPolicy {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "FaultPolicy".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(session.history()).unwrap();
         let proposed = replacement(session);
@@ -394,7 +421,10 @@ impl Policy for FaultPolicy {
             params: ModelParams::default(),
         };
         assert!(matches!(session.sample(request).await, Err(Error::Journal(_))));
-        assert!(matches!(session.dispatch().await, Err(Error::Journal(_))));
+        assert!(matches!(
+            session.dispatch(NonZeroUsize::new(16).unwrap()).await,
+            Err(Error::Journal(_))
+        ));
         assert!(matches!(session.build_request().await, Err(Error::Journal(_))));
         let proposed = replacement(session);
         assert!(matches!(session.checkpoint_context(proposed).await, Err(Error::Journal(_))));
@@ -414,7 +444,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
             committed: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
         });
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let mut h = harness
             .spawn(
                 Agent::new(
@@ -437,7 +467,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
         }
         let id = h.id();
         harness.shutdown().await;
-        let harness = Harness::builder().journal(inner).build();
+        let harness = Harness::builder(inner).build();
         let mut h = harness
             .resume(
                 id,
@@ -463,7 +493,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
 async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_back() {
     for kind in ["version", "turn", "pairing"] {
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let mut h = harness
             .spawn(
                 Agent::new(
@@ -490,7 +520,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
         journal
             .append(&[Arc::new(Event::from(ContextCheckpoint {
                 agent: id,
-                version: if kind == "version" { 999 } else { 1 },
+                version: if kind == "version" { 999 } else { ContextCheckpoint::VERSION },
                 lineage: Lineage::root(),
                 messages,
                 turn: if kind == "turn" { 0 } else { 3 },
@@ -499,7 +529,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
             }))])
             .await
             .unwrap();
-        let harness = Harness::builder().journal(journal).build();
+        let harness = Harness::builder(journal).build();
         let result = harness
             .resume(id, Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Continue)))
             .execute()
@@ -512,6 +542,10 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
 struct ChildCheckpoint(std::sync::Mutex<Option<AgentId>>);
 #[async_trait]
 impl Policy for ChildCheckpoint {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ChildCheckpoint".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut child = session
             .cx()
@@ -521,6 +555,7 @@ impl Policy for ChildCheckpoint {
                     Arc::new(Prepare { finish: false, suffix: false }),
                 )
                 .instructions("trusted"),
+                Lifetime::Agent,
             )
             .seed(seed())
             .execute()
@@ -533,6 +568,10 @@ impl Policy for ChildCheckpoint {
 struct InspectLineage(Lineage);
 #[async_trait]
 impl Policy for InspectLineage {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "InspectLineage".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().lineage(), &self.0);
         assert_eq!(session.cx().turn(), 3);
@@ -544,7 +583,7 @@ impl Policy for InspectLineage {
 #[tokio::test]
 async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let parent_policy = Arc::new(ChildCheckpoint(std::sync::Mutex::new(None)));
     let mut parent = harness
         .spawn(Agent::new(Arc::new(ScriptedProvider::new(vec![])), parent_policy.clone()))
@@ -554,10 +593,10 @@ async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
         .unwrap();
     parent.join().await.unwrap();
     let id = parent_policy.0.lock().unwrap().unwrap();
-    let lineage = Lineage::new(vec![parent.id()]);
+    let lineage = Lineage::root().child(parent.id());
     harness.shutdown().await;
     for _ in 0..2 {
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let mut handle = harness
             .resume(
                 id,
@@ -578,7 +617,7 @@ async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
 fn checkpoint_serialization_requires_all_runtime_metadata() {
     let checkpoint: Arc<Event> = Arc::new(Event::from(ContextCheckpoint {
         agent: AgentId::new(),
-        version: 1,
+        version: ContextCheckpoint::VERSION,
         lineage: Lineage::root(),
         messages: vec![Arc::new(Message::user("current"))],
         turn: 0,
@@ -597,6 +636,10 @@ fn checkpoint_serialization_requires_all_runtime_metadata() {
 struct CancelDuringPreparation(Arc<FaultJournal>);
 #[async_trait]
 impl Policy for CancelDuringPreparation {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CancelDuringPreparation".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         let mut pending = Box::pin(session.build_request());
@@ -623,7 +666,7 @@ async fn cancellation_does_not_drop_preparation_and_durable_write_settles_before
         committed: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
     });
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(

@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
             "Reply with exactly one short sentence saying hello.",
         ))],
         tools: vec![],
-        params: ModelParams::default(),
+        params: ModelParams::new(),
     };
 
     let mut stream = provider.complete(req);
@@ -62,15 +62,10 @@ fn provider_from_env() -> Result<Arc<dyn Provider>> {
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
     let provider = std::env::var("HARNESS_PROVIDER").unwrap_or_else(|_| "anthropic".into());
     Ok(match provider.as_str() {
-        "anthropic" => Arc::new(
-            AnthropicBuilder::from_env()?
-                .default_model(model)
-                .default_max_tokens(16_000)
-                .build()?,
-        ),
-        "openai" => Arc::new(
-            OpenAIBuilder::from_env()?.default_model(model).default_max_tokens(16_000).build()?,
-        ),
+        "anthropic" => {
+            Arc::new(AnthropicBuilder::from_env()?.model(model).max_tokens(16_000).build()?)
+        }
+        "openai" => Arc::new(OpenAIBuilder::from_env()?.model(model).max_tokens(16_000).build()?),
         other => anyhow::bail!("HARNESS_PROVIDER must be `anthropic` or `openai`, got `{other}`"),
     })
 }

@@ -39,6 +39,10 @@ struct Capture(Arc<Mutex<Vec<Arc<Message>>>>);
 
 #[async_trait]
 impl Policy for Capture {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Capture".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         *self.0.lock().unwrap() = session.history().to_vec();
         Ok(Arc::new(Message::assistant("")))
@@ -50,8 +54,7 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.jsonl");
     let pin = Pin { lat: 51.5, lon: -0.1 };
-    let first =
-        Harness::builder().journal(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
+    let first = Harness::builder(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
     let message = Message { role: Role::User, content: vec![Box::new(pin.clone())] };
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new(Vec::new())),
@@ -62,8 +65,7 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     handle.join().await.unwrap();
     first.shutdown().await;
 
-    let restarted =
-        Harness::builder().journal(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
+    let restarted = Harness::builder(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Capture(seen.clone())));
@@ -81,6 +83,10 @@ async fn dropping_the_harness_releases_the_journal_once_its_agents_stop() {
     struct Idle;
     #[async_trait::async_trait]
     impl Policy for Idle {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "Idle".into()
+        }
+
         async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             session.cx().cancel_token().cancelled().await;
             Err(harness_core::Error::Cancelled)
@@ -88,8 +94,7 @@ async fn dropping_the_harness_releases_the_journal_once_its_agents_stop() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.jsonl");
-    let harness =
-        Harness::builder().journal(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
+    let harness = Harness::builder(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Idle));
     let _running = harness.spawn(agent).execute().await.unwrap();
     drop(harness);

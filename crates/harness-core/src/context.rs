@@ -1,6 +1,3 @@
-use std::any::Any;
-use std::any::TypeId;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
@@ -12,9 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cancel::CancelScope;
 use crate::content::Content;
+use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
-use crate::error::Stop;
 use crate::error::ToolError;
 use crate::event::Custom;
 use crate::event::CustomEvent;
@@ -45,7 +42,7 @@ use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
 /// An agent's view of the runtime, shared by its policy, middleware, and tools: its identity,
-/// cancellation, messaging, events, extensions, and sub-agent spawning. Cheap to clone.
+/// cancellation, messaging, events, and sub-agent spawning. Cheap to clone.
 #[derive(Clone)]
 pub struct Cx {
     pub(crate) inner: Arc<CxInner>,
@@ -77,9 +74,8 @@ pub(crate) struct CxInner {
     /// The sub-agents it spawns, cancelled and waited for when it finishes.
     pub(crate) children: SpawnScope,
     /// Fixed the first time it is read after the agent is cancelled.
-    pub(crate) cause: OnceLock<Stop>,
+    pub(crate) cause: OnceLock<CancelCause>,
     pub(crate) events: Arc<EventBus>,
-    pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
     pub(crate) turn: AtomicU32,
     pub(crate) interrupts: Arc<Interrupts>,
@@ -101,8 +97,7 @@ pub(crate) struct Identity {
 }
 
 impl Cx {
-    /// A `Cx` for a new agent whose turn counter starts at `turn`. Every agent sees the runtime's
-    /// extensions.
+    /// A `Cx` for a new agent whose turn counter starts at `turn`.
     pub(crate) fn for_agent(
         Identity { id: agent_id, name, lineage }: Identity,
         turn: u32,
@@ -121,7 +116,6 @@ impl Cx {
                 scope,
                 cause: OnceLock::new(),
                 events: runtime.events.clone(),
-                extensions: runtime.extensions.clone(),
                 turn: AtomicU32::new(turn),
                 calls: AtomicU64::new(0),
                 rt: runtime,
@@ -150,7 +144,7 @@ impl Cx {
 
     /// Whether this is the agent's own `Cx`, as its policy holds, rather than one handed to a
     /// call.
-    fn is_agents_own(&self) -> bool {
+    pub(crate) fn is_agents_own(&self) -> bool {
         self.call.is_none() && self.tool_use.is_none() && self.spawn_scope.is_none()
     }
 
@@ -188,12 +182,6 @@ impl Cx {
             Some(call) => (call.id, call.attempts.fetch_add(1, Ordering::SeqCst) + 1),
             None => (0, 1),
         }
-    }
-
-    /// The id of the model call this `Cx` was handed to middleware for: it numbers the agent's
-    /// model calls from 1, and events of the call carry it. `None` outside model-call middleware.
-    pub fn model_call_id(&self) -> Option<u64> {
-        self.call.as_ref().map(|c| c.id)
     }
 
     /// The id of the tool use this `Cx` was handed to a tool for; `None` outside a tool call. A
@@ -238,17 +226,16 @@ impl Cx {
         self.inner.turn.load(Ordering::SeqCst)
     }
 
-    /// The token that tells code holding this `Cx` to stop. It is cancelled with the agent and its
+    /// A token that tells code holding this `Cx` to stop. It is cancelled with the agent and its
     /// ancestors, and, for a `Cx` handed to a model call, context update or tool call, including
     /// one made with [`invoke_tool`](Self::invoke_tool), when that call ends or is interrupted
-    /// ([`interrupt`](Self::interrupt)); cancelling such a call's token stops only that call.
-    /// Cancelling the agent's own token directly records no cause: the agent then counts as
-    /// cancelled only if the runtime is not shutting down when the cause is first read, and as
-    /// shut down otherwise. Use [`cancel`](Self::cancel) instead.
+    /// ([`interrupt`](Self::interrupt)). Each call returns a new child token: cancelling it stops
+    /// only work derived from it, never the agent or the call. Cancel an agent with
+    /// [`cancel`](Self::cancel).
     pub fn cancel_token(&self) -> CancellationToken {
         match &self.stop {
-            Some(stop) => stop.clone(),
-            None => self.inner.scope.token(),
+            Some(stop) => stop.child_token(),
+            None => self.inner.scope.token.child_token(),
         }
     }
 
@@ -267,19 +254,19 @@ impl Cx {
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is
-    /// [`Stop::Cancelled`] if this agent or an ancestor was cancelled on purpose, or the call it
-    /// was spawned under ended, [`Stop::ParentFinished`] if the agent it belongs to finished, and
-    /// [`Stop::ShutDown`] if only the runtime's shutdown cancelled it. Whichever reached the
-    /// agent first is the cause. A token cancelled directly counts as a cancel unless the runtime
-    /// is shutting down. The cause is fixed the first time it is read after the cancel.
-    pub fn cancel_cause(&self) -> Option<Stop> {
+    /// [`CancelCause::Cancelled`] if this agent or an ancestor was cancelled on purpose, or the
+    /// call it was spawned under ended, [`CancelCause::ParentFinished`] if the agent it belongs
+    /// to finished, and [`CancelCause::ShutDown`] if only the runtime's shutdown cancelled it.
+    /// Whichever reached the agent first is the cause. The cause is fixed the first time it is read
+    /// after the cancel.
+    pub fn cancel_cause(&self) -> Option<CancelCause> {
         if !self.inner.scope.is_cancelled() {
             return None;
         }
         Some(*self.inner.cause.get_or_init(|| match self.inner.scope.cause() {
             Some(cause) => cause,
-            None if self.inner.rt.is_shutting_down() => Stop::ShutDown,
-            None => Stop::Cancelled,
+            None if self.inner.rt.is_shutting_down() => CancelCause::ShutDown,
+            None => CancelCause::Cancelled,
         }))
     }
 
@@ -401,12 +388,6 @@ impl Cx {
         self.inner.events.emit(Arc::new(event.into()));
     }
 
-    /// The runtime extension of type `T`, registered with
-    /// [`HarnessBuilder::extension`](crate::HarnessBuilder::extension).
-    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.inner.extensions.get::<T>()
-    }
-
     /// Call the tool `name` from `tools` with `input` through this agent's tool chain, as a tool
     /// answering the model is called, and return its result, so a tool can call other tools.
     /// Tool middleware sees the call, with a fresh [`id`](ToolCallReq::id) and a `Cx` whose
@@ -414,12 +395,12 @@ impl Cx {
     /// otherwise, and which keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not
     /// part of the history: nothing is appended or journaled for it, and no tool-call events
     /// are sent. A caller outside a tool, such as a policy, converts a failure to its own
-    /// error: a stop into [`Error`] with `From<Stop>`, and a failure as it sees fit.
+    /// error: a cancellation into [`Error`] with `From<CancelCause>`, and a failure as it sees fit.
     ///
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
-    /// call. Fails with [`Stop::Cancelled`](crate::Stop::Cancelled) as soon as the agent is
-    /// cancelled or the call this `Cx` belongs to ends, and that call waits for the returned future
-    /// to finish or be dropped, even when it runs on a task of its own.
+    /// call. Fails with [`CancelCause::Cancelled`](crate::CancelCause::Cancelled) as soon as the
+    /// agent is cancelled or the call this `Cx` belongs to ends, and that call waits for the
+    /// returned future to finish or be dropped, even when it runs on a task of its own.
     pub async fn invoke_tool(
         &self,
         tools: Arc<ToolSet>,
@@ -432,7 +413,7 @@ impl Cx {
         }
         let _caller_open = self.spawn_scope().hold();
         let tool_depth = if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 };
-        let stop = self.cancel_token().child_token();
+        let stop = self.cancel_token();
         let cx = Cx { call: None, tool_depth, stop: Some(stop.clone()), ..self.clone() };
         let (cx, scope) = cx.scoped();
         let req = ToolCallReq {
@@ -452,33 +433,36 @@ impl Cx {
         result
     }
 
-    /// Begin spawning a sub-agent of this agent: its lineage is this agent's
-    /// [`lineage`](Self::lineage) with this agent prepended, and its cancel token is a child of
-    /// this agent's.
+    /// Begin spawning a sub-agent of this agent under `lifetime`, which says what ends it: its
+    /// lineage is this agent's [`lineage`](Self::lineage) with this agent prepended.
     ///
-    /// The sub-agent belongs to the call this `Cx` was handed to: a tool call, model call or
-    /// context update. When that call ends, the sub-agent is cancelled, and the call's result
-    /// waits until it has finished. Spawned through the agent's own `Cx`, as a policy does, or
-    /// with [`outlive_call`](crate::SpawnBuilder::outlive_call), it belongs to the agent, which
-    /// cancels it and waits for it when it finishes. A
-    /// [`detached`](crate::SpawnBuilder::detached) one belongs to neither. Spawning into a call or
-    /// agent that has ended fails with [`Error::Cancelled`], or [`Error::ShutDown`] if the
-    /// runtime's shutdown ended it.
+    /// Fails at [`execute`](crate::SpawnBuilder::execute) with [`Error::InvalidSpawn`] for
+    /// [`Lifetime::Call`](crate::Lifetime::Call) through the agent's own `Cx`, and, for a call or
+    /// agent that has ended, with [`Error::Cancelled`], or [`Error::ShutDown`] if the runtime's
+    /// shutdown ended it.
     ///
     /// Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt) or [`seed`](crate::SpawnBuilder::seed), then
     /// [`execute`](crate::SpawnBuilder::execute) it.
-    pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
-        crate::spawn::SpawnBuilder::new(self, agent)
+    pub fn spawn(
+        &self,
+        agent: Agent,
+        lifetime: crate::spawn::Lifetime,
+    ) -> crate::spawn::SpawnBuilder<'_> {
+        crate::spawn::SpawnBuilder::sub_agent(self, agent, lifetime)
     }
 
     /// Build a `Cx` for testing a `Tool` outside an agent. The returned `Cx` belongs to a "test
     /// agent" that never runs: an [`Endpoint`] with a cancel token of its own that shutdown also
-    /// cancels, and the runtime's extensions, but no session or policy. Requests made through it
+    /// cancels, but no session or policy. Requests made through it
     /// receive their replies. Its id is unregistered when the last clone drops.
     ///
     /// The test agent is a root agent. Sub-agents spawned from this `Cx` have it as their parent.
-    /// It does not appear in the event log unless a tool emits or records events on its behalf.
+    /// The `Cx` stands for a tool call that lasts as long as the test agent, so a sub-agent
+    /// spawned with [`Lifetime::Call`](crate::Lifetime::Call) or
+    /// [`Lifetime::Agent`](crate::Lifetime::Agent) ends when the test agent is cancelled. The
+    /// test agent does not appear in the event log unless a tool emits or records events on its
+    /// behalf.
     /// To exchange messages with agents from outside any agent, use
     /// [`Harness::endpoint`](crate::Harness::endpoint).
     pub fn for_test(harness: &crate::runtime::Harness) -> Self {
@@ -489,28 +473,10 @@ impl Cx {
         let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
         let identity = Identity { id, name: None, lineage: Lineage::root() };
         let mut cx = Self::for_agent(identity, 0, scope, shared.clone(), inbox, tool_chain);
+        cx.spawn_scope = Some(cx.inner.children.clone());
         shared.router.set_owner(id, Owner::Agent(cx.control()));
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx
-    }
-}
-
-/// A type map of shared values, one per type.
-#[derive(Default, Clone)]
-pub(crate) struct Extensions {
-    map: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
-}
-
-impl Extensions {
-    /// Store `value`, replacing any value of the same type.
-    pub(crate) fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
-        let map = Arc::make_mut(&mut self.map);
-        map.insert(TypeId::of::<T>(), Arc::new(value));
-    }
-
-    /// The value of type `T`.
-    pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.map.get(&TypeId::of::<T>()).and_then(|v| v.downcast_ref::<T>())
     }
 }
 

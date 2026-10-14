@@ -1,6 +1,7 @@
 mod common;
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -11,6 +12,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use async_trait::async_trait;
 use common::returned;
+use harness_codemode::Limits;
 use harness_codemode::Vm;
 use harness_core::Agent;
 use harness_core::Cx;
@@ -20,8 +22,8 @@ use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Policy;
-use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolCall;
 use harness_core::ToolCallReq;
@@ -29,9 +31,6 @@ use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
-use harness_middleware::Approval;
-use harness_middleware::Approver;
-use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -69,23 +68,31 @@ impl Middleware<ToolCall> for Audit {
         next.run(req).await
     }
 }
+/// Refuses the calls the fixture marks as denied.
 struct Gate;
 #[async_trait]
-impl Approver for Gate {
-    async fn approve(&self, req: &ToolCallReq) -> Decision {
+impl Middleware<ToolCall> for Gate {
+    async fn handle(
+        &self,
+        req: ToolCallReq,
+        next: Next<ToolCall>,
+    ) -> harness_core::Result<ToolValue, ToolError> {
         if req.input["deny"] == true {
-            Decision::Deny("scope fixture denied".into())
-        } else {
-            Decision::Approve
+            return Err(ToolError::message("scope fixture denied"));
         }
+        next.run(req).await
     }
 }
 struct Batch;
 #[async_trait]
 impl Policy for Batch {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Batch".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let request = session.build_request().await?;
-        session.step(request).await?;
+        session.step(request, NonZeroUsize::new(2).unwrap()).await?;
         let results = session
             .history()
             .iter()
@@ -168,7 +175,7 @@ impl Middleware<ToolCall> for Rewrite {
     }
 }
 fn vm() -> Result<Arc<Vm>> {
-    Ok(Arc::new(Vm::new()?))
+    Ok(Arc::new(Vm::new(Limits::default())?))
 }
 fn native(
     name: &'static str,
@@ -183,20 +190,12 @@ fn wrapper(vm: &Arc<Vm>, name: &str, tools: &[Arc<dyn DynTool>]) -> Result<Arc<d
     Ok(Arc::new(common::code_tool(vm.clone(), tools.to_vec()).name(name).build()?))
 }
 fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> Harness {
-    let mut builder = Harness::builder()
-        .journal(journal.clone())
-        .config(RuntimeConfig {
-            max_tool_concurrency: std::num::NonZeroUsize::new(2).unwrap(),
-            ..Default::default()
-        })
-        .layer_tool(Arc::new(Audit(trace.clone(), "runtime")));
+    let mut builder =
+        Harness::builder(journal.clone()).layer_tool(Arc::new(Audit(trace.clone(), "runtime")));
     if rewrite {
         builder = builder.layer_tool(Arc::new(Rewrite));
     }
-    builder
-        .layer_tool(Arc::new(SchemaValidation::new()))
-        .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
-        .build()
+    builder.layer_tool(Arc::new(SchemaValidation::new())).layer_tool(Arc::new(Gate)).build()
 }
 fn agent(
     provider: &Arc<ScriptedProvider>,
@@ -360,7 +359,7 @@ async fn named_wrappers_and_ordinary_tool_compose_with_same_name_native_schemas(
         );
     }
     ensure!(
-        harness_core::transcript(journal.records())
+        harness_testing::transcript(journal.records())
             .iter()
             .flat_map(|message| &message.content)
             .filter(|block| block.as_any().is::<harness_core::ToolUse>())
@@ -503,7 +502,7 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
         trace.active.load(Ordering::SeqCst) == 0,
         "scoped native work survived batch settlement"
     );
-    let results = harness_core::transcript(journal.records())
+    let results = harness_testing::transcript(journal.records())
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|block| block.as_any().downcast_ref::<ToolResult>())
@@ -542,6 +541,10 @@ struct RunsCode(Arc<harness_core::ToolSet>);
 
 #[async_trait]
 impl Policy for RunsCode {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RunsCode".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let source = json!({"source": "return await tools.echo({text: 'from a policy'});"});
         let value = session
@@ -557,7 +560,7 @@ impl Policy for RunsCode {
 async fn a_policy_can_run_a_code_tool() -> Result<()> {
     let code = harness_codemode::CodeTool::builder(vm()?).tool(Arc::new(EchoTool)).build()?;
     let tools = Arc::new(harness_core::ToolSet::new(vec![Arc::new(code)]).unwrap());
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(RunsCode(tools)));
     let answer = harness.spawn(agent).execute().await?.join().await?;
     harness.shutdown().await;

@@ -1,15 +1,25 @@
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Cx;
+use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::ModelParams;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::Tool;
+use harness_core::ToolChoice;
 use harness_core::ToolError;
+use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Collaborative;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
+use harness_tools::BashOptions;
 use harness_tools::BashTool;
+use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -61,7 +71,16 @@ impl Tool for ReviewTool {
             return Err(ToolError::message("task must be non-empty"));
         }
 
-        let policy: Arc<dyn Policy> = Arc::new(Collaborative::new().exit_on_tool("finish_review"));
+        let turns = Turns {
+            on_max_tokens: OnMaxTokens::Continue {
+                in_a_row: NonZeroU32::new(3).unwrap(),
+                prompt: CONTINUE_PROMPT.into(),
+            },
+            max_turns: None,
+            max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+        };
+        let policy: Arc<dyn Policy> =
+            Arc::new(Collaborative::new(turns).exit_on_tool("finish_review"));
 
         // Each agent needs the other's id as a peer before either is spawned.
         let m1 = cx.mailbox();
@@ -76,8 +95,9 @@ impl Tool for ReviewTool {
         let kickoff =
             format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
 
-        let mut h1 = cx.spawn(a1).prompt(kickoff.clone()).inbox(&m1).execute().await?;
-        let mut h2 = cx.spawn(a2).prompt(kickoff).inbox(&m2).execute().await?;
+        let mut h1 =
+            cx.spawn(a1, Lifetime::Call).prompt(kickoff.clone()).inbox(&m1).execute().await?;
+        let mut h2 = cx.spawn(a2, Lifetime::Call).prompt(kickoff).inbox(&m2).execute().await?;
 
         // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.
@@ -107,7 +127,7 @@ impl Tool for ReviewTool {
     }
 }
 
-/// A failure naming `reviewer`, except that a cancellation or shutdown stays a stop.
+/// A failure naming `reviewer`, except that a cancellation or shutdown stays a cancellation.
 fn join_error(reviewer: &str, e: harness_core::Error) -> ToolError {
     match e {
         harness_core::Error::Cancelled | harness_core::Error::ShutDown => ToolError::from(e),
@@ -124,10 +144,13 @@ fn build_agent(
     let cwd = std::env::current_dir().map_err(ToolError::message)?;
     Ok(Agent::new(provider, policy)
         .name(name)
+        .params(ModelParams::new().tool_choice(ToolChoice::Required))
         .tool(Arc::new(BroadcastTool::new(vec![peer])))
         .tool(Arc::new(FinishReviewTool))
-        .tool(Arc::new(ReadFileTool::new(&cwd).map_err(ToolError::message)?))
-        .tool(Arc::new(BashTool::new(&cwd).map_err(ToolError::message)?)))
+        .tool(Arc::new(
+            ReadFileTool::new(&cwd, ReadFileOptions::default()).map_err(ToolError::message)?,
+        ))
+        .tool(Arc::new(BashTool::new(&cwd, BashOptions::default()).map_err(ToolError::message)?)))
 }
 
 /// `s` cut to its first 200 characters, marked with `…` when cut.
@@ -158,6 +181,7 @@ mod tests {
     use harness_core::DynTool;
     use harness_core::Harness;
     use harness_core::Message;
+    use harness_core::NoopJournal;
     use harness_core::Role;
     use harness_core::Text;
     use harness_core::ToolUse;
@@ -230,7 +254,7 @@ mod tests {
                 .with_text("summary 2"),
         ]));
         let tool = ReviewTool::new(combined, DEFAULT_REVIEW_SYSTEM_PROMPT);
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let out =
             tool.invoke(json!({ "task": "design the review API" }), cx).await.expect("review call");
@@ -246,7 +270,7 @@ mod tests {
     async fn review_tool_validates_task_non_empty() {
         let provider = Arc::new(ScriptedProvider::new([]));
         let tool = ReviewTool::new(provider, DEFAULT_REVIEW_SYSTEM_PROMPT);
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let err = tool
             .invoke(json!({ "task": "  " }), cx)

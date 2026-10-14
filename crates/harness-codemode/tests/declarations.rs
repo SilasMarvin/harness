@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_codemode::CodeTool;
+use harness_codemode::Limits;
 use harness_codemode::Vm;
 use harness_core::Cx;
 use harness_core::DynTool;
@@ -143,10 +144,19 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
     }
     vec![
         Arc::new(Typed),
-        Arc::new(harness_tools::ReadFileTool::new(&dir).unwrap()),
-        Arc::new(harness_tools::BashTool::new(&dir).unwrap()),
-        Arc::new(harness_tools::EditFileTool::new(&dir).unwrap()),
-        Arc::new(harness_tools::WriteFileTool::new(&dir).unwrap()),
+        Arc::new(
+            harness_tools::ReadFileTool::new(&dir, harness_tools::ReadFileOptions::default())
+                .unwrap(),
+        ),
+        Arc::new(
+            harness_tools::BashTool::new(&dir, harness_tools::BashOptions::default()).unwrap(),
+        ),
+        Arc::new(
+            harness_tools::EditFileTool::new(&dir, harness_tools::FileOptions::default()).unwrap(),
+        ),
+        Arc::new(
+            harness_tools::WriteFileTool::new(&dir, harness_tools::FileOptions::default()).unwrap(),
+        ),
         Arc::new(Raw(
             "mcp-search",
             json!({
@@ -206,7 +216,9 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
 fn description(tools: Vec<Arc<dyn DynTool>>) -> String {
     let code = tools
         .into_iter()
-        .fold(CodeTool::builder(Arc::new(Vm::new().unwrap())), |code, tool| code.tool(tool))
+        .fold(CodeTool::builder(Arc::new(Vm::new(Limits::default()).unwrap())), |code, tool| {
+            code.tool(tool)
+        })
         .build()
         .unwrap();
     code.description().to_string()

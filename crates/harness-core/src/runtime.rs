@@ -2,6 +2,7 @@ mod agent;
 mod call;
 mod writer;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -18,8 +19,6 @@ use tokio_util::task::TaskTracker;
 pub(crate) use writer::Writer;
 
 use crate::cancel::CancelScope;
-use crate::config::RuntimeConfig;
-use crate::context::Extensions;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::Event;
@@ -27,7 +26,6 @@ use crate::event_bus::EventBus;
 use crate::event_bus::Events;
 use crate::id::AgentId;
 use crate::journal::Journal;
-use crate::journal::NoopJournal;
 use crate::journal::Record;
 use crate::mailbox::Endpoint;
 use crate::mailbox::Mailbox;
@@ -47,10 +45,8 @@ pub(crate) struct RuntimeShared {
     pub(crate) spawn_terminal: Arc<dyn Terminal<Spawn>>,
     pub(crate) model_terminal: Arc<dyn Terminal<ModelCall>>,
     pub(crate) tool_terminal: Arc<dyn Terminal<ToolCall>>,
-    pub(crate) extensions: Extensions,
     pub(crate) events: Arc<EventBus>,
     pub(crate) live_agents: Arc<AtomicUsize>,
-    pub(crate) config: Arc<RuntimeConfig>,
     /// Every agent's scope descends from it. Shutdown cancels its token without marking it.
     pub(crate) root: CancelScope,
     /// Replaced once shutdown has stopped every agent, so the runtime no longer holds the
@@ -139,24 +135,23 @@ pub struct Harness {
 }
 
 impl Harness {
-    /// A builder with no journal, extensions, or middleware.
-    pub fn builder() -> HarnessBuilder {
+    /// A builder that journals every agent's durable events to `journal`, with no middleware. Pass
+    /// [`NoopJournal`](crate::NoopJournal) to journal nothing, so that nothing can be resumed.
+    pub fn builder(journal: Arc<dyn Journal>) -> HarnessBuilder {
         HarnessBuilder {
-            journal: None,
-            extensions: Extensions::default(),
+            journal,
             spawn_mw: Vec::new(),
             model_mw: Vec::new(),
             context_mw: Vec::new(),
             tool_mw: Vec::new(),
-            config: RuntimeConfig::default(),
         }
     }
 
     /// Begin spawning a root agent. Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt), [`seed`](crate::SpawnBuilder::seed), or
     /// [`inbox`](crate::SpawnBuilder::inbox), then [`execute`](crate::SpawnBuilder::execute) it.
-    pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
-        crate::spawn::SpawnBuilder::new(self, agent)
+    pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_> {
+        crate::spawn::SpawnBuilder::root(self, agent)
     }
 
     /// Begin resuming agent `id` from the journal as `agent`; see
@@ -199,11 +194,12 @@ impl Harness {
         endpoint
     }
 
-    /// A subscription to every event emitted from now on; see [`Events`]. Subscribe before
-    /// spawning to see an agent's whole life. After [`shutdown`](Self::shutdown) it has already
-    /// ended.
-    pub fn subscribe(&self) -> Events {
-        self.shared.events.subscribe()
+    /// A subscription to every event emitted from now on; see [`Events`]. It queues up to
+    /// `capacity` events before it misses one and is sent a [`Lagged`](crate::Lagged). Subscribe
+    /// before spawning to see an agent's whole life. After [`shutdown`](Self::shutdown) it has
+    /// already ended.
+    pub fn subscribe(&self, capacity: NonZeroUsize) -> Events {
+        self.shared.events.subscribe(capacity)
     }
 
     /// Cancel every agent and wait for each to finish, so its `AgentFinished` is journaled and
@@ -220,7 +216,7 @@ impl Harness {
     /// policy must stop on cancellation; a journal append that never returns blocks shutdown.
     ///
     /// Shutdown is not a cancel: an agent it stops reports
-    /// [`Stop::ShutDown`](crate::Stop::ShutDown) from
+    /// [`CancelCause::ShutDown`](crate::CancelCause::ShutDown) from
     /// [`Cx::cancel_cause`](crate::Cx::cancel_cause) and finishes with [`Error::ShutDown`] where
     /// it would have finished with [`Error::Cancelled`].
     pub async fn shutdown(&self) {
@@ -251,30 +247,14 @@ impl Drop for Harness {
 
 /// Configures a [`Harness`].
 pub struct HarnessBuilder {
-    journal: Option<Arc<dyn Journal>>,
-    extensions: Extensions,
+    journal: Arc<dyn Journal>,
     spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
     context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
     tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
-    config: RuntimeConfig,
 }
 
 impl HarnessBuilder {
-    /// Journal every agent's durable events to `j`. Without one, the runtime uses
-    /// [`NoopJournal`] and nothing can be resumed.
-    pub fn journal(mut self, j: Arc<dyn Journal>) -> Self {
-        self.journal = Some(j);
-        self
-    }
-
-    /// Register a value every agent in this runtime can read via
-    /// [`Cx::extension`](crate::Cx::extension).
-    pub fn extension<T: Send + Sync + 'static>(mut self, value: T) -> Self {
-        self.extensions.insert(value);
-        self
-    }
-
     /// Wrap every agent's spawn chain in `m`. Earlier layers run outside later ones.
     pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
         self.spawn_mw.push(m);
@@ -300,20 +280,13 @@ impl HarnessBuilder {
         self
     }
 
-    /// Replace the default [`RuntimeConfig`].
-    pub fn config(mut self, c: RuntimeConfig) -> Self {
-        self.config = c;
-        self
-    }
-
     /// Start the runtime. Must be called within a Tokio runtime.
     pub fn build(self) -> Harness {
         let model_mw = self.model_mw;
         let spawn_mw = self.spawn_mw;
-        let config = Arc::new(self.config);
 
         let live_agents = Arc::new(AtomicUsize::new(0));
-        let events = Arc::new(EventBus::new(config.subscription_capacity));
+        let events = Arc::new(EventBus::new());
 
         let shared = Arc::new(RuntimeShared {
             spawn_mw,
@@ -323,14 +296,10 @@ impl HarnessBuilder {
             spawn_terminal: Arc::new(SpawnTerminal),
             model_terminal: Arc::new(ModelCallTerminal),
             tool_terminal: Arc::new(ToolCallTerminal),
-            extensions: self.extensions,
             events,
             live_agents,
-            config,
             root: CancelScope::new(),
-            journal: parking_lot::RwLock::new(
-                self.journal.unwrap_or_else(|| Arc::new(NoopJournal)),
-            ),
+            journal: parking_lot::RwLock::new(self.journal),
             router: Arc::new(Router::default()),
             tasks: TaskTracker::new(),
             shutting_down: AtomicBool::new(false),

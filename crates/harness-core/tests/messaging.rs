@@ -1,5 +1,6 @@
 //! Agent messaging: identity, routing, sender attribution, request/reply, and inbox waiting.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use harness_core::Mailbox;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
@@ -43,6 +45,10 @@ struct Recorder;
 
 #[async_trait]
 impl Policy for Recorder {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Recorder".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut senders = Vec::new();
         while let Ok(d) = session.recv().await {
@@ -57,6 +63,10 @@ struct Responder;
 
 #[async_trait]
 impl Policy for Responder {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Responder".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         while let Ok(d) = session.recv().await {
             let reply = format!("re: {}", render_text(d.content()));
@@ -73,6 +83,10 @@ struct Requester {
 
 #[async_trait]
 impl Policy for Requester {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Requester".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let reply = session.cx().request(self.to, text("ping"), Duration::MAX).await?;
         if session.try_recv()?.is_some() {
@@ -87,7 +101,7 @@ impl Policy for Requester {
 
 #[tokio::test]
 async fn deliveries_sent_to_a_reserved_mailbox_before_spawn_reach_the_agent() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), text("early")).unwrap();
@@ -111,7 +125,7 @@ impl Middleware<Spawn> for Reject {
 
 #[tokio::test]
 async fn a_spawn_rejected_before_it_takes_the_mailbox_can_be_retried() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), text("before")).unwrap();
@@ -136,7 +150,7 @@ async fn a_spawn_rejected_before_it_takes_the_mailbox_can_be_retried() {
 
 #[tokio::test]
 async fn dropping_a_taken_mailbox_leaves_its_agent_reachable() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     let id = mailbox.id();
@@ -150,7 +164,7 @@ async fn dropping_a_taken_mailbox_leaves_its_agent_reachable() {
 
 #[tokio::test]
 async fn a_mailbox_takes_one_agent() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     let mut first = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
@@ -170,7 +184,7 @@ async fn a_mailbox_takes_one_agent() {
 
 #[tokio::test]
 async fn runtime_stamps_the_sender() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mut handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
     let to = handle.id();
@@ -187,7 +201,7 @@ async fn runtime_stamps_the_sender() {
 
 #[tokio::test]
 async fn request_is_answered_by_reply_without_entering_the_inbox() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let responder = harness.spawn(agent(Responder)).prompt("").execute().await.unwrap();
     let mut requester =
         harness.spawn(agent(Requester { to: responder.id() })).prompt("").execute().await.unwrap();
@@ -205,6 +219,10 @@ struct SelfRequester;
 
 #[async_trait]
 impl Policy for SelfRequester {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SelfRequester".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx();
         cx.request(cx.agent_id(), text("ping"), Duration::MAX).await?;
@@ -214,7 +232,7 @@ impl Policy for SelfRequester {
 
 #[tokio::test]
 async fn an_agent_cannot_request_a_reply_from_itself() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness.spawn(agent(SelfRequester)).execute().await.unwrap();
     let out = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -225,7 +243,7 @@ async fn an_agent_cannot_request_a_reply_from_itself() {
 
 #[tokio::test]
 async fn a_request_an_endpoint_sends_itself_is_not_taken_for_its_reply() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let endpoint = Arc::new(harness.endpoint());
     let request = tokio::spawn({
         let endpoint = endpoint.clone();
@@ -242,6 +260,10 @@ struct FinishWhenTold(Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl Policy for FinishWhenTold {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "FinishWhenTold".into()
+    }
+
     async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
         self.0.notified().await;
         Ok(Arc::new(Message::assistant("")))
@@ -255,8 +277,8 @@ async fn received(events: Events) -> Vec<Arc<Event>> {
 
 #[tokio::test]
 async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
-    let harness = Harness::builder().build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let main = harness.endpoint();
     let told = Arc::new(tokio::sync::Notify::new());
     let mut handle = harness.spawn(agent(FinishWhenTold(told.clone()))).execute().await.unwrap();
@@ -295,9 +317,9 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
 
 #[tokio::test]
 async fn deliveries_left_in_a_dropped_mailbox_are_reported() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mailbox = harness.mailbox();
     let id = mailbox.id();
     main.send(mailbox.id(), text("never read")).unwrap();
@@ -321,6 +343,10 @@ struct DiscardAll;
 
 #[async_trait]
 impl Policy for DiscardAll {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "DiscardAll".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         while let Ok(d) = session.recv().await {
             session.discard(d);
@@ -331,8 +357,8 @@ impl Policy for DiscardAll {
 
 #[tokio::test]
 async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
-    let harness = Harness::builder().build();
-    let rx = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     let to = mailbox.id();
@@ -370,9 +396,9 @@ async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
 async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
     let journal = Arc::new(harness_testing::MemoryJournal::new());
     journal.fail_after(0);
-    let harness = Harness::builder().journal(journal).build();
+    let harness = Harness::builder(journal).build();
     let main = harness.endpoint();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), text("never read")).unwrap();
     let spawn = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
@@ -393,7 +419,7 @@ async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
 
 #[tokio::test]
 async fn cancelling_the_requester_ends_the_wait() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let silent = harness.mailbox();
     let mut requester =
         harness.spawn(agent(Requester { to: silent.id() })).prompt("").execute().await.unwrap();
@@ -409,7 +435,7 @@ async fn cancelling_the_requester_ends_the_wait() {
 
 #[tokio::test]
 async fn replying_to_an_unrequested_delivery_fails() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mut responder = harness.spawn(agent(Responder)).prompt("").execute().await.unwrap();
     main.send(responder.id(), text("no reply wanted")).unwrap();
@@ -421,7 +447,7 @@ async fn replying_to_an_unrequested_delivery_fails() {
 
 #[tokio::test]
 async fn wait_for_delivery_resolves_on_a_queued_delivery_without_consuming_it() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let main = harness.endpoint();
 
@@ -450,7 +476,7 @@ async fn wait_for_delivery_resolves_on_a_queued_delivery_without_consuming_it() 
 
 #[tokio::test]
 async fn wait_for_delivery_fails_once_the_inbox_is_closed_and_drained() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let waiter = tokio::spawn({
         let cx = cx.clone();
@@ -468,7 +494,7 @@ async fn wait_for_delivery_fails_once_the_inbox_is_closed_and_drained() {
 
 #[tokio::test]
 async fn delivery_to_an_unknown_or_finished_agent_fails() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let stranger = AgentId::new();
     let err = main.close(stranger).unwrap_err();
@@ -484,10 +510,10 @@ async fn delivery_to_an_unknown_or_finished_agent_fails() {
 
 #[tokio::test]
 async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
 
     let main = harness.endpoint();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let dropped = harness.spawn(agent(Recorder)).execute().await.unwrap();
     let dropped_id = dropped.id();
     drop(dropped);
@@ -508,6 +534,10 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     struct SlowResponder;
     #[async_trait]
     impl Policy for SlowResponder {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "SlowResponder".into()
+        }
+
         async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             while let Ok(d) = session.recv().await {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -524,6 +554,10 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     }
     #[async_trait]
     impl Policy for ReportingRequester {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "ReportingRequester".into()
+        }
+
         async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             let reply = session.cx().request(self.to, text("ping"), Duration::MAX).await;
             let reply = reply.map(|d| render_text(d.content()));
@@ -532,7 +566,7 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
         }
     }
 
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let responder = harness.spawn(agent(SlowResponder)).prompt("").execute().await.unwrap();
     let (done, outcome) = tokio::sync::oneshot::channel();
     let requester = ReportingRequester { to: responder.id(), done: Mutex::new(Some(done)) };
@@ -551,6 +585,10 @@ struct TakeOneAndQuit;
 
 #[async_trait]
 impl Policy for TakeOneAndQuit {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "TakeOneAndQuit".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.recv().await?;
         Ok(Arc::new(Message::assistant("")))
@@ -559,7 +597,7 @@ impl Policy for TakeOneAndQuit {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_to_an_agent_that_finishes_without_replying_fails_with_no_reply() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let me = harness.endpoint();
     let recipient = harness.spawn(agent(TakeOneAndQuit)).execute().await.unwrap();
     let to = recipient.id();
@@ -570,7 +608,7 @@ async fn a_request_to_an_agent_that_finishes_without_replying_fails_with_no_repl
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_request_times_out_and_the_late_reply_is_refused() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let silent = harness.endpoint();
     let cx = Cx::for_test(&harness);
     let result = cx.request(silent.id(), text("hello?"), Duration::from_millis(20)).await;
@@ -583,7 +621,7 @@ async fn an_agent_request_times_out_and_the_late_reply_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_endpoint_requests_from_agents_and_receives_their_sends() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let responder = harness.spawn(agent(Responder)).execute().await.unwrap();
     let reply = main.request(responder.id(), text("ping"), Duration::MAX).await.unwrap();
@@ -598,7 +636,7 @@ async fn an_endpoint_requests_from_agents_and_receives_their_sends() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_error_reply_fails_the_request_with_its_message() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let (asker, answerer) = (harness.endpoint(), harness.endpoint());
     let ask = asker.request(answerer.id(), text("q"), Duration::from_secs(3));
     let answer = async {
@@ -612,13 +650,12 @@ async fn an_error_reply_fails_the_request_with_its_message() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_shows_its_recipient_when_the_requester_stops_waiting() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let (asker, answerer) = (harness.endpoint(), harness.endpoint());
     let result = asker.request(answerer.id(), text("q"), Duration::from_millis(10)).await;
     assert!(matches!(result, Err(Error::TimedOut)));
     let request = answerer.recv().await.unwrap();
     assert!(request.is_withdrawn());
-    request.withdrawn().await;
 
     asker.send(answerer.id(), text("note")).unwrap();
     let note = answerer.recv().await.unwrap();
@@ -633,6 +670,10 @@ struct SendThenWait {
 
 #[async_trait]
 impl Policy for SendThenWait {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SendThenWait".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().send(self.to, text("done"))?;
         session.cx().cancel_token().cancelled().await;
@@ -642,7 +683,7 @@ impl Policy for SendThenWait {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_closes_every_endpoint_after_the_agents_stop() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let idle = harness.endpoint();
     let mut handle =
@@ -661,7 +702,7 @@ async fn shutdown_closes_every_endpoint_after_the_agents_stop() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_harness_closes_every_endpoint_once_the_agents_stop() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     drop(harness);
     let received = tokio::time::timeout(Duration::from_secs(5), main.recv()).await;
@@ -715,7 +756,7 @@ impl harness_core::DynTool for Ask {
 async fn run_turn(session: &mut Session) -> Result<Arc<Message>> {
     loop {
         let request = session.build_request().await?;
-        let outcome = session.step(request).await?;
+        let outcome = session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         if outcome.tool_uses().is_empty() {
             return Ok(outcome.message);
         }
@@ -727,6 +768,10 @@ struct Serve;
 
 #[async_trait]
 impl Policy for Serve {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Serve".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         while let Ok(delivery) = session.recv().await {
             let content = harness_core::clone_content(delivery.content());
@@ -743,6 +788,10 @@ struct Turn;
 
 #[async_trait]
 impl Policy for Turn {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Turn".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         run_turn(session).await
     }
@@ -767,7 +816,7 @@ enum Closing {
 /// first as `closing` says. Returns the agents' ids, the first one's answer, and the errors their
 /// requests failed with.
 async fn ask_along(agents: usize, closing: Closing) -> (Vec<AgentId>, String, Vec<Error>) {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let ask = Arc::new(Ask::default());
     let mailboxes: Vec<_> = (0..agents).map(|_| harness.mailbox()).collect();
     let mut handles = Vec::new();
@@ -825,7 +874,7 @@ async fn a_request_awaited_on_a_task_of_its_own_falls_back_to_its_timeout() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_from_a_policy_counts_toward_a_cycle() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let ask = Arc::new(Ask::default());
     let (requester, server) = (harness.mailbox(), harness.mailbox());
     let serve = Agent::new(asking(requester.id(), "served", false), Arc::new(Serve));
@@ -845,7 +894,7 @@ async fn a_request_from_a_policy_counts_toward_a_cycle() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_endpoints_request_never_counts_toward_a_cycle() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let ask = Arc::new(Ask::default());
     let serve = Agent::new(asking(main.id(), "served", false), Arc::new(Serve)).tool(ask.clone());

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -24,10 +25,10 @@ pub enum Error {
 
     /// For middleware and policies that enforce resource limits: `spent` of `limit` reached its
     /// `max`.
-    #[error("budget exceeded: {}", exceeded(*limit, *max, *spent))]
+    #[error("budget exceeded: {limit} limit is {max}, spent {spent}")]
     BudgetExceeded {
-        /// The limit exceeded.
-        limit: Limit,
+        /// The name of the limit exceeded, such as `tokens`.
+        limit: Cow<'static, str>,
         /// The configured maximum.
         max: u64,
         /// What was spent, or would have been, when the limit was hit.
@@ -146,40 +147,6 @@ fn cycle(agents: &[AgentId]) -> String {
     ids.collect::<Vec<_>>().join(" -> ")
 }
 
-/// A resource limit named by [`Error::BudgetExceeded`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Limit {
-    /// Depth in the agent tree; a root agent has depth 1.
-    Depth,
-    /// Agents live in the runtime at once.
-    Live,
-    /// Tokens spent on model calls.
-    Tokens,
-    /// Model calls.
-    Turns,
-}
-
-impl std::fmt::Display for Limit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Limit::Depth => "depth",
-            Limit::Live => "live",
-            Limit::Tokens => "tokens",
-            Limit::Turns => "turns",
-        })
-    }
-}
-
-/// What a [`Error::BudgetExceeded`] says about its limit, in that limit's terms.
-fn exceeded(limit: Limit, max: u64, spent: u64) -> String {
-    match limit {
-        Limit::Depth => format!("depth limit is {max}, and the agent would be at depth {spent}"),
-        Limit::Live => format!("live limit is {max}, and the spawn would make {spent} agents live"),
-        Limit::Tokens | Limit::Turns => format!("{limit} limit is {max}, spent {spent}"),
-    }
-}
-
 impl From<ProviderError> for Error {
     fn from(e: ProviderError) -> Self {
         Error::Provider(e)
@@ -201,22 +168,23 @@ impl From<serde_json::Error> for Error {
 /// `Result` with [`Error`](enum@Error), unless another error is given.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// How a tool call failed: the tool failed, and says so to the model, or the call was stopped.
+/// How a tool call failed: the tool failed, and says so to the model, or the call was cancelled.
 #[derive(Clone, Debug)]
 pub enum ToolError {
     /// The tool failed. The model sees this value as the call's error result, and a program that
     /// made the call receives it as the error's `value`.
     Failed(ToolValue),
-    /// The call was stopped before it finished. If its agent was cancelled or the harness shut
-    /// down, the call gets the result the stop writes; otherwise the model sees what stopped it.
-    Stopped(Stop),
+    /// The call was cancelled before it finished. If its agent was cancelled or the harness shut
+    /// down, the call gets the result the cancel writes; otherwise the model sees what cancelled
+    /// it.
+    Cancelled(CancelCause),
 }
 
 /// What stopped an agent or a tool call: a cancel, its parent finishing, or a shutdown. An agent
 /// reads its own with [`Cx::cancel_cause`](crate::Cx::cancel_cause).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Stop {
+pub enum CancelCause {
     /// The agent or one of its ancestors was cancelled, or, for a tool call, the call the tool
     /// ran under.
     Cancelled,
@@ -230,7 +198,7 @@ pub enum Stop {
 
 impl ToolError {
     /// A failure the model sees as `text`, such as an error's message. Convert a harness
-    /// [`Error`](enum@Error) with `?` instead, which keeps a cancellation a stop.
+    /// [`Error`](enum@Error) with `?` instead, which keeps a cancellation a cancellation.
     pub fn message(text: impl std::fmt::Display) -> Self {
         ToolError::Failed(ToolValue::text(text.to_string()))
     }
@@ -240,31 +208,31 @@ impl std::fmt::Display for ToolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ToolError::Failed(value) => value.fmt(f),
-            ToolError::Stopped(stop) => Error::from(*stop).fmt(f),
+            ToolError::Cancelled(cause) => Error::from(*cause).fmt(f),
         }
     }
 }
 
 impl std::error::Error for ToolError {}
 
-/// A cancellation or shutdown stops the call; any other error fails it with its message. A
+/// A cancellation or shutdown cancels the call; any other error fails it with its message. A
 /// journal failure needs nothing more: the agent's writer keeps it, refuses every later write, and
 /// the agent finishes with it.
 impl From<Error> for ToolError {
     fn from(e: Error) -> Self {
         match e {
-            Error::Cancelled => ToolError::Stopped(Stop::Cancelled),
-            Error::ShutDown => ToolError::Stopped(Stop::ShutDown),
+            Error::Cancelled => ToolError::Cancelled(CancelCause::Cancelled),
+            Error::ShutDown => ToolError::Cancelled(CancelCause::ShutDown),
             e => ToolError::message(e.to_string()),
         }
     }
 }
 
-impl From<Stop> for Error {
-    fn from(stop: Stop) -> Self {
-        match stop {
-            Stop::Cancelled | Stop::ParentFinished => Error::Cancelled,
-            Stop::ShutDown => Error::ShutDown,
+impl From<CancelCause> for Error {
+    fn from(cause: CancelCause) -> Self {
+        match cause {
+            CancelCause::Cancelled | CancelCause::ParentFinished => Error::Cancelled,
+            CancelCause::ShutDown => Error::ShutDown,
         }
     }
 }

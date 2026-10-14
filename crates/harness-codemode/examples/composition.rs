@@ -2,15 +2,18 @@
 //! The model's program calls both tools at once and combines their results; the example prints
 //! what the model was told and what it got back.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Result;
 use harness_codemode::CodeTool;
+use harness_codemode::Limits;
 use harness_codemode::Vm;
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Harness;
 use harness_core::Json;
+use harness_core::NoopJournal;
 use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -71,7 +74,7 @@ impl Tool for Shout {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let code = CodeTool::builder(Arc::new(Vm::new()?))
+    let code = CodeTool::builder(Arc::new(Vm::new(Limits::default())?))
         .tool(Arc::new(Double))
         .tool(Arc::new(Shout))
         .build()?;
@@ -90,9 +93,16 @@ async fn main() -> Result<()> {
         ),
         Step::text("Done."),
     ]));
-    let harness = Harness::builder().layer_tool(Arc::new(SchemaValidation::new())).build();
-    let agent =
-        Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new())).tool(Arc::new(code));
+    let harness = Harness::builder(Arc::new(NoopJournal))
+        .layer_tool(Arc::new(SchemaValidation::new()))
+        .build();
+    let turns = harness_policies::Turns {
+        on_max_tokens: harness_policies::OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    };
+    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns)))
+        .tool(Arc::new(code));
     let mut handle = harness.spawn(agent).prompt("Combine the tools.").execute().await?;
     let outcome = handle.join().await;
     harness.shutdown().await;

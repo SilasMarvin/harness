@@ -131,11 +131,6 @@ impl ToolValue {
         ToolValue::Json(Value::String(text.into()))
     }
 
-    /// A content block, shown to the model as it is.
-    pub fn block(block: impl Block) -> Self {
-        ToolValue::Block(Box::new(block))
-    }
-
     /// The value as the content blocks the model sees.
     pub fn into_content(self) -> Content {
         match self {
@@ -220,7 +215,7 @@ impl std::fmt::Display for ToolValue {
 
 impl From<Image> for ToolValue {
     fn from(image: Image) -> Self {
-        ToolValue::block(image)
+        ToolValue::Block(Box::new(image))
     }
 }
 
@@ -234,9 +229,9 @@ impl From<Image> for Part {
 ///
 /// Any `Serialize + JsonSchema` type is an output, becoming [`ToolValue::Json`]; a string is
 /// shown to the model as text, and anything else as JSON. An [`Image`] becomes a
-/// [`ToolValue::Block`], [`Parts`] [`ToolValue::Parts`], and a [`ToolValue`] itself, for a
-/// tool that decides its shape as it runs. A type of your own implements it by hand, for a schema
-/// none of these give, and so must not implement both `Serialize` and `JsonSchema`.
+/// [`ToolValue::Block`], and a [`ToolValue`] itself, for a tool that decides its shape as it
+/// runs, such as one returning [`ToolValue::Parts`]. A type of your own implements it by hand, for
+/// a schema none of these give, and so must not implement both `Serialize` and `JsonSchema`.
 pub trait ToolOutput: Send + 'static {
     /// The JSON Schema of the value a program calling the tool receives.
     fn schema() -> Value;
@@ -272,19 +267,6 @@ impl ToolOutput for Image {
     }
 }
 
-/// Parts in order, such as text and images together, which become [`ToolValue::Parts`]. Its
-/// schema says only that it is an array.
-pub struct Parts(pub Vec<Part>);
-
-impl ToolOutput for Parts {
-    fn schema() -> Value {
-        serde_json::json!({"type": "array"})
-    }
-    fn into_value(self) -> Result<ToolValue, ToolError> {
-        Ok(ToolValue::Parts(self.0))
-    }
-}
-
 /// A value whose shape the tool decides as it runs. Its schema allows any value.
 impl ToolOutput for ToolValue {
     fn schema() -> Value {
@@ -300,7 +282,7 @@ impl ToolOutput for ToolValue {
 /// Descriptions come from doc comments, with their line wrapping undone. A field that may be left
 /// out, such as an `Option<T>`, is described by its inner type, without `null`, and is not
 /// `required`; `T` still accepts it absent or `null`. Use it for a tool's input and any other value
-/// the model writes; a tool's output takes [`output_schema_for`].
+/// the model writes.
 pub fn input_schema_for<T: JsonSchema>() -> Value {
     let mut schema = generate::<T>(SchemaSettings::draft07());
     drop_optional_nulls(&mut schema);
@@ -310,7 +292,7 @@ pub fn input_schema_for<T: JsonSchema>() -> Value {
 /// The JSON Schema of the value a tool's output `T` serializes to, as [`input_schema_for`] gives
 /// the values it deserializes from but following `T`'s serialization, so that fields it skips or
 /// renames when serializing are described as they are sent.
-pub fn output_schema_for<T: JsonSchema>() -> Value {
+pub(crate) fn output_schema_for<T: JsonSchema>() -> Value {
     generate::<T>(SchemaSettings::draft07().for_serialize())
 }
 

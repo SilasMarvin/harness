@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use harness_core::CancelCause;
 use harness_core::Cx;
-use harness_core::Stop;
 use harness_core::Tool;
 use harness_core::ToolError;
 use harness_core::input_schema_for;
@@ -26,7 +26,14 @@ use crate::error::execution_failed;
 use crate::error::invalid_arguments;
 
 // Description adapted from Pi; see THIRD_PARTY_NOTICES.
-const DESCRIPTION: &str = "Execute a bash command in the configured working directory. Calls are independent and stdin is closed. Returns an object with stdout and stderr as separate fields, the exit status, whether the command timed out, and whether each stream was truncated. Output is truncated to the first configured number of bytes per stream (32 KiB by default). Excess output is discarded; full output is not saved. Optionally provide timeout_ms in milliseconds; otherwise the configured default applies.";
+fn description(options: &BashOptions) -> String {
+    format!(
+        "Execute a bash command in the configured working directory. Calls are independent and stdin is closed. Returns an object with stdout and stderr as separate fields, the exit status, whether the command timed out, and whether each stream was truncated. Each stream is truncated to its first {}. Excess output is discarded; full output is not saved. Optionally provide timeout_ms in milliseconds, at most {}; the default is {}.",
+        crate::byte_size(options.max_output_bytes as u64),
+        options.max_timeout_ms,
+        options.default_timeout_ms,
+    )
+}
 
 const MAX_STREAM_BYTES: usize = 32 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -68,6 +75,7 @@ pub struct BashTool {
     cwd: PathBuf,
     options: BashOptions,
     environment: BTreeMap<OsString, OsString>,
+    description: String,
 }
 
 /// Execution limits and environment for [`BashTool`].
@@ -98,13 +106,8 @@ impl Default for BashOptions {
 }
 
 impl BashTool {
-    /// Creates an unconfined shell tool with default limits.
-    pub fn new(cwd: impl Into<PathBuf>) -> Result<Self, BuildError> {
-        Self::with_options(cwd, BashOptions::default())
-    }
-
-    /// Creates a shell tool with an absolute working directory and explicit execution limits.
-    pub fn with_options(cwd: impl Into<PathBuf>, options: BashOptions) -> Result<Self, BuildError> {
+    /// Creates an unconfined shell tool with an absolute working directory and `options`.
+    pub fn new(cwd: impl Into<PathBuf>, options: BashOptions) -> Result<Self, BuildError> {
         if options.max_output_bytes == 0
             || options.default_timeout_ms == 0
             || options.default_timeout_ms > options.max_timeout_ms
@@ -121,7 +124,13 @@ impl BashTool {
         for name in &options.remove_env {
             environment.remove(name);
         }
-        Ok(Self { cwd: crate::filesystem::working_directory(cwd.into())?, options, environment })
+        let description = description(&options);
+        Ok(Self {
+            cwd: crate::filesystem::working_directory(cwd.into())?,
+            options,
+            environment,
+            description,
+        })
     }
 }
 
@@ -134,7 +143,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        DESCRIPTION
+        &self.description
     }
 
     fn schema(&self) -> Value {
@@ -182,7 +191,7 @@ async fn run_bash(
         command,
         timeout,
         cancel,
-        &BashTool::new(cwd).map_err(ToolError::message)?,
+        &BashTool::new(cwd, BashOptions::default()).map_err(ToolError::message)?,
     )
     .await
 }
@@ -280,7 +289,7 @@ async fn run_bash_with_options(
 }
 
 fn cancelled() -> ToolError {
-    ToolError::Stopped(Stop::Cancelled)
+    ToolError::Cancelled(CancelCause::Cancelled)
 }
 
 /// The process group bash leads. Dropping it while held kills the whole group, so abandoning a
@@ -478,7 +487,7 @@ mod tests {
 
         let err = fut.await.expect("join").expect_err("cancellation must error");
         match err {
-            ToolError::Stopped(Stop::Cancelled) => {}
+            ToolError::Cancelled(CancelCause::Cancelled) => {}
             other => panic!("expected Cancelled, got {other:?}"),
         }
     }
@@ -520,7 +529,7 @@ mod tests {
         trigger.cancel();
 
         let err = fut.await.expect("join").expect_err("cancellation must error");
-        assert!(matches!(err, ToolError::Stopped(Stop::Cancelled)), "got {err:?}");
+        assert!(matches!(err, ToolError::Cancelled(CancelCause::Cancelled)), "got {err:?}");
         assert!(start.elapsed() < Duration::from_millis(1500), "elapsed {:?}", start.elapsed());
     }
 

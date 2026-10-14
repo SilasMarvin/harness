@@ -1,11 +1,17 @@
 //! Named skills with descriptions in the system prompt and full instructions loaded on demand.
 //!
 //! ```no_run
+//! use std::num::NonZeroU32;
+//! use std::num::NonZeroUsize;
 //! use std::sync::Arc;
 //!
 //! use harness_core::Agent;
 //! use harness_core::Harness;
+//! use harness_core::NoopJournal;
+//! use harness_policies::CONTINUE_PROMPT;
 //! use harness_policies::Chat;
+//! use harness_policies::OnMaxTokens;
+//! use harness_policies::Turns;
 //! use harness_skills::Skill;
 //! use harness_skills::Skills;
 //! use harness_testing::ScriptedProvider;
@@ -17,10 +23,18 @@
 //!     prompt: "Trace changed behavior through its callers. Report concrete failures.".into(),
 //! }])?;
 //! let provider = Arc::new(ScriptedProvider::new([]));
-//! let agent = Agent::new(provider, Arc::new(Chat::new()))
+//! let turns = Turns {
+//!     on_max_tokens: OnMaxTokens::Continue {
+//!         in_a_row: NonZeroU32::new(3).unwrap(),
+//!         prompt: CONTINUE_PROMPT.into(),
+//!     },
+//!     max_turns: None,
+//!     max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+//! };
+//! let agent = Agent::new(provider, Arc::new(Chat::new(turns)))
 //!     .instructions(skills.instructions("You are a Rust reviewer."))
 //!     .tool(Arc::new(skills));
-//! let harness = Harness::builder().build();
+//! let harness = Harness::builder(Arc::new(NoopJournal)).build();
 //! let mut handle = harness.spawn(agent).prompt("Review this change.").execute().await?;
 //! let reply = handle.join().await?;
 //! # Ok(())
@@ -28,8 +42,8 @@
 //! ```
 //!
 //! Each catalog is supplied by the application and is itself its agent's `read_skill` tool.
-//! Different agents can use different catalogs in the same runtime. No filesystem discovery or
-//! runtime extension is needed.
+//! Different agents can use different catalogs in the same runtime. No filesystem discovery is
+//! needed.
 
 #![warn(missing_docs)]
 
