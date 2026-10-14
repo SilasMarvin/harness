@@ -7,6 +7,7 @@ use futures::TryStreamExt;
 use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::AgentSpawned;
+use harness_core::Custom;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Journal;
@@ -14,6 +15,7 @@ use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::Record;
+use harness_core::TextDelta;
 use harness_core::transcript;
 use harness_journal_jsonl::JsonlJournal;
 
@@ -252,4 +254,25 @@ async fn an_unfinished_stream_does_not_keep_the_journal_locked() {
     JsonlJournal::open(&path).await.unwrap();
     let err = pending.try_collect::<Vec<_>>().await.err().unwrap();
     assert!(err.to_string().contains("journal closed"), "got: {err}");
+}
+
+#[tokio::test]
+async fn append_refuses_events_that_are_not_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let agent = AgentId::new();
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    let delta = Arc::new(Event::from(TextDelta { agent, call: 1, text: "hi".into() }));
+    let note = Arc::new(Event::from(Custom {
+        agent,
+        kind: "test.note".into(),
+        data: serde_json::json!({}),
+        durable: false,
+    }));
+    for event in [delta, note] {
+        let err = journal.append(&[message(agent, "a"), event]).await.unwrap_err();
+        assert!(matches!(&err, Error::Journal(m) if m.contains("not durable")), "got: {err:?}");
+    }
+    assert!(load(&journal, agent).await.unwrap().is_empty());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
 }

@@ -74,14 +74,14 @@ fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<Event>>> {
     ]
 }
 
-/// A record's sequence number and event as JSON, leaving out the timestamp, which differs between
-/// journals.
-fn comparable(records: Vec<Record>) -> Vec<(u64, Value)> {
-    records.into_iter().map(|r| (r.seq, serde_json::to_value(&r.event).unwrap())).collect()
+async fn load(journal: &dyn Journal, agent: AgentId) -> Vec<Record> {
+    journal.load(agent).try_collect().await.unwrap()
 }
 
-async fn load(journal: &dyn Journal, agent: AgentId) -> Vec<(u64, Value)> {
-    comparable(journal.load(agent).try_collect().await.unwrap())
+/// Each record's event as JSON, leaving out the sequence number and timestamp, which differ
+/// between journals.
+fn events_of(records: &[Record]) -> Vec<Value> {
+    records.iter().map(|r| serde_json::to_value(&r.event).unwrap()).collect()
 }
 
 /// A complete journal file and the events it holds, one per line.
@@ -107,14 +107,15 @@ async fn check_prefix(written: &Written, path: &Path, cut: usize) {
 
     let reference = Arc::new(MemoryJournal::new());
     reference.append(&events[..complete]).await.unwrap();
+    let mut seqs = Vec::new();
     for &agent in agents {
-        let expected = load(reference.as_ref(), agent).await;
-        let expected_seqs: Vec<u64> = (0..complete as u64)
-            .filter(|seq| events[*seq as usize].agent() == Some(agent))
-            .collect();
-        assert_eq!(expected.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), expected_seqs);
-        assert_eq!(load(&journal, agent).await, expected, "cut {cut}: agent {agent}");
+        let loaded = load(&journal, agent).await;
+        let expected = events_of(&load(reference.as_ref(), agent).await);
+        assert_eq!(events_of(&loaded), expected, "cut {cut}: agent {agent}");
+        seqs.extend(loaded.iter().map(|r| r.seq));
     }
+    seqs.sort();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "cut {cut}: {seqs:?}");
 
     let probe = finished(agents[2], Some("probe"));
     journal.append(std::slice::from_ref(&probe)).await.unwrap();
@@ -122,8 +123,10 @@ async fn check_prefix(written: &Written, path: &Path, cut: usize) {
     let reopened = JsonlJournal::open(path).await.unwrap_or_else(|e| panic!("cut {cut}: {e}"));
     reference.append(&[probe]).await.unwrap();
     let loaded = load(&reopened, agents[2]).await;
-    assert_eq!(loaded.last().map(|(seq, _)| *seq), Some(complete as u64), "cut {cut}");
-    assert_eq!(loaded, load(reference.as_ref(), agents[2]).await, "cut {cut}");
+    let probe_seq = loaded.last().unwrap().seq;
+    assert!(seqs.iter().all(|seq| *seq < probe_seq), "cut {cut}: {probe_seq} after {seqs:?}");
+    let expected = events_of(&load(reference.as_ref(), agents[2]).await);
+    assert_eq!(events_of(&loaded), expected, "cut {cut}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

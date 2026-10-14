@@ -7,7 +7,9 @@
 //! that never returned (the process died mid-write); opening truncates it.
 //!
 //! An open journal holds an exclusive advisory lock on its file, so no other `JsonlJournal`, in
-//! this process or another, can append to it at the same time.
+//! this process or another, can append to it at the same time. On macOS, a process spawned while
+//! the journal is closing its file can briefly share the lock, so reopening the file in that
+//! moment can be refused.
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -156,7 +158,8 @@ impl JsonlJournal {
 
 #[async_trait]
 impl Journal for JsonlJournal {
-    /// Fails for an event that belongs to no agent, since records are indexed by agent.
+    /// Fails with [`Error::Journal`], appending nothing, for an event that is not durable or that
+    /// belongs to no agent.
     ///
     /// Cancel-safe: once the journal's lock is acquired, the write, `fsync`, and index update run
     /// to completion on their own task even if this future is dropped.
@@ -166,13 +169,19 @@ impl Journal for JsonlJournal {
         }
         let events = events
             .iter()
-            .map(|event| match event.agent() {
-                Some(agent) => Ok((agent, event.clone())),
-                None => Err(Error::Journal(format!(
-                    "{}: `{}` belongs to no agent and cannot be journaled",
-                    self.path.display(),
-                    event.tag()
-                ))),
+            .map(|event| {
+                let refuse = |why: &str| {
+                    Error::Journal(format!(
+                        "{}: `{}` {why} and cannot be journaled",
+                        self.path.display(),
+                        event.tag()
+                    ))
+                };
+                let agent = event.agent().ok_or_else(|| refuse("belongs to no agent"))?;
+                if !event.durable() {
+                    return Err(refuse("is not durable"));
+                }
+                Ok((agent, event.clone()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let state = self.state.clone().lock_owned().await;

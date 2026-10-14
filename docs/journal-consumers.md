@@ -8,7 +8,7 @@
 - `head()` is a watch of the newest committed sequence, `None` for an empty journal. Updates may coalesce; it is a wakeup, not a way to receive records.
 - `tail(from_seq, cancel)` scans, then waits on `head` and scans again, forever. It subscribes to `head` before its first scan, so no commit falls between replay and following. A slow consumer loses nothing: it simply scans from further back. Cancelling yields one `Error::Cancelled` and ends the stream.
 
-Sequences are global across agents and increase, but may have gaps.
+Sequences are opaque: global across agents and increasing, but with no promised starting value, and possibly with gaps.
 
 Each record's `event` is an `Arc<Event>`; match it by variant. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
 
