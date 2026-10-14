@@ -1,5 +1,6 @@
 //! Inbox-driven work and terminal-tool completion for collaborating agents.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -121,6 +122,10 @@ impl Collaborative {
 
 #[async_trait]
 impl Policy for Collaborative {
+    fn name(&self) -> Cow<'static, str> {
+        "Collaborative".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut waiting = match start(session) {
             Start::NoInput => true,

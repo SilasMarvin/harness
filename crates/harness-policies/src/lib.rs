@@ -27,6 +27,7 @@ mod collaborative;
 mod service;
 mod structured;
 
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -77,6 +78,10 @@ impl Chat {
 
 #[async_trait]
 impl Policy for Chat {
+    fn name(&self) -> Cow<'static, str> {
+        "Chat".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         match start(session) {
             Start::NoInput => Err(needs_prompt(session, "Chat")),

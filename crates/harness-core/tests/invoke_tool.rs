@@ -128,6 +128,10 @@ struct EchoFromPolicy;
 
 #[async_trait]
 impl Policy for EchoFromPolicy {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "EchoFromPolicy".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let tools = session.tools().clone();
         let result = session.cx().invoke_tool(tools, "echo", json!({"text": "own"})).await;
@@ -181,6 +185,10 @@ struct Wait;
 
 #[async_trait]
 impl Policy for Wait {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Wait".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         Err(Error::Cancelled)
@@ -438,6 +446,10 @@ struct PolicyCalls(Arc<ToolSet>);
 
 #[async_trait]
 impl Policy for PolicyCalls {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PolicyCalls".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let content = session
             .cx()

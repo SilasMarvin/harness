@@ -27,6 +27,10 @@ pub struct ToolLoop;
 
 #[async_trait]
 impl Policy for ToolLoop {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ToolLoop".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         ToolLoopAt(NonZeroUsize::new(16).unwrap()).run(session).await
     }
@@ -38,6 +42,10 @@ pub struct ToolLoopAt(pub NonZeroUsize);
 
 #[async_trait]
 impl Policy for ToolLoopAt {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ToolLoopAt".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         loop {
             let request = session.build_request().await?;

@@ -39,6 +39,10 @@ struct Capture(Arc<Mutex<Vec<Arc<Message>>>>);
 
 #[async_trait]
 impl Policy for Capture {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Capture".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         *self.0.lock().unwrap() = session.history().to_vec();
         Ok(Arc::new(Message::assistant("")))
@@ -79,6 +83,10 @@ async fn dropping_the_harness_releases_the_journal_once_its_agents_stop() {
     struct Idle;
     #[async_trait::async_trait]
     impl Policy for Idle {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "Idle".into()
+        }
+
         async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             session.cx().cancel_token().cancelled().await;
             Err(harness_core::Error::Cancelled)

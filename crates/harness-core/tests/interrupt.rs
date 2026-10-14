@@ -76,6 +76,10 @@ impl Persist {
 
 #[async_trait]
 impl Policy for Persist {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Persist".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         loop {
             match run_to_answer(session, self.concurrency).await {
@@ -243,6 +247,10 @@ struct PauseBeforeDispatch {
 
 #[async_trait]
 impl Policy for PauseBeforeDispatch {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PauseBeforeDispatch".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
@@ -284,6 +292,10 @@ struct Receive;
 
 #[async_trait]
 impl Policy for Receive {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Receive".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let delivery = session.recv().await?;
         session.push(Message::new(Role::User, delivery.into_content())).await?;
@@ -380,6 +392,10 @@ struct WaitForCancel(Arc<Notify>);
 
 #[async_trait]
 impl Policy for WaitForCancel {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "WaitForCancel".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         self.0.notify_one();
         session.cx().cancel_token().cancelled().await;
@@ -614,6 +630,10 @@ struct CancelAgentToken;
 
 #[async_trait]
 impl Policy for CancelAgentToken {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CancelAgentToken".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let token = session.cx().cancel_token();
         token.cancel();
@@ -705,6 +725,10 @@ struct RetryOnce(Mutex<Option<Error>>);
 
 #[async_trait]
 impl Policy for RetryOnce {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RetryOnce".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         match run_to_answer(session, NonZeroUsize::new(16).unwrap()).await {
             Err(e) => *self.0.lock().unwrap() = Some(e),
@@ -738,6 +762,10 @@ struct PauseAfterStep {
 
 #[async_trait]
 impl Policy for PauseAfterStep {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PauseAfterStep".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.step(request, NonZeroUsize::new(16).unwrap()).await?;
@@ -797,6 +825,10 @@ struct ToAnswer;
 
 #[async_trait]
 impl Policy for ToAnswer {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ToAnswer".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
     }
@@ -829,6 +861,10 @@ struct PrepareError;
 
 #[async_trait]
 impl Policy for PrepareError {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PrepareError".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let error = session.build_request().await.expect_err("the preparation fails");
         Ok(Arc::new(Message::assistant(format!("{error:?}"))))
@@ -907,6 +943,10 @@ struct WaitThenWork {
 
 #[async_trait]
 impl Policy for WaitThenWork {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "WaitThenWork".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         self.paused.notify_one();
         self.release.notified().await;

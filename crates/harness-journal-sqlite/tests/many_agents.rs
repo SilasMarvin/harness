@@ -19,6 +19,10 @@ struct WaitForClose;
 
 #[async_trait]
 impl Policy for WaitForClose {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "WaitForClose".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>, Error> {
         match session.recv().await {
             Ok(_) | Err(Error::Closed) => {}

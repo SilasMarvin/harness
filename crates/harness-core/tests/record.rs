@@ -190,6 +190,10 @@ struct LeakCx(Arc<Mutex<Option<Cx>>>);
 
 #[async_trait]
 impl Policy for LeakCx {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "LeakCx".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         *self.0.lock().unwrap() = Some(session.cx().clone());
         Ok(Arc::new(Message::assistant("")))
@@ -241,6 +245,10 @@ struct RecallsLabels(&'static str);
 
 #[async_trait]
 impl Policy for RecallsLabels {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RecallsLabels".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let recall = |records: Vec<Result<Record>>| -> Result<Vec<String>> {
             let mut labels = Vec::new();

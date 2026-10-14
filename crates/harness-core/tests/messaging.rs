@@ -45,6 +45,10 @@ struct Recorder;
 
 #[async_trait]
 impl Policy for Recorder {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Recorder".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut senders = Vec::new();
         while let Ok(d) = session.recv().await {
@@ -59,6 +63,10 @@ struct Responder;
 
 #[async_trait]
 impl Policy for Responder {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Responder".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         while let Ok(d) = session.recv().await {
             let reply = format!("re: {}", render_text(d.content()));
@@ -75,6 +83,10 @@ struct Requester {
 
 #[async_trait]
 impl Policy for Requester {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Requester".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let reply = session.cx().request(self.to, text("ping"), Duration::MAX).await?;
         if session.try_recv()?.is_some() {
@@ -207,6 +219,10 @@ struct SelfRequester;
 
 #[async_trait]
 impl Policy for SelfRequester {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SelfRequester".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx();
         cx.request(cx.agent_id(), text("ping"), Duration::MAX).await?;
@@ -244,6 +260,10 @@ struct FinishWhenTold(Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl Policy for FinishWhenTold {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "FinishWhenTold".into()
+    }
+
     async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
         self.0.notified().await;
         Ok(Arc::new(Message::assistant("")))
@@ -323,6 +343,10 @@ struct DiscardAll;
 
 #[async_trait]
 impl Policy for DiscardAll {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "DiscardAll".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         while let Ok(d) = session.recv().await {
             session.discard(d);
@@ -510,6 +534,10 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     struct SlowResponder;
     #[async_trait]
     impl Policy for SlowResponder {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "SlowResponder".into()
+        }
+
         async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             while let Ok(d) = session.recv().await {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -526,6 +554,10 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     }
     #[async_trait]
     impl Policy for ReportingRequester {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "ReportingRequester".into()
+        }
+
         async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             let reply = session.cx().request(self.to, text("ping"), Duration::MAX).await;
             let reply = reply.map(|d| render_text(d.content()));
@@ -553,6 +585,10 @@ struct TakeOneAndQuit;
 
 #[async_trait]
 impl Policy for TakeOneAndQuit {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "TakeOneAndQuit".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.recv().await?;
         Ok(Arc::new(Message::assistant("")))
@@ -634,6 +670,10 @@ struct SendThenWait {
 
 #[async_trait]
 impl Policy for SendThenWait {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SendThenWait".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().send(self.to, text("done"))?;
         session.cx().cancel_token().cancelled().await;
@@ -728,6 +768,10 @@ struct Serve;
 
 #[async_trait]
 impl Policy for Serve {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Serve".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         while let Ok(delivery) = session.recv().await {
             let content = harness_core::clone_content(delivery.content());
@@ -744,6 +788,10 @@ struct Turn;
 
 #[async_trait]
 impl Policy for Turn {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Turn".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         run_turn(session).await
     }

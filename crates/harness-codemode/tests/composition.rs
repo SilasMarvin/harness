@@ -84,6 +84,10 @@ impl Approver for Gate {
 struct Batch;
 #[async_trait]
 impl Policy for Batch {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Batch".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.step(request, NonZeroUsize::new(2).unwrap()).await?;
@@ -538,6 +542,10 @@ struct RunsCode(Arc<harness_core::ToolSet>);
 
 #[async_trait]
 impl Policy for RunsCode {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RunsCode".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let source = json!({"source": "return await tools.echo({text: 'from a policy'});"});
         let value = session

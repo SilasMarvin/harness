@@ -27,6 +27,10 @@ struct Linger(Arc<Notify>);
 
 #[async_trait]
 impl Policy for Linger {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Linger".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         self.0.notify_one();
         session.cx().cancel_token().cancelled().await;
@@ -173,6 +177,10 @@ struct SlowStop(Arc<Notify>);
 
 #[async_trait]
 impl Policy for SlowStop {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SlowStop".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         self.0.notify_one();
@@ -232,6 +240,10 @@ struct RaceDispatch {
 
 #[async_trait]
 impl Policy for RaceDispatch {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RaceDispatch".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
@@ -252,6 +264,10 @@ struct NoticeCancel(Arc<Notify>);
 
 #[async_trait]
 impl Policy for NoticeCancel {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "NoticeCancel".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         self.0.notify_one();
@@ -314,6 +330,10 @@ struct SpawnAndFinish(Arc<Notify>);
 
 #[async_trait]
 impl Policy for SpawnAndFinish {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SpawnAndFinish".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let handle = session.cx().spawn(linger(&self.0), Lifetime::Agent).execute().await?;
         Ok(Arc::new(Message::assistant(handle.id().to_string())))
@@ -325,6 +345,10 @@ struct SpawnForNoCall;
 
 #[async_trait]
 impl Policy for SpawnForNoCall {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SpawnForNoCall".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let spawned = session.cx().spawn(linger(&Arc::new(Notify::new())), Lifetime::Call);
         spawned.execute().await?;

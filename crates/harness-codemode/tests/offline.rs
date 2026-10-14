@@ -186,6 +186,10 @@ impl Approver for Gate {
 struct RunOnce;
 #[async_trait]
 impl Policy for RunOnce {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RunOnce".into()
+    }
+
     async fn run(&self, session: &mut harness_core::Session) -> harness_core::Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;

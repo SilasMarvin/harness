@@ -91,6 +91,10 @@ struct WaitForever;
 
 #[async_trait]
 impl Policy for WaitForever {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "WaitForever".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         loop {
             session.recv().await?;
@@ -201,6 +205,10 @@ struct ReturnsUnappended;
 
 #[async_trait]
 impl Policy for ReturnsUnappended {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ReturnsUnappended".into()
+    }
+
     async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
         Ok(Arc::new(Message::assistant("not in the history")))
     }
@@ -492,6 +500,10 @@ struct SayName;
 
 #[async_trait]
 impl Policy for SayName {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SayName".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         Ok(Arc::new(Message::assistant(session.cx().agent_name().unwrap_or("unnamed"))))
     }
@@ -598,6 +610,10 @@ struct LastWord;
 
 #[async_trait]
 impl Policy for LastWord {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "LastWord".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         loop {
             match session.recv().await {
@@ -617,6 +633,10 @@ struct Recite;
 
 #[async_trait]
 impl Policy for Recite {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Recite".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let texts: Vec<String> = session.history().iter().map(|m| m.text()).collect();
         Ok(Arc::new(Message::assistant(texts.join("|"))))
@@ -1061,6 +1081,10 @@ async fn resume_continues_the_turn_counter() {
     struct ReportTurn;
     #[async_trait]
     impl Policy for ReportTurn {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "ReportTurn".into()
+        }
+
         async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             let before = session.cx().turn();
             let request = session.build_request().await?;

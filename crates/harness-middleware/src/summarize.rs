@@ -1,5 +1,6 @@
 //! Rolling, model-authored context summaries with a verbatim recent suffix.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -249,6 +250,10 @@ struct SummaryPolicy {
 }
 #[async_trait]
 impl Policy for SummaryPolicy {
+    fn name(&self) -> Cow<'static, str> {
+        "SummaryPolicy".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = Request {
             messages: vec![Arc::new(Message::system(INSTRUCTIONS)), self.source.clone()],

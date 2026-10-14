@@ -386,6 +386,10 @@ async fn following_reports_backend_failure_instead_of_waiting_forever() {
 struct Answer;
 #[async_trait]
 impl harness_core::Policy for Answer {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Answer".into()
+    }
+
     async fn run(
         &self,
         session: &mut harness_core::Session,
@@ -476,6 +480,10 @@ async fn unknown_custom_durable_events_round_trip_without_losing_payload() {
 struct CheckpointContext;
 #[async_trait]
 impl harness_core::Policy for CheckpointContext {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CheckpointContext".into()
+    }
+
     async fn run(
         &self,
         session: &mut harness_core::Session,
@@ -592,6 +600,10 @@ async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsuppor
 struct WaitForClose;
 #[async_trait]
 impl harness_core::Policy for WaitForClose {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "WaitForClose".into()
+    }
+
     async fn run(
         &self,
         session: &mut harness_core::Session,

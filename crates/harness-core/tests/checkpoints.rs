@@ -45,6 +45,10 @@ struct Prepare {
 }
 #[async_trait]
 impl Policy for Prepare {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Prepare".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
@@ -66,6 +70,10 @@ impl Policy for Prepare {
 struct Continue;
 #[async_trait]
 impl Policy for Continue {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Continue".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), 3);
         assert_eq!(final_stop(session), None, "the suffix resets the checkpoint's stop state");
@@ -133,6 +141,10 @@ struct Inspect {
 }
 #[async_trait]
 impl Policy for Inspect {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Inspect".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().turn(), self.turn);
         assert_eq!(final_stop(session), self.stop.clone());
@@ -195,6 +207,10 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
 struct InvalidReplacements;
 #[async_trait]
 impl Policy for InvalidReplacements {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "InvalidReplacements".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let original = serde_json::to_value(session.history()).unwrap();
         assert!(session.checkpoint_context(vec![]).await.is_err());
@@ -247,6 +263,10 @@ async fn invalid_context_and_forged_checkpoint_are_rejected_without_poisoning() 
 struct LeaveTool;
 #[async_trait]
 impl Policy for LeaveTool {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "LeaveTool".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let good = replacement(session);
         session.checkpoint_context(good).await?;
@@ -358,6 +378,10 @@ impl Middleware<ContextUpdate> for ReplaceContext {
 }
 #[async_trait]
 impl Policy for FaultPolicy {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "FaultPolicy".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(session.history()).unwrap();
         let proposed = replacement(session);
@@ -518,6 +542,10 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
 struct ChildCheckpoint(std::sync::Mutex<Option<AgentId>>);
 #[async_trait]
 impl Policy for ChildCheckpoint {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ChildCheckpoint".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut child = session
             .cx()
@@ -540,6 +568,10 @@ impl Policy for ChildCheckpoint {
 struct InspectLineage(Lineage);
 #[async_trait]
 impl Policy for InspectLineage {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "InspectLineage".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert_eq!(session.cx().lineage(), &self.0);
         assert_eq!(session.cx().turn(), 3);
@@ -604,6 +636,10 @@ fn checkpoint_serialization_requires_all_runtime_metadata() {
 struct CancelDuringPreparation(Arc<FaultJournal>);
 #[async_trait]
 impl Policy for CancelDuringPreparation {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CancelDuringPreparation".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         let mut pending = Box::pin(session.build_request());

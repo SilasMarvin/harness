@@ -21,6 +21,7 @@
 //! `harness_anthropic` and `harness_openai` provide real ones.
 //!
 //! ```
+//! use std::borrow::Cow;
 //! use std::num::NonZeroUsize;
 //! use std::sync::Arc;
 //!
@@ -60,6 +61,10 @@
 //!
 //! #[async_trait]
 //! impl Policy for UntilDone {
+//!     fn name(&self) -> Cow<'static, str> {
+//!         "UntilDone".into()
+//!     }
+//!
 //!     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
 //!         loop {
 //!             let request = session.build_request().await?;

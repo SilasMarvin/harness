@@ -41,6 +41,10 @@ struct UntilCancelled;
 
 #[async_trait]
 impl Policy for UntilCancelled {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "UntilCancelled".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         Err(Error::Cancelled)
@@ -101,6 +105,10 @@ struct SpawnAndReturn;
 
 #[async_trait]
 impl Policy for SpawnAndReturn {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SpawnAndReturn".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let child = session.cx().spawn(idle(), Lifetime::Agent).execute().await?;
         let id = child.id().to_string();
@@ -213,6 +221,10 @@ struct ReportLastReply;
 
 #[async_trait]
 impl Policy for ReportLastReply {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ReportLastReply".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let stop = session.last_reply().map(|r| r.outcome.stop.clone());
         Ok(Arc::new(Message::assistant(format!("{stop:?}"))))
@@ -252,6 +264,10 @@ struct Noted<P>(P);
 
 #[async_trait]
 impl<P: Policy> Policy for Noted<P> {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Noted".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let answer = self.0.run(session).await?;
         session.push(Message::user("noted")).await?;
@@ -369,6 +385,10 @@ struct LeakCx(tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Cx>>>);
 
 #[async_trait]
 impl Policy for LeakCx {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "LeakCx".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let sender = self.0.lock().await.take().unwrap();
         let _ = sender.send(session.cx().clone());
@@ -396,6 +416,10 @@ struct TakeOne;
 
 #[async_trait]
 impl Policy for TakeOne {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "TakeOne".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.recv().await?;
         Ok(Arc::new(Message::assistant("")))

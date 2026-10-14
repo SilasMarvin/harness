@@ -107,6 +107,10 @@ struct ImmediatelyDone;
 
 #[async_trait]
 impl Policy for ImmediatelyDone {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ImmediatelyDone".into()
+    }
+
     async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
         Ok(Arc::new(Message::assistant("done")))
     }
@@ -154,6 +158,10 @@ struct FinishWhenReleased(Arc<Notify>);
 
 #[async_trait]
 impl Policy for FinishWhenReleased {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "FinishWhenReleased".into()
+    }
+
     async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
         self.0.notified().await;
         Ok(Arc::new(Message::assistant("done")))
@@ -202,6 +210,10 @@ struct PushUntilCancel(Arc<GatedJournal>);
 
 #[async_trait]
 impl Policy for PushUntilCancel {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PushUntilCancel".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         self.0.armed.store(true, Ordering::SeqCst);
         let cancel = session.cx().cancel_token();
@@ -271,6 +283,10 @@ struct DropRecord {
 
 #[async_trait]
 impl Policy for DropRecord {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "DropRecord".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         self.journal.armed.store(true, Ordering::SeqCst);
         let mut record = Box::pin(session.cx().record(&Marker));

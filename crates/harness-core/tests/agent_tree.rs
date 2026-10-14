@@ -45,6 +45,10 @@ struct Nest {
 
 #[async_trait]
 impl Policy for Nest {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Nest".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx();
         self.seen.lock().unwrap().push((cx.agent_id(), cx.lineage().clone(), cx.lineage().depth()));
@@ -68,6 +72,10 @@ struct AwaitCancel {
 
 #[async_trait]
 impl Policy for AwaitCancel {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AwaitCancel".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         let child = match self.child {
@@ -273,6 +281,10 @@ struct SwallowCancel;
 
 #[async_trait]
 impl Policy for SwallowCancel {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SwallowCancel".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.cx().cancel_token().cancelled().await;
         Ok(Arc::new(Message::assistant("")))
@@ -357,7 +369,7 @@ async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_spawned_names_the_concrete_policy() {
+async fn agent_spawned_records_the_policys_name() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let policy = Nest { seen: Seen::default(), levels: 1 };

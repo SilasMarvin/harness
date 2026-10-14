@@ -98,6 +98,10 @@ impl Approver for Gate {
 struct Once;
 #[async_trait]
 impl Policy for Once {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Once".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
@@ -530,6 +534,10 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
     struct WaitForCancel;
     #[async_trait]
     impl Policy for WaitForCancel {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "WaitForCancel".into()
+        }
+
         async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             session.cx().cancel_token().cancelled().await;
             tokio::time::sleep(Duration::from_millis(20)).await;

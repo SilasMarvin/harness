@@ -443,6 +443,10 @@ mod tests {
 
     #[async_trait]
     impl Policy for Reports {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "Reports".into()
+        }
+
         async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             *self.0.lock().unwrap() = Some(session.cx().agent_id());
             let content: Content = vec![
@@ -474,6 +478,10 @@ mod tests {
 
     #[async_trait]
     impl Policy for Waits {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "Waits".into()
+        }
+
         async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             self.0.notify_one();
             session.cx().cancel_token().cancelled().await;

@@ -37,6 +37,10 @@ struct StepOnce;
 
 #[async_trait]
 impl Policy for StepOnce {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "StepOnce".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         Ok(session.step(request, NonZeroUsize::new(16).unwrap()).await?.message)
@@ -99,6 +103,10 @@ struct ShapedStep(fn(&mut harness_core::Request));
 
 #[async_trait]
 impl Policy for ShapedStep {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ShapedStep".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut request = session.build_request().await?;
         (self.0)(&mut request);
@@ -113,6 +121,10 @@ struct PushAfterNarrowed;
 
 #[async_trait]
 impl Policy for PushAfterNarrowed {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PushAfterNarrowed".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut request = session.build_request().await?;
         request.tools.retain(|t| t.name == "noop");
@@ -218,6 +230,10 @@ async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
     struct CallTwice;
     #[async_trait]
     impl Policy for CallTwice {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "CallTwice".into()
+        }
+
         async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             let request = session.build_request().await?;
             session.call(request).await?;
@@ -271,6 +287,10 @@ struct CallUntilOk;
 
 #[async_trait]
 impl Policy for CallUntilOk {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CallUntilOk".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut turns = Vec::new();
         loop {
@@ -355,6 +375,10 @@ struct SampleTwice;
 
 #[async_trait]
 impl Policy for SampleTwice {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SampleTwice".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let first = session.sample(request).await?;
@@ -415,6 +439,10 @@ struct TwoSamples;
 
 #[async_trait]
 impl Policy for TwoSamples {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "TwoSamples".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let (a, b) = tokio::join!(session.sample(request.clone()), session.sample(request));
@@ -513,6 +541,10 @@ struct AbandonPush;
 
 #[async_trait]
 impl Policy for AbandonPush {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AbandonPush".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let abandoned = std::time::Duration::from_millis(10);
         let first = tokio::time::timeout(abandoned, session.push(Message::user("a"))).await;
@@ -565,6 +597,10 @@ struct AnswerThreeWays;
 
 #[async_trait]
 impl Policy for AnswerThreeWays {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AnswerThreeWays".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let results = |session: &Session, outcome: &Outcome| -> Vec<(String, String, bool)> {
             let results = session.tool_results(outcome).into_iter();
@@ -629,6 +665,10 @@ struct ReportRestored;
 
 #[async_trait]
 impl Policy for ReportRestored {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "ReportRestored".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let report = format!("{} of {}", session.restored(), session.history().len());
         Ok(Arc::new(Message::assistant(report)))
@@ -640,6 +680,10 @@ struct CallOnce;
 
 #[async_trait]
 impl Policy for CallOnce {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CallOnce".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         Ok(session.call(request).await?.message)

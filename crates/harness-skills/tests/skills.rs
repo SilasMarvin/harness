@@ -568,6 +568,10 @@ struct RolePrompt(Skills);
 
 #[async_trait]
 impl Policy for RolePrompt {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RolePrompt".into()
+    }
+
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         loop {
             let mut request = session.build_request().await?;

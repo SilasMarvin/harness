@@ -38,6 +38,10 @@ impl Middleware<ContextUpdate> for Layer {
 struct Prepare(Arc<MemoryJournal>);
 #[async_trait]
 impl Policy for Prepare {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Prepare".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = s.cx().turn();
         let req = s.build_request().await?;
@@ -103,6 +107,10 @@ async fn runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write(
 struct Boundaries(Arc<Mutex<Vec<String>>>);
 #[async_trait]
 impl Policy for Boundaries {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Boundaries".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
         assert_eq!(self.0.lock().unwrap().len(), 2);
@@ -163,6 +171,10 @@ impl Middleware<ContextUpdate> for Invalid {
 struct Recover;
 #[async_trait]
 impl Policy for Recover {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Recover".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(s.history()).unwrap();
         assert!(s.build_request().await.is_err());
@@ -208,6 +220,10 @@ impl Middleware<ContextUpdate> for Rewrite {
 struct AcceptRewrite(usize);
 #[async_trait]
 impl Policy for AcceptRewrite {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AcceptRewrite".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
         let expected = if self.0 == 0 { "forged" } else { "rewritten latest" };
@@ -260,6 +276,10 @@ impl Middleware<ContextUpdate> for Stuck {
 struct PrepareError;
 #[async_trait]
 impl Policy for PrepareError {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PrepareError".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let error = s.build_request().await.expect_err("the preparation is stopped");
         Ok(Arc::new(Message::assistant(error.to_string())))

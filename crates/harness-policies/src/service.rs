@@ -1,5 +1,6 @@
 //! Sequential delivery handling for long-lived service agents.
 
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -104,6 +105,10 @@ impl Service {
 
 #[async_trait]
 impl Policy for Service {
+    fn name(&self) -> Cow<'static, str> {
+        "Service".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut last_answer = match start(session) {
             Start::NoInput => None,

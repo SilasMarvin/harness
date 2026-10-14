@@ -1,5 +1,6 @@
 //! [`StructuredOutput`]: a policy whose result is a JSON value of a given type.
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -120,6 +121,10 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
 
 #[async_trait]
 impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
+    fn name(&self) -> Cow<'static, str> {
+        "StructuredOutput".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut reply = match start(session) {
             Start::NoInput => return Err(needs_prompt(session, "StructuredOutput")),

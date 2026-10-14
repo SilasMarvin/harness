@@ -291,6 +291,10 @@ struct Loop {
 
 #[async_trait]
 impl Policy for Loop {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Loop".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx().clone();
         *self.probe.lineage.lock().unwrap() = Some((cx.lineage().clone(), cx.lineage().depth()));

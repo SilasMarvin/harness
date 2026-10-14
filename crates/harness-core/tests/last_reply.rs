@@ -21,6 +21,10 @@ fn measures(session: &Session) -> bool {
 struct Measure;
 #[async_trait]
 impl Policy for Measure {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Measure".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert!(session.last_reply().is_none());
 
@@ -104,6 +108,10 @@ async fn usage_measures_the_history_only_when_the_request_held_it() {
 struct Inspect(Option<StopReason>);
 #[async_trait]
 impl Policy for Inspect {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Inspect".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let reply = session.last_reply().expect("restored");
         assert!(!reply.measures_context, "nothing records what request a journaled reply answered");
@@ -117,6 +125,10 @@ impl Policy for Inspect {
 struct Answer;
 #[async_trait]
 impl Policy for Answer {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Answer".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         Ok(session.step(request, NonZeroUsize::new(16).unwrap()).await?.message)
@@ -126,6 +138,10 @@ impl Policy for Answer {
 struct AnswerAndCheckpoint;
 #[async_trait]
 impl Policy for AnswerAndCheckpoint {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AnswerAndCheckpoint".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let outcome = session.step(request, NonZeroUsize::new(16).unwrap()).await?;
@@ -162,6 +178,10 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
 struct SampleFromNothing;
 #[async_trait]
 impl Policy for SampleFromNothing {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SampleFromNothing".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert!(session.history().is_empty());
         let request = Request {

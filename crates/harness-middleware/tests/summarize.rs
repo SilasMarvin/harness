@@ -39,6 +39,10 @@ impl Middleware<ModelCall> for Clock {
 struct Rolling;
 #[async_trait]
 impl Policy for Rolling {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Rolling".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         session.build_request().await?;
         let saved = serde_json::to_value(session.history()).unwrap();
@@ -62,6 +66,10 @@ impl Policy for Rolling {
 struct InspectResume;
 #[async_trait]
 impl Policy for InspectResume {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "InspectResume".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(session.history()).unwrap();
         session.build_request().await?;
@@ -143,6 +151,10 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
 struct Failure;
 #[async_trait]
 impl Policy for Failure {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Failure".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let original = serde_json::to_value(session.history()).unwrap();
         assert!(session.build_request().await.is_err());
@@ -223,6 +235,10 @@ struct DropPreparation {
 }
 #[async_trait]
 impl Policy for DropPreparation {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "DropPreparation".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut pending = Box::pin(session.build_request());
         tokio::select! { r = &mut pending => panic!("unexpected finish: {}", r.is_ok()), _ = self.started.notified() => {} }
@@ -289,6 +305,10 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
 struct RetainSuffix;
 #[async_trait]
 impl Policy for RetainSuffix {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RetainSuffix".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = s.history().to_vec();
         let request = s.build_request().await?;
@@ -427,6 +447,10 @@ async fn attached_summary_is_cancelled_by_parent_cancel_or_runtime_shutdown() {
 struct PrepareFails;
 #[async_trait]
 impl Policy for PrepareFails {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PrepareFails".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let error = session.build_request().await.expect_err("the preparation is stopped");
         Ok(Arc::new(Message::assistant(error.to_string())))
@@ -464,6 +488,10 @@ async fn a_single_aged_out_original_message_is_summarized() {
     struct PrepareOnce;
     #[async_trait]
     impl Policy for PrepareOnce {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "PrepareOnce".into()
+        }
+
         async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
             s.build_request().await?;
             s.build_request().await?;
@@ -495,6 +523,10 @@ struct TriggerCheck {
 }
 #[async_trait]
 impl Policy for TriggerCheck {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "TriggerCheck".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = serde_json::to_value(s.history()).unwrap();
         s.build_request().await?;
@@ -551,6 +583,10 @@ async fn crossed_trigger_with_no_eligible_prefix_keeps_history_and_skips_model()
 struct PreserveImages;
 #[async_trait]
 impl Policy for PreserveImages {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "PreserveImages".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let before = s.history().to_vec();
         let request = s.build_request().await?;
@@ -687,6 +723,10 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
 struct TwoTurns;
 #[async_trait]
 impl Policy for TwoTurns {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "TwoTurns".into()
+    }
+
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
         s.step(request, NonZeroUsize::new(16).unwrap()).await?;
@@ -740,6 +780,10 @@ impl Middleware<ModelCall> for ResponseShape {
 struct AcceptReasonedSummary;
 #[async_trait]
 impl Policy for AcceptReasonedSummary {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AcceptReasonedSummary".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         let summary = &request.messages[0];
