@@ -378,3 +378,23 @@ async fn collaborative_with_only_instructions_waits_for_a_delivery() {
     assert_eq!(roles, [Role::System, Role::User]);
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn deliveries_become_user_messages_holding_the_content_the_delivery_hook_builds() {
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("heard")]));
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let mailbox = harness.mailbox();
+    main.send(mailbox.id(), harness_core::text_content("hi")).unwrap();
+
+    let policy = Collaborative::new()
+        .delivery_content(|d| harness_core::text_content(format!("{}: {}", d.from(), d.text())));
+    let agent = Agent::new(provider.clone(), Arc::new(policy));
+    let mut handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
+
+    let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
+    assert_eq!(msg.text(), "heard");
+    let user = &provider.requests()[0].messages[0];
+    assert_eq!((user.role, user.text()), (Role::User, format!("{}: hi", main.id())));
+    harness.shutdown().await;
+}

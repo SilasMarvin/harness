@@ -324,6 +324,50 @@ mod tests {
         harness.shutdown().await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workers_sharing_a_keyed_provider_each_follow_their_own_script() {
+        let provider = Arc::new(ScriptedProvider::keyed(
+            |request| request.messages[0].text(),
+            [
+                (
+                    "go",
+                    vec![
+                        Step::tool_calls([
+                            ("t1", "task", json!({ "prompt": "a" })),
+                            ("t2", "task", json!({ "prompt": "b" })),
+                        ]),
+                        Step::text("done"),
+                    ],
+                ),
+                ("a", vec![Step::text("did a")]),
+                ("b", vec![Step::text("did b")]),
+            ],
+        ));
+        let worker = Agent::new(provider.clone(), Arc::new(Chat));
+        let main = Agent::new(provider.clone(), Arc::new(Chat)).tool(Arc::new(TaskTool::new(
+            "task",
+            "Delegate a task.",
+            worker,
+        )));
+
+        let harness = Harness::builder().build();
+        let mut handle = harness.spawn(main).prompt("go").execute().await.unwrap();
+        assert_eq!(handle.join().await.unwrap().text(), "done");
+        let requests = provider.requests();
+        let last = requests.iter().rfind(|r| r.messages[0].text() == "go").unwrap();
+        let mut results: Vec<(String, String)> = last
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| b.as_any().downcast_ref::<harness_core::ToolResult>())
+            .map(|r| (r.id.clone(), harness_core::render_text(&r.content)))
+            .collect();
+        results.sort();
+        assert_eq!(results, [("t1".into(), "did a".into()), ("t2".into(), "did b".into())]);
+        assert_eq!(provider.calls(), 4);
+        harness.shutdown().await;
+    }
+
     /// The JSON a failed call shows the model.
     fn failure(error: ToolError) -> serde_json::Value {
         match error {

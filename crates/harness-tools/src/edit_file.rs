@@ -33,7 +33,8 @@ pub struct EditFileInput {
 
 /// An unconfined batch editor. All edits are validated before atomic replacement.
 /// Matching normalizes line endings and falls back to Unicode/whitespace normalization.
-/// File replacement follows the same contract as [`crate::WriteFileTool`].
+/// File replacement follows the same contract as [`crate::WriteFileTool`]: replacing a file keeps
+/// its Unix owner, group and mode, but not its ACLs, extended attributes or security labels.
 pub struct EditFileTool {
     cwd: PathBuf,
     options: FileOptions,

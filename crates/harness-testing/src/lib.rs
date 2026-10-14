@@ -1,12 +1,14 @@
 //! Test support for code built on harness-core.
 //!
-//! - [`ScriptedProvider`]: replays scripted model responses and records every request it receives.
+//! - [`ScriptedProvider`]: replays scripted model responses, from one script or one per key of the
+//!   request, and records every request it receives.
 //! - [`EchoTool`]: a tool with a required-field schema that echoes its input.
 //! - [`MemoryJournal`]: an in-memory journal that can be told to fail.
 //! - [`check_tool_pairing`]: checks that a history is valid provider input with respect to tools.
 //! - [`drain_bus`]: collects a subscription's events until a number of agents have finished.
 //! - [`serve_once`]: a one-request HTTP server that captures the request, for exercising providers.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -176,22 +178,79 @@ impl Step {
     }
 }
 
-/// A [`Provider`] that answers each `complete` call with the next scripted [`Step`]. Once the
-/// script is exhausted, every call yields a "script exhausted" error.
+/// A [`Provider`] that answers each `complete` call with the next [`Step`] of its script
+/// ([`keyed`](Self::keyed) picks one per request); an exhausted script yields a "script exhausted"
+/// error.
 pub struct ScriptedProvider {
-    steps: Mutex<VecDeque<Step>>,
+    key: Option<KeyFn>,
+    scripts: Mutex<HashMap<String, VecDeque<Step>>>,
     requests: Mutex<Vec<Request>>,
 }
+
+type KeyFn = Box<dyn Fn(&Request) -> String + Send + Sync>;
 
 impl ScriptedProvider {
     /// The provider's [`default_model`](Provider::default_model).
     pub const MODEL: &str = "scripted";
 
     pub fn new(steps: impl IntoIterator<Item = Step>) -> Self {
-        Self { steps: Mutex::new(steps.into_iter().collect()), requests: Mutex::new(Vec::new()) }
+        Self::with_scripts(None, [(String::new(), steps)])
     }
 
-    /// Number of `complete` calls so far, including ones past the end of the script.
+    /// A provider with one script per key: each call takes the next step of the script that
+    /// `key` names for its request. A call whose key names no script yields a "no script for key"
+    /// error, and one whose script is exhausted a "script exhausted for key" error.
+    ///
+    /// Keying by the first user message scripts each sub-agent by its prompt, whatever order
+    /// concurrent sub-agents call in:
+    ///
+    /// ```
+    /// use harness_core::Role;
+    /// use harness_testing::ScriptedProvider;
+    /// use harness_testing::Step;
+    ///
+    /// let provider = ScriptedProvider::keyed(
+    ///     |request| {
+    ///         let first = request.messages.iter().find(|m| m.role == Role::User);
+    ///         first.map(|m| m.text()).unwrap_or_default()
+    ///     },
+    ///     [
+    ///         ("summarize a", vec![Step::text("a, summarized")]),
+    ///         ("summarize b", vec![Step::text("b")]),
+    ///     ],
+    /// );
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `scripts` holds a key twice.
+    pub fn keyed<K, S>(
+        key: impl Fn(&Request) -> String + Send + Sync + 'static,
+        scripts: impl IntoIterator<Item = (K, S)>,
+    ) -> Self
+    where
+        K: Into<String>,
+        S: IntoIterator<Item = Step>,
+    {
+        Self::with_scripts(Some(Box::new(key)), scripts)
+    }
+
+    fn with_scripts<K, S>(key: Option<KeyFn>, scripts: impl IntoIterator<Item = (K, S)>) -> Self
+    where
+        K: Into<String>,
+        S: IntoIterator<Item = Step>,
+    {
+        let mut scripts_by_key = HashMap::new();
+        for (k, s) in scripts {
+            let k = k.into();
+            assert!(!scripts_by_key.contains_key(&k), "duplicate script key {k:?}");
+            scripts_by_key.insert(k, s.into_iter().collect());
+        }
+        Self { key, scripts: Mutex::new(scripts_by_key), requests: Mutex::new(Vec::new()) }
+    }
+
+    /// Number of `complete` calls so far, including ones past the end of a script or with no
+    /// script.
     pub fn calls(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
@@ -208,16 +267,22 @@ impl Provider for ScriptedProvider {
     }
 
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
+        let key = self.key.as_ref().map_or_else(String::new, |key| key(&request));
         self.requests.lock().unwrap().push(request);
-        let events = match self.steps.lock().unwrap().pop_front() {
-            Some(step) => step.into_events(),
-            None => vec![ProviderEvent::Error(ProviderError::new(
-                ProviderErrorKind::Other,
-                "script exhausted",
-            ))],
+        let events = match self.scripts.lock().unwrap().get_mut(&key).map(VecDeque::pop_front) {
+            Some(Some(step)) => step.into_events(),
+            Some(None) if self.key.is_some() => {
+                script_error(format!("script exhausted for key {key:?}"))
+            }
+            Some(None) => script_error("script exhausted".into()),
+            None => script_error(format!("no script for key {key:?}")),
         };
         futures::stream::iter(events).boxed()
     }
+}
+
+fn script_error(message: String) -> Vec<ProviderEvent> {
+    vec![ProviderEvent::Error(ProviderError::new(ProviderErrorKind::Other, message))]
 }
 
 /// Tool named `echo` that takes a string `text` and returns `echoed: {text}`.
@@ -466,6 +531,50 @@ mod tests {
             .map(|id| ToolResult { id: (*id).into(), content: Vec::new(), is_error: false })
             .collect();
         Arc::new(Message::tool_results(results))
+    }
+
+    fn request(user: &str) -> Request {
+        Request {
+            messages: vec![Arc::new(Message::user(user))],
+            tools: Vec::new(),
+            params: Default::default(),
+        }
+    }
+
+    fn reply(provider: &ScriptedProvider, user: &str) -> Result<String, String> {
+        let events =
+            futures::executor::block_on(provider.complete(request(user)).collect::<Vec<_>>());
+        match events.into_iter().next() {
+            Some(ProviderEvent::Done { content, .. }) => Ok(harness_core::render_text(&content)),
+            Some(ProviderEvent::Error(e)) => Err(e.to_string()),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_keyed_provider_answers_each_call_from_the_script_its_key_names() {
+        let provider = ScriptedProvider::keyed(
+            |r| r.messages[0].text(),
+            [("a", vec![Step::text("a1"), Step::text("a2")]), ("b", vec![Step::text("b1")])],
+        );
+        assert_eq!(reply(&provider, "b").unwrap(), "b1");
+        assert_eq!(reply(&provider, "a").unwrap(), "a1");
+        assert!(reply(&provider, "b").unwrap_err().contains("script exhausted for key \"b\""));
+        assert_eq!(reply(&provider, "a").unwrap(), "a2");
+        assert!(reply(&provider, "c").unwrap_err().contains("no script for key \"c\""));
+        assert_eq!(provider.calls(), 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate script key \"a\"")]
+    fn a_keyed_provider_refuses_a_repeated_key() {
+        ScriptedProvider::keyed(|_| String::new(), [("a", vec![]), ("a", vec![Step::text("a")])]);
+    }
+
+    #[test]
+    fn an_exhausted_single_script_does_not_name_a_key() {
+        let provider = ScriptedProvider::new([]);
+        assert!(reply(&provider, "x").unwrap_err().ends_with("script exhausted"));
     }
 
     #[test]

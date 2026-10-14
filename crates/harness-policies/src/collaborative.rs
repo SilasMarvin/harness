@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::Content;
+use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Message;
 use harness_core::Outcome;
@@ -13,15 +15,17 @@ use harness_core::Session;
 use harness_core::ToolChoice;
 
 use crate::Action;
+use crate::DeliveryContent;
 use crate::Start;
 use crate::next_action;
 use crate::start;
 
 /// Inbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
-/// waiting (deliveries become user messages), calls the model with a forced tool call, and
-/// dispatches the resulting tool calls. With no input ([`Start::NoInput`]), it first waits for a
-/// delivery. A history that already ends with a finished answer is returned without calling the
-/// model, and one ending in a failed reply fails as that turn did.
+/// waiting (each delivery becomes a user message, [`delivery_content`](Self::delivery_content)),
+/// calls the model with a forced tool call, and dispatches the resulting tool calls. With no input
+/// ([`Start::NoInput`]), it first waits for a delivery. A history that already ends with a finished
+/// answer is returned without calling the model, and one ending in a failed reply fails as that
+/// turn did.
 ///
 /// The policy ends when a reply ends the turn without a tool use, or, if
 /// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded. Closing
@@ -34,6 +38,7 @@ use crate::start;
 #[derive(Debug, Default)]
 pub struct Collaborative {
     exit_on_tool: Option<String>,
+    delivery_content: DeliveryContent,
 }
 
 impl Collaborative {
@@ -50,6 +55,17 @@ impl Collaborative {
     /// [`AgentHandle::snapshot`](harness_core::AgentHandle::snapshot) shows.
     pub fn exit_on_tool(mut self, name: impl Into<String>) -> Self {
         self.exit_on_tool = Some(name.into());
+        self
+    }
+
+    /// Append a user message holding `f(delivery)` for each delivery drained, as to show the
+    /// model who sent it ([`Delivery::from`]). By default the message holds the delivery's
+    /// content.
+    pub fn delivery_content(
+        mut self,
+        f: impl Fn(&Delivery) -> Content + Send + Sync + 'static,
+    ) -> Self {
+        self.delivery_content = DeliveryContent::new(f);
         self
     }
 }
@@ -76,7 +92,7 @@ impl Policy for Collaborative {
             let closed = loop {
                 match session.try_recv() {
                     Ok(Some(d)) => {
-                        session.push(Message::new(Role::User, d.into_content())).await?;
+                        session.push(self.delivery_content.message(&d)).await?;
                         waiting = false;
                         unseen = true;
                     }

@@ -367,3 +367,17 @@ async fn a_resumed_service_fails_when_the_input_it_was_resumed_with_fails() {
     assert!(matches!(result, Err(harness_core::Error::Provider(_))), "{result:?}");
     harness.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_appends_the_content_its_delivery_hook_builds() {
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello")]));
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let policy = Service::new().delivery_content(|d| text(&format!("{}: {}", d.from(), d.text())));
+    let service = harness.spawn(Agent::new(provider.clone(), Arc::new(policy))).execute().await;
+    let reply = main.request(service.unwrap().id(), text("hi"), Duration::from_secs(3)).await;
+    assert_eq!(reply.unwrap().text(), "hello");
+    let user = &provider.requests()[0].messages[0];
+    assert_eq!((user.role, user.text()), (Role::User, format!("{}: hi", main.id())));
+    harness.shutdown().await;
+}

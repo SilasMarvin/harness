@@ -15,9 +15,9 @@ use crate::filesystem;
 
 /// The `write_file` tool. Runs unconfined with the host process's authority.
 /// Creates missing parents and atomically replaces regular files, following symlinks.
-/// Existing targets must allow writing; Unix set-ID files are rejected. Unix owner/group/mode
-/// are preserved; other hard links retain the old contents. ACLs, xattrs and security labels
-/// are not preserved, so replacement may change who can access the file.
+/// Existing targets must allow writing; Unix set-ID files are rejected. Replacing a file keeps
+/// its Unix owner, group and mode, but not its ACLs, extended attributes or security labels, so
+/// it may change who can access the file. Other hard links retain the old contents.
 /// External writers and pathname changes are not coordinated. Cancellation is checked before
 /// replacement; blocking I/O cannot be interrupted. Precommit errors preserve the original,
 /// but cleanup failure or termination may leave a temporary file. Success follows replacement
