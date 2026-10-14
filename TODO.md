@@ -7,8 +7,7 @@
 
 ## API decisions
 
-Each needs a design before code. The evidence is in
-[exploration findings](docs/dev/exploration-findings.md).
+Each needs a design before code.
 
 - **Resolving interrupted calls on resume.** A resume answers every cut-off tool call with
   `interrupted`. `TaskTool` could resolve its call from its journaled child instead.

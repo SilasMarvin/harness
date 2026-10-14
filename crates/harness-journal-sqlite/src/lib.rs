@@ -16,6 +16,11 @@
 //! owner file is removed when its journal drops, or when a claim finds that its journal crashed;
 //! elsewhere it stays, one empty file per journal that spawned. Where the platform does not
 //! support file locks, appending an `AgentSpawned` fails, so no agent can be spawned.
+//!
+//! A failed commit can leave it unknown whether its batch landed: reopen the journal before
+//! retrying an append whose duplication matters. Reads fetch pages of at most 64 records and hold
+//! no transaction while a consumer waits. `load_resume` finds the newest context checkpoint by an
+//! index, so it reads nothing that checkpoint covers. Nothing is ever deleted.
 
 use std::fs::File;
 use std::path::Path;

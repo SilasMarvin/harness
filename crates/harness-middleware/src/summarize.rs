@@ -71,9 +71,16 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 /// The summary is written by a short-lived child agent that samples once with no tools, with the
 /// [`instructions`](SummarizeConfig::instructions) as its system message. Runtime model middleware
 /// applies to it, but context middleware does not, so it never recurses; add model layers with
-/// [`layer_model`](Self::layer_model). Native images in the source become text placeholders. A
-/// failure, including a timeout or a source or summary over its byte bound, fails the request and
-/// leaves the history unchanged.
+/// [`layer_model`](Self::layer_model). Native images in the source become text placeholders.
+/// Reasoning blocks in the summarizer's reply are left out of the summary. A failure, including a
+/// timeout, a source or summary over its byte bound, an empty summary, a reply holding any other
+/// non-text block, or one that did not end its turn, fails the request and leaves the history
+/// unchanged.
+///
+/// The summarizer is journaled as an agent of its own, under its own id. If the process stops
+/// while it writes, it stays open in the journal until
+/// [`Harness::abandon`](harness_core::Harness::abandon) closes it out; nothing resumes it, and the
+/// resumed parent, whose history is unchanged, summarizes again.
 pub struct Summarize {
     config: SummarizeConfig,
     model_layers: Vec<Arc<dyn Middleware<ModelCall>>>,
