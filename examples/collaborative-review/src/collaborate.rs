@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use harness_core::Address;
 use harness_core::Agent;
+use harness_core::AgentId;
 use harness_core::Cx;
 use harness_core::Message;
 use harness_core::ModelParams;
@@ -69,13 +69,11 @@ impl Tool for ReviewTool {
 
         let policy: Arc<dyn Policy> = Arc::new(Collaborative::new().exit_on_tool("finish_review"));
 
-        // Each agent needs the other's address as a peer before either is spawned.
+        // Each agent needs the other's id as a peer before either is spawned.
         let m1 = cx.mailbox();
         let m2 = cx.mailbox();
-        let a1 =
-            build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m2.address())?;
-        let a2 =
-            build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m1.address())?;
+        let a1 = build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m2.id())?;
+        let a2 = build_agent(self.provider.clone(), policy.clone(), self.params.clone(), m1.id())?;
 
         // The kickoff goes into each agent's seed history. The agent
         // loop's first call to the model sees it as the first user
@@ -87,8 +85,8 @@ impl Tool for ReviewTool {
             format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
         let kickoff_msg = Arc::new(Message::user(kickoff));
 
-        let mut h1 = cx.spawn(a1).history(vec![kickoff_msg.clone()]).inbox(m1).execute().await?;
-        let mut h2 = cx.spawn(a2).history(vec![kickoff_msg.clone()]).inbox(m2).execute().await?;
+        let mut h1 = cx.spawn(a1).history(vec![kickoff_msg.clone()]).inbox(&m1).execute().await?;
+        let mut h2 = cx.spawn(a2).history(vec![kickoff_msg.clone()]).inbox(&m2).execute().await?;
 
         // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.
@@ -130,12 +128,12 @@ fn build_agent(
     provider: Arc<dyn Provider>,
     policy: Arc<dyn Policy>,
     params: ModelParams,
-    peer_addr: Address,
+    peer: AgentId,
 ) -> Result<Agent, ToolError> {
     let cwd = std::env::current_dir().map_err(ToolError::message)?;
     Ok(Agent::new(provider, policy)
         .params(params)
-        .tool(Arc::new(BroadcastTool::new(vec![peer_addr])))
+        .tool(Arc::new(BroadcastTool::new(vec![peer])))
         .tool(Arc::new(FinishReviewTool))
         .tool(Arc::new(ReadFileTool::new(&cwd).map_err(ToolError::message)?))
         .tool(Arc::new(BashTool::new(&cwd).map_err(ToolError::message)?)))

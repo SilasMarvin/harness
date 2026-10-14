@@ -59,11 +59,6 @@ pub enum Error {
     #[error("tool uses {0:?} have no results; dispatch them first")]
     UnansweredToolUses(Vec<String>),
 
-    /// [`Cx::emit`](crate::Cx::emit) or [`Cx::record`](crate::Cx::record) was given an event it
-    /// does not accept.
-    #[error("invalid event: {0}")]
-    InvalidEvent(String),
-
     /// Bytes given as an image are not a PNG, JPEG, GIF or WebP image.
     #[error("not a PNG, JPEG, GIF or WebP image")]
     UnsupportedImage,
@@ -102,6 +97,11 @@ pub enum Error {
     /// ([`Cx::reply_error`](crate::Cx::reply_error)); holds its message.
     #[error("the recipient replied with an error: {0}")]
     ErrorReply(String),
+
+    /// [`Cx::request`](crate::Cx::request) was addressed to the requesting agent, which could
+    /// answer only by reading its own inbox while it waits for the reply.
+    #[error("an agent cannot request a reply from itself")]
+    RequestToSelf,
 
     /// A request's timeout expired before its reply arrived.
     #[error("timed out")]
@@ -178,12 +178,16 @@ pub enum ToolError {
     Stopped(Stop),
 }
 
-/// What stopped a tool call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What stopped an agent or a tool call: a cancel or a shutdown. An agent reads its own with
+/// [`Cx::cancel_cause`](crate::Cx::cancel_cause).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stop {
-    /// The agent, or the call the tool ran under, was cancelled.
+    /// The agent or one of its ancestors was cancelled, or, for a tool call, the call the tool
+    /// ran under.
     Cancelled,
-    /// The harness shut down.
+    /// The harness shut down. An agent it stops finishes with [`Error::ShutDown`] rather than
+    /// [`Error::Cancelled`].
     ShutDown,
 }
 

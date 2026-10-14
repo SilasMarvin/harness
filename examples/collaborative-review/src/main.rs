@@ -29,8 +29,8 @@ mod repo_context;
 use collaborate::DEFAULT_REVIEW_SYSTEM_PROMPT;
 use collaborate::ReviewTool;
 
-mod observer;
-use observer::print_observer;
+mod printer;
+use printer::print_events;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -48,7 +48,8 @@ async fn main() -> Result<()> {
 
     let agent = Agent::new(provider, Arc::new(Chat)).params(params).tool(review);
 
-    let harness = Harness::builder().observer(print_observer("")).build();
+    let harness = Harness::builder().build();
+    let printer = print_events(harness.subscribe(), "");
 
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
@@ -61,5 +62,6 @@ async fn main() -> Result<()> {
     println!();
 
     harness.shutdown().await;
+    printer.await?;
     Ok(())
 }

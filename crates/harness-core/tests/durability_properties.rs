@@ -6,7 +6,8 @@
 //! Each case runs on its own current-thread Tokio runtime with paused time, so tools that sleep
 //! finish instantly and a stop lands at the same place on every replay.
 
-use std::any::Any;
+mod common;
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -23,7 +24,8 @@ use harness_core::Agent;
 use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::AgentSpawned;
-use harness_core::CancelCause;
+use harness_core::Custom;
+use harness_core::CustomEvent;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -210,21 +212,11 @@ fn ends_with_final(steps: &[StepPlan]) -> bool {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Checkpoint {
-    agent: AgentId,
     tag: String,
 }
 
-#[typetag::serde(name = "durability_properties_checkpoint")]
-impl Event for Checkpoint {
-    fn agent(&self) -> Option<AgentId> {
-        Some(self.agent)
-    }
-    fn durable(&self) -> bool {
-        true
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl CustomEvent for Checkpoint {
+    const KIND: &'static str = "durability_properties.checkpoint";
 }
 
 /// State shared by one run's policy, tools, journal, and driver: the pending stop, what the
@@ -365,7 +357,7 @@ impl DynTool for PlanTool {
                 "waited"
             }
             ToolKind::Record => {
-                cx.record(Checkpoint { agent: cx.agent_id(), tag: tag.clone() }).await?;
+                cx.record(&Checkpoint { tag: tag.clone() }).await?;
                 self.probe.recorded.lock().unwrap().push(tag);
                 "recorded"
             }
@@ -418,7 +410,7 @@ impl Journal for StopJournal {
 }
 
 async fn journaled_history(journal: &MemoryJournal, id: AgentId) -> Vec<Arc<Message>> {
-    harness_core::project(journal.load(id).try_collect::<Vec<_>>().await.unwrap())
+    harness_core::transcript(journal.load(id).try_collect::<Vec<_>>().await.unwrap())
 }
 
 fn as_json(messages: &[Arc<Message>]) -> Vec<Value> {
@@ -493,7 +485,7 @@ fn check_results(
                 ("cancelled", true) => {
                     cancelled_batch.as_ref().is_some_and(|range| range.contains(&i))
                 }
-                ("interrupted", true) => true,
+                (t, true) if t == common::INTERRUPTED => true,
                 (t, true) if t.starts_with("journal error") => {
                     journal_failed && ToolKind::named(&tool_use.name) == ToolKind::Record
                 }
@@ -528,16 +520,16 @@ fn check_checkpoints(events: &[Arc<dyn Event>]) -> std::result::Result<Vec<Strin
     };
     let mut tags = Vec::new();
     for (i, event) in events.iter().enumerate() {
-        let Some(checkpoint) = event.as_any().downcast_ref::<Checkpoint>() else { continue };
-        let tag = &checkpoint.tag;
-        let asked = position(&|m| m.tool_uses().iter().any(|u| u.id == *tag));
-        let answered = position(&|m| results_of(m).iter().any(|r| r.id == *tag));
+        let checkpoint = event.as_any().downcast_ref::<Custom>().and_then(|c| c.parse());
+        let Some(Ok(Checkpoint { tag })) = checkpoint else { continue };
+        let asked = position(&|m| m.tool_uses().iter().any(|u| u.id == tag));
+        let answered = position(&|m| results_of(m).iter().any(|r| r.id == tag));
         if asked.is_none_or(|a| a >= i) || answered.is_some_and(|a| a < i) {
             return Err(format!(
                 "checkpoint {tag} at {i}: tool use at {asked:?}, tool result at {answered:?}"
             ));
         }
-        tags.push(tag.clone());
+        tags.push(tag);
     }
     Ok(tags)
 }
@@ -557,7 +549,8 @@ fn repair(history: &[Arc<Message>]) -> Option<Message> {
     let results = pending
         .into_iter()
         .map(|u| {
-            let text: Box<dyn harness_core::Block> = Box::new(Text { text: "interrupted".into() });
+            let text: Box<dyn harness_core::Block> =
+                Box::new(Text { text: common::INTERRUPTED.into() });
             ToolResult { id: u.id.clone(), content: vec![text], is_error: true }
         })
         .collect();
@@ -620,7 +613,6 @@ async fn run_case(plan: Plan) {
     }
     let mut handle = spawned.unwrap();
     let id = handle.id();
-    let address = handle.address();
     let join = handle.join();
     tokio::pin!(join);
     let result = loop {
@@ -628,7 +620,7 @@ async fn run_case(plan: Plan) {
             result = &mut join => break result,
             Some(kind) = from_probe.recv() => match kind {
                 StopKind::Interrupt => {
-                    address.send(Signal::Interrupt).await.unwrap();
+                    parent.interrupt(id).unwrap();
                     probe.released.notify_one();
                 }
                 StopKind::Shutdown => harness.shutdown().await,
@@ -666,8 +658,8 @@ async fn run_case(plan: Plan) {
         assert!(events.last().unwrap().as_any().is::<AgentFinished>(), "AgentFinished is last");
         assert_eq!(finished.error, result.as_ref().err().map(|e| e.to_string()));
         let expected_cause = match fired {
-            Some(StopKind::Cancel) => Some(CancelCause::Cancelled),
-            Some(StopKind::Shutdown) => Some(CancelCause::ShutDown),
+            Some(StopKind::Cancel) => Some(harness_core::Stop::Cancelled),
+            Some(StopKind::Shutdown) => Some(harness_core::Stop::ShutDown),
             _ => None,
         };
         assert_eq!(finished.cancel_cause, expected_cause, "result {outcome}");
@@ -762,7 +754,8 @@ async fn run_case(plan: Plan) {
         .iter()
         .flat_map(|m| results_of(m))
         .filter(|r| {
-            r.is_error && ["cancelled", "interrupted"].contains(&render_text(&r.content).as_str())
+            r.is_error
+                && ["cancelled", common::INTERRUPTED].contains(&render_text(&r.content).as_str())
         })
         .map(|r| r.id.as_str())
         .collect();

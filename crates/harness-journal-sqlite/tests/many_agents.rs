@@ -1,0 +1,56 @@
+//! How many agents a SQLite journal runs at once does not depend on the open-file limit. The test
+//! lowers the limit for its whole process, so it has a binary of its own.
+#![cfg(unix)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use harness_core::Agent;
+use harness_core::Error;
+use harness_core::Harness;
+use harness_core::Message;
+use harness_core::Policy;
+use harness_core::Session;
+use harness_journal_sqlite::SqliteJournal;
+use harness_testing::ScriptedProvider;
+
+struct WaitForInterrupt;
+
+#[async_trait]
+impl Policy for WaitForInterrupt {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>, Error> {
+        session.next_signal().await?;
+        Ok(Arc::new(Message::assistant("done")))
+    }
+}
+
+/// Lowers this process's soft limit on open files to `limit`.
+fn limit_open_files(limit: u64) {
+    let mut current = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut current) }, 0);
+    let lowered =
+        libc::rlimit { rlim_cur: limit.min(current.rlim_max), rlim_max: current.rlim_max };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thousand_agents_run_under_a_low_open_file_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = SqliteJournal::open(dir.path().join("journal.db"), Duration::from_millis(10));
+    let journal = Arc::new(journal.await.unwrap());
+    let harness = Harness::builder().journal(journal).build();
+    limit_open_files(64);
+
+    let agent = || Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(WaitForInterrupt));
+    let mut running = Vec::new();
+    for _ in 0..1000 {
+        running.push(harness.spawn(agent()).execute().await.unwrap());
+    }
+    let main = harness.endpoint();
+    for handle in &mut running {
+        main.interrupt(handle.id()).unwrap();
+        assert_eq!(handle.join().await.unwrap().text(), "done");
+    }
+    harness.shutdown().await;
+}

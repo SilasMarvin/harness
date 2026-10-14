@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::INTERRUPTED;
 use common::ToolLoop;
 use futures::stream::BoxStream;
 use harness_core::Agent;
@@ -132,13 +133,13 @@ async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued()
     })
     .await
     .is_ok();
-    let prefix = harness_core::project(journal.records());
+    let prefix = harness_core::transcript(journal.records());
     let prefix_results = results(&prefix);
     let queued = !c_entered.load(Ordering::SeqCst);
 
     handle.cancel();
     let finished = tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap();
-    let history = harness_core::project(journal.records());
+    let history = harness_core::transcript(journal.records());
     harness.shutdown().await;
 
     assert!(matches!(finished, Err(Error::Cancelled)));
@@ -176,6 +177,7 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
         agent: id,
         lineage: Lineage::root(),
         policy: "tool_loop".into(),
+        name: None,
         resumed: false,
         tool_use: None,
     })];
@@ -199,11 +201,11 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
         results(&requests[0].messages),
         [
             ("b".into(), "b survived".into(), false),
-            ("a".into(), "interrupted".into(), true),
-            ("c".into(), "interrupted".into(), true),
+            ("a".into(), INTERRUPTED.into(), true),
+            ("c".into(), INTERRUPTED.into(), true),
         ]
     );
-    let history = harness_core::project(journal.records());
+    let history = harness_core::transcript(journal.records());
     assert_eq!(results(&history), results(&requests[0].messages));
     harness.shutdown().await;
 }
@@ -242,14 +244,14 @@ async fn result_waits_for_outer_middleware_and_persists_its_output() {
         .layer_tool(Arc::new(AfterTerminal { entered: entered.clone(), release: release.clone() }));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let reached = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.is_ok();
-    let before = results(&harness_core::project(journal.records()));
+    let before = results(&harness_core::transcript(journal.records()));
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap().unwrap();
     harness.shutdown().await;
     assert!(reached);
     assert!(before.is_empty(), "a native return is not completion of the middleware chain");
     assert_eq!(
-        results(&harness_core::project(journal.records())),
+        results(&harness_core::transcript(journal.records())),
         [("a".into(), "middleware output".into(), false)]
     );
     assert_eq!(results(&provider.requests()[1].messages), results(&handle.snapshot().messages));
@@ -298,7 +300,7 @@ async fn reversed_completions_are_appended_once_in_observed_completion_order() {
     tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap().unwrap();
     harness.shutdown().await;
     assert!(reached && early);
-    let history = harness_core::project(journal.records());
+    let history = harness_core::transcript(journal.records());
     check_tool_pairing(&history).unwrap();
     assert_eq!(
         results(&history),
@@ -337,7 +339,7 @@ async fn a_tools_journal_or_shutdown_error_is_its_result_while_the_agents_journa
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "continued");
         harness.shutdown().await;
-        let history = harness_core::project(journal.records());
+        let history = harness_core::transcript(journal.records());
         assert_eq!(results(&history), [("a".into(), error.to_string(), true)]);
     }
 }
@@ -416,7 +418,7 @@ async fn a_failed_result_append_aborts_the_other_calls_and_fails_the_agent() {
     assert!(matches!(&failure, Error::Journal(m) if m.contains("tool append failed")));
     assert_eq!(provider.calls(), 1);
     assert!(
-        results(&harness_core::project(journal.inner.records())).is_empty(),
+        results(&harness_core::transcript(journal.inner.records())).is_empty(),
         "the poisoned session writes nothing more"
     );
 }
@@ -510,13 +512,13 @@ async fn held_result_append_survives_stop(shutdown: bool) {
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await.unwrap();
     assert!(reached && waited, "admitted result append must settle before stop completes");
     assert!(matches!((&failure, shutdown), (Error::ShutDown, true) | (Error::Cancelled, false)));
-    let history = harness_core::project(journal.inner.records());
+    let history = harness_core::transcript(journal.inner.records());
     check_tool_pairing(&history).unwrap();
     assert_eq!(
         results(&history),
         [
             ("a".into(), "echoed: a".into(), false),
-            ("b".into(), if shutdown { "interrupted".into() } else { "cancelled".into() }, true)
+            ("b".into(), if shutdown { INTERRUPTED.into() } else { "cancelled".into() }, true)
         ]
     );
     assert_eq!(provider.calls(), 1);
@@ -558,7 +560,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
     journal.release.notify_one();
     let failure =
         tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap().unwrap_err();
-    let before = results(&harness_core::project(journal.inner.records()));
+    let before = results(&harness_core::transcript(journal.inner.records()));
     let provider = ScriptedProvider::new([Step::text("resumed")]);
     let mut resumed = harness
         .spawn(Agent::new(provider.clone(), Arc::new(ToolLoop)))
@@ -573,7 +575,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
     assert_eq!(before, [("a".into(), "echoed: a".into(), false)]);
     assert_eq!(
         results(&provider.requests()[0].messages),
-        [("a".into(), "echoed: a".into(), false), ("b".into(), "interrupted".into(), true)]
+        [("a".into(), "echoed: a".into(), false), ("b".into(), INTERRUPTED.into(), true)]
     );
 }
 
@@ -633,8 +635,8 @@ async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first(
     tokio::time::timeout(Duration::from_secs(2), stop).await.unwrap();
     assert!(matches!(handle.join().await, Err(Error::ShutDown)));
     assert_eq!(
-        results(&harness_core::project(journal.inner.records())),
-        [("a".into(), "echoed: a".into(), false), ("b".into(), "interrupted".into(), true)]
+        results(&harness_core::transcript(journal.inner.records())),
+        [("a".into(), "echoed: a".into(), false), ("b".into(), INTERRUPTED.into(), true)]
     );
 }
 

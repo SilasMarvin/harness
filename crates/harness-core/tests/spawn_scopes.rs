@@ -121,7 +121,7 @@ async fn a_calls_sub_agents_are_cancelled_and_waited_for_before_its_result_is_ap
     let child_finished = finished_at(&records, child).expect("the child finished");
     assert!(child_finished < appended_at(&records, handle.id(), Role::Tool));
     let finish = records.iter().find_map(|r| r.event.as_any().downcast_ref::<AgentFinished>());
-    assert_eq!(finish.unwrap().cancel_cause, Some(CancelCause::Cancelled));
+    assert_eq!(finish.unwrap().cancel_cause, Some(Stop::Cancelled));
 }
 
 #[tokio::test]
@@ -161,7 +161,7 @@ async fn a_stopped_calls_sub_agents_finish_before_its_cancelled_result() {
     let child = tool.spawned.lock().unwrap().unwrap();
     let child_finished = finished_at(&records, child).unwrap();
     assert!(child_finished < appended_at(&records, handle.id(), Role::Tool));
-    let history = project(records);
+    let history = transcript(records);
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
     assert_eq!(render_text(&result.unwrap().content), "cancelled");
 }
@@ -217,7 +217,7 @@ async fn a_call_that_returned_keeps_its_result_when_cancelled_while_its_sub_agen
     assert!(matches!(handle.join().await, Err(Error::Cancelled)));
     harness.shutdown().await;
 
-    let history = project(journal.records());
+    let history = transcript(journal.records());
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
     assert_eq!(render_text(&result.unwrap().content), "committed");
 }
@@ -480,7 +480,7 @@ async fn shutdown_during_a_call_stops_its_sub_agents_as_shut_down() {
         let finished = r.event.as_any().downcast_ref::<AgentFinished>()?;
         (finished.agent == child).then_some(finished.cancel_cause)
     });
-    assert_eq!(cause, Some(Some(CancelCause::ShutDown)));
+    assert_eq!(cause, Some(Some(Stop::ShutDown)));
 }
 
 #[tokio::test]

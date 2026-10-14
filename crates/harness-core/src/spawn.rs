@@ -23,19 +23,20 @@ use crate::content::ToolUse;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentSpawned;
-use crate::event::MessageAppended;
 use crate::id::AgentId;
 use crate::journal::Record;
+use crate::journal::Replay;
+use crate::journal::replay;
 use crate::lineage::Lineage;
 use crate::mailbox::Mailbox;
 use crate::middleware::LastReply;
-use crate::middleware::Outcome;
 use crate::middleware::SpawnReq;
 use crate::middleware::compose;
 use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::Harness;
 use crate::runtime::RuntimeShared;
+use crate::session::INTERRUPTED;
 
 /// Something agents can be spawned from: [`Harness`] for root agents and
 /// [`Cx`](crate::Cx) for sub-agents. Sealed; [`SpawnBuilder::execute`] calls it.
@@ -92,9 +93,11 @@ impl Spawner for Harness {
                             "a resumed agent keeps its id and cannot adopt a mailbox".into(),
                         ));
                     }
-                    // Claim the id before reading its journal, so no other writer can append to
-                    // it between the read and the claim.
-                    let mailbox = Mailbox::adopt(self.shared.router.clone(), id)?;
+                    // Claim the id before reading its journal, so nothing in this runtime appends
+                    // to it between the read and the claim. Another runtime sharing the journal
+                    // is caught by `check_unchanged` once the resume is journaled.
+                    let events = Some(Arc::downgrade(&self.shared.events));
+                    let mailbox = Mailbox::adopt(self.shared.router.clone(), id, events)?;
                     let records = load_records(&self.shared, id).await?;
                     if records.is_empty() {
                         return Err(Error::Journal(format!("no journal records for agent {id}")));
@@ -176,69 +179,34 @@ fn first_lineage(records: &[Record]) -> Lineage {
         .unwrap_or_default()
 }
 
-/// The history, latest reply, turn count and repair to resume from. Only model context: custom
-/// policy events remain available through `Journal::load`. A restored reply does not measure the
-/// history, since nothing records what request produced it.
+/// The history, latest reply, turn count and repair to resume from.
 fn resume_context(records: &[Record], agent: AgentId) -> Result<Resume> {
-    let mut history = Vec::new();
-    let mut last_reply = None;
-    let mut turn = 0_u32;
-    for record in records {
-        if let Some(appended) = record.event.as_any().downcast_ref::<MessageAppended>() {
-            if appended.agent != agent {
-                return Err(Error::Journal("foreign message in agent journal".into()));
-            }
-            if appended.message.role == Role::Assistant {
-                turn = turn
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Journal("turn counter exhausted".into()))?;
-            }
-            history.push(appended.message.clone());
-            if let Some(stop) = &appended.stop {
-                last_reply = Some(restored_reply(
-                    appended.message.clone(),
-                    stop.clone(),
-                    appended.usage.unwrap_or_default(),
-                ));
-            }
-        } else if let Some(checkpoint) =
-            record.event.as_any().downcast_ref::<crate::ContextCheckpoint>()
-        {
-            if checkpoint.version != 1 {
-                return Err(Error::Journal(format!(
-                    "unsupported context checkpoint version {}",
-                    checkpoint.version
-                )));
-            }
-            let retained_turns =
-                checkpoint.messages.iter().filter(|m| m.role == Role::Assistant).count();
-            if checkpoint.agent != agent || (checkpoint.turn as usize) < retained_turns {
-                return Err(Error::Journal("invalid context checkpoint metadata".into()));
-            }
-            crate::checkpoint::validate(
-                &checkpoint.messages,
-                &checkpoint.messages,
-                checkpoint.last_stop.as_ref(),
-            )
-            .map_err(journal_error)?;
-            turn = checkpoint.turn;
-            last_reply = checkpoint.last_stop.clone().map(|stop| {
-                let message = checkpoint.messages.last().expect("validated non-empty").clone();
-                restored_reply(message, stop, checkpoint.last_usage.unwrap_or_default())
-            });
-            history = checkpoint.messages.clone();
-        }
-    }
+    let Replay { history, last_reply, turn } = replay(records, Some(agent))?;
     let repair = interrupted_results(agent, &history)?.map(Arc::new);
-    Ok(Resume { history, repair, last_reply, turn })
+    let through = records.iter().map(|r| r.seq).max().unwrap_or(0);
+    Ok(Resume { history, repair, last_reply, turn, through })
 }
 
-fn restored_reply(
-    message: Arc<Message>,
-    stop: crate::StopReason,
-    usage: crate::Usage,
-) -> LastReply {
-    LastReply { outcome: Outcome { message, stop, usage }, measures_context: false }
+/// Fails if `agent`'s journal holds anything after record `through`, the last one a resume read,
+/// but the `AgentSpawned` the resume has just journaled: another runtime wrote to the agent
+/// between the resume's read and its `AgentSpawned`, so the history it read is stale.
+pub(crate) async fn check_unchanged(
+    runtime: &RuntimeShared,
+    agent: AgentId,
+    through: u64,
+) -> Result<()> {
+    let records = load_records(runtime, agent).await?;
+    let mut later = records.iter().filter(|r| r.seq > through);
+    match (later.next(), later.next()) {
+        (Some(only), None) if only.event.as_any().is::<AgentSpawned>() => Ok(()),
+        (None, _) => Err(Error::Journal(format!(
+            "agent {agent}: the journal did not return the resume's AgentSpawned after appending it"
+        ))),
+        _ => Err(Error::Journal(format!(
+            "agent {agent} was written to by another runtime while it was being resumed; resume \
+             it again"
+        ))),
+    }
 }
 
 /// A tool message answering, with an `interrupted` error result, each tool use at the end of
@@ -269,7 +237,7 @@ fn interrupted_results(agent: AgentId, history: &[Arc<Message>]) -> Result<Optio
     let results = pending
         .into_iter()
         .map(|id| {
-            let text: Box<dyn Block> = Box::new(Text { text: "interrupted".into() });
+            let text: Box<dyn Block> = Box::new(Text { text: INTERRUPTED.into() });
             ToolResult { id, content: vec![text], is_error: true }
         })
         .collect();
@@ -283,6 +251,8 @@ struct Resume {
     repair: Option<Arc<Message>>,
     last_reply: Option<LastReply>,
     turn: u32,
+    /// The sequence of the last record read.
+    through: u64,
 }
 
 /// Where a new agent sits in the agent tree: its lineage, the scope its own is a child of, its
@@ -312,11 +282,11 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, repair, last_reply, resumed_turn) = match resume {
-        Some(Resume { history, repair, last_reply, turn }) => {
-            (Some(history), repair, last_reply, Some(turn))
+    let (resumed, repair, last_reply, resumed_turn, resumed_through) = match resume {
+        Some(Resume { history, repair, last_reply, turn, through }) => {
+            (Some(history), repair, last_reply, Some(turn), Some(through))
         }
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
     };
     let req = SpawnReq {
         agent,
@@ -325,6 +295,7 @@ async fn run_spawn(
         repair,
         last_reply,
         resumed_turn,
+        resumed_through,
         lineage: parent.lineage,
         tool_use: parent.tool_use,
         live_agents,
@@ -353,7 +324,7 @@ pub struct SpawnBuilder<'a, S: Spawner + ?Sized> {
     agent: Agent,
     seed: Vec<Arc<Message>>,
     resume: Option<AgentId>,
-    inbox: Option<Mailbox>,
+    inbox: Option<&'a Mailbox>,
     lifetime: Lifetime,
 }
 
@@ -383,8 +354,10 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
 
     /// Spawn the agent into a mailbox reserved with [`Harness::mailbox`](crate::Harness::mailbox)
     /// or [`Cx::mailbox`](crate::Cx::mailbox).
-    /// The agent takes the mailbox's id, so addresses handed out before the spawn reach it.
-    pub fn inbox(mut self, m: Mailbox) -> Self {
+    /// The agent takes the mailbox's id, so sends to that id made before the spawn reach it. A
+    /// spawn that fails before the agent takes the mailbox leaves it reserved for a retry; one
+    /// into a mailbox an agent already took fails with [`Error::InvalidSpawn`]. See [`Mailbox`].
+    pub fn inbox(mut self, m: &'a Mailbox) -> Self {
         self.inbox = Some(m);
         self
     }
@@ -392,7 +365,7 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
 
 impl<'a> SpawnBuilder<'a, Harness> {
     /// Continue agent `id`: the spawned agent takes id `id` and the lineage of its first
-    /// `AgentSpawned`, and starts from the history projected from its journal records, which are
+    /// `AgentSpawned`, and starts from its [`history`](crate::history) in the journal, which is
     /// not journaled again. If that history ends
     /// with tool uses that have no results (the agent stopped mid-dispatch), a tool message
     /// answering each with an `interrupted` error result is appended and journaled. The seed, if
@@ -404,7 +377,10 @@ impl<'a> SpawnBuilder<'a, Harness> {
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered (the agent is still running
     /// or its mailbox is reserved) and with [`Error::Journal`] when the journal holds nothing for
-    /// `id`, and with [`Error::InvalidSpawn`] when combined with [`inbox`](Self::inbox).
+    /// `id`, and with [`Error::InvalidSpawn`] when combined with [`inbox`](Self::inbox). Also
+    /// fails with [`Error::Journal`] when another runtime sharing the journal wrote to the agent
+    /// after this resume read it; the resume then journals only its `AgentSpawned` and an
+    /// `AgentFinished` holding the error, and resuming again reads the newer records.
     pub fn resume_from(mut self, id: AgentId) -> Self {
         self.resume = Some(id);
         self
@@ -435,6 +411,7 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
     /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { spawner, agent, seed, resume, inbox, lifetime } = self;
+        let inbox = inbox.map(Mailbox::share);
         spawner.dispatch(PendingSpawn { agent, seed, inbox, resume, lifetime }).await
     }
 }

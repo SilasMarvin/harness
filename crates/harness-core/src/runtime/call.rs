@@ -51,7 +51,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
                 Delta::Text(text) => Arc::new(TextDelta { agent, call, text }),
                 Delta::Thinking(text) => Arc::new(ThinkingDelta { agent, call, text }),
             };
-            let _ = events.send(event);
+            events.emit(event);
         };
 
         let streamed = run_provider_stream(provider, request, cx.cancel_token(), on_delta).await;
@@ -64,7 +64,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
             other => other?,
         };
         let message = Arc::new(Message { role: Role::Assistant, content });
-        Ok(Outcome { message, stop, usage })
+        Ok(Outcome::new(message, stop, usage))
     }
 }
 

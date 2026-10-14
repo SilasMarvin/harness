@@ -15,16 +15,14 @@ use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
 use harness_core::Next;
-use harness_core::ObserverLagged;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
-use harness_core::TextDelta;
 use harness_core::ToolUse;
-use harness_core::project;
+use harness_core::transcript;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -51,7 +49,7 @@ async fn run(agent: Agent) -> (Result<Arc<Message>>, Vec<Arc<Message>>) {
     let id = handle.id();
     let result = handle.join().await;
     harness.shutdown().await;
-    let history = project(journal.records().into_iter().filter(|r| r.event.agent() == Some(id)));
+    let history = transcript(journal.records().into_iter().filter(|r| r.event.agent() == Some(id)));
     (result, history)
 }
 
@@ -94,6 +92,159 @@ async fn tool_uses_added_by_middleware_are_dispatched() {
     assert_eq!(history.last().unwrap().role, Role::Tool);
 }
 
+/// Shapes its request, steps, and returns the result answering the reply's tool use.
+struct ShapedStep(fn(&mut harness_core::Request));
+
+#[async_trait]
+impl Policy for ShapedStep {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let mut request = session.build_request().await?;
+        (self.0)(&mut request);
+        session.step(request).await?;
+        Ok(session.history().last().unwrap().clone())
+    }
+}
+
+/// Samples with only `noop` offered, commits an edited copy of the reply, and dispatches.
+struct CommitEdited;
+
+#[async_trait]
+impl Policy for CommitEdited {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let mut request = session.build_request().await?;
+        request.tools.retain(|t| t.name == "noop");
+        let mut edited = session.sample(request).await?;
+        edited.message = Arc::new((*edited.message).clone());
+        session.commit(&edited).await?;
+        session.dispatch().await?;
+        Ok(session.history().last().unwrap().clone())
+    }
+}
+
+/// After a step whose request offered only `noop`, pushes its own assistant message using `echo`
+/// and dispatches it.
+struct PushAfterNarrowed;
+
+#[async_trait]
+impl Policy for PushAfterNarrowed {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let mut request = session.build_request().await?;
+        request.tools.retain(|t| t.name == "noop");
+        session.step(request).await?;
+        session.push(echo_use("c2")).await?;
+        session.dispatch().await?;
+        Ok(session.history().last().unwrap().clone())
+    }
+}
+
+/// Commits a reply it built itself, using `echo`, and dispatches it.
+struct CommitBuilt;
+
+#[async_trait]
+impl Policy for CommitBuilt {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        let usage = harness_core::Usage::default();
+        session.commit(&Outcome::new(Arc::new(echo_use("c1")), StopReason::ToolUse, usage)).await?;
+        session.dispatch().await?;
+        Ok(session.history().last().unwrap().clone())
+    }
+}
+
+fn echo_use(id: &str) -> Message {
+    let input = json!({"text": "x"});
+    Message::new(
+        Role::Assistant,
+        vec![Box::new(ToolUse { id: id.into(), name: "echo".into(), input })],
+    )
+}
+
+/// Removes every tool from the request it passes on.
+struct DropTools;
+
+#[async_trait]
+impl Middleware<ModelCall> for DropTools {
+    async fn handle(&self, mut req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        req.request.tools.clear();
+        next.run(req).await
+    }
+}
+
+/// The text of the tool result `message` holds, and whether it is an error.
+fn answer(message: &Message) -> (String, bool) {
+    let result = message.content[0].as_any().downcast_ref::<harness_core::ToolResult>().unwrap();
+    (harness_core::render_text(&result.content), result.is_error)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_request_binds_which_tool_uses_run() {
+    use harness_core::ToolChoice;
+    let echo = || Step::tool_call("c1", "echo", json!({"text": "x"}));
+    let tools = |agent: Agent| agent.tool(Arc::new(EchoTool)).tool(Arc::new(Noop));
+    let shaped =
+        |shape| tools(Agent::new(ScriptedProvider::new(vec![echo()]), Arc::new(ShapedStep(shape))));
+    let ran = ("echoed: x".to_string(), false);
+    let refused =
+        |(text, is_error): (String, bool)| is_error && text.starts_with("unknown tool: echo");
+
+    let (result, _) = run(shaped(|_| {})).await;
+    assert_eq!(answer(&result.unwrap()), ran, "every listed tool runs");
+    let (result, _) = run(shaped(|r| r.tools.retain(|t| t.name == "noop"))).await;
+    assert!(refused(answer(&result.unwrap())), "an unlisted tool does not run");
+    let (result, _) = run(shaped(|r| r.params.tool_choice = Some(ToolChoice::None))).await;
+    assert!(refused(answer(&result.unwrap())), "no tool runs under ToolChoice::None");
+    let named = |r: &mut harness_core::Request| {
+        r.params.tool_choice = Some(ToolChoice::Named("noop".into()))
+    };
+    let (result, _) = run(shaped(named)).await;
+    assert!(refused(answer(&result.unwrap())), "only the named tool runs");
+    let named = |r: &mut harness_core::Request| {
+        r.params.tool_choice = Some(ToolChoice::Named("echo".into()))
+    };
+    let (result, _) = run(shaped(named)).await;
+    assert_eq!(answer(&result.unwrap()), ran, "the named tool runs");
+
+    let committed = Agent::new(ScriptedProvider::new(vec![echo()]), Arc::new(CommitEdited));
+    let (result, _) = run(tools(committed)).await;
+    assert!(refused(answer(&result.unwrap())), "an edited sample keeps its request's tools");
+
+    let pushed = Agent::new(ScriptedProvider::new(vec![echo()]), Arc::new(PushAfterNarrowed));
+    let (result, _) = run(tools(pushed)).await;
+    assert_eq!(answer(&result.unwrap()), ran, "a pushed message runs every tool");
+    let built = Agent::new(ScriptedProvider::new(vec![]), Arc::new(CommitBuilt));
+    let (result, _) = run(tools(built)).await;
+    assert_eq!(answer(&result.unwrap()), ran, "an outcome built with Outcome::new runs every tool");
+
+    let advisory = shaped(|_| {}).layer_model(Arc::new(DropTools));
+    let (result, _) = run(advisory).await;
+    assert_eq!(answer(&result.unwrap()), ran, "middleware removing a tool does not bind");
+}
+
+/// A tool named `noop` that does nothing.
+struct Noop;
+
+#[async_trait]
+impl harness_core::DynTool for Noop {
+    fn name(&self) -> &str {
+        "noop"
+    }
+    fn description(&self) -> &str {
+        "Does nothing."
+    }
+    fn schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> serde_json::Value {
+        json!({})
+    }
+    async fn call(
+        &self,
+        _input: serde_json::Value,
+        _cx: Cx,
+    ) -> Result<harness_core::ToolValue, harness_core::ToolError> {
+        Ok(harness_core::ToolValue::text(""))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
     /// Calls the model twice without dispatching in between.
@@ -124,29 +275,27 @@ async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
     assert_eq!(history.len(), 2, "nothing is appended after the unanswered tool use");
 }
 
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Progress {
+    done: u32,
+}
+
+impl harness_core::CustomEvent for Progress {
+    const KIND: &'static str = "session_test.progress";
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn emit_accepts_own_telemetry_and_rejects_durable_or_foreign_events() {
+async fn emit_sends_the_agents_custom_event_as_telemetry() {
     let harness = Harness::builder().build();
     let mut events = harness.subscribe();
     let cx = Cx::for_test(&harness);
-    let me = cx.agent_id();
 
-    cx.emit(TextDelta { agent: me, call: 1, text: "hi".into() }).unwrap();
+    cx.emit(&Progress { done: 3 }).unwrap();
     let received = events.recv().await.unwrap();
-    assert!(received.as_any().downcast_ref::<TextDelta>().is_some());
-
-    let durable = cx.emit(MessageAppended {
-        agent: me,
-        message: Arc::new(Message::user("x")),
-        usage: None,
-        stop: None,
-    });
-    assert!(matches!(durable, Err(Error::InvalidEvent(_))), "{durable:?}");
-    let foreign = cx.emit(TextDelta { agent: AgentId::new(), call: 1, text: "hi".into() });
-    assert!(matches!(foreign, Err(Error::InvalidEvent(_))), "{foreign:?}");
-    let runtime_wide = cx.emit(ObserverLagged { dropped: 1 });
-    assert!(matches!(runtime_wide, Err(Error::InvalidEvent(_))), "{runtime_wide:?}");
-    assert!(events.try_recv().is_err(), "rejected events are not emitted");
+    let custom = received.as_any().downcast_ref::<harness_core::Custom>().unwrap();
+    assert_eq!((custom.agent, custom.durable), (cx.agent_id(), false));
+    assert_eq!(custom.parse::<Progress>().unwrap().unwrap(), Progress { done: 3 });
+    assert!(!received.durable());
     harness.shutdown().await;
 }
 

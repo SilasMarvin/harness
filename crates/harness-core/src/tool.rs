@@ -464,4 +464,14 @@ impl ToolSet {
     pub fn get(&self, name: &str) -> Option<Arc<dyn DynTool>> {
         self.inner.iter().find(|t| t.name() == name).cloned()
     }
+
+    /// The tools of this set named in `names`, in this set's order, which need no validation as
+    /// a subset of a valid set. Names it has no tool for are ignored.
+    pub(crate) fn only(&self, names: &[String]) -> ToolSet {
+        let kept = |name: &str| names.iter().any(|kept| kept == name);
+        ToolSet {
+            inner: self.inner.iter().filter(|t| kept(t.name())).cloned().collect(),
+            specs: self.specs.iter().filter(|s| kept(&s.name)).cloned().collect(),
+        }
+    }
 }

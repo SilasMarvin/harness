@@ -19,6 +19,16 @@ use tokio_util::sync::CancellationToken;
 fn event(agent: AgentId) -> Arc<dyn Event> {
     Arc::new(AgentFinished { agent, message: None, error: None, cancel_cause: None })
 }
+fn spawned(agent: AgentId) -> Arc<dyn Event> {
+    Arc::new(harness_core::AgentSpawned {
+        agent,
+        lineage: harness_core::Lineage::root(),
+        policy: "test".into(),
+        name: None,
+        resumed: false,
+        tool_use: None,
+    })
+}
 async fn open(path: &std::path::Path) -> SqliteJournal {
     SqliteJournal::open(path, Duration::from_millis(10)).await.unwrap()
 }
@@ -248,6 +258,90 @@ async fn child_process_writer() {
 }
 
 #[tokio::test]
+async fn child_process_crashes_holding_an_agent() {
+    let Some(path) = std::env::var_os("HARNESS_SQLITE_CRASH_DB") else { return };
+    let agent = std::env::var("HARNESS_SQLITE_CRASH_AGENT").unwrap().parse().unwrap();
+    let db = open(std::path::Path::new(&path)).await;
+    db.append(&[spawned(agent)]).await.unwrap();
+    // Exit without destructors, as a crash would, while holding the agent.
+    std::process::exit(0);
+}
+
+/// The owners `harness_running` names, sorted.
+fn owners_running(path: &std::path::Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut query = db.prepare("SELECT owner FROM harness_running ORDER BY owner").unwrap();
+    query.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+#[tokio::test]
+async fn a_dead_owners_rows_are_removed_and_finishing_alone_takes_no_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let dropped = open(&path).await;
+    dropped.append(&[spawned(AgentId::new()), spawned(AgentId::new())]).await.unwrap();
+    assert_eq!(owners_running(&path).len(), 2);
+    drop(dropped);
+
+    let owner_files = || dir.path().join("journal.db-owners").read_dir().unwrap().count();
+    let before = owner_files();
+    let finishing = open(&path).await;
+    finishing.append(&[event(AgentId::new())]).await.unwrap();
+    assert_eq!(owner_files(), before, "a journal that only finishes takes no owner file");
+    assert_eq!(owners_running(&path).len(), 2, "a journal that only finishes changes no claims");
+
+    let spawning = open(&path).await;
+    spawning.append(&[spawned(AgentId::new())]).await.unwrap();
+    assert_eq!(owners_running(&path).len(), 1, "taking an owner id removes dead owners' rows");
+}
+
+#[tokio::test]
+async fn an_owner_that_is_not_an_owner_id_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let agent = AgentId::new();
+    let victim = dir.path().join("victim.lock");
+    std::fs::write(&victim, "").unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO harness_running(agent, owner) VALUES (?1, '../victim')",
+            [agent.to_string()],
+        )
+        .unwrap();
+    let err = db.append(&[spawned(agent)]).await.unwrap_err();
+    assert!(matches!(&err, Error::Journal(m) if m.contains("not an owner id")), "got: {err:?}");
+    assert!(victim.exists(), "the value is never used as a path");
+    db.append(&[spawned(AgentId::new())]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_crashed_process_releases_its_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let agent = AgentId::new();
+    let exe = std::env::current_exe().unwrap();
+    let childpath = path.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args(["--exact", "child_process_crashes_holding_an_agent", "--nocapture"])
+            .env("HARNESS_SQLITE_CRASH_DB", childpath)
+            .env("HARNESS_SQLITE_CRASH_AGENT", agent.to_string())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status.success());
+    assert_eq!(db.load(agent).try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    db.append(&[spawned(agent)]).await.unwrap();
+    assert!(db.append(&[spawned(agent)]).await.is_err(), "now this journal holds it");
+}
+
+#[tokio::test]
 async fn external_process_commit_is_followed_and_its_cursor_survives_exit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
@@ -371,7 +465,7 @@ async fn unknown_custom_durable_events_round_trip_without_losing_payload() {
     let reopened = open(&path).await;
     let saved = reopened.scan(0).next().await.unwrap().unwrap();
     assert_eq!(serde_json::to_value(saved.event.as_ref()).unwrap(), event_json);
-    assert!(saved.event.as_any().is::<harness_core::Unknown>());
+    assert!(saved.event.as_any().is::<harness_core::UnknownEvent>());
 }
 
 struct CheckpointContext;
@@ -431,7 +525,9 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
         let resume = db.load_resume(id).try_collect::<Vec<_>>().await.unwrap();
         assert!(resume[0].event.as_any().is::<ContextCheckpoint>());
         assert!(full.len() > resume.len());
-        assert!(harness_core::project(full).iter().any(|m| m.text() == "old"));
+        assert!(harness_core::transcript(full).iter().any(|m| m.text() == "old"));
+        let history = harness_core::history(resume).unwrap();
+        assert_eq!(serde_json::to_value(&history).unwrap(), expected);
         let harness = Harness::builder().journal(db.clone()).build();
         let mut handle = harness
             .spawn(Agent::new(ScriptedProvider::new(vec![]), Arc::new(Answer)))
@@ -487,4 +583,133 @@ async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsuppor
     assert_eq!(latest[0].seq, 4);
     assert_eq!(latest[0].event.as_any().downcast_ref::<ContextCheckpoint>().unwrap().version, 999);
     assert_eq!(db.load(agent).try_collect::<Vec<_>>().await.unwrap().len(), 5);
+}
+
+struct WaitForInterrupt;
+#[async_trait]
+impl harness_core::Policy for WaitForInterrupt {
+    async fn run(
+        &self,
+        mut session: harness_core::Session,
+    ) -> Result<Arc<harness_core::Message>, Error> {
+        session.next_signal().await?;
+        Ok(Arc::new(harness_core::Message::assistant("done")))
+    }
+}
+
+#[tokio::test]
+async fn an_agent_runs_in_one_runtime_at_a_time() {
+    use harness_core::Agent;
+    use harness_core::Harness;
+    use harness_testing::ScriptedProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let agent = || Agent::new(ScriptedProvider::new(vec![]), Arc::new(WaitForInterrupt));
+    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
+
+    let mut running = first.spawn(agent()).execute().await.unwrap();
+    let id = running.id();
+    let err = second.spawn(agent()).resume_from(id).execute().await.err().unwrap();
+    let still_running = format!("agent {id} is still running, in this process or another");
+    assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
+
+    first.endpoint().interrupt(id).unwrap();
+    running.join().await.unwrap();
+    let mut resumed = second.spawn(agent()).resume_from(id).execute().await.unwrap();
+    let err = first.spawn(agent()).resume_from(id).execute().await.err().unwrap();
+    assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
+
+    second.endpoint().interrupt(id).unwrap();
+    resumed.join().await.unwrap();
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
+/// Holds each spawn until released, after saying it has arrived.
+#[derive(Default)]
+struct Gate {
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl harness_core::Middleware<harness_core::Spawn> for Gate {
+    async fn handle(
+        &self,
+        req: harness_core::SpawnReq,
+        next: harness_core::Next<harness_core::Spawn>,
+    ) -> Result<harness_core::AgentHandle, Error> {
+        self.arrived.notify_one();
+        self.release.notified().await;
+        next.run(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
+    use harness_core::Agent;
+    use harness_core::Harness;
+    use harness_testing::ScriptedProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let agent = || Agent::new(ScriptedProvider::new(vec![]), Arc::new(WaitForInterrupt));
+    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let mut running = first.spawn(agent()).prompt("hello").execute().await.unwrap();
+    let id = running.id();
+
+    let gate = Arc::new(Gate::default());
+    let stale = agent().layer_spawn(gate.clone());
+    let resume = tokio::spawn(async move {
+        let result = second.spawn(stale).resume_from(id).prompt("again").execute().await;
+        (second, result.map(|_| ()))
+    });
+    gate.arrived.notified().await;
+    first.endpoint().interrupt(id).unwrap();
+    running.join().await.unwrap();
+    gate.release.notify_one();
+    let (second, result) = resume.await.unwrap();
+    let message = format!("agent {id} was written to by another runtime");
+    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
+
+    let mut resumed = second.spawn(agent()).resume_from(id).execute().await.unwrap();
+    second.endpoint().interrupt(id).unwrap();
+    resumed.join().await.unwrap();
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_a_journal_releases_its_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let (a, b) = (open(&path).await, open(&path).await);
+    let id = AgentId::new();
+    a.append(&[spawned(id)]).await.unwrap();
+    assert!(a.append(&[spawned(id)]).await.is_err(), "the journal holding it refuses it too");
+    assert!(b.append(&[spawned(id)]).await.is_err());
+    let other = AgentId::new();
+    b.append(&[spawned(other)]).await.unwrap();
+    drop(a);
+    b.append(&[spawned(id)]).await.unwrap();
+    assert_eq!(b.load(id).try_collect::<Vec<_>>().await.unwrap().len(), 2);
+    assert_eq!(b.agents().try_collect::<Vec<_>>().await.unwrap(), vec![id, other]);
+
+    #[cfg(unix)]
+    {
+        let owners = || std::fs::read_dir(dir.path().join("journal.db-owners")).unwrap().count();
+        assert_eq!(owners(), 1, "one owner file for the journal still holding agents");
+        let held = open(&path).await;
+        held.append(&[spawned(AgentId::new()), spawned(AgentId::new())]).await.unwrap();
+        assert_eq!(owners(), 2, "one owner file per journal, not per agent");
+        drop(held);
+        assert_eq!(owners(), 1, "a dropped journal's owner file is removed");
+        b.append(&[event(id)]).await.unwrap();
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let linked = open(&link).await;
+        assert!(linked.append(&[spawned(other)]).await.is_err(), "a link finds the same lock");
+        linked.append(&[spawned(id)]).await.unwrap();
+    }
 }

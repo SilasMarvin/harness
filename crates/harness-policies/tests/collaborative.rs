@@ -2,14 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness_core::Address;
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Role;
-use harness_core::Signal;
 use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolValue;
@@ -20,9 +18,7 @@ use serde_json::Value;
 use serde_json::json;
 
 /// Sends `Interrupt` to the agent that calls it.
-struct InterruptSelf {
-    addr: Address,
-}
+struct InterruptSelf;
 
 #[async_trait]
 impl DynTool for InterruptSelf {
@@ -38,8 +34,8 @@ impl DynTool for InterruptSelf {
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
-        self.addr.send(Signal::Interrupt).await?;
+    async fn call(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        cx.interrupt(cx.agent_id())?;
         Ok(ToolValue::text("interrupt sent"))
     }
 }
@@ -49,11 +45,11 @@ async fn interrupt_before_first_call_ends_without_calling_model() {
     let provider = ScriptedProvider::new(Vec::new());
     let harness = Harness::builder().build();
     let mailbox = harness.mailbox();
-    mailbox.address().send(Signal::Interrupt).await.unwrap();
+    harness.endpoint().interrupt(mailbox.id()).unwrap();
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()));
     let seed = vec![Arc::new(Message::user("hi")), Arc::new(Message::assistant("earlier"))];
-    let mut handle = harness.spawn(agent).history(seed).inbox(mailbox).execute().await.unwrap();
+    let mut handle = harness.spawn(agent).history(seed).inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -72,9 +68,9 @@ async fn interrupt_during_run_ends_before_next_model_call() {
     let harness = Harness::builder().build();
     let mailbox = harness.mailbox();
 
-    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()))
-        .tool(Arc::new(InterruptSelf { addr: mailbox.address() }));
-    let mut handle = harness.spawn(agent).prompt("go").inbox(mailbox).execute().await.unwrap();
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(InterruptSelf));
+    let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -90,15 +86,13 @@ async fn interrupt_during_run_ends_before_next_model_call() {
 async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
     let provider = ScriptedProvider::new(vec![Step::tool_call("c1", "interrupt_self", json!({}))]);
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let mailbox = harness.mailbox();
-    harness
-        .send(&mailbox.address(), vec![Box::new(Text { text: "from peer".into() })])
-        .await
-        .unwrap();
+    main.send(mailbox.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
 
-    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()))
-        .tool(Arc::new(InterruptSelf { addr: mailbox.address() }));
-    let mut handle = harness.spawn(agent).prompt("go").inbox(mailbox).execute().await.unwrap();
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(InterruptSelf));
+    let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -283,11 +277,12 @@ async fn prior_turn_terminal_success_does_not_end_a_current_failed_terminal_turn
 async fn collaborative_with_no_history_waits_for_a_delivery() {
     let provider = ScriptedProvider::new(vec![Step::text("got it")]);
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "nothing to answer yet");
-    harness.send(&handle.address(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
+    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     harness.shutdown().await;
@@ -297,12 +292,13 @@ async fn collaborative_with_no_history_waits_for_a_delivery() {
 async fn collaborative_with_only_instructions_waits_for_a_delivery() {
     let provider = ScriptedProvider::new(vec![Step::text("got it")]);
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let agent =
         Agent::new(provider.clone(), Arc::new(Collaborative::new())).instructions("be brief");
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
-    harness.send(&handle.address(), vec![Box::new(Text { text: "task".into() })]).await.unwrap();
+    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();

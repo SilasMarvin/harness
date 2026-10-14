@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -94,9 +96,10 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     handle.join().await.unwrap();
     let id = handle.id();
     first.shutdown().await;
-    let raw = project(journal.records());
+    let raw = transcript(journal.records());
     assert!(raw.iter().any(|m| m.text() == "old question"));
     assert!(!raw.iter().any(|m| m.text() == "summary"), "raw projection ignores checkpoint events");
+    let rebuilt = serde_json::to_value(history(journal.records()).unwrap()).unwrap();
     let resumed = Harness::builder().journal(journal).build();
     let mut events = resumed.subscribe();
     let agent = Agent::new(ScriptedProvider::new(vec![Step::text("next")]), Arc::new(Continue))
@@ -104,10 +107,12 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     let mut handle = resumed.spawn(agent).resume_from(id).execute().await.unwrap();
     handle.join().await.unwrap();
     assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
+    let before_next = &handle.snapshot().messages[..handle.snapshot().messages.len() - 1];
+    assert_eq!(rebuilt, serde_json::to_value(before_next).unwrap(), "what the resume started from");
     assert_eq!(handle.snapshot().turn, 4);
     resumed.shutdown().await;
     let mut model_turns = vec![];
-    while let Ok(event) = events.try_recv() {
+    while let Some(event) = events.recv().await {
         if let Some(call) = event.as_any().downcast_ref::<ModelCallStarted>() {
             model_turns.push(call.turn);
         }
@@ -135,7 +140,7 @@ impl Policy for Inspect {
                 .as_any()
                 .downcast_ref::<ToolResult>()
                 .unwrap();
-            assert_eq!(render_text(&block.content), "interrupted");
+            assert_eq!(render_text(&block.content), common::INTERRUPTED);
         }
         Ok(Arc::new(Message::assistant("inspected")))
     }
@@ -202,16 +207,6 @@ impl Policy for InvalidReplacements {
             bad.insert(1, Arc::new(Message::assistant("invented turn")));
         }
         assert!(session.checkpoint_context(bad).await.is_err());
-        let forged = ContextCheckpoint {
-            agent: session.cx().agent_id(),
-            version: 1,
-            lineage: session.cx().lineage().clone(),
-            messages: replacement(&session),
-            turn: session.cx().turn(),
-            last_stop: final_stop(&session),
-            last_usage: None,
-        };
-        assert!(matches!(session.cx().record(forged).await, Err(Error::InvalidEvent(_))));
         let good = replacement(&session);
         session.checkpoint_context(good).await?;
         Ok(Arc::new(Message::assistant("validated")))

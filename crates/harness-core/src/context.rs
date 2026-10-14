@@ -8,23 +8,20 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::cancel::CancelCause;
 use crate::cancel::CancelScope;
 use crate::content::Content;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::Stop;
 use crate::error::ToolError;
-use crate::event::AgentFinished;
-use crate::event::AgentSpawned;
+use crate::event::Custom;
+use crate::event::CustomEvent;
 use crate::event::Event;
-use crate::event::MessageAppended;
-use crate::event::Unknown;
+use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
-use crate::mailbox::Address;
 use crate::mailbox::Delivery;
 use crate::mailbox::Endpoint;
 use crate::mailbox::InboxShared;
@@ -67,13 +64,14 @@ pub(crate) struct CallState {
 
 pub(crate) struct CxInner {
     pub(crate) agent_id: AgentId,
+    name: Option<String>,
     pub(crate) lineage: Lineage,
     pub(crate) scope: CancelScope,
     /// The sub-agents it spawns, cancelled and waited for when it finishes.
     pub(crate) children: SpawnScope,
     /// Fixed the first time it is read after the agent is cancelled.
-    pub(crate) cause: OnceLock<CancelCause>,
-    pub(crate) events: mpsc::UnboundedSender<Arc<dyn Event>>,
+    pub(crate) cause: OnceLock<Stop>,
+    pub(crate) events: Arc<EventBus>,
     pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
     pub(crate) turn: AtomicU32,
@@ -87,12 +85,18 @@ pub(crate) struct CxInner {
     _endpoint: Option<Endpoint>,
 }
 
+/// Who an agent is: its id, its [`name`](crate::Agent::name), and its ancestors.
+pub(crate) struct Identity {
+    pub(crate) id: AgentId,
+    pub(crate) name: Option<String>,
+    pub(crate) lineage: Lineage,
+}
+
 impl Cx {
     /// A `Cx` for a new agent whose turn counter starts at `turn`. Every agent sees the runtime's
     /// extensions.
     pub(crate) fn for_agent(
-        agent_id: AgentId,
-        lineage: Lineage,
+        Identity { id: agent_id, name, lineage }: Identity,
         turn: u32,
         scope: CancelScope,
         runtime: Arc<RuntimeShared>,
@@ -102,6 +106,7 @@ impl Cx {
         Self {
             inner: Arc::new(CxInner {
                 agent_id,
+                name,
                 lineage,
                 children: SpawnScope::new(scope.child()),
                 scope,
@@ -184,6 +189,11 @@ impl Cx {
         self.inner.agent_id
     }
 
+    /// This agent's [`name`](crate::Agent::name), if it has one.
+    pub fn agent_name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
+    }
+
     /// This agent's ancestors, nearest first.
     pub fn lineage(&self) -> &Lineage {
         &self.inner.lineage
@@ -221,19 +231,19 @@ impl Cx {
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is
-    /// [`CancelCause::Cancelled`] if this agent or an ancestor was cancelled on purpose, and
-    /// [`CancelCause::ShutDown`] if only the runtime's shutdown cancelled it. A token cancelled
+    /// [`Stop::Cancelled`] if this agent or an ancestor was cancelled on purpose, and
+    /// [`Stop::ShutDown`] if only the runtime's shutdown cancelled it. A token cancelled
     /// directly counts as a cancel unless the runtime is shutting down. The cause is fixed the
     /// first time it is read after the cancel.
-    pub fn cancel_cause(&self) -> Option<CancelCause> {
+    pub fn cancel_cause(&self) -> Option<Stop> {
         if !self.inner.scope.is_cancelled() {
             return None;
         }
         Some(*self.inner.cause.get_or_init(|| {
             if self.inner.scope.cancelled_on_purpose() || !self.inner.rt.is_shutting_down() {
-                CancelCause::Cancelled
+                Stop::Cancelled
             } else {
-                CancelCause::ShutDown
+                Stop::ShutDown
             }
         }))
     }
@@ -243,38 +253,46 @@ impl Cx {
         self.inner.rt.mailbox()
     }
 
-    /// The address of agent `id`.
-    pub fn address_of(&self, id: AgentId) -> Address {
-        self.inner.rt.address_of(id)
+    /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
+    /// [`Error::UnknownAgent`] when nothing at `to` accepts signals.
+    pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
+        let delivery = Delivery::new(self.agent_id(), content, None, None);
+        self.inner.rt.router.deliver(to, Signal::Deliver(delivery))
     }
 
-    /// Send `content` to `to`, attributed to this agent.
-    pub async fn send(&self, to: &Address, content: Content) -> Result<()> {
-        let delivery = Delivery::new(Some(self.agent_id()), content, None, None);
-        to.send(Signal::Deliver(delivery)).await
+    /// Queue [`Signal::Interrupt`] in the inbox of agent or endpoint `to`; an agent's policy
+    /// interprets it. Fails with [`Error::UnknownAgent`] when nothing at `to` accepts signals.
+    pub fn interrupt(&self, to: AgentId) -> Result<()> {
+        self.inner.rt.router.deliver(to, Signal::Interrupt)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
-    /// [`Cx::reply`]. Pass [`Duration::MAX`] to wait as long as the recipient runs. The reply is
-    /// handed straight to this call and never enters this agent's inbox. Closing this agent's
-    /// inbox does not affect a request in flight.
+    /// [`Cx::reply`]. Pass [`Duration::MAX`] to wait as long as the recipient runs. The request
+    /// is queued when the returned future is first polled. The reply is handed straight to this
+    /// call and never enters this agent's inbox. Closing this agent's inbox does not affect a
+    /// request in flight.
     ///
     /// Fails with [`Error::NoReply`] if the recipient stops without replying,
     /// [`Error::ErrorReply`] if it answers with [`reply_error`](Self::reply_error),
     /// [`Error::TimedOut`] once `timeout` expires, [`Error::Cancelled`] if this agent is
     /// cancelled, and [`Error::Closed`] if this agent finishes first. A reply that arrives after
     /// the request failed is refused, and its sender's `reply` fails with
-    /// [`Error::RequestWithdrawn`].
+    /// [`Error::RequestWithdrawn`]. Fails at once with [`Error::RequestToSelf`] when `to` is this
+    /// agent.
     pub async fn request(
         &self,
-        to: &Address,
+        to: AgentId,
         content: Content,
         timeout: Duration,
     ) -> Result<Delivery> {
+        if to == self.agent_id() {
+            return Err(Error::RequestToSelf);
+        }
         let cancel = &self.inner.scope.token;
         crate::mailbox::request(
             self.agent_id(),
             &self.inner.inbox,
+            &self.inner.rt.router,
             to,
             content,
             timeout,
@@ -285,13 +303,13 @@ impl Cx {
 
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
     /// reply and [`Error::RequestWithdrawn`] if the sender has stopped waiting.
-    pub async fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
+    pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
         crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, false)
     }
 
     /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding `message`. Fails as [`reply`](Self::reply) does.
-    pub async fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
+    pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
         let content = crate::content::text_content(message);
         crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, true)
     }
@@ -307,64 +325,35 @@ impl Cx {
         }
     }
 
-    /// Send a telemetry event to observers and subscribers. Fails with [`Error::InvalidEvent`]
-    /// for a [durable](Event::durable) event, which [`record`](Self::record) takes, and for an
-    /// event that does not belong to this agent.
-    pub fn emit<E: Event>(&self, event: E) -> Result<()> {
-        if event.durable() {
-            return Err(Error::InvalidEvent(format!(
-                "`{}` is durable; record it with Cx::record",
-                event.typetag_name()
-            )));
-        }
-        self.check_owner(&event)?;
-        self.telemetry(event);
+    /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent,
+    /// never journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON.
+    pub fn emit<E: CustomEvent>(&self, event: &E) -> Result<()> {
+        self.telemetry(self.custom(event, false)?);
         Ok(())
     }
 
-    /// Journal a custom durable event of this agent, then send it to observers and subscribers.
-    /// It takes its place in the agent's order: the journal and every observer see it in the same
-    /// position relative to the agent's other durable events. Returns once it is journaled; a
-    /// failed write is an [`Error::Journal`]. A write that has started completes even if this
-    /// future is dropped, as when a cancel stops the calling tool.
+    /// Journal `event` as a durable [`Custom`] event of this agent, then send it to subscribers.
+    /// It takes its place in the agent's order: the journal and every subscription see it in the
+    /// same position relative to the agent's other durable events. Journal readers get it back
+    /// with [`Record::custom`](crate::Record::custom). Returns once it is journaled; a failed
+    /// write is an [`Error::Journal`]. A write that has started completes even if this future is
+    /// dropped, as when a cancel stops the calling tool.
     ///
-    /// Fails with [`Error::InvalidEvent`] for a telemetry event, an event that does not belong to
-    /// this agent, and the runtime's own durable events ([`AgentSpawned`], [`MessageAppended`],
-    /// [`AgentFinished`], [`ContextCheckpoint`](crate::ContextCheckpoint),
-    /// [`Unknown`](crate::Unknown)). Fails with [`Error::Closed`] once the
-    /// agent's `AgentFinished` is recorded.
-    pub async fn record<E: Event>(&self, event: E) -> Result<()> {
-        if !event.durable() {
-            return Err(Error::InvalidEvent(format!(
-                "`{}` is telemetry; send it with Cx::emit",
-                event.typetag_name()
-            )));
-        }
-        if is_core_event::<E>() {
-            return Err(Error::InvalidEvent(format!(
-                "`{}` is recorded only by the runtime",
-                event.typetag_name()
-            )));
-        }
-        self.check_owner(&event)?;
+    /// Fails with [`Error::Serde`] if `event` cannot be represented as JSON, and with
+    /// [`Error::Closed`] once the agent's `AgentFinished` is recorded.
+    pub async fn record<E: CustomEvent>(&self, event: &E) -> Result<()> {
+        let event = self.custom(event, true)?;
         self.inner.writer.record(&self.inner.rt, vec![Arc::new(event)]).await
     }
 
-    fn check_owner(&self, event: &dyn Event) -> Result<()> {
-        if event.agent() == Some(self.agent_id()) {
-            return Ok(());
-        }
-        Err(Error::InvalidEvent(format!(
-            "`{}` belongs to {:?}, not to agent {}",
-            event.typetag_name(),
-            event.agent(),
-            self.agent_id()
-        )))
+    fn custom<E: CustomEvent>(&self, event: &E, durable: bool) -> Result<Custom> {
+        let data = serde_json::to_value(event)?;
+        Ok(Custom { agent: self.agent_id(), kind: E::KIND.to_string(), data, durable })
     }
 
     /// Send an event the runtime built for this agent.
     pub(crate) fn telemetry<E: Event>(&self, event: E) {
-        let _ = self.inner.events.send(Arc::new(event));
+        self.inner.events.emit(Arc::new(event));
     }
 
     /// The runtime extension of type `T`, registered with
@@ -456,23 +445,11 @@ impl Cx {
         let (id, inbox) = (endpoint.id(), endpoint.shared().clone());
         let scope = shared.root.child();
         let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
-        let mut cx = Self::for_agent(id, Lineage::root(), 0, scope, shared, inbox, tool_chain);
+        let identity = Identity { id, name: None, lineage: Lineage::root() };
+        let mut cx = Self::for_agent(identity, 0, scope, shared, inbox, tool_chain);
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx
     }
-}
-
-/// Whether `E` is one of the durable events only the runtime records.
-fn is_core_event<E: Event>() -> bool {
-    let id = TypeId::of::<E>();
-    [
-        TypeId::of::<AgentSpawned>(),
-        TypeId::of::<crate::ContextCheckpoint>(),
-        TypeId::of::<MessageAppended>(),
-        TypeId::of::<AgentFinished>(),
-        TypeId::of::<Unknown>(),
-    ]
-    .contains(&id)
 }
 
 /// A type map of shared values, one per type.

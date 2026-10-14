@@ -6,12 +6,14 @@ use std::sync::LazyLock;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
+use uuid::Uuid;
 
-use crate::cancel::CancelCause;
 use crate::content::Content;
 use crate::content::Message;
+use crate::error::Stop;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::provider::StopReason;
@@ -20,18 +22,17 @@ use crate::provider::Usage;
 /// Something that happened in the runtime. A [durable](Event::durable) event is journaled before
 /// the agent proceeds: the runtime records [`AgentSpawned`], [`MessageAppended`], and
 /// [`AgentFinished`], and an agent records its own custom durable events. Every other event is
-/// telemetry, delivered to observers and subscribers best-effort and never journaled.
+/// telemetry, delivered to subscribers best-effort and never journaled.
 ///
-/// Implement it with `#[typetag::serde]` to define a custom event. Emit a telemetry event with
-/// [`Cx::emit`](crate::Cx::emit) and record a durable one with [`Cx::record`](crate::Cx::record).
+/// Only core defines event types; an extension defines a [`CustomEvent`], which travels as a
+/// [`Custom`] event.
 #[typetag::serde(tag = "event")]
-pub trait Event: std::fmt::Debug + Send + Sync + 'static {
+pub trait Event: sealed::Sealed + std::fmt::Debug + Send + Sync + 'static {
     /// The agent the event belongs to; `None` for an event about the runtime as a whole, such as
-    /// [`ObserverLagged`].
+    /// [`Lagged`].
     fn agent(&self) -> Option<AgentId>;
 
-    /// Whether the runtime journals this event. [`Cx::emit`](crate::Cx::emit) rejects durable
-    /// events; [`Cx::record`](crate::Cx::record) accepts only durable ones.
+    /// Whether the runtime journals this event.
     fn durable(&self) -> bool {
         false
     }
@@ -39,6 +40,36 @@ pub trait Event: std::fmt::Debug + Send + Sync + 'static {
     /// The event as `Any`, for downcasting to its concrete type.
     fn as_any(&self) -> &dyn Any;
 }
+
+mod sealed {
+    /// Implemented only by core's event types, so no other crate can implement
+    /// [`Event`](super::Event).
+    pub trait Sealed {}
+}
+
+macro_rules! sealed {
+    ($($event:ty),* $(,)?) => { $(impl sealed::Sealed for $event {})* };
+}
+
+sealed!(
+    AgentSpawned,
+    ContextCheckpoint,
+    AgentFinished,
+    ModelCallStarted,
+    ModelAttempt,
+    ModelAttemptFailed,
+    ThinkingDelta,
+    TextDelta,
+    MessageAppended,
+    ToolCallRequested,
+    ToolCallCompleted,
+    ModelCallCompleted,
+    ModelCallFailed,
+    DeliveryDropped,
+    Lagged,
+    Custom,
+    UnknownEvent,
+);
 
 /// The serialized `event` tag of `event`, such as `message_appended`.
 pub fn event_type(event: &dyn Event) -> &'static str {
@@ -54,6 +85,10 @@ pub struct AgentSpawned {
     pub lineage: Lineage,
     /// The agent's [`Policy::name`](crate::Policy::name).
     pub policy: String,
+    /// The [`name`](crate::Agent::name) of the agent given to this spawn, if it has one. A
+    /// resume journals the name it was given, so an agent's spawns may name it differently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The agent continues a journaled history rather than starting fresh.
     #[serde(default)]
     pub resumed: bool,
@@ -124,7 +159,7 @@ pub struct AgentFinished {
     pub error: Option<String>,
     /// Why the agent was cancelled, whatever its policy returned; `None` if it was not.
     #[serde(deserialize_with = "required")]
-    pub cancel_cause: Option<CancelCause>,
+    pub cancel_cause: Option<Stop>,
 }
 
 /// Deserializes an `Option` field that must be present, where serde would otherwise read a missing
@@ -404,17 +439,61 @@ impl Event for ModelCallFailed {
     }
 }
 
-/// Telemetry sent only to an [`Observer`](crate::Observer) whose queue overflowed: `dropped`
-/// events were discarded, oldest first, just before the events it receives next. It concerns the
+/// Telemetry: a delivery queued in an agent's inbox was discarded without being handled, though
+/// its `send` had succeeded. A request's sender also learns of it from its failed `request`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeliveryDropped {
+    /// The agent whose inbox held the delivery: the recipient.
+    pub agent: AgentId,
+    /// The sender, as [`Delivery::from`](crate::Delivery::from) reports it.
+    pub from: AgentId,
+    /// The request's [`correlation`](crate::Delivery::correlation); `None` for a plain send.
+    pub correlation: Option<Uuid>,
+    /// Why it was discarded.
+    pub reason: DropReason,
+}
+
+#[typetag::serde(name = "delivery_dropped")]
+impl Event for DeliveryDropped {
+    fn agent(&self) -> Option<AgentId> {
+        Some(self.agent)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Why a [`DeliveryDropped`] delivery was discarded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DropReason {
+    /// It was still queued when its recipient stopped: the agent finished, its spawn failed after
+    /// taking the [`Mailbox`](crate::Mailbox) reserving the id, or that mailbox was dropped before
+    /// any agent took it.
+    Finished,
+    /// It was a request whose sender had stopped waiting, and the recipient's policy discarded
+    /// it ([`Delivery::is_withdrawn`](crate::Delivery::is_withdrawn)).
+    Withdrawn,
+    /// The recipient's policy discarded it with
+    /// [`Session::discard`](crate::Session::discard). A request among them was answered with an
+    /// error reply.
+    Discarded,
+}
+
+/// Telemetry sent only to an [`Events`](crate::Events) subscription whose queue overflowed:
+/// `dropped` events were discarded from its queue since it last received one of these. The queue
+/// drops telemetry before any durable event, oldest first, so the dropped events need not be
+/// contiguous: events it receives next may have been emitted before some of them. It concerns the
 /// runtime rather than one agent, so [`agent`](Event::agent) is `None`.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ObserverLagged {
+pub struct Lagged {
     /// Number of events discarded.
     pub dropped: u64,
 }
 
-#[typetag::serde(name = "observer_lagged")]
-impl Event for ObserverLagged {
+#[typetag::serde(name = "lagged")]
+impl Event for Lagged {
     fn agent(&self) -> Option<AgentId> {
         None
     }
@@ -423,21 +502,44 @@ impl Event for ObserverLagged {
     }
 }
 
-/// Telemetry defined by an extension, carrying arbitrary JSON.
+/// An event type an extension defines: a value it sends with [`Cx::emit`](crate::Cx::emit) as
+/// telemetry, or journals with [`Cx::record`](crate::Cx::record). It travels as a [`Custom`]
+/// event holding its JSON, which readers turn back into it with [`Custom::parse`] or
+/// [`Record::custom`](crate::Record::custom); each of them parses the JSON again.
+pub trait CustomEvent: Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// The name that tells this event from other custom events, unique in the process. Two types
+    /// with one name parse as each other, so namespace it, as in `"my_crate.approval"`.
+    const KIND: &'static str;
+}
+
+/// A [`CustomEvent`] an agent sent: telemetry from [`Cx::emit`](crate::Cx::emit), or durable from
+/// [`Cx::record`](crate::Cx::record).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Custom {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// Extension-chosen name distinguishing kinds of custom event.
+    /// The event's [`CustomEvent::KIND`].
     pub kind: String,
-    /// The payload.
-    pub data: serde_json::Value,
+    /// The event as JSON.
+    pub data: Value,
+    /// Whether it was recorded, and so journaled, rather than emitted.
+    pub durable: bool,
+}
+
+impl Custom {
+    /// The event as `E`; `None` when it is another kind of custom event.
+    pub fn parse<E: CustomEvent>(&self) -> Option<serde_json::Result<E>> {
+        (self.kind == E::KIND).then(|| E::deserialize(&self.data))
+    }
 }
 
 #[typetag::serde(name = "custom")]
 impl Event for Custom {
     fn agent(&self) -> Option<AgentId> {
         Some(self.agent)
+    }
+    fn durable(&self) -> bool {
+        self.durable
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -448,13 +550,13 @@ impl Event for Custom {
 /// JSON it was read from, original tag included, so re-saving or forwarding it loses nothing.
 /// Deserializing a [`Record`](crate::Record) produces it for an unregistered tag.
 #[derive(Debug)]
-pub struct Unknown {
+pub struct UnknownEvent {
     agent: Option<AgentId>,
     tag: &'static str,
     data: Map<String, Value>,
 }
 
-impl Unknown {
+impl UnknownEvent {
     /// `data` is the event's JSON object, holding its `event` tag and, optionally, `agent`.
     pub(crate) fn from_json(data: Value) -> Result<Self, String> {
         let Value::Object(mut data) = data else {
@@ -482,16 +584,16 @@ impl Unknown {
 }
 
 // Writes the event's fields; the `Event` serializer adds the `event` tag.
-impl Serialize for Unknown {
+impl Serialize for UnknownEvent {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         self.data.serialize(ser)
     }
 }
 
 // Implemented by hand rather than with `#[typetag::serde]`: the tag written on serialization is
-// the original one, and `Unknown` is never looked up by tag when deserializing. It is durable
+// the original one, and `UnknownEvent` is never looked up by tag when deserializing. It is durable
 // because only journals, which hold durable events, produce it.
-impl Event for Unknown {
+impl Event for UnknownEvent {
     fn agent(&self) -> Option<AgentId> {
         self.agent
     }

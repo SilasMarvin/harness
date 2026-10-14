@@ -1,15 +1,15 @@
-//! Core guarantees: durable events are journaled before the agent proceeds, every observer sees
-//! each agent's events in order, shutdown drains observers, cancellation leaves valid history, and
-//! resume continues the same agent.
+//! Core guarantees: durable events are journaled before the agent proceeds, every subscription
+//! sees each agent's events in order and ends after shutdown queues the last of them, cancellation
+//! leaves valid history, and resume continues the same agent.
 
 mod common;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
 use common::event_kind;
@@ -21,12 +21,12 @@ use harness_core::AgentId;
 use harness_core::AgentSpawned;
 use harness_core::Error;
 use harness_core::Event;
+use harness_core::Events;
 use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
-use harness_core::Observer;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
@@ -57,32 +57,29 @@ fn labels(events: &[Arc<dyn Event>]) -> Vec<String> {
     events.iter().map(|e| label(&**e)).collect()
 }
 
-/// Records every observed event as `(agent, label)`, optionally sleeping per event.
-#[derive(Default)]
+/// Every event a subscription yielded, as `(agent, label)`.
 struct Log {
-    seen: Mutex<Vec<(Option<AgentId>, String)>>,
-    delay: Duration,
+    seen: Vec<(Option<AgentId>, String)>,
 }
 
 impl Log {
-    fn of(&self, agent: AgentId) -> Vec<String> {
-        self.seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(a, _)| *a == Some(agent))
-            .map(|(_, l)| l.clone())
-            .collect()
+    /// Receive `events` on a task of its own until the subscription ends, sleeping `delay` after
+    /// each event.
+    fn record(mut events: Events, delay: Duration) -> tokio::task::JoinHandle<Log> {
+        tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(ev) = events.recv().await {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                seen.push((ev.agent(), label(&*ev)));
+            }
+            Log { seen }
+        })
     }
-}
 
-#[async_trait]
-impl Observer for Log {
-    async fn observe(&self, ev: &dyn Event) {
-        if !self.delay.is_zero() {
-            tokio::time::sleep(self.delay).await;
-        }
-        self.seen.lock().unwrap().push((ev.agent(), label(ev)));
+    fn of(&self, agent: AgentId) -> Vec<String> {
+        self.seen.iter().filter(|(a, _)| *a == Some(agent)).map(|(_, l)| l.clone()).collect()
     }
 }
 
@@ -219,10 +216,10 @@ async fn agent_finished_records_the_returned_message() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn observers_see_each_agents_events_in_order() {
+async fn subscriptions_see_each_agents_events_in_order() {
     let journal = MemoryJournal::new();
-    let log = Arc::new(Log::default());
-    let harness = Harness::builder().journal(journal.clone()).observer(log.clone()).build();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let log = Log::record(harness.subscribe(), Duration::ZERO);
 
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -234,6 +231,7 @@ async fn observers_see_each_agents_events_in_order() {
         handle.join().await.unwrap();
     }
     harness.shutdown().await;
+    let log = log.await.unwrap();
 
     for id in ids {
         let seen = log.of(id);
@@ -267,10 +265,10 @@ async fn observers_see_each_agents_events_in_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shutdown_delivers_queued_events_and_ends_observer_tasks() {
+async fn shutdown_queues_every_agents_last_event_then_ends_subscriptions() {
     let journal = MemoryJournal::new();
-    let log = Arc::new(Log { delay: Duration::from_millis(2), ..Log::default() });
-    let harness = Harness::builder().journal(journal.clone()).observer(log.clone()).build();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let log = Log::record(harness.subscribe(), Duration::from_millis(2));
 
     let mut ids = Vec::new();
     for _ in 0..3 {
@@ -290,6 +288,10 @@ async fn shutdown_delivers_queued_events_and_ends_observer_tasks() {
     tokio::time::timeout(Duration::from_secs(5), harness.shutdown())
         .await
         .expect("shutdown cancels the waiting agent instead of hanging");
+    let log = tokio::time::timeout(Duration::from_secs(5), log)
+        .await
+        .expect("the subscription ends after its queued events")
+        .unwrap();
 
     for id in &ids {
         assert_eq!(log.of(*id).last().map(String::as_str), Some("agent_finished"), "agent {id}");
@@ -299,7 +301,6 @@ async fn shutdown_delivers_queued_events_and_ends_observer_tasks() {
     let stopped = journal.events_of(waiter.id()).last().unwrap().clone();
     let stopped = stopped.as_any().downcast_ref::<AgentFinished>().unwrap();
     assert_eq!(stopped.error.as_deref(), Some(Error::ShutDown.to_string().as_str()));
-    assert_eq!(Arc::strong_count(&log), 1, "the observer task has exited and dropped its observer");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -330,7 +331,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Cancelled)), "got: {:?}", result.map(|m| m.text()));
 
-    let history = harness_core::project(
+    let history = harness_core::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
     let results: Vec<(String, String, bool)> = history
@@ -376,7 +377,7 @@ async fn cancel_before_a_call_starts_still_answers_it() {
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Cancelled)), "got: {:?}", result.map(|m| m.text()));
 
-    let history = harness_core::project(
+    let history = harness_core::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
     check_tool_pairing(&history).unwrap();
@@ -435,7 +436,6 @@ async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
         .await
         .unwrap();
     assert_eq!(second.id(), id);
-    assert_eq!(second.address().id(), id);
     second.join().await.unwrap();
 
     let third_provider = ScriptedProvider::new(vec![Step::text("three")]);
@@ -474,6 +474,40 @@ async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
     harness.shutdown().await;
 }
 
+/// Answers with its agent's name, or `unnamed`.
+struct SayName;
+
+#[async_trait]
+impl Policy for SayName {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        Ok(Arc::new(Message::assistant(session.cx().agent_name().unwrap_or("unnamed"))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_spawn_journals_the_name_it_was_given() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let agent = || Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(SayName));
+
+    let mut first = harness.spawn(agent().name("scout")).execute().await.unwrap();
+    assert_eq!(first.join().await.unwrap().text(), "scout");
+    let id = first.id();
+    let mut renamed = harness.spawn(agent().name("lead")).resume_from(id).execute().await.unwrap();
+    assert_eq!(renamed.join().await.unwrap().text(), "lead");
+    let mut unnamed = harness.spawn(agent()).resume_from(id).execute().await.unwrap();
+    assert_eq!(unnamed.join().await.unwrap().text(), "unnamed");
+
+    let names: Vec<Option<String>> = journal
+        .events_of(id)
+        .iter()
+        .filter_map(|e| e.as_any().downcast_ref::<AgentSpawned>())
+        .map(|s| s.name.clone())
+        .collect();
+    assert_eq!(names, vec![Some("scout".into()), Some("lead".into()), None]);
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_fails_for_a_running_or_unknown_agent() {
     let journal = MemoryJournal::new();
@@ -492,7 +526,7 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     assert!(matches!(result, Err(Error::Journal(_))), "got: {:?}", result.err());
 
     let mailbox = harness.mailbox();
-    let result = harness.spawn(waiter()).resume_from(running.id()).inbox(mailbox).execute().await;
+    let result = harness.spawn(waiter()).resume_from(running.id()).inbox(&mailbox).execute().await;
     assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
     harness.shutdown().await;
 
@@ -506,9 +540,129 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     unjournaled.shutdown().await;
 }
 
+/// Rejects every spawn.
+struct Reject;
+
+#[async_trait]
+impl harness_core::Middleware<harness_core::Spawn> for Reject {
+    async fn handle(
+        &self,
+        _req: harness_core::SpawnReq,
+        _next: harness_core::Next<harness_core::Spawn>,
+    ) -> Result<harness_core::AgentHandle> {
+        Err(Error::InvalidSpawn("rejected".into()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_resume_releases_the_id() {
+    let journal = MemoryJournal::new();
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let agent = || tool_agent(ScriptedProvider::new(vec![Step::text("x")]));
+    let mut handle = harness.spawn(agent()).prompt("go").execute().await.unwrap();
+    let id = handle.id();
+    handle.join().await.unwrap();
+
+    let rejected = agent().layer_spawn(Arc::new(Reject));
+    let result = harness.spawn(rejected).resume_from(id).execute().await;
+    assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
+    let err = harness.endpoint().interrupt(id).unwrap_err();
+    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+
+    let mut resumed = harness.spawn(agent()).resume_from(id).execute().await.unwrap();
+    assert_eq!(resumed.join().await.unwrap().text(), "x");
+    harness.shutdown().await;
+}
+
+/// Waits for a signal, then appends its last message and returns it.
+struct LastWord;
+
+#[async_trait]
+impl Policy for LastWord {
+    async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
+        session.next_signal().await?;
+        let last = Arc::new(Message::assistant("last word"));
+        session.push(last.clone()).await?;
+        Ok(last)
+    }
+}
+
+/// Answers with its history's texts, joined by `|`.
+struct Recite;
+
+#[async_trait]
+impl Policy for Recite {
+    async fn run(&self, session: Session) -> Result<Arc<Message>> {
+        let texts: Vec<String> = session.history().iter().map(|m| m.text()).collect();
+        Ok(Arc::new(Message::assistant(texts.join("|"))))
+    }
+}
+
+/// Holds each spawn until released, after saying it has arrived.
+#[derive(Default)]
+struct Gate {
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl harness_core::Middleware<harness_core::Spawn> for Gate {
+    async fn handle(
+        &self,
+        req: harness_core::SpawnReq,
+        next: harness_core::Next<harness_core::Spawn>,
+    ) -> Result<harness_core::AgentHandle> {
+        self.arrived.notify_one();
+        self.release.notified().await;
+        next.run(req).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
+    let journal = MemoryJournal::new();
+    let first = Harness::builder().journal(journal.clone()).build();
+    let second = Harness::builder().journal(journal.clone()).build();
+    let provider = || ScriptedProvider::new(Vec::new());
+    let mut running = first
+        .spawn(Agent::new(provider(), Arc::new(LastWord)))
+        .prompt("hello")
+        .execute()
+        .await
+        .unwrap();
+    let id = running.id();
+
+    let gate = Arc::new(Gate::default());
+    let stale = Agent::new(provider(), Arc::new(Recite)).layer_spawn(gate.clone());
+    let resume = tokio::spawn(async move {
+        let result = second.spawn(stale).resume_from(id).prompt("again").execute().await;
+        (second, result.map(|_| ()))
+    });
+    gate.arrived.notified().await;
+    first.endpoint().interrupt(id).unwrap();
+    running.join().await.unwrap();
+    gate.release.notify_one();
+    let (second, result) = resume.await.unwrap();
+    let message = format!("agent {id} was written to by another runtime");
+    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
+    let resumed: Vec<_> = journal.events_of(id).iter().map(|e| label(&**e)).collect();
+    assert_eq!(
+        resumed[resumed.len() - 2..],
+        ["agent_spawned", "agent_finished"],
+        "the stale resume journals nothing but its spawn and finish"
+    );
+
+    let fresh = Agent::new(provider(), Arc::new(Recite));
+    let mut fresh = second.spawn(fresh).resume_from(id).execute().await.unwrap();
+    assert_eq!(fresh.join().await.unwrap().text(), "hello|last word");
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn finished_agents_are_unreachable_by_id() {
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     for _ in 0..20 {
         let mut handle = harness
             .spawn(tool_agent(ScriptedProvider::new(vec![Step::text("x")])))
@@ -516,9 +670,8 @@ async fn finished_agents_are_unreachable_by_id() {
             .execute()
             .await
             .unwrap();
-        let address = handle.address();
         handle.join().await.unwrap();
-        let err = address.send(harness_core::Signal::Interrupt).await.unwrap_err();
+        let err = main.interrupt(handle.id()).unwrap_err();
         assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     }
     harness.shutdown().await;
@@ -554,6 +707,7 @@ async fn crashed_run(journal: &MemoryJournal, messages: Vec<Message>) -> AgentId
         agent,
         lineage: Lineage::root(),
         policy: "p".into(),
+        name: None,
         resumed: false,
         tool_use: None,
     })];
@@ -592,7 +746,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
             .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
             .collect();
         let expected: Vec<(String, String, bool)> =
-            interrupted.iter().map(|id| (id.to_string(), "interrupted".into(), true)).collect();
+            interrupted.iter().map(|id| (id.to_string(), INTERRUPTED.into(), true)).collect();
         assert_eq!(repaired, expected);
 
         let journaled = labels(&journal.events_of(id));
@@ -745,8 +899,7 @@ async fn resume_continues_the_turn_counter() {
 
     let agent = Agent::new(ScriptedProvider::new(vec![Step::text("two")]), Arc::new(ReportTurn));
     let mut resumed = harness.spawn(agent).resume_from(id).execute().await.unwrap();
-    assert_eq!(resumed.snapshot().turn, 2);
-    assert_eq!(resumed.join().await.unwrap().text(), "2->3");
+    assert_eq!(resumed.join().await.unwrap().text(), "2->3", "resumed at turn 2");
     harness.shutdown().await;
 }
 
@@ -764,16 +917,16 @@ async fn spawning_after_shutdown_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lagging_observer_is_told_how_many_events_it_missed() {
-    let log = Arc::new(Log { delay: Duration::from_millis(20), ..Log::default() });
-    let config = RuntimeConfig { observer_queue_capacity: NonZeroUsize::MIN, ..Default::default() };
-    let harness = Harness::builder().config(config).observer(log.clone()).build();
+async fn a_lagging_subscription_is_told_how_many_events_it_missed() {
+    let config = RuntimeConfig { subscription_capacity: NonZeroUsize::MIN, ..Default::default() };
+    let harness = Harness::builder().config(config).build();
+    let log = Log::record(harness.subscribe(), Duration::from_millis(20));
     let handle = harness.spawn(tool_agent(ScriptedProvider::new(two_echo_calls())));
     handle.prompt("go").execute().await.unwrap().join().await.unwrap();
     harness.shutdown().await;
 
-    let seen = log.seen.lock().unwrap();
-    let lagged: Vec<_> = seen.iter().filter(|(_, l)| l == "observer_lagged").collect();
+    let seen = log.await.unwrap().seen;
+    let lagged: Vec<_> = seen.iter().filter(|(_, l)| l == "lagged").collect();
     assert!(!lagged.is_empty(), "{seen:?}");
     assert!(lagged.iter().all(|(agent, _)| agent.is_none()));
     assert_eq!(seen.last().unwrap().1, "agent_finished", "the newest event survives");

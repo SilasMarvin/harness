@@ -121,6 +121,8 @@ pub struct SpawnReq {
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
     pub(crate) repair: Option<Arc<Message>>,
     pub(crate) resumed_turn: Option<u32>,
+    /// For a resumed agent, the sequence of the last journal record its history was read from.
+    pub(crate) resumed_through: Option<u64>,
     pub(crate) last_reply: Option<LastReply>,
     pub(crate) lineage: Lineage,
     pub(crate) tool_use: Option<String>,
@@ -189,6 +191,10 @@ impl Operation for ModelCall {
 /// either. A middleware that replaces `provider` also decides what to do with
 /// [`ModelParams::extra`](crate::ModelParams::extra), which was written for the agent's own
 /// provider.
+///
+/// Which of the reply's tool uses run is bound by the request the policy made, not by this one:
+/// a middleware that removes a tool from `request.tools` only stops offering it, and a model
+/// that calls it anyway has it run. To forbid a tool, refuse its calls in tool middleware.
 #[derive(Clone)]
 pub struct ModelCallReq {
     /// What to send.
@@ -199,7 +205,9 @@ pub struct ModelCallReq {
     pub cx: Cx,
 }
 
-/// The result of a model call.
+/// The result of a model call. One a session returns also carries the tools the policy's request
+/// let the model call, which bind [`Session::dispatch`](crate::Session::dispatch); clones keep
+/// them, and an outcome built with [`new`](Self::new) has none, so every tool runs.
 #[derive(Clone)]
 pub struct Outcome {
     /// The assistant reply, appended to the agent's history. Its tool uses are the ones
@@ -209,6 +217,7 @@ pub struct Outcome {
     pub stop: StopReason,
     /// Tokens the call used.
     pub usage: Usage,
+    pub(crate) offered: Option<Arc<[String]>>,
 }
 
 /// The latest reply appended to an agent's history, as [`Session::last_reply`] reports it.
@@ -230,6 +239,11 @@ pub struct LastReply {
 }
 
 impl Outcome {
+    /// An outcome of `message`, which stopped for `stop` and used `usage`.
+    pub fn new(message: Arc<Message>, stop: StopReason, usage: Usage) -> Self {
+        Self { message, stop, usage, offered: None }
+    }
+
     /// The reply's tool uses, in order.
     pub fn tool_uses(&self) -> Vec<&ToolUse> {
         self.message.tool_uses()
@@ -256,7 +270,8 @@ pub struct ToolInvoke {
     pub name: String,
     /// The tool's arguments.
     pub input: Value,
-    /// The tools `name` is looked up in.
+    /// The tools `name` is looked up in: for a call answering the model, the agent's tools that
+    /// the reply's request let the model call (see [`Session::call`](crate::Session::call)).
     pub tools: Arc<ToolSet>,
     /// The calling agent's context.
     pub cx: Cx,

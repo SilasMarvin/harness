@@ -8,18 +8,19 @@ use tokio::task::JoinHandle;
 
 use super::call::ContextUpdateTerminal;
 use super::panic_message;
-use crate::cancel::CancelCause;
 use crate::cancel::CancelScope;
 use crate::content::Message;
 use crate::content::Role;
 use crate::context::Cx;
+use crate::context::Identity;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::Stop;
 use crate::event::AgentSpawned;
 use crate::event::Event;
 use crate::event::MessageAppended;
+use crate::event_bus::EventBus;
 use crate::id::AgentId;
-use crate::mailbox::Address;
 use crate::mailbox::InboxShared;
 use crate::middleware::ContextUpdate;
 use crate::middleware::Middleware;
@@ -35,6 +36,7 @@ use crate::provider::Provider;
 use crate::router::Router;
 use crate::session::HistorySnapshot;
 use crate::session::Session;
+use crate::spawn::check_unchanged;
 use crate::tool::ToolSet;
 
 /// What to spawn: a provider, a policy, instructions, tools, per-agent middleware, and model
@@ -42,6 +44,7 @@ use crate::tool::ToolSet;
 #[derive(Clone)]
 pub struct Agent {
     pub(crate) provider: Arc<dyn Provider>,
+    name: Option<String>,
     pub(crate) instructions: Option<String>,
     pub(crate) tools: Vec<Arc<dyn crate::tool::DynTool>>,
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
@@ -57,6 +60,7 @@ impl Agent {
     pub fn new(provider: Arc<dyn Provider>, policy: Arc<dyn Policy>) -> Self {
         Self {
             provider,
+            name: None,
             instructions: None,
             tools: Vec::new(),
             spawn_mw: Vec::new(),
@@ -66,6 +70,15 @@ impl Agent {
             policy,
             params: ModelParams::default(),
         }
+    }
+
+    /// Give the agent a name, for people and tools reading its events: it is journaled on the
+    /// agent's [`AgentSpawned`] and read with [`Cx::agent_name`]. A name is a label, not an
+    /// identity: names need not be unique, and agents are addressed by id. A resumed agent takes
+    /// the name of the `Agent` it is resumed with.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// Give the agent a system prompt. A spawn puts it at the head of the agent's history, as a
@@ -114,12 +127,11 @@ impl Agent {
     }
 }
 
-/// A spawned agent. Dropping the handle leaves the agent running and reachable at its address;
+/// A spawned agent. Dropping the handle leaves the agent running and reachable by its id;
 /// stop it with [`close`](Self::close), [`cancel`](Self::cancel), or an interrupt.
 pub struct AgentHandle {
     id: AgentId,
     scope: CancelScope,
-    address: Address,
     inbox: Arc<InboxShared>,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
     join: Join,
@@ -134,11 +146,6 @@ impl AgentHandle {
     /// The agent's id.
     pub fn id(&self) -> AgentId {
         self.id
-    }
-
-    /// The agent's address.
-    pub fn address(&self) -> Address {
-        self.address.clone()
     }
 
     /// Cancel the agent and its descendants.
@@ -186,11 +193,16 @@ struct Running {
     id: AgentId,
     inbox: Arc<InboxShared>,
     router: Arc<Router>,
+    /// Reports deliveries still queued, as when the spawn failed after taking its mailbox.
+    events: Arc<EventBus>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.router.unregister(self.id);
+        for dropped in self.inbox.discard_queued(self.id) {
+            self.events.emit(Arc::new(dropped));
+        }
         self.inbox.finish();
     }
 }
@@ -202,6 +214,7 @@ impl Terminal<Spawn> for SpawnTerminal {
     async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
         let Agent {
             provider,
+            name,
             instructions,
             tools,
             spawn_mw: _,
@@ -218,18 +231,6 @@ impl Terminal<Spawn> for SpawnTerminal {
         }
         let tools = Arc::new(ToolSet::new(tools)?);
 
-        let scope = req.parent_scope.child();
-        let mailbox = match req.inbox {
-            Some(mailbox) => mailbox,
-            None => shared.mailbox(),
-        };
-        let address = mailbox.address();
-        let (child_id, inbox, router) = mailbox.into_parts();
-        let running = Running { id: child_id, inbox: inbox.shared().clone(), router };
-        let live = req.reservation;
-        let scopes = req.scopes;
-        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
-
         let is_resumed = req.resumed.is_some();
         let resumed = req.resumed.unwrap_or_default();
         let instructions =
@@ -245,9 +246,24 @@ impl Terminal<Spawn> for SpawnTerminal {
             .unwrap_or(0)
             .checked_add(added_turns)
             .ok_or_else(|| Error::InvalidSpawn("turn counter exhausted".into()))?;
+
+        // Spawn middleware and validation run before the mailbox is taken, so a spawn they reject
+        // leaves the reservation for a retry. Journaling the spawn comes after, and a failure
+        // there consumes it.
+        let mailbox = match req.inbox {
+            Some(mailbox) => mailbox,
+            None => shared.mailbox(),
+        };
+        let (child_id, inbox, router) = mailbox.take()?;
+        let events = shared.events.clone();
+        let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };
+        let scope = req.parent_scope.child();
+        let live = req.reservation;
+        let scopes = req.scopes;
+        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
+
         let child_cx = Cx::for_agent(
-            child_id,
-            req.lineage.clone(),
+            Identity { id: child_id, name: name.clone(), lineage: req.lineage.clone() },
             turn,
             scope.clone(),
             shared.clone(),
@@ -262,6 +278,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             agent: child_id,
             lineage: req.lineage,
             policy: policy.name().into_owned(),
+            name,
             resumed: is_resumed,
             tool_use: req.tool_use,
         });
@@ -270,7 +287,27 @@ impl Terminal<Spawn> for SpawnTerminal {
             Arc::new(MessageAppended { agent: child_id, message, usage: None, stop: None })
                 as Arc<dyn Event>
         });
-        writer.record(&shared, std::iter::once(spawned).chain(appended_events).collect()).await?;
+        match req.resumed_through {
+            None => {
+                let events = std::iter::once(spawned).chain(appended_events).collect();
+                writer.record(&shared, events).await?;
+            }
+            // The resume's own messages are journaled only once its read is known to be current,
+            // so a stale resume adds nothing to the history but its spawn and finish.
+            Some(through) => {
+                writer.record(&shared, vec![spawned]).await?;
+                let messages: Vec<_> = appended_events.collect();
+                let journaled = match check_unchanged(&shared, child_id, through).await {
+                    Ok(()) if messages.is_empty() => Ok(()),
+                    Ok(()) => writer.record(&shared, messages).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = journaled {
+                    let _ = writer.finish(&shared, child_id, None, Err(e.clone())).await;
+                    return Err(e);
+                }
+            }
+        }
 
         let restored = resumed.len() + usize::from(has_repair);
         let mut history = resumed;
@@ -308,13 +345,15 @@ impl Terminal<Spawn> for SpawnTerminal {
                         Err(Error::Join(format!("policy panicked: {}", panic_message(&panic))))
                     });
                 running.inbox.close();
+                // Reported now so the events precede the agent's `AgentFinished`.
+                for dropped in running.inbox.discard_queued(child_id) {
+                    agent_cx.telemetry(dropped);
+                }
                 let cause = agent_cx.cancel_cause();
                 // Sub-agents never outlive their parent.
                 agent_cx.inner.children.close().await;
                 let result = match result {
-                    Err(Error::Cancelled) if cause == Some(CancelCause::ShutDown) => {
-                        Err(Error::ShutDown)
-                    }
+                    Err(Error::Cancelled) if cause == Some(Stop::ShutDown) => Err(Error::ShutDown),
                     other => other,
                 };
                 let result = writer.finish(&shared, child_id, cause, result).await;
@@ -330,7 +369,6 @@ impl Terminal<Spawn> for SpawnTerminal {
         Ok(AgentHandle {
             id: child_id,
             scope,
-            address,
             inbox: closer,
             snapshot_rx: snap_rx,
             join: Join::Running(join),

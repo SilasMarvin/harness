@@ -24,7 +24,14 @@ use serde_json::Value;
 use serde_json::json;
 
 fn spawned(agent: AgentId, lineage: Lineage) -> Arc<dyn Event> {
-    Arc::new(AgentSpawned { agent, lineage, policy: "p".into(), resumed: false, tool_use: None })
+    Arc::new(AgentSpawned {
+        agent,
+        lineage,
+        policy: "p".into(),
+        name: None,
+        resumed: false,
+        tool_use: None,
+    })
 }
 
 fn appended(agent: AgentId, message: Message) -> Arc<dyn Event> {
@@ -51,7 +58,12 @@ fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<dyn Event>>> {
             appended(b, Message { role: Role::Assistant, content: vec![Box::new(tool_use)] }),
             appended(b, Message::tool_results(vec![tool_result])),
         ],
-        vec![Arc::new(Custom { agent: c, kind: "note".into(), data: json!({"ok": "✓"}) })],
+        vec![Arc::new(Custom {
+            agent: c,
+            kind: "test.note".into(),
+            data: json!({"ok": "✓"}),
+            durable: true,
+        })],
         vec![finished(b, Some("boom"))],
         vec![appended(a, Message::assistant("done ✅")), finished(a, None)],
     ]

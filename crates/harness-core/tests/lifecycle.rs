@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
+use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::AgentFinished;
-use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Harness;
@@ -20,7 +21,7 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
-use harness_core::Signal;
+use harness_core::Stop;
 use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
@@ -31,7 +32,6 @@ use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::drain_bus;
 use serde_json::json;
-use tokio::sync::broadcast::error::RecvError;
 
 /// Runs until cancelled.
 struct UntilCancelled;
@@ -51,29 +51,27 @@ fn idle() -> Agent {
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_harness_stops_its_agents_as_shutdown_does() {
     let harness = Harness::builder().build();
+    let events = harness.subscribe();
     let mut handle = harness.spawn(idle()).execute().await.unwrap();
     drop(harness);
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
     assert!(matches!(result, Err(Error::ShutDown)), "got: {result:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(3), events.collect::<Vec<_>>()).await;
+    assert!(ended.is_ok(), "the subscription ends once the agents have stopped");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn subscribers_see_the_channel_close_after_shutdown() {
+async fn a_subscription_ends_with_the_last_event_after_shutdown() {
     let harness = Harness::builder().build();
-    let mut rx = harness.subscribe();
-    harness.spawn(idle()).execute().await.unwrap();
+    let events = harness.subscribe();
+    let handle = harness.spawn(idle()).execute().await.unwrap();
     harness.shutdown().await;
-    let drained = async {
-        loop {
-            match rx.recv().await {
-                Ok(_) => continue,
-                Err(e) => return e,
-            }
-        }
-    };
-    let end = tokio::time::timeout(Duration::from_secs(3), drained).await.expect("rx must close");
-    assert!(matches!(end, RecvError::Closed), "got: {end:?}");
-    assert!(matches!(harness.subscribe().recv().await, Err(RecvError::Closed)));
+    let received = tokio::time::timeout(Duration::from_secs(3), events.collect::<Vec<_>>())
+        .await
+        .expect("the subscription must end");
+    let last = received.last().unwrap().as_any().downcast_ref::<AgentFinished>();
+    assert_eq!(last.map(|f| f.agent), Some(handle.id()), "AgentFinished is queued before the end");
+    assert!(harness.subscribe().recv().await.is_none(), "a later subscription has already ended");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -115,7 +113,7 @@ async fn sub_agents_are_cancelled_when_their_parent_finishes() {
     let events = journal.events_of(child);
     let finished = events.iter().find_map(|e| e.as_any().downcast_ref::<AgentFinished>());
     let finished = finished.expect("the child finished without being joined or cancelled");
-    assert_eq!(finished.cancel_cause, Some(CancelCause::Cancelled));
+    assert_eq!(finished.cancel_cause, Some(Stop::Cancelled));
     assert_eq!(finished.error.as_deref(), Some("cancelled"));
     harness.shutdown().await;
 }
@@ -164,13 +162,14 @@ async fn instructions_head_a_new_history_and_are_not_reapplied_on_resume() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
     let harness = Harness::builder().build();
+    let main = harness.endpoint();
     let cx = Cx::for_test(&harness);
-    let address = harness.address_of(cx.agent_id());
+    let id = cx.agent_id();
     let clone = cx.clone();
     drop(cx);
-    harness.send(&address, vec![Box::new(Text { text: "hi".into() })]).await.unwrap();
+    main.send(id, vec![Box::new(Text { text: "hi".into() })]).unwrap();
     drop(clone);
-    let err = address.send(Signal::Interrupt).await.unwrap_err();
+    let err = main.interrupt(id).unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     harness.shutdown().await;
 }
@@ -187,12 +186,12 @@ async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     harness.shutdown().await;
 
-    let history = harness_core::project(
+    let history = harness_core::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>().cloned();
     let result = result.expect("the dispatch's tool message is journaled");
-    assert_eq!((render_text(&result.content).as_str(), result.is_error), ("interrupted", true));
+    assert_eq!((render_text(&result.content).as_str(), result.is_error), (INTERRUPTED, true));
 }
 
 /// A tool that spawns an [`UntilCancelled`] sub-agent, detached if `detached`, and returns its id.
@@ -296,8 +295,7 @@ async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
     let agent = Agent::new(ScriptedProvider::new(Vec::new()), Arc::new(TakeOne));
     let handle = harness.spawn(agent).execute().await.unwrap();
     let main = harness.endpoint();
-    let result =
-        main.request(&handle.address(), harness_core::text_content("q"), Duration::MAX).await;
+    let result = main.request(handle.id(), harness_core::text_content("q"), Duration::MAX).await;
     assert!(matches!(result, Err(Error::NoReply(_))), "{result:?}");
     let finished = journal.events_of(handle.id()).iter().any(|e| e.as_any().is::<AgentFinished>());
     assert!(finished, "so resuming the agent now journals after its AgentFinished");
@@ -340,8 +338,8 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
         harness.shutdown().await;
 
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
-        let history = harness_core::project(records);
+        let history = harness_core::transcript(records);
         let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
-        assert_eq!(render_text(&result.unwrap().content), "interrupted");
+        assert_eq!(render_text(&result.unwrap().content), INTERRUPTED);
     }
 }

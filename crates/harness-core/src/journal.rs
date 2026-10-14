@@ -9,16 +9,24 @@ use serde::de::Error as _;
 
 use crate::Error;
 use crate::content::Message;
+use crate::content::Role;
 use crate::content::is_unregistered_tag;
+use crate::event::ContextCheckpoint;
+use crate::event::Custom;
+use crate::event::CustomEvent;
 use crate::event::Event;
 use crate::event::MessageAppended;
-use crate::event::Unknown;
+use crate::event::UnknownEvent;
 use crate::id::AgentId;
+use crate::middleware::LastReply;
+use crate::middleware::Outcome;
+use crate::provider::StopReason;
+use crate::provider::Usage;
 
 /// One journaled event. The journal assigns `seq` and `ts_millis` when it appends the event.
 ///
-/// Deserializing is strict: a record whose event tag is not registered loads as [`Unknown`], and
-/// any other malformed record is an error.
+/// Deserializing is strict: a record whose event tag is not registered loads as [`UnknownEvent`],
+/// and any other malformed record is an error.
 #[derive(Debug, Serialize)]
 pub struct Record {
     /// Position in the journal; increases monotonically.
@@ -28,6 +36,14 @@ pub struct Record {
     /// The event.
     #[serde(serialize_with = "serialize_event")]
     pub event: Arc<dyn Event>,
+}
+
+impl Record {
+    /// The custom event this record holds, as `E`; `None` for any other event, custom events of
+    /// another kind included. See [`Custom::parse`].
+    pub fn custom<E: CustomEvent>(&self) -> Option<serde_json::Result<E>> {
+        self.event.as_any().downcast_ref::<Custom>()?.parse()
+    }
 }
 
 fn serialize_event<S: serde::Serializer>(ev: &Arc<dyn Event>, ser: S) -> Result<S::Ok, S::Error> {
@@ -52,7 +68,7 @@ impl<'de> Deserialize<'de> for Record {
         let event: Arc<dyn Event> = match Box::<dyn Event>::deserialize(&event) {
             Ok(ev) => Arc::from(ev),
             Err(e) if is_unregistered_tag(&e, &tag) => {
-                Arc::new(Unknown::from_json(event).map_err(D::Error::custom)?)
+                Arc::new(UnknownEvent::from_json(event).map_err(D::Error::custom)?)
             }
             Err(e) => return Err(D::Error::custom(format!("event `{tag}`: {e}"))),
         };
@@ -69,7 +85,9 @@ impl<'de> Deserialize<'de> for Record {
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. A failed
-    /// append may have persisted a prefix of `events`.
+    /// append may have persisted a prefix of `events`. Once it returns `Ok`, `load` and
+    /// `load_resume` include the events: a resume re-reads the agent's records to check that
+    /// nothing but its own `AgentSpawned` followed what it read.
     async fn append(&self, events: &[Arc<dyn Event>]) -> Result<(), Error>;
 
     /// Every record of `agent`, in sequence order.
@@ -176,9 +194,26 @@ pub trait ConsumerCursors: Send + Sync {
     async fn advance_cursor(&self, name: &str, next_seq: u64) -> Result<u64, Error>;
 }
 
-/// Rebuild an agent's history from its journal records: the messages of its
-/// `MessageAppended` events, in order. Every other event is ignored.
-pub fn project(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>> {
+/// An agent's history rebuilt from its records as resuming it rebuilds it: the messages of its
+/// `MessageAppended` events, in order, where each [`ContextCheckpoint`] replaces the messages
+/// before it with its own. Pass one agent's records, as [`Journal::load`] or
+/// [`Journal::load_resume`] return them; every other event is ignored. A resume then answers
+/// any tool uses the history ends with as `interrupted`, which this does not add.
+///
+/// Fails with [`Error::Journal`] for messages or checkpoints of more than one agent, or a
+/// checkpoint a resume would refuse. For every message ever appended, ignoring checkpoints, use
+/// [`transcript`].
+pub fn history(records: impl IntoIterator<Item = Record>) -> Result<Vec<Arc<Message>>, Error> {
+    let records: Vec<Record> = records.into_iter().collect();
+    Ok(replay(&records, None)?.history)
+}
+
+/// Every message appended to an agent's history, in order: the messages of its
+/// `MessageAppended` events. Every other event is ignored, context checkpoints included, so this
+/// keeps messages a checkpoint has since removed from the history; see [`history`]. Pass one
+/// agent's records, as [`Journal::load`] returns them: it does not check whose messages they
+/// are, so another agent's records would be interleaved.
+pub fn transcript(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>> {
     let mut out = Vec::new();
     for r in records {
         if let Some(ma) = r.event.as_any().downcast_ref::<MessageAppended>() {
@@ -186,6 +221,74 @@ pub fn project(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>> {
         }
     }
     out
+}
+
+/// An agent's model context rebuilt from its records: its history, latest reply and lifetime turn
+/// count.
+pub(crate) struct Replay {
+    pub(crate) history: Vec<Arc<Message>>,
+    pub(crate) last_reply: Option<LastReply>,
+    pub(crate) turn: u32,
+}
+
+/// Rebuild the model context of `agent`, or of the agent the first message or checkpoint belongs
+/// to when `agent` is `None`. Only model context: custom policy events are ignored. A restored
+/// reply does not measure the history, since nothing records what request produced it.
+pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Replay, Error> {
+    let mut owner = agent;
+    let mut owned_by = |id: AgentId| *owner.get_or_insert(id) == id;
+    let mut history = Vec::new();
+    let mut last_reply = None;
+    let mut turn = 0_u32;
+    for record in records {
+        if let Some(appended) = record.event.as_any().downcast_ref::<MessageAppended>() {
+            if !owned_by(appended.agent) {
+                return Err(Error::Journal("foreign message in agent journal".into()));
+            }
+            if appended.message.role == Role::Assistant {
+                turn = turn
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Journal("turn counter exhausted".into()))?;
+            }
+            history.push(appended.message.clone());
+            if let Some(stop) = &appended.stop {
+                last_reply = Some(restored_reply(
+                    appended.message.clone(),
+                    stop.clone(),
+                    appended.usage.unwrap_or_default(),
+                ));
+            }
+        } else if let Some(checkpoint) = record.event.as_any().downcast_ref::<ContextCheckpoint>() {
+            if checkpoint.version != 1 {
+                return Err(Error::Journal(format!(
+                    "unsupported context checkpoint version {}",
+                    checkpoint.version
+                )));
+            }
+            let retained_turns =
+                checkpoint.messages.iter().filter(|m| m.role == Role::Assistant).count();
+            if !owned_by(checkpoint.agent) || (checkpoint.turn as usize) < retained_turns {
+                return Err(Error::Journal("invalid context checkpoint metadata".into()));
+            }
+            crate::checkpoint::validate(
+                &checkpoint.messages,
+                &checkpoint.messages,
+                checkpoint.last_stop.as_ref(),
+            )
+            .map_err(|e| Error::Journal(e.to_string()))?;
+            turn = checkpoint.turn;
+            last_reply = checkpoint.last_stop.clone().map(|stop| {
+                let message = checkpoint.messages.last().expect("validated non-empty").clone();
+                restored_reply(message, stop, checkpoint.last_usage.unwrap_or_default())
+            });
+            history = checkpoint.messages.clone();
+        }
+    }
+    Ok(Replay { history, last_reply, turn })
+}
+
+fn restored_reply(message: Arc<Message>, stop: StopReason, usage: Usage) -> LastReply {
+    LastReply { outcome: Outcome::new(message, stop, usage), measures_context: false }
 }
 
 /// Keeps nothing and loads nothing. The runtime uses it when no journal is installed.
@@ -246,7 +349,7 @@ mod tests {
             "event": {"event": "gone_event", "agent": agent, "x": {"nested": [1, 2]}},
         });
         let record: Record = serde_json::from_value(line.clone()).unwrap();
-        let unknown = record.event.as_any().downcast_ref::<Unknown>().unwrap();
+        let unknown = record.event.as_any().downcast_ref::<UnknownEvent>().unwrap();
         assert_eq!(unknown.tag(), "gone_event");
         assert_eq!(unknown.data()["x"]["nested"], json!([1, 2]));
         assert_eq!(record.event.agent(), Some(agent));
@@ -274,6 +377,24 @@ mod tests {
         });
         let err = serde_json::from_value::<Record>(line).err().unwrap();
         assert!(err.to_string().contains("agent_finished"), "got: {err}");
+    }
+
+    #[test]
+    fn history_is_one_agents() {
+        let appended = |agent| Record {
+            seq: 0,
+            ts_millis: 0,
+            event: Arc::new(MessageAppended {
+                agent,
+                message: Arc::new(Message::user("hi")),
+                usage: None,
+                stop: None,
+            }),
+        };
+        let agent = AgentId::new();
+        assert_eq!(history([appended(agent), appended(agent)]).unwrap().len(), 2);
+        let err = history([appended(agent), appended(AgentId::new())]).unwrap_err();
+        assert!(matches!(err, Error::Journal(_)), "got: {err:?}");
     }
 
     #[test]

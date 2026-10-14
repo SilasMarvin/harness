@@ -5,17 +5,17 @@ use futures::FutureExt;
 
 use super::RuntimeShared;
 use super::panic_message;
-use crate::cancel::CancelCause;
 use crate::content::Message;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::Stop;
 use crate::event::AgentFinished;
 use crate::event::Event;
 use crate::id::AgentId;
 
 /// The single path for one agent's durable events. Each write holds the agent's lock from the
-/// journal append through the hand-off to observers, so the journal and every observer see the
-/// agent's events in the same order even when its tools record concurrently. Clones share it.
+/// journal append through the hand-off to subscribers, so the journal and every subscription see
+/// the agent's events in the same order even when its tools record concurrently. Clones share it.
 #[derive(Clone)]
 pub(crate) struct Writer {
     state: Arc<tokio::sync::Mutex<WriteState>>,
@@ -33,7 +33,7 @@ impl Writer {
         Self { state: Arc::new(tokio::sync::Mutex::new(WriteState::default())) }
     }
 
-    /// Journal durable `events`, then emit them to observers. Fails with [`Error::Closed`] once
+    /// Journal durable `events`, then emit them to subscribers. Fails with [`Error::Closed`] once
     /// the agent has finished; any journal failure is an [`Error::Journal`]. After one write has
     /// failed, every later write fails with that error, so nothing is journaled after a gap but
     /// the agent's `AgentFinished`.
@@ -58,7 +58,7 @@ impl Writer {
         &self,
         rt: &RuntimeShared,
         agent: AgentId,
-        cancel_cause: Option<CancelCause>,
+        cancel_cause: Option<Stop>,
         result: Result<Arc<Message>>,
     ) -> Result<Arc<Message>> {
         let mut state = self.state.clone().lock_owned().await;
@@ -94,9 +94,9 @@ impl Writer {
         events: Vec<Arc<dyn Event>>,
     ) -> Result<()> {
         let journal = rt.journal();
-        let observers = rt.events.clone();
+        let bus = rt.events.clone();
         // Runs to completion even if the caller is dropped, so an event that reaches the journal
-        // always reaches observers too, and the lock is held until it has.
+        // always reaches subscribers too, and the lock is held until it has.
         let write = rt.tasks.spawn(async move {
             let result = AssertUnwindSafe(async { journal.append(&events).await })
                 .catch_unwind()
@@ -116,7 +116,7 @@ impl Writer {
                 return Err(error);
             }
             for ev in events {
-                let _ = observers.send(ev);
+                bus.emit(ev);
             }
             Ok(())
         });

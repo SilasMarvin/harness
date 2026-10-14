@@ -112,12 +112,39 @@ async fn a_nested_call_runs_through_the_tool_chain_and_stays_out_of_the_history(
     assert_eq!((result.id.as_str(), render_text(&result.content)), ("c1", "echoed: nested".into()));
     assert_eq!(requests[1].messages.len(), 3, "user, tool use, one tool result");
     let mut completed = Vec::new();
-    while let Ok(event) = events.try_recv() {
+    while let Some(event) = events.recv().await {
         if let Some(done) = event.as_any().downcast_ref::<ToolCallCompleted>() {
             completed.push(done.tool_use.clone());
         }
     }
     assert_eq!(completed, ["c1"], "only the model's call is reported");
+}
+
+/// Calls the agent's own `echo` tool, outside any model turn, and returns its result.
+struct EchoFromPolicy;
+
+#[async_trait]
+impl Policy for EchoFromPolicy {
+    async fn run(&self, session: Session) -> harness_core::Result<Arc<Message>> {
+        let tools = session.tools().clone();
+        let result = session.cx().invoke_tool(tools, "echo", json!({"text": "own"})).await;
+        let value = result.map_err(|e| Error::Policy(e.to_string()))?;
+        Ok(Arc::new(Message::assistant(value.to_string())))
+    }
+}
+
+#[tokio::test]
+async fn a_policy_calls_the_agents_own_tools() {
+    let harness = Harness::builder().build();
+    let calls = Arc::new(Calls::default());
+    let agent = Agent::new(ScriptedProvider::new([]), Arc::new(EchoFromPolicy))
+        .tool(Arc::new(EchoTool))
+        .layer_tool(calls.clone());
+    let reply = harness.spawn(agent).execute().await.unwrap().join().await.unwrap();
+    harness.shutdown().await;
+    assert_eq!(reply.text(), "echoed: own");
+    let calls = calls.0.lock().unwrap().clone();
+    assert_eq!((calls.len(), calls[0].name.as_str(), calls[0].depth), (1, "echo", 0));
 }
 
 #[tokio::test]
@@ -379,7 +406,7 @@ impl DynTool for Background {
             (self.tools.clone(), self.journal.clone(), self.ended.clone());
         tokio::spawn(async move {
             let result = cx.invoke_tool(tools, "slow_drop", json!({})).await;
-            let appended = project(journal.records()).iter().any(|m| m.role == Role::Tool);
+            let appended = transcript(journal.records()).iter().any(|m| m.role == Role::Tool);
             let cancelled = matches!(result, Err(ToolError::Stopped(Stop::Cancelled)));
             *ended.lock().unwrap() = Some((appended, cancelled));
         });
