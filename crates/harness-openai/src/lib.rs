@@ -24,6 +24,7 @@ use harness_core::Block;
 use harness_core::Image;
 use harness_core::Json;
 use harness_core::Message;
+use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_core::ProviderError;
 use harness_core::ProviderEvent;
@@ -66,9 +67,10 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// [`Thinking`] block and is sent back the same way; signed or redacted thinking is unsupported.
 /// For a server that rejects `reasoning_content` in its input, drop `Thinking` blocks from
 /// requests with `harness_middleware::LowerBlocks`.
-/// Every [`ModelParams`](harness_core::ModelParams) field is sent (`max_tokens` as
-/// `max_completion_tokens`), each `extra` entry as a top-level request field. An `extra` key naming
-/// a field the provider already sets fails the call as unsupported.
+/// Every [`ModelParams`] field is sent (`max_tokens` as
+/// `max_completion_tokens`, `disable_thinking` as `"reasoning_effort": "none"`), each `extra` entry
+/// as a top-level request field. An `extra` key naming a field the provider already sets fails the
+/// call as unsupported.
 #[derive(Clone)]
 pub struct OpenAI {
     client: Client,
@@ -121,18 +123,25 @@ impl OpenAI {
             max_completion_tokens: req.params.max_tokens,
             tool_choice,
             stop: req.params.stop.clone(),
-            extra: extra_fields(&req.params.extra)?,
+            extra: extra_fields(&req.params)?,
         })
     }
 }
 
-fn extra_fields(extra: &Map<String, Value>) -> Result<Map<String, Value>, ProviderError> {
+fn extra_fields(params: &ModelParams) -> Result<Map<String, Value>, ProviderError> {
+    let mut extra = params.extra.clone();
     if let Some(key) = extra.keys().find(|k| wire::Request::FIELDS.contains(&k.as_str())) {
         return Err(ProviderError::unsupported(format!(
             "ModelParams::extra key `{key}` names a field the OpenAI provider sets itself"
         )));
     }
-    Ok(extra.clone())
+    if params.disable_thinking && extra.insert("reasoning_effort".into(), "none".into()).is_some() {
+        return Err(ProviderError::unsupported(
+            "ModelParams::disable_thinking and the ModelParams::extra key `reasoning_effort` both \
+             set `reasoning_effort`",
+        ));
+    }
+    Ok(extra)
 }
 
 /// Why an [`OpenAIBuilder`] could not build a provider.

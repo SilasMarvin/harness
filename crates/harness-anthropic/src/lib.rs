@@ -26,6 +26,7 @@ use harness_core::Block;
 use harness_core::Image;
 use harness_core::Json;
 use harness_core::Message;
+use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
@@ -56,9 +57,10 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// A [`Provider`] for the Anthropic Messages API. Build one with [`Anthropic::builder`] or
 /// [`AnthropicBuilder::from_env`].
 ///
-/// Every [`ModelParams`](harness_core::ModelParams) field is sent: `stop` as `stop_sequences`, and
-/// each `extra` entry as a top-level request field. An `extra` key naming a field the provider
-/// already sets fails the call as unsupported.
+/// Every [`ModelParams`] field is sent: `stop` as `stop_sequences`,
+/// `disable_thinking` as `"thinking": {"type": "disabled"}`, and each `extra` entry as a top-level
+/// request field. An `extra` key naming a field the provider already sets fails the call as
+/// unsupported.
 ///
 /// [`Thinking`] blocks are sent as given. The Anthropic API rejects one without a signature with a
 /// 400, so for history from another provider, drop or convert unsigned `Thinking` blocks in
@@ -120,18 +122,27 @@ impl Anthropic {
             stream: true,
             tool_choice,
             stop_sequences: req.params.stop.clone(),
-            extra: extra_fields(&req.params.extra)?,
+            extra: extra_fields(&req.params)?,
         })
     }
 }
 
-fn extra_fields(extra: &Map<String, Value>) -> Result<Map<String, Value>, ProviderError> {
+fn extra_fields(params: &ModelParams) -> Result<Map<String, Value>, ProviderError> {
+    let mut extra = params.extra.clone();
     if let Some(key) = extra.keys().find(|k| wire::Request::FIELDS.contains(&k.as_str())) {
         return Err(ProviderError::unsupported(format!(
             "ModelParams::extra key `{key}` names a field the Anthropic provider sets itself"
         )));
     }
-    Ok(extra.clone())
+    if params.disable_thinking
+        && extra.insert("thinking".into(), json!({"type": "disabled"})).is_some()
+    {
+        return Err(ProviderError::unsupported(
+            "ModelParams::disable_thinking and the ModelParams::extra key `thinking` both set \
+             `thinking`",
+        ));
+    }
+    Ok(extra)
 }
 
 /// Why an [`AnthropicBuilder`] could not build a provider.

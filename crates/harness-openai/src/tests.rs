@@ -1137,6 +1137,20 @@ fn stop_and_extra_params_are_sent() {
 }
 
 #[test]
+fn disable_thinking_is_sent_as_no_reasoning_effort() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    req.params = ModelParams::new().disable_thinking().extra("seed", json!(7));
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["reasoning_effort"], "none");
+    assert_eq!(v["seed"], 7);
+
+    req.params = ModelParams::new().disable_thinking().extra("reasoning_effort", json!("low"));
+    let err = provider().build_wire(&req).expect_err("request must be rejected");
+    assert_eq!(err.kind, ProviderErrorKind::Unsupported);
+    assert!(err.message.contains("`reasoning_effort`"), "{err}");
+}
+
+#[test]
 fn extra_param_naming_a_provider_field_is_unsupported() {
     let mut req = request(vec![Arc::new(Message::user("hi"))]);
     req.params.extra.insert("model".into(), json!("other"));

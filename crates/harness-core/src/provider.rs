@@ -288,8 +288,15 @@ pub enum ToolChoice {
     Named(String),
 }
 
-/// Per-agent model settings. `None` and empty fields, and [`ToolChoice::Auto`], leave the
-/// provider's default.
+/// Per-agent model settings. `None`, `false` and empty fields, and [`ToolChoice::Auto`], leave the
+/// provider's default. Set fields directly or chain the methods of the same names:
+///
+/// ```
+/// use harness_core::ModelParams;
+///
+/// let params = ModelParams::new().model("your-model-id").max_tokens(1024).disable_thinking();
+/// assert!(params.disable_thinking);
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct ModelParams {
     /// Model name; `None` for the provider's [`default_model`](Provider::default_model). A set
@@ -304,10 +311,62 @@ pub struct ModelParams {
     pub stop: Vec<String>,
     /// Tool choice.
     pub tool_choice: ToolChoice,
+    /// Turn the model's thinking (reasoning) off. Each provider sends it as its own request field,
+    /// and fails the call as unsupported when it cannot, or when `extra` sets that field too.
+    pub disable_thinking: bool,
     /// Provider-specific request fields, merged into the request body. They belong to the agent,
     /// not to a provider: a middleware that sends the request to a different provider (a
     /// fallback, say) sends these fields too, so it should rewrite them for that provider.
     pub extra: Map<String, Value>,
+}
+
+impl ModelParams {
+    /// Params that leave every provider default.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Use `model`.
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Sample at `temperature`.
+    pub fn temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// Generate at most `max` tokens.
+    pub fn max_tokens(mut self, max: u64) -> Self {
+        self.max_tokens = Some(max);
+        self
+    }
+
+    /// Add the stop sequence `sequence`.
+    pub fn stop(mut self, sequence: impl Into<String>) -> Self {
+        self.stop.push(sequence.into());
+        self
+    }
+
+    /// Use `choice`.
+    pub fn tool_choice(mut self, choice: ToolChoice) -> Self {
+        self.tool_choice = choice;
+        self
+    }
+
+    /// Turn the model's thinking off; see [`disable_thinking`](Self#structfield.disable_thinking).
+    pub fn disable_thinking(mut self) -> Self {
+        self.disable_thinking = true;
+        self
+    }
+
+    /// Set the provider-specific request field `key` to `value`.
+    pub fn extra(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.extra.insert(key.into(), value);
+        self
+    }
 }
 
 /// A tool as described to the model.

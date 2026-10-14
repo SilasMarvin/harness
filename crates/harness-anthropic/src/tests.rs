@@ -1086,6 +1086,19 @@ fn stop_and_extra_params_are_sent() {
 }
 
 #[test]
+fn disable_thinking_is_sent_as_thinking_disabled() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    req.params = ModelParams::new().disable_thinking().extra("top_k", json!(5));
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["thinking"], json!({"type": "disabled"}));
+    assert_eq!(v["top_k"], 5);
+
+    req.params =
+        ModelParams::new().disable_thinking().extra("thinking", json!({"type": "enabled"}));
+    assert_unsupported(req, "`thinking`");
+}
+
+#[test]
 fn extra_param_naming_a_provider_field_is_unsupported() {
     let mut req = request(vec![Arc::new(Message::user("hi"))]);
     req.params.extra.insert("stream".into(), json!(false));
