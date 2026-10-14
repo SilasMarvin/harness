@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Event;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_middleware::Summarize;
 use harness_testing::MemoryJournal;
@@ -75,8 +76,7 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     ]));
     let journal = Arc::new(MemoryJournal::new());
     let count = Arc::new(AtomicUsize::new(0));
-    let h = Harness::builder()
-        .journal(journal.clone())
+    let h = Harness::builder(journal.clone())
         .layer_model(Arc::new(Clock(count.clone())))
         .layer_context(Arc::new(Summarize::new(provider.clone(), 0).keep_recent_tokens(0)))
         .build();
@@ -159,7 +159,7 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
         Step::tool_call("x", "must never execute", serde_json::json!({})),
     ] {
         let journal = Arc::new(MemoryJournal::new());
-        let h = Harness::builder().journal(journal.clone()).build();
+        let h = Harness::builder(journal.clone()).build();
         let mut handle = h
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure)).layer_context(
@@ -183,7 +183,7 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
 #[tokio::test]
 async fn oversized_source_fails_before_model_call() {
     let provider = Arc::new(ScriptedProvider::new([]));
-    let h = Harness::builder().build();
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = h
         .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure)).layer_context(
             Arc::new(Summarize::new(provider.clone(), 0).keep_recent_tokens(0).max_input_bytes(10)),
@@ -255,7 +255,7 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
         } else {
             Arc::new(Failure)
         };
-        let h = Harness::builder().build();
+        let h = Harness::builder(Arc::new(NoopJournal)).build();
         let mut handle = h
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), policy)
@@ -311,7 +311,7 @@ impl Policy for RetainSuffix {
 }
 #[tokio::test]
 async fn recent_suffix_extends_over_parallel_tool_results_and_preserves_all_systems() {
-    let h = Harness::builder().build();
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
     let mut seed = history();
     seed.insert(2, Arc::new(Message::system("later system")));
     seed.extend([
@@ -374,7 +374,7 @@ impl Middleware<ModelCall> for Enrich {
 #[tokio::test]
 async fn bound_is_checked_after_runtime_request_enrichment() {
     let provider = Arc::new(ScriptedProvider::new([]));
-    let h = Harness::builder().layer_model(Arc::new(Enrich)).build();
+    let h = Harness::builder(Arc::new(NoopJournal)).layer_model(Arc::new(Enrich)).build();
     let mut handle = h
         .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure)).layer_context(
             Arc::new(
@@ -397,7 +397,7 @@ async fn attached_summary_is_cancelled_by_parent_cancel_or_runtime_shutdown() {
         let layer = Summarize::new(Arc::new(ScriptedProvider::new([])), 0)
             .keep_recent_tokens(0)
             .layer_model(Arc::new(Blocking { started: started.clone(), dropped: dropped.clone() }));
-        let h = Harness::builder().build();
+        let h = Harness::builder(Arc::new(NoopJournal)).build();
         let mut handle = h
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure))
@@ -438,7 +438,7 @@ async fn an_interrupt_cancels_the_summary_and_keeps_the_history() {
     let layer = Summarize::new(Arc::new(ScriptedProvider::new([])), 0)
         .keep_recent_tokens(0)
         .layer_model(Arc::new(Blocking { started: started.clone(), dropped: dropped.clone() }));
-    let h = Harness::builder().build();
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = h
         .spawn(
             Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareFails))
@@ -469,7 +469,7 @@ async fn a_single_aged_out_original_message_is_summarized() {
         }
     }
     let provider = Arc::new(ScriptedProvider::new([Step::text("older request remains pending")]));
-    let h = Harness::builder().build();
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = h
         .spawn(
             Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareOnce))
@@ -508,7 +508,7 @@ async fn estimated_trigger_is_exactly_below_at_or_above_shared_estimate() {
     assert_eq!(estimate, expected);
     for (threshold, changed) in [(estimate + 1, false), (estimate, true), (estimate - 1, true)] {
         let provider = Arc::new(ScriptedProvider::new([Step::text("old request pending")]));
-        let h = Harness::builder().build();
+        let h = Harness::builder(Arc::new(NoopJournal)).build();
         let mut handle = h
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(TriggerCheck { changed }))
@@ -528,7 +528,7 @@ async fn estimated_trigger_is_exactly_below_at_or_above_shared_estimate() {
 #[tokio::test]
 async fn crossed_trigger_with_no_eligible_prefix_keeps_history_and_skips_model() {
     let provider = Arc::new(ScriptedProvider::new([]));
-    let h = Harness::builder().build();
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = h
         .spawn(
             Agent::new(
@@ -625,7 +625,7 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
     let provider = Arc::new(ScriptedProvider::new([Step::text(
         "Earlier images were omitted; no visual content inferred. Comparison request pending.",
     )]));
-    let h = Harness::builder().build();
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = h
         .spawn(
             Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PreserveImages))
@@ -661,7 +661,7 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
         .collect();
     steps.push(Step::text("done"));
     let provider = Arc::new(ScriptedProvider::new(steps));
-    let h = Harness::builder().build();
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new()))
         .instructions("trusted")
         .tool(Arc::new(harness_testing::EchoTool))
@@ -697,7 +697,7 @@ async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_h
     for (input_tokens, summarized) in [(50_000, true), (0, false), (u64::MAX, true)] {
         let summarizer = Arc::new(ScriptedProvider::new([Step::text("summary")]));
         let usage = Usage { input_tokens, output_tokens: 10, ..Default::default() };
-        let h = Harness::builder().build();
+        let h = Harness::builder(Arc::new(NoopJournal)).build();
         let mut handle = h
             .spawn(
                 Agent::new(
@@ -772,7 +772,7 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
     ];
     for (content, expected) in cases {
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let summary =
             Summarize::new(Arc::new(ScriptedProvider::new([Step::text("provider reply")])), 0)
                 .keep_recent_tokens(0)
@@ -860,7 +860,7 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
     ];
     for (content, stop, role) in cases {
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let summary =
             Summarize::new(Arc::new(ScriptedProvider::new([Step::text("provider reply")])), 0)
                 .keep_recent_tokens(0)

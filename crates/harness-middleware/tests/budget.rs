@@ -10,6 +10,7 @@ use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Limit;
+use harness_core::NoopJournal;
 use harness_core::Role;
 use harness_core::ToolError;
 use harness_core::ToolResult;
@@ -42,7 +43,7 @@ async fn turn_limit_is_inclusive() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("ok")]));
     let agent =
         Agent::new(provider, Arc::new(Chat::new())).layer_model(Arc::new(TurnLimit::new(1)));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let result = harness.spawn(agent).prompt("go").execute().await;
     let result = result.unwrap().join().await;
     assert!(result.is_ok(), "the first turn with a limit of 1 must succeed: {:?}", result.err());
@@ -56,7 +57,7 @@ async fn turn_limit_rejects_the_call_after_the_limit_before_it_runs() {
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new()))
         .layer_model(Arc::new(TurnLimit::new(1)));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
     assert!(is_exceeded(&result, Limit::Turns), "got: {result:?}");
@@ -66,7 +67,7 @@ async fn turn_limit_rejects_the_call_after_the_limit_before_it_runs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn turn_limit_counts_turns_from_before_a_resume() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal).build();
+    let harness = Harness::builder(journal).build();
     let agent = |provider| {
         Agent::new(provider, Arc::new(Chat::new())).layer_model(Arc::new(TurnLimit::new(1)))
     };
@@ -88,7 +89,7 @@ async fn turn_limit_counts_turns_from_before_a_resume() {
 #[tokio::test(flavor = "multi_thread")]
 async fn turn_limit_counts_each_agent_separately() {
     let limit = Arc::new(TurnLimit::new(1));
-    let harness = Harness::builder().layer_model(limit).build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(limit).build();
     for _ in 0..3 {
         let agent =
             Agent::new(Arc::new(ScriptedProvider::new([Step::text("ok")])), Arc::new(Chat::new()));
@@ -109,7 +110,7 @@ async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new()))
         .tool(Arc::new(EchoTool))
         .layer_model(Arc::new(limit));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
 
@@ -135,7 +136,7 @@ async fn tokens_count_cached_input() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").usage(usage)]));
     let budget = Arc::new(Budget::new().max_tokens(100));
     let agent = Agent::new(provider, Arc::new(Chat::new())).layer_model(budget.clone());
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.expect("the call that crosses the limit keeps its reply");
     assert_eq!(budget.tokens_spent(), 102, "cached input counts");
@@ -143,7 +144,7 @@ async fn tokens_count_cached_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_call_that_exceeds_keeps_its_reply_and_later_calls_are_rejected() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let budget = Arc::new(Budget::new().max_tokens(100));
     let terminal = Recorder::with_usage(usage(40, 20));
     let call =
@@ -165,7 +166,7 @@ async fn the_call_that_exceeds_keeps_its_reply_and_later_calls_are_rejected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_exactly_reaches_the_limit_succeeds_and_exhausts_it() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let budget = Arc::new(Budget::new().max_tokens(60));
     let terminal = Recorder::with_usage(usage(40, 20));
     let call =
@@ -178,7 +179,7 @@ async fn a_call_that_exactly_reaches_the_limit_succeeds_and_exhausts_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn token_counts_saturate_instead_of_wrapping() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let budget = Arc::new(Budget::new().max_tokens(u64::MAX));
     let huge = Usage { cache_read_input_tokens: u64::MAX - 1, ..usage(1, 1) };
     assert_eq!(huge.total_input(), u64::MAX);
@@ -195,7 +196,7 @@ async fn token_counts_saturate_instead_of_wrapping() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_calls_commit_every_token() {
     const CALLS: u64 = 200;
-    let harness = Arc::new(Harness::builder().build());
+    let harness = Arc::new(Harness::builder(Arc::new(NoopJournal)).build());
     let budget = Arc::new(Budget::new().max_tokens(u64::MAX));
     let terminal = Recorder::with_usage(usage(3, 4));
     let start = Arc::new(tokio::sync::Barrier::new(CALLS as usize));
@@ -218,7 +219,7 @@ async fn concurrent_calls_commit_every_token() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_budget_pools_tokens_across_agents() {
     let budget = Arc::new(Budget::new().max_tokens(100));
-    let harness = Harness::builder().layer_model(budget.clone()).build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(budget.clone()).build();
     let agent = || {
         let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").usage(usage(30, 30))]));
         Agent::new(provider, Arc::new(Chat::new()))
@@ -238,7 +239,9 @@ async fn a_shared_budget_pools_tokens_across_agents() {
 
 #[tokio::test]
 async fn max_depth_zero_rejects_a_root_agent() {
-    let harness = Harness::builder().layer_spawn(Arc::new(Budget::new().max_depth(0))).build();
+    let harness = Harness::builder(Arc::new(NoopJournal))
+        .layer_spawn(Arc::new(Budget::new().max_depth(0)))
+        .build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Service::new()));
     let result = harness.spawn(agent).execute().await;
     assert!(is_exceeded(&result, Limit::Depth), "got: {:?}", result.err());
@@ -275,8 +278,9 @@ impl DynTool for SpawnChild {
 #[tokio::test(flavor = "multi_thread")]
 async fn max_depth_rejects_a_sub_agent_below_the_limit() {
     for (max_depth, allowed) in [(1, false), (2, true)] {
-        let harness =
-            Harness::builder().layer_spawn(Arc::new(Budget::new().max_depth(max_depth))).build();
+        let harness = Harness::builder(Arc::new(NoopJournal))
+            .layer_spawn(Arc::new(Budget::new().max_depth(max_depth)))
+            .build();
         let provider = Arc::new(ScriptedProvider::new([
             Step::tool_call("c1", "spawn_child", json!({})),
             Step::text("done"),
@@ -300,7 +304,7 @@ async fn max_depth_rejects_a_sub_agent_below_the_limit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn max_depth_applies_to_a_resumed_sub_agent() {
     let journal = Arc::new(MemoryJournal::new());
-    let first = Harness::builder().journal(journal.clone()).build();
+    let first = Harness::builder(journal.clone()).build();
     let parent = Cx::for_test(&first);
     let agent =
         || Agent::new(Arc::new(ScriptedProvider::new([Step::text("ok")])), Arc::new(Chat::new()));
@@ -310,8 +314,7 @@ async fn max_depth_applies_to_a_resumed_sub_agent() {
     first.shutdown().await;
 
     for (max_depth, allowed) in [(1, false), (2, true)] {
-        let restarted = Harness::builder()
-            .journal(journal.clone())
+        let restarted = Harness::builder(journal.clone())
             .layer_spawn(Arc::new(Budget::new().max_depth(max_depth)))
             .build();
         let result = restarted.resume(id, agent()).execute().await;
@@ -328,7 +331,7 @@ async fn concurrent_spawns_admit_exactly_max_live() {
     const SPAWNS: usize = 16;
     const MAX_LIVE: usize = 3;
     let budget = Arc::new(Budget::new().max_live(MAX_LIVE));
-    let harness = Arc::new(Harness::builder().layer_spawn(budget).build());
+    let harness = Arc::new(Harness::builder(Arc::new(NoopJournal)).layer_spawn(budget).build());
     let start = Arc::new(tokio::sync::Barrier::new(SPAWNS));
 
     let mut spawns = tokio::task::JoinSet::new();
@@ -360,7 +363,7 @@ async fn concurrent_spawns_admit_exactly_max_live() {
 #[tokio::test]
 async fn rejected_and_finished_spawns_release_their_slot() {
     let budget = Arc::new(Budget::new().max_live(1));
-    let harness = Harness::builder().layer_spawn(budget).build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).layer_spawn(budget).build();
     let service =
         || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Service::new()));
 
@@ -380,7 +383,7 @@ async fn rejected_and_finished_spawns_release_their_slot() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tokens_are_counted_without_a_token_limit() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let budget = Arc::new(Budget::new());
     let terminal = Recorder::with_usage(usage(3, 4));
     support::call(&harness, budget.clone(), terminal, support::request(vec![])).await.unwrap();

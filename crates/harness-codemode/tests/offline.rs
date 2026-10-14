@@ -26,6 +26,7 @@ use harness_core::Image;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
@@ -323,8 +324,7 @@ fn setup(
         max_tool_concurrency: std::num::NonZeroUsize::new(1).unwrap(),
         ..Default::default()
     };
-    let harness = Harness::builder()
-        .journal(journal.clone())
+    let harness = Harness::builder(journal.clone())
         .config(config)
         .layer_tool(Arc::new(Observe(trace.clone(), "runtime")))
         .layer_tool(Arc::new(SchemaValidation::new()))
@@ -598,7 +598,7 @@ async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
         "echo",
         json!({"text":"should not execute"}),
     )]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), Arc::new(RunOnce));
     let mut handle = harness.spawn(agent).prompt("direct native gate").execute().await?;
     let message = handle.join().await?;
@@ -754,7 +754,7 @@ fn capped(cap: usize) -> Result<CodeTool> {
 
 #[tokio::test]
 async fn output_cap_counts_content_bytes_without_transport_wrapping() -> Result<()> {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     for (source, content) in [
         ("", vec![]),
         ("text('文\\n');", text_content("文\n")),
@@ -773,7 +773,7 @@ async fn output_cap_counts_content_bytes_without_transport_wrapping() -> Result<
 
 #[tokio::test]
 async fn output_emissions_reject_exact_byte_overflow_without_spending_budget() -> Result<()> {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     for rejected in ["xxx", "文", "🦀"] {
         for prefix in [None, Some("before")] {
             let mut expected = prefix.map(text_content).unwrap_or_default();
@@ -799,7 +799,7 @@ async fn output_emissions_reject_exact_byte_overflow_without_spending_budget() -
 
 #[tokio::test]
 async fn returned_numbers_are_their_javascript_text_within_the_cap() -> Result<()> {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     for (number, written) in
         [(1e-6, "0.000001"), (1e-7, "1e-7"), (1e20, "100000000000000000000"), (1e21, "1e+21")]
     {
@@ -817,7 +817,7 @@ async fn returned_numbers_are_their_javascript_text_within_the_cap() -> Result<(
 
 #[tokio::test]
 async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     // QuickJS's own limit raises an error the program could catch; past the WebAssembly stack
     // limit, the run traps.
     for (qjs_stack, expected) in [
@@ -841,7 +841,7 @@ async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
 #[tokio::test]
 async fn invalid_inputs_are_reported_as_such() -> Result<()> {
     let code = common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), vec![]).build()?;
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     for (input, expected) in [
         (json!({"source": 7}), "invalid type: integer `7`, expected a string"),
         (json!({"source": "return 1;", "timeout_ms": 0}), "`timeout_ms` is not an integer"),
@@ -861,7 +861,7 @@ async fn results_a_program_never_read_are_reported() -> Result<()> {
     let trace = Arc::new(Trace::default());
     let tools: Vec<Arc<dyn DynTool>> = vec![Arc::new(FixtureTool { name: "echo", trace })];
     let code = common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), tools).build()?;
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let source =
         "tools.echo({text:'unread'}); const t=Date.now(); while(Date.now()-t<100){} return 1;";
     let content = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await?;
@@ -878,7 +878,7 @@ async fn results_a_program_never_read_are_reported() -> Result<()> {
 async fn runs_sharing_a_vm_do_not_share_state() -> Result<()> {
     let code =
         Arc::new(common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), vec![]).build()?);
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let run = |n: u32| {
         let (code, cx) = (code.clone(), Cx::for_test(&harness));
         let source = format!("globalThis.n = (globalThis.n ?? 0) + {n}; return n;");
@@ -894,13 +894,13 @@ async fn runs_sharing_a_vm_do_not_share_state() -> Result<()> {
 async fn the_item_limit_is_named_when_reached() -> Result<()> {
     let vm = Vm::with_limits(Limits { max_blocks: 4, max_images: 4, ..fixture_limits() })?;
     let code = common::code_tool(Arc::new(vm), vec![]).build()?;
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let source = "try { for (let i = 0; i < 10; i++) console.log(i); } catch (e) { exit(); }";
     let error = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await;
     harness.shutdown().await;
     ensure!(error.is_ok(), "{:?}", error.err());
     let source = "for (let i = 0; i < 10; i++) console.log(i);";
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let error = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await;
     harness.shutdown().await;
     let text = error.err().map(|e| e.to_string()).unwrap_or_default();
@@ -914,7 +914,7 @@ async fn the_item_limit_is_named_when_reached() -> Result<()> {
 #[tokio::test]
 async fn positions_on_the_first_line_count_from_the_start_of_the_program() -> Result<()> {
     let code = common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), vec![]).build()?;
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut errors = Vec::new();
     for source in [
         "null.x;",

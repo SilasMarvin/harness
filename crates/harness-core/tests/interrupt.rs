@@ -11,6 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -146,7 +147,7 @@ fn finished(journal: &MemoryJournal, agent: AgentId) -> (Option<String>, Option<
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("c1", "hang", json!({})),
@@ -173,7 +174,7 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_model_call_appends_nothing() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe();
     let provider = Arc::new(Hanging::new(1, [Step::text("done")]));
     let agent = Agent::new(provider.clone(), Arc::new(Persist::default()));
@@ -198,7 +199,7 @@ async fn an_interrupted_model_call_appends_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_keeps_finished_tool_results_and_never_starts_waiting_calls() {
     let config = RuntimeConfig { max_tool_concurrency: NonZeroUsize::MIN, ..Default::default() };
-    let harness = Harness::builder().config(config).build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).config(config).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls([
@@ -247,7 +248,7 @@ impl Policy for PauseBeforeDispatch {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_between_session_calls_fails_the_next_one() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("c1", "hang", json!({})),
@@ -281,7 +282,7 @@ impl Policy for Receive {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_while_waiting_for_input_does_nothing() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
     let agent = Agent::new(provider, Arc::new(Receive));
@@ -299,7 +300,7 @@ async fn an_interrupt_while_waiting_for_input_does_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_are_interrupted_by_id_and_unknown_ids_fail() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let cx = Cx::for_test(&harness);
     for id in [AgentId::new(), main.id(), harness.mailbox().id()] {
@@ -349,7 +350,7 @@ impl DynTool for InterruptSelf {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_can_interrupt_its_own_agent() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("c1", "interrupt", json!({})),
         Step::text("done"),
@@ -446,7 +447,7 @@ fn reply_seq(journal: &MemoryJournal, agent: AgentId) -> u64 {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_context_update_ends_the_sub_agents_of_its_call_only() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let layer = Arc::new(SpawnInContext::default());
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let policy = Arc::new(Persist::default());
@@ -500,7 +501,7 @@ impl DynTool for Nest {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_tool_call_ends_its_nested_calls_and_the_sub_agents_of_its_call() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
     let tools = Arc::new(ToolSet::new(vec![hang.clone() as Arc<dyn DynTool>]).unwrap());
     let nest = Arc::new(Nest { spawned: Spawned::default(), tools });
@@ -576,7 +577,7 @@ impl DynTool for Keep {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_cancelling_its_own_token_stops_only_its_call() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let keep = Arc::new(Keep::default());
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls([("q1", "quit", json!({})), ("k1", "keep", json!({}))]),
@@ -629,7 +630,7 @@ impl DynTool for Outer {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_nested_call_has_its_own_token_that_ends_with_it() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let keep = Arc::new(Keep::default());
     let nested = vec![Arc::new(Quit) as Arc<dyn DynTool>, keep.clone()];
     let outer = Outer { keep, tools: Arc::new(ToolSet::new(nested).unwrap()) };
@@ -678,7 +679,7 @@ impl Policy for RetryOnce {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_call_cancelling_its_own_token_fails_as_an_ordinary_error() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let policy = Arc::new(RetryOnce::default());
     let agent =
@@ -723,7 +724,7 @@ impl Middleware<ModelCall> for KeepModelTokens {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_after_a_call_returned_leaves_its_result() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("k1", "keep", json!({})),
         Step::text("done"),
@@ -795,7 +796,7 @@ impl Policy for PrepareError {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sub_agents_interrupt_is_an_ordinary_failure_of_the_call_that_joined_it() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let hang = Arc::new(Hang::default());
     let layer = Arc::new(JoinHangingSubAgent { hang: hang.clone(), spawned: Mutex::default() });
@@ -835,7 +836,7 @@ impl DynTool for WaitThenHang {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_waiting_for_a_delivery_does_not_start_new_work() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), text_content("queued")).unwrap();
@@ -877,7 +878,7 @@ impl Policy for WaitThenWork {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_policy_waiting_for_a_delivery_starts_new_work() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
     let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -940,7 +941,7 @@ async fn an_interrupt_during_a_checkpoint_write_lets_it_complete_and_fails_the_n
         writing: Notify::new(),
         release: Notify::new(),
     });
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let policy = Arc::new(Persist::default());
     let agent = Agent::new(provider.clone(), policy.clone())

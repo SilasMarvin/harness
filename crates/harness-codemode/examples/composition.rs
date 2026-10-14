@@ -11,6 +11,7 @@ use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Harness;
 use harness_core::Json;
+use harness_core::NoopJournal;
 use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -90,7 +91,9 @@ async fn main() -> Result<()> {
         ),
         Step::text("Done."),
     ]));
-    let harness = Harness::builder().layer_tool(Arc::new(SchemaValidation::new())).build();
+    let harness = Harness::builder(Arc::new(NoopJournal))
+        .layer_tool(Arc::new(SchemaValidation::new()))
+        .build();
     let agent =
         Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new())).tool(Arc::new(code));
     let mut handle = harness.spawn(agent).prompt("Combine the tools.").execute().await?;

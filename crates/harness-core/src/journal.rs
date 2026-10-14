@@ -268,7 +268,8 @@ fn restored_reply(message: Arc<Message>, stop: StopReason, usage: Usage) -> Last
     LastReply { outcome: Outcome::new(message, stop, usage), measures_context: false }
 }
 
-/// Keeps nothing and loads nothing. The runtime uses it when no journal is installed.
+/// Keeps nothing and loads nothing: a runtime built with it is not durable, and nothing it runs
+/// can be resumed.
 pub struct NoopJournal;
 
 #[async_trait]

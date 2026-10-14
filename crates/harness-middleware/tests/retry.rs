@@ -6,6 +6,7 @@ use std::time::Duration;
 use harness_core::Agent;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_middleware::Retry;
@@ -25,7 +26,7 @@ async fn a_transient_failure_is_retried_and_each_attempt_reported() {
     let overloaded = ProviderError::new(ProviderErrorKind::Overloaded, "busy");
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::provider_error(overloaded), Step::text("ok")]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_model(retry());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -47,7 +48,7 @@ async fn a_transient_failure_is_retried_and_each_attempt_reported() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permanent_failure_is_not_retried_and_attempts_are_bounded() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(ScriptedProvider::new(vec![Step::error("bad request")]));
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_model(retry());
     let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
@@ -69,7 +70,7 @@ async fn an_interrupt_during_the_backoff_ends_the_call_without_retrying() {
     let overloaded = ProviderError::new(ProviderErrorKind::Overloaded, "busy");
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::provider_error(overloaded), Step::text("ok")]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe();
     let slow = Retry::new().max_attempts(3).backoff(Duration::from_secs(3600), Duration::MAX);
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_model(Arc::new(slow));

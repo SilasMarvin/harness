@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use common::ToolLoop;
 use harness_core::Event;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -84,7 +85,7 @@ fn program(calls: &Arc<Calls>, input: Value) -> (Agent, Arc<ScriptedProvider>) {
 #[tokio::test]
 async fn a_nested_call_runs_through_the_tool_chain_and_stays_out_of_the_history() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut events = harness.subscribe();
     let calls = Arc::new(Calls::default());
     let (agent, provider) = program(&calls, json!({"tool": "echo", "input": {"text": "nested"}}));
@@ -134,7 +135,7 @@ impl Policy for EchoFromPolicy {
 
 #[tokio::test]
 async fn a_policy_calls_the_agents_own_tools() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let calls = Arc::new(Calls::default());
     let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(EchoFromPolicy))
         .tool(Arc::new(EchoTool))
@@ -148,7 +149,7 @@ async fn a_policy_calls_the_agents_own_tools() {
 
 #[tokio::test]
 async fn a_nested_call_sees_only_the_tools_it_was_given() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let calls = Arc::new(Calls::default());
     let (agent, provider) = program(&calls, json!({"tool": "program", "input": {}}));
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
@@ -165,7 +166,7 @@ async fn a_nested_call_sees_only_the_tools_it_was_given() {
 
 #[tokio::test]
 async fn a_call_into_an_empty_set_says_no_tools_are_available() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let tools = Arc::new(ToolSet::new(vec![]).unwrap());
     let error = Cx::for_test(&harness).invoke_tool(tools, "echo", json!({})).await.unwrap_err();
     assert_eq!(error.to_string(), "unknown tool: echo; no tools are available");
@@ -209,7 +210,7 @@ impl DynTool for SpawnWaiting {
 #[tokio::test]
 async fn a_nested_calls_sub_agents_record_the_model_tool_use_and_end_with_the_call() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let spawned = Arc::new(Mutex::new(None));
     let tools = Arc::new(ToolSet::new(vec![Arc::new(SpawnWaiting(spawned.clone()))]).unwrap());
     let provider = Arc::new(ScriptedProvider::new([
@@ -293,7 +294,7 @@ impl DynTool for Report {
 
 #[tokio::test]
 async fn a_nested_panic_or_error_reaches_the_calling_tool_and_not_the_history() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let tools = Arc::new(ToolSet::new(vec![Arc::new(Misbehave(Default::default()))]).unwrap());
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![
@@ -325,7 +326,7 @@ async fn a_nested_panic_or_error_reaches_the_calling_tool_and_not_the_history() 
 
 #[tokio::test]
 async fn cancelling_the_agent_ends_a_nested_call() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let entered = Arc::new(tokio::sync::Notify::new());
     let tools = Arc::new(ToolSet::new(vec![Arc::new(Misbehave(entered.clone()))]).unwrap());
     let provider =
@@ -408,7 +409,7 @@ impl DynTool for Background {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_nested_call_left_running_ends_with_its_caller_before_the_result() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let entered = Arc::new(tokio::sync::Notify::new());
     let tools = Arc::new(ToolSet::new(vec![Arc::new(SlowDrop(entered.clone()))]).unwrap());
     let ended = Arc::new(Mutex::new(None));
@@ -445,7 +446,7 @@ impl Policy for PolicyCalls {
 
 #[tokio::test]
 async fn a_policy_can_call_a_tool_through_the_tool_chain() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let calls = Arc::new(Calls::default());
     let tools = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]).unwrap());
     let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PolicyCalls(tools)))

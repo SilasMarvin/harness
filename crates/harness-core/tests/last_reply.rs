@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -116,7 +117,7 @@ async fn usage_measures_the_history_only_when_the_request_held_it() {
         Step::text("eight").usage(usage(800)),
         Step::text("nine").usage(usage(900)),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness
         .spawn(Agent::new(provider, Arc::new(Measure)))
         .prompt("first")
@@ -166,7 +167,7 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
     let policies: [Arc<dyn Policy>; 2] = [Arc::new(Answer), Arc::new(AnswerAndCheckpoint)];
     for policy in policies {
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let provider = Arc::new(ScriptedProvider::new([Step::text("answer").usage(usage(100))]));
         let mut handle =
             harness.spawn(Agent::new(provider, policy)).prompt("question").execute().await.unwrap();
@@ -174,7 +175,7 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
         let id = handle.id();
         harness.shutdown().await;
 
-        let harness = Harness::builder().journal(journal).build();
+        let harness = Harness::builder(journal).build();
         let agent = Agent::new(
             Arc::new(ScriptedProvider::new([])),
             Arc::new(Inspect(Some(StopReason::EndTurn))),
@@ -204,7 +205,7 @@ impl Policy for SampleFromNothing {
 #[tokio::test]
 async fn a_request_does_not_measure_an_empty_history() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer").usage(usage(100))]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle =
         harness.spawn(Agent::new(provider, Arc::new(SampleFromNothing))).execute().await.unwrap();
     handle.join().await.unwrap();

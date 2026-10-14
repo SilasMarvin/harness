@@ -14,6 +14,7 @@ use harness_core::Events;
 use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Message;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
@@ -113,7 +114,7 @@ impl Policy for ImmediatelyDone {
 async fn canceled_spawn_with_gated_append(fail: bool) {
     let journal = GatedJournal::new(true, fail);
     let _release = ReleaseOnDrop(journal.clone());
-    let harness = Arc::new(Harness::builder().journal(journal.clone()).build());
+    let harness = Arc::new(Harness::builder(journal.clone()).build());
     let events = harness.subscribe();
     let spawner = harness.clone();
     let spawn = tokio::spawn(async move {
@@ -162,7 +163,7 @@ impl Policy for FinishWhenReleased {
 async fn cancelled_or_concurrent_shutdown_waiters_wait_for_agents() {
     for cancel_first in [true, false] {
         let release = Arc::new(Notify::new());
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let events = harness.subscribe();
         let policy = FinishWhenReleased(release.clone());
         harness
@@ -218,7 +219,7 @@ impl Policy for PushUntilCancel {
 async fn canceled_session_write_and_nested_finish_settle_on_the_closed_tracker() {
     let journal = GatedJournal::new(false, false);
     let _release = ReleaseOnDrop(journal.clone());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let events = harness.subscribe();
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PushUntilCancel(journal.clone())));
@@ -240,7 +241,7 @@ async fn canceled_session_write_and_nested_finish_settle_on_the_closed_tracker()
 async fn failed_session_append_reports_journal_error_and_is_not_observed() {
     let journal = GatedJournal::new(false, true);
     let _release = ReleaseOnDrop(journal.clone());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let events = harness.subscribe();
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PushUntilCancel(journal.clone())));
@@ -293,7 +294,7 @@ async fn abandoned_custom_write_failure_reaches_later_appends_and_agent_finish()
             journal.panic.store(panic, Ordering::SeqCst);
             let _release = ReleaseOnDrop(journal.clone());
             let abandoned = Arc::new(Notify::new());
-            let harness = Harness::builder().journal(journal.clone()).build();
+            let harness = Harness::builder(journal.clone()).build();
             let events = harness.subscribe();
             let policy =
                 DropRecord { journal: journal.clone(), abandoned: abandoned.clone(), append_after };

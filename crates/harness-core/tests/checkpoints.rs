@@ -5,6 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use harness_core::Event;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -74,7 +75,7 @@ impl Policy for Continue {
 
 #[tokio::test]
 async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() {
-    let full = Harness::builder().build();
+    let full = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new(vec![Step::text("reply"), Step::text("next")])),
         Arc::new(Prepare { finish: true, suffix: true }),
@@ -87,7 +88,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     full.shutdown().await;
 
     let journal = Arc::new(MemoryJournal::new());
-    let first = Harness::builder().journal(journal.clone()).build();
+    let first = Harness::builder(journal.clone()).build();
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new(vec![Step::text("reply")])),
         Arc::new(Prepare { finish: false, suffix: true }),
@@ -101,7 +102,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     assert!(raw.iter().any(|m| m.text() == "old question"));
     assert!(!raw.iter().any(|m| m.text() == "summary"), "raw projection ignores checkpoint events");
     let rebuilt = serde_json::to_value(history(journal.records()).unwrap()).unwrap();
-    let resumed = Harness::builder().journal(journal).build();
+    let resumed = Harness::builder(journal).build();
     let mut events = resumed.subscribe();
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text("next")])), Arc::new(Continue))
@@ -150,7 +151,7 @@ impl Policy for Inspect {
 #[tokio::test]
 async fn checkpoint_stop_state_is_restored_without_suffix() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(
@@ -166,7 +167,7 @@ async fn checkpoint_stop_state_is_restored_without_suffix() {
     h.join().await.unwrap();
     let id = h.id();
     harness.shutdown().await;
-    let harness = Harness::builder().journal(journal).build();
+    let harness = Harness::builder(journal).build();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut h = harness
         .resume(
@@ -219,7 +220,7 @@ impl Policy for InvalidReplacements {
 #[tokio::test]
 async fn invalid_context_and_forged_checkpoint_are_rejected_without_poisoning() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(InvalidReplacements))
@@ -260,7 +261,7 @@ impl Policy for LeaveTool {
 #[tokio::test]
 async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_on_resume() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(
@@ -280,7 +281,7 @@ async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_o
     assert!(h.join().await.is_err());
     let id = h.id();
     harness.shutdown().await;
-    let harness = Harness::builder().journal(journal).build();
+    let harness = Harness::builder(journal).build();
     let mut h = harness
         .resume(
             id,
@@ -414,7 +415,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
             committed: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
         });
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let mut h = harness
             .spawn(
                 Agent::new(
@@ -437,7 +438,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
         }
         let id = h.id();
         harness.shutdown().await;
-        let harness = Harness::builder().journal(inner).build();
+        let harness = Harness::builder(inner).build();
         let mut h = harness
             .resume(
                 id,
@@ -463,7 +464,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
 async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_back() {
     for kind in ["version", "turn", "pairing"] {
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let mut h = harness
             .spawn(
                 Agent::new(
@@ -499,7 +500,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
             }))])
             .await
             .unwrap();
-        let harness = Harness::builder().journal(journal).build();
+        let harness = Harness::builder(journal).build();
         let result = harness
             .resume(id, Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Continue)))
             .execute()
@@ -544,7 +545,7 @@ impl Policy for InspectLineage {
 #[tokio::test]
 async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let parent_policy = Arc::new(ChildCheckpoint(std::sync::Mutex::new(None)));
     let mut parent = harness
         .spawn(Agent::new(Arc::new(ScriptedProvider::new(vec![])), parent_policy.clone()))
@@ -557,7 +558,7 @@ async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
     let lineage = Lineage::new(vec![parent.id()]);
     harness.shutdown().await;
     for _ in 0..2 {
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let mut handle = harness
             .resume(
                 id,
@@ -623,7 +624,7 @@ async fn cancellation_does_not_drop_preparation_and_durable_write_settles_before
         committed: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
     });
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut h = harness
         .spawn(
             Agent::new(

@@ -42,7 +42,7 @@ async fn a_thousand_agents_run_under_a_low_open_file_limit() {
     let dir = tempfile::tempdir().unwrap();
     let journal = SqliteJournal::open(dir.path().join("journal.db"), Duration::from_millis(10));
     let journal = Arc::new(journal.await.unwrap());
-    let harness = Harness::builder().journal(journal).build();
+    let harness = Harness::builder(journal).build();
     limit_open_files(64);
 
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForClose));

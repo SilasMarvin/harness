@@ -9,6 +9,7 @@ use harness_core::Harness;
 use harness_core::Image;
 use harness_core::Message;
 use harness_core::ModelParams;
+use harness_core::NoopJournal;
 use harness_core::Request;
 use harness_core::Role;
 use harness_core::Text;
@@ -49,7 +50,7 @@ fn same(a: &[Arc<Message>], b: &[Arc<Message>]) -> bool {
 }
 
 async fn cached(cache: &Arc<Cache>, terminal: &Arc<Recorder>, request: Request) {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     support::call(&harness, cache.clone(), terminal.clone(), request).await.unwrap();
 }
 
@@ -73,7 +74,7 @@ async fn cache_hits_an_identical_request() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cache_replays_the_same_outcome() {
     let (cache, terminal) = (Arc::new(Cache::new()), Arc::new(Recorder::default()));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let run =
         || support::call(&harness, cache.clone(), terminal.clone(), request(vec![user("go")]));
     let first = run().await.unwrap();
@@ -139,7 +140,7 @@ impl Retriever for Docs {
 }
 
 async fn with_rag(docs: Vec<&'static str>, messages: Vec<Arc<Message>>) -> Vec<Arc<Message>> {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let terminal = Arc::new(Recorder::default());
     let rag = Arc::new(Rag::new(Arc::new(Docs(docs)), "Context:"));
     support::call(&harness, rag, terminal.clone(), request(messages)).await.unwrap();
@@ -169,7 +170,7 @@ async fn rag_adds_nothing_without_user_text_or_documents() {
 async fn a_cache_hit_reports_no_usage() {
     let usage = harness_core::Usage { input_tokens: 5, output_tokens: 5, ..Default::default() };
     let (cache, terminal) = (Arc::new(Cache::new()), support::Recorder::with_usage(usage));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let run =
         || support::call(&harness, cache.clone(), terminal.clone(), request(vec![user("go")]));
     assert_eq!(run().await.unwrap().usage, usage);
@@ -188,7 +189,7 @@ async fn lower_blocks_rewrites_matching_blocks_inside_tool_results_too() {
     let lower = LowerBlocks::new(|block| {
         block.as_any().is::<Image>().then(|| vec![Box::new(Text { text: "[image]".into() }) as _])
     });
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let terminal = Arc::new(Recorder::default());
     let req = request(messages.clone());
     support::call(&harness, Arc::new(lower), terminal.clone(), req).await.unwrap();

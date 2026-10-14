@@ -17,6 +17,7 @@ use anyhow::Result;
 use harness_anthropic::AnthropicBuilder;
 use harness_core::Agent;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_core::text_content;
 use harness_policies::Service;
 use tokio::io::AsyncBufReadExt;
@@ -30,7 +31,7 @@ async fn main() -> Result<()> {
     let agent = Agent::new(provider, Arc::new(Service::new()))
         .instructions("You are a helpful assistant. Keep answers short.");
 
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness.spawn(agent).execute().await?;
     let me = harness.endpoint();
 

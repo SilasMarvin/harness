@@ -15,6 +15,7 @@ use anyhow::Result;
 use harness_anthropic::AnthropicBuilder;
 use harness_core::Agent;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_core::Provider;
 use harness_policies::Chat;
 
@@ -40,7 +41,7 @@ async fn main() -> Result<()> {
     let review = Arc::new(ReviewTool::new(provider.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
     let agent = Agent::new(provider, Arc::new(Chat::new())).name("main").tool(review);
 
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let printer = print_events(harness.subscribe(), "");
 
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;

@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use harness_core::NoopJournal;
 use harness_core::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -122,7 +123,7 @@ fn an_optional_field_is_its_inner_type_and_not_required() {
 
 #[tokio::test]
 async fn arguments_that_do_not_deserialize_fail_before_the_tool_runs() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let tool = SearchTool::default();
     let input = json!({"query": 1, "filter": {"language": "rust"}});
     let error = tool.invoke(input, Cx::for_test(&harness)).await.unwrap_err();
@@ -157,7 +158,7 @@ impl<O: ToolOutput + Clone + Sync> Tool for Fixed<O> {
 }
 
 async fn value_of<O: ToolOutput + Clone + Sync>(output: O) -> Result<ToolValue, ToolError> {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let value = Fixed(output).invoke(json!({}), Cx::for_test(&harness)).await;
     harness.shutdown().await;
     value
@@ -257,7 +258,7 @@ impl Tool for Shows {
 
 #[tokio::test]
 async fn a_failed_call_shows_the_model_its_content() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(harness_testing::ScriptedProvider::new([
         harness_testing::Step::tool_call("c1", "shows", json!({})),
         harness_testing::Step::text("done"),
@@ -452,7 +453,7 @@ fn a_tool_set_rejects_shared_names_and_inputs_that_are_not_objects() {
 
 #[tokio::test]
 async fn an_agent_whose_tools_share_a_name_does_not_spawn() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(harness_testing::ScriptedProvider::new([]));
     let agent = Agent::new(provider.clone(), Arc::new(common::ToolLoop))
         .tool(Arc::new(SearchTool::default()))
@@ -486,7 +487,7 @@ async fn an_empty_input_is_an_object_without_fields() {
         input_schema_for::<Empty>(),
         json!({"type": "object", "additionalProperties": false})
     );
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let value = Clock.invoke(json!({}), Cx::for_test(&harness)).await.unwrap();
     assert_eq!(value.to_json().unwrap(), json!(0));
     let error = Clock.invoke(json!({"zone": "utc"}), Cx::for_test(&harness)).await;

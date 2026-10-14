@@ -24,6 +24,7 @@ use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
@@ -122,8 +123,7 @@ fn setup(
     trace: Arc<Trace>,
 ) -> (Harness, Agent, Arc<MemoryJournal>, Arc<ScriptedProvider>) {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder()
-        .journal(journal.clone())
+    let harness = Harness::builder(journal.clone())
         .config(RuntimeConfig {
             max_tool_concurrency: std::num::NonZeroUsize::new(1).unwrap(),
             ..Default::default()
@@ -562,7 +562,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
 
     let vm = vm()?;
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let child = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(WaitForCancel));
     let tool = Arc::new(SpawnAndReturn { child, spawned: Mutex::new(None) });
     let code = common::code_tool(vm, vec![tool.clone()]).build()?;
@@ -619,7 +619,7 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
 
     let finished = Arc::new(Mutex::new(None));
     let code = common::code_tool(vm()?, vec![Arc::new(Nap(finished.clone()))]).build()?;
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let started = std::time::Instant::now();
     let source =
         "const nap=tools.nap({}); const t=Date.now(); while(Date.now()-t<300){} return await nap;";

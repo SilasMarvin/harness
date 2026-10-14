@@ -124,7 +124,7 @@ impl Session {
     /// Every journal record of this agent, in sequence order, as
     /// [`Journal::load`](crate::Journal::load) returns them: those of earlier runs, before a
     /// resume, and of this one. A policy reads back the custom events it recorded with
-    /// [`Cx::record`] with [`Record::custom`]. Empty without a journal.
+    /// [`Cx::record`] with [`Record::custom`]. Empty with a [`NoopJournal`](crate::NoopJournal).
     pub fn records(&self) -> BoxStream<'static, Result<Record>> {
         self.cx.inner.rt.journal().load(self.cx.agent_id())
     }
@@ -134,8 +134,8 @@ impl Session {
         &self.tools
     }
 
-    /// Append `message` to the history. With a journal installed, returns once the message is
-    /// journaled; a failed write is an [`Error::Journal`] and leaves the history unchanged.
+    /// Append `message` to the history. Returns once the message is journaled; a failed write is an
+    /// [`Error::Journal`] and leaves the history unchanged.
     ///
     /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses and
     /// `message` is not a [`Role::Tool`] message.

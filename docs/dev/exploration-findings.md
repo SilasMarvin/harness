@@ -70,7 +70,7 @@ implemented and tested.
 
 - `Error` is `Clone` (I/O and serde errors are behind `Arc`), so a joined result can be returned again.
 - Dropping a `Harness` cancels its agents as shutdown does, without waiting. A temporary
-  `Harness::builder().build().spawn(..)` therefore stops its agent at the end of the statement.
+  `Harness::builder(Arc::new(NoopJournal)).build().spawn(..)` therefore stops its agent at the end of the statement.
 - `Service` answers a failed turn's request with the error's text, so a requester cannot tell an error
   from an answer by type. A structured reply would need a reply envelope in core.
 

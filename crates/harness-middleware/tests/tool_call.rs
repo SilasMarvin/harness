@@ -10,6 +10,7 @@ use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Harness;
 use harness_core::Middleware;
+use harness_core::NoopJournal;
 use harness_core::Part;
 use harness_core::Role;
 use harness_core::ToolCall;
@@ -44,7 +45,7 @@ async fn run_one_call(
     for tool in tools {
         agent = agent.tool(tool);
     }
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let msg = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
     assert_eq!(msg.text(), "done");
 

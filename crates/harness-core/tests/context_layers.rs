@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use harness_core::Event;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -66,8 +67,7 @@ impl Policy for Prepare {
 async fn runtime_wraps_agent_retries_write_once_and_semantic_noops_do_not_write() {
     let log = Arc::new(Mutex::new(vec![]));
     let journal = Arc::new(MemoryJournal::new());
-    let h = Harness::builder()
-        .journal(journal.clone())
+    let h = Harness::builder(journal.clone())
         .layer_context(Arc::new(Layer {
             name: "runtime",
             log: log.clone(),
@@ -120,7 +120,7 @@ impl Policy for Boundaries {
 async fn sampling_is_pure_and_hooks_require_completed_tool_cycle() {
     let log = Arc::new(Mutex::new(vec![]));
     let journal = Arc::new(MemoryJournal::new());
-    let h = Harness::builder().journal(journal.clone()).build();
+    let h = Harness::builder(journal.clone()).build();
     let p = Arc::new(ScriptedProvider::new([Step::tool_calls([
         ("a", "missing", serde_json::json!({})),
         ("b", "missing", serde_json::json!({})),
@@ -170,7 +170,7 @@ impl Policy for Recover {
 }
 #[tokio::test]
 async fn hook_and_validation_errors_leave_original_session_usable() {
-    let h = Harness::builder().build();
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = h
         .spawn(
             Agent::new(Arc::new(ScriptedProvider::new([Step::text("done")])), Arc::new(Recover))
@@ -216,10 +216,7 @@ impl Policy for AcceptRewrite {
 async fn core_checkpoints_layer_rewrites_of_system_and_latest_messages() {
     for index in [0, 1] {
         let journal = Arc::new(MemoryJournal::new());
-        let h = Harness::builder()
-            .journal(journal.clone())
-            .layer_context(Arc::new(Rewrite(index)))
-            .build();
+        let h = Harness::builder(journal.clone()).layer_context(Arc::new(Rewrite(index))).build();
         let mut handle = h
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(AcceptRewrite(index)))
@@ -268,7 +265,7 @@ impl Policy for PrepareError {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_or_an_interrupt_ends_a_context_layer_that_ignores_it() {
     for cancel in [true, false] {
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let started = Arc::new(tokio::sync::Notify::new());
         let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareError))
             .layer_context(Arc::new(Stuck(started.clone())));

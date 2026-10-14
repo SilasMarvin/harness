@@ -14,7 +14,7 @@ One agent with one typed tool, on any Anthropic-compatible API:
 use std::sync::Arc;
 
 use harness_anthropic::AnthropicBuilder;
-use harness_core::{Agent, Cx, Harness, Tool, ToolError};
+use harness_core::{Agent, Cx, Harness, NoopJournal, Tool, ToolError};
 use harness_policies::Chat;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -48,7 +48,8 @@ async fn main() -> anyhow::Result<()> {
     let agent =
         Agent::new(Arc::new(provider.build()?), Arc::new(Chat::new())).tool(Arc::new(Adder));
 
-    let harness = Harness::builder().build();
+    // NoopJournal keeps nothing; a JSONL or SQLite journal makes agents resumable.
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness.spawn(agent).prompt("What is 1234 + 5678?").execute().await?;
     println!("{}", handle.join().await?.text());
     harness.shutdown().await;

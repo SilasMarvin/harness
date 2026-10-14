@@ -1,7 +1,10 @@
 //! Public file and shell tool contracts.
+use std::sync::Arc;
+
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_core::Tool;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
@@ -22,7 +25,7 @@ fn structured(value: &harness_core::ToolValue) -> Value {
 #[tokio::test]
 async fn relative_paths_round_trip_utf8_with_exact_editing_and_paging() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let write = WriteFileTool::new(dir.path()).unwrap();
     let edit = EditFileTool::new(dir.path()).unwrap();
@@ -53,7 +56,7 @@ async fn relative_paths_round_trip_utf8_with_exact_editing_and_paging() {
 #[tokio::test]
 async fn file_limits_reject_growth_without_modifying_the_original() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let options = FileOptions { max_file_bytes: 4 };
     let write = WriteFileTool::with_options(dir.path(), options.clone()).unwrap();
@@ -78,7 +81,7 @@ async fn file_limits_reject_growth_without_modifying_the_original() {
 #[tokio::test]
 async fn cancelled_calls_do_not_write_or_spawn() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     cx.cancel_token().cancel();
     let write = WriteFileTool::new(dir.path()).unwrap();
@@ -97,7 +100,7 @@ async fn cancelled_calls_do_not_write_or_spawn() {
 #[tokio::test]
 async fn public_schemas_and_parsers_reject_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let tools: Vec<(Box<dyn DynTool>, Value)> = vec![
         (
@@ -127,7 +130,7 @@ async fn public_schemas_and_parsers_reject_unknown_fields() {
 #[tokio::test]
 async fn binary_and_oversized_reads_fail_and_output_limits_apply() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     std::fs::write(dir.path().join("binary"), [255]).unwrap();
     std::fs::write(dir.path().join("text"), "🦀".repeat(500)).unwrap();
@@ -195,7 +198,7 @@ fn invalid_configuration_fails_at_construction() {
 #[tokio::test]
 async fn bash_uses_explicit_environment_directory_and_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let bash = BashTool::with_options(
         dir.path(),
         BashOptions {
@@ -229,7 +232,7 @@ async fn symlink_edits_and_writes_preserve_target_permissions() {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let path = dir.path().join("target");
     std::fs::write(&path, "before").unwrap();
@@ -264,7 +267,7 @@ async fn non_utf8_working_directory_does_not_panic_after_write() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join(std::ffi::OsString::from_vec(vec![0xff]));
     std::fs::create_dir(&cwd).unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let out = WriteFileTool::new(&cwd)
         .unwrap()
@@ -290,7 +293,7 @@ async fn fifo_read_and_edit_fail_without_blocking_other_mutations() {
     let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // SAFETY: path is a NUL-terminated name within the temporary directory.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let read = ReadFileTool::new(dir.path()).unwrap();
     let edit = EditFileTool::new(dir.path()).unwrap();
@@ -332,7 +335,7 @@ async fn fifo_read_and_edit_fail_without_blocking_other_mutations() {
 async fn edit_batch_contract_and_failures_leave_original_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let edit = EditFileTool::new(dir.path()).unwrap();
     assert_eq!(edit.name(), "edit");
@@ -392,7 +395,7 @@ async fn edit_rejects_missing_nonregular_binary_and_oversized_files() {
     std::fs::create_dir(dir.path().join("directory")).unwrap();
     std::fs::write(dir.path().join("binary"), [255]).unwrap();
     std::fs::write(dir.path().join("large"), "abcde").unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let edit = EditFileTool::with_options(dir.path(), FileOptions { max_file_bytes: 4 }).unwrap();
     for (path, kind) in [
@@ -417,7 +420,7 @@ async fn edit_rejects_missing_nonregular_binary_and_oversized_files() {
 async fn a_guard_can_resolve_an_edit_and_preview_its_result() {
     let dir = tempfile::tempdir().unwrap();
     let canonical = dir.path().canonicalize().unwrap();
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let edit = EditFileTool::new(dir.path()).unwrap();
     std::fs::write(dir.path().join("file"), "one\ntwo\n").unwrap();

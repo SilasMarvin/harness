@@ -408,7 +408,7 @@ async fn runtime_resume_and_trait_objects_work_with_sqlite() {
     let path = dir.path().join("journal.db");
     let id = {
         let journal: Arc<dyn Journal> = Arc::new(open(&path).await);
-        let harness = Harness::builder().journal(journal).build();
+        let harness = Harness::builder(journal).build();
         let agent = Agent::new(
             Arc::new(ScriptedProvider::new(vec![Step::text("answer")])),
             Arc::new(Answer),
@@ -424,7 +424,7 @@ async fn runtime_resume_and_trait_objects_work_with_sqlite() {
     let cursors: Arc<dyn ConsumerCursors> = db.clone();
     assert!(!reader.scan(0).try_collect::<Vec<_>>().await.unwrap().is_empty());
     assert_eq!(cursors.advance_cursor("reader", 0).await.unwrap(), 0);
-    let harness = Harness::builder().journal(db).build();
+    let harness = Harness::builder(db).build();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut resumed =
         harness.resume(id, Agent::new(provider.clone(), Arc::new(Answer))).execute().await.unwrap();
@@ -501,7 +501,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("checkpoint.db");
     let db = Arc::new(open(&path).await);
-    let harness = Harness::builder().journal(db.clone()).build();
+    let harness = Harness::builder(db.clone()).build();
     let seed = vec![
         Message::user("old"),
         Message::assistant("old answer"),
@@ -531,7 +531,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
         assert!(harness_core::transcript(full).iter().any(|m| m.text() == "old"));
         let history = harness_core::history(resume).unwrap();
         assert_eq!(serde_json::to_value(&history).unwrap(), expected);
-        let harness = Harness::builder().journal(db.clone()).build();
+        let harness = Harness::builder(db.clone()).build();
         let mut handle = harness
             .resume(id, Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(Answer)))
             .execute()
@@ -611,8 +611,8 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
-    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
-    let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let first = Harness::builder(Arc::new(open(&path).await)).build();
+    let second = Harness::builder(Arc::new(open(&path).await)).build();
 
     let mut running = first.spawn(agent()).execute().await.unwrap();
     let id = running.id();
@@ -640,9 +640,9 @@ async fn abandoning_an_agent_another_runtime_runs_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
-    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let first = Harness::builder(Arc::new(open(&path).await)).build();
     let reader = open(&path).await;
-    let second = Harness::builder().journal(Arc::new(reader.clone())).build();
+    let second = Harness::builder(Arc::new(reader.clone())).build();
 
     let mut running = first.spawn(agent()).execute().await.unwrap();
     let id = running.id();
@@ -702,7 +702,7 @@ async fn abandoning_an_agent_another_runtime_finished_after_the_read_fails() {
     other.append(&[finished(id)]).await.unwrap();
 
     let journal = Arc::new(StaleReads { db: db.clone(), stale });
-    let harness = harness_core::Harness::builder().journal(journal).build();
+    let harness = harness_core::Harness::builder(journal).build();
     let err = harness.abandon(id).await.unwrap_err();
     let message = format!("agent {id} has already finished");
     assert!(matches!(&err, Error::Journal(e) if e.contains(&message)), "got: {err:?}");
@@ -740,8 +740,8 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
-    let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
-    let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
+    let first = Harness::builder(Arc::new(open(&path).await)).build();
+    let second = Harness::builder(Arc::new(open(&path).await)).build();
     let mut running = first.spawn(agent()).prompt("hello").execute().await.unwrap();
     let id = running.id();
 

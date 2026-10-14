@@ -227,8 +227,7 @@ Wiring it up:
 ```rust
 let budget = Arc::new(Budget::new().max_depth(3).max_tokens(500_000));
 
-let harness = Harness::builder()
-    .journal(journal)                       // durable history
+let harness = Harness::builder(journal)    // durable history
     .layer_spawn(budget.clone())            // every spawn in this runtime
     .layer_model(budget)                    // every model call in this runtime
     .build();

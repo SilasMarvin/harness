@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::ScriptedProvider;
 
@@ -26,7 +27,7 @@ async fn every_reference_policy_runs_context_layers_before_sampling() {
     ];
     for policy in policies {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let provider = Arc::new(ScriptedProvider::new([harness_testing::Step::text("{}")]));
         let mut handle = harness
             .spawn(

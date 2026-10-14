@@ -15,6 +15,7 @@ use anyhow::Result;
 use harness_anthropic::AnthropicBuilder;
 use harness_core::Agent;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_policies::StructuredOutput;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -51,7 +52,7 @@ async fn main() -> Result<()> {
         });
     let agent = Agent::new(provider, Arc::new(policy));
 
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let prompt = format!("Plan {DAYS} days in {city}.");
     let mut handle = harness.spawn(agent).prompt(prompt).execute().await?;
     let reply = handle.join().await?;

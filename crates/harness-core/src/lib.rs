@@ -24,7 +24,9 @@
 //! use std::sync::Arc;
 //!
 //! use async_trait::async_trait;
-//! use harness_core::{Agent, Cx, Harness, Message, Policy, Result, Session, Tool, ToolError};
+//! use harness_core::{
+//!     Agent, Cx, Harness, Message, NoopJournal, Policy, Result, Session, Tool, ToolError,
+//! };
 //! use harness_testing::{ScriptedProvider, Step};
 //! use schemars::JsonSchema;
 //! use serde::Deserialize;
@@ -74,7 +76,7 @@
 //! ]));
 //! let agent = Agent::new(provider, Arc::new(UntilDone)).tool(Arc::new(Adder));
 //!
-//! let harness = Harness::builder().build();
+//! let harness = Harness::builder(Arc::new(NoopJournal)).build();
 //! let mut handle = harness.spawn(agent).prompt("What is 2 + 3?").execute().await?;
 //! assert_eq!(handle.join().await?.text(), "2 + 3 = 5");
 //! harness.shutdown().await;

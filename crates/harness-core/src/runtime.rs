@@ -27,7 +27,6 @@ use crate::event_bus::EventBus;
 use crate::event_bus::Events;
 use crate::id::AgentId;
 use crate::journal::Journal;
-use crate::journal::NoopJournal;
 use crate::journal::Record;
 use crate::mailbox::Endpoint;
 use crate::mailbox::Mailbox;
@@ -139,10 +138,12 @@ pub struct Harness {
 }
 
 impl Harness {
-    /// A builder with no journal, extensions, or middleware.
-    pub fn builder() -> HarnessBuilder {
+    /// A builder that journals every agent's durable events to `journal`, with no extensions or
+    /// middleware. Pass [`NoopJournal`](crate::NoopJournal) to journal nothing, so that nothing can
+    /// be resumed.
+    pub fn builder(journal: Arc<dyn Journal>) -> HarnessBuilder {
         HarnessBuilder {
-            journal: None,
+            journal,
             extensions: Extensions::default(),
             spawn_mw: Vec::new(),
             model_mw: Vec::new(),
@@ -251,7 +252,7 @@ impl Drop for Harness {
 
 /// Configures a [`Harness`].
 pub struct HarnessBuilder {
-    journal: Option<Arc<dyn Journal>>,
+    journal: Arc<dyn Journal>,
     extensions: Extensions,
     spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
@@ -261,13 +262,6 @@ pub struct HarnessBuilder {
 }
 
 impl HarnessBuilder {
-    /// Journal every agent's durable events to `j`. Without one, the runtime uses
-    /// [`NoopJournal`] and nothing can be resumed.
-    pub fn journal(mut self, j: Arc<dyn Journal>) -> Self {
-        self.journal = Some(j);
-        self
-    }
-
     /// Register a value every agent in this runtime can read via
     /// [`Cx::extension`](crate::Cx::extension).
     pub fn extension<T: Send + Sync + 'static>(mut self, value: T) -> Self {
@@ -328,9 +322,7 @@ impl HarnessBuilder {
             live_agents,
             config,
             root: CancelScope::new(),
-            journal: parking_lot::RwLock::new(
-                self.journal.unwrap_or_else(|| Arc::new(NoopJournal)),
-            ),
+            journal: parking_lot::RwLock::new(self.journal),
             router: Arc::new(Router::default()),
             tasks: TaskTracker::new(),
             shutting_down: AtomicBool::new(false),

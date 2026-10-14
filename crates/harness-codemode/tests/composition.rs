@@ -20,6 +20,7 @@ use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
@@ -183,8 +184,7 @@ fn wrapper(vm: &Arc<Vm>, name: &str, tools: &[Arc<dyn DynTool>]) -> Result<Arc<d
     Ok(Arc::new(common::code_tool(vm.clone(), tools.to_vec()).name(name).build()?))
 }
 fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> Harness {
-    let mut builder = Harness::builder()
-        .journal(journal.clone())
+    let mut builder = Harness::builder(journal.clone())
         .config(RuntimeConfig {
             max_tool_concurrency: std::num::NonZeroUsize::new(2).unwrap(),
             ..Default::default()
@@ -557,7 +557,7 @@ impl Policy for RunsCode {
 async fn a_policy_can_run_a_code_tool() -> Result<()> {
     let code = harness_codemode::CodeTool::builder(vm()?).tool(Arc::new(EchoTool)).build()?;
     let tools = Arc::new(harness_core::ToolSet::new(vec![Arc::new(code)]).unwrap());
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(RunsCode(tools)));
     let answer = harness.spawn(agent).execute().await?.join().await?;
     harness.shutdown().await;

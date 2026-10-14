@@ -158,6 +158,7 @@ mod tests {
     use harness_core::DynTool;
     use harness_core::Harness;
     use harness_core::Message;
+    use harness_core::NoopJournal;
     use harness_core::Role;
     use harness_core::Text;
     use harness_core::ToolUse;
@@ -230,7 +231,7 @@ mod tests {
                 .with_text("summary 2"),
         ]));
         let tool = ReviewTool::new(combined, DEFAULT_REVIEW_SYSTEM_PROMPT);
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let out =
             tool.invoke(json!({ "task": "design the review API" }), cx).await.expect("review call");
@@ -246,7 +247,7 @@ mod tests {
     async fn review_tool_validates_task_non_empty() {
         let provider = Arc::new(ScriptedProvider::new([]));
         let tool = ReviewTool::new(provider, DEFAULT_REVIEW_SYSTEM_PROMPT);
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let err = tool
             .invoke(json!({ "task": "  " }), cx)

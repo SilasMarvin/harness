@@ -605,7 +605,7 @@ async fn run_case(plan: Plan) {
         max_tool_concurrency: NonZeroUsize::new(plan.concurrency).unwrap(),
         ..Default::default()
     };
-    let harness = Harness::builder().journal(journal.clone()).config(config).build();
+    let harness = Harness::builder(journal.clone()).config(config).build();
     let provider = Arc::new(ScriptedProvider::new(script(&plan.steps, 0)));
 
     let parent = probe.parent.get_or_init(|| Cx::for_test(&harness));
@@ -700,7 +700,7 @@ async fn run_case(plan: Plan) {
         script(rest, consumed).into_iter().chain([Step::text("resumed final")]),
     ));
     let (resumed_probe, _) = Probe::new(None);
-    let harness = Harness::builder().journal(memory.clone()).build();
+    let harness = Harness::builder(memory.clone()).build();
     let mut resumed = harness
         .resume(id, agent(resumed_provider.clone(), &resumed_probe))
         .execute()

@@ -10,6 +10,7 @@ use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::ToolError;
 use harness_core::ToolResult;
@@ -80,7 +81,7 @@ fn result_of(handle: &AgentHandle, id: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_fails_when_interrupted_and_resumes_from_its_history() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step()]));
     let mut handle =
@@ -100,7 +101,7 @@ async fn chat_fails_when_interrupted_and_resumes_from_its_history() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn structured_output_fails_when_interrupted() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step()]));
     let policy = StructuredOutput::<u32>::new();
@@ -115,7 +116,7 @@ async fn structured_output_fails_when_interrupted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_next() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
@@ -152,7 +153,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
 
 #[tokio::test(flavor = "multi_thread")]
 async fn collaborative_waits_for_a_delivery_after_an_interrupt() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step(), Step::text("done")]));
@@ -186,7 +187,7 @@ async fn yields(n: u64) {
 async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resumes() {
     for i in 0..60 {
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let provider = Arc::new(ScriptedProvider::new([
             Step::tool_call("c1", "echo", json!({"text": "a"})),
             Step::text("done"),
@@ -220,7 +221,7 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let steps = (0..120).map(|i| Step::text(format!("answer {i}")));
     let provider = Arc::new(ScriptedProvider::new(steps));

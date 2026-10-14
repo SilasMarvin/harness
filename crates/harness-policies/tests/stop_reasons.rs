@@ -5,6 +5,7 @@ use harness_core::Agent;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::StopReason;
@@ -22,7 +23,7 @@ use serde_json::json;
 /// calls it made.
 async fn run(policy: Arc<dyn Policy>, steps: Vec<Step>) -> (Result<Arc<Message>>, usize) {
     let provider = Arc::new(ScriptedProvider::new(steps));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join())
@@ -90,7 +91,7 @@ fn cut_off(text: &str) -> Step {
 async fn a_cut_off_reply_is_continued_with_a_prompt() {
     for (name, policy) in policies() {
         let provider = Arc::new(ScriptedProvider::new(vec![cut_off("par"), Step::text("tial")]));
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let agent = Agent::new(provider.clone(), policy);
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.expect(name).text(), "tial", "{name}");
@@ -125,7 +126,7 @@ async fn the_bound_counts_cut_off_replies_in_a_row() {
             Step::text("done"),
         ];
         let provider = Arc::new(ScriptedProvider::new(steps));
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let result = handle.join().await;
@@ -141,7 +142,7 @@ async fn the_bound_counts_cut_off_replies_in_a_row() {
             Step::text("done"),
         ];
         let provider = Arc::new(ScriptedProvider::new(steps));
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.expect(name).text(), "done", "{name}");
@@ -187,7 +188,7 @@ async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
             Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(StopReason::Refusal),
         ]));
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let id = handle.id();
@@ -203,7 +204,7 @@ async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_again() {
-    let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
     for (first, expected) in [(Step::text("done"), Ok("done")), (cut_short(), Err(()))] {
         let chat = Chat::new().max_continuations(0);
         let agent = Agent::new(Arc::new(ScriptedProvider::new(vec![first])), Arc::new(chat));
@@ -238,7 +239,7 @@ fn cut_short() -> Step {
 async fn a_tool_use_stop_without_tool_uses_fails() {
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::text("hmm").stop(StopReason::ToolUse)]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness
         .spawn(Agent::new(provider, Arc::new(Chat::new())))
         .prompt("go")

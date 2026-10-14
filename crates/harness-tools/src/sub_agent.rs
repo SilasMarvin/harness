@@ -129,6 +129,7 @@ mod tests {
     use harness_core::ModelCall;
     use harness_core::ModelCallReq;
     use harness_core::Next;
+    use harness_core::NoopJournal;
     use harness_core::Outcome;
     use harness_core::Policy;
     use harness_core::Session;
@@ -231,8 +232,9 @@ mod tests {
             .params(Default::default())
             .tool(task);
 
-        let harness =
-            Harness::builder().layer_model(Arc::new(ParentMw(parent_hits.clone()))).build();
+        let harness = Harness::builder(Arc::new(NoopJournal))
+            .layer_model(Arc::new(ParentMw(parent_hits.clone())))
+            .build();
 
         let _ = harness.spawn(parent).prompt("go").execute().await.unwrap().join().await.unwrap();
 
@@ -291,7 +293,7 @@ mod tests {
             .params(Default::default())
             .tool(task);
 
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let _ = harness.spawn(parent).prompt("go").execute().await.unwrap().join().await.unwrap();
 
         assert_eq!(
@@ -311,7 +313,7 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat::new())).layer_spawn(budget);
 
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let result = harness.spawn(agent).prompt("go").execute().await;
 
         let err = match result {
@@ -332,7 +334,7 @@ mod tests {
         let agent = Agent::new(provider, Arc::new(Chat::new()));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let out = tool.invoke(json!({ "prompt": "do the thing" }), cx).await.expect("task call");
         assert_eq!(out.to_json().unwrap()["reply"], "sub-agent reply");
@@ -362,7 +364,7 @@ mod tests {
         let main = Agent::new(provider.clone(), Arc::new(Chat::new()))
             .tool(Arc::new(TaskTool::new("task", "Delegate a task.", worker)));
 
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let mut handle = harness.spawn(main).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "done");
         let requests = provider.requests();
@@ -398,7 +400,7 @@ mod tests {
         let agent = Agent::new(provider, Arc::new(Chat::new()));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let error = tool
             .invoke(json!({ "prompt": "x" }), Cx::for_test(&harness))
             .await
@@ -447,7 +449,7 @@ mod tests {
         let reports = Arc::new(Reports::default());
         let agent = Agent::new(Arc::new(ScriptedProvider::new([])), reports.clone());
         let tool = TaskTool::new("task", "Delegate a task.", agent);
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let out = tool.invoke(json!({ "prompt": "x" }), Cx::for_test(&harness)).await.unwrap();
         let id = reports.0.lock().unwrap().expect("the sub-agent ran").to_string();
         assert_eq!(
@@ -475,7 +477,7 @@ mod tests {
         let agent =
             Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Waits(started.clone())));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let call = tool.invoke(json!({ "prompt": "x" }), cx.clone());
         let (result, ()) = tokio::join!(call, async {
@@ -492,7 +494,7 @@ mod tests {
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let budget = Arc::new(harness_middleware::Budget::new().max_depth(0));
-        let harness = Harness::builder().layer_spawn(budget).build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).layer_spawn(budget).build();
         let cx = Cx::for_test(&harness);
         let err = tool.invoke(json!({ "prompt": "x" }), cx).await.expect_err("spawn must fail");
         let msg = err.to_string();
@@ -507,7 +509,7 @@ mod tests {
         let agent = Agent::new(provider, Arc::new(Chat::new()));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let err = tool.invoke(json!({}), cx).await.expect_err("missing prompt must be rejected");
         let msg = err.to_string();
@@ -524,7 +526,7 @@ mod tests {
         let agent = Agent::new(provider, Arc::new(Chat::new()));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
-        let harness = Harness::builder().build();
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let err = tool
             .invoke(json!({ "prompt": "   " }), cx)

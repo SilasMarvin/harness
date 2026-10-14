@@ -9,6 +9,7 @@ use common::ToolLoop;
 use harness_core::Agent;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 
@@ -16,7 +17,7 @@ use harness_testing::Step;
 async fn single_turn_no_tools() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello world").streamed()]));
 
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let mut handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
@@ -34,7 +35,7 @@ async fn single_turn_no_tools() {
 async fn chat_emits_expected_event_sequence() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").streamed()]));
 
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let rx = harness.subscribe();
 
     let agent = Agent::new(provider, Arc::new(ToolLoop));
@@ -62,7 +63,7 @@ async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
         Step::text("done"),
     ]));
     let journal = Arc::new(harness_testing::MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -84,7 +85,7 @@ async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
 #[tokio::test]
 async fn each_attempt_reports_the_providers_model() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok")]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let rx = harness.subscribe();
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -114,7 +115,7 @@ async fn the_handle_sums_the_agents_model_calls() {
         Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).usage(usage(10, 2, 0)),
         Step::text("done").usage(usage(5, 1, 7)),
     ]));
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();

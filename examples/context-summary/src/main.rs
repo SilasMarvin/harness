@@ -14,7 +14,7 @@ use harness_testing::Step;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let summarizer = Arc::new(ScriptedProvider::new([Step::text(
         "The user requested a draft itinerary. It remains pending; the assistant only acknowledged it.",
     )]));

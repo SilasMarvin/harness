@@ -18,6 +18,7 @@ use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
@@ -132,7 +133,7 @@ fn spawned_lineages(journal: &MemoryJournal, id: AgentId) -> Vec<(Lineage, bool)
 #[tokio::test(flavor = "multi_thread")]
 async fn local_children_and_grandchildren_carry_their_lineage() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let seen = Seen::default();
     let policy = Nest { seen: seen.clone(), levels: 3 };
     harness.spawn(agent(policy)).prompt("").execute().await.unwrap().join().await.unwrap();
@@ -153,8 +154,9 @@ async fn local_children_and_grandchildren_carry_their_lineage() {
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_middleware_sees_each_sub_agents_depth_and_can_reject_it() {
     let depths = Depths::default();
-    let harness =
-        Harness::builder().layer_spawn(Arc::new(MaxDepth { max: 3, seen: depths.clone() })).build();
+    let harness = Harness::builder(Arc::new(NoopJournal))
+        .layer_spawn(Arc::new(MaxDepth { max: 3, seen: depths.clone() }))
+        .build();
     let seen = Seen::default();
     let policy = Nest { seen: seen.clone(), levels: 4 };
     let mut handle = harness.spawn(agent(policy)).prompt("").execute().await.unwrap();
@@ -172,7 +174,7 @@ async fn spawn_middleware_sees_each_sub_agents_depth_and_can_reject_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_restores_the_lineage_of_a_sub_agent() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let seen = Seen::default();
     let policy = Nest { seen: seen.clone(), levels: 2 };
     harness.spawn(agent(policy)).prompt("").execute().await.unwrap().join().await.unwrap();
@@ -198,7 +200,7 @@ async fn resume_restores_the_lineage_of_a_sub_agent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_is_journaled_as_shut_down_and_a_cancel_as_cancelled() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let causes = Causes::default();
     let policy = AwaitCancel { child: true, causes: causes.clone() };
     let cancelled = harness.spawn(agent(policy.clone())).prompt("").execute().await.unwrap();
@@ -245,7 +247,7 @@ async fn shutdown_is_journaled_as_shut_down_and_a_cancel_as_cancelled() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_a_test_cx_cancels_only_it_and_its_sub_agents() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let causes = Causes::default();
     let bystander = AwaitCancel { child: false, causes: causes.clone() };
     let mut bystander = harness.spawn(agent(bystander)).prompt("").execute().await.unwrap();
@@ -287,7 +289,7 @@ fn finish_cause(journal: &MemoryJournal, id: AgentId) -> Option<Stop> {
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_finished_records_the_cancel_cause_whatever_the_policy_returned() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
 
     let normal = agent(Nest { seen: Seen::default(), levels: 1 });
     let mut normal = harness.spawn(normal).prompt("").execute().await.unwrap();
@@ -313,7 +315,7 @@ async fn agent_finished_records_the_cancel_cause_whatever_the_policy_returned() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
     let journal = Arc::new(MemoryJournal::new());
-    let first = Harness::builder().journal(journal.clone()).build();
+    let first = Harness::builder(journal.clone()).build();
     let causes = Causes::default();
     let policy = AwaitCancel { child: true, causes: causes.clone() };
     let parent = first.spawn(agent(policy)).prompt("").execute().await.unwrap();
@@ -335,7 +337,7 @@ async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
     let child_id = causes.lock().unwrap().iter().map(|(id, _)| *id).find(|id| *id != parent_id);
     let child_id = child_id.expect("the child stopped");
 
-    let restarted = Harness::builder().journal(journal.clone()).build();
+    let restarted = Harness::builder(journal.clone()).build();
     let causes = Causes::default();
     let waiting = || agent(AwaitCancel { child: false, causes: causes.clone() });
     let mut parent = restarted.resume(parent_id, waiting()).execute().await.unwrap();
@@ -352,7 +354,7 @@ async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_spawned_names_the_concrete_policy() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let policy = Nest { seen: Seen::default(), levels: 1 };
     let mut handle = harness.spawn(agent(policy)).prompt("").execute().await.unwrap();
     let id = handle.id();
@@ -373,7 +375,7 @@ async fn agent_spawned_names_the_concrete_policy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_are_cancelled_by_id_from_an_endpoint_or_another_agent() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let causes = Causes::default();
     let main = harness.endpoint();
     let waiting = |child| agent(AwaitCancel { child, causes: causes.clone() });
@@ -401,7 +403,7 @@ async fn agents_are_cancelled_by_id_from_an_endpoint_or_another_agent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_an_id_with_no_running_agent_fails() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let cx = Cx::for_test(&harness);
     let mailbox = harness.mailbox();

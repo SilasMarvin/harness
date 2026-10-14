@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::ToolLoop;
 use harness_core::Event;
+use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -102,7 +103,7 @@ fn appended_at(records: &[Record], agent: AgentId, role: Role) -> u64 {
 #[tokio::test]
 async fn a_calls_sub_agents_are_cancelled_and_waited_for_before_its_result_is_appended() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let tool = Arc::new(SpawnTool::new(false, false));
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![("c1", "spawn", json!({}))]),
@@ -127,7 +128,7 @@ async fn a_calls_sub_agents_are_cancelled_and_waited_for_before_its_result_is_ap
 #[tokio::test]
 async fn a_detached_sub_agent_outlives_the_call_and_its_parent() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let tool = Arc::new(SpawnTool::new(true, false));
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![("c1", "spawn", json!({}))]),
@@ -147,7 +148,7 @@ async fn a_detached_sub_agent_outlives_the_call_and_its_parent() {
 #[tokio::test]
 async fn a_stopped_calls_sub_agents_finish_before_its_cancelled_result() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let tool = Arc::new(SpawnTool::new(false, true));
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
@@ -206,7 +207,7 @@ impl DynTool for SpawnSlowStop {
 #[tokio::test]
 async fn a_call_that_returned_keeps_its_result_when_cancelled_while_its_sub_agents_stop() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let stopping = Arc::new(Notify::new());
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
@@ -258,7 +259,7 @@ impl Policy for NoticeCancel {
 #[tokio::test]
 async fn dropping_dispatch_cancels_its_calls_sub_agents_and_the_agent_finishes_after_them() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let cancelled = Arc::new(Notify::new());
     let tool = Arc::new(SpawnTool::new(false, true));
     let spawn_noticing =
@@ -318,7 +319,7 @@ impl Policy for SpawnAndFinish {
 #[tokio::test]
 async fn an_agent_finishes_only_after_its_sub_agents() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new([])),
         Arc::new(SpawnAndFinish(Arc::new(Notify::new()))),
@@ -355,7 +356,7 @@ impl DynTool for KeepCx {
 
 #[tokio::test]
 async fn spawning_through_a_finished_calls_context_fails() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let kept = Arc::new(Mutex::new(None));
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![("c1", "keep", json!({}))]),
@@ -403,7 +404,7 @@ impl Middleware<ContextUpdate> for SpawnInContextUpdate {
 #[tokio::test]
 async fn sub_agents_of_model_and_context_middleware_end_with_their_call() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let (model_child, context_child) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new([Step::text("done")])), Arc::new(ToolLoop))
@@ -446,7 +447,7 @@ impl DynTool for SpawnForAgent {
 #[tokio::test]
 async fn a_sub_agent_that_outlives_its_call_ends_with_the_agent() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let spawned = Arc::new(Mutex::new(None));
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![("c1", "helper", json!({}))]),
@@ -467,7 +468,7 @@ async fn a_sub_agent_that_outlives_its_call_ends_with_the_agent() {
 #[tokio::test]
 async fn shutdown_during_a_call_stops_its_sub_agents_as_shut_down() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let tool = Arc::new(SpawnTool::new(false, true));
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
@@ -487,7 +488,7 @@ async fn shutdown_during_a_call_stops_its_sub_agents_as_shut_down() {
 
 #[tokio::test]
 async fn a_spawn_into_a_call_that_ended_before_shutdown_reads_cancelled() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let kept = Arc::new(Mutex::new(None));
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![("c1", "keep", json!({}))]),
@@ -536,7 +537,7 @@ impl DynTool for SpawnNested {
 #[tokio::test]
 async fn a_call_waits_for_sub_agents_at_every_depth() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder().journal(journal.clone()).build();
+    let harness = Harness::builder(journal.clone()).build();
     let ids = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![("c1", "nested", json!({}))]),
@@ -587,7 +588,7 @@ impl DynTool for SpawnInBackground {
 async fn every_sub_agent_admitted_before_a_call_closes_finishes_before_its_result() {
     for _ in 0..20 {
         let journal = Arc::new(MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
+        let harness = Harness::builder(journal.clone()).build();
         let ids = Arc::new(Mutex::new(Vec::new()));
         let provider = Arc::new(ScriptedProvider::new([
             Step::tool_calls(vec![("c1", "flood", json!({}))]),

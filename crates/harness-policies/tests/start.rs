@@ -6,6 +6,7 @@ use harness_core::AgentHandle;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
@@ -37,7 +38,7 @@ async fn finished(handle: Result<AgentHandle>) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_tells_instructions_answers_and_restored_input_apart() {
-    let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
     assert_eq!(finished(harness.spawn(report()).execute().await).await, "NoInput");
 
     let mut instructed = harness.spawn(report().instructions("be brief")).execute().await.unwrap();
@@ -63,7 +64,7 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_and_structured_output_need_a_prompt_besides_instructions() {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let policies: [Arc<dyn Policy>; 2] =
         [Arc::new(Chat::new()), Arc::new(StructuredOutput::<serde_json::Value>::new())];
     for policy in policies {

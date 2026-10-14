@@ -5,6 +5,7 @@
 //!
 //! use harness_core::Agent;
 //! use harness_core::Harness;
+//! use harness_core::NoopJournal;
 //! use harness_policies::Chat;
 //! use harness_skills::Skill;
 //! use harness_skills::Skills;
@@ -20,7 +21,7 @@
 //! let agent = Agent::new(provider, Arc::new(Chat::new()))
 //!     .instructions(skills.instructions("You are a Rust reviewer."))
 //!     .tool(Arc::new(skills));
-//! let harness = Harness::builder().build();
+//! let harness = Harness::builder(Arc::new(NoopJournal)).build();
 //! let mut handle = harness.spawn(agent).prompt("Review this change.").execute().await?;
 //! let reply = handle.join().await?;
 //! # Ok(())
