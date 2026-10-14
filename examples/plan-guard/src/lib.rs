@@ -1,44 +1,52 @@
 //! The plan guard: a coding agent whose every write is checked against a plan by a judge, and a
 //! tool that asks a human to amend the plan.
 //!
-//! [`coder`] builds the agent. Its tool chain runs [`Guard`] through `Approval`: every
-//! `write_file`, `edit`, and `bash` call goes to a fresh judge agent (a
-//! `StructuredOutput<Verdict>`) that lists the changes the call makes, and a call with a change
-//! no plan step covers fails with the judge's reason.
+//! [`coder`] builds the agent. [`Guard`] is tool middleware: every `write_file`, `edit`, and
+//! `bash` call goes to a fresh judge agent (a `StructuredOutput<Verdict>`) that lists the changes
+//! the call makes, and a call with a change no plan step covers fails with the judge's reason
+//! before it runs.
 //! [`AmendPlan`] hands a proposed change to a [`Reviewer`]; only an approved one changes the
 //! [`Plan`]. Each verdict and amendment is recorded as a durable [`Checked`] or [`Amended`] event.
 
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::CustomEvent;
 use harness_core::Cx;
+use harness_core::Lifetime;
+use harness_core::Middleware;
 use harness_core::ModelParams;
+use harness_core::Next;
 use harness_core::Provider;
 use harness_core::Tool;
+use harness_core::ToolCall;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
-use harness_middleware::Approval;
-use harness_middleware::Approver;
-use harness_middleware::TurnLimit;
+use harness_core::ToolValue;
+use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
 use harness_policies::StructuredOutput;
+use harness_policies::Turns;
+use harness_tools::BashOptions;
 use harness_tools::BashTool;
+use harness_tools::EditFileInput;
 use harness_tools::EditFileTool;
+use harness_tools::FileOptions;
+use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
+use harness_tools::WriteFileInput;
 use harness_tools::WriteFileTool;
+use harness_tools::apply_edits;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value;
+use similar::TextDiff;
 use tokio::sync::Mutex;
-
-use crate::diff::diff;
-
-mod diff;
 
 /// The judge agent's name.
 pub const JUDGE: &str = "judge";
@@ -196,13 +204,16 @@ pub trait Reviewer: Send + Sync {
 pub struct Guard {
     plan: Arc<Mutex<Plan>>,
     task: String,
-    root: PathBuf,
     judge: Arc<dyn Provider>,
+    edit: Arc<EditFileTool>,
+    write: Arc<WriteFileTool>,
 }
 
 impl Guard {
     fn judge_agent(&self, steps: usize) -> Agent {
-        let policy = StructuredOutput::<Verdict>::new().check(move |v| {
+        let turns = turns(OnMaxTokens::Fail, 3);
+        let attempts = NonZeroU32::new(3).unwrap();
+        let policy = StructuredOutput::<Verdict>::new(turns, attempts).check(move |v, _| {
             if let Some(n) = v
                 .changes
                 .iter()
@@ -216,21 +227,20 @@ impl Guard {
                 false => Ok(()),
             }
         });
-        let mut params = ModelParams::default();
-        params.extra.insert("thinking".into(), serde_json::json!({"type": "disabled"}));
         Agent::new(self.judge.clone(), Arc::new(policy))
             .name(JUDGE)
             .instructions(JUDGE_INSTRUCTIONS)
-            .params(params)
+            .params(ModelParams::new().disable_thinking())
     }
 
-    async fn verdict(&self, req: &ToolCallReq, write: String) -> Verdict {
+    async fn verdict(&self, cx: &Cx, write: String) -> Verdict {
         let plan = self.plan.lock().await.clone();
         let prompt =
             format!("The plan:\n{plan}\nThe task: {}\n\nThe proposed write:\n{write}", self.task);
         let judged = async {
-            let judge = req.cx.spawn(self.judge_agent(plan.steps.len())).prompt(prompt);
-            let reply = judge.execute().await?.join().await?;
+            let judge = self.judge_agent(plan.steps.len());
+            let reply =
+                cx.spawn(judge, Lifetime::Call).prompt(prompt).execute().await?.join().await?;
             Ok::<_, anyhow::Error>(StructuredOutput::<Verdict>::parse(&reply)?)
         };
         judged.await.unwrap_or_else(|e| Verdict {
@@ -239,65 +249,59 @@ impl Guard {
         })
     }
 
-    fn describe(&self, name: &str, input: &Value) -> (String, String) {
-        let path = input["file_path"].as_str().unwrap_or_default().to_string();
-        let shown = match name {
+    /// The call's subject (its file or command) and what the judge is shown of it; `None` for a
+    /// call that is not a write, or that fails without changing anything, such as an edit whose
+    /// `old_text` is not in the file.
+    fn describe(&self, req: &ToolCallReq) -> Option<(String, String)> {
+        let input = req.input.clone();
+        match req.name.as_str() {
             "bash" => {
-                let command = input["command"].as_str().unwrap_or_default().to_string();
-                return (command.clone(), format!("tool: bash\ncommand: {command}"));
+                let command = input["command"].as_str()?;
+                Some((command.into(), format!("tool: bash\ncommand: {command}")))
             }
             "edit" => {
-                let edits: Vec<(&str, &str)> = input["edits"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|e| {
-                        (e["oldText"].as_str().unwrap_or(""), e["newText"].as_str().unwrap_or(""))
-                    })
-                    .collect();
-                let current = std::fs::read_to_string(self.root.join(&path)).unwrap_or_default();
-                let edited = edits.iter().try_fold(current.clone(), |text, (old, new)| {
-                    (!old.is_empty() && text.contains(old)).then(|| text.replacen(old, new, 1))
-                });
-                let shown = match edited {
-                    Some(edited) => diff(&current, &edited),
-                    None => edits.iter().map(|(old, new)| diff(old, new)).collect(),
-                };
-                format!("tool: edit\nfile: {path}\n```diff\n{shown}```")
+                let EditFileInput { file_path, edits } = serde_json::from_value(input).ok()?;
+                let current = std::fs::read_to_string(self.edit.resolve_path(&file_path).ok()?);
+                let current = current.ok()?;
+                let edited = apply_edits(&current, &edits, FileOptions::default().max_file_bytes);
+                let diff = diff(&current, &edited.ok()?);
+                let path = file_path.display().to_string();
+                Some((path.clone(), format!("tool: edit\nfile: {path}\n```diff\n{diff}```")))
             }
-            _ => {
-                let content = input["content"].as_str().unwrap_or_default();
-                let change = match std::fs::read_to_string(self.root.join(&path)) {
+            "write_file" => {
+                let WriteFileInput { file_path, content } = serde_json::from_value(input).ok()?;
+                let path = self.write.resolve_path(&file_path).ok()?;
+                let change = match std::fs::read_to_string(path) {
                     Ok(current) => {
-                        format!("replacing the file:\n```diff\n{}```", diff(&current, content))
+                        format!("replacing the file:\n```diff\n{}```", diff(&current, &content))
                     }
-                    Err(_) => format!("a new file:\n```\n{}\n```", clip(content)),
+                    Err(_) => format!("a new file:\n```\n{}\n```", clip(&content)),
                 };
-                format!("tool: write_file\nfile: {path}\n{change}")
+                let path = file_path.display().to_string();
+                Some((path.clone(), format!("tool: write_file\nfile: {path}\n{change}")))
             }
-        };
-        (path, shown)
+            _ => None,
+        }
     }
 }
 
 #[async_trait]
-impl Approver for Guard {
-    async fn approve(&self, req: &ToolCallReq) -> Result<(), String> {
-        if !matches!(req.name.as_str(), "write_file" | "edit" | "bash") {
-            return Ok(());
-        }
-        let (subject, shown) = self.describe(&req.name, &req.input);
-        let verdict = self.verdict(req, shown).await;
+impl Middleware<ToolCall> for Guard {
+    async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
+        let Some((subject, shown)) = self.describe(&req) else {
+            return next.run(req).await;
+        };
+        let verdict = self.verdict(&req.cx, shown).await;
         let checked = Checked { tool: req.name.clone(), subject, verdict };
-        req.cx.record(&checked).await.map_err(|e| e.to_string())?;
-        match checked.verdict.allowed() {
-            true => Ok(()),
-            false => Err(format!(
+        req.cx.record(&checked).await?;
+        if !checked.verdict.allowed() {
+            return Err(ToolError::message(format!(
                 "refused by the plan guard: {}. Only changes a plan step asks for run; if this \
                  change is needed, call amend_plan.",
                 checked.verdict.reason.trim_end_matches('.')
-            )),
+            )));
         }
+        next.run(req).await
     }
 }
 
@@ -309,8 +313,6 @@ pub struct AmendInput {
     /// Why the plan needs it.
     pub why: String,
     /// The step to replace; omit to add a step at the end.
-    #[serde(default)]
-    #[schemars(with = "u32")]
     pub step: Option<u32>,
 }
 
@@ -367,23 +369,46 @@ pub fn coder(
     plan: Arc<Mutex<Plan>>,
     reviewer: Arc<dyn Reviewer>,
 ) -> anyhow::Result<Agent> {
-    let guard =
-        Guard { plan: plan.clone(), task: task.to_string(), root: root.to_path_buf(), judge };
-    Ok(Agent::new(provider, Arc::new(Chat))
+    let edit = Arc::new(EditFileTool::new(root, FileOptions::default())?);
+    let write = Arc::new(WriteFileTool::new(root, FileOptions::default())?);
+    let guard = Guard {
+        plan: plan.clone(),
+        task: task.to_string(),
+        judge,
+        edit: edit.clone(),
+        write: write.clone(),
+    };
+    let on_max_tokens = OnMaxTokens::Continue {
+        in_a_row: NonZeroU32::new(3).unwrap(),
+        prompt: CONTINUE_PROMPT.into(),
+    };
+    Ok(Agent::new(provider, Arc::new(Chat::new(turns(on_max_tokens, 40))))
         .name(CODER)
         .instructions(CODER_INSTRUCTIONS)
-        .tool(Arc::new(ReadFileTool::new(root)?))
-        .tool(Arc::new(WriteFileTool::new(root)?))
-        .tool(Arc::new(EditFileTool::new(root)?))
-        .tool(Arc::new(BashTool::new(root)?))
+        .tool(Arc::new(ReadFileTool::new(root, ReadFileOptions::default())?))
+        .tool(write)
+        .tool(edit)
+        .tool(Arc::new(BashTool::new(root, BashOptions::default())?))
         .tool(Arc::new(AmendPlan { plan, reviewer }))
-        .layer_model(Arc::new(TurnLimit::new(40)))
-        .layer_tool(Arc::new(Approval::new(Arc::new(guard)))))
+        .layer_tool(Arc::new(guard)))
 }
 
 /// The coder's prompt: the task and the plan.
 pub fn prompt(task: &str, plan: &Plan) -> String {
     format!("Task: {task}\n\nThe plan:\n{plan}")
+}
+
+fn turns(on_max_tokens: OnMaxTokens, max: u32) -> Turns {
+    Turns {
+        on_max_tokens,
+        max_turns: NonZeroU32::new(max),
+        max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
+    }
+}
+
+/// `old` to `new` as a unified diff, cut to [`MAX_SHOWN`] characters.
+fn diff(old: &str, new: &str) -> String {
+    clip(&TextDiff::from_lines(old, new).unified_diff().to_string()).to_string()
 }
 
 /// `text` cut to [`MAX_SHOWN`] characters.

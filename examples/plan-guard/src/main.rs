@@ -11,6 +11,8 @@
 //! A plan file holds one step per line. Answer an amendment with `approve`, `reject [why]`, or
 //! `edit TEXT`.
 
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -24,6 +26,7 @@ use async_trait::async_trait;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_middleware::Retry;
 use plan_guard::AmendInput;
 use plan_guard::Amended;
@@ -86,10 +89,12 @@ async fn main() -> Result<()> {
     term::note(format!("task: {}", args.task));
     term::note(format!("plan:\n{plan}"));
 
-    let retry = Retry::new().backoff(Duration::from_secs(2), Duration::from_secs(20));
-    let harness = Harness::builder().layer_model(Arc::new(retry)).build();
-    let printer = term::Printer::new().hide(JUDGE).spawn(harness.subscribe());
-    let log = verdict_log(harness.subscribe());
+    let retry =
+        Retry::new(NonZeroU32::new(3).unwrap(), Duration::from_secs(2), Duration::from_secs(20));
+    let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(Arc::new(retry)).build();
+    let capacity = NonZeroUsize::new(4096).unwrap();
+    let printer = term::Printer::new().hide(JUDGE).spawn(harness.subscribe(capacity));
+    let log = verdict_log(harness.subscribe(capacity));
 
     let shared = Arc::new(Mutex::new(plan.clone()));
     let provider = term::provider()?;

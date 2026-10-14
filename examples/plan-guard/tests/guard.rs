@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -5,6 +6,7 @@ use std::sync::Mutex as StdMutex;
 use async_trait::async_trait;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_core::Request;
 use harness_core::ToolResult;
 use harness_core::render_text;
@@ -41,7 +43,7 @@ fn verdict(changes: &[(&str, Option<u32>)], reason: &str) -> Step {
 
 /// Run `agent` on "go" to its answer.
 async fn finish(agent: harness_core::Agent) {
-    let harness = Harness::builder().build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
     harness.shutdown().await;
 }
@@ -77,7 +79,7 @@ async fn run(root: &Path, decision: Decision, judge: Vec<Step>) -> Run {
             "c1",
             "edit",
             json!({"file_path": "ledger/book.py",
-                   "edits": [{"oldText": "start < e.day", "newText": "start <= e.day"}]}),
+                   "edits": [{"old_text": "start < e.day", "new_text": "start <= e.day"}]}),
         ),
         Step::tool_call("c2", "write_file", helper.clone()),
         Step::tool_call("c3", "amend_plan", json!({"change": HELPER, "why": "less setup"})),
@@ -91,8 +93,8 @@ async fn run(root: &Path, decision: Decision, judge: Vec<Step>) -> Run {
     let reviewer =
         Arc::new(Scripted { decisions: StdMutex::new(vec![decision]), seen: Default::default() });
 
-    let harness = Harness::builder().build();
-    let mut events = harness.subscribe();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(4096).unwrap());
     let agent = plan_guard::coder(
         coder.clone(),
         judge.clone(),
@@ -270,8 +272,27 @@ async fn a_failed_judge_refuses_the_write() {
     assert!(text(&coder.requests()[1]).contains("the judge failed"));
 }
 
+#[tokio::test]
+async fn an_edit_that_does_not_apply_fails_without_a_judge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    let edit = json!({"file_path": "a.txt", "edits": [{"old_text": "two", "new_text": "2"}]});
+    let coder =
+        Arc::new(ScriptedProvider::new([Step::tool_call("c1", "edit", edit), Step::text("done")]));
+    let judge = Arc::new(ScriptedProvider::new([]));
+    let plan = Arc::new(Mutex::new(Plan::new(["Edit a.txt."])));
+    let reviewer = Arc::new(Scripted { decisions: Default::default(), seen: Default::default() });
+    let agent = plan_guard::coder(coder.clone(), judge.clone(), &root, "edit", plan, reviewer);
+    finish(agent.unwrap()).await;
+
+    assert_eq!(judge.calls(), 0);
+    let result = text(&coder.requests()[1]);
+    assert!(result.contains("text_not_found") && !result.contains("refused by"), "{result}");
+}
+
 #[test]
-fn the_optional_step_is_a_plain_integer_in_the_schema() {
+fn the_optional_step_is_an_integer_without_null_in_the_schema() {
     let schema = harness_core::input_schema_for::<AmendInput>();
     assert_eq!(schema["properties"]["step"]["type"], "integer");
     assert_eq!(schema["required"], json!(["change", "why"]));

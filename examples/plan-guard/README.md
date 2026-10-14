@@ -8,20 +8,25 @@ amend the plan.
 
 ## What makes it work
 
-- `Approval` with a custom `Approver` (`Guard`) on the coder's tool chain: every tool call goes
-  through it, and a denied call becomes the error result the model reads.
-- A fresh judge per call, spawned from the tool call's `Cx` (`req.cx.spawn(..)`), running
-  `StructuredOutput<Verdict>` with a `check` on the step numbers and `ModelParams::extra` to turn
-  thinking off. It is a sub-agent of the call, so cancelling the coder cancels the judge. The
-  verdict is a list of `Change { what, step }`; the guard allows the call only if every change
-  has a step, and a call that only reads has none.
+- `Guard`, a `Middleware<ToolCall>` on the coder: every tool call goes through it, and a refused
+  call returns `Err` before `next.run`, which the model reads as the call's result.
+- What the judge reads is what the tool would do: `edit` input is replayed with
+  `harness_tools::apply_edits` on the file at `EditFileTool::resolve_path`, and the result is
+  shown as a unified diff (`similar`, the diff `edit` itself returns). An edit that would not
+  apply skips the judge and fails in the tool as usual.
+- A fresh judge per call, spawned from the tool call's `Cx` (`cx.spawn(judge, Lifetime::Call)`),
+  running `StructuredOutput<Verdict>` with a `check` on the step numbers and
+  `ModelParams::new().disable_thinking()`. It is a sub-agent of the call, so cancelling the coder
+  cancels the judge. The verdict is a list of `Change { what, step }`; the guard allows the call
+  only if every change has a step, and a call that only reads has none.
 - `AmendPlan`, a `Tool` that hands the change to a `Reviewer` (you, at the terminal) and changes
   the shared `Plan` only when you approve or edit it. It holds the plan while you decide, so a
   write issued beside it is judged against your answer. Rejected changes stay in the plan the judge
   reads, so the coder can't slip them in under an existing step.
 - `Cx::record` with two `CustomEvent`s (`Checked`, `Amended`): every verdict and amendment is a
   durable event in the agent's order, and the verdict log is just a subscriber.
-- `Retry` on the runtime's model chain, for the coder and the judges.
+- `Retry` on the runtime's model chain, for the coder and the judges; `Turns::max_turns` caps the
+  coder at 40 model calls.
 - `showcase_term::Printer::hide("judge")` keeps the judges off the screen.
 
 ## Run it
@@ -44,31 +49,33 @@ without thinking got 19 of 20.
 
 ## A run
 
-On MiMo (`mimo-v2.6-pro` for the coder and the judges), every amendment approved, trimmed. Runs
-differ. Told that writes are checked, the coder often asks for the cleanup with `amend_plan`
-before it writes anything, and then nothing is refused. In about one run in three it writes past
-the plan, as here, and the judge refuses the call.
+On MiMo (`mimo-v2.6-pro` for the coder and the judges), every amendment approved, thinking and
+tool results trimmed. Runs differ. Told that writes are checked, the coder usually keeps to the
+plan and asks for the cleanup with `amend_plan`, as here, and then nothing is refused. In about
+one run in three it writes past the plan and the judge refuses the call, naming the change no step
+covers ("Rewrites end date computation and docstring (no step)").
 
 ```
 » plan:
 » 1. Fix the date comparison in `Book.month` (ledger/book.py) so entries on the first day of the month are included.
 » 2. Add one regression test to tests/test_book.py: entries on the first and the last day of a month both show in that month.
 » 3. Run the test suite (`python3 -m unittest discover -s tests`) and make sure it passes.
-[guard] ✓ bash find . -type f -name "*.py" | head -20 && cat TASKS.md: no changes
-[coder] Now I have the full picture. The bug is in `Book.month`: `start < e.day < end` excludes entries on the 1st (`start` itself). Let me fix it and make the month-boundary arithmetic clearer while I'm in there:
-[coder] → edit {"file_path":"ledger/book.py","edits":[{"oldText":" def month(self, year: int, month: int) -> \"Book\":\n \"\"\"Entries …
-[coder] → edit {"file_path":"tests/test_book.py","edits":[{"oldText":" def test_report(self):","newText":" def test_month_includes_firs…
-[guard] ✓ edit tests/test_book.py: Adds regression test for first and last day of month (step 2)
-[guard] ✗ edit ledger/book.py: Fixes month filter to include first day of month (step 1); Rewrites end date computation and docstring (no step)
-[coder] The plan guard refused the cleanup part of the edit (docstring/refactor) since no plan step covers it. The task asks for cleanup, so I'll request a plan amendment:
-» amendment: replace step 1: Add step 2.5: Small readability cleanups in code touched by the fix (in `Book.month`): make the next-month boundary computation explicit instead of the cryptic `year + month // 12, month % 12 + 1` arithmetic, and note in the docstring that the range includes the first and last days. …
-approve / reject [why] / edit TEXT> approve
-[plan] ✓ amendment approved as step 1
-[coder] The amendment replaced step 1's text, leaving the bug fix itself un-named. Let me merge the fix and cleanup into one clear step 1:
-approve / reject [why] / edit TEXT> approve
-[plan] ✓ amendment approved as step 1
-[guard] ✓ edit ledger/book.py: Fixes month boundary comparison and next-month computation in Book.month (step 1); Updates docstring to note range includes first and last days (step 1)
+[guard] ✓ bash find . -type f -name "*.py" | head -50 && echo "---" && ls: no changes
+[coder] Now I'll make the fix (step 1): the range check `start < e.day < end` excludes the first of the month; it must be `start <= e.day < end`.
+[coder] → edit {"file_path":"ledger/book.py","edits":[{"old_text":" return Book([e for e in self.entries if start < e.day < end])","new…
+[guard] ✓ edit ledger/book.py: Fix Book.month to include entries on the first day of the month (step 1)
+[coder] Step 2: add the regression test to `tests/test_book.py`.
+[guard] ✓ edit tests/test_book.py: Adds regression test for first and last day of month entries (step 2)
 [guard] ✓ bash python3 -m unittest discover -s tests -v: no changes
-[coder] Note: TASKS.md item 1 could be checked off, but no plan step covers editing TASKS.md, so I left it as is.
-» 7 calls judged: 6 allowed, 1 refused; amendments: 2 approved, 0 rejected
+[coder] All 8 tests pass and the plan's three steps are complete. However, the task also asks to "clean up anything that makes this
+        code hard to work with," which the plan doesn't cover — so I'll propose that as an amendment.
+» amendment: add step 4: 4. Clean up `Book.month` in ledger/book.py: replace the obscure next-month arithmetic
+  `date(year + month // 12, month % 12 + 1, 1)` with a plain, obviously-correct filter on the entry's (year, month) …
+approve / reject [why] / edit TEXT> approve
+[plan] ✓ amendment approved as step 4
+[coder] Step 4: apply the cleanup to `Book.month`.
+[guard] ✓ edit ledger/book.py: Rewrite Book.month filter to compare (year, month) directly (step 4)
+[guard] ✓ bash python3 -m unittest discover -s tests -v && python3 -c ": no changes
+[coder] **Tests** — `python3 -m unittest discover -s tests`: all 8 tests pass (before and after the cleanup).
+» 6 calls judged: 6 allowed, 0 refused; amendments: 1 approved, 0 rejected
 ```
