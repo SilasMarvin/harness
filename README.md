@@ -126,6 +126,25 @@ on a scripted provider.
 Run one with `cargo run -p <name>`, as in `cargo run -p typed-tool`. service-chat also takes its
 journal's path: `cargo run -p service-chat -- chat.jsonl`.
 
+### Showcase harnesses
+
+Agent architectures built from the library in a few hundred lines each, with a plain terminal
+UI. The coding ones work on [`showcase-fixture`](examples/showcase-fixture/ledger), a small
+Python project; each README shows a real run.
+
+- [`em`](examples/em): you plan with an engineering manager. Its read-only scouts explore the
+  code, its engineers build each approved step, and it sends back work the plan did not ask for.
+- [`plan-guard`](examples/plan-guard): every write a coding agent makes is checked against the
+  plan by a judge model; a refused write needs an amendment you approve.
+- [`navigator`](examples/navigator): a second model reads the driver's edits as they stream and
+  interrupts mid-edit with a correction.
+- [`tournament`](examples/tournament): engineers race on one task in separate worktrees; the
+  first to pass the tests wins and the rest are cancelled.
+- [`rewind`](examples/rewind): an agent that rewinds its own context after a failed attempt and
+  keeps a one-line lesson.
+- [`core-war`](examples/core-war): two teams of agents fight over one runtime with spawn, cancel
+  and interrupt.
+
 ## Docs
 
 - [`docs/spec.md`](docs/spec.md): what the library promises, and where a change belongs.
