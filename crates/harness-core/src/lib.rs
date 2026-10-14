@@ -211,7 +211,6 @@ pub use spawn::SpawnBuilder;
 pub use tool::DynTool;
 pub use tool::Empty;
 pub use tool::Part;
-pub use tool::Parts;
 pub use tool::Tool;
 pub use tool::ToolOutput;
 pub use tool::ToolSet;

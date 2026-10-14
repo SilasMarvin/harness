@@ -385,11 +385,11 @@ fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
 
 #[tokio::test]
 async fn a_tool_can_return_parts_or_decide_its_shape_as_it_runs() {
-    let parts = Parts(vec![Part::text("caption"), Part::block(Text { text: "raw".into() })]);
-    let value = parts.into_value().unwrap();
+    let parts =
+        ToolValue::Parts(vec![Part::text("caption"), Part::block(Text { text: "raw".into() })]);
+    let value = value_of(parts).await.unwrap();
     assert_eq!(value.to_json().unwrap(), json!(["caption", {"type": "text", "text": "raw"}]));
     assert_eq!(value.into_content().len(), 2);
-    assert_eq!(<Parts as ToolOutput>::schema(), json!({"type": "array"}));
 
     let decided = value_of(ToolValue::text("either")).await.unwrap();
     assert_eq!(decided.to_json().unwrap(), json!("either"));

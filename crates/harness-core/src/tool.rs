@@ -234,9 +234,9 @@ impl From<Image> for Part {
 ///
 /// Any `Serialize + JsonSchema` type is an output, becoming [`ToolValue::Json`]; a string is
 /// shown to the model as text, and anything else as JSON. An [`Image`] becomes a
-/// [`ToolValue::Block`], [`Parts`] [`ToolValue::Parts`], and a [`ToolValue`] itself, for a
-/// tool that decides its shape as it runs. A type of your own implements it by hand, for a schema
-/// none of these give, and so must not implement both `Serialize` and `JsonSchema`.
+/// [`ToolValue::Block`], and a [`ToolValue`] itself, for a tool that decides its shape as it
+/// runs, such as one returning [`ToolValue::Parts`]. A type of your own implements it by hand, for
+/// a schema none of these give, and so must not implement both `Serialize` and `JsonSchema`.
 pub trait ToolOutput: Send + 'static {
     /// The JSON Schema of the value a program calling the tool receives.
     fn schema() -> Value;
@@ -269,19 +269,6 @@ impl ToolOutput for Image {
     }
     fn into_value(self) -> Result<ToolValue, ToolError> {
         Ok(self.into())
-    }
-}
-
-/// Parts in order, such as text and images together, which become [`ToolValue::Parts`]. Its
-/// schema says only that it is an array.
-pub struct Parts(pub Vec<Part>);
-
-impl ToolOutput for Parts {
-    fn schema() -> Value {
-        serde_json::json!({"type": "array"})
-    }
-    fn into_value(self) -> Result<ToolValue, ToolError> {
-        Ok(ToolValue::Parts(self.0))
     }
 }
 
