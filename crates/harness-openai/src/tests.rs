@@ -224,7 +224,7 @@ fn tool_choice_serializes_both_forms() {
         messages: vec![],
         tools: vec![],
         stream: true,
-        stream_options: wire::StreamOptions { include_usage: true },
+        stream_options: Some(wire::StreamOptions { include_usage: true }),
         temperature: None,
         max_completion_tokens: None,
         tool_choice: Some(wire::ToolChoice::Mode(Mode::Required)),
@@ -795,6 +795,18 @@ fn request_asks_for_stream_usage() {
 }
 
 #[test]
+fn request_without_stream_usage_sends_no_stream_options() {
+    let provider = OpenAI::builder()
+        .api_key("test")
+        .default_model("gpt-test")
+        .include_usage(false)
+        .build()
+        .unwrap();
+    let v = serde_json::to_value(provider.build_wire(&request(vec![])).unwrap()).unwrap();
+    assert!(v.get("stream_options").is_none(), "{v}");
+}
+
+#[test]
 fn signed_and_redacted_thinking_are_unsupported() {
     let thinking = Thinking { text: "hmm".into(), signature: Some("sig".into()) };
     assert_unsupported(
@@ -1137,6 +1149,20 @@ fn stop_and_extra_params_are_sent() {
 }
 
 #[test]
+fn disable_thinking_is_sent_as_no_reasoning_effort() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    req.params = ModelParams::new().disable_thinking().extra("seed", json!(7));
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["reasoning_effort"], "none");
+    assert_eq!(v["seed"], 7);
+
+    req.params = ModelParams::new().disable_thinking().extra("reasoning_effort", json!("low"));
+    let err = provider().build_wire(&req).expect_err("request must be rejected");
+    assert_eq!(err.kind, ProviderErrorKind::Unsupported);
+    assert!(err.message.contains("`reasoning_effort`"), "{err}");
+}
+
+#[test]
 fn extra_param_naming_a_provider_field_is_unsupported() {
     let mut req = request(vec![Arc::new(Message::user("hi"))]);
     req.params.extra.insert("model".into(), json!("other"));
@@ -1152,6 +1178,25 @@ fn max_tokens_is_sent_as_max_completion_tokens() {
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["max_completion_tokens"], u64::from(u32::MAX) + 1);
     assert!(v.get("max_tokens").is_none(), "{v}");
+}
+
+#[test]
+fn max_tokens_defaults_to_the_builders() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert!(v.get("max_completion_tokens").is_none(), "{v}");
+
+    let provider = OpenAI::builder()
+        .api_key("test")
+        .default_model("gpt-test")
+        .default_max_tokens(16_000)
+        .build()
+        .unwrap();
+    let v = serde_json::to_value(provider.build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["max_completion_tokens"], 16_000);
+    req.params.max_tokens = Some(10);
+    let v = serde_json::to_value(provider.build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["max_completion_tokens"], 10);
 }
 
 #[test]

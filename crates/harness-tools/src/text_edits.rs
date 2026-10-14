@@ -10,8 +10,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::error::failed;
 
 /// One replacement in an `edit` call.
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Edit {
     /// Text to replace, copied exactly from the original file. Must identify one unique region
     /// without overlapping another edit.
@@ -84,11 +84,9 @@ fn replace_into(
     append(out, &base[cursor..region.end], max_bytes)
 }
 
-pub(crate) fn apply_edits(
-    original: &str,
-    edits: &[Edit],
-    max_bytes: u64,
-) -> Result<String, ToolError> {
+/// The contents `edit` writes when applying `edits` to a file holding `original`. Fails as the
+/// `edit` call would, including when the result exceeds `max_bytes`.
+pub fn apply_edits(original: &str, edits: &[Edit], max_bytes: u64) -> Result<String, ToolError> {
     if edits.is_empty() {
         return Err(failure("empty_edits", "edits must contain at least one replacement"));
     }
@@ -102,7 +100,10 @@ pub(crate) fn apply_edits(
         .collect();
     for (i, edit) in edits.iter().enumerate() {
         if edit.old_text.is_empty() {
-            return Err(failure("empty_old_text", format!("edits[{i}].oldText must not be empty")));
+            return Err(failure(
+                "empty_old_text",
+                format!("edits[{i}].old_text must not be empty"),
+            ));
         }
     }
     let normalized = fuzzy(&original);
@@ -121,7 +122,7 @@ pub(crate) fn apply_edits(
                 failure(
                     "text_not_found",
                     format!(
-                        "Could not find edits[{i}].oldText; include exact whitespace and newlines"
+                        "Could not find edits[{i}].old_text; include exact whitespace and newlines"
                     ),
                 )
             })?;
@@ -135,7 +136,7 @@ pub(crate) fn apply_edits(
             return Err(failure(
                 "multiple_matches",
                 format!(
-                    "edits[{i}].oldText matches {occurrences} regions; provide more context to make it unique"
+                    "edits[{i}].old_text matches {occurrences} regions; provide more context to make it unique"
                 ),
             ));
         }

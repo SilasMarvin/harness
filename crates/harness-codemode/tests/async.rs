@@ -36,6 +36,7 @@ use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
+use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -84,8 +85,12 @@ impl Middleware<ToolCall> for Audit {
 struct Gate;
 #[async_trait]
 impl Approver for Gate {
-    async fn approve(&self, call: &ToolCallReq) -> std::result::Result<(), String> {
-        if call.name == "deny" { Err("fixture denied".into()) } else { Ok(()) }
+    async fn approve(&self, call: &ToolCallReq) -> Decision {
+        if call.name == "deny" {
+            Decision::Deny("fixture denied".into())
+        } else {
+            Decision::Approve
+        }
     }
 }
 struct Once;
@@ -340,14 +345,14 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     let trace = Arc::new(Trace::default());
     let child = Agent::new(
         Arc::new(ScriptedProvider::new([Step::text("child done"), Step::text("child done")])),
-        Arc::new(harness_policies::Chat),
+        Arc::new(harness_policies::Chat::new()),
     )
     .layer_model(Arc::new(ChildModel(trace.clone(), Some(Arc::new(Barrier::new(2))))));
     let task: Arc<dyn DynTool> =
         Arc::new(harness_tools::TaskTool::new("task", "Run a child agent.", child));
     let (content, error) = execute(
         vm.clone(),
-        "return await Promise.all([tools.task({prompt:'first'}),tools.task({prompt:'second'})]);",
+        "return (await Promise.all([tools.task({prompt:'first'}),tools.task({prompt:'second'})])).map(r=>r.reply);",
         vec![task],
         trace.clone(),
     )
@@ -367,8 +372,9 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     }
 
     let trace = Arc::new(Trace::default());
-    let child = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(harness_policies::Chat))
-        .layer_model(Arc::new(ChildModel(trace.clone(), None)));
+    let child =
+        Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(harness_policies::Chat::new()))
+            .layer_model(Arc::new(ChildModel(trace.clone(), None)));
     let mut tools = local(&["wait_child"], trace.clone());
     tools.push(Arc::new(harness_tools::TaskTool::new("task", "Run a child agent.", child)));
     let (content, error) = execute(

@@ -20,7 +20,7 @@ async fn main() -> anyhow::Result<()> {
     )]));
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new([Step::text("I will include a quiet afternoon.")])),
-        Arc::new(Chat),
+        Arc::new(Chat::new()),
     )
     .instructions("Be concise and preserve outstanding requests.")
     .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(0)));
@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .count();
     println!("Summary model calls: {}; parent checkpoints: {checkpoints}", summarizer.calls());
-    for message in &handle.snapshot().messages {
+    for message in &handle.snapshot().history {
         println!("{:?}: {}", message.role, message.text());
     }
     harness.shutdown().await;

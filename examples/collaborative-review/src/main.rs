@@ -35,11 +35,11 @@ async fn main() -> Result<()> {
 
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
     let provider: Arc<dyn Provider> = Arc::new(
-        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
+        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(16_000).build()?,
     );
 
     let review = Arc::new(ReviewTool::new(provider.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
-    let agent = Agent::new(provider, Arc::new(Chat)).name("main").tool(review);
+    let agent = Agent::new(provider, Arc::new(Chat::new())).name("main").tool(review);
 
     let harness = Harness::builder().build();
     let printer = print_events(harness.subscribe(), "");

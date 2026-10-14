@@ -4,8 +4,10 @@
 //! Several journals, in this process or others, may append to one file, as long as each agent
 //! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds that
 //! agent until it appends the agent's `AgentFinished` or is dropped, so a second runtime spawning,
-//! resuming or finishing the agent meanwhile fails. A resume that read the journal before another
-//! runtime's last writes to the agent fails too.
+//! resuming or finishing the agent meanwhile fails. An `AgentFinished` for an agent whose last
+//! record is already its `AgentFinished` fails too, so an agent finishes once however many runtimes
+//! close it out. A resume that read the journal before another runtime's last writes to the agent
+//! fails too.
 //!
 //! A journal records the agents it holds in the database under an owner id, and holds an
 //! exclusive advisory lock on the owner file `<database>-owners/<id>.lock`. An agent is held while
@@ -134,8 +136,8 @@ impl Owners {
     }
 
     /// Take `spawned` for this journal and release `finished`, inside `tx`. Fails, taking none,
-    /// if a live journal holds any of `spawned`, or a live journal other than this one holds any
-    /// of `finished`.
+    /// if a live journal holds any of `spawned`, a live journal other than this one holds any of
+    /// `finished`, or one of `finished` that no journal holds has already finished.
     fn update(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -189,11 +191,31 @@ impl Owners {
                         self.path.display()
                     )));
                 }
+                _ if has_finished(tx, *agent)? => {
+                    return Err(error(format!(
+                        "{}: agent {agent} has already finished",
+                        self.path.display()
+                    )));
+                }
                 _ => {}
             }
         }
         Ok(())
     }
+}
+
+/// Whether `agent`'s last record in `tx` is its `AgentFinished`.
+fn has_finished(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<bool, Error> {
+    let last: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(event, '$.event') FROM harness_records WHERE agent = ?1
+            ORDER BY seq DESC LIMIT 1",
+            [agent.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(error)?;
+    Ok(last.as_deref() == Some("agent_finished"))
 }
 
 impl Drop for Owners {

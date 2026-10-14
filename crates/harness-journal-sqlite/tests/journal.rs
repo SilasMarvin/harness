@@ -17,6 +17,10 @@ use harness_journal_sqlite::SqliteJournal;
 use tokio_util::sync::CancellationToken;
 
 fn event(agent: AgentId) -> Arc<Event> {
+    let message = Arc::new(harness_core::Message::user("hi"));
+    Arc::new(Event::from(harness_core::MessageAppended { agent, message, usage: None, stop: None }))
+}
+fn finished(agent: AgentId) -> Arc<Event> {
     Arc::new(Event::from(AgentFinished { agent, message: None, error: None, cancel_cause: None }))
 }
 fn spawned(agent: AgentId) -> Arc<Event> {
@@ -286,7 +290,7 @@ async fn a_dead_owners_rows_are_removed_and_finishing_alone_takes_no_owner() {
     let owner_files = || dir.path().join("journal.db-owners").read_dir().unwrap().count();
     let before = owner_files();
     let finishing = open(&path).await;
-    finishing.append(&[event(AgentId::new())]).await.unwrap();
+    finishing.append(&[finished(AgentId::new())]).await.unwrap();
     assert_eq!(owner_files(), before, "a journal that only finishes takes no owner file");
     assert_eq!(owners_running(&path).len(), 2, "a journal that only finishes changes no claims");
 
@@ -515,7 +519,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
         .unwrap();
     handle.join().await.unwrap();
     let id = handle.id();
-    let expected = serde_json::to_value(&handle.snapshot().messages).unwrap();
+    let expected = serde_json::to_value(&handle.snapshot().history).unwrap();
     harness.shutdown().await;
     drop(db);
     for _ in 0..2 {
@@ -535,7 +539,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
             .unwrap();
         handle.join().await.unwrap();
         assert_eq!(handle.snapshot().turn, 2);
-        assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
+        assert_eq!(serde_json::to_value(&handle.snapshot().history).unwrap(), expected);
         harness.shutdown().await;
     }
     let connection = rusqlite::Connection::open(&path).unwrap();
@@ -657,6 +661,57 @@ async fn abandoning_an_agent_another_runtime_runs_fails() {
     second.shutdown().await;
 }
 
+/// A journal whose resume reads return the records captured in `stale`, as a read made before
+/// another runtime's latest writes would.
+struct StaleReads {
+    db: SqliteJournal,
+    stale: Vec<Record>,
+}
+
+#[async_trait]
+impl Journal for StaleReads {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
+        self.db.append(events).await
+    }
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
+        self.db.load(agent)
+    }
+    fn load_resume(&self, _agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
+        let copy =
+            |r: &Record| Ok(Record { seq: r.seq, ts_millis: r.ts_millis, event: r.event.clone() });
+        Box::pin(futures::stream::iter(self.stale.iter().map(copy).collect::<Vec<_>>()))
+    }
+    fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>> {
+        self.db.agents()
+    }
+}
+
+#[tokio::test]
+async fn abandoning_an_agent_another_runtime_finished_after_the_read_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let id = AgentId::new();
+    let crashed = open(&path).await;
+    crashed.append(&[spawned(id)]).await.unwrap();
+    drop(crashed);
+    let db = open(&path).await;
+    let stale: Vec<Record> = db.load_resume(id).try_collect().await.unwrap();
+
+    let other = open(&path).await;
+    other.append(&[spawned(id)]).await.unwrap();
+    other.append(&[finished(id)]).await.unwrap();
+
+    let journal = Arc::new(StaleReads { db: db.clone(), stale });
+    let harness = harness_core::Harness::builder().journal(journal).build();
+    let err = harness.abandon(id).await.unwrap_err();
+    let message = format!("agent {id} has already finished");
+    assert!(matches!(&err, Error::Journal(e) if e.contains(&message)), "got: {err:?}");
+    let records: Vec<Record> = db.load(id).try_collect().await.unwrap();
+    let finishes = records.iter().filter(|r| matches!(*r.event, Event::AgentFinished(_))).count();
+    assert_eq!(finishes, 1, "the agent finishes once");
+    harness.shutdown().await;
+}
+
 /// Holds each spawn until released, after saying it has arrived.
 #[derive(Default)]
 struct Gate {
@@ -736,7 +791,7 @@ async fn dropping_a_journal_releases_its_agents() {
         assert_eq!(owners(), 2, "one owner file per journal, not per agent");
         drop(held);
         assert_eq!(owners(), 1, "a dropped journal's owner file is removed");
-        b.append(&[event(id)]).await.unwrap();
+        b.append(&[finished(id)]).await.unwrap();
         let link = dir.path().join("link.db");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let linked = open(&link).await;

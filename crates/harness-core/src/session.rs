@@ -44,6 +44,7 @@ use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
 use crate::middleware::Outcome;
 use crate::middleware::ToolCallReq;
+use crate::provider::AgentUsage;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::provider::Request;
@@ -87,13 +88,15 @@ pub struct Session {
     /// An append is being journaled. Still set when a session method is called, it means an
     /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
+    /// What this run's model calls have used, shared with the agent's handle.
+    pub(crate) usage: Arc<parking_lot::Mutex<AgentUsage>>,
 }
 
 /// A copy of an agent's history, published by its session after every append.
 #[derive(Clone, Debug)]
 pub struct HistorySnapshot {
-    /// The history.
-    pub messages: Vec<Arc<Message>>,
+    /// The history, as [`Session::history`] returns it.
+    pub history: Vec<Arc<Message>>,
     /// The agent's turn counter, [`Cx::turn`].
     pub turn: u32,
 }
@@ -238,7 +241,7 @@ impl Session {
     }
 
     fn publish_snapshot(&self) {
-        let snap = HistorySnapshot { messages: self.history.clone(), turn: self.cx.turn() };
+        let snap = HistorySnapshot { history: self.history.clone(), turn: self.cx.turn() };
         let _ = self.snapshot_tx.send(snap);
     }
 
@@ -480,6 +483,7 @@ impl Session {
         match result {
             Ok(outcome) => {
                 let (stop, usage) = (outcome.stop.clone(), outcome.usage);
+                self.usage.lock().add(usage);
                 self.cx.telemetry(ModelCallCompleted { agent, call, turn, stop, usage });
             }
             Err(e) => {

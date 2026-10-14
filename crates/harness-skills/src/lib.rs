@@ -17,7 +17,7 @@
 //!     prompt: "Trace changed behavior through its callers. Report concrete failures.".into(),
 //! }])?;
 //! let provider = Arc::new(ScriptedProvider::new([]));
-//! let agent = Agent::new(provider, Arc::new(Chat))
+//! let agent = Agent::new(provider, Arc::new(Chat::new()))
 //!     .instructions(skills.instructions("You are a Rust reviewer."))
 //!     .tool(Arc::new(skills));
 //! let harness = Harness::builder().build();

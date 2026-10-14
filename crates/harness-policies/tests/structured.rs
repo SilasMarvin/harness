@@ -19,7 +19,7 @@ struct Count {
 
 fn positive() -> StructuredOutput<Count> {
     StructuredOutput::<Count>::new()
-        .check(|c| if c.n > 0 { Ok(()) } else { Err("n must be positive".into()) })
+        .check(|c, _| if c.n > 0 { Ok(()) } else { Err("n must be positive".into()) })
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -35,7 +35,7 @@ async fn rejected_replies_are_answered_with_the_reason_until_one_is_accepted() {
     let reply = handle.join().await.unwrap();
     assert_eq!(StructuredOutput::<Count>::parse(&reply).unwrap(), Count { n: 2 });
 
-    let history = handle.snapshot().messages.clone();
+    let history = handle.snapshot().history.clone();
     let feedback: Vec<String> =
         history.iter().skip(1).filter(|m| m.role == Role::User).map(|m| m.text()).collect();
     assert_eq!(feedback.len(), 2, "each rejected reply stays in history with the reason");
@@ -94,7 +94,7 @@ async fn new_states_the_schema_in_every_request_but_not_in_the_history() {
         let schema = last.text();
         assert!(schema.contains("JSON Schema") && schema.contains("\"How many.\""), "{schema}");
     }
-    let history = handle.snapshot().messages.clone();
+    let history = handle.snapshot().history.clone();
     let system = history.iter().filter(|m| m.role == Role::System).count();
     assert_eq!(system, 1, "only the instructions are kept");
     harness.shutdown().await;
@@ -164,5 +164,46 @@ async fn described_by_prompt_adds_nothing_to_the_request() {
     assert_eq!(StructuredOutput::<Plain>::parse(&reply).unwrap().n, 3);
     let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
     assert_eq!(roles, [Role::User]);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_reply_is_continued_up_to_the_bound() {
+    for (max, accepted) in [(1, true), (0, false)] {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Step::text("{\"n\":").stop(harness_core::StopReason::MaxTokens),
+            Step::text("{\"n\": 4}"),
+        ]));
+        let harness = Harness::builder().build();
+        let policy = StructuredOutput::<Count>::new().max_continuations(max);
+        let agent = Agent::new(provider.clone(), Arc::new(policy));
+        let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
+        let result = handle.join().await;
+        if accepted {
+            assert_eq!(StructuredOutput::<Count>::parse(&result.unwrap()).unwrap(), Count { n: 4 });
+        } else {
+            assert!(matches!(result, Err(Error::UnexpectedStop(_))), "{result:?}");
+        }
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_check_reads_each_run_from_its_session() {
+    let policy = Arc::new(StructuredOutput::<Count>::new().check(|c, session| {
+        let wanted: u32 = session.history()[0].text().parse().unwrap();
+        if c.n == wanted { Ok(()) } else { Err(format!("n must be {wanted}")) }
+    }));
+    let harness = Harness::builder().build();
+    for (prompt, accepted) in [("2", 2), ("3", 3)] {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Step::text("{\"n\": 2}"),
+            Step::text("{\"n\": 3}"),
+        ]));
+        let agent = Agent::new(provider.clone(), policy.clone());
+        let mut handle = harness.spawn(agent).prompt(prompt).execute().await.unwrap();
+        let reply = handle.join().await.unwrap();
+        assert_eq!(StructuredOutput::<Count>::parse(&reply).unwrap().n, accepted);
+    }
     harness.shutdown().await;
 }

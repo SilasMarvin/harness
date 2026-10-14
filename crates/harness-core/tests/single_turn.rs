@@ -106,3 +106,25 @@ async fn an_unset_model_resolves_to_the_provider_default_before_the_attempt() {
         harness.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn the_handle_sums_the_agents_model_calls() {
+    let usage = |input_tokens, output_tokens, cache_read_input_tokens| harness_core::Usage {
+        input_tokens,
+        output_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens: 0,
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).usage(usage(10, 2, 0)),
+        Step::text("done").usage(usage(5, 1, 7)),
+    ]));
+    let harness = Harness::builder().build();
+    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+
+    let expected = harness_core::AgentUsage { model_calls: 2, tokens: usage(15, 3, 7) };
+    assert_eq!(handle.usage(), expected);
+    harness.shutdown().await;
+}

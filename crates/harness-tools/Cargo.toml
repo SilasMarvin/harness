@@ -18,6 +18,7 @@ serde_json    = { workspace = true }
 thiserror     = { workspace = true }
 unicode-normalization = "0.1.25"
 tempfile      = { workspace = true }
+similar       = { version = "3.2", default-features = false, features = ["text"] }
 
 [target.'cfg(unix)'.dependencies]
 libc          = { workspace = true }

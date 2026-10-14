@@ -44,8 +44,9 @@ impl Tool for Adder {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let model = std::env::var("HARNESS_MODEL")?;
-    let provider = AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(1024);
-    let agent = Agent::new(Arc::new(provider.build()?), Arc::new(Chat)).tool(Arc::new(Adder));
+    let provider = AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(16_000);
+    let agent =
+        Agent::new(Arc::new(provider.build()?), Arc::new(Chat::new())).tool(Arc::new(Adder));
 
     let harness = Harness::builder().build();
     let mut handle = harness.spawn(agent).prompt("What is 1234 + 5678?").execute().await?;

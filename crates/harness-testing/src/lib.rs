@@ -11,12 +11,16 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::future::Shared;
 use futures::stream::BoxStream;
 use harness_core::AgentId;
 use harness_core::Content;
@@ -51,6 +55,16 @@ use serde_json::Value;
 #[derive(Clone, Debug)]
 pub struct Step {
     kind: StepKind,
+    gate: Option<Gate>,
+}
+
+#[derive(Clone)]
+struct Gate(Shared<BoxFuture<'static, ()>>);
+
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gate")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +72,8 @@ enum StepKind {
     Reply {
         text: Option<String>,
         streamed: bool,
+        /// The most characters of a tool use's input in one delta; `None` for the whole input.
+        input_piece: Option<usize>,
         tool_uses: Vec<ToolUse>,
         usage: Usage,
         stop: Option<StopReason>,
@@ -95,7 +111,7 @@ impl Step {
 
     /// The provider stream yields `error` for this call.
     pub fn provider_error(error: ProviderError) -> Self {
-        Self { kind: StepKind::Error(error) }
+        Self { kind: StepKind::Error(error), gate: None }
     }
 
     /// Put a text block before this reply's tool calls. No effect on an error step.
@@ -112,6 +128,28 @@ impl Step {
         if let StepKind::Reply { streamed, .. } = &mut self.kind {
             *streamed = true;
         }
+        self
+    }
+
+    /// Stream this reply as [`streamed`](Self::streamed) does, but each tool use's input in pieces
+    /// of at most `chars` characters.
+    ///
+    /// # Panics
+    ///
+    /// If `chars` is zero.
+    pub fn streamed_tool_input(mut self, chars: usize) -> Self {
+        assert!(chars > 0, "a tool input piece must hold at least one character");
+        if let StepKind::Reply { streamed, input_piece, .. } = &mut self.kind {
+            *streamed = true;
+            *input_piece = Some(chars);
+        }
+        self
+    }
+
+    /// Hold this step until `ready` completes: the call's stream yields nothing before then. The
+    /// call's request is recorded when the call is made.
+    pub fn after(mut self, ready: impl Future<Output = ()> + Send + 'static) -> Self {
+        self.gate = Some(Gate(ready.boxed().shared()));
         self
     }
 
@@ -136,18 +174,28 @@ impl Step {
             kind: StepKind::Reply {
                 text,
                 streamed: false,
+                input_piece: None,
                 tool_uses,
                 usage: Usage::default(),
                 stop: None,
             },
+            gate: None,
         }
     }
 
-    fn into_events(self) -> Vec<ProviderEvent> {
-        let (text, streamed, tool_uses, usage, stop) = match self.kind {
+    fn into_stream(self) -> BoxStream<'static, ProviderEvent> {
+        let events = futures::stream::iter(Self::events(self.kind));
+        match self.gate {
+            None => events.boxed(),
+            Some(Gate(ready)) => ready.map(|()| events).flatten_stream().boxed(),
+        }
+    }
+
+    fn events(kind: StepKind) -> Vec<ProviderEvent> {
+        let (text, streamed, input_piece, tool_uses, usage, stop) = match kind {
             StepKind::Error(error) => return vec![ProviderEvent::Error(error)],
-            StepKind::Reply { text, streamed, tool_uses, usage, stop } => {
-                (text, streamed, tool_uses, usage, stop)
+            StepKind::Reply { text, streamed, input_piece, tool_uses, usage, stop } => {
+                (text, streamed, input_piece, tool_uses, usage, stop)
             }
         };
         let mut events = Vec::new();
@@ -164,13 +212,17 @@ impl Step {
             StopReason::ToolUse
         });
         if streamed {
-            events.extend(tool_uses.iter().map(|t| {
-                ProviderEvent::Delta(Delta::ToolInput {
-                    tool_use: t.id.clone(),
-                    name: t.name.clone(),
-                    json: t.input.to_string(),
-                })
-            }));
+            for t in &tool_uses {
+                let json: Vec<char> = t.input.to_string().chars().collect();
+                let piece = input_piece.unwrap_or(json.len());
+                events.extend(json.chunks(piece).map(|piece| {
+                    ProviderEvent::Delta(Delta::ToolInput {
+                        tool_use: t.id.clone(),
+                        name: t.name.clone(),
+                        json: piece.iter().collect(),
+                    })
+                }));
+            }
         }
         content.extend(tool_uses.into_iter().map(|t| Box::new(t) as _));
         events.push(ProviderEvent::Done { content, stop, usage });
@@ -269,20 +321,18 @@ impl Provider for ScriptedProvider {
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
         let key = self.key.as_ref().map_or_else(String::new, |key| key(&request));
         self.requests.lock().unwrap().push(request);
-        let events = match self.scripts.lock().unwrap().get_mut(&key).map(VecDeque::pop_front) {
-            Some(Some(step)) => step.into_events(),
-            Some(None) if self.key.is_some() => {
-                script_error(format!("script exhausted for key {key:?}"))
-            }
-            Some(None) => script_error("script exhausted".into()),
-            None => script_error(format!("no script for key {key:?}")),
+        let error = match self.scripts.lock().unwrap().get_mut(&key).map(VecDeque::pop_front) {
+            Some(Some(step)) => return step.into_stream(),
+            Some(None) if self.key.is_some() => format!("script exhausted for key {key:?}"),
+            Some(None) => "script exhausted".into(),
+            None => format!("no script for key {key:?}"),
         };
-        futures::stream::iter(events).boxed()
+        futures::stream::iter(script_error(error)).boxed()
     }
 }
 
-fn script_error(message: String) -> Vec<ProviderEvent> {
-    vec![ProviderEvent::Error(ProviderError::new(ProviderErrorKind::Other, message))]
+fn script_error(message: String) -> [ProviderEvent; 1] {
+    [ProviderEvent::Error(ProviderError::new(ProviderErrorKind::Other, message))]
 }
 
 /// Tool named `echo` that takes a string `text` and returns `echoed: {text}`.
@@ -563,6 +613,45 @@ mod tests {
         assert_eq!(reply(&provider, "a").unwrap(), "a2");
         assert!(reply(&provider, "c").unwrap_err().contains("no script for key \"c\""));
         assert_eq!(provider.calls(), 5);
+    }
+
+    #[test]
+    fn a_step_after_a_future_streams_once_it_completes() {
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let notified = ready.clone();
+        let provider = ScriptedProvider::new([
+            Step::text("held").after(async move { notified.notified().await }),
+            Step::text("next"),
+        ]);
+        let mut held = provider.complete(request("a"));
+        assert!(held.next().now_or_never().is_none());
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(reply(&provider, "b").unwrap(), "next");
+        assert!(held.next().now_or_never().is_none());
+        ready.notify_one();
+        let done = futures::executor::block_on(held.next());
+        assert!(matches!(done, Some(ProviderEvent::Done { .. })), "{done:?}");
+    }
+
+    #[test]
+    fn a_tool_input_streams_in_pieces_that_concatenate_to_its_json() {
+        let input = serde_json::json!({"path": "a/b"});
+        let step = Step::tool_call("t1", "read", input.clone()).streamed_tool_input(4);
+        let provider = ScriptedProvider::new([step]);
+        let events =
+            futures::executor::block_on(provider.complete(request("a")).collect::<Vec<_>>());
+        let pieces: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProviderEvent::Delta(Delta::ToolInput { tool_use, json, .. }) => {
+                    assert_eq!(tool_use, "t1");
+                    Some(json.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pieces, ["{\"pa", "th\":", "\"a/b", "\"}"]);
+        assert_eq!(pieces.concat(), input.to_string());
     }
 
     #[test]

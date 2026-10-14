@@ -644,7 +644,7 @@ async fn harness_resume_replays_journal_into_history() {
 
     let agent2 = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ToolLoop));
     let handle2 = harness.resume(id, agent2).execute().await.unwrap();
-    let history = handle2.snapshot().messages.clone();
+    let history = handle2.snapshot().history.clone();
     assert_eq!(history.len(), 4, "user, tool use, tool result, final reply");
     assert_eq!(history.last().unwrap().text(), "done-1");
     harness.shutdown().await;
@@ -655,10 +655,10 @@ async fn spawn_without_seed_starts_with_only_the_instructions() {
     let harness = Harness::builder().build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ToolLoop));
     let handle = harness.spawn(agent.clone()).execute().await.unwrap();
-    assert!(handle.snapshot().messages.is_empty());
+    assert!(handle.snapshot().history.is_empty());
 
     let handle = harness.spawn(agent.instructions("be brief")).execute().await.unwrap();
-    let history = handle.snapshot().messages.clone();
+    let history = handle.snapshot().history.clone();
     assert_eq!(history.len(), 1);
     assert_eq!((history[0].role, history[0].text()), (Role::System, "be brief".to_string()));
     harness.shutdown().await;

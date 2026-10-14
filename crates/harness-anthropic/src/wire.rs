@@ -78,8 +78,6 @@ pub enum ToolChoice {
 }
 
 /// A block within a user/assistant message (and recursively inside `tool_result.content`).
-///
-/// Deserializing a block of any other `type` fails.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
@@ -108,6 +106,16 @@ pub enum ContentBlock {
     RedactedThinking {
         data: String,
     },
+    /// Any other block, as its JSON object with the `type` tag. A block whose tag is in
+    /// [`Self::TAGS`] but whose fields do not match also lands here.
+    #[serde(untagged)]
+    Other(Map<String, Value>),
+}
+
+impl ContentBlock {
+    /// The tag of every variant but `Other`.
+    pub const TAGS: &[&str] =
+        &["text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"];
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

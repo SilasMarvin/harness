@@ -68,7 +68,7 @@ fn hang_step() -> Step {
 fn result_of(handle: &AgentHandle, id: &str) -> String {
     let snapshot = handle.snapshot();
     let result = snapshot
-        .messages
+        .history
         .iter()
         .flat_map(|m| &m.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
@@ -84,14 +84,14 @@ async fn chat_fails_when_interrupted_and_resumes_from_its_history() {
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step()]));
     let mut handle =
-        harness.spawn(agent(&provider, Chat, &hang)).prompt("go").execute().await.unwrap();
+        harness.spawn(agent(&provider, Chat::new(), &hang)).prompt("go").execute().await.unwrap();
     hang.0.notified().await;
     handle.interrupt();
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
     assert_eq!(result_of(&handle, "h1"), "cancelled");
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
-    let resumed = agent(&provider, Chat, &hang);
+    let resumed = agent(&provider, Chat::new(), &hang);
     let mut resumed = harness.resume(handle.id(), resumed).prompt("again").execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "resumed");
     check_tool_pairing(&provider.requests()[0].messages).unwrap();
@@ -109,7 +109,7 @@ async fn structured_output_fails_when_interrupted() {
     hang.0.notified().await;
     handle.interrupt();
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
-    check_tool_pairing(&handle.snapshot().messages).unwrap();
+    check_tool_pairing(&handle.snapshot().history).unwrap();
     harness.shutdown().await;
 }
 
@@ -141,7 +141,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
     assert_eq!(reply.text(), "second answer");
     handle.close();
     assert_eq!(handle.join().await.unwrap().text(), "second answer");
-    check_tool_pairing(&handle.snapshot().messages).unwrap();
+    check_tool_pairing(&handle.snapshot().history).unwrap();
     assert_eq!(
         result_of(&handle, "h1"),
         "cancelled",
@@ -191,7 +191,7 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
             Step::tool_call("c1", "echo", json!({"text": "a"})),
             Step::text("done"),
         ]));
-        let chat = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(EchoTool));
+        let chat = Agent::new(provider, Arc::new(Chat::new())).tool(Arc::new(EchoTool));
         let mut handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
         yields(i * i).await;
         handle.interrupt();
@@ -203,10 +203,10 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
             Err(Error::Interrupted) => true,
             Err(e) => panic!("iteration {i}: {e}"),
         };
-        check_tool_pairing(&handle.snapshot().messages).unwrap();
+        check_tool_pairing(&handle.snapshot().history).unwrap();
 
         let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
-        let resumed = Agent::new(provider.clone(), Arc::new(Chat)).tool(Arc::new(EchoTool));
+        let resumed = Agent::new(provider.clone(), Arc::new(Chat::new())).tool(Arc::new(EchoTool));
         let resume = harness.resume(handle.id(), resumed);
         let resume = if interrupted { resume.prompt("again") } else { resume };
         let answer = resume.execute().await.unwrap().join().await.unwrap();
@@ -243,6 +243,6 @@ async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
     assert!(reply.text().starts_with("answer"));
     handle.close();
     handle.join().await.unwrap();
-    check_tool_pairing(&handle.snapshot().messages).unwrap();
+    check_tool_pairing(&handle.snapshot().history).unwrap();
     harness.shutdown().await;
 }

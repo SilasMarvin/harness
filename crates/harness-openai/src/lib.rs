@@ -24,6 +24,7 @@ use harness_core::Block;
 use harness_core::Image;
 use harness_core::Json;
 use harness_core::Message;
+use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_core::ProviderError;
 use harness_core::ProviderEvent;
@@ -66,15 +67,18 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// [`Thinking`] block and is sent back the same way; signed or redacted thinking is unsupported.
 /// For a server that rejects `reasoning_content` in its input, drop `Thinking` blocks from
 /// requests with `harness_middleware::LowerBlocks`.
-/// Every [`ModelParams`](harness_core::ModelParams) field is sent (`max_tokens` as
-/// `max_completion_tokens`), each `extra` entry as a top-level request field. An `extra` key naming
-/// a field the provider already sets fails the call as unsupported.
+/// Every [`ModelParams`] field is sent (`max_tokens` as
+/// `max_completion_tokens`, `disable_thinking` as `"reasoning_effort": "none"`), each `extra` entry
+/// as a top-level request field. An `extra` key naming a field the provider already sets fails the
+/// call as unsupported.
 #[derive(Clone)]
 pub struct OpenAI {
     client: Client,
     base_url: String,
     api_key: String,
     default_model: String,
+    default_max_tokens: Option<u64>,
+    include_usage: bool,
 }
 
 impl std::fmt::Debug for OpenAI {
@@ -82,6 +86,8 @@ impl std::fmt::Debug for OpenAI {
         f.debug_struct("OpenAI")
             .field("base_url", &self.base_url)
             .field("default_model", &self.default_model)
+            .field("default_max_tokens", &self.default_max_tokens)
+            .field("include_usage", &self.include_usage)
             .finish_non_exhaustive()
     }
 }
@@ -116,23 +122,30 @@ impl OpenAI {
             messages,
             tools,
             stream: true,
-            stream_options: StreamOptions { include_usage: true },
+            stream_options: self.include_usage.then_some(StreamOptions { include_usage: true }),
             temperature: req.params.temperature,
-            max_completion_tokens: req.params.max_tokens,
+            max_completion_tokens: req.params.max_tokens.or(self.default_max_tokens),
             tool_choice,
             stop: req.params.stop.clone(),
-            extra: extra_fields(&req.params.extra)?,
+            extra: extra_fields(&req.params)?,
         })
     }
 }
 
-fn extra_fields(extra: &Map<String, Value>) -> Result<Map<String, Value>, ProviderError> {
+fn extra_fields(params: &ModelParams) -> Result<Map<String, Value>, ProviderError> {
+    let mut extra = params.extra.clone();
     if let Some(key) = extra.keys().find(|k| wire::Request::FIELDS.contains(&k.as_str())) {
         return Err(ProviderError::unsupported(format!(
             "ModelParams::extra key `{key}` names a field the OpenAI provider sets itself"
         )));
     }
-    Ok(extra.clone())
+    if params.disable_thinking && extra.insert("reasoning_effort".into(), "none".into()).is_some() {
+        return Err(ProviderError::unsupported(
+            "ModelParams::disable_thinking and the ModelParams::extra key `reasoning_effort` both \
+             set `reasoning_effort`",
+        ));
+    }
+    Ok(extra)
 }
 
 /// Why an [`OpenAIBuilder`] could not build a provider.
@@ -158,6 +171,8 @@ pub struct OpenAIBuilder {
     api_key: Option<String>,
     base_url: Option<String>,
     default_model: Option<String>,
+    default_max_tokens: Option<u64>,
+    include_usage: Option<bool>,
     http_client: Option<Client>,
 }
 
@@ -203,6 +218,21 @@ impl OpenAIBuilder {
         self
     }
 
+    /// `max_completion_tokens` for requests whose `ModelParams::max_tokens` is unset. Without it,
+    /// such requests send none and the server's limit applies.
+    pub fn default_max_tokens(mut self, max_tokens: u64) -> Self {
+        self.default_max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Whether requests send `stream_options.include_usage`, which asks the server for the call's
+    /// usage. Defaults to true. When false, `stream_options` is left out, for servers that reject
+    /// it, and calls report no usage.
+    pub fn include_usage(mut self, include: bool) -> Self {
+        self.include_usage = Some(include);
+        self
+    }
+
     /// Send requests with `client` instead of a default one.
     pub fn http_client(mut self, client: Client) -> Self {
         self.http_client = Some(client);
@@ -223,6 +253,8 @@ impl OpenAIBuilder {
             base_url: self.base_url.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             api_key,
             default_model,
+            default_max_tokens: self.default_max_tokens,
+            include_usage: self.include_usage.unwrap_or(true),
         })
     }
 }

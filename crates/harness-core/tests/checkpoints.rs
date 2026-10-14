@@ -82,7 +82,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     .instructions("trusted");
     let mut uninterrupted = full.spawn(agent).seed(seed()).execute().await.unwrap();
     uninterrupted.join().await.unwrap();
-    let expected = serde_json::to_value(&uninterrupted.snapshot().messages).unwrap();
+    let expected = serde_json::to_value(&uninterrupted.snapshot().history).unwrap();
     assert_eq!(uninterrupted.snapshot().turn, 4);
     full.shutdown().await;
 
@@ -108,8 +108,8 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
             .instructions("trusted");
     let mut handle = resumed.resume(id, agent).execute().await.unwrap();
     handle.join().await.unwrap();
-    assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
-    let before_next = &handle.snapshot().messages[..handle.snapshot().messages.len() - 1];
+    assert_eq!(serde_json::to_value(&handle.snapshot().history).unwrap(), expected);
+    let before_next = &handle.snapshot().history[..handle.snapshot().history.len() - 1];
     assert_eq!(rebuilt, serde_json::to_value(before_next).unwrap(), "what the resume started from");
     assert_eq!(handle.snapshot().turn, 4);
     resumed.shutdown().await;
@@ -478,7 +478,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
             .unwrap();
         h.join().await.unwrap();
         let id = h.id();
-        let mut messages = h.snapshot().messages.clone();
+        let mut messages = h.snapshot().history.clone();
         harness.shutdown().await;
         if kind == "pairing" {
             messages.push(Arc::new(Message::tool_results(vec![ToolResult {
@@ -638,6 +638,6 @@ async fn cancellation_does_not_drop_preparation_and_durable_write_settles_before
         .await
         .unwrap();
     h.join().await.unwrap();
-    assert!(h.snapshot().messages.iter().any(|m| m.text() == "summary"));
+    assert!(h.snapshot().history.iter().any(|m| m.text() == "summary"));
     harness.shutdown().await;
 }

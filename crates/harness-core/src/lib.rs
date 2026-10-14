@@ -183,6 +183,7 @@ pub use middleware::Terminal;
 pub use middleware::ToolCall;
 pub use middleware::ToolCallReq;
 pub use policy::Policy;
+pub use provider::AgentUsage;
 pub use provider::Delta;
 pub use provider::ModelParams;
 pub use provider::Provider;

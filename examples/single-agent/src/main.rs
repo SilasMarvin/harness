@@ -21,7 +21,7 @@ use harness_policies::Chat;
 async fn main() -> Result<()> {
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
     let provider = Arc::new(
-        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
+        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(16_000).build()?,
     );
     let harness = Harness::builder().build();
 
@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
         std::env::args().nth(1).unwrap_or_else(|| "Say hello in one short sentence.".to_string());
 
     let budget = Arc::new(Budget::new().max_tokens(100_000));
-    let agent = Agent::new(provider, Arc::new(Chat))
+    let agent = Agent::new(provider, Arc::new(Chat::new()))
         .layer_model(budget)
         .layer_model(Arc::new(TurnLimit::new(16)));
 

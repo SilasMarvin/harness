@@ -91,7 +91,8 @@ async fn main() -> Result<()> {
         Step::text("Done."),
     ]));
     let harness = Harness::builder().layer_tool(Arc::new(SchemaValidation::new())).build();
-    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat)).tool(Arc::new(code));
+    let agent =
+        Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new())).tool(Arc::new(code));
     let mut handle = harness.spawn(agent).prompt("Combine the tools.").execute().await?;
     let outcome = handle.join().await;
     harness.shutdown().await;

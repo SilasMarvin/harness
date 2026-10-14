@@ -317,10 +317,10 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
     assert_eq!(provider.calls(), if terminal_ok { 1 } else { 2 });
     let snapshot = handle.snapshot();
     let requests = provider.requests();
-    harness_testing::check_tool_pairing(&snapshot.messages).unwrap();
+    harness_testing::check_tool_pairing(&snapshot.history).unwrap();
     let batch = if terminal_ok {
         assert_eq!(answer.tool_uses().len(), 2);
-        &snapshot.messages
+        &snapshot.history
     } else {
         assert_eq!(answer.text(), "continued");
         &requests[1].messages
@@ -396,5 +396,67 @@ async fn deliveries_become_user_messages_holding_the_content_the_delivery_hook_b
     assert_eq!(msg.text(), "heard");
     let user = &provider.requests()[0].messages[0];
     assert_eq!((user.role, user.text()), (Role::User, format!("{}: hi", main.id())));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_forced_tool_call_can_be_turned_off() {
+    for (policy, forced) in
+        [(Collaborative::new(), true), (Collaborative::new().force_tool_use(false), false)]
+    {
+        let provider = Arc::new(ScriptedProvider::new(vec![Step::text("done")]));
+        let harness = Harness::builder().build();
+        let agent = Agent::new(provider.clone(), Arc::new(policy));
+        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        assert_eq!(handle.join().await.unwrap().text(), "done");
+        let choice = &provider.requests()[0].params.tool_choice;
+        assert_eq!(matches!(choice, harness_core::ToolChoice::Required), forced, "{choice:?}");
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_answer_ends_the_policy_once_its_condition_holds() {
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("first"), Step::text("second")]));
+    let harness = Harness::builder().build();
+    let (done, watch) = tokio::sync::watch::channel(false);
+    let policy = Collaborative::new().hold_until(move |_| {
+        let mut watch = watch.clone();
+        async move {
+            let _ = watch.wait_for(|done| *done).await;
+        }
+    });
+    let agent = Agent::new(provider.clone(), Arc::new(policy));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(50), handle.join()).await;
+    assert!(early.is_err(), "the first answer is held");
+    assert_eq!(provider.calls(), 1);
+
+    harness.endpoint().send(handle.id(), vec![Box::new(Text { text: "more".into() })]).unwrap();
+    while provider.calls() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let early = tokio::time::timeout(Duration::from_millis(50), handle.join()).await;
+    assert!(early.is_err(), "an answer to a delivery is held too");
+
+    done.send(true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await;
+    assert_eq!(result.expect("released").unwrap().text(), "second");
+    assert_eq!(provider.calls(), 2);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_inbox_ends_a_held_policy() {
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("answer")]));
+    let harness = Harness::builder().build();
+    let policy = Collaborative::new().hold_until(|_| std::future::pending());
+    let agent = Agent::new(provider.clone(), Arc::new(policy));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(50), handle.join()).await;
+    assert!(early.is_err(), "the answer is held");
+    handle.close();
+    let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await;
+    assert_eq!(result.expect("closed").unwrap().text(), "answer");
     harness.shutdown().await;
 }

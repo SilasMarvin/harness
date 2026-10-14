@@ -98,7 +98,7 @@ impl Tool for Notepad {
 async fn main() -> Result<()> {
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
     let provider = Arc::new(
-        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
+        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(16_000).build()?,
     );
     let prompt = std::env::args()
         .nth(1)
@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
 
     let notepad = Arc::new(Notepad::default());
 
-    let agent = Agent::new(provider, Arc::new(Chat))
+    let agent = Agent::new(provider, Arc::new(Chat::new()))
         .tool(Arc::new(FileSize))
         .tool(notepad.clone())
         .layer_model(Arc::new(TurnLimit::new(8)));

@@ -21,6 +21,7 @@ use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
+use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_policies::Chat;
 use harness_testing::EchoTool;
@@ -39,7 +40,7 @@ async fn run_one_call(
 ) -> (String, bool) {
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_call("c1", name, input), Step::text("done")]));
-    let mut agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_tool(mw);
+    let mut agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_tool(mw);
     for tool in tools {
         agent = agent.tool(tool);
     }
@@ -288,8 +289,26 @@ struct AllowOnly(&'static str);
 
 #[async_trait]
 impl Approver for AllowOnly {
-    async fn approve(&self, req: &ToolCallReq) -> Result<(), String> {
-        if req.name == self.0 { Ok(()) } else { Err(format!("only `{}` may run", self.0)) }
+    async fn approve(&self, req: &ToolCallReq) -> Decision {
+        if req.name == self.0 {
+            Decision::Approve
+        } else {
+            Decision::Deny(format!("only `{}` may run", self.0))
+        }
+    }
+}
+
+/// Cannot decide: cancelled if it holds `true`, otherwise offline.
+struct Fails(bool);
+
+#[async_trait]
+impl Approver for Fails {
+    async fn approve(&self, _req: &ToolCallReq) -> Decision {
+        if self.0 {
+            Decision::Fail(harness_core::Error::Cancelled)
+        } else {
+            Decision::Fail(harness_core::Error::Policy("approver offline".into()))
+        }
     }
 }
 
@@ -304,8 +323,20 @@ async fn approval_denial_is_an_error_and_skips_the_tool() {
     )
     .await;
     assert!(is_error);
-    assert_eq!(text, "approval denied for tool `count`: only `other` may run");
+    assert_eq!(text, "only `other` may run", "the denial is the approver's text");
     assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approver_that_cannot_decide_fails_the_call_with_its_error() {
+    for (cancelled, expected) in [(true, "cancelled"), (false, "approver offline")] {
+        let tool = Arc::new(CountingTool::default());
+        let mw = Arc::new(Approval::new(Arc::new(Fails(cancelled))));
+        let (text, is_error) = run_one_call(vec![tool.clone()], mw, "count", json!({})).await;
+        assert!(is_error);
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -366,6 +397,65 @@ async fn schema_validation_reports_every_violation_with_its_path() {
     assert!(lines[1..].iter().any(|l| l.starts_with("- /: ") && l.contains("name")), "{text}");
     assert!(lines[1..].iter().any(|l| l.starts_with("- /tags/1: ")), "{text}");
     assert!(lines[1..].iter().any(|l| l.starts_with("- /tags/3: ")), "{text}");
+}
+
+/// Takes `{"name": string, "note"?: string, "items"?: [{"id": integer, "label"?: string}]}`, the
+/// item shape behind a `$ref`, and echoes its input.
+struct Optional;
+
+#[async_trait]
+impl DynTool for Optional {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "optional".into(),
+            description: "Takes a name and optional fields.".into(),
+            schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "note": {"type": "string"},
+                    "items": {"type": "array", "items": {"$ref": "#/$defs/Item"}},
+                },
+                "$defs": {"Item": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {"id": {"type": "integer"}, "label": {"type": "string"}},
+                }},
+            }),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        Ok(ToolValue::text(input.to_string()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_validation_reads_null_for_an_optional_property_as_absent() {
+    let input = json!({"name": "a", "note": null, "items": [{"id": 1, "label": null}]});
+    let (text, is_error) = run_one_call(
+        vec![Arc::new(Optional)],
+        Arc::new(SchemaValidation::new()),
+        "optional",
+        input.clone(),
+    )
+    .await;
+    assert!(!is_error, "got: {text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), input);
+
+    for input in [json!({"name": null}), json!({"name": "a", "items": [{"id": null}]})] {
+        let (text, is_error) = run_one_call(
+            vec![Arc::new(Optional)],
+            Arc::new(SchemaValidation::new()),
+            "optional",
+            input,
+        )
+        .await;
+        assert!(is_error, "a null for a required property is still invalid, got: {text}");
+    }
 }
 
 /// Declares the input schema `{"properties": {}}`, which has no root `type`.

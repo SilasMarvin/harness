@@ -177,7 +177,8 @@ impl Harness {
     /// holds nothing for `id`, with [`Error::AlreadyFinished`] when the agent is not open, and with
     /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called. With a journal
     /// several runtimes share, it fails with [`Error::Journal`] when the journal refuses to finish
-    /// an agent another runtime holds, as the SQLite journal does.
+    /// an agent another runtime holds, or has finished since this read the agent's records, as the
+    /// SQLite journal does.
     pub async fn abandon(&self, id: AgentId) -> Result<()> {
         crate::spawn::abandon(&self.shared, id).await
     }

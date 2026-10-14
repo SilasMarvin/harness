@@ -80,6 +80,46 @@ fn both_schemas_are_derived_from_the_types() {
     assert_eq!(tool.output_schema()["properties"]["titles"]["type"], "array");
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct Optional {
+    count: Option<u32>,
+    /// The filter to apply.
+    filter: Option<Filter>,
+    mode: Option<Mode>,
+    #[serde(default)]
+    tags: Option<Vec<Option<String>>>,
+    #[schemars(required)]
+    named: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Fast,
+    Slow,
+}
+
+#[test]
+fn an_optional_field_is_its_inner_type_and_not_required() {
+    let schema = input_schema_for::<Optional>();
+    let properties = &schema["properties"];
+    assert_eq!(properties["count"]["type"], "integer");
+    let filter = &properties["filter"];
+    assert_eq!(filter["type"], "object");
+    assert_eq!(filter["description"], "The filter to apply.");
+    assert_eq!(filter["properties"]["language"]["type"], "string");
+    assert!(filter.get("anyOf").is_none(), "{filter}");
+    assert_eq!(properties["mode"], json!({"type": "string", "enum": ["fast", "slow"]}));
+    assert_eq!(properties["tags"], json!({"type": "array", "items": {"type": ["string", "null"]}}));
+    assert_eq!(schema["required"], json!(["named"]));
+
+    let absent: Optional = serde_json::from_value(json!({"named": null})).unwrap();
+    assert!(absent.count.is_none() && absent.filter.is_none() && absent.tags.is_none());
+    let null = json!({"count": null, "filter": null, "mode": null, "tags": null, "named": "n"});
+    let null: Optional = serde_json::from_value(null).unwrap();
+    assert!(null.count.is_none() && null.mode.is_none() && null.named.is_some());
+}
+
 #[tokio::test]
 async fn arguments_that_do_not_deserialize_fail_before_the_tool_runs() {
     let harness = Harness::builder().build();

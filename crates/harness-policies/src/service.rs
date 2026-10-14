@@ -14,12 +14,14 @@ use harness_core::Session;
 use harness_core::clone_content;
 
 use crate::Action;
+use crate::Continuations;
+use crate::DEFAULT_MAX_CONTINUATIONS;
 use crate::DeliveryContent;
 use crate::Start;
-use crate::next_action;
 use crate::start;
 
-/// Serves deliveries one at a time, in the order they arrive: each becomes a user message
+/// Serves deliveries one at a time, in the order they arrive, or all those queued together with
+/// [`batch_deliveries`](Self::batch_deliveries): each becomes a user message
 /// ([`delivery_content`](Self::delivery_content)), and the model is called, its tool calls
 /// dispatched, until it answers. The history keeps every delivery and answer.
 ///
@@ -30,27 +32,34 @@ use crate::start;
 /// [`Session::discard`]. The inbox is read only between deliveries, so while one of the service's
 /// own tools waits on a request, it serves nothing.
 ///
-/// Input the model has yet to answer when the service starts ([`Start::Pending`]) is served
-/// before any delivery. If serving it fails, the agent fails, unless the input was restored from
-/// the journal with no new input: then the failure is served past and the input stays unanswered.
-/// A history with no input, or ending in an answer or a failed reply, is not served.
+/// Input the model has yet to answer when the service starts ([`Start::Pending`]), such as a
+/// prompt, is served before any delivery, as a delivery is. A history with no input, or ending in
+/// an answer or a failed reply, is not served.
 ///
-/// A delivery whose serving fails does not end the service, and neither does an interrupt
+/// Input whose serving fails does not end the service, and neither does an interrupt
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
 /// on: a request it was serving is answered with an error reply, and the service waits for the
 /// next delivery. It ends once its inbox is closed and drained, or on an error that leaves it
 /// unable to continue: cancellation, shutdown, or a journal failure. Its result is the last
 /// answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Service {
     max_turns_per_delivery: Option<u32>,
     delivery_content: DeliveryContent,
+    max_continuations: u32,
+    batch_deliveries: bool,
 }
 
 impl Service {
-    /// A service with no limit on the model calls one delivery may take.
+    /// A service with no limit on the model calls one delivery may take, that continues up to 3
+    /// cut-off replies in a row.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            max_turns_per_delivery: None,
+            delivery_content: DeliveryContent::default(),
+            max_continuations: DEFAULT_MAX_CONTINUATIONS,
+            batch_deliveries: false,
+        }
     }
 
     /// Fail the delivery with [`Error::BudgetExceeded`] once serving it has made `max` model
@@ -73,6 +82,28 @@ impl Service {
         self.delivery_content = DeliveryContent::new(f);
         self
     }
+
+    /// Serve every delivery queued when the service takes one together, in one turn: each is
+    /// appended as a user message, in the order they arrived, before the model is called, and
+    /// every request among them is answered with that turn's reply or error.
+    /// [`max_turns_per_delivery`](Self::max_turns_per_delivery) then caps the turn as a whole.
+    pub fn batch_deliveries(mut self) -> Self {
+        self.batch_deliveries = true;
+        self
+    }
+
+    /// Continue at most `max` replies in a row cut off at the output token limit; see
+    /// [`Continuations`](crate::Continuations). 0 fails the delivery at the first.
+    pub fn max_continuations(mut self, max: u32) -> Self {
+        self.max_continuations = max;
+        self
+    }
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[async_trait]
@@ -84,40 +115,47 @@ impl Policy for Service {
             // A reply that stopped short was reported when its turn failed. It is not an answer,
             // and asking again would repeat the turn.
             Start::Failed(_) => None,
-            Start::Pending { restored: false } => match self.serve(session).await {
-                Ok(answer) => Some(answer),
-                Err(Error::Interrupted) => None,
-                Err(e) => return Err(e),
-            },
-            Start::Pending { restored: true } => match self.serve(session).await {
+            Start::Pending { .. } => match self.serve(session).await {
                 Ok(answer) => Some(answer),
                 Err(e) if can_serve_past(&e) => None,
                 Err(e) => return Err(e),
             },
         };
         loop {
-            let delivery = match session.recv().await {
-                Ok(delivery) => delivery,
+            let mut received = match session.recv().await {
+                Ok(delivery) => vec![delivery],
                 Err(Error::Closed) => break,
                 Err(e) => return Err(e),
             };
-            if delivery.is_withdrawn() {
-                session.discard(delivery);
+            if self.batch_deliveries {
+                while let Some(delivery) = queued(session)? {
+                    received.push(delivery);
+                }
+            }
+            let mut served = Vec::new();
+            for delivery in received {
+                if delivery.is_withdrawn() {
+                    session.discard(delivery);
+                } else {
+                    session.push(self.delivery_content.message(&delivery)).await?;
+                    served.push(delivery);
+                }
+            }
+            if served.is_empty() {
                 continue;
             }
-            session.push(self.delivery_content.message(&delivery)).await?;
             let result = self.serve(session).await;
             match &result {
                 Ok(answer) => last_answer = Some(answer.clone()),
                 Err(e) if !can_serve_past(e) => return result,
                 Err(_) => {}
             }
-            if delivery.reply_to().is_some() {
-                let cx = session.cx();
+            let cx = session.cx();
+            for delivery in served.iter().filter(|d| d.reply_to().is_some()) {
                 // The requester may have stopped waiting; nobody else needs the reply.
                 let _ = match &result {
-                    Ok(message) => cx.reply(&delivery, clone_content(&message.content)),
-                    Err(e) => cx.reply_error(&delivery, e.to_string()),
+                    Ok(message) => cx.reply(delivery, clone_content(&message.content)),
+                    Err(e) => cx.reply_error(delivery, e.to_string()),
                 };
             }
         }
@@ -128,6 +166,7 @@ impl Policy for Service {
 impl Service {
     async fn serve(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut turns = 0;
+        let mut continuations = Continuations::new(self.max_continuations);
         loop {
             if let Some(max) = self.max_turns_per_delivery
                 && turns >= max
@@ -138,10 +177,18 @@ impl Service {
             turns += 1;
             let request = session.build_request().await?;
             let outcome = session.step(request).await?;
-            if let Action::Finish = next_action(&outcome)? {
+            if let Action::Finish = continuations.next_action(session, &outcome).await? {
                 return Ok(outcome.message);
             }
         }
+    }
+}
+
+/// The next queued delivery, or `None` if nothing is queued or the inbox is closed.
+fn queued(session: &mut Session) -> Result<Option<Delivery>> {
+    match session.try_recv() {
+        Err(Error::Closed) => Ok(None),
+        next => next,
     }
 }
 

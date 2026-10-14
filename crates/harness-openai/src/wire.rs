@@ -13,7 +13,8 @@ pub struct Request {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tools: Vec<Tool>,
     pub stream: bool,
-    pub stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none", default)]

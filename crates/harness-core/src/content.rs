@@ -35,8 +35,8 @@ pub fn json_content(value: impl Serialize) -> serde_json::Result<Content> {
 }
 
 /// `content` as text: each block's [`Block::render_text`], joined with `"\n"`. A text block is its
-/// text and a JSON block its compact JSON; blocks without a text form, such as images, reasoning
-/// and tool uses, are left out.
+/// text, a JSON block its compact JSON, and a tool result the text of its content; blocks without a
+/// text form, such as images, reasoning and tool uses, are left out.
 pub fn render_text(content: &[Box<dyn Block>]) -> String {
     let lines: Vec<String> = content.iter().filter_map(|block| block.render_text()).collect();
     lines.join("\n")
@@ -221,6 +221,9 @@ impl Block for ToolResult {
     fn clone_box(&self) -> Box<dyn Block> {
         Box::new(self.clone())
     }
+    fn render_text(&self) -> Option<String> {
+        Some(render_text(&self.content))
+    }
 }
 
 /// Model reasoning. `signature` is the provider's opaque integrity token, which must be sent back
@@ -263,7 +266,7 @@ impl Block for RedactedThinking {
 
 /// A block whose `type` is not registered in this process, kept verbatim. It serializes back to
 /// the JSON it was read from, so a journal holding it stays readable and re-saving it loses
-/// nothing. Providers cannot represent it and fail the request, as for any unsupported block.
+/// nothing. A provider that cannot represent it fails the request, as for any unsupported block.
 ///
 /// Each distinct tag is kept in memory for the life of the process, so reading untrusted input
 /// with many distinct tags grows memory.
@@ -274,8 +277,8 @@ pub struct UnknownBlock {
 }
 
 impl UnknownBlock {
-    /// `data` is the block's JSON object, holding its `type` tag.
-    fn from_json(data: Value) -> Result<Self, String> {
+    /// The block `data` holds: a JSON object with a string `type` tag. Fails on anything else.
+    pub fn from_json(data: Value) -> Result<Self, String> {
         let Value::Object(mut data) = data else {
             return Err(format!("a block must be a JSON object, got: {data}"));
         };
@@ -395,7 +398,8 @@ impl Message {
         Self { role: Role::Tool, content: content.collect() }
     }
 
-    /// The message as text: [`render_text`] of its content.
+    /// The message as text: [`render_text`] of its content, so a tool message's is the text of its
+    /// results.
     pub fn text(&self) -> String {
         render_text(&self.content)
     }
@@ -458,6 +462,17 @@ mod tests {
         ];
         assert_eq!(render_text(&content), "hi\n{\"a\":[1,\"b\"]}\nscore: 3");
         assert_eq!(render_text(&[]), "");
+    }
+
+    #[test]
+    fn a_tool_message_renders_as_the_text_of_its_results() {
+        let result = |id: &str, text: &str| ToolResult {
+            id: id.into(),
+            content: text_content(text),
+            is_error: false,
+        };
+        let message = Message::tool_results(vec![result("a", "first"), result("b", "second")]);
+        assert_eq!(message.text(), "first\nsecond");
     }
 
     #[test]

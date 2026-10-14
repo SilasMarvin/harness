@@ -19,7 +19,7 @@ impl Middleware<ContextUpdate> for CountPreparation {
 #[tokio::test]
 async fn every_reference_policy_runs_context_layers_before_sampling() {
     let policies: Vec<Arc<dyn Policy>> = vec![
-        Arc::new(harness_policies::Chat),
+        Arc::new(harness_policies::Chat::new()),
         Arc::new(harness_policies::Service::new()),
         Arc::new(harness_policies::Collaborative::new()),
         Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new()),

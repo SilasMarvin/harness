@@ -33,6 +33,7 @@ use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
 use crate::middleware::compose;
 use crate::policy::Policy;
+use crate::provider::AgentUsage;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::router::AGENT_TASK;
@@ -142,6 +143,7 @@ pub struct AgentHandle {
     interrupts: Arc<Interrupts>,
     inbox: Arc<InboxShared>,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
+    usage: Arc<parking_lot::Mutex<AgentUsage>>,
     join: Join,
 }
 
@@ -187,6 +189,13 @@ impl AgentHandle {
     /// The agent's latest history.
     pub fn snapshot(&self) -> Arc<HistorySnapshot> {
         Arc::new(self.snapshot_rx.borrow().clone())
+    }
+
+    /// What the agent's model calls have used since it was spawned or resumed: every call through
+    /// its session that returned a reply, appended or sampled, and not its sub-agents' calls. Once
+    /// [`join`](Self::join) has returned, the total.
+    pub fn usage(&self) -> AgentUsage {
+        *self.usage.lock()
     }
 
     /// Close the agent's inbox, so it takes no more input: the agent still receives the
@@ -306,7 +315,8 @@ impl Terminal<Spawn> for SpawnTerminal {
         let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };
         let live = req.reservation;
         let scopes = req.scopes;
-        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });
+        let usage = Arc::new(parking_lot::Mutex::new(AgentUsage::default()));
+        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { history: Vec::new(), turn: 0 });
 
         let child_cx = Cx::for_agent(
             Identity { id: child_id, name: name.clone(), lineage: req.lineage.clone() },
@@ -383,7 +393,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         let mut history = reinstructed.unwrap_or(restored);
         let restored = history.len();
         history.extend(appended);
-        let _ = snap_tx.send(HistorySnapshot { messages: history.clone(), turn });
+        let _ = snap_tx.send(HistorySnapshot { history: history.clone(), turn });
 
         let mut session = Session {
             cx: child_cx,
@@ -404,6 +414,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             last_reply,
             measured_samples: Default::default(),
             appending: false,
+            usage: usage.clone(),
         };
 
         let join = shared.tasks.spawn({
@@ -444,6 +455,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             interrupts,
             inbox: closer,
             snapshot_rx: snap_rx,
+            usage,
             join: Join::Running(join),
         })
     }

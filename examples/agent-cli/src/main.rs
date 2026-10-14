@@ -33,12 +33,12 @@ async fn main() -> Result<()> {
 
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
     let provider: Arc<dyn Provider> = Arc::new(
-        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
+        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(16_000).build()?,
     );
 
     let cwd = std::env::current_dir()?;
 
-    let sub = Agent::new(provider.clone(), Arc::new(Chat))
+    let sub = Agent::new(provider.clone(), Arc::new(Chat::new()))
         .tool(Arc::new(ReadFileTool::new(&cwd)?))
         .tool(Arc::new(EditFileTool::new(&cwd)?))
         .tool(Arc::new(WriteFileTool::new(&cwd)?))
@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
         sub,
     ));
 
-    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new()))
         .tool(Arc::new(ReadFileTool::new(&cwd)?))
         .tool(Arc::new(EditFileTool::new(&cwd)?))
         .tool(Arc::new(WriteFileTool::new(&cwd)?))
