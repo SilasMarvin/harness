@@ -6,19 +6,14 @@
 //! wherever one instance should serve several chains or agents.
 
 mod budget;
-mod cache;
 mod lower_blocks;
-mod rag;
 mod retry;
 mod schema;
 mod summarize;
 
 pub use budget::Budget;
 pub use budget::TurnLimit;
-pub use cache::Cache;
 pub use lower_blocks::LowerBlocks;
-pub use rag::Rag;
-pub use rag::Retriever;
 pub use retry::Retry;
 pub use schema::SchemaValidation;
 pub use summarize::Summarize;
