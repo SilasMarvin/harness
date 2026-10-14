@@ -48,8 +48,8 @@ async fn main() -> anyhow::Result<()> {
     let team = Arc::new(Team {
         dir: dir.clone(),
         test: args.test,
-        em: term::provider()?,
-        engineers: term::fast_provider()?,
+        em: term::provider(16_000)?,
+        engineers: term::fast_provider(16_000)?,
         board: board.clone(),
     });
     let retry =

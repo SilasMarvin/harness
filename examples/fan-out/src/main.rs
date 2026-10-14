@@ -127,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
 /// Sub-agent `i` of `n`: alternately on the pro and the fast model (or all on one), at a
 /// temperature spread from 0.2 to 1.0, with thinking off so the temperature applies.
 fn seats(n: usize, models: &str) -> anyhow::Result<Vec<Seat>> {
-    let (pro, fast) = (term::provider()?, term::fast_provider()?);
+    let (pro, fast) = (term::provider(16_000)?, term::fast_provider(16_000)?);
     let seat = |i: usize| {
         let is_fast = models == "fast" || (models == "mix" && i % 2 == 1);
         let t = if n == 1 { 0.5 } else { 0.2 + 0.8 * i as f32 / (n - 1) as f32 };
@@ -148,7 +148,7 @@ async fn session(args: Args, repo: PathBuf, trees: Arc<Worktrees>) -> anyhow::Re
         Arc::new(FanOut::new(args.n, ask::subagent(repo.clone(), role, seats), Chat::new(turns())))
     };
     let instructions = args.lead.unwrap_or(if args.code { code::LEAD } else { ASK_LEAD }.into());
-    let lead = Agent::new(term::provider()?, Arc::new(Service::new(fan_out)))
+    let lead = Agent::new(term::provider(16_000)?, Arc::new(Service::new(fan_out)))
         .name("lead")
         .instructions(instructions);
 

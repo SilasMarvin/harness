@@ -29,7 +29,7 @@ const LINGER: Duration = Duration::from_secs(8);
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let rules = rules()?;
-    let referee = Referee::new(rules.clone(), term::provider()?, term::fast_provider()?);
+    let referee = Referee::new(rules.clone(), term::provider(4096)?, term::fast_provider(1024)?);
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     let display = tokio::spawn(show(referee.arena.clone(), tty, color));

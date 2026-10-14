@@ -51,8 +51,8 @@ async fn main() -> anyhow::Result<()> {
         repo: repo.clone(),
         task,
         rules,
-        driver: term::provider()?,
-        navigator: term::fast_provider()?,
+        driver: term::provider(16_000)?,
+        navigator: term::fast_provider(16_000)?,
     };
     let report = navigator::run(pairing).await?;
 

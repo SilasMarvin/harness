@@ -24,7 +24,7 @@
 //!     max_turns: None,
 //!     max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
 //! };
-//! let agent = Agent::new(term::provider()?, Arc::new(Chat::new(turns))).name("helper");
+//! let agent = Agent::new(term::provider(16_000)?, Arc::new(Chat::new(turns))).name("helper");
 //! while let Some(line) = term::ask("you> ").await {
 //!     let reply = harness.spawn(agent.clone()).prompt(&line).execute().await?.join().await?;
 //!     term::note(format!("{} words", reply.text().split_whitespace().count()));
@@ -55,8 +55,6 @@ use harness_core::Provider;
 use harness_core::render_text;
 use tokio::task::JoinHandle;
 
-/// The output token limit of every provider built here.
-pub const MAX_TOKENS: u64 = 16384;
 const SUMMARY_MAX: usize = 120;
 const DIM: &str = "2";
 const PALETTE: [&str; 12] =
@@ -67,22 +65,23 @@ static SCREEN: LazyLock<Mutex<Screen>> = LazyLock::new(|| {
     Mutex::new(Screen { color, ..Screen::default() })
 });
 
-/// The Anthropic provider for `HARNESS_MODEL`, with credentials and endpoint from
-/// `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL`.
-pub fn provider() -> anyhow::Result<Arc<dyn Provider>> {
-    anthropic(std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?)
+/// The Anthropic provider for `HARNESS_MODEL` with output limit `max_tokens`, with credentials
+/// and endpoint from `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL`.
+pub fn provider(max_tokens: u64) -> anyhow::Result<Arc<dyn Provider>> {
+    let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
+    anthropic(model, max_tokens)
 }
 
 /// As [`provider`], for `HARNESS_FAST_MODEL` when it is set and `HARNESS_MODEL` otherwise.
-pub fn fast_provider() -> anyhow::Result<Arc<dyn Provider>> {
+pub fn fast_provider(max_tokens: u64) -> anyhow::Result<Arc<dyn Provider>> {
     match std::env::var("HARNESS_FAST_MODEL") {
-        Ok(model) if !model.is_empty() => anthropic(model),
-        _ => provider(),
+        Ok(model) if !model.is_empty() => anthropic(model, max_tokens),
+        _ => provider(max_tokens),
     }
 }
 
-fn anthropic(model: String) -> anyhow::Result<Arc<dyn Provider>> {
-    let builder = AnthropicBuilder::from_env()?.model(model).max_tokens(MAX_TOKENS);
+fn anthropic(model: String, max_tokens: u64) -> anyhow::Result<Arc<dyn Provider>> {
+    let builder = AnthropicBuilder::from_env()?.model(model).max_tokens(max_tokens);
     Ok(Arc::new(builder.build()?))
 }
 

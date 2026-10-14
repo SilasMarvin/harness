@@ -97,7 +97,7 @@ async fn main() -> Result<()> {
     let log = verdict_log(harness.subscribe(capacity));
 
     let shared = Arc::new(Mutex::new(plan.clone()));
-    let provider = term::provider()?;
+    let provider = term::provider(16_000)?;
     let coder = plan_guard::coder(
         provider.clone(),
         provider,

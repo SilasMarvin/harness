@@ -92,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
         max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
     };
     let policy = Rewind { workspace, attempts: args.attempts, turns, rewind: args.rewind };
-    let agent = Agent::new(term::provider()?, Arc::new(policy))
+    let agent = Agent::new(term::provider(16_000)?, Arc::new(policy))
         .name("engineer")
         .instructions(INSTRUCTIONS)
         .tool(Arc::new(ReadFileTool::new(&target, ReadFileOptions::default())?))
