@@ -6,15 +6,25 @@
 //!
 //! ```no_run
 //! # async fn run() -> anyhow::Result<()> {
+//! use std::num::NonZeroUsize;
 //! use std::sync::Arc;
 //!
 //! use harness_core::Agent;
 //! use harness_core::Harness;
+//! use harness_core::NoopJournal;
+//! use harness_policies::Chat;
+//! use harness_policies::OnMaxTokens;
+//! use harness_policies::Turns;
 //! use showcase_term as term;
 //!
-//! let harness = Harness::builder().build();
-//! let printer = term::print(harness.subscribe());
-//! let agent = Agent::new(term::provider()?, Arc::new(harness_policies::Chat)).name("helper");
+//! let harness = Harness::builder(Arc::new(NoopJournal)).build();
+//! let printer = term::print(harness.subscribe(NonZeroUsize::new(1024).unwrap()));
+//! let turns = Turns {
+//!     on_max_tokens: OnMaxTokens::Fail,
+//!     max_turns: None,
+//!     max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
+//! };
+//! let agent = Agent::new(term::provider()?, Arc::new(Chat::new(turns))).name("helper");
 //! while let Some(line) = term::ask("you> ").await {
 //!     let reply = harness.spawn(agent.clone()).prompt(&line).execute().await?.join().await?;
 //!     term::note(format!("{} words", reply.text().split_whitespace().count()));
@@ -45,7 +55,7 @@ use harness_core::Provider;
 use harness_core::render_text;
 use tokio::task::JoinHandle;
 
-/// `max_tokens` for every request that does not set its own.
+/// The output token limit of every provider built here.
 pub const MAX_TOKENS: u64 = 16384;
 const SUMMARY_MAX: usize = 120;
 const DIM: &str = "2";
@@ -72,8 +82,8 @@ pub fn fast_provider() -> anyhow::Result<Arc<dyn Provider>> {
 }
 
 fn anthropic(model: String) -> anyhow::Result<Arc<dyn Provider>> {
-    let builder = AnthropicBuilder::from_env()?.default_model(model);
-    Ok(Arc::new(builder.default_max_tokens(MAX_TOKENS).build()?))
+    let builder = AnthropicBuilder::from_env()?.model(model).max_tokens(MAX_TOKENS);
+    Ok(Arc::new(builder.build()?))
 }
 
 /// Print `events` on a task of its own until the subscription ends; see [`Printer`].
@@ -259,7 +269,7 @@ impl Screen {
             Event::ModelCallFailed(e) => {
                 Some(self.paint("31", &format!("✗ model call failed: {}", summary(&e.error))))
             }
-            Event::ToolCallRequested(e) => {
+            Event::ToolCallStarted(e) => {
                 Some(format!("→ {} {}", e.name, summary(&e.input.to_string())))
             }
             Event::ToolCallCompleted(e) => {
