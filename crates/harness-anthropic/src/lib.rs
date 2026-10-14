@@ -246,7 +246,9 @@ impl AnthropicBuilder {
         self
     }
 
-    /// Send requests with `client` instead of a default one.
+    /// Send requests with `client` instead of the default one. The default client sets no
+    /// connect, read or total timeout, so a stalled connection or stream waits indefinitely; pass
+    /// a client with timeouts to bound it.
     pub fn http_client(mut self, client: Client) -> Self {
         self.http_client = Some(client);
         self
