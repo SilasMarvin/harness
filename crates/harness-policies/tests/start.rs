@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -76,7 +77,7 @@ async fn chat_and_structured_output_need_a_prompt_besides_instructions() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let policies: [Arc<dyn Policy>; 2] = [
         Arc::new(Chat::new(turns())),
-        Arc::new(StructuredOutput::<serde_json::Value>::new(turns())),
+        Arc::new(StructuredOutput::<serde_json::Value>::new(turns(), NonZeroU32::new(3).unwrap())),
     ];
     for policy in policies {
         let provider = Arc::new(ScriptedProvider::new([Step::text("{}")]));

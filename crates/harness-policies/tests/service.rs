@@ -516,7 +516,7 @@ async fn a_service_answers_each_delivery_with_its_inner_policy() {
         Arc::new(ScriptedProvider::new([Step::text("three"), Step::text("3"), Step::text("4")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let inner = StructuredOutput::<u32>::new(turns());
+    let inner = StructuredOutput::<u32>::new(turns(), NonZeroU32::new(3).unwrap());
     let agent = Agent::new(provider.clone(), Arc::new(Service::new(Arc::new(inner))));
     let service = harness.spawn(agent).execute().await.unwrap();
     let first = main.request(service.id(), text("how many?"), Duration::from_secs(3)).await;

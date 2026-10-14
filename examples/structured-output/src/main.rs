@@ -58,12 +58,12 @@ async fn main() -> Result<()> {
         max_turns: None,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
-    let policy = StructuredOutput::<Itinerary>::new(turns).check(|itinerary, _| {
-        match itinerary.days.len() {
+    let policy = StructuredOutput::<Itinerary>::new(turns, NonZeroU32::new(3).unwrap()).check(
+        |itinerary, _| match itinerary.days.len() {
             DAYS => Ok(()),
             n => Err(format!("the itinerary has {n} days; it must have exactly {DAYS}")),
-        }
-    });
+        },
+    );
     let agent = Agent::new(provider, Arc::new(policy));
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

@@ -1,5 +1,6 @@
 //! What each reference policy does when it is interrupted.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -111,7 +112,7 @@ async fn structured_output_fails_when_interrupted() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step()]));
-    let policy = StructuredOutput::<u32>::new(turns());
+    let policy = StructuredOutput::<u32>::new(turns(), NonZeroU32::new(3).unwrap());
     let structured = agent(&provider, policy, &hang);
     let mut handle = harness.spawn(structured).prompt("n").execute().await.unwrap();
     hang.0.notified().await;

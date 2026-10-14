@@ -47,6 +47,8 @@ use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::clone_content;
 pub use service::Service;
+pub use structured::REJECTED_PROMPT;
+pub use structured::SCHEMA_PROMPT;
 pub use structured::StructuredOutput;
 
 /// Calls the model and dispatches tool calls until the model ends its turn, under its [`Turns`].

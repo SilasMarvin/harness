@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -26,7 +27,10 @@ async fn every_reference_policy_runs_context_layers_before_sampling() {
         Arc::new(harness_policies::Chat::new(turns())),
         Arc::new(harness_policies::Service::new(Arc::new(harness_policies::Chat::new(turns())))),
         Arc::new(harness_policies::Collaborative::new(turns())),
-        Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new(turns())),
+        Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new(
+            turns(),
+            NonZeroU32::new(3).unwrap(),
+        )),
     ];
     for policy in policies {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));

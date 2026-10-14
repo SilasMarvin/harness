@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,26 +21,34 @@ use crate::needs_prompt;
 use crate::run_until_end_turn;
 use crate::start;
 
+/// The system message [`StructuredOutput::new`] adds to every request, with `{schema}` replaced by
+/// `T`'s JSON Schema.
+pub const SCHEMA_PROMPT: &str =
+    "Your final reply must be only a JSON value that matches this JSON Schema: {schema}";
+
+/// The user message that answers a rejected reply, with `{reason}` replaced by why it was rejected.
+pub const REJECTED_PROMPT: &str =
+    "Your reply could not be used: {reason}. Reply with only a JSON value of the required shape.";
+
 type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send + Sync;
 
 /// Runs like [`Chat`](crate::Chat), tools included, until the model ends its turn, then requires
 /// the reply's text to be a JSON value of type `T` that passes the optional
 /// [`check`](Self::check). A reply wrapped in a single Markdown code fence is accepted. A reply
-/// that fails is kept in history and answered with a user message saying why and asking for a JSON
-/// value of the required shape, and the agent continues. After [`max_attempts`](Self::max_attempts)
-/// failed replies (3 by default) the agent fails with [`Error::Policy`]. An interrupt fails it
-/// with [`Error::Interrupted`].
+/// that fails is kept in history and answered with a user message, [`REJECTED_PROMPT`] with the
+/// reason in it, and the agent continues. After `max_attempts` failed replies the agent fails with
+/// [`Error::Policy`]. An interrupt fails it with [`Error::Interrupted`].
 ///
-/// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message added
-/// to every request; the history does not keep it. Built with
-/// [`described_by_prompt`](Self::described_by_prompt), for a `T` with no schema, it tells the model
-/// nothing: describe the shape `T` must have in the agent's instructions or prompt.
+/// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message,
+/// [`SCHEMA_PROMPT`] with the schema in it, added to every request; the history does not keep it.
+/// Built with [`described_by_prompt`](Self::described_by_prompt), for a `T` with no schema, it
+/// tells the model nothing: describe the shape `T` must have in the agent's instructions or prompt.
 ///
 /// The agent's result is the accepted reply; read the value from it with
 /// [`parse`](Self::parse).
 pub struct StructuredOutput<T> {
     check: Option<Box<Check<T>>>,
-    max_attempts: u32,
+    max_attempts: NonZeroU32,
     turns: Turns,
     /// The system message added to every request, stating `T`'s schema.
     schema: Option<Arc<Message>>,
@@ -47,26 +56,26 @@ pub struct StructuredOutput<T> {
 }
 
 impl<T: DeserializeOwned + JsonSchema> StructuredOutput<T> {
-    /// A policy accepting any reply that parses as `T`, allowing 3 attempts, that tells the model
-    /// `T`'s schema, as [`input_schema_for`] gives it, and runs each attempt under `turns`.
-    pub fn new(turns: Turns) -> Self {
-        let schema = input_schema_for::<T>();
-        let note = format!(
-            "Your final reply must be only a JSON value that matches this JSON Schema: {schema}"
-        );
-        Self::with_schema(Some(Arc::new(Message::system(note))), turns)
+    /// A policy accepting any reply that parses as `T`, allowing `max_attempts` attempts, that
+    /// tells the model `T`'s schema, as [`input_schema_for`] gives it, and runs each attempt under
+    /// `turns`.
+    pub fn new(turns: Turns, max_attempts: NonZeroU32) -> Self {
+        let schema = input_schema_for::<T>().to_string();
+        let note = SCHEMA_PROMPT.replace("{schema}", &schema);
+        Self::with_schema(Some(Arc::new(Message::system(note))), turns, max_attempts)
     }
 }
 
 impl<T: DeserializeOwned> StructuredOutput<T> {
-    /// A policy accepting any reply that parses as `T`, allowing 3 attempts, that leaves the shape
-    /// `T` must have to the agent's instructions or prompt, and runs each attempt under `turns`.
-    pub fn described_by_prompt(turns: Turns) -> Self {
-        Self::with_schema(None, turns)
+    /// A policy accepting any reply that parses as `T`, allowing `max_attempts` attempts, that
+    /// leaves the shape `T` must have to the agent's instructions or prompt, and runs each attempt
+    /// under `turns`.
+    pub fn described_by_prompt(turns: Turns, max_attempts: NonZeroU32) -> Self {
+        Self::with_schema(None, turns, max_attempts)
     }
 
-    fn with_schema(schema: Option<Arc<Message>>, turns: Turns) -> Self {
-        Self { check: None, max_attempts: 3, turns, schema, _output: PhantomData }
+    fn with_schema(schema: Option<Arc<Message>>, turns: Turns, max_attempts: NonZeroU32) -> Self {
+        Self { check: None, max_attempts, turns, schema, _output: PhantomData }
     }
 
     /// Also require `check` to accept the parsed value. It is given the agent's session, for data
@@ -77,12 +86,6 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
         check: impl Fn(&T, &Session) -> std::result::Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         self.check = Some(Box::new(check));
-        self
-    }
-
-    /// Fail after `max` replies that are not accepted. Fewer than one is treated as one.
-    pub fn max_attempts(mut self, max: u32) -> Self {
-        self.max_attempts = max.max(1);
         self
     }
 
@@ -131,17 +134,12 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
                 Err(problem) => problem,
             };
             let problem = problem.trim_end_matches('.');
-            if attempts >= self.max_attempts {
+            if attempts >= self.max_attempts.get() {
                 return Err(Error::Policy(format!(
                     "no acceptable reply in {attempts} attempts; the last was rejected: {problem}"
                 )));
             }
-            session
-                .push(Message::user(format!(
-                    "Your reply could not be used: {problem}. Reply with only a JSON value of the \
-                     required shape."
-                )))
-                .await?;
+            session.push(Message::user(REJECTED_PROMPT.replace("{reason}", problem))).await?;
         }
     }
 }
