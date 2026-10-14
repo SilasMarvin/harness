@@ -24,6 +24,7 @@ use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
 use harness_core::Journal;
+use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
@@ -1092,7 +1093,7 @@ async fn spawning_after_shutdown_fails() {
     let agent = || tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("late")])));
     let result = harness.spawn(agent()).prompt("go").execute().await;
     assert!(matches!(result, Err(Error::ShutDown)), "{:?}", result.err());
-    let result = cx.spawn(agent()).prompt("go").execute().await;
+    let result = cx.spawn(agent(), Lifetime::Agent).prompt("go").execute().await;
     assert!(matches!(result, Err(Error::ShutDown)), "{:?}", result.err());
 }
 

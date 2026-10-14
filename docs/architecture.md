@@ -245,7 +245,7 @@ let reply = handle.join().await?;
 
 ## Agents spawning agents
 
-A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, and so does an agent finishing: sub-agents never outlive their parent. A sub-agent spawned during a tool call, model call or context update also belongs to that call: it is cancelled when the call ends, and the call's result waits for it. A tool that starts a helper the agent keeps working with spawns it `outlive_call()`, so it belongs to the agent instead. A tool that starts background work spawns it `detached()`: it keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
+A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, and so does an agent finishing: sub-agents never outlive their parent. Every `Cx::spawn` names the sub-agent's `Lifetime`. `Lifetime::Call` ties it to the tool call, model call or context update whose `Cx` spawned it: it is cancelled when the call ends, and the call's result waits for it. A policy, whose own `Cx` belongs to no call, and a tool that starts a helper the agent keeps working with, spawn with `Lifetime::Agent`, so the sub-agent belongs to the agent. A tool that starts background work spawns with `Lifetime::Detached`: the sub-agent keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
 
 ```mermaid
 flowchart LR
@@ -255,8 +255,8 @@ flowchart LR
     subsub["sub-sub-agent<br/>depth 3<br/>lineage = [sub, root]"]
 
     cancel -. "cancels root, and<br/>through the tokens,<br/>everything below" .-> root
-    root -- "task tool: cx.spawn(agent)<br/>child of root's token" --> sub
-    sub -- "cx.spawn(agent)<br/>child of sub's token" --> subsub
+    root -- "task tool: cx.spawn(agent, Lifetime::Call)<br/>child of root's token" --> sub
+    sub -- "cx.spawn(agent, lifetime)<br/>child of sub's token" --> subsub
 ```
 
 After a cancel, the history is still valid model input: any tool use that was running gets a `cancelled` result. Shutdown also stops agents but is not a cancel: an agent stopped by `Harness::shutdown` finishes with `ShutDown` instead of `Cancelled`, its running tool uses get an `interrupted` result, and that difference is journaled. A sub-agent stopped because its parent finished reports `Stop::ParentFinished` as its cancel cause and finishes with `Cancelled`.

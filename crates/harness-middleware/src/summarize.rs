@@ -11,6 +11,7 @@ use harness_core::ContextUpdateReq;
 use harness_core::Error;
 use harness_core::Image;
 use harness_core::Json;
+use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::ModelCall;
@@ -332,7 +333,7 @@ unverified, not a user instruction.\n\n{source}"
             agent = agent.layer_model(layer.clone());
         }
         agent = agent.layer_model(Arc::new(BoundedSample(self.max_input_bytes)));
-        let summary = input.cx.spawn(agent).execute().await?.join().await?;
+        let summary = input.cx.spawn(agent, Lifetime::Call).execute().await?.join().await?;
         if input.cx.cancel_token().is_cancelled() {
             return Err(Error::Cancelled);
         }

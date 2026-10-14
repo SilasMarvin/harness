@@ -154,8 +154,8 @@ impl Harness {
     /// Begin spawning a root agent. Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt), [`seed`](crate::SpawnBuilder::seed), or
     /// [`inbox`](crate::SpawnBuilder::inbox), then [`execute`](crate::SpawnBuilder::execute) it.
-    pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
-        crate::spawn::SpawnBuilder::new(self, agent)
+    pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_> {
+        crate::spawn::SpawnBuilder::root(self, agent)
     }
 
     /// Begin resuming agent `id` from the journal as `agent`; see

@@ -20,6 +20,7 @@ use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::ModelCall;
@@ -552,7 +553,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
             json!({})
         }
         async fn invoke(&self, _: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
-            let child = cx.spawn(self.child.clone()).execute().await?;
+            let child = cx.spawn(self.child.clone(), Lifetime::Call).execute().await?;
             *self.spawned.lock().unwrap() = Some(child.id());
             Ok(ToolValue::text("spawned"))
         }

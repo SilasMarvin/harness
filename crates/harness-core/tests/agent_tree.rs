@@ -14,6 +14,7 @@ use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Lifetime;
 use harness_core::Limit;
 use harness_core::Lineage;
 use harness_core::Message;
@@ -50,7 +51,7 @@ impl Policy for Nest {
         self.seen.lock().unwrap().push((cx.agent_id(), cx.lineage().clone(), cx.lineage().depth()));
         if self.levels > 1 {
             let child = Nest { seen: self.seen.clone(), levels: self.levels - 1 };
-            cx.spawn(agent(child)).prompt("").execute().await?.join().await?;
+            cx.spawn(agent(child), Lifetime::Agent).prompt("").execute().await?.join().await?;
         }
         Ok(Arc::new(Message::assistant("")))
     }
@@ -73,7 +74,7 @@ impl Policy for AwaitCancel {
         let child = match self.child {
             true => {
                 let policy = AwaitCancel { child: false, causes: self.causes.clone() };
-                Some(cx.spawn(agent(policy)).prompt("").execute().await?)
+                Some(cx.spawn(agent(policy), Lifetime::Agent).prompt("").execute().await?)
             }
             false => None,
         };
@@ -254,7 +255,7 @@ async fn cancelling_a_test_cx_cancels_only_it_and_its_sub_agents() {
     let mut bystander = harness.spawn(agent(bystander)).prompt("").execute().await.unwrap();
     let cx = Cx::for_test(&harness);
     let child = AwaitCancel { child: false, causes: causes.clone() };
-    let mut child = cx.spawn(agent(child)).prompt("").execute().await.unwrap();
+    let mut child = cx.spawn(agent(child), Lifetime::Agent).prompt("").execute().await.unwrap();
 
     cx.cancel(cx.agent_id()).unwrap();
     assert_eq!(cx.cancel_cause(), Some(Stop::Cancelled));

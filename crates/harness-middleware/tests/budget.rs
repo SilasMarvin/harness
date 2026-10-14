@@ -10,6 +10,7 @@ use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
+use harness_core::Lifetime;
 use harness_core::Limit;
 use harness_core::NoopJournal;
 use harness_core::Role;
@@ -278,7 +279,7 @@ impl DynTool for SpawnChild {
             Arc::new(ScriptedProvider::new([Step::text("child done")])),
             Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
         );
-        let reply = cx.spawn(child).prompt("go").execute().await?.join().await?;
+        let reply = cx.spawn(child, Lifetime::Call).prompt("go").execute().await?.join().await?;
         Ok(ToolValue::text(reply.text()))
     }
 }
@@ -322,7 +323,7 @@ async fn max_depth_applies_to_a_resumed_sub_agent() {
             Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
         )
     };
-    let mut child = parent.spawn(agent()).prompt("go").execute().await.unwrap();
+    let mut child = parent.spawn(agent(), Lifetime::Agent).prompt("go").execute().await.unwrap();
     let id = child.id();
     child.join().await.unwrap();
     first.shutdown().await;

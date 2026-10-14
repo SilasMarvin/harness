@@ -30,6 +30,7 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
+use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::Policy;
@@ -607,8 +608,11 @@ async fn run_case(plan: Plan) {
 
     let parent = probe.parent.get_or_init(|| Cx::for_test(&harness));
     let lineage = parent.lineage().child(parent.agent_id());
-    let spawned =
-        parent.spawn(agent(provider.clone(), &probe, concurrency)).prompt("go").execute().await;
+    let spawned = parent
+        .spawn(agent(provider.clone(), &probe, concurrency), Lifetime::Agent)
+        .prompt("go")
+        .execute()
+        .await;
     if fail_after == Some(0) {
         assert!(matches!(spawned, Err(Error::Journal(_))), "spawn: {:?}", spawned.err());
         assert!(memory.records().is_empty());

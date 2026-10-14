@@ -3,6 +3,7 @@
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Cx;
+use harness_core::Lifetime;
 use harness_core::Role;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -74,12 +75,14 @@ impl Tool for TaskTool {
             return Err(invalid_arguments("prompt must be non-empty"));
         }
         let mut handle =
-            cx.spawn(self.agent.clone()).prompt(prompt).execute().await.map_err(|e| match e {
-                harness_core::Error::Cancelled | harness_core::Error::ShutDown => {
-                    ToolError::from(e)
-                }
-                e => execution_failed(format!("could not spawn the sub-agent: {e}")),
-            })?;
+            cx.spawn(self.agent.clone(), Lifetime::Call).prompt(prompt).execute().await.map_err(
+                |e| match e {
+                    harness_core::Error::Cancelled | harness_core::Error::ShutDown => {
+                        ToolError::from(e)
+                    }
+                    e => execution_failed(format!("could not spawn the sub-agent: {e}")),
+                },
+            )?;
         let message = match handle.join().await {
             Ok(message) => message,
             Err(e @ (harness_core::Error::Cancelled | harness_core::Error::ShutDown)) => {

@@ -17,6 +17,7 @@ use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::NoopJournal;
 use harness_core::Policy;
@@ -101,7 +102,7 @@ struct SpawnAndReturn;
 #[async_trait]
 impl Policy for SpawnAndReturn {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let child = session.cx().spawn(idle()).execute().await?;
+        let child = session.cx().spawn(idle(), Lifetime::Agent).execute().await?;
         let id = child.id().to_string();
         drop(child);
         Ok(Arc::new(Message::assistant(id)))
@@ -327,9 +328,8 @@ impl harness_core::DynTool for SpawnTool {
         json!({})
     }
     async fn invoke(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
-        let spawn = cx.spawn(idle());
-        let spawn = if self.detached { spawn.detached() } else { spawn };
-        let child = spawn.execute().await?;
+        let lifetime = if self.detached { Lifetime::Detached } else { Lifetime::Call };
+        let child = cx.spawn(idle(), lifetime).execute().await?;
         Ok(ToolValue::text(child.id().to_string()))
     }
 }

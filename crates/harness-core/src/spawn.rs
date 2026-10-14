@@ -1,14 +1,11 @@
-//! Spawn builder and [`Spawner`] trait.
+//! Spawn and resume builders.
 //!
-//! `Harness::spawn(agent)` and `Cx::spawn(agent)` both return a
-//! [`SpawnBuilder`]. The builder collects the seed (a prompt or messages) and an optional inbox,
-//! then dispatches via the [`Spawner`] trait at `execute()` time. `Harness` and `Cx` each
-//! implement `Spawner`; the implementations differ in the lineage and cancel token they give the
-//! new agent. `Harness::resume(id, agent)` returns a [`ResumeBuilder`], which continues an agent
-//! from its journal.
+//! `Harness::spawn(agent)` and `Cx::spawn(agent, lifetime)` both return a [`SpawnBuilder`], which
+//! collects the seed (a prompt or messages) and an optional inbox, then spawns at `execute()`
+//! time. The two differ in the lineage and cancel scope they give the new agent.
+//! `Harness::resume(id, agent)` returns a [`ResumeBuilder`], which continues an agent from its
+//! journal.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -42,90 +39,66 @@ use crate::runtime::RuntimeShared;
 use crate::runtime::Writer;
 use crate::session::INTERRUPTED;
 
-/// Something agents can be spawned from: [`Harness`] for root agents and
-/// [`Cx`](crate::Cx) for sub-agents. Sealed; [`SpawnBuilder::execute`] calls it.
-///
-/// Both run the same chain: runtime spawn middleware, then the child agent's spawn middleware,
-/// then the terminal. They differ in the lineage and cancel token the new agent gets.
-pub trait Spawner: sealed::Sealed + Send + Sync {
-    /// Run the spawn chain for `spawn`.
-    fn dispatch(
-        &self,
-        spawn: PendingSpawn,
-    ) -> Pin<Box<dyn Future<Output = Result<AgentHandle>> + Send + '_>>;
-}
-
-/// A spawn a [`SpawnBuilder`] has configured, handed to its [`Spawner`]. Only core builds one, so
-/// `SpawnBuilder::execute` is the only way to spawn.
-pub struct PendingSpawn {
-    agent: Agent,
-    seed: Vec<Arc<Message>>,
-    inbox: Option<Mailbox>,
-    lifetime: Lifetime,
-}
-
-/// What a sub-agent spawned through a `Cx` runs under, and so what ends it.
-#[derive(Clone, Copy)]
-enum Lifetime {
-    /// The call the `Cx` was handed to, or the agent for the agent's own `Cx`.
+/// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
+/// Cancelling the spawning agent cancels a sub-agent of any lifetime but `Detached`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifetime {
+    /// The call the `Cx` was handed to: a tool call, model call or context update. When the call
+    /// ends, the sub-agent is cancelled, and the call's result waits until it has finished. An
+    /// agent's own `Cx`, as its policy holds, belongs to no call: spawning through it with
+    /// `Call` fails with [`Error::InvalidSpawn`].
     Call,
-    /// The spawning agent.
+    /// The spawning agent, which cancels the sub-agent and waits for it when it finishes.
     Agent,
-    /// The runtime.
+    /// The runtime, as a resumed agent runs: the sub-agent keeps its place in the tree (its
+    /// lineage names its parent) but outlives the call and the agent that spawned it, and only
+    /// its own cancel or shutdown stops it.
     Detached,
 }
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for crate::runtime::Harness {}
-    impl Sealed for crate::context::Cx {}
+/// What a [`SpawnBuilder`] spawns from.
+enum Spawner<'a> {
+    /// A root agent of this runtime.
+    Harness(&'a Harness),
+    /// A sub-agent of the agent this `Cx` belongs to.
+    Cx(&'a crate::context::Cx, Lifetime),
 }
 
-impl Spawner for Harness {
-    fn dispatch(
-        &self,
-        spawn: PendingSpawn,
-    ) -> Pin<Box<dyn Future<Output = Result<AgentHandle>> + Send + '_>> {
-        let PendingSpawn { agent, seed, inbox, lifetime: _ } = spawn;
-        Box::pin(async move {
-            let parent = Parent::root(self, Lineage::root());
-            run_spawn(&self.shared, agent, seed, None, parent, inbox).await
-        })
-    }
-}
-
-impl Spawner for crate::context::Cx {
-    fn dispatch(
-        &self,
-        spawn: PendingSpawn,
-    ) -> Pin<Box<dyn Future<Output = Result<AgentHandle>> + Send + '_>> {
-        let PendingSpawn { agent, seed, inbox, lifetime } = spawn;
-        Box::pin(async move {
-            let scope = match lifetime {
-                Lifetime::Detached => None,
-                Lifetime::Agent => Some(&self.inner.children),
-                Lifetime::Call => Some(self.spawn_scope()),
+/// Spawn `agent` as a sub-agent of the agent `cx` belongs to, under `lifetime`.
+async fn spawn_from_cx(
+    cx: &crate::context::Cx,
+    lifetime: Lifetime,
+    agent: Agent,
+    seed: Vec<Arc<Message>>,
+    inbox: Option<Mailbox>,
+) -> Result<AgentHandle> {
+    let scope = match lifetime {
+        Lifetime::Detached => None,
+        Lifetime::Agent => Some(&cx.inner.children),
+        Lifetime::Call if cx.is_agents_own() => {
+            return Err(Error::InvalidSpawn(
+                "Lifetime::Call through an agent's own Cx, which belongs to no call".into(),
+            ));
+        }
+        Lifetime::Call => Some(cx.spawn_scope()),
+    };
+    let (scope, scopes) = match scope {
+        None => (cx.inner.rt.root.clone(), Vec::new()),
+        Some(scope) => {
+            let cancel = scope.cancel_scope();
+            let Some(tokens) = scope.admit() else {
+                // Closed on purpose, as when its call ended, unless only the shutdown closed it.
+                return Err(match cancel.cause() {
+                    Some(_) => Error::Cancelled,
+                    None => Error::ShutDown,
+                });
             };
-            let (scope, scopes) = match scope {
-                None => (self.inner.rt.root.clone(), Vec::new()),
-                Some(scope) => {
-                    let cancel = scope.cancel_scope();
-                    let Some(tokens) = scope.admit() else {
-                        // Closed on purpose, as when its call ended, unless only the shutdown
-                        // closed it.
-                        return Err(match cancel.cause() {
-                            Some(_) => Error::Cancelled,
-                            None => Error::ShutDown,
-                        });
-                    };
-                    (cancel.clone(), tokens)
-                }
-            };
-            let tool_use = self.tool_use_id().map(str::to_string);
-            let parent = Parent { lineage: self.child_lineage(), scope, scopes, tool_use };
-            run_spawn(&self.inner.rt, agent, seed, None, parent, inbox).await
-        })
-    }
+            (cancel.clone(), tokens)
+        }
+    };
+    let tool_use = cx.tool_use_id().map(str::to_string);
+    let parent = Parent { lineage: cx.child_lineage(), scope, scopes, tool_use };
+    run_spawn(&cx.inner.rt, agent, seed, None, parent, inbox).await
 }
 
 /// The error an abandoned agent's `AgentFinished` holds.
@@ -340,24 +313,30 @@ async fn run_spawn(
 /// Builder for a pending spawn. Constructed by
 /// [`Harness::spawn`](crate::runtime::Harness::spawn) or
 /// [`Cx::spawn`](crate::context::Cx::spawn). Optionally build the seed with
-/// [`prompt`](Self::prompt) and [`seed`](Self::seed), and set [`inbox`](Self::inbox),
-/// [`detached`](Self::detached), or [`outlive_call`](Self::outlive_call), then call
-/// [`execute`](Self::execute) to dispatch.
+/// [`prompt`](Self::prompt) and [`seed`](Self::seed), and set [`inbox`](Self::inbox), then call
+/// [`execute`](Self::execute) to spawn.
 ///
 /// The seed starts the agent's history, after the agent's
 /// [`instructions`](crate::Agent::instructions), and is journaled with its `AgentSpawned`. It may
 /// be empty, as for an agent that waits for deliveries.
-pub struct SpawnBuilder<'a, S: Spawner + ?Sized> {
-    spawner: &'a S,
+pub struct SpawnBuilder<'a> {
+    spawner: Spawner<'a>,
     agent: Agent,
     seed: Vec<Arc<Message>>,
     inbox: Option<&'a Mailbox>,
-    lifetime: Lifetime,
 }
 
-impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
-    pub(crate) fn new(spawner: &'a S, agent: Agent) -> Self {
-        Self { spawner, agent, seed: Vec::new(), inbox: None, lifetime: Lifetime::Call }
+impl<'a> SpawnBuilder<'a> {
+    pub(crate) fn root(harness: &'a Harness, agent: Agent) -> Self {
+        Self::new(Spawner::Harness(harness), agent)
+    }
+
+    pub(crate) fn sub_agent(cx: &'a crate::context::Cx, agent: Agent, lifetime: Lifetime) -> Self {
+        Self::new(Spawner::Cx(cx, lifetime), agent)
+    }
+
+    fn new(spawner: Spawner<'a>, agent: Agent) -> Self {
+        Self { spawner, agent, seed: Vec::new(), inbox: None }
     }
 
     /// Append a user message built from `prompt` to the seed.
@@ -380,34 +359,20 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
         self.inbox = Some(m);
         self
     }
-}
 
-impl<'a> SpawnBuilder<'a, crate::context::Cx> {
-    /// Run the sub-agent under the runtime rather than under the agent spawning it, as a resumed
-    /// agent runs: it keeps its place in the tree (its lineage names its parent) but outlives the
-    /// call that spawned it and the parent, and only its own cancel or shutdown stops it. For work
-    /// a tool starts in the background.
-    pub fn detached(mut self) -> Self {
-        self.lifetime = Lifetime::Detached;
-        self
-    }
-
-    /// Run the sub-agent under the agent spawning it rather than under the call this `Cx` was
-    /// handed to: it outlives the call, and the agent cancels it and waits for it when it
-    /// finishes. For a tool that starts a helper the agent keeps working with.
-    pub fn outlive_call(mut self) -> Self {
-        self.lifetime = Lifetime::Agent;
-        self
-    }
-}
-
-impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
-    /// Dispatch the spawn. Returns the [`AgentHandle`] for the new agent. Fails with
-    /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called.
+    /// Spawn the agent. Returns the [`AgentHandle`] for the new agent. Fails with
+    /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, and as
+    /// [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent.
     pub async fn execute(self) -> Result<AgentHandle> {
-        let Self { spawner, agent, seed, inbox, lifetime } = self;
+        let Self { spawner, agent, seed, inbox } = self;
         let inbox = inbox.map(Mailbox::share);
-        spawner.dispatch(PendingSpawn { agent, seed, inbox, lifetime }).await
+        match spawner {
+            Spawner::Harness(harness) => {
+                let parent = Parent::root(harness, Lineage::root());
+                run_spawn(&harness.shared, agent, seed, None, parent, inbox).await
+            }
+            Spawner::Cx(cx, lifetime) => spawn_from_cx(cx, lifetime, agent, seed, inbox).await,
+        }
     }
 }
 

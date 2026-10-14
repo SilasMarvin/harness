@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::ToolLoop;
 use harness_core::Event;
+use harness_core::Lifetime;
 use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::MemoryJournal;
@@ -69,11 +70,8 @@ impl DynTool for SpawnTool {
         json!({})
     }
     async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
-        let mut spawn = cx.spawn(linger(&self.started));
-        if self.detached {
-            spawn = spawn.detached();
-        }
-        let handle = spawn.execute().await?;
+        let lifetime = if self.detached { Lifetime::Detached } else { Lifetime::Call };
+        let handle = cx.spawn(linger(&self.started), lifetime).execute().await?;
         *self.spawned.lock().unwrap() = Some(handle.id());
         if self.hang {
             std::future::pending::<()>().await;
@@ -200,7 +198,7 @@ impl DynTool for SpawnSlowStop {
     async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let child =
             Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(SlowStop(self.0.clone())));
-        cx.spawn(child).execute().await?;
+        cx.spawn(child, Lifetime::Call).execute().await?;
         Ok(ToolValue::text("committed"))
     }
 }
@@ -304,7 +302,7 @@ impl DynTool for SpawnNoticing {
             Arc::new(ScriptedProvider::new([])),
             Arc::new(NoticeCancel(self.cancelled.clone())),
         );
-        let handle = cx.spawn(agent).execute().await?;
+        let handle = cx.spawn(agent, Lifetime::Call).execute().await?;
         *self.inner.spawned.lock().unwrap() = Some(handle.id());
         std::future::pending().await
     }
@@ -316,9 +314,30 @@ struct SpawnAndFinish(Arc<Notify>);
 #[async_trait]
 impl Policy for SpawnAndFinish {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let handle = session.cx().spawn(linger(&self.0)).execute().await?;
+        let handle = session.cx().spawn(linger(&self.0), Lifetime::Agent).execute().await?;
         Ok(Arc::new(Message::assistant(handle.id().to_string())))
     }
+}
+
+/// Spawns a sub-agent through its own `Cx` with [`Lifetime::Call`] and returns the result.
+struct SpawnForNoCall;
+
+#[async_trait]
+impl Policy for SpawnForNoCall {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let spawned = session.cx().spawn(linger(&Arc::new(Notify::new())), Lifetime::Call);
+        spawned.execute().await?;
+        Ok(Arc::new(Message::assistant("spawned")))
+    }
+}
+
+#[tokio::test]
+async fn a_call_lifetime_through_an_agents_own_cx_is_an_invalid_spawn() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(SpawnForNoCall));
+    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    assert!(matches!(handle.join().await, Err(Error::InvalidSpawn(_))));
+    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -371,9 +390,9 @@ async fn spawning_through_a_finished_calls_context_fails() {
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
 
     let cx = kept.lock().unwrap().take().unwrap();
-    let spawned = cx.spawn(linger(&Arc::new(Notify::new()))).execute().await;
+    let spawned = cx.spawn(linger(&Arc::new(Notify::new())), Lifetime::Call).execute().await;
     assert!(matches!(spawned, Err(Error::Cancelled)));
-    let detached = cx.spawn(linger(&Arc::new(Notify::new()))).detached().execute().await;
+    let detached = cx.spawn(linger(&Arc::new(Notify::new())), Lifetime::Detached).execute().await;
     assert!(detached.is_ok(), "a detached spawn joins no call");
     harness.shutdown().await;
 }
@@ -384,7 +403,8 @@ struct SpawnInModelCall(Arc<Mutex<Option<AgentId>>>);
 #[async_trait]
 impl Middleware<ModelCall> for SpawnInModelCall {
     async fn handle(&self, input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
-        let handle = input.cx.spawn(linger(&Arc::new(Notify::new()))).execute().await?;
+        let handle =
+            input.cx.spawn(linger(&Arc::new(Notify::new())), Lifetime::Call).execute().await?;
         *self.0.lock().unwrap() = Some(handle.id());
         next.run(input).await
     }
@@ -400,7 +420,8 @@ impl Middleware<ContextUpdate> for SpawnInContextUpdate {
         input: ContextUpdateReq,
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
-        let handle = input.cx.spawn(linger(&Arc::new(Notify::new()))).execute().await?;
+        let handle =
+            input.cx.spawn(linger(&Arc::new(Notify::new())), Lifetime::Call).execute().await?;
         *self.0.lock().unwrap() = Some(handle.id());
         next.run(input).await
     }
@@ -443,7 +464,7 @@ impl DynTool for SpawnForAgent {
         json!({})
     }
     async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
-        let handle = cx.spawn(linger(&Arc::new(Notify::new()))).outlive_call().execute().await?;
+        let handle = cx.spawn(linger(&Arc::new(Notify::new())), Lifetime::Agent).execute().await?;
         *self.0.lock().unwrap() = Some(handle.id());
         Ok(ToolValue::text("started"))
     }
@@ -504,7 +525,7 @@ async fn a_spawn_into_a_call_that_ended_before_shutdown_reads_cancelled() {
     harness.shutdown().await;
 
     let cx = kept.lock().unwrap().take().unwrap();
-    let spawned = cx.spawn(linger(&Arc::new(Notify::new()))).execute().await;
+    let spawned = cx.spawn(linger(&Arc::new(Notify::new())), Lifetime::Call).execute().await;
     assert!(matches!(spawned, Err(Error::Cancelled)), "the call ended, not the runtime");
 }
 
@@ -531,7 +552,7 @@ impl DynTool for SpawnNested {
             Step::text("child done"),
         ]));
         let child = Agent::new(provider, Arc::new(ToolLoop)).tool(inner.clone());
-        let mut handle = cx.spawn(child).execute().await?;
+        let mut handle = cx.spawn(child, Lifetime::Call).execute().await?;
         handle.join().await?;
         let grandchild = inner.spawned.lock().unwrap().unwrap();
         self.0.lock().unwrap().extend([handle.id(), grandchild]);
@@ -578,7 +599,9 @@ impl DynTool for SpawnInBackground {
     async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let ids = self.0.clone();
         tokio::spawn(async move {
-            while let Ok(handle) = cx.spawn(linger(&Arc::new(Notify::new()))).execute().await {
+            while let Ok(handle) =
+                cx.spawn(linger(&Arc::new(Notify::new())), Lifetime::Call).execute().await
+            {
                 ids.lock().unwrap().push(handle.id());
             }
         });

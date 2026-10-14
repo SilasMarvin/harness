@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use common::ToolLoop;
 use harness_core::Event;
+use harness_core::Lifetime;
 use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::EchoTool;
@@ -201,8 +202,9 @@ impl DynTool for SpawnWaiting {
         json!({})
     }
     async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
-        let handle =
-            cx.spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Wait))).execute();
+        let handle = cx
+            .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Wait)), Lifetime::Call)
+            .execute();
         *self.0.lock().unwrap() = Some(handle.await?.id());
         Ok(ToolValue::text("spawned"))
     }

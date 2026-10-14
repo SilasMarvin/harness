@@ -18,6 +18,7 @@ use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Lifetime;
 use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
@@ -514,7 +515,13 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
             json!({})
         }
         async fn invoke(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
-            let msg = cx.spawn(self.0.clone()).prompt("go").execute().await?.join().await?;
+            let msg = cx
+                .spawn(self.0.clone(), Lifetime::Call)
+                .prompt("go")
+                .execute()
+                .await?
+                .join()
+                .await?;
             Ok(ToolValue::text(msg.text()))
         }
     }
@@ -569,7 +576,7 @@ async fn spawn_middleware_sees_parent_and_depth() {
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(ToolLoop));
     let cx = harness_core::Cx::for_test(&harness);
     let parent = cx.agent_id();
-    let handle = cx.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = cx.spawn(agent, Lifetime::Agent).prompt("go").execute().await.unwrap();
     drop(handle);
     assert_eq!(*log.lock().unwrap(), vec![(Some(parent), cx.lineage().depth() + 1)]);
     harness.shutdown().await;

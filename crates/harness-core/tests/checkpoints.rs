@@ -526,6 +526,7 @@ impl Policy for ChildCheckpoint {
                     Arc::new(Prepare { finish: false, suffix: false }),
                 )
                 .instructions("trusted"),
+                Lifetime::Agent,
             )
             .seed(seed())
             .execute()

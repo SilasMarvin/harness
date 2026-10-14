@@ -150,7 +150,7 @@ impl Cx {
 
     /// Whether this is the agent's own `Cx`, as its policy holds, rather than one handed to a
     /// call.
-    fn is_agents_own(&self) -> bool {
+    pub(crate) fn is_agents_own(&self) -> bool {
         self.call.is_none() && self.tool_use.is_none() && self.spawn_scope.is_none()
     }
 
@@ -452,24 +452,23 @@ impl Cx {
         result
     }
 
-    /// Begin spawning a sub-agent of this agent: its lineage is this agent's
-    /// [`lineage`](Self::lineage) with this agent prepended, and its cancel token is a child of
-    /// this agent's.
+    /// Begin spawning a sub-agent of this agent under `lifetime`, which says what ends it: its
+    /// lineage is this agent's [`lineage`](Self::lineage) with this agent prepended.
     ///
-    /// The sub-agent belongs to the call this `Cx` was handed to: a tool call, model call or
-    /// context update. When that call ends, the sub-agent is cancelled, and the call's result
-    /// waits until it has finished. Spawned through the agent's own `Cx`, as a policy does, or
-    /// with [`outlive_call`](crate::SpawnBuilder::outlive_call), it belongs to the agent, which
-    /// cancels it and waits for it when it finishes. A
-    /// [`detached`](crate::SpawnBuilder::detached) one belongs to neither. Spawning into a call or
-    /// agent that has ended fails with [`Error::Cancelled`], or [`Error::ShutDown`] if the
-    /// runtime's shutdown ended it.
+    /// Fails at [`execute`](crate::SpawnBuilder::execute) with [`Error::InvalidSpawn`] for
+    /// [`Lifetime::Call`](crate::Lifetime::Call) through the agent's own `Cx`, and, for a call or
+    /// agent that has ended, with [`Error::Cancelled`], or [`Error::ShutDown`] if the runtime's
+    /// shutdown ended it.
     ///
     /// Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt) or [`seed`](crate::SpawnBuilder::seed), then
     /// [`execute`](crate::SpawnBuilder::execute) it.
-    pub fn spawn(&self, agent: Agent) -> crate::spawn::SpawnBuilder<'_, Self> {
-        crate::spawn::SpawnBuilder::new(self, agent)
+    pub fn spawn(
+        &self,
+        agent: Agent,
+        lifetime: crate::spawn::Lifetime,
+    ) -> crate::spawn::SpawnBuilder<'_> {
+        crate::spawn::SpawnBuilder::sub_agent(self, agent, lifetime)
     }
 
     /// Build a `Cx` for testing a `Tool` outside an agent. The returned `Cx` belongs to a "test
@@ -478,7 +477,11 @@ impl Cx {
     /// receive their replies. Its id is unregistered when the last clone drops.
     ///
     /// The test agent is a root agent. Sub-agents spawned from this `Cx` have it as their parent.
-    /// It does not appear in the event log unless a tool emits or records events on its behalf.
+    /// The `Cx` stands for a tool call that lasts as long as the test agent, so a sub-agent
+    /// spawned with [`Lifetime::Call`](crate::Lifetime::Call) or
+    /// [`Lifetime::Agent`](crate::Lifetime::Agent) ends when the test agent is cancelled. The
+    /// test agent does not appear in the event log unless a tool emits or records events on its
+    /// behalf.
     /// To exchange messages with agents from outside any agent, use
     /// [`Harness::endpoint`](crate::Harness::endpoint).
     pub fn for_test(harness: &crate::runtime::Harness) -> Self {
@@ -489,6 +492,7 @@ impl Cx {
         let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
         let identity = Identity { id, name: None, lineage: Lineage::root() };
         let mut cx = Self::for_agent(identity, 0, scope, shared.clone(), inbox, tool_chain);
+        cx.spawn_scope = Some(cx.inner.children.clone());
         shared.router.set_owner(id, Owner::Agent(cx.control()));
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx

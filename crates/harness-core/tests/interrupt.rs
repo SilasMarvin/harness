@@ -11,6 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use harness_core::Lifetime;
 use harness_core::NoopJournal;
 use harness_core::*;
 use harness_testing::EchoTool;
@@ -403,9 +404,9 @@ struct Spawned {
 impl Spawned {
     /// Spawn both through `cx` and join the one that belongs to the call.
     async fn spawn_and_join(&self, cx: &Cx) -> Result<()> {
-        let kept = cx.spawn(waiting(&self.kept_started)).outlive_call().execute().await?;
+        let kept = cx.spawn(waiting(&self.kept_started), Lifetime::Agent).execute().await?;
         *self.kept.lock().unwrap() = Some(kept.id());
-        let mut call = cx.spawn(waiting(&self.call_started)).execute().await?;
+        let mut call = cx.spawn(waiting(&self.call_started), Lifetime::Call).execute().await?;
         *self.call.lock().unwrap() = Some(call.id());
         call.join().await?;
         Ok(())
@@ -791,7 +792,7 @@ impl Middleware<ContextUpdate> for JoinHangingSubAgent {
     ) -> Result<Vec<Arc<Message>>> {
         let provider = Arc::new(ScriptedProvider::new([Step::tool_call("h", "hang", json!({}))]));
         let sub = Agent::new(provider, Arc::new(ToAnswer)).tool(self.hang.clone());
-        let mut sub = input.cx.spawn(sub).prompt("work").execute().await?;
+        let mut sub = input.cx.spawn(sub, Lifetime::Call).prompt("work").execute().await?;
         *self.spawned.lock().unwrap() = Some(sub.id());
         sub.join().await?;
         next.run(input).await
