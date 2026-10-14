@@ -180,6 +180,25 @@ pub(crate) async fn check_unchanged(
     }
 }
 
+/// `history` with its leading system message replaced by `instructions`, or with `instructions`
+/// inserted at its head when it does not start with one. `None` when it already starts with
+/// `instructions`.
+pub(crate) fn with_instructions(
+    history: &[Arc<Message>],
+    instructions: &Arc<Message>,
+) -> Result<Option<Vec<Arc<Message>>>> {
+    let kept = match history.first() {
+        Some(first) if first.role == Role::System => {
+            if serde_json::to_value(first)? == serde_json::to_value(instructions)? {
+                return Ok(None);
+            }
+            &history[1..]
+        }
+        _ => history,
+    };
+    Ok(Some(std::iter::once(instructions.clone()).chain(kept.iter().cloned()).collect()))
+}
+
 /// A tool message answering, with an `interrupted` error result, each tool use at the end of
 /// `history` that no tool result answers, as when the agent stopped mid-dispatch. `None` when every
 /// tool use is answered. Fails when an unanswered tool use is followed by anything but tool
@@ -369,11 +388,10 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
 /// `AgentSpawned`, and starts from its [`history`](crate::history) in the journal, which is not
 /// journaled again. If that history ends with tool uses that have no results (the agent stopped
 /// mid-dispatch), a tool message answering each with an `interrupted` error result is appended
-/// and journaled. The seed, if any, follows. The agent's
-/// [`instructions`](crate::Agent::instructions) are not applied again: it keeps the ones
-/// journaled when it was first spawned. Its lifetime turn counter is restored independently
-/// of the number of messages retained in checkpoint context. It reads the journal with
-/// `Journal::load_resume`, and runs under the runtime, whatever its lineage.
+/// and journaled. Changed [`instructions`](crate::Agent::instructions) are then applied with a
+/// context checkpoint, and the seed, if any, follows. Its lifetime turn counter is restored
+/// independently of the number of messages retained in checkpoint context. It reads the journal
+/// with `Journal::load_resume`, and runs under the runtime, whatever its lineage.
 pub struct ResumeBuilder<'a> {
     harness: &'a Harness,
     id: AgentId,

@@ -4,7 +4,7 @@ An agent's history grows with every message. A context checkpoint replaces it wi
 
 ## Mechanism
 
-`Session::checkpoint_context(replacement)` journals a `ContextCheckpoint` event holding the new history, then adopts it. Resuming an agent replays from its newest checkpoint: the checkpoint's messages, then every message appended after it. `Journal::load_resume` supplies those records. Its default reads the agent's full stream and drops what precedes the newest checkpoint; a backend can override it to skip that work, as the SQLite journal does with an index.
+`Session::checkpoint_context(replacement)` journals a `ContextCheckpoint` event holding the new history, then adopts it. A resume whose agent's instructions differ from the restored history's leading system message journals one too. Resuming an agent replays from its newest checkpoint: the checkpoint's messages, then every message appended after it. `Journal::load_resume` supplies those records. Its default reads the agent's full stream and drops what precedes the newest checkpoint; a backend can override it to skip that work, as the SQLite journal does with an index.
 
 Core checks only that the replacement is structurally valid:
 

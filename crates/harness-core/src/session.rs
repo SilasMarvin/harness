@@ -104,8 +104,9 @@ impl Session {
     }
 
     /// How many messages at the head of the history the agent was spawned with came from its
-    /// journal: the resumed history, plus the message answering the tool uses it left unanswered.
-    /// The messages after them, if any, are the seed this spawn brought. 0 for an agent that was
+    /// journal: the resumed history, plus the message answering the tool uses it left unanswered,
+    /// with changed [`instructions`](crate::Agent::instructions) applied. The messages after
+    /// them, if any, are the seed this spawn brought. 0 for an agent that was
     /// not resumed. Fixed at spawn: a context checkpoint does not change it.
     pub fn restored(&self) -> usize {
         self.restored

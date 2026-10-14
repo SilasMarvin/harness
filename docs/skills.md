@@ -47,18 +47,18 @@ message at spawn.
 
 Successful reads use normal message journaling. Instructions set with `Agent::instructions` are
 also journaled. The reference summarizer retains system messages; custom context policies choose
-what to keep. When resuming such an agent, add the same catalog's tool again: core keeps the
-journaled system instructions rather than reapplying construction-time instructions. Catalog
-changes do not automatically update that resumed prompt.
+what to keep. When resuming such an agent, add the same catalog's tool again and pass
+`skills.instructions(base_instructions)` to `Agent::instructions`: a resume whose history does not
+start with that prompt replaces its leading system message with it, durably and keeping the rest of
+the history, so the resumed prompt describes the current catalog.
 
-To update a conversation whose primary instructions are journaled, obtain the desired prompt with
-`skills.instructions(base_instructions)` and have an application-owned `ContextUpdate` layer replace
-its known system instruction message, retaining the rest of the history. `Session::build_request`
-durably checkpoints that change before calling the model. Replacing that message is a one-time
-migration, not a reason to discard history or start a fresh agent. `Session::checkpoint_context`
-also supports an explicit policy-driven migration. See [context checkpoints](context-checkpoints.md).
-The application must define which message owns its base instructions; the skills crate does not
-search the conversation or refresh resumed prompts automatically.
+Instructions held in any other message are the application's to update: have an
+application-owned `ContextUpdate` layer replace the message that owns them, retaining the rest of
+the history. `Session::build_request` durably checkpoints that change before calling the model, and
+`Session::checkpoint_context` supports an explicit policy-driven migration. See
+[context checkpoints](context-checkpoints.md). The skills crate does not search the conversation
+for them. When such a layer rewrites the leading system message, resume the agent with the
+instructions the layer writes, so the resumed head is unchanged and no checkpoint is written.
 
 Applications can include a stable catalog revision label in the base instructions when an upgrade
 must also invalidate previously loaded skill bodies. Comparing the desired composed text with the

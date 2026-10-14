@@ -17,6 +17,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::error::Stop;
 use crate::event::AgentSpawned;
+use crate::event::ContextCheckpoint;
 use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::event_bus::EventBus;
@@ -37,6 +38,7 @@ use crate::router::Router;
 use crate::session::HistorySnapshot;
 use crate::session::Session;
 use crate::spawn::check_unchanged;
+use crate::spawn::with_instructions;
 use crate::tool::ToolSet;
 
 /// What to spawn: a provider, a policy, instructions, tools, per-agent middleware, and model
@@ -81,8 +83,11 @@ impl Agent {
     }
 
     /// Give the agent a system prompt. A spawn puts it at the head of the agent's history, as a
-    /// [`Message::system`] journaled with the rest of the seed. A resumed agent keeps the
-    /// instructions journaled when it was first spawned; these are not applied again.
+    /// [`Message::system`] journaled with the rest of the seed. A resume whose restored history
+    /// does not start with this message replaces its leading system message with it, or inserts
+    /// it when there is none, and journals the result as a
+    /// [`ContextCheckpoint`](crate::ContextCheckpoint) before the seed. An agent resumed without
+    /// instructions keeps the history's own.
     pub fn instructions(mut self, text: impl Into<String>) -> Self {
         self.instructions = Some(text.into());
         self
@@ -232,18 +237,32 @@ impl Terminal<Spawn> for SpawnTerminal {
         let tools = Arc::new(ToolSet::new(tools)?);
 
         let is_resumed = req.resumed.is_some();
-        let resumed = req.resumed.unwrap_or_default();
-        let instructions =
-            instructions.filter(|_| !is_resumed).map(|i| Arc::new(Message::system(i)));
-        let has_repair = req.repair.is_some();
+        let instructions = instructions.map(|i| Arc::new(Message::system(i)));
+        // A resumed agent's journaled history, with the repair, and that history with changed
+        // instructions applied, which a context checkpoint journals.
+        let (restored, reinstructed) = match req.resumed {
+            None => (Vec::new(), None),
+            Some(mut history) => {
+                history.extend(req.repair.clone());
+                let reinstructed = match &instructions {
+                    Some(instructions) => with_instructions(&history, instructions)?,
+                    None => None,
+                };
+                (history, reinstructed)
+            }
+        };
+        let mut last_reply = req.last_reply;
+        if let Some(history) = &reinstructed {
+            last_reply
+                .take_if(|r| !history.last().is_some_and(|m| Arc::ptr_eq(m, &r.outcome.message)));
+        }
         let appended: Vec<Arc<Message>> =
-            req.repair.into_iter().chain(instructions).chain(req.seed).collect();
+            instructions.filter(|_| !is_resumed).into_iter().chain(req.seed).collect();
+        let restored_turn = req.resumed_turn.unwrap_or(0);
         let added_turns =
             u32::try_from(appended.iter().filter(|m| m.role == Role::Assistant).count())
                 .map_err(|_| Error::InvalidSpawn("turn counter exhausted".into()))?;
-        let turn = req
-            .resumed_turn
-            .unwrap_or(0)
+        let turn = restored_turn
             .checked_add(added_turns)
             .ok_or_else(|| Error::InvalidSpawn("turn counter exhausted".into()))?;
 
@@ -274,6 +293,34 @@ impl Terminal<Spawn> for SpawnTerminal {
         let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();
 
+        let appended_event = |message: &Arc<Message>| {
+            let message = message.clone();
+            Arc::new(Event::from(MessageAppended {
+                agent: child_id,
+                message,
+                usage: None,
+                stop: None,
+            }))
+        };
+        let checkpoint = reinstructed.as_ref().map(|messages| {
+            let reply = last_reply.as_ref().map(|r| &r.outcome);
+            Arc::new(Event::from(ContextCheckpoint {
+                agent: child_id,
+                version: 1,
+                lineage: req.lineage.clone(),
+                messages: messages.clone(),
+                turn: restored_turn,
+                last_stop: reply.map(|o| o.stop.clone()),
+                last_usage: reply.map(|o| o.usage),
+            }))
+        });
+        let appended_events: Vec<Arc<Event>> = req
+            .repair
+            .iter()
+            .map(appended_event)
+            .chain(checkpoint)
+            .chain(appended.iter().map(appended_event))
+            .collect();
         let spawned = Arc::new(Event::from(AgentSpawned {
             agent: child_id,
             lineage: req.lineage,
@@ -282,15 +329,6 @@ impl Terminal<Spawn> for SpawnTerminal {
             resumed: is_resumed,
             tool_use: req.tool_use,
         }));
-        let appended_events = appended.iter().map(|m| {
-            let message = m.clone();
-            Arc::new(Event::from(MessageAppended {
-                agent: child_id,
-                message,
-                usage: None,
-                stop: None,
-            }))
-        });
         match req.resumed_through {
             None => {
                 let events = std::iter::once(spawned).chain(appended_events).collect();
@@ -300,7 +338,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             // so a stale resume adds nothing to the history but its spawn and finish.
             Some(through) => {
                 writer.record(&shared, vec![spawned]).await?;
-                let messages: Vec<_> = appended_events.collect();
+                let messages = appended_events;
                 let journaled = match check_unchanged(&shared, child_id, through).await {
                     Ok(()) if messages.is_empty() => Ok(()),
                     Ok(()) => writer.record(&shared, messages).await,
@@ -313,8 +351,8 @@ impl Terminal<Spawn> for SpawnTerminal {
             }
         }
 
-        let restored = resumed.len() + usize::from(has_repair);
-        let mut history = resumed;
+        let mut history = reinstructed.unwrap_or(restored);
+        let restored = history.len();
         history.extend(appended);
         let _ = snap_tx.send(HistorySnapshot { messages: history.clone(), turn });
 
@@ -334,7 +372,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             inbox,
             snapshot_tx: snap_tx,
             config: shared.config.clone(),
-            last_reply: req.last_reply,
+            last_reply,
             measured_samples: Default::default(),
             appending: false,
         };

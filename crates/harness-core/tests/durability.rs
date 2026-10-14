@@ -745,6 +745,58 @@ async fn crashed_run(journal: &MemoryJournal, messages: Vec<Message>) -> AgentId
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn changed_instructions_are_checkpointed_after_the_repair_of_a_crashed_dispatch() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let id = crashed_run(&journal, vec![Message::user("go")]).await;
+    let reply = MessageAppended {
+        agent: id,
+        message: Arc::new(tool_uses(&["a"])),
+        usage: Some(harness_core::Usage::default()),
+        stop: Some(harness_core::StopReason::ToolUse),
+    };
+    journal.append(&[Arc::new(reply.into())]).await.unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("after")]));
+    let agent = tool_agent(provider.clone()).instructions("be brief");
+    let mut handle = harness.resume(id, agent).execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "after");
+    let sent: Vec<harness_core::Role> =
+        provider.requests()[0].messages.iter().map(|m| m.role).collect();
+    use harness_core::Role::Assistant;
+    use harness_core::Role::System;
+    use harness_core::Role::Tool;
+    use harness_core::Role::User;
+    assert_eq!(sent, [System, User, Assistant, Tool]);
+
+    let events = journal.events_of(id);
+    let resumed =
+        events.iter().position(|e| matches!(e.as_ref(), Event::AgentSpawned(s) if s.resumed));
+    let kinds: Vec<&str> = events[resumed.unwrap()..].iter().map(|e| e.tag()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "agent_spawned",
+            "message_appended",
+            "context_checkpoint",
+            "message_appended",
+            "agent_finished"
+        ]
+    );
+    let checkpoint = events.iter().find_map(|e| match e.as_ref() {
+        Event::ContextCheckpoint(c) => Some(c),
+        _ => None,
+    });
+    let checkpoint = checkpoint.unwrap();
+    assert_eq!(checkpoint.last_stop, None, "the checkpoint ends in the repair, not the reply");
+    let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
+    let rebuilt: Vec<harness_core::Role> =
+        harness_core::history(records).unwrap().iter().map(|m| m.role).collect();
+    assert_eq!(rebuilt, [System, User, Assistant, Tool, Assistant]);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
     for (answered_before_crash, interrupted) in
         [(None, vec!["a", "b"]), (Some(answered(&["a"])), vec!["b"])]

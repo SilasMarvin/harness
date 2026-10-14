@@ -105,7 +105,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     let mut events = resumed.subscribe();
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text("next")])), Arc::new(Continue))
-            .instructions("must not replace restored instructions");
+            .instructions("trusted");
     let mut handle = resumed.resume(id, agent).execute().await.unwrap();
     handle.join().await.unwrap();
     assert_eq!(serde_json::to_value(&handle.snapshot().messages).unwrap(), expected);
