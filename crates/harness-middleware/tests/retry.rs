@@ -1,5 +1,6 @@
 //! `Retry`: which failures are retried, and how attempts are reported.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,9 +20,11 @@ use harness_testing::Step;
 use harness_testing::drain_bus;
 
 fn retry() -> Arc<Retry> {
-    Arc::new(
-        Retry::new().max_attempts(3).backoff(Duration::from_millis(1), Duration::from_millis(1)),
-    )
+    Arc::new(Retry::new(
+        NonZeroU32::new(3).unwrap(),
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -75,7 +78,7 @@ async fn an_interrupt_during_the_backoff_ends_the_call_without_retrying() {
         Arc::new(ScriptedProvider::new(vec![Step::provider_error(overloaded), Step::text("ok")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let slow = Retry::new().max_attempts(3).backoff(Duration::from_secs(3600), Duration::MAX);
+    let slow = Retry::new(NonZeroU32::new(3).unwrap(), Duration::from_secs(3600), Duration::MAX);
     let agent =
         Agent::new(provider.clone(), Arc::new(Chat::new(turns()))).layer_model(Arc::new(slow));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
