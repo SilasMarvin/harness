@@ -347,7 +347,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
         Arc::new(harness_tools::TaskTool::new("task", "Run a child agent.", child));
     let (content, error) = execute(
         vm.clone(),
-        "return await Promise.all([tools.task({prompt:'first'}),tools.task({prompt:'second'})]);",
+        "return (await Promise.all([tools.task({prompt:'first'}),tools.task({prompt:'second'})])).map(r=>r.reply);",
         vec![task],
         trace.clone(),
     )

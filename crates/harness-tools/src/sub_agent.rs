@@ -1,12 +1,14 @@
 //! [`TaskTool`]: delegate a prompt to a sub-agent and return its final reply.
 
 use harness_core::Agent;
+use harness_core::AgentId;
 use harness_core::Cx;
 use harness_core::Role;
 use harness_core::Tool;
 use harness_core::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::json;
 
 use crate::error::execution_failed;
@@ -20,16 +22,26 @@ pub struct TaskInput {
     pub prompt: String,
 }
 
+/// What a [`TaskTool`] returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TaskOutput {
+    /// The sub-agent's id.
+    #[schemars(with = "String")]
+    pub agent_id: AgentId,
+    /// The sub-agent's final message, as [`render_text`](harness_core::render_text) shows it.
+    pub reply: String,
+}
+
 /// A tool that delegates to sub-agents. Each call spawns a copy of `agent` as a sub-agent of the
-/// caller, prompts it with the call's `prompt`, and returns its final message as
-/// [`render_text`](harness_core::render_text) shows it.
+/// caller, prompts it with the call's `prompt`, and returns its id and final message,
+/// `{"agent_id":…,"reply":…}` ([`TaskOutput`]).
 ///
 /// A sub-agent that cannot be spawned, or whose final message has no text, fails the call with a
 /// message. One that fails fails the call with a structured failure,
-/// `{"kind":"sub_agent_failed","error":…,"last_reply":…}`, where `last_reply` is the text of its
-/// last assistant message that had any, or null. A cancelled or shut down sub-agent stops the call
-/// instead. The sub-agent runs with whatever tools `agent` holds, unconfined, with the host
-/// process's authority.
+/// `{"kind":"sub_agent_failed","agent_id":…,"error":…,"last_reply":…}`, where `last_reply` is the
+/// text of its last assistant message that had any, or null. A cancelled or shut down sub-agent
+/// stops the call instead. The sub-agent runs with whatever tools `agent` holds, unconfined, with
+/// the host process's authority.
 pub struct TaskTool {
     name: String,
     description: String,
@@ -46,7 +58,7 @@ impl TaskTool {
 
 impl Tool for TaskTool {
     type Input = TaskInput;
-    type Output = String;
+    type Output = TaskOutput;
 
     fn name(&self) -> &str {
         &self.name
@@ -56,7 +68,7 @@ impl Tool for TaskTool {
         &self.description
     }
 
-    async fn call(&self, input: TaskInput, cx: Cx) -> Result<String, ToolError> {
+    async fn call(&self, input: TaskInput, cx: Cx) -> Result<TaskOutput, ToolError> {
         let TaskInput { prompt } = input;
         if prompt.trim().is_empty() {
             return Err(invalid_arguments("prompt must be non-empty"));
@@ -84,6 +96,7 @@ impl Tool for TaskTool {
                     .find(|text| !text.is_empty());
                 let failure = json!({
                     "kind": "sub_agent_failed",
+                    "agent_id": handle.id(),
                     "error": e.to_string(),
                     "last_reply": last_reply,
                 });
@@ -95,7 +108,7 @@ impl Tool for TaskTool {
         if reply.is_empty() {
             return Err(execution_failed("the sub-agent's final message has no text"));
         }
-        Ok(reply)
+        Ok(TaskOutput { agent_id: handle.id(), reply })
     }
 }
 
@@ -322,7 +335,7 @@ mod tests {
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
         let out = tool.invoke(json!({ "prompt": "do the thing" }), cx).await.expect("task call");
-        assert_eq!(out.to_string(), "sub-agent reply");
+        assert_eq!(out.to_json().unwrap()["reply"], "sub-agent reply");
         harness.shutdown().await;
     }
 
@@ -359,7 +372,11 @@ mod tests {
             .iter()
             .flat_map(|m| &m.content)
             .filter_map(|b| b.as_any().downcast_ref::<harness_core::ToolResult>())
-            .map(|r| (r.id.clone(), harness_core::render_text(&r.content)))
+            .map(|r| {
+                let output: serde_json::Value =
+                    serde_json::from_str(&harness_core::render_text(&r.content)).unwrap();
+                (r.id.clone(), output["reply"].as_str().unwrap().to_string())
+            })
             .collect();
         results.sort();
         assert_eq!(results, [("t1".into(), "did a".into()), ("t2".into(), "did b".into())]);
@@ -388,6 +405,7 @@ mod tests {
             .expect_err("provider error must surface");
         let value = failure(error);
         assert_eq!(value["kind"], "sub_agent_failed");
+        assert!(value["agent_id"].as_str().is_some_and(|id| !id.is_empty()), "{value}");
         assert!(value["error"].as_str().unwrap().contains("upstream 503"), "{value}");
         assert_eq!(value["last_reply"], serde_json::Value::Null);
 
@@ -407,12 +425,14 @@ mod tests {
         harness.shutdown().await;
     }
 
-    /// Replies with reasoning, text and JSON.
-    struct Reports;
+    /// Replies with reasoning, text and JSON, and keeps its agent's id.
+    #[derive(Default)]
+    struct Reports(Mutex<Option<harness_core::AgentId>>);
 
     #[async_trait]
     impl Policy for Reports {
-        async fn run(&self, _session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+            *self.0.lock().unwrap() = Some(session.cx().agent_id());
             let content: Content = vec![
                 Box::new(Thinking { text: "private".into(), signature: None }),
                 Box::new(Text { text: "done".into() }),
@@ -423,12 +443,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn task_returns_the_final_message_as_text() {
-        let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Reports));
+    async fn task_returns_the_sub_agents_id_and_final_message_as_text() {
+        let reports = Arc::new(Reports::default());
+        let agent = Agent::new(Arc::new(ScriptedProvider::new([])), reports.clone());
         let tool = TaskTool::new("task", "Delegate a task.", agent);
         let harness = Harness::builder().build();
         let out = tool.invoke(json!({ "prompt": "x" }), Cx::for_test(&harness)).await.unwrap();
-        assert_eq!(out.to_string(), "done\n{\"passed\":3}");
+        let id = reports.0.lock().unwrap().expect("the sub-agent ran").to_string();
+        assert_eq!(
+            out.to_json().unwrap(),
+            json!({"agent_id": id, "reply": "done\n{\"passed\":3}"})
+        );
         harness.shutdown().await;
     }
 

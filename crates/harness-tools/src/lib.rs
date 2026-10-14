@@ -29,6 +29,7 @@ pub use read_file::ReadFileInput;
 pub use read_file::ReadFileOptions;
 pub use read_file::ReadFileTool;
 pub use sub_agent::TaskInput;
+pub use sub_agent::TaskOutput;
 pub use sub_agent::TaskTool;
 pub use text_edits::Edit;
 pub use text_edits::apply_edits;
