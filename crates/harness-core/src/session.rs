@@ -238,10 +238,10 @@ impl Session {
     }
 
     /// A request for the whole history, with the agent's tools and model params: the only way
-    /// to build one. It first runs the agent's context middleware ([`ContextUpdate`]) over the
-    /// history and, if the result differs, checkpoints it with
-    /// [`checkpoint_context`](Self::checkpoint_context), so the request reflects any compaction.
-    /// With no context layers it changes nothing.
+    /// to build a request for the history that runs context middleware. It first runs the agent's
+    /// context middleware ([`ContextUpdate`]) over the history and, if the result differs,
+    /// checkpoints it with [`checkpoint_context`](Self::checkpoint_context), so the request
+    /// reflects any compaction. With no context layers it changes nothing.
     ///
     /// Sub-agents the context middleware spawned are cancelled once the chain returns, and this
     /// waits for them. Call it outside any timeout or race: dropping it while the checkpoint is

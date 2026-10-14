@@ -10,7 +10,7 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 | `Agent` | A recipe for an agent: a provider, a policy, tools, per-agent middleware, and model params. Spawning it starts a running agent with an id. |
 | `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for messages, and when it is done. |
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
-| `Cx` | The agent's context, handed to its tools and to model and tool middleware: its id, lineage, cancel token, messaging, custom events, and spawning of sub-agents. |
+| `Cx` | The agent's context: its id, lineage, cancel token, messaging, custom events, and spawning of sub-agents. The policy holds the agent's own (`Session::cx`), and each tool call, model call and context update is handed one of its own. |
 | `Provider` | A model API (Anthropic, OpenAI, or a scripted test provider). |
 | `Tool` | Something the model can call, over Rust types: its input and output schemas are derived from them. A call returns a `ToolValue` (JSON, a content block such as an image, or a list of them), which the model sees as content and a program as JSON; a failed call returns one too, as a `ToolError`. |
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time, such as a remote tool. |
@@ -58,7 +58,7 @@ flowchart LR
 
 What each connection promises:
 
-- **Journal.** Each durable event is journaled before it is emitted, and a message is journaled before the agent takes its next step. A failed write fails the agent. A journaled event whose tag this build does not know loads as `Event::Unknown` and saves back unchanged. Resuming is explicit: after a crash or shutdown, your program starts the agent again with `Harness::resume(id, agent)`, and the runtime rebuilds its history from the journal.
+- **Journal.** Your program passes the journal to `Harness::builder`; `NoopJournal` keeps nothing, so nothing can be resumed. Each durable event is journaled before it is emitted, and a message is journaled before the agent takes its next step. A failed write fails the agent. A journaled event whose tag this build does not know loads as `Event::Unknown` and saves back unchanged. Resuming is explicit: after a crash or shutdown, your program starts the agent again with `Harness::resume(id, agent)`, and the runtime rebuilds its history from the journal.
 - **Subscriptions.** `Harness::subscribe(capacity)` returns an `Events`, which receives every event emitted after it was created through a queue of that capacity. Each is an `Arc<Event>`, an enum with one variant per kind of event. A slow subscriber misses events, telemetry before durable events, and is told how many it missed; the agent never waits for it. Every subscription ends once `shutdown` has emitted the last event; shutdown does not wait for subscribers to handle them.
 - **Messages.** Agents reach each other by id, in memory. Harness runs in a single process; agents in other processes are out of scope.
 
@@ -206,7 +206,7 @@ A middleware receives the operation's input and a `Next`. It can rewrite the inp
 
 | Chain | Runs when | Input | Terminal does | Reference middleware |
 |---|---|---|---|---|
-| Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, seed messages, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
+| Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
 | Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider, to the provider's model | `Budget` (tokens), `TurnLimit`, `Retry`, `Cache`, `Rag`, `LowerBlocks` |
 | Context | `Session::build_request`, before each model step | `ContextUpdateReq`: the history, `Cx` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
 | Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | `ToolCallReq`: tool name, input, the tools it may name, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation` |
@@ -245,7 +245,7 @@ let reply = handle.join().await?;
 
 ## Agents spawning agents
 
-A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, and so does an agent finishing: sub-agents never outlive their parent. Every `Cx::spawn` names the sub-agent's `Lifetime`. `Lifetime::Call` ties it to the tool call, model call or context update whose `Cx` spawned it: it is cancelled when the call ends, and the call's result waits for it. A policy, whose own `Cx` belongs to no call, and a tool that starts a helper the agent keeps working with, spawn with `Lifetime::Agent`, so the sub-agent belongs to the agent. A tool that starts background work spawns with `Lifetime::Detached`: the sub-agent keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
+A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, detached sub-agents aside, and so does an agent finishing: only a detached sub-agent outlives its parent. Every `Cx::spawn` names the sub-agent's `Lifetime`. `Lifetime::Call` ties it to the tool call, model call or context update whose `Cx` spawned it: it is cancelled when the call ends, and the call's result waits for it. A policy, whose own `Cx` belongs to no call, and a tool that starts a helper the agent keeps working with, spawn with `Lifetime::Agent`, so the sub-agent belongs to the agent. A tool that starts background work spawns with `Lifetime::Detached`: the sub-agent keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
 
 ```mermaid
 flowchart LR
