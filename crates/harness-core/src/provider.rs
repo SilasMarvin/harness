@@ -253,8 +253,7 @@ impl Usage {
 /// Whether and which tools the model must call.
 #[derive(Clone, Debug, Default)]
 pub enum ToolChoice {
-    /// No tool choice is sent, so the provider's or server's default applies; for the
-    /// Anthropic and OpenAI APIs, the model decides whether to call the tools offered.
+    /// Nothing is sent, so the provider's default applies.
     #[default]
     Auto,
     /// The model must call at least one tool.
@@ -293,9 +292,8 @@ pub struct ToolSpec {
     pub name: String,
     /// What the tool does and when to use it.
     pub description: String,
-    /// JSON Schema for the tool's input. In a [`ToolSet`](crate::ToolSet)'s specs it is the
-    /// tool's [`DynTool::schema`](crate::DynTool::schema), given `"type": "object"` if its root
-    /// had no `type`.
+    /// JSON Schema for the tool's input. In a [`ToolSet`](crate::ToolSet)'s specs, it has
+    /// `"type": "object"` if the tool's own schema had no `type` at its root.
     pub schema: Value,
 }
 
@@ -304,9 +302,8 @@ pub struct ToolSpec {
 pub struct Request {
     /// The conversation so far.
     pub messages: Vec<Arc<Message>>,
-    /// Tools the model may call. Model APIs take only an object as a tool's input, so a spec
-    /// added here, outside a [`ToolSet`](crate::ToolSet), needs a schema whose root is
-    /// `"type": "object"`.
+    /// Tools the model may call. A spec added here, outside a [`ToolSet`](crate::ToolSet), needs
+    /// a schema whose root is `"type": "object"`.
     pub tools: Vec<ToolSpec>,
     /// Model settings.
     pub params: ModelParams,

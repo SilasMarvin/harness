@@ -155,6 +155,7 @@ mod tests {
     use harness_core::Block;
     use harness_core::Content;
     use harness_core::Cx;
+    use harness_core::DynTool;
     use harness_core::Harness;
     use harness_core::Message;
     use harness_core::Role;
@@ -232,9 +233,7 @@ mod tests {
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
         let out =
-            harness_core::DynTool::call(&tool, json!({ "task": "design the review API" }), cx)
-                .await
-                .expect("review call");
+            tool.invoke(json!({ "task": "design the review API" }), cx).await.expect("review call");
         let text = out.to_string();
         assert!(text.contains("summary 1"), "got: {text}");
         assert!(text.contains("summary 2"), "got: {text}");
@@ -249,7 +248,8 @@ mod tests {
         let tool = ReviewTool::new(provider, DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder().build();
         let cx = Cx::for_test(&harness);
-        let err = harness_core::DynTool::call(&tool, json!({ "task": "  " }), cx)
+        let err = tool
+            .invoke(json!({ "task": "  " }), cx)
             .await
             .expect_err("empty task must be rejected");
         assert!(err.to_string().contains("non-empty"));

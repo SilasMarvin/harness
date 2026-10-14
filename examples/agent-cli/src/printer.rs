@@ -6,14 +6,10 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use harness_core::AgentFinished;
-use harness_core::AgentSpawned;
 use harness_core::Content;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Message;
-use harness_core::MessageAppended;
-use harness_core::ModelCallStarted;
 use harness_core::Role;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
@@ -30,8 +26,8 @@ pub(crate) fn print_events(
 ) -> tokio::task::JoinHandle<()> {
     let label = label.into();
     tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            if let Some(line) = format_event(&*event) {
+        while let Ok(event) = events.recv().await {
+            if let Some(line) = format_event(&event) {
                 let mut stderr = std::io::stderr().lock();
                 let _ = writeln!(stderr, "{label}{line}");
                 let _ = stderr.flush();
@@ -40,25 +36,17 @@ pub(crate) fn print_events(
     })
 }
 
-fn format_event(event: &dyn Event) -> Option<String> {
-    if let Some(_e) = event.as_any().downcast_ref::<AgentSpawned>() {
-        return Some("[agent] spawned".into());
-    }
-    if let Some(e) = event.as_any().downcast_ref::<AgentFinished>() {
-        return Some(match &e.error {
+fn format_event(event: &Event) -> Option<String> {
+    match event {
+        Event::AgentSpawned(_) => Some("[agent] spawned".into()),
+        Event::AgentFinished(e) => Some(match &e.error {
             Some(err) => format!("[agent] finished: {err}"),
             None => "[agent] finished".into(),
-        });
+        }),
+        Event::ModelCallStarted(e) => e.turn.map(|turn| format!("[turn {turn:>2}]")),
+        Event::MessageAppended(e) => format_message(&e.message),
+        _ => None,
     }
-    if let Some(e) = event.as_any().downcast_ref::<ModelCallStarted>()
-        && let Some(turn) = e.turn
-    {
-        return Some(format!("[turn {turn:>2}]"));
-    }
-    if let Some(e) = event.as_any().downcast_ref::<MessageAppended>() {
-        return format_message(&e.message);
-    }
-    None
 }
 
 fn format_message(msg: &Arc<Message>) -> Option<String> {

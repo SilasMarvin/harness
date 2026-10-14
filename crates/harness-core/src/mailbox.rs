@@ -1,8 +1,8 @@
-//! Agent messaging: the [`Signal`]s agents exchange, the inbox each agent drains, and the handles
-//! used to reach it.
+//! Agent messaging: the [`Delivery`]s agents exchange, the inbox each agent drains, and the
+//! handles used to reach it.
 //!
 //! Every agent has an inbox registered with the runtime under its [`AgentId`]. Senders name the
-//! recipient by id, and the runtime hands each signal to the recipient's inbox. Code outside any
+//! recipient by id, and the runtime hands each delivery to the recipient's inbox. Code outside any
 //! agent takes part through an [`Endpoint`].
 
 use std::collections::BTreeMap;
@@ -119,16 +119,6 @@ impl Clone for Delivery {
     }
 }
 
-/// What an agent's inbox receives.
-#[derive(Clone, Debug)]
-pub enum Signal {
-    /// A message.
-    Deliver(Delivery),
-    /// A request to stop, sent with [`Cx::interrupt`](crate::Cx::interrupt) or
-    /// [`Endpoint::interrupt`] and interpreted by the agent's policy.
-    Interrupt,
-}
-
 pub(crate) struct InboxShared {
     state: Mutex<InboxState>,
     notify: Notify,
@@ -137,11 +127,11 @@ pub(crate) struct InboxShared {
 }
 
 struct InboxState {
-    queue: VecDeque<Signal>,
+    queue: VecDeque<Delivery>,
     /// Requests awaiting a reply, keyed by correlation. Correlations are UUIDv7s, so the map is
     /// in request order and `finish` fails pending requests in the order they were made.
     pending: BTreeMap<Uuid, oneshot::Sender<Delivery>>,
-    /// No more signals are queued. Replies to pending requests are still handed over.
+    /// No more deliveries are queued. Replies to pending requests are still handed over.
     closed: bool,
     /// The owner has stopped: nothing is accepted, and no request can await a reply.
     finished: bool,
@@ -163,29 +153,26 @@ impl InboxShared {
 
     /// A reply completes the pending request it answers, even after [`close`](Self::close), and
     /// fails with [`Error::RequestWithdrawn`] when that request is no longer pending. Every other
-    /// signal is queued.
-    fn push(&self, signal: Signal) -> Result<()> {
+    /// delivery is queued.
+    fn push(&self, delivery: Delivery) -> Result<()> {
         let mut state = self.state.lock();
-        let signal = match signal {
-            Signal::Deliver(d) if d.is_reply() => {
-                let waiter = d.correlation.and_then(|c| state.pending.remove(&c));
-                return match waiter {
-                    Some(waiter) => waiter.send(d).map_err(|_| Error::RequestWithdrawn),
-                    None => Err(Error::RequestWithdrawn),
-                };
-            }
-            other => other,
-        };
+        if delivery.is_reply() {
+            let waiter = delivery.correlation.and_then(|c| state.pending.remove(&c));
+            return match waiter {
+                Some(waiter) => waiter.send(delivery).map_err(|_| Error::RequestWithdrawn),
+                None => Err(Error::RequestWithdrawn),
+            };
+        }
         if state.closed {
             return Err(Error::Closed);
         }
-        state.queue.push_back(signal);
+        state.queue.push_back(delivery);
         drop(state);
         self.notify.notify_waiters();
         Ok(())
     }
 
-    /// Stop queueing signals. Queued signals are still drained, and pending requests still
+    /// Stop queueing deliveries. Queued deliveries are still received, and pending requests still
     /// receive their replies.
     pub(crate) fn close(&self) {
         self.state.lock().closed = true;
@@ -205,20 +192,21 @@ impl InboxShared {
         self.notify.notify_waiters();
     }
 
-    /// Discard the queued signals, returning a [`DeliveryDropped`] for each delivery among them,
-    /// as `agent`'s inbox.
+    /// Close the inbox and discard the queued deliveries, returning a [`DeliveryDropped`] for
+    /// each, as `agent`'s inbox. A send racing this either is among those reported or fails.
     pub(crate) fn discard_queued(&self, agent: AgentId) -> Vec<DeliveryDropped> {
-        let queued = std::mem::take(&mut self.state.lock().queue);
+        let queued = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            std::mem::take(&mut state.queue)
+        };
         queued
             .into_iter()
-            .filter_map(|signal| match signal {
-                Signal::Deliver(d) => Some(DeliveryDropped {
-                    agent,
-                    from: d.from,
-                    correlation: d.correlation,
-                    reason: DropReason::Finished,
-                }),
-                Signal::Interrupt => None,
+            .map(|d| DeliveryDropped {
+                agent,
+                from: d.from,
+                correlation: d.correlation,
+                reason: DropReason::Finished,
             })
             .collect()
     }
@@ -227,25 +215,28 @@ impl InboxShared {
         self.stopped.clone()
     }
 
-    async fn recv(&self) -> Option<Signal> {
+    async fn recv(&self) -> Result<Delivery> {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let mut state = self.state.lock();
-                if let Some(signal) = state.queue.pop_front() {
-                    return Some(signal);
-                }
-                if state.closed {
-                    return None;
-                }
+            if let Some(delivery) = self.try_recv()? {
+                return Ok(delivery);
             }
             notified.await;
         }
     }
 
-    pub(crate) async fn wait_for_signal(&self) -> Result<()> {
+    fn try_recv(&self) -> Result<Option<Delivery>> {
+        let mut state = self.state.lock();
+        match state.queue.pop_front() {
+            Some(delivery) => Ok(Some(delivery)),
+            None if state.closed => Err(Error::Closed),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn wait_for_delivery(&self) -> Result<()> {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -322,7 +313,7 @@ pub(crate) async fn request(
         withdrawn: Some(pending.withdrawn.clone()),
         ..Delivery::new(me, content, Some(correlation), Some(me))
     };
-    route.push(Signal::Deliver(delivery)).map_err(|e| unreachable_as_unknown(e, to))?;
+    route.push(delivery).map_err(|e| unreachable_as_unknown(e, to))?;
     let cancelled = async {
         match cancel {
             Some(token) => token.cancelled().await,
@@ -354,7 +345,7 @@ pub(crate) fn reply(
 ) -> Result<()> {
     let requester = to.reply_to().ok_or(Error::NoReplyTo)?;
     let delivery = Delivery { error, ..Delivery::new(me, content, to.correlation(), None) };
-    match router.deliver(requester, Signal::Deliver(delivery)) {
+    match router.deliver(requester, delivery) {
         Err(Error::UnknownAgent(_)) => Err(Error::RequestWithdrawn),
         other => other,
     }
@@ -374,13 +365,16 @@ impl Inbox {
         &self.shared
     }
 
-    /// Next signal, waiting for one. `None` once the inbox is closed and drained.
-    pub(crate) async fn recv(&self) -> Option<Signal> {
+    /// The next delivery, waiting for one. Fails with [`Error::Closed`] once the inbox is closed
+    /// and drained.
+    pub(crate) async fn recv(&self) -> Result<Delivery> {
         self.shared.recv().await
     }
 
-    pub(crate) fn try_recv(&self) -> Option<Signal> {
-        self.shared.state.lock().queue.pop_front()
+    /// The next queued delivery, or `None` if nothing is queued. Fails with [`Error::Closed`]
+    /// once the inbox is closed and drained.
+    pub(crate) fn try_recv(&self) -> Result<Option<Delivery>> {
+        self.shared.try_recv()
     }
 }
 
@@ -391,14 +385,18 @@ pub(crate) struct Route {
 }
 
 impl Route {
-    /// Hand `signal` to the inbox. Fails with [`Error::Closed`] once the inbox is closed, unless
-    /// `signal` is a reply.
-    pub(crate) fn push(&self, signal: Signal) -> Result<()> {
-        self.shared.push(signal)
+    /// Hand `delivery` to the inbox. Fails with [`Error::Closed`] once the inbox is closed,
+    /// unless `delivery` is a reply.
+    pub(crate) fn push(&self, delivery: Delivery) -> Result<()> {
+        self.shared.push(delivery)
+    }
+
+    pub(crate) fn close(&self) {
+        self.shared.close();
     }
 }
 
-/// A sender sees a closed inbox the same as a missing one: nothing at `id` accepts signals.
+/// A sender sees a closed inbox the same as a missing one: nothing at `id` accepts deliveries.
 pub(crate) fn unreachable_as_unknown(e: Error, id: AgentId) -> Error {
     match e {
         Error::Closed => Error::UnknownAgent(id),
@@ -408,9 +406,9 @@ pub(crate) fn unreachable_as_unknown(e: Error, id: AgentId) -> Error {
 
 /// An inbox reserved ahead of a spawn, so peers can be given its id before the agent exists.
 /// Reserve one under a fresh id with [`Harness::mailbox`](crate::Harness::mailbox) or
-/// [`Cx::mailbox`](crate::Cx::mailbox); the id is registered immediately, so signals sent before
-/// the spawn are queued. Pass it to [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and the
-/// spawned agent takes this id and the signals queued for it.
+/// [`Cx::mailbox`](crate::Cx::mailbox); the id is registered immediately, so deliveries sent
+/// before the spawn are queued. Pass it to [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and
+/// the spawned agent takes this id and the deliveries queued for it.
 ///
 /// A spawn that fails before the agent takes the inbox, in spawn middleware or while the agent
 /// is being validated, leaves it reserved, so the spawn can be retried. Once an agent has taken
@@ -489,7 +487,7 @@ impl Drop for Reservation {
             self.inbox.shared.finish();
             if let Some(events) = self.events.as_ref().and_then(Weak::upgrade) {
                 for event in dropped {
-                    events.emit(Arc::new(event));
+                    events.emit(Arc::new(event.into()));
                 }
             }
         }
@@ -503,13 +501,12 @@ impl std::fmt::Debug for Mailbox {
 }
 
 /// A registered inbox with no agent behind it, for code outside any agent (such as `main`) to
-/// exchange messages with agents: receive deliveries, send, make requests, and reply. Create one
-/// with [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent: nothing journals its
-/// messages, and it has no lineage, middleware, or cancellation.
+/// exchange messages with agents: receive deliveries, send, make requests, reply, and close
+/// inboxes. Create one with [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent:
+/// nothing journals its messages, and it has no lineage, middleware, or cancellation.
 ///
-/// Inboxes are unbounded, so sending, replying, and interrupting never wait and can be called
-/// from synchronous code, such as a GUI's event handler; only [`recv`](Self::recv) and
-/// [`request`](Self::request) wait.
+/// Inboxes are unbounded, so sending, replying, and closing never wait; only
+/// [`recv`](Self::recv) and [`request`](Self::request) wait.
 ///
 /// Dropping it unregisters its id. Requests agents made to it then fail with [`Error::NoReply`],
 /// and replies to its own requests are refused.
@@ -535,28 +532,33 @@ impl Endpoint {
         self.mailbox.id()
     }
 
-    /// The next signal sent to it, waiting for one. Nothing ends the wait but a signal, shutdown
-    /// included; bound it with a timeout or select if needed.
-    pub async fn recv(&self) -> Signal {
-        self.inbox().recv().await.expect("an endpoint's inbox closes only when it drops")
+    /// The next delivery sent to it, waiting for one. Fails with [`Error::Closed`] once its inbox
+    /// is closed and drained. Shutdown does not end the wait.
+    pub async fn recv(&self) -> Result<Delivery> {
+        self.inbox().recv().await
     }
 
-    /// The next queued signal, without waiting.
-    pub fn try_recv(&self) -> Option<Signal> {
+    /// The next queued delivery, or `None` if nothing is queued. Fails with [`Error::Closed`]
+    /// once its inbox is closed and drained.
+    pub fn try_recv(&self) -> Result<Option<Delivery>> {
         self.inbox().try_recv()
     }
 
     /// Send `content` to agent or endpoint `to`. Fails with [`Error::UnknownAgent`] when nothing
-    /// at `to` accepts signals.
+    /// at `to` accepts deliveries.
     pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
         let delivery = Delivery::new(self.id(), content, None, None);
-        self.mailbox.router().deliver(to, Signal::Deliver(delivery))
+        self.mailbox.router().deliver(to, delivery)
     }
 
-    /// Queue [`Signal::Interrupt`] in the inbox of agent or endpoint `to`; an agent's policy
-    /// interprets it. Fails with [`Error::UnknownAgent`] when nothing at `to` accepts signals.
-    pub fn interrupt(&self, to: AgentId) -> Result<()> {
-        self.mailbox.router().deliver(to, Signal::Interrupt)
+    /// Close the inbox of agent or endpoint `to`, so it takes no more input: what is queued there
+    /// is still received, then receiving fails with [`Error::Closed`], and later sends to `to`
+    /// fail. What an agent does then is up to its policy;
+    /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) stops it at once. Closing an inbox that
+    /// is already closed succeeds. Fails with [`Error::UnknownAgent`] when nothing is registered
+    /// at `to`.
+    pub fn close(&self, to: AgentId) -> Result<()> {
+        self.mailbox.router().close(to)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
@@ -606,6 +608,10 @@ mod tests {
         vec![Box::new(Text { text: t.into() }) as Box<dyn Block>]
     }
 
+    fn delivery(t: &str) -> Delivery {
+        Delivery::new(AgentId::new(), text(t), None, None)
+    }
+
     fn reserve() -> (Arc<Router>, Mailbox) {
         let router = Arc::new(Router::default());
         let mailbox = Mailbox::reserve(router.clone(), None);
@@ -618,10 +624,7 @@ mod tests {
         let sender = Endpoint::new(router);
         let (id, inbox, _) = mailbox.take().unwrap();
         sender.send(id, text("hi")).unwrap();
-        match inbox.recv().await.unwrap() {
-            Signal::Deliver(d) => assert_eq!(d.content().len(), 1),
-            Signal::Interrupt => panic!("expected Deliver"),
-        }
+        assert_eq!(inbox.recv().await.unwrap().content().len(), 1);
     }
 
     #[tokio::test]
@@ -629,19 +632,37 @@ mod tests {
         let (router, mailbox) = reserve();
         let id = mailbox.id();
         drop(mailbox);
-        let err = router.deliver(id, Signal::Interrupt).unwrap_err();
+        let err = router.deliver(id, delivery("hi")).unwrap_err();
+        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        let err = router.close(id).unwrap_err();
         assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
     }
 
     #[tokio::test]
     async fn close_drains_queued_then_rejects() {
         let inbox = Inbox::new();
-        inbox.shared.push(Signal::Interrupt).unwrap();
+        assert!(matches!(inbox.try_recv(), Ok(None)));
+        inbox.shared.push(delivery("first")).unwrap();
+        inbox.shared.push(delivery("second")).unwrap();
         inbox.shared.close();
-        assert!(matches!(inbox.shared.push(Signal::Interrupt), Err(Error::Closed)));
-        assert!(matches!(inbox.recv().await, Some(Signal::Interrupt)));
-        assert!(inbox.recv().await.is_none());
-        assert!(matches!(inbox.shared.wait_for_signal().await, Err(Error::Closed)));
+        assert!(matches!(inbox.shared.push(delivery("late")), Err(Error::Closed)));
+        assert!(inbox.shared.wait_for_delivery().await.is_ok());
+        assert_eq!(inbox.recv().await.unwrap().text(), "first");
+        assert_eq!(inbox.try_recv().unwrap().unwrap().text(), "second");
+        assert!(matches!(inbox.recv().await, Err(Error::Closed)));
+        assert!(matches!(inbox.try_recv(), Err(Error::Closed)));
+        assert!(matches!(inbox.shared.wait_for_delivery().await, Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn discarding_closes_so_no_later_send_is_lost() {
+        let inbox = Inbox::new();
+        inbox.shared.push(delivery("queued")).unwrap();
+        let agent = AgentId::new();
+        let dropped = inbox.shared.discard_queued(agent);
+        assert_eq!(dropped.len(), 1);
+        assert!(matches!(inbox.shared.push(delivery("late")), Err(Error::Closed)));
+        assert!(inbox.shared.discard_queued(agent).is_empty());
     }
 
     #[tokio::test]
@@ -661,12 +682,9 @@ mod tests {
         let mut pending = inbox.shared.expect_reply(first).unwrap();
         inbox.shared.close();
         let mut after_close = inbox.shared.expect_reply(Uuid::now_v7()).unwrap();
-        inbox
-            .shared
-            .push(Signal::Deliver(Delivery::new(AgentId::new(), text("reply"), Some(first), None)))
-            .unwrap();
+        inbox.shared.push(Delivery::new(AgentId::new(), text("reply"), Some(first), None)).unwrap();
         assert_eq!(pending.wait().await.unwrap().correlation(), Some(first));
-        assert!(matches!(inbox.shared.push(Signal::Interrupt), Err(Error::Closed)));
+        assert!(matches!(inbox.shared.push(delivery("late")), Err(Error::Closed)));
 
         inbox.shared.finish();
         assert!(matches!(after_close.wait().await, Err(Error::Closed)));
@@ -680,16 +698,11 @@ mod tests {
         let mut pending = inbox.shared.expect_reply(correlation).unwrap();
         inbox
             .shared
-            .push(Signal::Deliver(Delivery::new(
-                AgentId::new(),
-                text("reply"),
-                Some(correlation),
-                None,
-            )))
+            .push(Delivery::new(AgentId::new(), text("reply"), Some(correlation), None))
             .unwrap();
         let reply = pending.wait().await.unwrap();
         assert_eq!(reply.correlation(), Some(correlation));
-        assert!(inbox.try_recv().is_none());
+        assert!(matches!(inbox.try_recv(), Ok(None)));
     }
 
     #[tokio::test]
@@ -698,8 +711,8 @@ mod tests {
         let correlation = Uuid::now_v7();
         drop(inbox.shared.expect_reply(correlation).unwrap());
         let late = Delivery::new(AgentId::new(), text("late"), Some(correlation), None);
-        assert!(matches!(inbox.shared.push(Signal::Deliver(late)), Err(Error::RequestWithdrawn)));
-        assert!(inbox.try_recv().is_none());
+        assert!(matches!(inbox.shared.push(late), Err(Error::RequestWithdrawn)));
+        assert!(matches!(inbox.try_recv(), Ok(None)));
     }
 
     #[tokio::test]
@@ -723,7 +736,7 @@ mod tests {
         let (asker, answerer) = (Endpoint::new(router.clone()), Endpoint::new(router));
         let result = asker.request(answerer.id(), text("q"), Duration::from_secs(5)).await;
         assert!(matches!(result, Err(Error::TimedOut)), "got: {result:?}");
-        let Signal::Deliver(request) = answerer.recv().await else { panic!("expected a request") };
+        let request = answerer.recv().await.unwrap();
         let late = answerer.reply(&request, text("a"));
         assert!(matches!(late, Err(Error::RequestWithdrawn)), "got: {late:?}");
     }
@@ -734,22 +747,34 @@ mod tests {
         let (asker, answerer) = (Endpoint::new(router.clone()), Endpoint::new(router));
         let ask = asker.request(answerer.id(), text("ping"), Duration::MAX);
         let answer = async {
-            let Signal::Deliver(request) = answerer.recv().await else {
-                panic!("expected a request")
-            };
+            let request = answerer.recv().await.unwrap();
             assert_eq!(request.from(), asker.id());
             answerer.reply(&request, text("pong")).unwrap();
         };
         let (reply, ()) = tokio::join!(ask, answer);
         assert_eq!(reply.unwrap().text(), "pong");
-        assert!(asker.try_recv().is_none(), "a reply never enters the inbox");
+        assert!(matches!(asker.try_recv(), Ok(None)), "a reply never enters the inbox");
     }
 
     #[tokio::test]
     async fn a_closed_inbox_is_unknown_to_senders() {
         let (router, mailbox) = reserve();
         mailbox.inbox().shared.close();
-        let err = router.deliver(mailbox.id(), Signal::Interrupt).unwrap_err();
+        let err = router.deliver(mailbox.id(), delivery("hi")).unwrap_err();
         assert!(matches!(err, Error::UnknownAgent(id) if id == mailbox.id()), "got: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_closed_by_id_drains_then_fails() {
+        let router = Arc::new(Router::default());
+        let (closer, closed) = (Endpoint::new(router.clone()), Endpoint::new(router));
+        closer.send(closed.id(), text("queued")).unwrap();
+        closer.close(closed.id()).unwrap();
+        closer.close(closed.id()).unwrap();
+        let err = closer.send(closed.id(), text("late")).unwrap_err();
+        assert!(matches!(err, Error::UnknownAgent(id) if id == closed.id()), "got: {err:?}");
+        assert_eq!(closed.recv().await.unwrap().text(), "queued");
+        assert!(matches!(closed.recv().await, Err(Error::Closed)));
+        assert!(matches!(closed.try_recv(), Err(Error::Closed)));
     }
 }

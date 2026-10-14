@@ -58,8 +58,8 @@ flowchart LR
 
 What each connection promises:
 
-- **Journal.** Each durable event is journaled before it is emitted, and a message is journaled before the agent takes its next step. A failed write fails the agent. Resuming is explicit: after a crash or shutdown, your program spawns the agent again with `resume_from(id)`, and the runtime rebuilds its history from the journal.
-- **Subscriptions.** `Harness::subscribe()` returns an `Events`, which receives every event emitted after it was created through a bounded queue. A slow subscriber misses events, telemetry before durable events, and is told how many it missed; the agent never waits for it. Every subscription ends once `shutdown` has emitted the last event; shutdown does not wait for subscribers to handle them.
+- **Journal.** Each durable event is journaled before it is emitted, and a message is journaled before the agent takes its next step. A failed write fails the agent. A journaled event whose tag this build does not know loads as `Event::Unknown` and saves back unchanged. Resuming is explicit: after a crash or shutdown, your program spawns the agent again with `resume_from(id)`, and the runtime rebuilds its history from the journal.
+- **Subscriptions.** `Harness::subscribe()` returns an `Events`, which receives every event emitted after it was created through a bounded queue. Each is an `Arc<Event>`, an enum with one variant per kind of event. A slow subscriber misses events, telemetry before durable events, and is told how many it missed; the agent never waits for it. Every subscription ends once `shutdown` has emitted the last event; shutdown does not wait for subscribers to handle them.
 - **Messages.** Agents reach each other by id, in memory. Harness runs in a single process; agents in other processes are out of scope.
 
 ## Crates
@@ -89,7 +89,7 @@ flowchart LR
 
 ## Inside one agent
 
-A running agent is a task that runs its policy. The policy owns a `Session` and drives it: `call` goes to the model, `dispatch` runs the tools the model asked for, `push` appends a message, and `next_signal` reads the inbox. Tools and policies reach the rest of the system through `Cx`.
+A running agent is a task that runs its policy. The policy owns a `Session` and drives it: `call` goes to the model, `dispatch` runs the tools the model asked for, `push` appends a message, and `recv` reads the inbox. Tools and policies reach the rest of the system through `Cx`.
 
 ```mermaid
 flowchart LR
@@ -101,7 +101,7 @@ flowchart LR
         writer["Writer<br/>(one per agent)"]
         inbox["Inbox<br/>(messages from other agents)"]
         policy -- "drives" --> session
-        inbox -- "next_signal()" --> session
+        inbox -- "recv()" --> session
         session -- "every appended message:<br/>replies, tool results, push()" --> writer
         cx -- "record()" --> writer
     end
@@ -216,7 +216,7 @@ Middleware sits in front of the journal, not behind it:
 - **Results are journaled.** The session journals what the chain returns. A model middleware that rewrites the reply changes what is persisted, and the tool results journaled are the ones the tool chain returned.
 - **Requests are not.** A rewritten request, such as one `Rag` extended or `LowerBlocks` rewrote, is sent to the model but never journaled; the agent's history is unchanged.
 - **The policy's request binds the tools.** `dispatch` runs a reply's tool uses against the agent's tools that the policy's request offered (its `tools`, narrowed by `tool_choice`), so a policy narrows what the model may call by narrowing the request. A model middleware that removes a tool from the request only stops offering it; to forbid a tool, refuse its calls in tool middleware.
-- **Deltas are the raw stream.** Text and thinking deltas are what the provider streams: the model terminal emits them as they arrive, before any model middleware sees the reply. A middleware that rewrites the reply changes what is appended, not what was streamed, and after a retry the earlier attempt's deltas are void (a new `ModelAttempt` says so). The reply's `MessageAppended` is authoritative.
+- **Deltas are the raw stream.** Text and thinking deltas are what the provider streams: the model terminal emits them as they arrive, before any model middleware sees the reply. A middleware that rewrites the reply changes what is appended, not what was streamed, and after a retry the earlier attempt's deltas are void (a new `ModelAttemptStarted` says so). The reply's `MessageAppended` is authoritative.
 
 The spawn chain belongs to the agent being spawned: it is the runtime's spawn layers followed by that new agent's own spawn layers. An agent's spawn layers do not wrap the sub-agents it spawns.
 
@@ -263,13 +263,13 @@ After a cancel, the history is still valid model input: any tool use that was ru
 
 ## Talking between agents
 
-Agents address each other by `AgentId`: `send`, `request`, and `interrupt` take the recipient's id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, reply, and interrupt.
+Agents address each other by `AgentId`: `send`, `request`, and `close` take the recipient's id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, reply, and close.
 
 - **`send`** is fire-and-forget. The message lands in the recipient's inbox. One still queued there when the recipient finishes is discarded, and subscribers see a `DeliveryDropped` event for it.
 - **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
-- **`interrupt`** queues `Signal::Interrupt`: a request to stop, which the recipient's policy interprets.
+- **`close`** closes the recipient's inbox: it takes no more input. What is already queued is still received and handled, then receiving fails with `Closed`, and later sends fail. `Service` ends once it has served what was queued; `Collaborative` ends at the first drain after the model has had a turn on what was queued. `AgentHandle::cancel` is the immediate stop. Closing an inbox that is already closed succeeds; closing an id where nothing is registered fails with `UnknownAgent`. `AgentHandle::close` does the same for the agent it holds.
 
-Inboxes are unbounded, so `send`, `reply`, and `interrupt` are synchronous: they queue the signal and return, and can be called from code that cannot await, such as a GUI's event handler. `request` waits for its reply.
+Inboxes are unbounded, so `send`, `reply`, and `close` are synchronous: they return at once, and can be called from code that cannot await, such as a GUI's event handler. `request` waits for its reply.
 
 To give peers an agent's id before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its id, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.
 
@@ -283,7 +283,7 @@ sequenceDiagram
 
     A->>R: cx.request(B, content, timeout)
     R->>B: into B's inbox
-    B->>B: next_signal(), handle it
+    B->>B: recv(), handle it
     B->>R: cx.reply(delivery, answer)
     R-->>A: answer returned from request()
 ```

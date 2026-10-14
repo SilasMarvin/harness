@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use harness_core::Event;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -41,13 +42,21 @@ impl Policy for Prepare {
         assert_eq!(req.messages[1].text(), "summary");
         assert_eq!(s.cx().turn(), before);
         assert_eq!(
-            self.0.records().iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count(),
+            self.0
+                .records()
+                .iter()
+                .filter(|r| matches!(*r.event, Event::ContextCheckpoint(_)))
+                .count(),
             1
         );
         // Rebuilt equal messages do not create a second checkpoint.
         s.build_request().await?;
         assert_eq!(
-            self.0.records().iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count(),
+            self.0
+                .records()
+                .iter()
+                .filter(|r| matches!(*r.event, Event::ContextCheckpoint(_)))
+                .count(),
             1
         );
         Ok(s.call(req).await?.message)
@@ -128,7 +137,7 @@ async fn sampling_is_pure_and_hooks_require_completed_tool_cycle() {
         .await
         .unwrap();
     handle.join().await.unwrap();
-    assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ContextCheckpoint>()));
+    assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ContextCheckpoint(_))));
     h.shutdown().await;
 }
 struct Invalid(std::sync::atomic::AtomicUsize);
@@ -222,8 +231,11 @@ async fn core_checkpoints_layer_rewrites_of_system_and_latest_messages() {
             .await
             .unwrap();
         handle.join().await.unwrap();
-        let checkpoints =
-            journal.records().iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count();
+        let checkpoints = journal
+            .records()
+            .iter()
+            .filter(|r| matches!(*r.event, Event::ContextCheckpoint(_)))
+            .count();
         assert_eq!(checkpoints, 1);
         h.shutdown().await;
     }

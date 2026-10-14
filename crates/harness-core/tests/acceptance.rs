@@ -15,6 +15,7 @@ use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Cx;
 use harness_core::DynTool;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Middleware;
 use harness_core::ModelCall;
@@ -31,6 +32,7 @@ use harness_core::ToolCall;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_core::transcript;
@@ -84,7 +86,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
     let mut tool_appends = 0;
     let mut appended_blocks: Vec<(String, bool)> = Vec::new();
     for ev in &events {
-        if let Some(ma) = ev.as_any().downcast_ref::<harness_core::MessageAppended>()
+        if let Event::MessageAppended(ma) = ev.as_ref()
             && ma.message.role == harness_core::Role::Tool
         {
             tool_appends += 1;
@@ -104,7 +106,10 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
 
     let mut completed: Vec<(String, bool)> = events
         .iter()
-        .filter_map(|ev| ev.as_any().downcast_ref::<harness_core::ToolCallCompleted>())
+        .filter_map(|ev| match ev.as_ref() {
+            Event::ToolCallCompleted(e) => Some(e),
+            _ => None,
+        })
         .map(|c| (c.tool_use.clone(), c.is_error))
         .collect();
     completed.sort();
@@ -140,23 +145,22 @@ async fn tool_error_surfaces_as_is_error_result() {
     use harness_core::Cx;
     use harness_core::DynTool;
     use harness_core::Result;
+    use harness_core::ToolSpec;
 
     struct ErrTool;
     #[async_trait]
     impl DynTool for ErrTool {
-        fn name(&self) -> &str {
-            "errtool"
-        }
-        fn description(&self) -> &str {
-            "Always fail."
-        }
-        fn schema(&self) -> serde_json::Value {
-            json!({"type": "object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "errtool".into(),
+                description: "Always fail.".into(),
+                schema: json!({"type": "object"}),
+            }
         }
         fn output_schema(&self) -> serde_json::Value {
             json!({})
         }
-        async fn call(&self, _: serde_json::Value, _: Cx) -> Result<ToolValue, ToolError> {
+        async fn invoke(&self, _: serde_json::Value, _: Cx) -> Result<ToolValue, ToolError> {
             Err(ToolError::message("oops"))
         }
     }
@@ -184,19 +188,17 @@ struct Strict;
 
 #[async_trait]
 impl DynTool for Strict {
-    fn name(&self) -> &str {
-        "strict"
-    }
-    fn description(&self) -> &str {
-        "Return the input."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "strict".into(),
+            description: "Return the input.".into(),
+            schema: json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(&self, input: serde_json::Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: serde_json::Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         Ok(ToolValue::text(input.to_string()))
     }
 }
@@ -479,20 +481,18 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
     struct ReadGreeting;
     #[async_trait]
     impl DynTool for ReadGreeting {
-        fn name(&self) -> &str {
-            "greeting"
-        }
-        fn description(&self) -> &str {
-            "Return a greeting."
-        }
-        fn schema(&self) -> serde_json::Value {
-            json!({"type": "object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "greeting".into(),
+                description: "Return a greeting.".into(),
+                schema: json!({"type": "object"}),
+            }
         }
         fn output_schema(&self) -> serde_json::Value {
             json!({})
         }
-        async fn call(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
-            let greeting = cx.get::<Greeting>().map_or("missing", |g| g.0);
+        async fn invoke(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
+            let greeting = cx.extension::<Greeting>().map_or("missing", |g| g.0);
             Ok(ToolValue::text(greeting))
         }
     }
@@ -501,19 +501,17 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
     struct Delegate(Agent);
     #[async_trait]
     impl DynTool for Delegate {
-        fn name(&self) -> &str {
-            "delegate"
-        }
-        fn description(&self) -> &str {
-            "Delegate to a sub-agent."
-        }
-        fn schema(&self) -> serde_json::Value {
-            json!({"type": "object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "delegate".into(),
+                description: "Delegate to a sub-agent.".into(),
+                schema: json!({"type": "object"}),
+            }
         }
         fn output_schema(&self) -> serde_json::Value {
             json!({})
         }
-        async fn call(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        async fn invoke(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
             let msg = cx.spawn(self.0.clone()).prompt("go").execute().await?.join().await?;
             Ok(ToolValue::text(msg.text()))
         }
@@ -585,18 +583,15 @@ fn last_tool_result(provider: &ScriptedProvider) -> (String, bool) {
 fn unknown_event_fallback() {
     // A journal line whose event tag is not registered loads as `UnknownEvent { tag, data }`.
     let agent = AgentId::new();
-    let event_data = json!({"event": "missing_event", "agent": agent, "x": 42});
-    let line = json!({"seq": 0, "ts_millis": 0, "event": event_data});
-    let record: Record = serde_json::from_value(line).unwrap();
-    let unknown = record
-        .event
-        .as_any()
-        .downcast_ref::<harness_core::UnknownEvent>()
-        .expect("an unregistered tag must load as UnknownEvent");
+    let event_data = json!({"event": "missing_event", "agent": agent, "x": 42, "y": "z"});
+    let line = json!({"seq": 0, "ts_millis": 0, "event": event_data}).to_string();
+    let record: Record = serde_json::from_str(&line).unwrap();
+    let Event::Unknown(unknown) = &*record.event else {
+        panic!("an unregistered tag must load as UnknownEvent");
+    };
     assert_eq!(unknown.tag(), "missing_event", "tag captured from the JSON");
     assert_eq!(unknown.data()["x"], 42);
-    let event: &dyn harness_core::Event = record.event.as_ref();
-    assert_eq!(serde_json::to_value(event).unwrap(), event_data, "serializes back verbatim");
+    assert_eq!(serde_json::to_string(&record).unwrap(), line, "serializes back unchanged");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -640,8 +635,9 @@ async fn harness_resume_replays_journal_into_history() {
     let spawned = journal
         .events_of(id)
         .into_iter()
-        .find_map(|e| {
-            e.as_any().downcast_ref::<harness_core::AgentSpawned>().map(|s| s.lineage.parent())
+        .find_map(|e| match e.as_ref() {
+            Event::AgentSpawned(s) => Some(s.lineage.parent()),
+            _ => None,
         })
         .expect("AgentSpawned is journaled");
     assert!(spawned.is_none(), "a root spawn has no parent");

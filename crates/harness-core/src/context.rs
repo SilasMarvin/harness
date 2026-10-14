@@ -26,7 +26,6 @@ use crate::mailbox::Delivery;
 use crate::mailbox::Endpoint;
 use crate::mailbox::InboxShared;
 use crate::mailbox::Mailbox;
-use crate::mailbox::Signal;
 use crate::middleware::Next;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
@@ -250,16 +249,20 @@ impl Cx {
     }
 
     /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
-    /// [`Error::UnknownAgent`] when nothing at `to` accepts signals.
+    /// [`Error::UnknownAgent`] when nothing at `to` accepts deliveries.
     pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
         let delivery = Delivery::new(self.agent_id(), content, None, None);
-        self.inner.rt.router.deliver(to, Signal::Deliver(delivery))
+        self.inner.rt.router.deliver(to, delivery)
     }
 
-    /// Queue [`Signal::Interrupt`] in the inbox of agent or endpoint `to`; an agent's policy
-    /// interprets it. Fails with [`Error::UnknownAgent`] when nothing at `to` accepts signals.
-    pub fn interrupt(&self, to: AgentId) -> Result<()> {
-        self.inner.rt.router.deliver(to, Signal::Interrupt)
+    /// Close the inbox of agent or endpoint `to`, which may be this agent, so it takes no more
+    /// input: what is queued there is still received, then receiving fails with
+    /// [`Error::Closed`], and later sends to `to` fail. What an agent does then is up to its
+    /// policy; [`AgentHandle::cancel`](crate::AgentHandle::cancel) stops it at once. Closing an
+    /// inbox that is already closed succeeds. Fails with [`Error::UnknownAgent`] when nothing is
+    /// registered at `to`.
+    pub fn close(&self, to: AgentId) -> Result<()> {
+        self.inner.rt.router.close(to)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
@@ -306,29 +309,27 @@ impl Cx {
     /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding `message`. Fails as [`reply`](Self::reply) does.
     ///
-    /// The requester sees only `message`. A policy that answers a failed turn with its error
-    /// should first check that the error ended only that turn: answering a turn stopped by
-    /// [`Error::Cancelled`] or [`Error::ShutDown`] turns the stop into an `ErrorReply` holding its
-    /// text, such as `cancelled`, where the requester would otherwise fail with
-    /// [`Error::NoReply`] once this agent finishes.
+    /// The requester sees only `message`. Replying with the error of a turn that
+    /// [`Error::Cancelled`] or [`Error::ShutDown`] stopped gives the requester an `ErrorReply`;
+    /// without the reply it fails with [`Error::NoReply`] once this agent finishes.
     pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
         let content = crate::content::text_content(message);
         crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, true)
     }
 
-    /// Wait until this agent's inbox holds at least one signal, a delivery or an interrupt.
-    /// Consumes nothing: the policy still drains the inbox and handles the signal. Fails with
-    /// [`Error::Closed`] if the inbox closes and [`Error::Cancelled`] if this agent is cancelled.
-    pub async fn wait_for_signal(&self) -> Result<()> {
+    /// Wait until this agent's inbox holds a delivery, consuming nothing. Fails with
+    /// [`Error::Closed`] once the inbox is closed and drained, and with [`Error::Cancelled`] if
+    /// this agent is cancelled first.
+    pub async fn wait_for_delivery(&self) -> Result<()> {
         tokio::select! {
             biased;
             _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
-            ready = self.inner.inbox.wait_for_signal() => ready,
+            ready = self.inner.inbox.wait_for_delivery() => ready,
         }
     }
 
-    /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent,
-    /// never journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON.
+    /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent, never
+    /// journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON.
     pub fn emit<E: CustomEvent>(&self, event: &E) -> Result<()> {
         self.telemetry(self.custom(event, false)?);
         Ok(())
@@ -345,7 +346,7 @@ impl Cx {
     /// [`Error::Closed`] once the agent's `AgentFinished` is recorded.
     pub async fn record<E: CustomEvent>(&self, event: &E) -> Result<()> {
         let event = self.custom(event, true)?;
-        self.inner.writer.record(&self.inner.rt, vec![Arc::new(event)]).await
+        self.inner.writer.record(&self.inner.rt, vec![Arc::new(event.into())]).await
     }
 
     fn custom<E: CustomEvent>(&self, event: &E, durable: bool) -> Result<Custom> {
@@ -354,13 +355,13 @@ impl Cx {
     }
 
     /// Send an event the runtime built for this agent.
-    pub(crate) fn telemetry<E: Event>(&self, event: E) {
-        self.inner.events.emit(Arc::new(event));
+    pub(crate) fn telemetry(&self, event: impl Into<Event>) {
+        self.inner.events.emit(Arc::new(event.into()));
     }
 
     /// The runtime extension of type `T`, registered with
     /// [`HarnessBuilder::extension`](crate::HarnessBuilder::extension).
-    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.inner.extensions.get::<T>()
     }
 

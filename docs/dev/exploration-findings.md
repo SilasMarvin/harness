@@ -138,7 +138,7 @@ Three reviewers read the whole change against the spec. Fixed:
 - **`deserialize_content` was private**, so custom blocks holding content could not read unknown
   nested blocks; it is exported, used by `ToolCallCompleted`, and its errors name the block.
 - Smaller: `TaskTool` passes `ShutDown` through; a tool panic reads `tool panicked: ...`; finished
-  inboxes drop queued signals; `short_type_name` keeps `<T as Tr>::Assoc`; OpenAI classifies
+  inboxes drop queued deliveries; `short_type_name` keeps `<T as Tr>::Assoc`; OpenAI classifies
   in-stream invalid-request and auth errors and truncates them; `StructuredOutput` accepts a
   one-line fence and words its feedback cleanly.
 
@@ -184,7 +184,6 @@ These need a decision or more evidence. Recommendations first.
 
 - One complete non-JSON line makes a JSONL journal unopenable. Corruption should be loud; a repair
   tool can come later.
-- `Event::as_any` returns `&dyn Any`, which is not `Send`; downcast before awaiting.
 - Extensions are fixed at `build()`.
 - Anthropic hoists every system message into the system prompt while OpenAI keeps it in place;
   documented on the providers.
@@ -211,7 +210,7 @@ ergonomics before doing any work, and recovery after a crash, which the docs did
 
 | Finding | Change | PR |
 |---|---|---|
-| `Service` and `Collaborative` read an instructions-only history as input and called the model with a lone system message, which Anthropic-compatible APIs reject, so every resume died too; `Chat` called the model instead of asking for a prompt | A history is classified once, as a `harness_policies::Start`; only system messages is `Nothing`; `answered` removed | #13 |
+| `Service` and `Collaborative` read an instructions-only history as input and called the model with a lone system message, which Anthropic-compatible APIs reject, so every resume died too; `Chat` called the model instead of asking for a prompt | A history is classified once, as a `harness_policies::Start`; only system messages is `NoInput`; `answered` removed | #13 |
 | A resumed `Service` failed on the restored input's turn, and failed every later resume the same way | `Session::restored()`; `Service` serves restored input and serves past its failure | #13 |
 | Policies re-derived which results answer an outcome | `Session::tool_results(&Outcome)` | #13 |
 | Adding to each request meant copying the turn loop | `run_until_end_turn(session, shape)` shapes each request | #13 |

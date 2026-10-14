@@ -108,8 +108,7 @@ impl Operation for Spawn {
     type Error = Error;
 }
 
-/// A spawn. Middleware may rewrite `agent` and `seed`; the other facts are read-only, because the
-/// runtime relies on them matching the journal and the agent tree.
+/// A spawn. Middleware may rewrite `agent` and `seed`; the other facts are read-only.
 pub struct SpawnReq {
     /// The agent to spawn. Layers a spawn middleware adds to it, as with
     /// [`Agent::layer_model`], run inside the runtime's layers and the agent's own, in the order

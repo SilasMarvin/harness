@@ -2,15 +2,9 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::Arc;
 
-use harness_core::AgentFinished;
-use harness_core::AgentSpawned;
 use harness_core::Event;
 use harness_core::Events;
-use harness_core::MessageAppended;
-use harness_core::ModelCallStarted;
 use harness_core::Role;
-use harness_core::ToolCallCompleted;
-use harness_core::ToolCallRequested;
 use harness_core::render_text;
 
 const INPUT_MAX: usize = 200;
@@ -24,8 +18,8 @@ pub(crate) fn print_events(
 ) -> tokio::task::JoinHandle<()> {
     let mut printer = Printer { label: label.into(), names: HashMap::new() };
     tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            printer.print(&*event);
+        while let Ok(event) = events.recv().await {
+            printer.print(&event);
         }
     })
 }
@@ -47,8 +41,8 @@ impl Printer {
         let _ = stderr.flush();
     }
 
-    fn print(&mut self, event: &dyn Event) {
-        if let Some(spawned) = event.as_any().downcast_ref::<AgentSpawned>()
+    fn print(&mut self, event: &Event) {
+        if let Event::AgentSpawned(spawned) = event
             && let Some(name) = &spawned.name
         {
             self.names.insert(spawned.agent, name.clone());
@@ -64,35 +58,23 @@ impl Printer {
     }
 }
 
-fn format_event(event: &dyn Event) -> Option<String> {
-    if let Some(_e) = event.as_any().downcast_ref::<AgentSpawned>() {
-        return Some("spawned".into());
-    }
-    if let Some(e) = event.as_any().downcast_ref::<AgentFinished>() {
-        return Some(match &e.error {
+fn format_event(event: &Event) -> Option<String> {
+    match event {
+        Event::AgentSpawned(_) => Some("spawned".into()),
+        Event::AgentFinished(e) => Some(match &e.error {
             Some(err) => format!("finished: {err}"),
             None => "finished".into(),
-        });
-    }
-    if let Some(e) = event.as_any().downcast_ref::<ModelCallStarted>()
-        && let Some(turn) = e.turn
-    {
-        return Some(format!("turn {turn:>2} start"));
-    }
-    if let Some(e) = event.as_any().downcast_ref::<MessageAppended>() {
-        return format_message(&e.message);
-    }
-    if let Some(e) = event.as_any().downcast_ref::<ToolCallRequested>() {
-        return Some(format!("tool → {}", e.name));
-    }
-    if let Some(e) = event.as_any().downcast_ref::<ToolCallCompleted>() {
-        return Some(if e.is_error {
+        }),
+        Event::ModelCallStarted(e) => e.turn.map(|turn| format!("turn {turn:>2} start")),
+        Event::MessageAppended(e) => format_message(&e.message),
+        Event::ToolCallRequested(e) => Some(format!("tool → {}", e.name)),
+        Event::ToolCallCompleted(e) => Some(if e.is_error {
             format!("tool ← error ({})", short_id(&e.tool_use))
         } else {
             format!("tool ← ok ({})", short_id(&e.tool_use))
-        });
+        }),
+        _ => None,
     }
-    None
 }
 
 fn format_message(msg: &Arc<harness_core::Message>) -> Option<String> {

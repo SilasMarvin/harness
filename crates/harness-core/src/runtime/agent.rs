@@ -72,10 +72,9 @@ impl Agent {
         }
     }
 
-    /// Give the agent a name, for people and tools reading its events: it is journaled on the
-    /// agent's [`AgentSpawned`] and read with [`Cx::agent_name`]. A name is a label, not an
-    /// identity: names need not be unique, and agents are addressed by id. A resumed agent takes
-    /// the name of the `Agent` it is resumed with.
+    /// Give the agent a name, journaled on its [`AgentSpawned`] and read with
+    /// [`Cx::agent_name`]. Names need not be unique; agents are addressed by id. A resumed agent
+    /// takes the name of the `Agent` it is resumed with.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
@@ -128,7 +127,7 @@ impl Agent {
 }
 
 /// A spawned agent. Dropping the handle leaves the agent running and reachable by its id;
-/// stop it with [`close`](Self::close), [`cancel`](Self::cancel), or an interrupt.
+/// stop it with [`close`](Self::close) or [`cancel`](Self::cancel).
 pub struct AgentHandle {
     id: AgentId,
     scope: CancelScope,
@@ -158,10 +157,11 @@ impl AgentHandle {
         Arc::new(self.snapshot_rx.borrow().clone())
     }
 
-    /// Close the agent's inbox: the agent still receives the signals already queued, then
-    /// [`Session::next_signal`] fails with [`Error::Closed`], so a policy that waits on its inbox
-    /// exits. Further sends fail with [`Error::UnknownAgent`]; replies to the agent's in-flight
-    /// [`Cx::request`]s still arrive.
+    /// Close the agent's inbox, so it takes no more input: the agent still receives the
+    /// deliveries already queued, then [`Session::recv`] fails with [`Error::Closed`]; what the
+    /// agent does then is up to its policy. Further sends fail with [`Error::UnknownAgent`];
+    /// replies to the agent's in-flight [`Cx::request`]s still arrive. Closing it again does
+    /// nothing. [`cancel`](Self::cancel) stops the agent at once.
     pub fn close(&self) {
         self.inbox.close();
     }
@@ -174,7 +174,7 @@ impl AgentHandle {
     ///
     /// Joining leaves the inbox open, so agents can keep messaging each other while they are
     /// joined. An agent whose policy runs until its inbox closes, such as one serving deliveries,
-    /// finishes only after [`close`](Self::close), an interrupt, or cancellation.
+    /// finishes only after its inbox is closed or it is cancelled.
     pub async fn join(&mut self) -> Result<Arc<Message>> {
         if let Join::Running(task) = &mut self.join {
             let result = task.await.unwrap_or_else(|e| Err(Error::Join(e.to_string())));
@@ -201,7 +201,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.router.unregister(self.id);
         for dropped in self.inbox.discard_queued(self.id) {
-            self.events.emit(Arc::new(dropped));
+            self.events.emit(Arc::new(dropped.into()));
         }
         self.inbox.finish();
     }
@@ -274,18 +274,22 @@ impl Terminal<Spawn> for SpawnTerminal {
         let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();
 
-        let spawned: Arc<dyn Event> = Arc::new(AgentSpawned {
+        let spawned = Arc::new(Event::from(AgentSpawned {
             agent: child_id,
             lineage: req.lineage,
             policy: policy.name().into_owned(),
             name,
             resumed: is_resumed,
             tool_use: req.tool_use,
-        });
+        }));
         let appended_events = appended.iter().map(|m| {
             let message = m.clone();
-            Arc::new(MessageAppended { agent: child_id, message, usage: None, stop: None })
-                as Arc<dyn Event>
+            Arc::new(Event::from(MessageAppended {
+                agent: child_id,
+                message,
+                usage: None,
+                stop: None,
+            }))
         });
         match req.resumed_through {
             None => {

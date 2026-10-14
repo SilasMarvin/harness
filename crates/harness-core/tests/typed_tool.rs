@@ -63,7 +63,7 @@ impl Tool for SearchTool {
 #[test]
 fn both_schemas_are_derived_from_the_types() {
     let tool: Arc<dyn DynTool> = Arc::new(SearchTool::default());
-    let schema = tool.schema();
+    let schema = tool.spec().schema;
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["properties"]["query"]["description"], "What to look for.");
     assert!(schema.get("description").is_none());
@@ -85,13 +85,13 @@ async fn arguments_that_do_not_deserialize_fail_before_the_tool_runs() {
     let harness = Harness::builder().build();
     let tool = SearchTool::default();
     let input = json!({"query": 1, "filter": {"language": "rust"}});
-    let error = DynTool::call(&tool, input, Cx::for_test(&harness)).await.unwrap_err();
+    let error = tool.invoke(input, Cx::for_test(&harness)).await.unwrap_err();
     assert!(matches!(&error, ToolError::Failed(_)), "{error:?}");
     assert!(error.to_string().starts_with("invalid arguments: "), "{error}");
     assert!(!tool.ran.load(Ordering::SeqCst));
 
     let input = json!({"query": "q", "limit": 1, "filter": {"language": "rust"}});
-    let value = DynTool::call(&tool, input, Cx::for_test(&harness)).await.unwrap();
+    let value = tool.invoke(input, Cx::for_test(&harness)).await.unwrap();
     assert_eq!(value.to_json().unwrap(), json!({"titles": ["q"]}));
     harness.shutdown().await;
 }
@@ -118,7 +118,7 @@ impl<O: ToolOutput + Clone + Sync> Tool for Fixed<O> {
 
 async fn value_of<O: ToolOutput + Clone + Sync>(output: O) -> Result<ToolValue, ToolError> {
     let harness = Harness::builder().build();
-    let value = DynTool::call(&Fixed(output), json!({}), Cx::for_test(&harness)).await;
+    let value = Fixed(output).invoke(json!({}), Cx::for_test(&harness)).await;
     harness.shutdown().await;
     value
 }
@@ -127,7 +127,7 @@ async fn value_of<O: ToolOutput + Clone + Sync>(output: O) -> Result<ToolValue, 
 async fn outputs_become_values_and_values_content() {
     let value = value_of("plain".to_string()).await.unwrap();
     assert!(matches!(&value, ToolValue::Json(Value::String(text)) if text == "plain"));
-    assert_eq!(DynTool::output_schema(&Fixed(String::new())), json!({"type": "string"}));
+    assert_eq!(Fixed(String::new()).output_schema(), json!({"type": "string"}));
     let content = value.into_content();
     assert_eq!(content[0].as_any().downcast_ref::<Text>().unwrap().text, "plain");
 
@@ -143,7 +143,7 @@ async fn outputs_become_values_and_values_content() {
         value.to_json().unwrap(),
         json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="})
     );
-    assert_eq!(DynTool::output_schema(&Fixed(image.clone())), <Image as ToolOutput>::schema());
+    assert_eq!(Fixed(image.clone()).output_schema(), <Image as ToolOutput>::schema());
 
     let list = ToolValue::Parts(vec![Part::text("a"), Part::Json(json!({"b": 1})), image.into()]);
     assert_eq!(list.to_json().unwrap()[1], json!({"b": 1}));
@@ -371,19 +371,17 @@ struct Remote(Value);
 
 #[async_trait]
 impl DynTool for Remote {
-    fn name(&self) -> &str {
-        "remote"
-    }
-    fn description(&self) -> &str {
-        "Forward to a remote server."
-    }
-    fn schema(&self) -> Value {
-        self.0.clone()
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "remote".into(),
+            description: "Forward to a remote server.".into(),
+            schema: self.0.clone(),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         Ok(ToolValue::text(""))
     }
 }
@@ -409,7 +407,7 @@ fn a_tool_set_rejects_shared_names_and_inputs_that_are_not_objects() {
     let mut typed = untyped.clone();
     typed["type"] = "object".into();
     assert_eq!(tools.specs()[0].schema, typed);
-    assert_eq!(tools.get("remote").unwrap().schema(), untyped);
+    assert_eq!(tools.get("remote").unwrap().spec().schema, untyped);
 }
 
 #[tokio::test]
@@ -449,9 +447,9 @@ async fn an_empty_input_is_an_object_without_fields() {
         json!({"type": "object", "additionalProperties": false})
     );
     let harness = Harness::builder().build();
-    let value = DynTool::call(&Clock, json!({}), Cx::for_test(&harness)).await.unwrap();
+    let value = Clock.invoke(json!({}), Cx::for_test(&harness)).await.unwrap();
     assert_eq!(value.to_json().unwrap(), json!(0));
-    let error = DynTool::call(&Clock, json!({"zone": "utc"}), Cx::for_test(&harness)).await;
+    let error = Clock.invoke(json!({"zone": "utc"}), Cx::for_test(&harness)).await;
     assert!(error.unwrap_err().to_string().starts_with("invalid arguments: unknown field"));
     harness.shutdown().await;
 }

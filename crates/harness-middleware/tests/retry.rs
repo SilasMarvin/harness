@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness_core::Agent;
+use harness_core::Event;
 use harness_core::Harness;
-use harness_core::ModelAttempt;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_middleware::Retry;
@@ -35,7 +35,10 @@ async fn a_transient_failure_is_retried_and_each_attempt_reported() {
     let events = drain_bus(rx, 1, Duration::from_secs(3)).await;
     let attempts: Vec<(u64, u32)> = events
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<ModelAttempt>())
+        .filter_map(|e| match e.as_ref() {
+            Event::ModelAttemptStarted(e) => Some(e),
+            _ => None,
+        })
         .map(|a| (a.call, a.attempt))
         .collect();
     assert_eq!(attempts, [(1, 1), (1, 2)]);

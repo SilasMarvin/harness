@@ -29,10 +29,10 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
-use harness_core::ToolCallCompleted;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolUse;
 use harness_core::ToolValue;
 use harness_core::render_text;
@@ -54,22 +54,19 @@ struct GatedCalls {
 
 #[async_trait]
 impl DynTool for GatedCalls {
-    fn name(&self) -> &str {
-        "controlled"
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "controlled".into(),
+            description: "Return a result, with an explicit gate for b.".into(),
+            schema: json!({"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]}),
+        }
     }
 
-    fn description(&self) -> &str {
-        "Return a result, with an explicit gate for b."
-    }
-
-    fn schema(&self) -> Value {
-        json!({"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]})
-    }
     fn output_schema(&self) -> Value {
         json!({})
     }
 
-    async fn call(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         let id = input["id"].as_str().unwrap();
         match id {
             "b" => {
@@ -122,10 +119,10 @@ async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued()
     let early = tokio::time::timeout(Duration::from_millis(250), async {
         while !completed || !appended {
             let event = events.recv().await.unwrap();
-            if let Some(done) = event.as_any().downcast_ref::<ToolCallCompleted>() {
+            if let Event::ToolCallCompleted(done) = event.as_ref() {
                 completed |= done.tool_use == "a";
             }
-            if let Some(append) = event.as_any().downcast_ref::<MessageAppended>() {
+            if let Event::MessageAppended(append) = event.as_ref() {
                 appended |= results(std::slice::from_ref(&append.message))
                     == [("a".into(), "a".into(), false)];
             }
@@ -173,17 +170,21 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
             is_error: false,
         }]),
     ];
-    let mut events: Vec<Arc<dyn Event>> = vec![Arc::new(AgentSpawned {
+    let mut events: Vec<Arc<Event>> = vec![Arc::new(Event::from(AgentSpawned {
         agent: id,
         lineage: Lineage::root(),
         policy: "tool_loop".into(),
         name: None,
         resumed: false,
         tool_use: None,
-    })];
+    }))];
     events.extend(messages.into_iter().map(|message| {
-        Arc::new(MessageAppended { agent: id, message: Arc::new(message), usage: None, stop: None })
-            as Arc<dyn Event>
+        Arc::new(Event::from(MessageAppended {
+            agent: id,
+            message: Arc::new(message),
+            usage: None,
+            stop: None,
+        }))
     }));
     journal.append(&events).await.unwrap();
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("resumed")]));
@@ -283,7 +284,7 @@ async fn reversed_completions_are_appended_once_in_observed_completion_order() {
     let early = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let event = events.recv().await.unwrap();
-            if event.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| {
+            if matches!(event.as_ref(), Event::MessageAppended(m) if {
                 results(std::slice::from_ref(&m.message)) == [("b".into(), "a".into(), false)]
             }) {
                 break;
@@ -348,12 +349,9 @@ struct FailingToolAppend {
 
 #[async_trait]
 impl Journal for FailingToolAppend {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
         if events.iter().any(|event| {
-            event
-                .as_any()
-                .downcast_ref::<MessageAppended>()
-                .is_some_and(|m| m.message.role == Role::Tool)
+            matches!(event.as_ref(), Event::MessageAppended(m) if m.message.role == Role::Tool)
         }) && !self.failed.swap(true, Ordering::SeqCst)
         {
             self.entered.notify_one();
@@ -375,19 +373,17 @@ struct Pending;
 
 #[async_trait]
 impl DynTool for Pending {
-    fn name(&self) -> &str {
-        "pending"
-    }
-    fn description(&self) -> &str {
-        "Never returns."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "pending".into(),
+            description: "Never returns.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         std::future::pending().await
     }
 }
@@ -429,13 +425,10 @@ struct HeldToolAppend {
 
 #[async_trait]
 impl Journal for HeldToolAppend {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
         self.inner.append(events).await?;
         if events.iter().any(|event| {
-            event
-                .as_any()
-                .downcast_ref::<MessageAppended>()
-                .is_some_and(|m| m.message.role == Role::Tool)
+            matches!(event.as_ref(), Event::MessageAppended(m) if m.message.role == Role::Tool)
         }) && !self.held.swap(true, Ordering::SeqCst)
         {
             self.entered.notify_one();
@@ -580,19 +573,17 @@ struct StoppedByShutdown;
 
 #[async_trait]
 impl DynTool for StoppedByShutdown {
-    fn name(&self) -> &str {
-        "stopped"
-    }
-    fn description(&self) -> &str {
-        "Fail with ShutDown once cancelled."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "stopped".into(),
+            description: "Fail with ShutDown once cancelled.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         cx.cancel_token().cancelled().await;
         Err(Error::ShutDown.into())
     }
@@ -647,19 +638,17 @@ struct Gated {
 
 #[async_trait]
 impl DynTool for Gated {
-    fn name(&self) -> &str {
-        "gated"
-    }
-    fn description(&self) -> &str {
-        "Wait to be released."
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "gated".into(),
+            description: "Wait to be released.".into(),
+            schema: json!({"type":"object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
         let label = input["label"].as_str().unwrap_or_default().to_string();
         self.calls.lock().unwrap().push(label.clone());
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;

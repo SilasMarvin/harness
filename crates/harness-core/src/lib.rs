@@ -5,7 +5,7 @@
 //! calls the model, dispatches tool calls, and reads its inbox. [`Middleware`] wraps four
 //! operations: spawning an agent, updating its context before a model call, calling the model, and
 //! calling a tool. The [`Journal`] durably records each agent's spawn, messages, and finish so it
-//! can be resumed; agents exchange [`Signal`]s by id through their inboxes. A subscription
+//! can be resumed; agents exchange [`Delivery`]s by id through their inboxes. A subscription
 //! ([`Harness::subscribe`]) receives every [`Event`] emitted after it subscribed, unless it falls
 //! behind, when it misses events and is told how many; it never blocks an agent. Core holds no
 //! opinions: reference implementations live in other crates.
@@ -141,8 +141,8 @@ pub use event::DropReason;
 pub use event::Event;
 pub use event::Lagged;
 pub use event::MessageAppended;
-pub use event::ModelAttempt;
 pub use event::ModelAttemptFailed;
+pub use event::ModelAttemptStarted;
 pub use event::ModelCallCompleted;
 pub use event::ModelCallFailed;
 pub use event::ModelCallStarted;
@@ -151,7 +151,6 @@ pub use event::ThinkingDelta;
 pub use event::ToolCallCompleted;
 pub use event::ToolCallRequested;
 pub use event::UnknownEvent;
-pub use event::event_type;
 pub use event_bus::Events;
 pub use id::AgentId;
 pub use journal::ConsumerCursors;
@@ -166,7 +165,6 @@ pub use lineage::Lineage;
 pub use mailbox::Delivery;
 pub use mailbox::Endpoint;
 pub use mailbox::Mailbox;
-pub use mailbox::Signal;
 pub use middleware::ContextUpdate;
 pub use middleware::ContextUpdateReq;
 pub use middleware::LastReply;

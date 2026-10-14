@@ -23,8 +23,6 @@ use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentFinished;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
-use harness_core::Custom;
 use harness_core::CustomEvent;
 use harness_core::Cx;
 use harness_core::DynTool;
@@ -34,18 +32,17 @@ use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::MessageAppended;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
-use harness_core::Signal;
 use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_testing::MemoryJournal;
@@ -103,7 +100,7 @@ enum StepPlan {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum StopKind {
     Cancel,
-    Interrupt,
+    Close,
     Shutdown,
 }
 
@@ -164,8 +161,7 @@ fn draw_plan(tc: &TestCase) -> Plan {
         0 => Stop::None,
         1 => Stop::JournalFailsAfter(draw_index(tc, 24)),
         _ => {
-            let kind =
-                [StopKind::Cancel, StopKind::Interrupt, StopKind::Shutdown][draw_index(tc, 2)];
+            let kind = [StopKind::Cancel, StopKind::Close, StopKind::Shutdown][draw_index(tc, 2)];
             let at = if !call_ids.is_empty() && tc.draw(gs::booleans()) {
                 StopAt::InTool(call_ids[draw_index(tc, call_ids.len() - 1)].clone())
             } else {
@@ -227,9 +223,9 @@ struct Probe {
     fired: AtomicBool,
     /// The agent's parent; cancelling it cancels the agent from outside.
     parent: OnceLock<Cx>,
-    /// Stops the driver performs: interrupt and shutdown.
+    /// Stops the driver performs: close and shutdown.
     to_driver: mpsc::UnboundedSender<StopKind>,
-    /// The driver has sent its interrupt.
+    /// The driver has closed the agent's inbox.
     released: Notify,
     /// The agent's cancel token, once its policy has started.
     agent_token: Mutex<Option<CancellationToken>>,
@@ -267,8 +263,8 @@ impl Probe {
         Some(kind)
     }
 
-    /// Hands an interrupt or shutdown to the driver and holds the agent still until it has
-    /// landed: until the driver has sent the interrupt, or the agent's token is cancelled.
+    /// Hands a close or shutdown to the driver and holds the agent still until it has landed:
+    /// until the driver has closed the agent's inbox, or the agent's token is cancelled.
     async fn hand_to_driver(&self, kind: StopKind, token: Option<CancellationToken>) {
         self.to_driver.send(kind).unwrap();
         match token {
@@ -286,7 +282,8 @@ async fn wait_for_driver(released: &Notify, token: &CancellationToken) {
 }
 
 /// Calls the model and dispatches tool calls until the model ends its turn, stopping between
-/// steps on an interrupt. Records its lineage and, when it returns, its history in the probe.
+/// steps once its inbox is closed. Records its lineage and, when it returns, its history in the
+/// probe.
 struct Loop {
     probe: Arc<Probe>,
 }
@@ -308,13 +305,11 @@ impl Policy for Loop {
 
 async fn drive(session: &mut Session) -> Result<Arc<Message>> {
     loop {
-        while let Some(signal) = session.try_signal() {
-            if matches!(signal, Signal::Interrupt) {
-                return Ok(session
-                    .last_reply()
-                    .map(|reply| reply.outcome.message.clone())
-                    .unwrap_or_else(|| Arc::new(Message::assistant(""))));
-            }
+        if matches!(session.try_recv(), Err(Error::Closed)) {
+            return Ok(session
+                .last_reply()
+                .map(|reply| reply.outcome.message.clone())
+                .unwrap_or_else(|| Arc::new(Message::assistant(""))));
         }
         let request = session.build_request().await?;
         let outcome = session.step(request).await?;
@@ -331,19 +326,17 @@ struct PlanTool {
 
 #[async_trait]
 impl DynTool for PlanTool {
-    fn name(&self) -> &str {
-        self.kind.name()
-    }
-    fn description(&self) -> &str {
-        "A tool of the generated plan."
-    }
-    fn schema(&self) -> Value {
-        json!({"type": "object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.kind.name().into(),
+            description: "A tool of the generated plan.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let tag = input["tag"].as_str().expect("a tag").to_string();
         match self.probe.due(|at| *at == StopAt::InTool(tag.clone())) {
             Some(StopKind::Cancel) => cx.cancel(),
@@ -384,10 +377,10 @@ struct StopJournal {
 
 #[async_trait]
 impl Journal for StopJournal {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
         let n = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.append(events).await?;
-        if events.iter().any(|e| e.as_any().is::<AgentFinished>()) {
+        if events.iter().any(|e| matches!(e.as_ref(), Event::AgentFinished(_))) {
             return Ok(());
         }
         match self.probe.due(|at| *at == StopAt::AfterAppend(n)) {
@@ -513,15 +506,18 @@ fn check_results(
 
 /// Every checkpoint lies after the message holding the tool use that recorded it and before the
 /// tool message answering that use. Returns the checkpoint tags in journal order.
-fn check_checkpoints(events: &[Arc<dyn Event>]) -> std::result::Result<Vec<String>, String> {
+fn check_checkpoints(events: &[Arc<Event>]) -> std::result::Result<Vec<String>, String> {
     let position = |found: &dyn Fn(&Message) -> bool| {
-        events.iter().position(|e| {
-            e.as_any().downcast_ref::<MessageAppended>().is_some_and(|m| found(&m.message))
-        })
+        events
+            .iter()
+            .position(|e| matches!(e.as_ref(), Event::MessageAppended(m) if found(&m.message)))
     };
     let mut tags = Vec::new();
     for (i, event) in events.iter().enumerate() {
-        let checkpoint = event.as_any().downcast_ref::<Custom>().and_then(|c| c.parse());
+        let checkpoint = match event.as_ref() {
+            Event::Custom(c) => c.parse(),
+            _ => None,
+        };
         let Some(Ok(Checkpoint { tag })) = checkpoint else { continue };
         let asked = position(&|m| m.tool_uses().iter().any(|u| u.id == tag));
         let answered = position(&|m| results_of(m).iter().any(|r| r.id == tag));
@@ -558,8 +554,14 @@ fn repair(history: &[Arc<Message>]) -> Option<Message> {
     Some(Message::tool_results(results))
 }
 
-fn finished_of(events: &[Arc<dyn Event>]) -> Vec<&AgentFinished> {
-    events.iter().filter_map(|e| e.as_any().downcast_ref::<AgentFinished>()).collect()
+fn finished_of(events: &[Arc<Event>]) -> Vec<&AgentFinished> {
+    events
+        .iter()
+        .filter_map(|e| match e.as_ref() {
+            Event::AgentFinished(e) => Some(e),
+            _ => None,
+        })
+        .collect()
 }
 
 fn describe(result: &Result<Arc<Message>>) -> String {
@@ -620,8 +622,8 @@ async fn run_case(plan: Plan) {
         tokio::select! {
             result = &mut join => break result,
             Some(kind) = from_probe.recv() => match kind {
-                StopKind::Interrupt => {
-                    parent.interrupt(id).unwrap();
+                StopKind::Close => {
+                    parent.close(id).unwrap();
                     probe.released.notify_one();
                 }
                 StopKind::Shutdown => harness.shutdown().await,
@@ -656,7 +658,10 @@ async fn run_case(plan: Plan) {
         let finished = finished_of(&events);
         assert_eq!(finished.len(), 1);
         let finished = finished[0];
-        assert!(events.last().unwrap().as_any().is::<AgentFinished>(), "AgentFinished is last");
+        assert!(
+            matches!(events.last().unwrap().as_ref(), Event::AgentFinished(_)),
+            "AgentFinished is last"
+        );
         assert_eq!(finished.error, result.as_ref().err().map(|e| e.to_string()));
         let expected_cause = match fired {
             Some(StopKind::Cancel) => Some(harness_core::Stop::Cancelled),
@@ -671,7 +676,7 @@ async fn run_case(plan: Plan) {
             Some(StopKind::Shutdown) => {
                 matches!(result, Err(Error::ShutDown)) || is_final_reply(&result, &live)
             }
-            Some(StopKind::Interrupt) => match &result {
+            Some(StopKind::Close) => match &result {
                 Ok(m) => match live.iter().rev().find(|m| m.role == Role::Assistant) {
                     Some(last) => same(m, last),
                     None => m.text().is_empty(),
@@ -715,7 +720,10 @@ async fn run_case(plan: Plan) {
     let events = memory.events_of(id);
     let spawns: Vec<(Lineage, bool)> = events
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<AgentSpawned>())
+        .filter_map(|e| match e.as_ref() {
+            Event::AgentSpawned(e) => Some(e),
+            _ => None,
+        })
         .map(|s| (s.lineage.clone(), s.resumed))
         .collect();
     assert_eq!(spawns, vec![(lineage.clone(), false), (lineage, true)]);

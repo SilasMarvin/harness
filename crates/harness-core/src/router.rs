@@ -6,8 +6,8 @@ use parking_lot::RwLock;
 use crate::error::Error;
 use crate::error::Result;
 use crate::id::AgentId;
+use crate::mailbox::Delivery;
 use crate::mailbox::Route;
-use crate::mailbox::Signal;
 use crate::mailbox::unreachable_as_unknown;
 
 /// The runtime's map from id to inbox. An inbox is registered when its id is reserved and
@@ -18,7 +18,7 @@ pub(crate) struct Router {
 }
 
 impl Router {
-    /// Route signals for `id` to `route`. Fails with [`Error::DuplicateAgent`] when `id` is
+    /// Route deliveries for `id` to `route`. Fails with [`Error::DuplicateAgent`] when `id` is
     /// already registered.
     pub(crate) fn register(&self, id: AgentId, route: Route) -> Result<()> {
         match self.routes.write().entry(id) {
@@ -41,8 +41,14 @@ impl Router {
     }
 
     /// Fails with [`Error::UnknownAgent`] when `to` has no route or its inbox no longer accepts
-    /// signals, and with [`Error::RequestWithdrawn`] for a reply nobody waits for.
-    pub(crate) fn deliver(&self, to: AgentId, signal: Signal) -> Result<()> {
-        self.route(to)?.push(signal).map_err(|e| unreachable_as_unknown(e, to))
+    /// deliveries, and with [`Error::RequestWithdrawn`] for a reply nobody waits for.
+    pub(crate) fn deliver(&self, to: AgentId, delivery: Delivery) -> Result<()> {
+        self.route(to)?.push(delivery).map_err(|e| unreachable_as_unknown(e, to))
+    }
+
+    /// Close the inbox of `to`. Fails with [`Error::UnknownAgent`] when `to` has no route.
+    pub(crate) fn close(&self, to: AgentId) -> Result<()> {
+        self.route(to)?.close();
+        Ok(())
     }
 }

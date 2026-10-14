@@ -13,8 +13,8 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
 use crate::event::Event;
-use crate::event::ModelAttempt;
 use crate::event::ModelAttemptFailed;
+use crate::event::ModelAttemptStarted;
 use crate::event::TextDelta;
 use crate::event::ThinkingDelta;
 use crate::middleware::ContextUpdate;
@@ -44,14 +44,14 @@ impl Terminal<ModelCall> for ModelCallTerminal {
         let agent = cx.agent_id();
         let (call, attempt) = cx.next_attempt();
         let model = request.params.model.clone();
-        cx.telemetry(ModelAttempt { agent, call, attempt, model });
+        cx.telemetry(ModelAttemptStarted { agent, call, attempt, model });
         let events = cx.inner.events.clone();
         let on_delta = move |delta: Delta| {
-            let event: Arc<dyn Event> = match delta {
-                Delta::Text(text) => Arc::new(TextDelta { agent, call, text }),
-                Delta::Thinking(text) => Arc::new(ThinkingDelta { agent, call, text }),
+            let event = match delta {
+                Delta::Text(text) => Event::from(TextDelta { agent, call, text }),
+                Delta::Thinking(text) => Event::from(ThinkingDelta { agent, call, text }),
             };
-            events.emit(event);
+            events.emit(Arc::new(event));
         };
 
         let streamed = run_provider_stream(provider, request, cx.cancel_token(), on_delta).await;
@@ -134,7 +134,7 @@ impl Terminal<ToolCall> for ToolCallTerminal {
             .tools
             .get(&req.name)
             .ok_or_else(|| ToolError::message(unknown_tool(&req.name, &req.tools)))?;
-        tool.call(req.input, req.cx).await
+        tool.invoke(req.input, req.cx).await
     }
 }
 

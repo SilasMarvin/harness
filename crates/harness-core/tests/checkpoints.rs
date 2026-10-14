@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use harness_core::Event;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -113,8 +114,8 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     assert_eq!(handle.snapshot().turn, 4);
     resumed.shutdown().await;
     let mut model_turns = vec![];
-    while let Some(event) = events.recv().await {
-        if let Some(call) = event.as_any().downcast_ref::<ModelCallStarted>() {
+    while let Ok(event) = events.recv().await {
+        if let Event::ModelCallStarted(call) = event.as_ref() {
             model_turns.push(call.turn);
         }
     }
@@ -228,7 +229,11 @@ async fn invalid_context_and_forged_checkpoint_are_rejected_without_poisoning() 
         .unwrap();
     h.join().await.unwrap();
     assert_eq!(
-        journal.records().iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count(),
+        journal
+            .records()
+            .iter()
+            .filter(|r| matches!(*r.event, Event::ContextCheckpoint(_)))
+            .count(),
         1
     );
     harness.shutdown().await;
@@ -301,8 +306,8 @@ struct FaultJournal {
 }
 #[async_trait]
 impl Journal for FaultJournal {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
-        let checkpoint = events.iter().any(|e| e.as_any().is::<ContextCheckpoint>());
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        let checkpoint = events.iter().any(|e| matches!(e.as_ref(), Event::ContextCheckpoint(_)));
         if checkpoint && matches!(self.mode, Failure::Before) {
             return Err(Error::Journal("before commit".into()));
         }
@@ -477,7 +482,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
             }])));
         }
         journal
-            .append(&[Arc::new(ContextCheckpoint {
+            .append(&[Arc::new(Event::from(ContextCheckpoint {
                 agent: id,
                 version: if kind == "version" { 999 } else { 1 },
                 lineage: Lineage::root(),
@@ -485,7 +490,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
                 turn: if kind == "turn" { 0 } else { 3 },
                 last_stop: Some(StopReason::EndTurn),
                 last_usage: None,
-            })])
+            }))])
             .await
             .unwrap();
         let harness = Harness::builder().journal(journal).build();
@@ -564,7 +569,7 @@ async fn nonroot_lineage_survives_repeated_checkpoint_and_resume() {
 
 #[test]
 fn checkpoint_serialization_requires_all_runtime_metadata() {
-    let checkpoint: Arc<dyn Event> = Arc::new(ContextCheckpoint {
+    let checkpoint: Arc<Event> = Arc::new(Event::from(ContextCheckpoint {
         agent: AgentId::new(),
         version: 1,
         lineage: Lineage::root(),
@@ -572,7 +577,7 @@ fn checkpoint_serialization_requires_all_runtime_metadata() {
         turn: 0,
         last_stop: None,
         last_usage: None,
-    });
+    }));
     let value = serde_json::to_value(Record { seq: 1, ts_millis: 1, event: checkpoint }).unwrap();
     assert!(serde_json::from_value::<Record>(value.clone()).is_ok());
     for field in ["version", "lineage", "messages", "turn", "last_stop"] {

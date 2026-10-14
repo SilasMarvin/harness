@@ -4,8 +4,8 @@
 //!
 //! A failed call reaches the model as its error result. A failure the model can act on, such as a
 //! missing file, is a JSON object whose `kind` names it, such as
-//! `{"kind":"file_not_found","path":"/tmp/x"}`, so the model can branch on it and read its fields;
-//! any other failure is a message. A cancelled call is reported to the runtime as stopped.
+//! `{"kind":"file_not_found","path":"/tmp/x"}`; any other failure is a message. A cancelled call
+//! is reported to the runtime as stopped.
 
 mod bash;
 mod edit_file;

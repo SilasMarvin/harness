@@ -17,6 +17,7 @@ use harness_core::Content;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Middleware;
@@ -31,6 +32,7 @@ use harness_core::ToolCall;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
@@ -179,8 +181,9 @@ async fn execute(
     let parents = journal.events_of(parent);
     let history = parents
         .iter()
-        .filter_map(|e| {
-            e.as_any().downcast_ref::<harness_core::MessageAppended>().map(|e| e.message.clone())
+        .filter_map(|e| match e.as_ref() {
+            Event::MessageAppended(e) => Some(e.message.clone()),
+            _ => None,
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -200,17 +203,16 @@ struct Local {
 }
 #[async_trait]
 impl DynTool for Local {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn description(&self) -> &str {
-        "Harmless fixture; rendezvous requires two concurrent callers."
-    }
-    fn schema(&self) -> Value {
-        if matches!(self.name, "hold" | "big" | "wait_child" | "nap") {
+    fn spec(&self) -> ToolSpec {
+        let schema = if matches!(self.name, "hold" | "big" | "wait_child" | "nap") {
             json!({"type":"object"})
         } else {
             json!({"type":"object","required":["label"],"properties":{"label":{"type":"string","description":"Which result this caller owns."}},"additionalProperties":false})
+        };
+        ToolSpec {
+            name: self.name.into(),
+            description: "Harmless fixture; rendezvous requires two concurrent callers.".into(),
+            schema,
         }
     }
     fn output_schema(&self) -> Value {
@@ -220,7 +222,7 @@ impl DynTool for Local {
             json!({})
         }
     }
-    async fn call(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         if cx.tool_use_id() != Some("async-code") {
             return Err(ToolError::message("native Cx lost the model's tool use"));
         }
@@ -535,19 +537,17 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
     }
     #[async_trait]
     impl DynTool for SpawnAndReturn {
-        fn name(&self) -> &str {
-            "spawn_and_return"
-        }
-        fn description(&self) -> &str {
-            "Spawn a sub-agent and return without joining it."
-        }
-        fn schema(&self) -> Value {
-            json!({"type":"object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "spawn_and_return".into(),
+                description: "Spawn a sub-agent and return without joining it.".into(),
+                schema: json!({"type":"object"}),
+            }
         }
         fn output_schema(&self) -> Value {
             json!({})
         }
-        async fn call(&self, _: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        async fn invoke(&self, _: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
             let child = cx.spawn(self.child.clone()).execute().await?;
             *self.spawned.lock().unwrap() = Some(child.id());
             Ok(ToolValue::text("spawned"))
@@ -578,17 +578,12 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
     let seq = |found: &dyn Fn(&harness_core::Record) -> bool| {
         records.iter().find(|r| found(r)).map(|r| r.seq).expect("recorded")
     };
-    let child_finished = seq(&|r| {
-        r.event
-            .as_any()
-            .downcast_ref::<harness_core::AgentFinished>()
-            .is_some_and(|f| f.agent == child)
-    });
-    let code_result = seq(&|r| {
-        r.event
-            .as_any()
-            .downcast_ref::<harness_core::MessageAppended>()
-            .is_some_and(|m| m.agent == handle.id() && m.message.role == harness_core::Role::Tool)
+    let child_finished = seq(&|r| matches!(&*r.event, Event::AgentFinished(f) if f.agent == child));
+    let code_result = seq(&|r| match &*r.event {
+        Event::MessageAppended(m) => {
+            m.agent == handle.id() && m.message.role == harness_core::Role::Tool
+        }
+        _ => false,
     });
     ensure!(child_finished < code_result, "the sub-agent outlived the code tool's call");
     Ok(())
@@ -599,19 +594,17 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
     struct Nap(Arc<Mutex<Option<std::time::Instant>>>);
     #[async_trait]
     impl DynTool for Nap {
-        fn name(&self) -> &str {
-            "nap"
-        }
-        fn description(&self) -> &str {
-            "Sleep briefly."
-        }
-        fn schema(&self) -> Value {
-            json!({"type":"object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "nap".into(),
+                description: "Sleep briefly.".into(),
+                schema: json!({"type":"object"}),
+            }
         }
         fn output_schema(&self) -> Value {
             json!({})
         }
-        async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        async fn invoke(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
             tokio::time::sleep(Duration::from_millis(50)).await;
             *self.0.lock().unwrap() = Some(std::time::Instant::now());
             Ok(ToolValue::text("rested"))
@@ -624,7 +617,7 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
     let started = std::time::Instant::now();
     let source =
         "const nap=tools.nap({}); const t=Date.now(); while(Date.now()-t<300){} return await nap;";
-    let content = code.call(json!({"source": source}), Cx::for_test(&harness)).await?;
+    let content = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await?;
     harness.shutdown().await;
     ensure!(returned(&content) == json!("rested"), "unexpected result");
     let finished = finished.lock().unwrap().expect("the tool ran") - started;

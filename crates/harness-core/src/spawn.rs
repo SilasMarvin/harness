@@ -22,7 +22,7 @@ use crate::content::ToolResult;
 use crate::content::ToolUse;
 use crate::error::Error;
 use crate::error::Result;
-use crate::event::AgentSpawned;
+use crate::event::Event;
 use crate::id::AgentId;
 use crate::journal::Record;
 use crate::journal::Replay;
@@ -169,12 +169,10 @@ fn journal_error(e: Error) -> Error {
 fn first_lineage(records: &[Record]) -> Lineage {
     records
         .iter()
-        .find_map(|r| {
-            if let Some(checkpoint) = r.event.as_any().downcast_ref::<crate::ContextCheckpoint>() {
-                Some(checkpoint.lineage.clone())
-            } else {
-                r.event.as_any().downcast_ref::<AgentSpawned>().map(|s| s.lineage.clone())
-            }
+        .find_map(|r| match &*r.event {
+            Event::ContextCheckpoint(checkpoint) => Some(checkpoint.lineage.clone()),
+            Event::AgentSpawned(spawned) => Some(spawned.lineage.clone()),
+            _ => None,
         })
         .unwrap_or_default()
 }
@@ -198,7 +196,7 @@ pub(crate) async fn check_unchanged(
     let records = load_records(runtime, agent).await?;
     let mut later = records.iter().filter(|r| r.seq > through);
     match (later.next(), later.next()) {
-        (Some(only), None) if only.event.as_any().is::<AgentSpawned>() => Ok(()),
+        (Some(only), None) if matches!(*only.event, Event::AgentSpawned(_)) => Ok(()),
         (None, _) => Err(Error::Journal(format!(
             "agent {agent}: the journal did not return the resume's AgentSpawned after appending it"
         ))),
@@ -354,9 +352,8 @@ impl<'a, S: Spawner + ?Sized> SpawnBuilder<'a, S> {
 
     /// Spawn the agent into a mailbox reserved with [`Harness::mailbox`](crate::Harness::mailbox)
     /// or [`Cx::mailbox`](crate::Cx::mailbox).
-    /// The agent takes the mailbox's id, so sends to that id made before the spawn reach it. A
-    /// spawn that fails before the agent takes the mailbox leaves it reserved for a retry; one
-    /// into a mailbox an agent already took fails with [`Error::InvalidSpawn`]. See [`Mailbox`].
+    /// The agent takes the mailbox's id, so sends to that id made before the spawn reach it. See
+    /// [`Mailbox`] for what a failed spawn leaves and when a spawn into it fails.
     pub fn inbox(mut self, m: &'a Mailbox) -> Self {
         self.inbox = Some(m);
         self
@@ -373,8 +370,7 @@ impl<'a> SpawnBuilder<'a, Harness> {
     /// [`instructions`](crate::Agent::instructions) are not applied again: it keeps the ones
     /// journaled when it was first spawned. Its lifetime turn counter is restored independently
     /// of the number of messages retained in checkpoint context. It reads the journal with
-    /// `Journal::load_resume`, which an indexed backend answers without reading records a
-    /// checkpoint covers.
+    /// `Journal::load_resume`.
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered (the agent is still running
     /// or its mailbox is reserved) and with [`Error::Journal`] when the journal holds nothing for

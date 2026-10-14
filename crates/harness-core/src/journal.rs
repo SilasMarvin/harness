@@ -3,20 +3,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::Deserialize;
-use serde::Deserializer;
 use serde::Serialize;
-use serde::de::Error as _;
 
 use crate::Error;
 use crate::content::Message;
 use crate::content::Role;
-use crate::content::is_unregistered_tag;
-use crate::event::ContextCheckpoint;
-use crate::event::Custom;
 use crate::event::CustomEvent;
 use crate::event::Event;
-use crate::event::MessageAppended;
-use crate::event::UnknownEvent;
 use crate::id::AgentId;
 use crate::middleware::LastReply;
 use crate::middleware::Outcome;
@@ -25,54 +18,25 @@ use crate::provider::Usage;
 
 /// One journaled event. The journal assigns `seq` and `ts_millis` when it appends the event.
 ///
-/// Deserializing is strict: a record whose event tag is not registered loads as [`UnknownEvent`],
-/// and any other malformed record is an error.
-#[derive(Debug, Serialize)]
+/// An unknown event tag loads as [`Event::Unknown`]; any other malformed record is an error.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
     /// Position in the journal; increases monotonically.
     pub seq: u64,
     /// When the event was appended, from [`now_millis`].
     pub ts_millis: u64,
     /// The event.
-    #[serde(serialize_with = "serialize_event")]
-    pub event: Arc<dyn Event>,
+    pub event: Arc<Event>,
 }
 
 impl Record {
     /// The custom event this record holds, as `E`; `None` for any other event, custom events of
-    /// another kind included. See [`Custom::parse`].
+    /// another kind included. See [`Custom::parse`](crate::Custom::parse).
     pub fn custom<E: CustomEvent>(&self) -> Option<serde_json::Result<E>> {
-        self.event.as_any().downcast_ref::<Custom>()?.parse()
-    }
-}
-
-fn serialize_event<S: serde::Serializer>(ev: &Arc<dyn Event>, ser: S) -> Result<S::Ok, S::Error> {
-    let trait_obj: &dyn Event = ev.as_ref();
-    trait_obj.serialize(ser)
-}
-
-impl<'de> Deserialize<'de> for Record {
-    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Raw {
-            seq: u64,
-            ts_millis: u64,
-            event: serde_json::Value,
+        match &*self.event {
+            Event::Custom(custom) => custom.parse(),
+            _ => None,
         }
-        let Raw { seq, ts_millis, event } = Raw::deserialize(de)?;
-        let tag = event
-            .get("event")
-            .and_then(|t| t.as_str())
-            .ok_or_else(|| D::Error::missing_field("event.event"))?
-            .to_string();
-        let event: Arc<dyn Event> = match Box::<dyn Event>::deserialize(&event) {
-            Ok(ev) => Arc::from(ev),
-            Err(e) if is_unregistered_tag(&e, &tag) => {
-                Arc::new(UnknownEvent::from_json(event).map_err(D::Error::custom)?)
-            }
-            Err(e) => return Err(D::Error::custom(format!("event `{tag}`: {e}"))),
-        };
-        Ok(Record { seq, ts_millis, event })
     }
 }
 
@@ -86,19 +50,18 @@ impl<'de> Deserialize<'de> for Record {
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. A failed
     /// append may have persisted a prefix of `events`. Once it returns `Ok`, `load` and
-    /// `load_resume` include the events: a resume re-reads the agent's records to check that
-    /// nothing but its own `AgentSpawned` followed what it read.
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<(), Error>;
+    /// `load_resume` include the events.
+    async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error>;
 
     /// Every record of `agent`, in sequence order.
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>>;
 
-    /// Core context replay: the newest context checkpoint and every later record, or the full
-    /// agent stream when no checkpoint exists. Select the newest regardless of version; core
-    /// rejects unsupported or malformed checkpoints rather than silently using older context.
-    /// Selection and replay must share a committed upper bound. A reader that needs records
-    /// before the checkpoint, such as a policy's own custom events, uses [`load`](Self::load).
-    /// The default reads the full stream; indexed backends may override it.
+    /// The records a resume of `agent` reads: its newest context checkpoint, whatever its
+    /// version, and every record after it, or every record of `agent` when it has none. The
+    /// checkpoint and the records after it come from one committed state of the journal. A reader
+    /// that needs records before the checkpoint, such as a policy's own custom events, uses
+    /// [`load`](Self::load). The default reads every record of `agent`; a backend that can find
+    /// the checkpoint directly may override it.
     fn load_resume(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
         let mut records = self.load(agent);
         Box::pin(async_stream::try_stream! {
@@ -106,7 +69,7 @@ pub trait Journal: Send + Sync {
             let mut retained = Vec::new();
             while let Some(record) = records.next().await {
                 let record = record?;
-                if record.event.as_any().is::<crate::ContextCheckpoint>() {
+                if matches!(*record.event, Event::ContextCheckpoint(_)) {
                     retained.clear();
                 }
                 retained.push(record);
@@ -119,8 +82,8 @@ pub trait Journal: Send + Sync {
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>>;
 }
 
-/// Ordered reads across every agent, for a consumer that follows the journal. A journal
-/// implements it only if it can. Nothing in it removes records.
+/// Optional ordered reads across every agent, for a consumer that follows the journal. Nothing in
+/// it removes records.
 pub trait JournalRead: Journal {
     /// A finite, ascending scan including records with `seq >= from_seq`, bounded by a committed
     /// high-water mark captured when the stream starts. No uncommitted record may be returned.
@@ -196,8 +159,8 @@ pub trait ConsumerCursors: Send + Sync {
 }
 
 /// An agent's history rebuilt from its records as resuming it rebuilds it: the messages of its
-/// `MessageAppended` events, in order, where each [`ContextCheckpoint`] replaces the messages
-/// before it with its own. Pass one agent's records, as [`Journal::load`] or
+/// `MessageAppended` events, in order, where each [`ContextCheckpoint`](crate::ContextCheckpoint)
+/// replaces the messages before it with its own. Pass one agent's records, as [`Journal::load`] or
 /// [`Journal::load_resume`] return them; every other event is ignored. A resume then answers
 /// any tool uses the history ends with as `interrupted`, which this does not add.
 ///
@@ -217,7 +180,7 @@ pub fn history(records: impl IntoIterator<Item = Record>) -> Result<Vec<Arc<Mess
 pub fn transcript(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>> {
     let mut out = Vec::new();
     for r in records {
-        if let Some(ma) = r.event.as_any().downcast_ref::<MessageAppended>() {
+        if let Event::MessageAppended(ma) = &*r.event {
             out.push(ma.message.clone());
         }
     }
@@ -242,7 +205,7 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
     let mut last_reply = None;
     let mut turn = 0_u32;
     for record in records {
-        if let Some(appended) = record.event.as_any().downcast_ref::<MessageAppended>() {
+        if let Event::MessageAppended(appended) = &*record.event {
             if !owned_by(appended.agent) {
                 return Err(Error::Journal("foreign message in agent journal".into()));
             }
@@ -259,7 +222,7 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
                     appended.usage.unwrap_or_default(),
                 ));
             }
-        } else if let Some(checkpoint) = record.event.as_any().downcast_ref::<ContextCheckpoint>() {
+        } else if let Event::ContextCheckpoint(checkpoint) = &*record.event {
             if checkpoint.version != 1 {
                 return Err(Error::Journal(format!(
                     "unsupported context checkpoint version {}",
@@ -297,7 +260,7 @@ pub struct NoopJournal;
 
 #[async_trait]
 impl Journal for NoopJournal {
-    async fn append(&self, _events: &[Arc<dyn Event>]) -> Result<(), Error> {
+    async fn append(&self, _events: &[Arc<Event>]) -> Result<(), Error> {
         Ok(())
     }
     fn load(&self, _agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
@@ -322,42 +285,20 @@ mod tests {
 
     use super::*;
     use crate::event::AgentFinished;
-
-    #[test]
-    fn unregistered_tag_detection() {
-        let err = Box::<dyn Event>::deserialize(&json!({"event": "no_such_event", "agent": 1}))
-            .err()
-            .unwrap();
-        assert!(is_unregistered_tag(&err, "no_such_event"), "serde/typetag message changed: {err}");
-
-        let agent = AgentId::new();
-        let malformed = json!({"event": "agent_finished", "agent": "not-a-uuid"});
-        let err = Box::<dyn Event>::deserialize(&malformed).err().unwrap();
-        assert!(!is_unregistered_tag(&err, "agent_finished"), "{err}");
-
-        // A malformed block nested in a known event is not an unregistered event tag.
-        let nested = json!({"event": "message_appended", "agent": agent,
-            "message": {"role": "user", "content": [{"type": "text"}]}});
-        let err = Box::<dyn Event>::deserialize(&nested).err().unwrap();
-        assert!(!is_unregistered_tag(&err, "message_appended"), "{err}");
-    }
+    use crate::event::MessageAppended;
 
     #[test]
     fn unregistered_tag_loads_as_unknown_and_saves_back_unchanged() {
         let agent = AgentId::new();
-        let line = json!({
-            "seq": 3, "ts_millis": 1,
-            "event": {"event": "gone_event", "agent": agent, "x": {"nested": [1, 2]}},
-        });
-        let record: Record = serde_json::from_value(line.clone()).unwrap();
-        let unknown = record.event.as_any().downcast_ref::<UnknownEvent>().unwrap();
+        let event = json!({"event": "gone_event", "agent": agent, "x": {"nested": [1, 2]}});
+        let line = json!({"seq": 3, "ts_millis": 1, "event": event}).to_string();
+        let record: Record = serde_json::from_str(&line).unwrap();
+        let Event::Unknown(unknown) = &*record.event else { panic!("{:?}", record.event) };
         assert_eq!(unknown.tag(), "gone_event");
         assert_eq!(unknown.data()["x"]["nested"], json!([1, 2]));
         assert_eq!(record.event.agent(), Some(agent));
-        assert_eq!(serde_json::to_value(&record).unwrap(), line);
-
-        let event: &dyn Event = record.event.as_ref();
-        assert_eq!(serde_json::to_value(event).unwrap(), line["event"]);
+        assert_eq!(serde_json::to_string(&record).unwrap(), line);
+        assert_eq!(serde_json::to_string(&record.event).unwrap(), event.to_string());
     }
 
     #[test]
@@ -385,12 +326,12 @@ mod tests {
         let appended = |agent| Record {
             seq: 0,
             ts_millis: 0,
-            event: Arc::new(MessageAppended {
+            event: Arc::new(Event::from(MessageAppended {
                 agent,
                 message: Arc::new(Message::user("hi")),
                 usage: None,
                 stop: None,
-            }),
+            })),
         };
         let agent = AgentId::new();
         assert_eq!(history([appended(agent), appended(agent)]).unwrap().len(), 2);
@@ -404,15 +345,15 @@ mod tests {
         let record = Record {
             seq: 7,
             ts_millis: 9,
-            event: Arc::new(AgentFinished {
+            event: Arc::new(Event::from(AgentFinished {
                 agent,
                 message: None,
                 error: Some("boom".into()),
                 cancel_cause: None,
-            }),
+            })),
         };
         let back: Record = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
-        let finished = back.event.as_any().downcast_ref::<AgentFinished>().unwrap();
+        let Event::AgentFinished(finished) = &*back.event else { panic!("{:?}", back.event) };
         assert_eq!(finished.error.as_deref(), Some("boom"));
         assert_eq!((back.seq, back.ts_millis, back.event.agent()), (7, 9, Some(agent)));
     }

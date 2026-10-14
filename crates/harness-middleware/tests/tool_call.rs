@@ -16,6 +16,7 @@ use harness_core::ToolCall;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
+use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_middleware::Approval;
@@ -60,19 +61,17 @@ struct CountingTool {
 
 #[async_trait]
 impl DynTool for CountingTool {
-    fn name(&self) -> &str {
-        "count"
-    }
-    fn description(&self) -> &str {
-        "Count how many times it is called."
-    }
-    fn schema(&self) -> Value {
-        json!({"type": "object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "count".into(),
+            description: "Count how many times it is called.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(ToolValue::text("counted"))
     }
@@ -122,19 +121,17 @@ struct Declared(fn() -> ToolValue);
 
 #[async_trait]
 impl DynTool for Declared {
-    fn name(&self) -> &str {
-        "declared"
-    }
-    fn description(&self) -> &str {
-        "Return a fixed result."
-    }
-    fn schema(&self) -> Value {
-        json!({"type": "object"})
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "declared".into(),
+            description: "Return a fixed result.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         Ok((self.0)())
     }
 }
@@ -175,19 +172,21 @@ async fn schema_validation_checks_an_image_as_its_json() {
     struct Screenshot(Value);
     #[async_trait]
     impl DynTool for Screenshot {
-        fn name(&self) -> &str {
-            "screenshot"
-        }
-        fn description(&self) -> &str {
-            "Return an image."
-        }
-        fn schema(&self) -> Value {
-            json!({"type": "object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "screenshot".into(),
+                description: "Return an image.".into(),
+                schema: json!({"type": "object"}),
+            }
         }
         fn output_schema(&self) -> Value {
             self.0.clone()
         }
-        async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        async fn invoke(
+            &self,
+            _input: Value,
+            _cx: Cx,
+        ) -> harness_core::Result<ToolValue, ToolError> {
             let image =
                 harness_core::Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
             Ok(image.into())
@@ -218,19 +217,21 @@ async fn an_invalid_output_schema_fails_the_call_before_the_tool_runs() {
     struct BadOutput(AtomicUsize);
     #[async_trait]
     impl DynTool for BadOutput {
-        fn name(&self) -> &str {
-            "bad_output"
-        }
-        fn description(&self) -> &str {
-            "A tool whose output schema is invalid."
-        }
-        fn schema(&self) -> Value {
-            json!({"type": "object"})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bad_output".into(),
+                description: "A tool whose output schema is invalid.".into(),
+                schema: json!({"type": "object"}),
+            }
         }
         fn output_schema(&self) -> Value {
             json!({"type": 42})
         }
-        async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        async fn invoke(
+            &self,
+            _input: Value,
+            _cx: Cx,
+        ) -> harness_core::Result<ToolValue, ToolError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(ToolValue::text("ran"))
         }
@@ -253,19 +254,21 @@ async fn schema_validation_fails_calls_to_a_tool_with_an_invalid_schema() {
     struct BadSchema;
     #[async_trait]
     impl DynTool for BadSchema {
-        fn name(&self) -> &str {
-            "bad"
-        }
-        fn description(&self) -> &str {
-            "A tool whose schema is invalid."
-        }
-        fn schema(&self) -> Value {
-            json!({"type": "object", "properties": {"x": {"type": 42}}})
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bad".into(),
+                description: "A tool whose schema is invalid.".into(),
+                schema: json!({"type": "object", "properties": {"x": {"type": 42}}}),
+            }
         }
         fn output_schema(&self) -> Value {
             json!({})
         }
-        async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        async fn invoke(
+            &self,
+            _input: Value,
+            _cx: Cx,
+        ) -> harness_core::Result<ToolValue, ToolError> {
             panic!("must not run");
         }
     }
@@ -325,26 +328,24 @@ struct Shaped;
 
 #[async_trait]
 impl DynTool for Shaped {
-    fn name(&self) -> &str {
-        "shaped"
-    }
-    fn description(&self) -> &str {
-        "Takes a name and integer tags."
-    }
-    fn schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "required": ["name", "tags"],
-            "properties": {
-                "name": {"type": "string"},
-                "tags": {"type": "array", "items": {"type": "integer"}},
-            },
-        })
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "shaped".into(),
+            description: "Takes a name and integer tags.".into(),
+            schema: json!({
+                "type": "object",
+                "required": ["name", "tags"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "integer"}},
+                },
+            }),
+        }
     }
     fn output_schema(&self) -> Value {
         json!({})
     }
-    async fn call(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         Ok(ToolValue::Parts(Vec::new()))
     }
 }
@@ -365,4 +366,70 @@ async fn schema_validation_reports_every_violation_with_its_path() {
     assert!(lines[1..].iter().any(|l| l.starts_with("- /: ") && l.contains("name")), "{text}");
     assert!(lines[1..].iter().any(|l| l.starts_with("- /tags/1: ")), "{text}");
     assert!(lines[1..].iter().any(|l| l.starts_with("- /tags/3: ")), "{text}");
+}
+
+/// Declares the input schema `{"properties": {}}`, which has no root `type`.
+struct Untyped;
+
+#[async_trait]
+impl DynTool for Untyped {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "untyped".into(),
+            description: "Takes anything its schema allows.".into(),
+            schema: json!({"properties": {}}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        Ok(ToolValue::text("ran"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_validation_checks_the_schema_the_model_is_shown() {
+    let (text, is_error) = run_one_call(
+        vec![Arc::new(Untyped)],
+        Arc::new(SchemaValidation::new()),
+        "untyped",
+        json!(5),
+    )
+    .await;
+    assert!(is_error, "the set gives the schema `\"type\": \"object\"`, got: {text}");
+    assert!(text.contains("- /: 5 is not of type \"object\""), "got: {text}");
+}
+
+/// Named `counted`, returning `{"n": 1}`, with the output schema it is given.
+struct Counted(Value);
+
+#[async_trait]
+impl DynTool for Counted {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "counted".into(),
+            description: "Return a count.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        self.0.clone()
+    }
+    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        Ok(ToolValue::Json(json!({"n": 1})))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_validator_checks_each_tool_against_its_own_output_schema() {
+    let schema = |kind: &str| json!({"type": "object", "properties": {"n": {"type": kind}}});
+    let integer: Arc<dyn DynTool> = Arc::new(Counted(schema("integer")));
+    let string: Arc<dyn DynTool> = Arc::new(Counted(schema("string")));
+    let mw: Arc<dyn Middleware<ToolCall>> = Arc::new(SchemaValidation::new());
+    for (tool, fails) in [(&integer, false), (&string, true), (&integer, false), (&string, true)] {
+        let (text, is_error) =
+            run_one_call(vec![tool.clone()], mw.clone(), "counted", json!({})).await;
+        assert_eq!(is_error, fails, "got: {text}");
+    }
 }

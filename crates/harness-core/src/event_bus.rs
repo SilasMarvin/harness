@@ -2,10 +2,9 @@
 //! journals; the runtime journals durable events before emitting them.
 //!
 //! Subscription queues are bounded. On overflow a queue drops its oldest telemetry event, or its
-//! oldest event when it holds only durable ones, so a slow subscriber keeps lifecycle and message
-//! events for as long as it has telemetry to lose. The subscriber then receives a
-//! [`Lagged`] counting the dropped events before the events that survived. Agents never
-//! block on a subscriber.
+//! oldest event when it holds only durable ones. The subscriber then receives a [`Lagged`]
+//! counting the dropped events before the events that survived. Agents never block on a
+//! subscriber.
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
@@ -19,6 +18,8 @@ use std::task::Waker;
 use futures::Stream;
 use futures::StreamExt;
 
+use crate::error::Error;
+use crate::error::Result;
 use crate::event::Event;
 use crate::event::Lagged;
 
@@ -35,22 +36,27 @@ pub struct Events {
 }
 
 impl Events {
-    /// The next event, or `None` once the subscription has ended and every event queued for it
-    /// has been received; `None` again on every later call. Cancel-safe: dropping the future
-    /// loses no event.
-    pub async fn recv(&mut self) -> Option<Arc<dyn Event>> {
-        self.next().await
+    /// The next event, waiting for one. Fails with [`Error::Closed`] once the subscription has
+    /// ended and every event queued for it has been received, and on every later call.
+    /// Cancel-safe: dropping the future loses no event.
+    pub async fn recv(&mut self) -> Result<Arc<Event>> {
+        self.next().await.ok_or(Error::Closed)
     }
 
-    /// The next queued event, without waiting; `None` when none is queued, whether or not the
-    /// subscription has ended.
-    pub fn try_recv(&mut self) -> Option<Arc<dyn Event>> {
-        self.queue.state.lock().pop()
+    /// The next queued event, or `None` if none is queued. Fails with [`Error::Closed`] once the
+    /// subscription has ended and every event queued for it has been received.
+    pub fn try_recv(&mut self) -> Result<Option<Arc<Event>>> {
+        let mut state = self.queue.state.lock();
+        match state.pop() {
+            Some(event) => Ok(Some(event)),
+            None if state.closed => Err(Error::Closed),
+            None => Ok(None),
+        }
     }
 }
 
 impl Stream for Events {
-    type Item = Arc<dyn Event>;
+    type Item = Arc<Event>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut state = self.queue.state.lock();
@@ -83,8 +89,8 @@ struct Queue {
 /// Telemetry and durable events wait in separate queues, so an overflow finds the oldest telemetry
 /// at once. Each event carries its arrival number, which restores the order they were pushed in.
 struct QueueState {
-    telemetry: VecDeque<(u64, Arc<dyn Event>)>,
-    durable: VecDeque<(u64, Arc<dyn Event>)>,
+    telemetry: VecDeque<(u64, Arc<Event>)>,
+    durable: VecDeque<(u64, Arc<Event>)>,
     /// The arrival number of the next event pushed.
     next: u64,
     /// Events dropped since the subscriber last received a lag marker.
@@ -96,10 +102,10 @@ struct QueueState {
 
 impl QueueState {
     /// The lag marker if events were dropped since the last one, else the oldest queued event.
-    fn pop(&mut self) -> Option<Arc<dyn Event>> {
+    fn pop(&mut self) -> Option<Arc<Event>> {
         if self.dropped > 0 {
             let dropped = std::mem::take(&mut self.dropped);
-            return Some(Arc::new(Lagged { dropped }));
+            return Some(Arc::new(Event::Lagged(Lagged { dropped })));
         }
         let oldest = match (self.telemetry.front(), self.durable.front()) {
             (Some((t, _)), Some((d, _))) if d < t => &mut self.durable,
@@ -119,7 +125,7 @@ impl QueueState {
 #[must_use]
 struct Release {
     waker: Option<Waker>,
-    dropped: Option<Arc<dyn Event>>,
+    dropped: Option<Arc<Event>>,
 }
 
 impl Release {
@@ -147,7 +153,7 @@ impl Queue {
     }
 
     /// Queue `ev`, dropping an event, possibly `ev` itself, if the queue overflows.
-    fn push(&self, ev: Arc<dyn Event>) -> Release {
+    fn push(&self, ev: Arc<Event>) -> Release {
         let mut state = self.state.lock();
         let arrival = state.next;
         state.next += 1;
@@ -189,7 +195,7 @@ impl EventBus {
 
     /// Queue `ev` for every live subscription, forgetting dropped ones. Does nothing once closed.
     /// Subscribers are woken, and the queues and events released, after the lock is.
-    pub(crate) fn emit(&self, ev: Arc<dyn Event>) {
+    pub(crate) fn emit(&self, ev: Arc<Event>) {
         let mut pushed = Vec::new();
         if let Some(subscribers) = self.subscribers.lock().as_mut() {
             subscribers.retain(|queue| match queue.upgrade() {
@@ -239,17 +245,17 @@ mod tests {
     use crate::event::AgentFinished;
     use crate::id::AgentId;
 
-    fn ev() -> Arc<dyn Event> {
-        Arc::new(AgentFinished {
+    fn ev() -> Arc<Event> {
+        Arc::new(Event::from(AgentFinished {
             agent: AgentId::new(),
             message: None,
             error: None,
             cancel_cause: None,
-        })
+        }))
     }
 
-    fn lag_count(ev: &Arc<dyn Event>) -> Option<u64> {
-        let lagged = ev.as_any().downcast_ref::<Lagged>()?;
+    fn lag_count(ev: &Arc<Event>) -> Option<u64> {
+        let Event::Lagged(lagged) = &**ev else { return None };
         assert_eq!(ev.agent(), None);
         Some(lagged.dropped)
     }
@@ -265,7 +271,7 @@ mod tests {
     }
 
     /// Push `ev`; returns whether an event was dropped to make room.
-    fn push(q: &Queue, ev: Arc<dyn Event>) -> bool {
+    fn push(q: &Queue, ev: Arc<Event>) -> bool {
         let release = q.push(ev);
         let overflowed = release.dropped.is_some();
         release.run();
@@ -298,7 +304,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn overflow_drops_telemetry_before_durable_events() {
-        let telemetry = || -> Arc<dyn Event> { Arc::new(Lagged { dropped: 0 }) };
+        let telemetry = || Arc::new(Event::from(Lagged { dropped: 0 }));
         let (q, mut events) = queue(2);
         let (durable, delta, later) = (ev(), telemetry(), ev());
         push(&q, durable.clone());
@@ -312,7 +318,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn mixed_events_arrive_in_push_order_and_overflow_drops_the_oldest_telemetry() {
-        let telemetry = || -> Arc<dyn Event> { Arc::new(Lagged { dropped: 0 }) };
+        let telemetry = || Arc::new(Event::from(Lagged { dropped: 0 }));
         let (q, mut events) = queue(4);
         let pushed = [telemetry(), ev(), telemetry(), ev()];
         for e in &pushed {
@@ -336,15 +342,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn try_recv_takes_what_is_queued_without_waiting() {
         let (q, mut events) = queue(4);
-        assert!(events.try_recv().is_none());
+        assert!(events.try_recv().unwrap().is_none());
         let first = ev();
         push(&q, first.clone());
-        assert!(Arc::ptr_eq(&events.try_recv().unwrap(), &first));
-        assert!(events.try_recv().is_none());
+        assert!(Arc::ptr_eq(&events.try_recv().unwrap().unwrap(), &first));
+        assert!(events.try_recv().unwrap().is_none());
         push(&q, ev());
         q.close().run();
-        assert!(events.try_recv().is_some(), "an ended subscription still yields what was queued");
-        assert!(events.try_recv().is_none());
+        let queued = events.try_recv().unwrap();
+        assert!(queued.is_some(), "an ended subscription still yields what was queued");
+        assert!(matches!(events.try_recv(), Err(Error::Closed)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -365,7 +372,7 @@ mod tests {
         push(&q, ev());
         let waiter = tokio::spawn(async move {
             let mut n = 0;
-            while events.recv().await.is_some() {
+            while events.recv().await.is_ok() {
                 n += 1;
             }
             n
@@ -386,9 +393,13 @@ mod tests {
         bus.close();
         bus.emit(ev());
         assert!(Arc::ptr_eq(&events.recv().await.unwrap(), &later));
-        assert!(events.recv().await.is_none());
-        assert!(events.recv().await.is_none(), "an ended subscription stays ended");
-        assert!(bus.subscribe().recv().await.is_none(), "a subscription after close has ended");
+        assert!(matches!(events.recv().await, Err(Error::Closed)));
+        assert!(
+            matches!(events.recv().await, Err(Error::Closed)),
+            "an ended subscription stays ended"
+        );
+        let after = bus.subscribe().recv().await;
+        assert!(matches!(after, Err(Error::Closed)), "a subscription after close has ended");
     }
 
     #[tokio::test(flavor = "multi_thread")]

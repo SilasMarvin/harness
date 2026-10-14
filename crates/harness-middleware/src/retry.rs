@@ -21,8 +21,8 @@ use harness_core::Result;
 /// every attempt and inside middleware that should see the call once. A fallback to another
 /// provider belongs outside it, so the primary is retried before the fallback is tried, and not
 /// tried again on every retry. The model terminal reports each attempt with a
-/// [`ModelAttempt`](harness_core::ModelAttempt) event, so subscribers can discard text streamed by
-/// a failed one.
+/// [`ModelAttemptStarted`](harness_core::ModelAttemptStarted) event, so subscribers can discard
+/// text streamed by a failed one.
 #[derive(Debug, Clone)]
 pub struct Retry {
     max_attempts: u32,

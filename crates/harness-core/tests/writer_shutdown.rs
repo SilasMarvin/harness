@@ -61,7 +61,7 @@ impl GatedJournal {
 
 #[async_trait]
 impl Journal for GatedJournal {
-    async fn append(&self, events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
         if !self.armed.swap(false, Ordering::SeqCst) {
             return self.inner.append(events).await;
         }
@@ -192,10 +192,7 @@ async fn cancelled_or_concurrent_shutdown_waiters_wait_for_agents() {
         .await
         .unwrap();
         let last = events.collect::<Vec<_>>().await.pop().unwrap();
-        assert!(
-            last.as_any().is::<harness_core::AgentFinished>(),
-            "queued before shutdown returns"
-        );
+        assert!(matches!(last.as_ref(), Event::AgentFinished(_)), "queued before shutdown returns");
     }
 }
 
@@ -236,7 +233,7 @@ async fn canceled_session_write_and_nested_finish_settle_on_the_closed_tracker()
     assert_observed_matches_journal(&journal, events).await;
     let records = journal.inner.records();
     assert_eq!(records.len(), 3);
-    assert!(records[2].event.as_any().is::<harness_core::AgentFinished>());
+    assert!(matches!(*records[2].event, Event::AgentFinished(_)));
 }
 
 #[tokio::test]
@@ -317,8 +314,9 @@ async fn abandoned_custom_write_failure_reaches_later_appends_and_agent_finish()
             assert_observed_matches_journal(&journal, events).await;
             let records = journal.inner.records();
             assert_eq!(records.len(), 2, "failed record must block later history writes");
-            let finished =
-                records[1].event.as_any().downcast_ref::<harness_core::AgentFinished>().unwrap();
+            let Event::AgentFinished(finished) = &*records[1].event else {
+                panic!("{:?}", records[1].event)
+            };
             assert!(finished.message.is_none());
             assert!(finished.error.as_ref().is_some_and(|error| error.contains("gated append")));
         }

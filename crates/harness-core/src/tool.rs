@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -31,8 +32,7 @@ use crate::provider::ToolSpec;
 ///
 /// This is how to write a typed tool; implement [`DynTool`] directly only for a tool whose schemas
 /// are known only at run time. Implement [`call`](Self::call) as a plain `async fn`, without
-/// `#[async_trait]` (unlike [`DynTool`]), whose future must be `Send`. With both traits in scope,
-/// a method both declare is ambiguous (E0034): write `Tool::schema(&tool)`, not `tool.schema()`.
+/// `#[async_trait]`; its future must be `Send`.
 ///
 /// ```
 /// # use harness_core::{Cx, Result, Tool, ToolError};
@@ -273,8 +273,7 @@ impl ToolOutput for Image {
 }
 
 /// Parts in order, such as text and images together, which become [`ToolValue::Parts`]. Its
-/// schema says only that it is an array. A `Vec<Part>` cannot be an output itself, as it would
-/// overlap the outputs every `Serialize + JsonSchema` type is.
+/// schema says only that it is an array.
 pub struct Parts(pub Vec<Part>);
 
 impl ToolOutput for Parts {
@@ -297,11 +296,9 @@ impl ToolOutput for ToolValue {
 }
 
 /// The JSON Schema (draft 7) of the values `T` deserializes from, whatever their JSON type:
-/// subschemas inlined, and without the `$schema`, `title` and top-level `description` keywords,
-/// which name and document the Rust type rather than its use. Descriptions come from doc
-/// comments, with their line wrapping undone. A tool's input schema is this, and so is that of
-/// any other value the model writes, such as a reply parsed as `T`; a tool's output, which the
-/// model reads rather than writes, takes [`output_schema_for`].
+/// subschemas inlined, and without the `$schema`, `title` and top-level `description` keywords.
+/// Descriptions come from doc comments, with their line wrapping undone. Use it for a tool's input
+/// and any other value the model writes; a tool's output takes [`output_schema_for`].
 pub fn input_schema_for<T: JsonSchema>() -> Value {
     generate::<T>(SchemaSettings::draft07())
 }
@@ -379,39 +376,34 @@ fn unwrapped(text: &str) -> String {
 /// not known until run time, such as one that forwards to a remote server.
 #[async_trait]
 pub trait DynTool: Send + Sync {
-    /// The name the model calls the tool by. Unique within an agent: a [`ToolSet`] refuses two
-    /// tools with one name.
-    fn name(&self) -> &str;
-    /// What the tool does and when to use it, shown to the model.
-    fn description(&self) -> &str;
-    /// JSON Schema for the tool's input.
-    fn schema(&self) -> Value;
+    /// The tool's name, description and input schema. The name is unique within an agent: a
+    /// [`ToolSet`] refuses two tools with one name. It must not change over the tool's lifetime.
+    fn spec(&self) -> ToolSpec;
     /// JSON Schema for what a successful call returns, as a program calling the tool receives it
     /// (see [`ToolValue::to_json`]). `{}` describes any value, for a tool that cannot say more.
+    /// It must not change over the tool's lifetime.
     fn output_schema(&self) -> Value;
     /// Run the tool. A [`ToolError::Failed`] is the error result its caller sees: the model, or
     /// a tool that called it with [`Cx::invoke_tool`].
-    async fn call(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError>;
+    async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError>;
 }
 
 #[async_trait]
 impl<T: Tool> DynTool for T {
-    fn name(&self) -> &str {
-        Tool::name(self)
-    }
-    fn description(&self) -> &str {
-        Tool::description(self)
-    }
-    fn schema(&self) -> Value {
-        Tool::schema(self)
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name().to_string(),
+            description: self.description().to_string(),
+            schema: self.schema(),
+        }
     }
     fn output_schema(&self) -> Value {
         T::Output::schema()
     }
-    async fn call(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+    async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let input = serde_json::from_value(input)
             .map_err(|e| ToolError::message(format!("invalid arguments: {e}")))?;
-        Tool::call(self, input, cx).await?.into_value()
+        self.call(input, cx).await?.into_value()
     }
 }
 
@@ -420,23 +412,23 @@ impl<T: Tool> DynTool for T {
 pub struct ToolSet {
     inner: Vec<Arc<dyn DynTool>>,
     specs: Vec<ToolSpec>,
+    /// Each tool's position in `inner` and `specs`, by name.
+    index: HashMap<String, usize>,
 }
 
 impl ToolSet {
-    /// A set holding `tools`. Model APIs take only an object as a tool's input, so a spec's
-    /// schema is given `"type": "object"` when its root has no `type` of its own, as an
-    /// internally tagged enum's or a remote tool's `anyOf`. Fails with [`Error::InvalidTools`] if
-    /// two tools share a name, or a tool's input schema has any other `type` or is not a JSON
-    /// object at all, as a boolean schema such as `true` is not; an agent given such tools fails
-    /// to spawn with it.
+    /// A set holding `tools`. A spec's schema is given `"type": "object"` when its root has no
+    /// `type`, as an internally tagged enum's has none. Fails with [`Error::InvalidTools`] if two
+    /// tools share a name, or a tool's input schema is not a JSON object, such as `true`, or has a
+    /// `type` other than `"object"`; an agent given such tools fails to spawn with it.
     pub fn new(tools: Vec<Arc<dyn DynTool>>) -> Result<Self> {
         let mut specs: Vec<ToolSpec> = Vec::with_capacity(tools.len());
+        let mut index = HashMap::with_capacity(tools.len());
         for tool in &tools {
-            let name = tool.name().to_string();
-            if specs.iter().any(|seen| seen.name == name) {
+            let ToolSpec { name, description, mut schema } = tool.spec();
+            if index.insert(name.clone(), specs.len()).is_some() {
                 return Err(Error::InvalidTools(format!("two tools are named `{name}`")));
             }
-            let mut schema = tool.schema();
             let Some(fields) = schema.as_object_mut() else {
                 return Err(Error::InvalidTools(format!(
                     "tool `{name}` has the input schema {schema}, but a tool's input schema must \
@@ -450,9 +442,9 @@ impl ToolSet {
                      object (`Empty` for a tool without arguments)"
                 )));
             }
-            specs.push(ToolSpec { name, description: tool.description().to_string(), schema });
+            specs.push(ToolSpec { name, description, schema });
         }
-        Ok(Self { inner: tools, specs })
+        Ok(Self { inner: tools, specs, index })
     }
 
     /// Every tool's [`ToolSpec`], in the order the tools were given.
@@ -462,16 +454,25 @@ impl ToolSet {
 
     /// The tool named `name`.
     pub fn get(&self, name: &str) -> Option<Arc<dyn DynTool>> {
-        self.inner.iter().find(|t| t.name() == name).cloned()
+        self.index.get(name).map(|&i| self.inner[i].clone())
+    }
+
+    /// The [`ToolSpec`] of the tool named `name`, as [`specs`](Self::specs) holds it.
+    pub fn spec(&self, name: &str) -> Option<&ToolSpec> {
+        self.index.get(name).map(|&i| &self.specs[i])
     }
 
     /// The tools of this set named in `names`, in this set's order, which need no validation as
     /// a subset of a valid set. Names it has no tool for are ignored.
     pub(crate) fn only(&self, names: &[String]) -> ToolSet {
-        let kept = |name: &str| names.iter().any(|kept| kept == name);
-        ToolSet {
-            inner: self.inner.iter().filter(|t| kept(t.name())).cloned().collect(),
-            specs: self.specs.iter().filter(|s| kept(&s.name)).cloned().collect(),
-        }
+        let (inner, specs): (Vec<_>, Vec<ToolSpec>) = self
+            .inner
+            .iter()
+            .zip(&self.specs)
+            .filter(|(_, spec)| names.contains(&spec.name))
+            .map(|(tool, spec)| (tool.clone(), spec.clone()))
+            .unzip();
+        let index = specs.iter().enumerate().map(|(i, spec)| (spec.name.clone(), i)).collect();
+        ToolSet { inner, specs, index }
     }
 }

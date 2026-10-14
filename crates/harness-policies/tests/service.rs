@@ -2,10 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness_core::Agent;
-use harness_core::AgentFinished;
 use harness_core::Content;
-use harness_core::DeliveryDropped;
 use harness_core::DropReason;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
@@ -30,7 +29,7 @@ async fn a_service_ends_when_its_inbox_is_closed() {
     let handle = harness.spawn(agent).execute().await.unwrap();
     handle.close();
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
-    let saw_finished = events.iter().any(|e| e.as_any().downcast_ref::<AgentFinished>().is_some());
+    let saw_finished = events.iter().any(|e| matches!(e.as_ref(), Event::AgentFinished(_)));
     assert!(saw_finished, "Service agent should emit AgentFinished when its inbox closes");
 }
 
@@ -54,7 +53,7 @@ async fn service_two_agents_exchange_messages() {
     let mut a_finished = false;
     let mut b_finished = false;
     for ev in &events {
-        if let Some(af) = ev.as_any().downcast_ref::<AgentFinished>() {
+        if let Event::AgentFinished(af) = ev.as_ref() {
             if af.agent == a_id {
                 a_finished = true;
             } else if af.agent == b_id {
@@ -71,8 +70,7 @@ async fn service_two_agents_exchange_messages() {
 #[tokio::test(flavor = "multi_thread")]
 async fn service_calls_model_again_after_tool_dispatch() {
     // A delivery whose first model response is a tool call must be followed by
-    // another model call that sees the tool result, before the next signal
-    // (the interrupt) is handled.
+    // another model call that sees the tool result, before the closed inbox ends the service.
     let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "echo", json!({"text": "ping"})),
         Step::text("done"),
@@ -82,11 +80,11 @@ async fn service_calls_model_again_after_tool_dispatch() {
     let agent = Agent::new(provider.clone(), Arc::new(Service::new())).tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     main.send(handle.id(), text("use echo")).unwrap();
-    main.interrupt(handle.id()).unwrap();
+    main.close(handle.id()).unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
-        .expect("Service must finish on interrupt")
+        .expect("Service must finish once its inbox is closed")
         .unwrap();
     assert_eq!(msg.text(), "done");
     assert_eq!(provider.calls(), 2);
@@ -192,8 +190,8 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     assert!(service.snapshot().messages.iter().all(|m| m.text() != "early"));
     harness.shutdown().await;
     let mut dropped = Vec::new();
-    while let Some(event) = events.recv().await {
-        if let Some(d) = event.as_any().downcast_ref::<DeliveryDropped>() {
+    while let Ok(event) = events.recv().await {
+        if let Event::DeliveryDropped(d) = event.as_ref() {
             dropped.push((d.agent, d.from, d.correlation.is_some(), d.reason));
         }
     }

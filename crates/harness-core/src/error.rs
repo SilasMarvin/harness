@@ -71,13 +71,14 @@ pub enum Error {
     #[error("agent task failed: {0}")]
     Join(String),
 
-    /// This agent's own inbox is closed: it accepts no more signals, or it closed while the agent
-    /// waited for one. Also returned for anything this agent tries after it has finished.
-    #[error("mailbox closed")]
+    /// This agent's or endpoint's own inbox is closed: it accepts no more deliveries, or it is
+    /// closed and drained. Also returned for anything this agent tries after it has finished,
+    /// and by an [`Events`](crate::Events) subscription that has ended and is drained.
+    #[error("closed")]
     Closed,
 
-    /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting signals: it never
-    /// existed, has finished, or has closed its inbox.
+    /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting deliveries: it never
+    /// existed, has finished, or its inbox is closed.
     #[error("no route to agent {0}")]
     UnknownAgent(AgentId),
 
@@ -98,8 +99,7 @@ pub enum Error {
     #[error("the recipient replied with an error: {0}")]
     ErrorReply(String),
 
-    /// [`Cx::request`](crate::Cx::request) was addressed to the requesting agent, which could
-    /// answer only by reading its own inbox while it waits for the reply.
+    /// [`Cx::request`](crate::Cx::request) was addressed to the requesting agent.
     #[error("an agent cannot request a reply from itself")]
     RequestToSelf,
 
@@ -192,10 +192,8 @@ pub enum Stop {
 }
 
 impl ToolError {
-    /// A failure the model sees as `text`, such as an error's message:
-    /// `.map_err(ToolError::message)?` fails a call with any error. A harness
-    /// [`Error`](enum@Error) needs no conversion: `?` alone keeps a cancellation a stop, which
-    /// this would turn into a failure.
+    /// A failure the model sees as `text`, such as an error's message. Convert a harness
+    /// [`Error`](enum@Error) with `?` instead, which keeps a cancellation a stop.
     pub fn message(text: impl std::fmt::Display) -> Self {
         ToolError::Failed(ToolValue::text(text.to_string()))
     }

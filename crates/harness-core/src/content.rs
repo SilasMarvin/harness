@@ -1,7 +1,10 @@
 use std::any::Any;
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -11,7 +14,6 @@ use serde_json::Value;
 
 use crate::error::Error;
 use crate::error::Result;
-use crate::event::intern;
 
 /// The content of a message or tool result: an ordered list of blocks.
 pub type Content = Vec<Box<dyn Block>>;
@@ -80,8 +82,8 @@ pub trait Block: std::fmt::Debug + Send + Sync + 'static {
     fn as_any(&self) -> &dyn Any;
     /// A boxed deep copy of the block.
     fn clone_box(&self) -> Box<dyn Block>;
-    /// The block as text, as [`render_text`] shows it, or `None`, the default, for a block without
-    /// a text form, which [`render_text`] leaves out.
+    /// The block as text for [`render_text`], or `None`, the default, for a block without a text
+    /// form.
     fn render_text(&self) -> Option<String> {
         None
     }
@@ -118,8 +120,7 @@ pub struct Image {
 
 impl Image {
     /// An image of `bytes`, base64-encoded, with the media type their signature shows. Fails with
-    /// [`Error::UnsupportedImage`] unless they start like a PNG, JPEG, GIF or WebP image, the
-    /// formats model APIs accept.
+    /// [`Error::UnsupportedImage`] unless they start like a PNG, JPEG, GIF or WebP image.
     pub fn from_bytes(bytes: &[u8]) -> Result<Image> {
         let media_type = media_type(bytes).ok_or(Error::UnsupportedImage)?;
         Ok(Image { media_type: media_type.into(), data: STANDARD.encode(bytes) })
@@ -278,7 +279,7 @@ impl UnknownBlock {
         let Value::Object(mut data) = data else {
             return Err(format!("a block must be a JSON object, got: {data}"));
         };
-        let tag = match data.remove("type") {
+        let tag = match data.shift_remove("type") {
             Some(Value::String(tag)) => intern(&tag),
             other => return Err(format!("block type must be a string, got: {other:?}")),
         };
@@ -316,6 +317,20 @@ impl Block for UnknownBlock {
         self.tag
     }
     fn typetag_deserialize(&self) {}
+}
+
+/// A `'static` copy of `tag`, allocated once per distinct tag.
+fn intern(tag: &str) -> &'static str {
+    static TAGS: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
+    let mut tags = TAGS.lock();
+    match tags.get(tag) {
+        Some(interned) => interned,
+        None => {
+            let interned: &'static str = Box::leak(tag.to_owned().into_boxed_str());
+            tags.insert(interned);
+            interned
+        }
+    }
 }
 
 /// The serialized `type` tag of `block`, for naming it in errors.
@@ -446,18 +461,41 @@ mod tests {
     }
 
     #[test]
+    fn unregistered_tag_detection() {
+        let err = Box::<dyn Block>::deserialize(&serde_json::json!({"type": "no_such_block"}))
+            .err()
+            .unwrap();
+        assert!(is_unregistered_tag(&err, "no_such_block"), "serde/typetag message changed: {err}");
+
+        let malformed = serde_json::json!({"type": "text", "text": 1});
+        let err = Box::<dyn Block>::deserialize(&malformed).err().unwrap();
+        assert!(!is_unregistered_tag(&err, "text"), "{err}");
+
+        // A malformed block nested in a known one is not an unregistered tag.
+        let nested = serde_json::json!({"type": "tool_result", "id": "t", "is_error": false,
+            "content": [{"type": "text"}]});
+        let err = Box::<dyn Block>::deserialize(&nested).err().unwrap();
+        assert!(!is_unregistered_tag(&err, "tool_result"), "{err}");
+    }
+
+    #[test]
     fn an_unregistered_block_round_trips_verbatim_even_inside_a_tool_result() {
         let json = serde_json::json!({"role": "tool", "content": [{
-            "type": "tool_result", "id": "t1", "is_error": false,
-            "content": [{"type": "gone_block", "x": {"nested": [1, 2]}}, {"type": "text", "text": "hi"}],
-        }]});
-        let message: Message = serde_json::from_value(json.clone()).unwrap();
+            "type": "tool_result", "id": "t1",
+            "content": [
+                {"type": "gone_block", "x": {"nested": [1, 2]}, "y": "z"},
+                {"type": "text", "text": "hi"},
+            ],
+            "is_error": false,
+        }]})
+        .to_string();
+        let message: Message = serde_json::from_str(&json).unwrap();
         let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
         let unknown = result.content[0].as_any().downcast_ref::<UnknownBlock>().unwrap();
         assert_eq!(unknown.tag(), "gone_block");
         assert_eq!(block_type(unknown), "gone_block");
         assert_eq!(render_text(&result.content), "hi");
-        assert_eq!(serde_json::to_value(&message).unwrap(), json);
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
     }
 
     #[test]

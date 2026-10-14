@@ -29,13 +29,11 @@ use serde_json::json;
 ///
 /// The key is the request as it reaches the cache, so the cache must sit inside every layer that
 /// rewrites the request, such as [`Rag`](crate::Rag), [`LowerBlocks`](crate::LowerBlocks),
-/// [`TurnLimit::warn_within`](crate::TurnLimit::warn_within) or one that adds instructions. A
-/// rewriting layer inside the cache changes what is sent but not the key, so two agents that
-/// share the cache but rewrite differently would get each other's replies. Runtime layers run
-/// outside agent layers, so a `Cache` installed with
-/// [`HarnessBuilder::layer_model`](harness_core::HarnessBuilder::layer_model) sits outside every
-/// agent's layers. Add it to each agent after its rewriting layers instead, or from a spawn
-/// middleware, which places it innermost.
+/// [`TurnLimit::warn_within`](crate::TurnLimit::warn_within) or one that adds instructions;
+/// otherwise agents that share the cache but rewrite differently get each other's replies.
+/// Runtime layers run outside agent layers, so add a `Cache` to each agent after its rewriting
+/// layers, or from a spawn middleware, which places it innermost, rather than with
+/// [`HarnessBuilder::layer_model`](harness_core::HarnessBuilder::layer_model).
 ///
 /// A hit replays the earlier outcome's message, stop reason, and tool-use ids, with zero usage,
 /// since no tokens were spent: middleware outside the cache, such as a budget, counts only what

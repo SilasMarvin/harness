@@ -105,10 +105,10 @@ impl<T: DeserializeOwned + JsonSchema> Default for StructuredOutput<T> {
 impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let mut reply = match start(&session) {
-            Start::Nothing => return Err(needs_prompt(&session, "StructuredOutput")),
+            Start::NoInput => return Err(needs_prompt(&session, "StructuredOutput")),
             Start::Answered(answer) => Some(answer),
-            Start::StoppedShort(stop) => return Err(Error::UnexpectedStop(stop)),
-            Start::Unanswered { .. } => None,
+            Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
+            Start::Pending { .. } => None,
         };
         let mut attempts = 0;
         loop {

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use harness_core::DynTool;
 use harness_core::Image;
 use harness_core::ToolOutput;
+use harness_core::ToolSpec;
 use serde_json::Value;
 
 use crate::Limits;
@@ -134,28 +135,29 @@ pub(crate) fn description(tools: &[Arc<dyn DynTool>], limits: &Limits) -> String
 
 /// A tool's heading, its description, and its declaration with the aliases it uses.
 fn section(tool: &dyn DynTool, aliases: &mut Aliases) -> String {
-    let prefix = pascal_case(tool.name());
-    let input = input_type(tool, &prefix, aliases);
+    let spec = tool.spec();
+    let prefix = pascal_case(&spec.name);
+    let input = input_type(&spec, &prefix, aliases);
     let schema = tool.output_schema();
     let output = if schema == <Image as ToolOutput>::schema() {
         "NativeImage".into()
     } else {
-        Printer::new(&schema, tool.name(), "output", &prefix, aliases, true).render()
+        Printer::new(&schema, &spec.name, "output", &prefix, aliases, true).render()
     };
     let mut declaration = String::new();
     for name in std::mem::take(&mut aliases.created) {
         let body = aliases.bodies[&name].as_deref().unwrap_or("unknown");
         let _ = writeln!(declaration, "type {name} ={};", spaced(body));
     }
-    let optional = if takes_no_arguments(&tool.schema()) { "?" } else { "" };
+    let optional = if takes_no_arguments(&spec.schema) { "?" } else { "" };
     let _ = write!(
         declaration,
         "declare const tools: {{\n  {}(args{optional}:{}): Promise<{output}>;\n}};",
-        property_name(tool.name()),
+        property_name(&spec.name),
         spaced(&input)
     );
-    let heading = tool_expression(tool.name());
-    format!("### {heading}\n{}\n\n```ts\n{declaration}\n```", tool.description().trim())
+    let heading = tool_expression(&spec.name);
+    format!("### {heading}\n{}\n\n```ts\n{declaration}\n```", spec.description.trim())
 }
 
 /// How a program names the tool `name`: `tools.name`, or `tools["name"]` when the name is not an
@@ -180,11 +182,10 @@ fn takes_no_arguments(schema: &Value) -> bool {
 
 /// The type of a tool's arguments: with constraint tags if it fits [`MAX_INPUT_CHARS`], without
 /// them if that fits, and `unknown` otherwise.
-fn input_type(tool: &dyn DynTool, prefix: &str, aliases: &mut Aliases) -> String {
-    let schema = tool.schema();
+fn input_type(spec: &ToolSpec, prefix: &str, aliases: &mut Aliases) -> String {
     for tags in [true, false] {
         let before = aliases.clone();
-        let ty = Printer::new(&schema, tool.name(), "input", prefix, aliases, tags).render();
+        let ty = Printer::new(&spec.schema, &spec.name, "input", prefix, aliases, tags).render();
         let added = aliases.created[before.created.len()..].iter();
         let size = ty.len()
             + added.map(|name| aliases.bodies[name].as_ref().map_or(0, String::len)).sum::<usize>();
@@ -672,6 +673,7 @@ mod tests {
     use harness_core::Image;
     use harness_core::ToolError;
     use harness_core::ToolOutput;
+    use harness_core::ToolSpec;
     use harness_core::ToolValue;
     use serde_json::Value;
     use serde_json::json;
@@ -684,19 +686,17 @@ mod tests {
 
     #[async_trait]
     impl DynTool for Schemas {
-        fn name(&self) -> &str {
-            self.0
-        }
-        fn description(&self) -> &str {
-            "Look up a fixture.\n"
-        }
-        fn schema(&self) -> Value {
-            self.1.clone()
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: "Look up a fixture.\n".into(),
+                schema: self.1.clone(),
+            }
         }
         fn output_schema(&self) -> Value {
             self.2.clone().unwrap_or_else(|| json!({"type": "string"}))
         }
-        async fn call(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        async fn invoke(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
             unreachable!()
         }
     }

@@ -10,6 +10,8 @@
 
 Sequences are global across agents and increase, but may have gaps.
 
+Each record's `event` is an `Arc<Event>`; match it by variant. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
+
 ## Progress: `ConsumerCursors`
 
 A cursor is a named, durable position: the next sequence to process. `cursor(name)` returns it, or `None` if never stored. `advance_cursor(name, next)` stores the larger of the old and new values, so progress never goes backwards, and rejects a value beyond the committed head plus one.

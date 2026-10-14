@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use harness_core::Event;
 use harness_core::*;
 use harness_middleware::Summarize;
 use harness_testing::MemoryJournal;
@@ -113,7 +114,10 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     let records = journal.records();
     let children: Vec<_> = records
         .iter()
-        .filter_map(|r| r.event.as_any().downcast_ref::<AgentSpawned>())
+        .filter_map(|r| match &*r.event {
+            Event::AgentSpawned(e) => Some(e),
+            _ => None,
+        })
         .filter(|s| s.agent != id)
         .collect();
     assert_eq!(children.len(), 3);
@@ -127,7 +131,9 @@ async fn rolling_summary_preserves_requests_provenance_clock_resume_and_parent_o
     assert_eq!(
         records
             .iter()
-            .filter(|r| r.event.agent() == Some(id) && r.event.as_any().is::<ContextCheckpoint>())
+            .filter(
+                |r| r.event.agent() == Some(id) && matches!(*r.event, Event::ContextCheckpoint(_))
+            )
             .count(),
         3
     );
@@ -170,8 +176,8 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
             .await
             .unwrap();
         handle.join().await.unwrap();
-        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ContextCheckpoint>()));
-        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ToolCallRequested>()));
+        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ContextCheckpoint(_))));
+        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ToolCallRequested(_))));
         h.shutdown().await;
     }
 }
@@ -753,12 +759,15 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
         handle.join().await.unwrap();
         let records = journal.records();
         assert_eq!(
-            records.iter().filter(|r| r.event.as_any().is::<ContextCheckpoint>()).count(),
+            records.iter().filter(|r| matches!(*r.event, Event::ContextCheckpoint(_))).count(),
             1
         );
         let result = records
             .iter()
-            .filter_map(|r| r.event.as_any().downcast_ref::<AgentFinished>())
+            .filter_map(|r| match &*r.event {
+                Event::AgentFinished(e) => Some(e),
+                _ => None,
+            })
             .find(|event| event.agent != handle.id())
             .unwrap()
             .message
@@ -832,8 +841,8 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
             .await
             .unwrap();
         handle.join().await.unwrap();
-        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ContextCheckpoint>()));
-        assert!(!journal.records().iter().any(|r| r.event.as_any().is::<ToolCallRequested>()));
+        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ContextCheckpoint(_))));
+        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ToolCallRequested(_))));
         harness.shutdown().await;
     }
 }

@@ -94,7 +94,7 @@ struct Released;
 
 #[async_trait]
 impl Journal for Released {
-    async fn append(&self, _events: &[Arc<dyn Event>]) -> Result<()> {
+    async fn append(&self, _events: &[Arc<Event>]) -> Result<()> {
         Err(Error::ShutDown)
     }
     fn load(&self, _agent: AgentId) -> futures::stream::BoxStream<'static, Result<Record>> {
@@ -124,9 +124,7 @@ impl Drop for LiveReservation {
 /// [`shutdown`](Self::shutdown) does, so an agent's [`join`](crate::AgentHandle::join) returns
 /// [`Error::ShutDown`], but without waiting for them: their `AgentFinished` events may be lost.
 /// Once they have stopped, the runtime releases the journal and ends every subscription.
-/// Call `shutdown` first, and keep the harness alive until its agents have finished. A harness
-/// built and dropped in one statement, as in `Harness::builder().build().spawn(..)`, stops its
-/// agent at the end of that statement.
+/// Call `shutdown` first, and keep the harness alive until its agents have finished.
 pub struct Harness {
     pub(crate) shared: Arc<RuntimeShared>,
 }
@@ -159,7 +157,7 @@ impl Harness {
     }
 
     /// Register an [`Endpoint`] under a fresh id, for code outside any agent to receive
-    /// deliveries, send, make requests, reply, and interrupt.
+    /// deliveries, send, make requests, reply, and close inboxes.
     pub fn endpoint(&self) -> Endpoint {
         Endpoint::new(self.shared.router.clone())
     }
@@ -233,7 +231,8 @@ impl HarnessBuilder {
         self
     }
 
-    /// Register a value every agent in this runtime can read via [`Cx::get`](crate::Cx::get).
+    /// Register a value every agent in this runtime can read via
+    /// [`Cx::extension`](crate::Cx::extension).
     pub fn extension<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.extensions.insert(value);
         self

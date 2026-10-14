@@ -84,7 +84,7 @@ impl CodeToolBuilder {
     }
 
     /// Let programs call `tool`. A code tool given here is declared like any other, but every
-    /// call a program makes to it is refused, as a code tool runs only when the model calls it.
+    /// call a program makes to it is refused.
     pub fn tool(mut self, tool: Arc<dyn DynTool>) -> Self {
         self.tools.push(tool);
         self
@@ -94,7 +94,7 @@ impl CodeToolBuilder {
     /// a [`ToolSet`].
     pub fn build(self) -> Result<CodeTool, BuildError> {
         check_name(&self.name)?;
-        let names = self.tools.iter().map(|tool| tool.name().to_string()).collect::<Vec<_>>();
+        let names = self.tools.iter().map(|tool| tool.spec().name).collect::<Vec<_>>();
         for name in &names {
             check_name(name)?;
         }

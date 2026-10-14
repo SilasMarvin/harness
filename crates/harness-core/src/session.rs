@@ -22,6 +22,7 @@ use crate::error::Stop;
 use crate::error::ToolError;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
+use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
@@ -30,7 +31,6 @@ use crate::event::ToolCallCompleted;
 use crate::event::ToolCallRequested;
 use crate::mailbox::Delivery;
 use crate::mailbox::Inbox;
-use crate::mailbox::Signal;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
 use crate::middleware::LastReply;
@@ -169,7 +169,7 @@ impl Session {
             last_stop,
         };
         self.appending = true;
-        self.cx.inner.writer.record(&self.cx.inner.rt, vec![Arc::new(event)]).await?;
+        self.cx.inner.writer.record(&self.cx.inner.rt, vec![Arc::new(event.into())]).await?;
         // A resume restores the reply only from a checkpoint ending in it, so a live session keeps
         // it on the same terms.
         if ends_with_reply {
@@ -201,12 +201,12 @@ impl Session {
             None
         };
         let agent = self.cx.agent_id();
-        let event = Arc::new(MessageAppended {
+        let event = Arc::new(Event::from(MessageAppended {
             agent,
             message: message.clone(),
             usage: reply.as_ref().map(|r| r.outcome.usage),
             stop: reply.as_ref().map(|r| r.outcome.stop.clone()),
-        });
+        }));
         self.appending = true;
         let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await;
         recorded?;
@@ -655,19 +655,20 @@ impl Session {
         Ok(())
     }
 
-    /// Next signal from this agent's inbox, waiting for one. Fails with [`Error::Closed`] once
-    /// the inbox is closed and drained, and with [`Error::Cancelled`] if the agent is cancelled
-    /// first.
-    pub async fn next_signal(&mut self) -> Result<Signal> {
+    /// The next delivery to this agent's inbox, waiting for one. Fails with [`Error::Closed`]
+    /// once the inbox is closed and drained, and with [`Error::Cancelled`] if the agent is
+    /// cancelled first.
+    pub async fn recv(&mut self) -> Result<Delivery> {
         tokio::select! {
             biased;
             _ = self.cx.inner.scope.token.cancelled() => Err(Error::Cancelled),
-            signal = self.inbox.recv() => signal.ok_or(Error::Closed),
+            delivery = self.inbox.recv() => delivery,
         }
     }
 
-    /// Next queued signal, without waiting.
-    pub fn try_signal(&mut self) -> Option<Signal> {
+    /// The next queued delivery, or `None` if nothing is queued. Fails with [`Error::Closed`]
+    /// once the inbox is closed and drained.
+    pub fn try_recv(&mut self) -> Result<Option<Delivery>> {
         self.inbox.try_recv()
     }
 

@@ -7,12 +7,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use harness_core::Agent;
-use harness_core::AgentFinished;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Content;
 use harness_core::Cx;
-use harness_core::DeliveryDropped;
 use harness_core::DropReason;
 use harness_core::Error;
 use harness_core::Event;
@@ -24,7 +22,6 @@ use harness_core::Next;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
-use harness_core::Signal;
 use harness_core::Spawn;
 use harness_core::SpawnReq;
 use harness_core::Text;
@@ -39,7 +36,7 @@ fn agent(policy: impl Policy + 'static) -> Agent {
     Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(policy))
 }
 
-/// Records the sender of each delivery until interrupted or closed, then returns them
+/// Records the sender of each delivery until its inbox is closed, then returns them
 /// comma-separated.
 struct Recorder;
 
@@ -47,7 +44,7 @@ struct Recorder;
 impl Policy for Recorder {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let mut senders = Vec::new();
-        while let Ok(Signal::Deliver(d)) = session.next_signal().await {
+        while let Ok(d) = session.recv().await {
             senders.push(d.from().to_string());
         }
         Ok(Arc::new(Message::assistant(senders.join(","))))
@@ -60,7 +57,7 @@ struct Responder;
 #[async_trait]
 impl Policy for Responder {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        while let Ok(Signal::Deliver(d)) = session.next_signal().await {
+        while let Ok(d) = session.recv().await {
             let reply = format!("re: {}", render_text(d.content()));
             session.cx().reply(&d, text(&reply))?;
         }
@@ -77,7 +74,7 @@ struct Requester {
 impl Policy for Requester {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let reply = session.cx().request(self.to, text("ping"), Duration::MAX).await?;
-        if session.try_signal().is_some() {
+        if session.try_recv()?.is_some() {
             return Err(harness_core::Error::Policy(
                 "the reply must not enter the requester's inbox".into(),
             ));
@@ -88,12 +85,12 @@ impl Policy for Requester {
 }
 
 #[tokio::test]
-async fn signals_sent_to_a_reserved_mailbox_before_spawn_reach_the_agent() {
+async fn deliveries_sent_to_a_reserved_mailbox_before_spawn_reach_the_agent() {
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), text("early")).unwrap();
-    main.interrupt(mailbox.id()).unwrap();
+    main.close(mailbox.id()).unwrap();
 
     let mut handle =
         harness.spawn(agent(Recorder)).prompt("").inbox(&mailbox).execute().await.unwrap();
@@ -130,7 +127,7 @@ async fn a_spawn_rejected_before_it_takes_the_mailbox_can_be_retried() {
     main.send(mailbox.id(), text("between")).unwrap();
     let mut handle = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
     assert_eq!(handle.id(), mailbox.id());
-    main.interrupt(handle.id()).unwrap();
+    main.close(handle.id()).unwrap();
     let senders = format!("{0},{0}", main.id());
     assert_eq!(handle.join().await.unwrap().text(), senders, "both queued sends arrive");
     harness.shutdown().await;
@@ -145,7 +142,7 @@ async fn dropping_a_taken_mailbox_leaves_its_agent_reachable() {
     let mut handle = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
     drop(mailbox);
     main.send(id, text("after the drop")).unwrap();
-    main.interrupt(id).unwrap();
+    main.close(id).unwrap();
     assert_eq!(handle.join().await.unwrap().text(), main.id().to_string());
     harness.shutdown().await;
 }
@@ -160,7 +157,7 @@ async fn a_mailbox_takes_one_agent() {
     let second = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
     assert!(matches!(second, Err(Error::InvalidSpawn(_))), "got: {:?}", second.err());
 
-    main.interrupt(first.id()).unwrap();
+    main.close(first.id()).unwrap();
     first.join().await.unwrap();
     let after = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
     assert!(matches!(after, Err(Error::InvalidSpawn(_))), "got: {:?}", after.err());
@@ -180,7 +177,7 @@ async fn runtime_stamps_the_sender() {
 
     main.send(to, text("from outside")).unwrap();
     sender.send(to, text("from an agent")).unwrap();
-    sender.interrupt(to).unwrap();
+    sender.close(to).unwrap();
 
     let senders = handle.join().await.unwrap().text();
     assert_eq!(senders, format!("{},{}", main.id(), sender.agent_id()));
@@ -233,7 +230,7 @@ async fn a_request_an_endpoint_sends_itself_is_not_taken_for_its_reply() {
         let endpoint = endpoint.clone();
         async move { endpoint.request(endpoint.id(), text("ping"), Duration::MAX).await }
     });
-    let Signal::Deliver(d) = endpoint.recv().await else { panic!("expected the request") };
+    let d = endpoint.recv().await.unwrap();
     endpoint.reply(&d, text(&format!("re: {}", d.text()))).unwrap();
     assert_eq!(request.await.unwrap().unwrap().text(), "re: ping");
     harness.shutdown().await;
@@ -251,7 +248,7 @@ impl Policy for FinishWhenTold {
 }
 
 /// Every event the subscription yields until it ends.
-async fn received(events: Events) -> Vec<Arc<dyn Event>> {
+async fn received(events: Events) -> Vec<Arc<Event>> {
     events.collect().await
 }
 
@@ -264,7 +261,6 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
     let mut handle = harness.spawn(agent(FinishWhenTold(told.clone()))).execute().await.unwrap();
     let to = handle.id();
     main.send(to, text("unread")).unwrap();
-    main.interrupt(to).unwrap();
     // The request is queued when first polled, before the agent is told to finish.
     let request = main.request(to, text("unanswered"), Duration::MAX);
     let (asked, joined) = tokio::join!(request, async {
@@ -279,7 +275,10 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
         received(rx).await.into_iter().filter(|e| e.agent() == Some(handle.id())).collect();
     let dropped: Vec<_> = mine
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .filter_map(|e| match e.as_ref() {
+            Event::DeliveryDropped(e) => Some(e),
+            _ => None,
+        })
         .map(|d| (d.from, d.correlation.is_some(), d.reason))
         .collect();
     let main_id = main.id();
@@ -287,7 +286,10 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
         dropped,
         [(main_id, false, DropReason::Finished), (main_id, true, DropReason::Finished)]
     );
-    assert!(mine.last().unwrap().as_any().is::<AgentFinished>(), "AgentFinished comes last");
+    assert!(
+        matches!(mine.last().unwrap().as_ref(), Event::AgentFinished(_)),
+        "AgentFinished comes last"
+    );
 }
 
 #[tokio::test]
@@ -304,19 +306,22 @@ async fn deliveries_left_in_a_dropped_mailbox_are_reported() {
     let dropped: Vec<_> = received(rx)
         .await
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .filter_map(|e| match e.as_ref() {
+            Event::DeliveryDropped(e) => Some(e),
+            _ => None,
+        })
         .map(|d| (d.agent, d.from, d.reason))
         .collect();
     assert_eq!(dropped, [(id, main.id(), DropReason::Finished)]);
 }
 
-/// Discards every delivery until interrupted.
+/// Discards every delivery until its inbox is closed.
 struct DiscardAll;
 
 #[async_trait]
 impl Policy for DiscardAll {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        while let Ok(Signal::Deliver(d)) = session.next_signal().await {
+        while let Ok(d) = session.recv().await {
             session.discard(d);
         }
         Ok(Arc::new(Message::assistant("")))
@@ -337,14 +342,17 @@ async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
     let mut handle = harness.spawn(agent(DiscardAll)).inbox(&mailbox).execute().await.unwrap();
     let asked = main.request(to, text("question"), Duration::from_secs(30)).await;
     assert!(matches!(asked, Err(Error::ErrorReply(_))), "answered at once: {asked:?}");
-    main.interrupt(to).unwrap();
+    main.close(to).unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;
 
     let dropped: Vec<_> = received(rx)
         .await
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .filter_map(|e| match e.as_ref() {
+            Event::DeliveryDropped(e) => Some(e),
+            _ => None,
+        })
         .map(|d| (d.correlation.is_some(), d.reason))
         .collect();
     assert_eq!(
@@ -373,7 +381,10 @@ async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
     let dropped: Vec<_> = received(rx)
         .await
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<DeliveryDropped>())
+        .filter_map(|e| match e.as_ref() {
+            Event::DeliveryDropped(e) => Some(e),
+            _ => None,
+        })
         .map(|d| (d.agent, d.reason))
         .collect();
     assert_eq!(dropped, [(mailbox.id(), DropReason::Finished)]);
@@ -408,36 +419,50 @@ async fn replying_to_an_unrequested_delivery_fails() {
 }
 
 #[tokio::test]
-async fn wait_for_signal_resolves_on_a_queued_signal_without_consuming_it() {
-    for signal in ["delivery", "interrupt"] {
-        let harness = Harness::builder().build();
-        let cx = Cx::for_test(&harness);
-        let main = harness.endpoint();
+async fn wait_for_delivery_resolves_on_a_queued_delivery_without_consuming_it() {
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let main = harness.endpoint();
 
-        let idle = tokio::time::timeout(Duration::from_millis(20), cx.wait_for_signal()).await;
-        assert!(idle.is_err(), "an empty inbox has no signal");
+    let idle = tokio::time::timeout(Duration::from_millis(20), cx.wait_for_delivery()).await;
+    assert!(idle.is_err(), "an empty inbox has no delivery");
 
-        let waiter = tokio::spawn({
-            let cx = cx.clone();
-            async move { cx.wait_for_signal().await }
-        });
-        tokio::task::yield_now().await;
-        match signal {
-            "delivery" => main.send(cx.agent_id(), text("hi")).unwrap(),
-            _ => main.interrupt(cx.agent_id()).unwrap(),
-        }
-        tokio::time::timeout(Duration::from_secs(1), waiter)
-            .await
-            .unwrap_or_else(|_| panic!("a queued {signal} must wake the waiter"))
-            .unwrap()
-            .unwrap();
+    let waiter = tokio::spawn({
+        let cx = cx.clone();
+        async move { cx.wait_for_delivery().await }
+    });
+    tokio::task::yield_now().await;
+    main.send(cx.agent_id(), text("hi")).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("a queued delivery must wake the waiter")
+        .unwrap()
+        .unwrap();
 
-        tokio::time::timeout(Duration::from_millis(100), cx.wait_for_signal())
-            .await
-            .unwrap_or_else(|_| panic!("the {signal} is still queued"))
-            .unwrap();
-        harness.shutdown().await;
-    }
+    main.close(cx.agent_id()).unwrap();
+    tokio::time::timeout(Duration::from_millis(100), cx.wait_for_delivery())
+        .await
+        .expect("the delivery is still queued")
+        .unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn wait_for_delivery_fails_once_the_inbox_is_closed_and_drained() {
+    let harness = Harness::builder().build();
+    let cx = Cx::for_test(&harness);
+    let waiter = tokio::spawn({
+        let cx = cx.clone();
+        async move { cx.wait_for_delivery().await }
+    });
+    tokio::task::yield_now().await;
+    harness.endpoint().close(cx.agent_id()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("closing the inbox must wake the waiter")
+        .unwrap();
+    assert!(matches!(result, Err(Error::Closed)), "got: {result:?}");
+    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -445,11 +470,11 @@ async fn delivery_to_an_unknown_or_finished_agent_fails() {
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let stranger = AgentId::new();
-    let err = main.interrupt(stranger).unwrap_err();
+    let err = main.close(stranger).unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(id) if id == stranger), "got: {err:?}");
 
     let mut handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
-    main.interrupt(handle.id()).unwrap();
+    main.close(handle.id()).unwrap();
     handle.join().await.unwrap();
     let err = main.send(handle.id(), text("too late")).unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
@@ -466,7 +491,7 @@ async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
     let dropped_id = dropped.id();
     drop(dropped);
     main.send(dropped_id, text("hi")).unwrap();
-    main.interrupt(dropped_id).unwrap();
+    main.close(dropped_id).unwrap();
     harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
 
     let closed = harness.spawn(agent(Recorder)).execute().await.unwrap();
@@ -483,7 +508,7 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     #[async_trait]
     impl Policy for SlowResponder {
         async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-            while let Ok(Signal::Deliver(d)) = session.next_signal().await {
+            while let Ok(d) = session.recv().await {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 session.cx().reply(&d, text("late"))?;
             }
@@ -526,7 +551,7 @@ struct TakeOneAndQuit;
 #[async_trait]
 impl Policy for TakeOneAndQuit {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        session.next_signal().await?;
+        session.recv().await?;
         Ok(Arc::new(Message::assistant("")))
     }
 }
@@ -549,7 +574,7 @@ async fn an_agent_request_times_out_and_the_late_reply_is_refused() {
     let cx = Cx::for_test(&harness);
     let result = cx.request(silent.id(), text("hello?"), Duration::from_millis(20)).await;
     assert!(matches!(result, Err(Error::TimedOut)), "got: {result:?}");
-    let Signal::Deliver(request) = silent.recv().await else { panic!("expected the request") };
+    let request = silent.recv().await.unwrap();
     let late = silent.reply(&request, text("sorry"));
     assert!(matches!(late, Err(Error::RequestWithdrawn)), "got: {late:?}");
     harness.shutdown().await;
@@ -565,7 +590,7 @@ async fn an_endpoint_requests_from_agents_and_receives_their_sends() {
 
     let cx = Cx::for_test(&harness);
     cx.send(main.id(), text("note")).unwrap();
-    let Signal::Deliver(note) = main.recv().await else { panic!("expected a delivery") };
+    let note = main.recv().await.unwrap();
     assert_eq!((note.text(), note.from()), ("note".to_string(), cx.agent_id()));
     harness.shutdown().await;
 }
@@ -576,7 +601,7 @@ async fn an_error_reply_fails_the_request_with_its_message() {
     let (asker, answerer) = (harness.endpoint(), harness.endpoint());
     let ask = asker.request(answerer.id(), text("q"), Duration::from_secs(3));
     let answer = async {
-        let Signal::Deliver(request) = answerer.recv().await else { panic!("expected a request") };
+        let request = answerer.recv().await.unwrap();
         answerer.reply_error(&request, "cannot answer").unwrap();
     };
     let (result, ()) = tokio::join!(ask, answer);
@@ -590,12 +615,12 @@ async fn a_request_shows_its_recipient_when_the_requester_stops_waiting() {
     let (asker, answerer) = (harness.endpoint(), harness.endpoint());
     let result = asker.request(answerer.id(), text("q"), Duration::from_millis(10)).await;
     assert!(matches!(result, Err(Error::TimedOut)));
-    let Signal::Deliver(request) = answerer.recv().await else { panic!("expected a request") };
+    let request = answerer.recv().await.unwrap();
     assert!(request.is_withdrawn());
     request.withdrawn().await;
 
     asker.send(answerer.id(), text("note")).unwrap();
-    let Signal::Deliver(note) = answerer.recv().await else { panic!("expected a delivery") };
+    let note = answerer.recv().await.unwrap();
     assert!(!note.is_withdrawn(), "only requests can be withdrawn");
     harness.shutdown().await;
 }

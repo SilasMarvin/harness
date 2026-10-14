@@ -8,9 +8,9 @@ use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Cx;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
-use harness_core::MessageAppended;
 use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
@@ -228,19 +228,17 @@ struct Noop;
 
 #[async_trait]
 impl harness_core::DynTool for Noop {
-    fn name(&self) -> &str {
-        "noop"
-    }
-    fn description(&self) -> &str {
-        "Does nothing."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object"})
+    fn spec(&self) -> harness_core::ToolSpec {
+        harness_core::ToolSpec {
+            name: "noop".into(),
+            description: "Does nothing.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(
+    async fn invoke(
         &self,
         _input: serde_json::Value,
         _cx: Cx,
@@ -296,7 +294,7 @@ async fn emit_sends_the_agents_custom_event_as_telemetry() {
 
     cx.emit(&Progress { done: 3 }).unwrap();
     let received = events.recv().await.unwrap();
-    let custom = received.as_any().downcast_ref::<harness_core::Custom>().unwrap();
+    let Event::Custom(custom) = received.as_ref() else { panic!("{:?}", received) };
     assert_eq!((custom.agent, custom.durable), (cx.agent_id(), false));
     assert_eq!(custom.parse::<Progress>().unwrap().unwrap(), Progress { done: 3 });
     assert!(!received.durable());
@@ -333,7 +331,10 @@ async fn a_failed_call_counts_no_turn_and_reports_the_turn_it_attempted() {
     let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
     let started: Vec<u32> = events
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<harness_core::ModelCallStarted>())
+        .filter_map(|e| match e.as_ref() {
+            Event::ModelCallStarted(e) => Some(e),
+            _ => None,
+        })
         .filter_map(|t| t.turn)
         .collect();
     assert_eq!(started, [1, 1], "the failed call and the retry both attempt turn 1");
@@ -358,20 +359,25 @@ async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
     let appended: Vec<Option<harness_core::Usage>> = journal
         .events_of(handle.id())
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
+        .filter_map(|e| match e.as_ref() {
+            Event::MessageAppended(e) => Some(e),
+            _ => None,
+        })
         .map(|m| m.usage)
         .collect();
     assert_eq!(appended, [None, Some(usage), None], "prompt, reply, tool results");
 
-    let find = |kind: &str| events.iter().find(|e| harness_core::event_type(e.as_ref()) == kind);
+    let find = |kind: &str| events.iter().find(|e| e.tag() == kind);
     let completed = find("model_call_completed").unwrap();
-    let completed = completed.as_any().downcast_ref::<harness_core::ModelCallCompleted>().unwrap();
+    let Event::ModelCallCompleted(completed) = completed.as_ref() else {
+        panic!("{:?}", completed)
+    };
     assert_eq!((completed.turn, completed.usage), (Some(1), usage));
     let requested = find("tool_call_requested").unwrap();
-    let requested = requested.as_any().downcast_ref::<harness_core::ToolCallRequested>().unwrap();
+    let Event::ToolCallRequested(requested) = requested.as_ref() else { panic!("{:?}", requested) };
     assert_eq!(requested.input, json!({"text": "hi"}));
     let done = find("tool_call_completed").unwrap();
-    let done = done.as_any().downcast_ref::<harness_core::ToolCallCompleted>().unwrap();
+    let Event::ToolCallCompleted(done) = done.as_ref() else { panic!("{:?}", done) };
     assert_eq!(
         (harness_core::render_text(&done.content), done.is_error),
         ("echoed: hi".into(), false)
@@ -411,12 +417,17 @@ async fn sample_calls_the_model_without_appending() {
     let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
     let samples: Vec<harness_core::Usage> = events
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<harness_core::ModelCallCompleted>())
+        .filter_map(|e| match e.as_ref() {
+            Event::ModelCallCompleted(e) => Some(e),
+            _ => None,
+        })
         .map(|s| s.usage)
         .collect();
     assert_eq!(samples, [usage, harness_core::Usage::default()]);
-    let started =
-        events.iter().filter_map(|e| e.as_any().downcast_ref::<harness_core::ModelCallStarted>());
+    let started = events.iter().filter_map(|e| match e.as_ref() {
+        Event::ModelCallStarted(e) => Some(e),
+        _ => None,
+    });
     assert!(started.into_iter().all(|s| s.turn.is_none()), "samples attempt no turn");
     harness.shutdown().await;
 }
@@ -465,18 +476,24 @@ async fn concurrent_samples_number_their_attempts_separately_and_commit_keeps_us
 
     let mut attempts: Vec<(u64, u32)> = events
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<harness_core::ModelAttempt>())
+        .filter_map(|e| match e.as_ref() {
+            Event::ModelAttemptStarted(e) => Some(e),
+            _ => None,
+        })
         .map(|a| (a.call, a.attempt))
         .collect();
     attempts.sort();
     assert_eq!(attempts, [(1, 1), (1, 2), (2, 1), (2, 2)]);
-    let failed = events.iter().filter(|e| e.as_any().is::<harness_core::ModelAttemptFailed>());
+    let failed = events.iter().filter(|e| matches!(e.as_ref(), Event::ModelAttemptFailed(_)));
     assert_eq!(failed.count(), 2);
 
     let appended: Vec<Option<harness_core::Usage>> = journal
         .events_of(handle.id())
         .iter()
-        .filter_map(|e| e.as_any().downcast_ref::<MessageAppended>())
+        .filter_map(|e| match e.as_ref() {
+            Event::MessageAppended(e) => Some(e),
+            _ => None,
+        })
         .map(|m| m.usage)
         .collect();
     assert_eq!(appended, [None, Some(usage)], "the committed sample keeps its usage");
@@ -512,7 +529,7 @@ struct SlowJournal(Arc<MemoryJournal>);
 
 #[async_trait]
 impl harness_core::Journal for SlowJournal {
-    async fn append(&self, events: &[Arc<dyn harness_core::Event>]) -> Result<()> {
+    async fn append(&self, events: &[Arc<harness_core::Event>]) -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         self.0.append(events).await
     }
@@ -557,19 +574,17 @@ struct Hang(Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl harness_core::DynTool for Hang {
-    fn name(&self) -> &str {
-        "hang"
-    }
-    fn description(&self) -> &str {
-        "Never return."
-    }
-    fn schema(&self) -> serde_json::Value {
-        json!({"type": "object"})
+    fn spec(&self) -> harness_core::ToolSpec {
+        harness_core::ToolSpec {
+            name: "hang".into(),
+            description: "Never return.".into(),
+            schema: json!({"type": "object"}),
+        }
     }
     fn output_schema(&self) -> serde_json::Value {
         json!({})
     }
-    async fn call(
+    async fn invoke(
         &self,
         _input: serde_json::Value,
         _cx: Cx,
