@@ -7,7 +7,9 @@
 //! that never returned (the process died mid-write); opening truncates it.
 //!
 //! An open journal holds an exclusive advisory lock on its file, so no other `JsonlJournal`, in
-//! this process or another, can append to it at the same time.
+//! this process or another, can append to it at the same time. On macOS, a process spawned while
+//! the journal is closing its file can briefly share the lock, so reopening the file in that
+//! moment can be refused.
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
