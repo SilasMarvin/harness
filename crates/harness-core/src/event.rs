@@ -73,7 +73,7 @@ events! {
     ContextCheckpoint = "context_checkpoint",
     AgentFinished = "agent_finished",
     ModelCallStarted = "model_call_started",
-    ModelAttempt = "model_attempt",
+    ModelAttemptStarted = "model_attempt_started",
     ModelAttemptFailed = "model_attempt_failed",
     ThinkingDelta = "thinking_delta",
     TextDelta = "text_delta",
@@ -96,7 +96,7 @@ impl Event {
             | Event::ContextCheckpoint(ContextCheckpoint { agent, .. })
             | Event::AgentFinished(AgentFinished { agent, .. })
             | Event::ModelCallStarted(ModelCallStarted { agent, .. })
-            | Event::ModelAttempt(ModelAttempt { agent, .. })
+            | Event::ModelAttemptStarted(ModelAttemptStarted { agent, .. })
             | Event::ModelAttemptFailed(ModelAttemptFailed { agent, .. })
             | Event::ThinkingDelta(ThinkingDelta { agent, .. })
             | Event::TextDelta(TextDelta { agent, .. })
@@ -122,7 +122,7 @@ impl Event {
             | Event::Unknown(_) => true,
             Event::Custom(custom) => custom.durable,
             Event::ModelCallStarted(_)
-            | Event::ModelAttempt(_)
+            | Event::ModelAttemptStarted(_)
             | Event::ModelAttemptFailed(_)
             | Event::ThinkingDelta(_)
             | Event::TextDelta(_)
@@ -248,7 +248,7 @@ pub struct ModelCallStarted {
 /// streamed since the call's previous attempt were discarded. A middleware that answers without
 /// calling the provider, such as a cache hit, makes no attempt.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ModelAttempt {
+pub struct ModelAttemptStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
     /// The model call, numbered from 1 in each run of the agent; see
@@ -261,8 +261,8 @@ pub struct ModelAttempt {
     pub model: Option<String>,
 }
 
-/// Telemetry: an attempt reported by [`ModelAttempt`] failed. Its streamed deltas are void; a
-/// middleware may retry with a new attempt.
+/// Telemetry: an attempt reported by [`ModelAttemptStarted`] failed. Its streamed deltas are void;
+/// a middleware may retry with a new attempt.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModelAttemptFailed {
     /// The agent the event belongs to.
@@ -270,7 +270,7 @@ pub struct ModelAttemptFailed {
     /// The model call, numbered from 1 in each run of the agent; see
     /// [`Cx::model_call_id`](crate::Cx::model_call_id).
     pub call: u64,
-    /// The attempt, as in [`ModelAttempt`].
+    /// The attempt, as in [`ModelAttemptStarted`].
     pub attempt: u32,
     /// What went wrong.
     pub error: String,

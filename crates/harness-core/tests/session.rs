@@ -477,7 +477,7 @@ async fn concurrent_samples_number_their_attempts_separately_and_commit_keeps_us
     let mut attempts: Vec<(u64, u32)> = events
         .iter()
         .filter_map(|e| match e.as_ref() {
-            Event::ModelAttempt(e) => Some(e),
+            Event::ModelAttemptStarted(e) => Some(e),
             _ => None,
         })
         .map(|a| (a.call, a.attempt))

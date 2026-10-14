@@ -36,7 +36,7 @@ async fn a_transient_failure_is_retried_and_each_attempt_reported() {
     let attempts: Vec<(u64, u32)> = events
         .iter()
         .filter_map(|e| match e.as_ref() {
-            Event::ModelAttempt(e) => Some(e),
+            Event::ModelAttemptStarted(e) => Some(e),
             _ => None,
         })
         .map(|a| (a.call, a.attempt))

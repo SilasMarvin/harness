@@ -22,8 +22,8 @@ Each needs a design before code. The evidence is in
   the agent at once. A UI's stop button has no way to abandon the current turn and keep the
   conversation, short of resuming from the journal.
 - **The model is set in two places.** A provider's `default_model` and `ModelParams::model` both
-  carry it, and `ModelAttempt.model` is `None` when the default applies, so a UI cannot show which
-  model ran.
+  carry it, and `ModelAttemptStarted.model` is `None` when the default applies, so a UI cannot
+  show which model ran.
 - **`resume_from` with `inbox` fails at run time.** A `Harness::resume(id, agent)` builder without
   `inbox` would make the combination a type error.
 - **Resolving interrupted calls on resume.** A resume answers every cut-off tool call with

@@ -231,7 +231,8 @@ impl HarnessBuilder {
         self
     }
 
-    /// Register a value every agent in this runtime can read via [`Cx::get`](crate::Cx::get).
+    /// Register a value every agent in this runtime can read via
+    /// [`Cx::extension`](crate::Cx::extension).
     pub fn extension<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.extensions.insert(value);
         self

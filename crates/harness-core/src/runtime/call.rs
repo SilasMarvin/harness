@@ -13,8 +13,8 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
 use crate::event::Event;
-use crate::event::ModelAttempt;
 use crate::event::ModelAttemptFailed;
+use crate::event::ModelAttemptStarted;
 use crate::event::TextDelta;
 use crate::event::ThinkingDelta;
 use crate::middleware::ContextUpdate;
@@ -44,7 +44,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
         let agent = cx.agent_id();
         let (call, attempt) = cx.next_attempt();
         let model = request.params.model.clone();
-        cx.telemetry(ModelAttempt { agent, call, attempt, model });
+        cx.telemetry(ModelAttemptStarted { agent, call, attempt, model });
         let events = cx.inner.events.clone();
         let on_delta = move |delta: Delta| {
             let event = match delta {

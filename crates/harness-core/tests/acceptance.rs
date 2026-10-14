@@ -492,7 +492,7 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
             json!({})
         }
         async fn invoke(&self, _: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
-            let greeting = cx.get::<Greeting>().map_or("missing", |g| g.0);
+            let greeting = cx.extension::<Greeting>().map_or("missing", |g| g.0);
             Ok(ToolValue::text(greeting))
         }
     }

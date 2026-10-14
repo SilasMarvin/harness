@@ -78,9 +78,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 `Harness::subscribe` returns an `Events` that receives every event emitted after it, from every
 agent. Each is an `Arc<Event>`, an enum to `match`, as in
 `if let Event::TextDelta(delta) = &*event`. To show one agent's reply as it streams, keep the
-`TextDelta`s whose `agent` is that agent's id. A later `ModelAttempt` for the same `call` means
-the call is being retried, and the deltas streamed before it are void. Deltas are the raw stream:
-a subscriber that falls behind may miss some (it receives a `Lagged` saying how many), and
+`TextDelta`s whose `agent` is that agent's id. A later `ModelAttemptStarted` for the same `call`
+means the call is being retried, and the deltas streamed before it are void. Deltas are the raw
+stream: a subscriber that falls behind may miss some (it receives a `Lagged` saying how many), and
 middleware may rewrite the reply after it streamed. The reply's `MessageAppended` is the final
 text; replace the streamed text with it.
 [Architecture](docs/architecture.md) has the rest of the event model.

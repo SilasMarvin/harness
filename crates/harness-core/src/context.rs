@@ -361,7 +361,7 @@ impl Cx {
 
     /// The runtime extension of type `T`, registered with
     /// [`HarnessBuilder::extension`](crate::HarnessBuilder::extension).
-    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.inner.extensions.get::<T>()
     }
 
