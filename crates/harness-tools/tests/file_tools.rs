@@ -167,6 +167,37 @@ async fn binary_and_oversized_reads_fail_and_output_limits_apply() {
 }
 
 #[test]
+fn descriptions_state_the_configured_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileOptions { max_file_bytes: 3 * 1024 * 1024 };
+    let read = ReadFileTool::new(
+        dir.path(),
+        ReadFileOptions { files: files.clone(), max_lines: 70, max_output_bytes: 5000 },
+    )
+    .unwrap();
+    let read = read.description();
+    assert!(read.contains("at most 3 MiB"), "{read}");
+    assert!(read.contains("70 lines or 5000 bytes"), "{read}");
+    let write = WriteFileTool::new(dir.path(), files.clone()).unwrap();
+    assert!(write.description().contains("at most 3 MiB"), "{}", write.description());
+    let edit = EditFileTool::new(dir.path(), files).unwrap();
+    assert!(edit.description().contains("at most 3 MiB"), "{}", edit.description());
+    let bash = BashTool::new(
+        dir.path(),
+        BashOptions {
+            max_output_bytes: 8 * 1024,
+            default_timeout_ms: 900,
+            max_timeout_ms: 1800,
+            ..BashOptions::default()
+        },
+    )
+    .unwrap();
+    let bash = bash.description();
+    assert!(bash.contains("first 8 KiB"), "{bash}");
+    assert!(bash.contains("at most 1800; the default is 900"), "{bash}");
+}
+
+#[test]
 fn invalid_configuration_fails_at_construction() {
     let dir = tempfile::tempdir().unwrap();
     assert!(matches!(

@@ -17,7 +17,12 @@ use crate::text_edits::Edit;
 use crate::text_edits::apply_edits;
 
 // Descriptions and batch matching are adapted from Pi; see THIRD_PARTY_NOTICES.
-const DESCRIPTION: &str = "Apply targeted replacements to one UTF-8 file. Match every old_text against a unique, non-overlapping region of the original file; all edits are validated before one atomic replacement. Combine changes to the same block; keep distant changes separate. Original and resulting files must fit the configured size limit (10 MiB by default). Returns the path and a unified diff of the change.";
+fn description(options: &FileOptions) -> String {
+    format!(
+        "Apply targeted replacements to one UTF-8 file. Match every old_text against a unique, non-overlapping region of the original file; all edits are validated before one atomic replacement. Combine changes to the same block; keep distant changes separate. Original and resulting files must be at most {}. Returns the path and a unified diff of the change.",
+        crate::byte_size(options.max_file_bytes),
+    )
+}
 
 /// What `edit` takes.
 #[derive(Deserialize, JsonSchema)]
@@ -49,13 +54,15 @@ pub struct EditFileOutput {
 pub struct EditFileTool {
     cwd: PathBuf,
     options: FileOptions,
+    description: String,
 }
 
 impl EditFileTool {
     /// Creates an editor with an absolute working directory and `options`.
     pub fn new(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, BuildError> {
         options.validate()?;
-        Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options })
+        let description = description(&options);
+        Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options, description })
     }
 
     /// The path a call with `file_path` acts on: an absolute path as given, a relative one joined
@@ -74,7 +81,7 @@ impl Tool for EditFileTool {
     }
 
     fn description(&self) -> &str {
-        DESCRIPTION
+        &self.description
     }
 
     async fn call(&self, input: EditFileInput, cx: Cx) -> Result<EditFileOutput, ToolError> {

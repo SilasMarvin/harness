@@ -14,6 +14,13 @@ use crate::FileOptions;
 use crate::error::invalid_arguments;
 use crate::filesystem;
 
+fn description(options: &FileOptions) -> String {
+    format!(
+        "Create or replace a UTF-8 file with the complete supplied content, of at most {}. Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path and UTF-8 byte count. External writers are not coordinated.",
+        crate::byte_size(options.max_file_bytes),
+    )
+}
+
 /// The `write_file` tool. Runs unconfined with the host process's authority.
 /// Creates missing parents and atomically replaces regular files, following symlinks.
 /// Existing targets must allow writing; Unix set-ID files are rejected. Replacing a file keeps
@@ -26,13 +33,15 @@ use crate::filesystem;
 pub struct WriteFileTool {
     cwd: PathBuf,
     options: FileOptions,
+    description: String,
 }
 
 impl WriteFileTool {
     /// Creates a writer with an absolute working directory and `options`.
     pub fn new(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, BuildError> {
         options.validate()?;
-        Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options })
+        let description = description(&options);
+        Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options, description })
     }
 
     /// The path a call with `file_path` acts on: an absolute path as given, a relative one joined
@@ -71,7 +80,7 @@ impl Tool for WriteFileTool {
     }
 
     fn description(&self) -> &str {
-        "Create or replace a UTF-8 file with the complete supplied content, within the configured size limit (10 MiB by default). Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path and UTF-8 byte count. External writers are not coordinated."
+        &self.description
     }
 
     async fn call(&self, input: WriteFileInput, cx: Cx) -> Result<WriteFileOutput, ToolError> {

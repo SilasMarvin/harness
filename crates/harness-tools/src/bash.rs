@@ -26,7 +26,14 @@ use crate::error::execution_failed;
 use crate::error::invalid_arguments;
 
 // Description adapted from Pi; see THIRD_PARTY_NOTICES.
-const DESCRIPTION: &str = "Execute a bash command in the configured working directory. Calls are independent and stdin is closed. Returns an object with stdout and stderr as separate fields, the exit status, whether the command timed out, and whether each stream was truncated. Output is truncated to the first configured number of bytes per stream (32 KiB by default). Excess output is discarded; full output is not saved. Optionally provide timeout_ms in milliseconds; otherwise the configured default applies.";
+fn description(options: &BashOptions) -> String {
+    format!(
+        "Execute a bash command in the configured working directory. Calls are independent and stdin is closed. Returns an object with stdout and stderr as separate fields, the exit status, whether the command timed out, and whether each stream was truncated. Each stream is truncated to its first {}. Excess output is discarded; full output is not saved. Optionally provide timeout_ms in milliseconds, at most {}; the default is {}.",
+        crate::byte_size(options.max_output_bytes as u64),
+        options.max_timeout_ms,
+        options.default_timeout_ms,
+    )
+}
 
 const MAX_STREAM_BYTES: usize = 32 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -68,6 +75,7 @@ pub struct BashTool {
     cwd: PathBuf,
     options: BashOptions,
     environment: BTreeMap<OsString, OsString>,
+    description: String,
 }
 
 /// Execution limits and environment for [`BashTool`].
@@ -116,7 +124,13 @@ impl BashTool {
         for name in &options.remove_env {
             environment.remove(name);
         }
-        Ok(Self { cwd: crate::filesystem::working_directory(cwd.into())?, options, environment })
+        let description = description(&options);
+        Ok(Self {
+            cwd: crate::filesystem::working_directory(cwd.into())?,
+            options,
+            environment,
+            description,
+        })
     }
 }
 
@@ -129,7 +143,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        DESCRIPTION
+        &self.description
     }
 
     fn schema(&self) -> Value {

@@ -37,6 +37,18 @@ pub use write_file::WriteFileInput;
 pub use write_file::WriteFileOutput;
 pub use write_file::WriteFileTool;
 
+/// `bytes` as a model reads it: whole MiB or KiB where exact, else a byte count.
+fn byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    match bytes {
+        b if b >= MIB && b % MIB == 0 => format!("{} MiB", b / MIB),
+        b if b >= KIB && b % KIB == 0 => format!("{} KiB", b / KIB),
+        1 => "1 byte".into(),
+        b => format!("{b} bytes"),
+    }
+}
+
 /// `schema` with the keywords of `refinement` set on its property `name`, for constraints only a
 /// configured tool knows.
 fn refine(
