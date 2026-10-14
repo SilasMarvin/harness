@@ -280,7 +280,7 @@ impl UnknownBlock {
         let Value::Object(mut data) = data else {
             return Err(format!("a block must be a JSON object, got: {data}"));
         };
-        let tag = match data.remove("type") {
+        let tag = match data.shift_remove("type") {
             Some(Value::String(tag)) => intern(&tag),
             other => return Err(format!("block type must be a string, got: {other:?}")),
         };
