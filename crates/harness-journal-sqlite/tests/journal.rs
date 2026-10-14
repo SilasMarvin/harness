@@ -35,7 +35,7 @@ fn spawned(agent: AgentId) -> Arc<Event> {
     }))
 }
 async fn open(path: &std::path::Path) -> SqliteJournal {
-    SqliteJournal::open(path, Duration::from_millis(10)).await.unwrap()
+    SqliteJournal::open(path, Duration::from_millis(10), Duration::from_secs(5)).await.unwrap()
 }
 async fn next(tail: &mut BoxStream<'_, Result<Record, Error>>) -> Record {
     tokio::time::timeout(Duration::from_secs(3), tail.next()).await.unwrap().unwrap().unwrap()
@@ -209,6 +209,24 @@ async fn failed_batch_rolls_back_and_uncommitted_rows_are_invisible() {
     raw.execute_batch("ROLLBACK").unwrap();
     db.append(&[event(id)]).await.unwrap();
     assert_eq!(db.scan(0).try_collect::<Vec<_>>().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_locked_database_fails_an_append_after_the_busy_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let busy_timeout = Duration::from_millis(100);
+    let db = SqliteJournal::open(&path, Duration::from_millis(10), busy_timeout).await.unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    assert!(db.append(&[event(AgentId::new())]).await.is_err());
+    let waited = started.elapsed();
+    assert!(waited >= busy_timeout && waited < Duration::from_secs(2), "{waited:?}");
+    raw.execute_batch("ROLLBACK").unwrap();
+    db.append(&[event(AgentId::new())]).await.unwrap();
+    let too_long = Duration::from_millis(i32::MAX as u64 + 1);
+    assert!(SqliteJournal::open(&path, Duration::from_millis(10), too_long).await.is_err());
 }
 
 #[tokio::test]

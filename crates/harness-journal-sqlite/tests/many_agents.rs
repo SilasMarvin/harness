@@ -44,7 +44,8 @@ fn limit_open_files(limit: u64) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thousand_agents_run_under_a_low_open_file_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = SqliteJournal::open(dir.path().join("journal.db"), Duration::from_millis(10));
+    let path = dir.path().join("journal.db");
+    let journal = SqliteJournal::open(path, Duration::from_millis(10), Duration::from_secs(5));
     let journal = Arc::new(journal.await.unwrap());
     let harness = Harness::builder(journal).build();
     limit_open_files(64);

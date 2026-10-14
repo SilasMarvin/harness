@@ -299,15 +299,24 @@ async fn run<T: Send + 'static>(
 impl SqliteJournal {
     /// Open a file-backed journal. WAL and FULL synchronous commits provide durability;
     /// another process's commits appear on `head` within `poll_interval` plus query time.
+    /// A statement that finds the database locked by another connection waits up to
+    /// `busy_timeout`, at most `i32::MAX` milliseconds, then fails.
     /// Requires a Tokio runtime. No file watchers or deployed services are used.
     ///
     /// Opening takes no lock. Appending an agent's `AgentSpawned` fails while another journal
     /// holds that agent; see the crate docs.
-    pub async fn open(path: impl AsRef<Path>, poll_interval: Duration) -> Result<Self, Error> {
+    pub async fn open(
+        path: impl AsRef<Path>,
+        poll_interval: Duration,
+        busy_timeout: Duration,
+    ) -> Result<Self, Error> {
         if poll_interval.is_zero()
             || tokio::time::Instant::now().checked_add(poll_interval).is_none()
         {
             return Err(error("poll interval must be nonzero and representable"));
+        }
+        if busy_timeout.as_millis() > i32::MAX as u128 {
+            return Err(error("busy timeout must be at most i32::MAX milliseconds"));
         }
         let path = path.as_ref().to_path_buf();
         if path == Path::new(":memory:") {
@@ -318,7 +327,7 @@ impl SqliteJournal {
             // Owner files are found by path, so every way of naming the database, through a link
             // or relative to any directory, must find the same ones.
             let path = std::fs::canonicalize(&path).map_err(error)?;
-            db.busy_timeout(Duration::from_secs(5)).map_err(error)?;
+            db.busy_timeout(busy_timeout).map_err(error)?;
             let mode: String =
                 db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).map_err(error)?;
             if mode != "wal" {
