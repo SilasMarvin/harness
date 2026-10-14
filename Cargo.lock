@@ -139,6 +139,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "best-of-four"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "harness-core",
+ "harness-middleware",
+ "harness-policies",
+ "harness-testing",
+ "harness-tools",
+ "schemars",
+ "serde",
+ "serde_json",
+ "showcase-term",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2594,23 +2613,6 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "pin-project-lite",
- "tokio",
-]
-
-[[package]]
-name = "tournament"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "harness-core",
- "harness-middleware",
- "harness-policies",
- "harness-testing",
- "harness-tools",
- "serde_json",
- "showcase-term",
- "tempfile",
  "tokio",
 ]
 

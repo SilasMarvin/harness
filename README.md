@@ -138,8 +138,8 @@ Python project; each README shows a real run.
   plan by a judge model; a refused write needs an amendment you approve.
 - [`navigator`](examples/navigator): a second agent reviews each edit the driver makes and
   messages it when one needs changing, reopening the driver if it had already finished.
-- [`tournament`](examples/tournament): engineers race on one task in separate worktrees; the
-  first to pass the tests wins and the rest are cancelled.
+- [`best-of-four`](examples/best-of-four): every request is done four ways in separate worktrees;
+  a lead agent presents the best two and the one you pick lands.
 - [`rewind`](examples/rewind): an agent that rewinds its own context after a failed attempt and
   keeps a one-line lesson.
 - [`core-war`](examples/core-war): two teams of agents fight over one runtime with spawn, cancel
