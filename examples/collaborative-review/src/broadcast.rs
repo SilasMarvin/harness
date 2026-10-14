@@ -65,7 +65,7 @@ impl BroadcastTool {
             format!("broadcast to {sent} peer(s)")
         } else {
             format!(
-                "broadcast to {sent} of {} peer(s); {closed} peer(s) already finished",
+                "broadcast to {sent} of {} peer(s); {closed} peer(s) no longer accept messages",
                 self.peers.len()
             )
         }

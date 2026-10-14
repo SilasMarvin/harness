@@ -127,7 +127,7 @@ async fn value_of<O: ToolOutput + Clone + Sync>(output: O) -> Result<ToolValue, 
 async fn outputs_become_values_and_values_content() {
     let value = value_of("plain".to_string()).await.unwrap();
     assert!(matches!(&value, ToolValue::Json(Value::String(text)) if text == "plain"));
-    assert_eq!(DynTool::output_schema(&Fixed(String::new())), json!({"type": "string"}));
+    assert_eq!(Fixed(String::new()).output_schema(), json!({"type": "string"}));
     let content = value.into_content();
     assert_eq!(content[0].as_any().downcast_ref::<Text>().unwrap().text, "plain");
 
@@ -143,7 +143,7 @@ async fn outputs_become_values_and_values_content() {
         value.to_json().unwrap(),
         json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="})
     );
-    assert_eq!(DynTool::output_schema(&Fixed(image.clone())), <Image as ToolOutput>::schema());
+    assert_eq!(Fixed(image.clone()).output_schema(), <Image as ToolOutput>::schema());
 
     let list = ToolValue::Parts(vec![Part::text("a"), Part::Json(json!({"b": 1})), image.into()]);
     assert_eq!(list.to_json().unwrap()[1], json!({"b": 1}));

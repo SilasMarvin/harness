@@ -192,10 +192,14 @@ impl InboxShared {
         self.notify.notify_waiters();
     }
 
-    /// Discard the queued deliveries, returning a [`DeliveryDropped`] for each, as `agent`'s
-    /// inbox.
+    /// Close the inbox and discard the queued deliveries, returning a [`DeliveryDropped`] for
+    /// each, as `agent`'s inbox. A send racing this either is among those reported or fails.
     pub(crate) fn discard_queued(&self, agent: AgentId) -> Vec<DeliveryDropped> {
-        let queued = std::mem::take(&mut self.state.lock().queue);
+        let queued = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            std::mem::take(&mut state.queue)
+        };
         queued
             .into_iter()
             .map(|d| DeliveryDropped {
@@ -648,6 +652,17 @@ mod tests {
         assert!(matches!(inbox.recv().await, Err(Error::Closed)));
         assert!(matches!(inbox.try_recv(), Err(Error::Closed)));
         assert!(matches!(inbox.shared.wait_for_delivery().await, Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn discarding_closes_so_no_later_send_is_lost() {
+        let inbox = Inbox::new();
+        inbox.shared.push(delivery("queued")).unwrap();
+        let agent = AgentId::new();
+        let dropped = inbox.shared.discard_queued(agent);
+        assert_eq!(dropped.len(), 1);
+        assert!(matches!(inbox.shared.push(delivery("late")), Err(Error::Closed)));
+        assert!(inbox.shared.discard_queued(agent).is_empty());
     }
 
     #[tokio::test]

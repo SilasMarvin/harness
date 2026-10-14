@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -412,6 +413,8 @@ impl<T: Tool> DynTool for T {
 pub struct ToolSet {
     inner: Vec<Arc<dyn DynTool>>,
     specs: Vec<ToolSpec>,
+    /// Each tool's position in `inner` and `specs`, by name.
+    index: HashMap<String, usize>,
 }
 
 impl ToolSet {
@@ -421,9 +424,10 @@ impl ToolSet {
     /// `type` other than `"object"`; an agent given such tools fails to spawn with it.
     pub fn new(tools: Vec<Arc<dyn DynTool>>) -> Result<Self> {
         let mut specs: Vec<ToolSpec> = Vec::with_capacity(tools.len());
+        let mut index = HashMap::with_capacity(tools.len());
         for tool in &tools {
             let ToolSpec { name, description, mut schema } = tool.spec();
-            if specs.iter().any(|seen| seen.name == name) {
+            if index.insert(name.clone(), specs.len()).is_some() {
                 return Err(Error::InvalidTools(format!("two tools are named `{name}`")));
             }
             let Some(fields) = schema.as_object_mut() else {
@@ -441,7 +445,7 @@ impl ToolSet {
             }
             specs.push(ToolSpec { name, description, schema });
         }
-        Ok(Self { inner: tools, specs })
+        Ok(Self { inner: tools, specs, index })
     }
 
     /// Every tool's [`ToolSpec`], in the order the tools were given.
@@ -451,20 +455,25 @@ impl ToolSet {
 
     /// The tool named `name`.
     pub fn get(&self, name: &str) -> Option<Arc<dyn DynTool>> {
-        let i = self.specs.iter().position(|s| s.name == name)?;
-        Some(self.inner[i].clone())
+        self.index.get(name).map(|&i| self.inner[i].clone())
+    }
+
+    /// The [`ToolSpec`] of the tool named `name`, as [`specs`](Self::specs) holds it.
+    pub fn spec(&self, name: &str) -> Option<&ToolSpec> {
+        self.index.get(name).map(|&i| &self.specs[i])
     }
 
     /// The tools of this set named in `names`, in this set's order, which need no validation as
     /// a subset of a valid set. Names it has no tool for are ignored.
     pub(crate) fn only(&self, names: &[String]) -> ToolSet {
-        let (inner, specs) = self
+        let (inner, specs): (Vec<_>, Vec<ToolSpec>) = self
             .inner
             .iter()
             .zip(&self.specs)
             .filter(|(_, spec)| names.contains(&spec.name))
             .map(|(tool, spec)| (tool.clone(), spec.clone()))
             .unzip();
-        ToolSet { inner, specs }
+        let index = specs.iter().enumerate().map(|(i, spec)| (spec.name.clone(), i)).collect();
+        ToolSet { inner, specs, index }
     }
 }

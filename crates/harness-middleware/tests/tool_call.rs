@@ -367,3 +367,69 @@ async fn schema_validation_reports_every_violation_with_its_path() {
     assert!(lines[1..].iter().any(|l| l.starts_with("- /tags/1: ")), "{text}");
     assert!(lines[1..].iter().any(|l| l.starts_with("- /tags/3: ")), "{text}");
 }
+
+/// Declares the input schema `{"properties": {}}`, which has no root `type`.
+struct Untyped;
+
+#[async_trait]
+impl DynTool for Untyped {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "untyped".into(),
+            description: "Takes anything its schema allows.".into(),
+            schema: json!({"properties": {}}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        Ok(ToolValue::text("ran"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_validation_checks_the_schema_the_model_is_shown() {
+    let (text, is_error) = run_one_call(
+        vec![Arc::new(Untyped)],
+        Arc::new(SchemaValidation::new()),
+        "untyped",
+        json!(5),
+    )
+    .await;
+    assert!(is_error, "the set gives the schema `\"type\": \"object\"`, got: {text}");
+    assert!(text.contains("- /: 5 is not of type \"object\""), "got: {text}");
+}
+
+/// Named `counted`, returning `{"n": 1}`, with the output schema it is given.
+struct Counted(Value);
+
+#[async_trait]
+impl DynTool for Counted {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "counted".into(),
+            description: "Return a count.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        self.0.clone()
+    }
+    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        Ok(ToolValue::Json(json!({"n": 1})))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_validator_checks_each_tool_against_its_own_output_schema() {
+    let schema = |kind: &str| json!({"type": "object", "properties": {"n": {"type": kind}}});
+    let integer: Arc<dyn DynTool> = Arc::new(Counted(schema("integer")));
+    let string: Arc<dyn DynTool> = Arc::new(Counted(schema("string")));
+    let mw: Arc<dyn Middleware<ToolCall>> = Arc::new(SchemaValidation::new());
+    for (tool, fails) in [(&integer, false), (&string, true), (&integer, false), (&string, true)] {
+        let (text, is_error) =
+            run_one_call(vec![tool.clone()], mw.clone(), "counted", json!({})).await;
+        assert_eq!(is_error, fails, "got: {text}");
+    }
+}

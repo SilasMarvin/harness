@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use async_trait::async_trait;
+use harness_core::DynTool;
 use harness_core::Middleware;
 use harness_core::Next;
 use harness_core::Result;
@@ -16,10 +18,10 @@ use jsonschema::Validator;
 use parking_lot::RwLock;
 use serde_json::Value;
 
-/// Validates each tool call's input against the tool's JSON Schema. Invalid input fails the call
-/// before the tool runs, listing every violation, one per line, each prefixed with the JSON
-/// Pointer of the offending value (`/` for the whole input). A tool whose schema does not
-/// compile fails every call. Calls naming no known tool pass through untouched.
+/// Validates each tool call's input against the input schema its [`ToolSet`] shows the model.
+/// Invalid input fails the call before the tool runs, listing every violation, one per line, each
+/// prefixed with the JSON Pointer of the offending value (`/` for the whole input). A tool whose
+/// schema does not compile fails every call. Calls naming no known tool pass through untouched.
 ///
 /// A successful call's result must match the tool's
 /// [`output_schema`](harness_core::DynTool::output_schema), as a program calling the tool
@@ -27,17 +29,26 @@ use serde_json::Value;
 /// violations the same way.
 ///
 /// Validators are compiled on first use and cached by tool name. The cached entry is recompiled
-/// if a tool of the same name reports a different schema, so one instance can be shared by agents
+/// if a tool of the same name has a different schema, so one instance can be shared by agents
 /// whose tool sets differ.
+///
+/// [`ToolSet`]: harness_core::ToolSet
 #[derive(Default)]
 pub struct SchemaValidation {
     inputs: RwLock<HashMap<String, Compiled>>,
-    outputs: RwLock<HashMap<String, Compiled>>,
+    outputs: RwLock<HashMap<String, Output>>,
 }
 
 struct Compiled {
     schema: Value,
     validator: Arc<Validator>,
+}
+
+/// An output validator and the tool it was last used for, whose schema it need not ask for again.
+/// Holding the `Weak` keeps the tool's address from being reused while the entry stands.
+struct Output {
+    tool: Weak<dyn DynTool>,
+    compiled: Compiled,
 }
 
 impl SchemaValidation {
@@ -57,14 +68,43 @@ fn validator(
     if let Some(c) = cache.read().get(name).filter(|c| c.schema == *schema) {
         return Ok(c.validator.clone());
     }
-    let validator =
-        jsonschema::options().with_draft(jsonschema::Draft::Draft7).build(schema).map_err(|e| {
-            ToolError::message(format!("tool `{name}` has an invalid {which} schema: {e}"))
-        })?;
-    let validator = Arc::new(validator);
+    let validator = compile(name, which, schema)?;
     let compiled = Compiled { schema: schema.clone(), validator: validator.clone() };
     cache.write().insert(name.to_string(), compiled);
     Ok(validator)
+}
+
+/// A validator for the output schema of `tool`, named `name`.
+fn output_validator(
+    cache: &RwLock<HashMap<String, Output>>,
+    name: &str,
+    tool: &Arc<dyn DynTool>,
+) -> Result<Arc<Validator>, ToolError> {
+    let same_tool = |o: &&Output| std::ptr::addr_eq(o.tool.as_ptr(), Arc::as_ptr(tool));
+    if let Some(o) = cache.read().get(name).filter(same_tool) {
+        return Ok(o.compiled.validator.clone());
+    }
+    let schema = tool.output_schema();
+    let cached = cache
+        .read()
+        .get(name)
+        .filter(|o| o.compiled.schema == schema)
+        .map(|o| o.compiled.validator.clone());
+    let validator = match cached {
+        Some(validator) => validator,
+        None => compile(name, "output", &schema)?,
+    };
+    let compiled = Compiled { schema, validator: validator.clone() };
+    cache.write().insert(name.to_string(), Output { tool: Arc::downgrade(tool), compiled });
+    Ok(validator)
+}
+
+fn compile(name: &str, which: &str, schema: &Value) -> Result<Arc<Validator>, ToolError> {
+    let validator = jsonschema::options().with_draft(jsonschema::Draft::Draft7).build(schema);
+    let validator = validator.map_err(|e| {
+        ToolError::message(format!("tool `{name}` has an invalid {which} schema: {e}"))
+    })?;
+    Ok(Arc::new(validator))
 }
 
 /// Every violation of `validator` by `value`, one per line, or `None` when it matches.
@@ -82,9 +122,7 @@ fn violations(validator: &Validator, value: &Value) -> Option<String> {
 #[async_trait]
 impl Middleware<ToolCall> for SchemaValidation {
     async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
-        let (Some(tool), Some(spec)) =
-            (req.tools.get(&req.name), req.tools.specs().iter().find(|s| s.name == req.name))
-        else {
+        let (Some(tool), Some(spec)) = (req.tools.get(&req.name), req.tools.spec(&req.name)) else {
             return next.run(req).await;
         };
         let name = req.name.clone();
@@ -92,7 +130,7 @@ impl Middleware<ToolCall> for SchemaValidation {
         if let Some(errors) = violations(&input, &req.input) {
             return Err(ToolError::message(format!("invalid input for tool `{name}`:\n{errors}")));
         }
-        let output = validator(&self.outputs, &name, "output", &tool.output_schema())?;
+        let output = output_validator(&self.outputs, &name, &tool)?;
         let value = next.run(req).await?;
         // The tool has already run, so these are its faults, not the caller's to retry.
         let json = value.to_json().map_err(|e| {
