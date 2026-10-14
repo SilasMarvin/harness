@@ -52,6 +52,12 @@ fn provider_at(url: &str) -> OpenAI {
     OpenAI::builder().api_key("test").default_model("gpt-test").base_url(url).build().unwrap()
 }
 
+#[test]
+fn default_model_is_the_builders() {
+    use harness_core::Provider;
+    assert_eq!(provider().default_model(), "gpt-test");
+}
+
 fn request(messages: Vec<Arc<Message>>) -> Request {
     Request {
         messages,

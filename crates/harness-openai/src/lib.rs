@@ -362,6 +362,10 @@ fn wire_tool_choice(c: &ToolChoice) -> Option<WireToolChoice> {
 }
 
 impl Provider for OpenAI {
+    fn default_model(&self) -> &str {
+        &self.default_model
+    }
+
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
         let wire = match self.build_wire(&request) {
             Ok(w) => w,

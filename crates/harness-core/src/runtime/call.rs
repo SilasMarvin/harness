@@ -41,11 +41,11 @@ pub(super) struct ModelCallTerminal;
 #[async_trait]
 impl Terminal<ModelCall> for ModelCallTerminal {
     async fn run(&self, req: ModelCallReq) -> Result<Outcome> {
-        let ModelCallReq { request, provider, cx } = req;
+        let ModelCallReq { mut request, provider, cx } = req;
         let agent = cx.agent_id();
         let (call, attempt) = cx.next_attempt();
-        let model = request.params.model.clone();
-        cx.telemetry(ModelAttemptStarted { agent, call, attempt, model });
+        let model = request.params.model.get_or_insert_with(|| provider.default_model().into());
+        cx.telemetry(ModelAttemptStarted { agent, call, attempt, model: model.clone() });
         let events = cx.inner.events.clone();
         let on_delta = move |delta: Delta| {
             let event = match delta {

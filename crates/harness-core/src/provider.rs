@@ -268,7 +268,8 @@ pub enum ToolChoice {
 /// provider's default.
 #[derive(Clone, Debug, Default)]
 pub struct ModelParams {
-    /// Model name. Like `extra`, it belongs to the agent: a middleware that sends the request to
+    /// Model name; `None` for the provider's [`default_model`](Provider::default_model). Like
+    /// `extra`, it belongs to the agent: a middleware that sends the request to
     /// a different provider should set the model that provider expects.
     pub model: Option<String>,
     /// Sampling temperature.
@@ -311,6 +312,10 @@ pub struct Request {
 
 /// A model backend.
 pub trait Provider: Send + Sync {
+    /// The model for a request whose [`ModelParams::model`] is unset. The model terminal sets
+    /// that field to it before calling [`complete`](Self::complete).
+    fn default_model(&self) -> &str;
+
     /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
     /// yields a [`ProviderEvent::Error`].
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent>;

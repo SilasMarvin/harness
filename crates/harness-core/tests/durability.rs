@@ -98,6 +98,10 @@ impl Policy for WaitForever {
 struct Hang;
 
 impl Provider for Hang {
+    fn default_model(&self) -> &str {
+        "hang"
+    }
+
     fn complete(&self, _request: Request) -> BoxStream<'static, ProviderEvent> {
         Box::pin(futures::stream::pending())
     }

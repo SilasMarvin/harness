@@ -42,6 +42,12 @@ fn provider_at(url: &str) -> Anthropic {
     Anthropic::builder().api_key("test").default_model("claude-test").base_url(url).build().unwrap()
 }
 
+#[test]
+fn default_model_is_the_builders() {
+    use harness_core::Provider;
+    assert_eq!(provider().default_model(), "claude-test");
+}
+
 fn request(messages: Vec<Arc<Message>>) -> Request {
     Request { messages, tools: Vec::new(), params: ModelParams::default() }
 }

@@ -259,9 +259,9 @@ pub struct ModelAttemptStarted {
     pub call: u64,
     /// 1 for the first attempt of the call, counting up with each retry.
     pub attempt: u32,
-    /// The model requested, from the request's [`ModelParams::model`](crate::ModelParams::model);
-    /// `None` for the provider's default.
-    pub model: Option<String>,
+    /// The model requested: the request's [`ModelParams::model`](crate::ModelParams::model), or
+    /// the provider's [`default_model`](crate::Provider::default_model) when that is unset.
+    pub model: String,
 }
 
 /// Telemetry: an attempt reported by [`ModelAttemptStarted`] failed. Its streamed deltas are void;

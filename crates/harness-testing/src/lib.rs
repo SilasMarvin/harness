@@ -177,13 +177,17 @@ impl Step {
 }
 
 /// A [`Provider`] that answers each `complete` call with the next scripted [`Step`]. Once the
-/// script is exhausted, every call yields a "script exhausted" error.
+/// script is exhausted, every call yields a "script exhausted" error. Its default model is
+/// [`ScriptedProvider::MODEL`].
 pub struct ScriptedProvider {
     steps: Mutex<VecDeque<Step>>,
     requests: Mutex<Vec<Request>>,
 }
 
 impl ScriptedProvider {
+    /// The provider's [`default_model`](Provider::default_model).
+    pub const MODEL: &str = "scripted";
+
     pub fn new(steps: impl IntoIterator<Item = Step>) -> Self {
         Self { steps: Mutex::new(steps.into_iter().collect()), requests: Mutex::new(Vec::new()) }
     }
@@ -200,6 +204,10 @@ impl ScriptedProvider {
 }
 
 impl Provider for ScriptedProvider {
+    fn default_model(&self) -> &str {
+        Self::MODEL
+    }
+
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
         self.requests.lock().unwrap().push(request);
         let events = match self.steps.lock().unwrap().pop_front() {

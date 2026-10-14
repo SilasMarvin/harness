@@ -80,3 +80,29 @@ async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
     assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ToolInputDelta(_))));
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_unset_model_resolves_to_the_provider_default_before_the_attempt() {
+    for (model, expected) in [(None, ScriptedProvider::MODEL), (Some("chosen"), "chosen")] {
+        let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok")]));
+        let harness = Harness::builder().build();
+        let rx = harness.subscribe();
+        let params =
+            harness_core::ModelParams { model: model.map(Into::into), ..Default::default() };
+        let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).params(params);
+        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        handle.join().await.unwrap();
+        let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+
+        let attempted: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &**e {
+                Event::ModelAttemptStarted(a) => Some(a.model.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempted, [expected]);
+        assert_eq!(provider.requests()[0].params.model.as_deref(), Some(expected));
+        harness.shutdown().await;
+    }
+}
