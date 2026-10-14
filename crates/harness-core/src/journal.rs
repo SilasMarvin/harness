@@ -49,9 +49,10 @@ impl Record {
 /// durable. A failed append fails the agent. Every journaled event belongs to an agent.
 #[async_trait]
 pub trait Journal: Send + Sync {
-    /// Append `events` in order, assigning each the journal's next sequence number. A failed
-    /// append may have persisted a prefix of `events`. Once it returns `Ok`, `load` and
-    /// `load_resume` include the events.
+    /// Append `events` in order, assigning each the journal's next sequence number. Takes
+    /// durable events only (see [`Event::durable`]); an implementation may fail with
+    /// [`Error::Journal`] for any other. A failed append may have persisted a prefix of `events`.
+    /// Once it returns `Ok`, `load` and `load_resume` include the events.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error>;
 
     /// Every record of `agent`, in sequence order.

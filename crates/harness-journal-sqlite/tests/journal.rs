@@ -720,3 +720,15 @@ async fn dropping_a_journal_releases_its_agents() {
         linked.append(&[spawned(id)]).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn append_refuses_events_that_are_not_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let agent = AgentId::new();
+    let delta =
+        Arc::new(Event::from(harness_core::TextDelta { agent, call: 1, text: "hi".into() }));
+    let err = db.append(&[event(agent), delta]).await.unwrap_err();
+    assert!(matches!(&err, Error::Journal(m) if m.contains("durable")), "got: {err:?}");
+    assert!(db.scan(0).try_collect::<Vec<_>>().await.unwrap().is_empty());
+}
