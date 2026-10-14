@@ -578,6 +578,30 @@ async fn assembler_emits_text_deltas_and_done() {
 }
 
 #[tokio::test]
+async fn assembler_accepts_null_fields() {
+    let chunks = vec![
+        sse(
+            r#"{"id":"x","choices":[{"index":0,"delta":{"content":"Hi","role":"assistant","tool_calls":null,"reasoning_content":null},"finish_reason":null}]}"#,
+        ),
+        sse(
+            r#"{"id":null,"model":null,"choices":[{"index":null,"delta":{"tool_calls":[{"index":null,"id":"call_1","type":"function","function":{"name":"echo","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ),
+        sse(
+            r#"{"id":"x","choices":null,"usage":{"prompt_tokens":5,"completion_tokens":null,"total_tokens":null,"prompt_tokens_details":{"cached_tokens":null}}}"#,
+        ),
+        sse(r#"[DONE]"#),
+    ];
+    let events: Vec<ProviderEvent> = assemble(sse_stream(chunks)).collect().await;
+    assert!(matches!(&events[0], ProviderEvent::Delta(Delta::Text(t)) if t == "Hi"));
+    let Some(ProviderEvent::Done { content, usage, .. }) = events.last() else {
+        panic!("expected Done last: {events:?}");
+    };
+    let tool_use = content[1].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
+    assert_eq!(tool_use.name, "echo");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (5, 0));
+}
+
+#[tokio::test]
 async fn assembler_streams_reasoning_and_puts_thinking_first() {
     use harness_core::StopReason;
 
