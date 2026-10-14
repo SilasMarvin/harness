@@ -132,7 +132,6 @@ pub use content::render_text;
 pub use content::text_content;
 pub use context::Cx;
 pub use error::Error;
-pub use error::Limit;
 pub use error::Result;
 pub use error::Stop;
 pub use error::ToolError;

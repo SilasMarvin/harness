@@ -11,7 +11,6 @@ use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
 use harness_core::Lifetime;
-use harness_core::Limit;
 use harness_core::NoopJournal;
 use harness_core::Role;
 use harness_core::ToolError;
@@ -36,8 +35,8 @@ fn usage(input: u64, output: u64) -> Usage {
     Usage { input_tokens: input, output_tokens: output, ..Usage::default() }
 }
 
-fn is_exceeded<T>(result: &harness_core::Result<T>, limit: Limit) -> bool {
-    matches!(result, Err(Error::BudgetExceeded { limit: what, .. }) if *what == limit)
+fn is_exceeded<T>(result: &harness_core::Result<T>, limit: &str) -> bool {
+    matches!(result, Err(Error::BudgetExceeded { limit: what, .. }) if what == limit)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -62,7 +61,7 @@ async fn turn_limit_rejects_the_call_after_the_limit_before_it_runs() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
-    assert!(is_exceeded(&result, Limit::Turns), "got: {result:?}");
+    assert!(is_exceeded(&result, "turns"), "got: {result:?}");
     assert_eq!(provider.calls(), 1, "the rejected call must not reach the provider");
 }
 
@@ -84,7 +83,7 @@ async fn turn_limit_counts_turns_from_before_a_resume() {
     let mut resumed =
         harness.resume(id, agent(provider.clone())).prompt("again").execute().await.unwrap();
     let result = resumed.join().await;
-    assert!(is_exceeded(&result, Limit::Turns), "got: {result:?}");
+    assert!(is_exceeded(&result, "turns"), "got: {result:?}");
     assert_eq!(provider.calls(), 0);
     harness.shutdown().await;
 }
@@ -165,7 +164,7 @@ async fn the_call_that_exceeds_keeps_its_reply_and_later_calls_are_rejected() {
     assert_eq!(terminal.calls(), 2);
 
     let rejected = call().await;
-    assert!(is_exceeded(&rejected, Limit::Tokens), "got: {:?}", rejected.err());
+    assert!(is_exceeded(&rejected, "tokens"), "got: {:?}", rejected.err());
     assert_eq!(terminal.calls(), 2, "an exhausted budget rejects calls before they run");
     assert_eq!(budget.tokens_spent(), 120);
 }
@@ -179,7 +178,7 @@ async fn a_call_that_exactly_reaches_the_limit_succeeds_and_exhausts_it() {
         || support::call(&harness, budget.clone(), terminal.clone(), support::request(vec![]));
 
     assert!(call().await.is_ok());
-    assert!(is_exceeded(&call().await, Limit::Tokens));
+    assert!(is_exceeded(&call().await, "tokens"));
     assert_eq!(terminal.calls(), 1);
 }
 
@@ -196,7 +195,7 @@ async fn token_counts_saturate_instead_of_wrapping() {
     assert!(call().await.is_ok());
     assert!(call().await.is_ok());
     assert_eq!(budget.tokens_spent(), u64::MAX);
-    assert!(is_exceeded(&call().await, Limit::Tokens), "a saturated count stays exhausted");
+    assert!(is_exceeded(&call().await, "tokens"), "a saturated count stays exhausted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -236,7 +235,7 @@ async fn a_shared_budget_pools_tokens_across_agents() {
     assert!(second.is_ok(), "60 spent is under 100, so the call is admitted: {second:?}");
     let third = harness.spawn(agent()).prompt("go").execute().await.unwrap().join().await;
     assert!(
-        matches!(third, Err(Error::BudgetExceeded { limit: Limit::Tokens, max: 100, spent: 120 })),
+        matches!(&third, Err(Error::BudgetExceeded { limit, max: 100, spent: 120 }) if limit == "tokens"),
         "got: {third:?}"
     );
     assert_eq!(budget.tokens_spent(), 120);
@@ -253,9 +252,9 @@ async fn max_depth_zero_rejects_a_root_agent() {
         Arc::new(Service::new(NonZeroUsize::new(16).unwrap())),
     );
     let result = harness.spawn(agent).execute().await;
-    assert!(is_exceeded(&result, Limit::Depth), "got: {:?}", result.err());
+    assert!(is_exceeded(&result, "depth"), "got: {:?}", result.err());
     let message = result.err().unwrap().to_string();
-    assert_eq!(message, "budget exceeded: depth limit is 0, and the agent would be at depth 1");
+    assert_eq!(message, "budget exceeded: depth limit is 0, spent 1");
     harness.shutdown().await;
 }
 
@@ -335,7 +334,7 @@ async fn max_depth_applies_to_a_resumed_sub_agent() {
         let result = restarted.resume(id, agent()).execute().await;
         match allowed {
             true => assert!(result.unwrap().join().await.is_ok(), "max_depth {max_depth}"),
-            false => assert!(is_exceeded(&result, Limit::Depth), "max_depth {max_depth}"),
+            false => assert!(is_exceeded(&result, "depth"), "max_depth {max_depth}"),
         }
         restarted.shutdown().await;
     }
@@ -368,7 +367,7 @@ async fn concurrent_spawns_admit_exactly_max_live() {
     while let Some(result) = spawns.join_next().await {
         match result.unwrap() {
             Ok(handle) => admitted.push(handle),
-            Err(Error::BudgetExceeded { limit: Limit::Live, .. }) => rejected += 1,
+            Err(Error::BudgetExceeded { limit, .. }) if limit == "live" => rejected += 1,
             Err(e) => panic!("unexpected spawn error: {e}"),
         }
     }
@@ -390,9 +389,9 @@ async fn rejected_and_finished_spawns_release_their_slot() {
 
     let first = harness.spawn(service()).execute().await.unwrap();
     let second = harness.spawn(service()).execute().await;
-    assert!(is_exceeded(&second, Limit::Live), "got: {:?}", second.err());
+    assert!(is_exceeded(&second, "live"), "got: {:?}", second.err());
     let message = second.err().unwrap().to_string();
-    assert_eq!(message, "budget exceeded: live limit is 1, and the spawn would make 2 agents live");
+    assert_eq!(message, "budget exceeded: live limit is 1, spent 2");
 
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     first.close();

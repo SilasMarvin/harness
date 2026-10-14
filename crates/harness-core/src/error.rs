@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -24,10 +25,10 @@ pub enum Error {
 
     /// For middleware and policies that enforce resource limits: `spent` of `limit` reached its
     /// `max`.
-    #[error("budget exceeded: {}", exceeded(*limit, *max, *spent))]
+    #[error("budget exceeded: {limit} limit is {max}, spent {spent}")]
     BudgetExceeded {
-        /// The limit exceeded.
-        limit: Limit,
+        /// The name of the limit exceeded, such as `tokens`.
+        limit: Cow<'static, str>,
         /// The configured maximum.
         max: u64,
         /// What was spent, or would have been, when the limit was hit.
@@ -144,40 +145,6 @@ pub enum Error {
 fn cycle(agents: &[AgentId]) -> String {
     let ids = agents.iter().chain(agents.first()).map(AgentId::to_string);
     ids.collect::<Vec<_>>().join(" -> ")
-}
-
-/// A resource limit named by [`Error::BudgetExceeded`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Limit {
-    /// Depth in the agent tree; a root agent has depth 1.
-    Depth,
-    /// Agents live in the runtime at once.
-    Live,
-    /// Tokens spent on model calls.
-    Tokens,
-    /// Model calls.
-    Turns,
-}
-
-impl std::fmt::Display for Limit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Limit::Depth => "depth",
-            Limit::Live => "live",
-            Limit::Tokens => "tokens",
-            Limit::Turns => "turns",
-        })
-    }
-}
-
-/// What a [`Error::BudgetExceeded`] says about its limit, in that limit's terms.
-fn exceeded(limit: Limit, max: u64, spent: u64) -> String {
-    match limit {
-        Limit::Depth => format!("depth limit is {max}, and the agent would be at depth {spent}"),
-        Limit::Live => format!("live limit is {max}, and the spawn would make {spent} agents live"),
-        Limit::Tokens | Limit::Turns => format!("{limit} limit is {max}, spent {spent}"),
-    }
 }
 
 impl From<ProviderError> for Error {

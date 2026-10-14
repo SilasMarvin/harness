@@ -7,7 +7,6 @@ use async_trait::async_trait;
 use harness_core::Content;
 use harness_core::Delivery;
 use harness_core::Error;
-use harness_core::Limit;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
@@ -169,7 +168,7 @@ impl Service {
                 && turns >= max
             {
                 let (max, spent) = (u64::from(max), u64::from(turns));
-                return Err(Error::BudgetExceeded { limit: Limit::Turns, max, spent });
+                return Err(Error::BudgetExceeded { limit: "turns".into(), max, spent });
             }
             turns += 1;
             let request = session.build_request().await?;
