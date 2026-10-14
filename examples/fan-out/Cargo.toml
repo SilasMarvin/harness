@@ -1,11 +1,11 @@
 [package]
-name = "best-of-four"
+name = "fan-out"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Every request is done four ways in four git worktrees; a lead ranks the best two and the user picks one."
+description = "A lead agent fans every message out to N sub-agents and answers from their replies."
 
 [dependencies]
 harness-core       = { workspace = true }
