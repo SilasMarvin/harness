@@ -9,7 +9,7 @@ Toolchain and tasks are managed by [mise](https://mise.jdx.dev). Use it instead 
 ```
 mise test    # cargo test for the workspace
 mise check   # cargo check for the workspace
-mise format  # cargo +nightly fmt --all  (uses nightly for unstable rustfmt options)
+mise format  # cargo +nightly-2026-10-12 fmt --all  (nightly for unstable rustfmt options)
 ```
 
 Note: `mise fmt` is a built-in subcommand (formats `mise.toml`) and shadows

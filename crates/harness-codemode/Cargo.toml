@@ -4,8 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# wasmtime 42 needs Rust 1.91.
-rust-version = "1.91"
+rust-version.workspace = true
 description = "A tool that runs model-written JavaScript over other tools, in QuickJS on WebAssembly."
 readme = "README.md"
 include = ["src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "guest.wasm", "README.md"]

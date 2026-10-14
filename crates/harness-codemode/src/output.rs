@@ -362,7 +362,7 @@ mod tests {
         for value in [
             json!({"type": "image", "data": "bm90IGFuIGltYWdl"}),
             json!({"type": "picture", "data": data}),
-            json!(format!("https://example.com/a.png")),
+            json!("https://example.com/a.png"),
             json!(format!("data:image/png,{data}")),
             json!({"image_url": {"url": format!("data:image/png;base64,{data}")}}),
             json!({"type": "image", "data": "!!"}),
