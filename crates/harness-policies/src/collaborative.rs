@@ -1,6 +1,7 @@
 //! Inbox-driven work and terminal-tool completion for collaborating agents.
 
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -50,17 +51,20 @@ pub struct Collaborative {
     max_continuations: u32,
     force_tool_use: bool,
     hold: Option<Hold>,
+    max_tool_concurrency: NonZeroUsize,
 }
 
 impl Collaborative {
-    /// A policy with no exit tool, that continues up to 3 cut-off replies in a row.
-    pub fn new() -> Self {
+    /// A policy with no exit tool that runs at most `max_tool_concurrency` tool calls at a time
+    /// and continues up to 3 cut-off replies in a row.
+    pub fn new(max_tool_concurrency: NonZeroUsize) -> Self {
         Self {
             exit_on_tool: None,
             delivery_content: DeliveryContent::default(),
             max_continuations: DEFAULT_MAX_CONTINUATIONS,
             force_tool_use: true,
             hold: None,
+            max_tool_concurrency,
         }
     }
 
@@ -112,12 +116,6 @@ impl Collaborative {
     pub fn max_continuations(mut self, max: u32) -> Self {
         self.max_continuations = max;
         self
-    }
-}
-
-impl Default for Collaborative {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -197,7 +195,7 @@ impl Collaborative {
         if self.force_tool_use {
             request.params.tool_choice = ToolChoice::Required;
         }
-        session.step(request).await
+        session.step(request, self.max_tool_concurrency).await
     }
 }
 

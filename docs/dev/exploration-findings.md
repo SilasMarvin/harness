@@ -214,7 +214,7 @@ ergonomics before doing any work, and recovery after a crash, which the docs did
 | A resumed `Service` failed on the restored input's turn, and failed every later resume the same way | `Session::restored()`; `Service` serves restored input and serves past its failure | #13 |
 | Policies re-derived which results answer an outcome | `Session::tool_results(&Outcome)` | #13 |
 | Adding to each request meant copying the turn loop | `run_until_end_turn(session, shape)` shapes each request | #13 |
-| `StructuredOutput` never told the model the shape | `new()` sends `T`'s schema with each request, not journaled; `described_by_prompt()` for a `T` without one | #13 |
+| `StructuredOutput` never told the model the shape | `new()` sends `T`'s schema with each request, not journaled; `described_by_prompt(NonZeroUsize::new(16).unwrap())` for a `T` without one | #13 |
 | Agents hit `TurnLimit` mid-task without warning | `TurnLimit::warn_within` | #13 |
 | `tools.f()` without arguments failed | Passes `{}`; such a parameter is optional in the declaration | #14 |
 | The model did not know a run's limits | Limits in the description; every refusal names its number | #14 |

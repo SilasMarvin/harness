@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -110,7 +111,7 @@ impl Policy for Boundaries {
         s.commit(&out).await?;
         assert!(matches!(s.build_request().await, Err(Error::UnansweredToolUses(_))));
         assert_eq!(self.0.lock().unwrap().len(), 2);
-        s.dispatch().await?;
+        s.dispatch(NonZeroUsize::new(16).unwrap()).await?;
         s.build_request().await?;
         assert_eq!(self.0.lock().unwrap().len(), 4);
         Ok(out.message)

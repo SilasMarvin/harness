@@ -1,5 +1,6 @@
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -28,7 +29,6 @@ use harness_core::Middleware;
 use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
-use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
@@ -189,7 +189,7 @@ impl Policy for RunOnce {
     async fn run(&self, session: &mut harness_core::Session) -> harness_core::Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
-        session.dispatch().await?;
+        session.dispatch(NonZeroUsize::MIN).await?;
         Ok(session
             .history()
             .last()
@@ -320,12 +320,7 @@ fn setup(
     trace: Arc<Trace>,
 ) -> (Harness, Agent, Arc<ScriptedProvider>, Arc<MemoryJournal>) {
     let journal = Arc::new(MemoryJournal::new());
-    let config = RuntimeConfig {
-        max_tool_concurrency: std::num::NonZeroUsize::new(1).unwrap(),
-        ..Default::default()
-    };
     let harness = Harness::builder(journal.clone())
-        .config(config)
         .layer_tool(Arc::new(Observe(trace.clone(), "runtime")))
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))

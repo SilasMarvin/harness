@@ -1,6 +1,7 @@
 //! [`StructuredOutput`]: a policy whose result is a JSON value of a given type.
 
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -40,6 +41,7 @@ pub struct StructuredOutput<T> {
     check: Option<Box<Check<T>>>,
     max_attempts: u32,
     max_continuations: u32,
+    max_tool_concurrency: NonZeroUsize,
     /// The system message added to every request, stating `T`'s schema.
     schema: Option<Arc<Message>>,
     _output: PhantomData<fn() -> T>,
@@ -47,28 +49,31 @@ pub struct StructuredOutput<T> {
 
 impl<T: DeserializeOwned + JsonSchema> StructuredOutput<T> {
     /// A policy accepting any reply that parses as `T`, allowing 3 attempts, that tells the model
-    /// `T`'s schema, as [`input_schema_for`] gives it.
-    pub fn new() -> Self {
+    /// `T`'s schema, as [`input_schema_for`] gives it, and runs at most `max_tool_concurrency`
+    /// tool calls at a time.
+    pub fn new(max_tool_concurrency: NonZeroUsize) -> Self {
         let schema = input_schema_for::<T>();
         let note = format!(
             "Your final reply must be only a JSON value that matches this JSON Schema: {schema}"
         );
-        Self::with_schema(Some(Arc::new(Message::system(note))))
+        Self::with_schema(Some(Arc::new(Message::system(note))), max_tool_concurrency)
     }
 }
 
 impl<T: DeserializeOwned> StructuredOutput<T> {
     /// A policy accepting any reply that parses as `T`, allowing 3 attempts, that leaves the shape
-    /// `T` must have to the agent's instructions or prompt.
-    pub fn described_by_prompt() -> Self {
-        Self::with_schema(None)
+    /// `T` must have to the agent's instructions or prompt, and runs at most
+    /// `max_tool_concurrency` tool calls at a time.
+    pub fn described_by_prompt(max_tool_concurrency: NonZeroUsize) -> Self {
+        Self::with_schema(None, max_tool_concurrency)
     }
 
-    fn with_schema(schema: Option<Arc<Message>>) -> Self {
+    fn with_schema(schema: Option<Arc<Message>>, max_tool_concurrency: NonZeroUsize) -> Self {
         Self {
             check: None,
             max_attempts: 3,
             max_continuations: DEFAULT_MAX_CONTINUATIONS,
+            max_tool_concurrency,
             schema,
             _output: PhantomData,
         }
@@ -113,12 +118,6 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
     }
 }
 
-impl<T: DeserializeOwned + JsonSchema> Default for StructuredOutput<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[async_trait]
 impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
@@ -133,7 +132,8 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
             let reply = match reply.take() {
                 Some(reply) => reply,
                 None => {
-                    run_until_end_turn(session, self.max_continuations, |request| {
+                    let (max, concurrency) = (self.max_continuations, self.max_tool_concurrency);
+                    run_until_end_turn(session, max, concurrency, |request| {
                         request.messages.extend(self.schema.clone())
                     })
                     .await?

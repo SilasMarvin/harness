@@ -21,6 +21,7 @@
 //! `harness_anthropic` and `harness_openai` provide real ones.
 //!
 //! ```
+//! use std::num::NonZeroUsize;
 //! use std::sync::Arc;
 //!
 //! use async_trait::async_trait;
@@ -53,14 +54,16 @@
 //!     }
 //! }
 //!
-//! struct UntilDone;
+//! struct UntilDone {
+//!     max_tool_concurrency: NonZeroUsize,
+//! }
 //!
 //! #[async_trait]
 //! impl Policy for UntilDone {
 //!     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
 //!         loop {
 //!             let request = session.build_request().await?;
-//!             let outcome = session.step(request).await?;
+//!             let outcome = session.step(request, self.max_tool_concurrency).await?;
 //!             if outcome.tool_uses().is_empty() {
 //!                 return Ok(outcome.message);
 //!             }
@@ -74,7 +77,8 @@
 //!     Step::tool_call("call-1", "add", serde_json::json!({"a": 2, "b": 3})),
 //!     Step::text("2 + 3 = 5"),
 //! ]));
-//! let agent = Agent::new(provider, Arc::new(UntilDone)).tool(Arc::new(Adder));
+//! let policy = UntilDone { max_tool_concurrency: NonZeroUsize::new(4).unwrap() };
+//! let agent = Agent::new(provider, Arc::new(policy)).tool(Arc::new(Adder));
 //!
 //! let harness = Harness::builder(Arc::new(NoopJournal)).build();
 //! let mut handle = harness.spawn(agent).prompt("What is 2 + 3?").execute().await?;
@@ -88,7 +92,6 @@
 
 mod cancel;
 mod checkpoint;
-mod config;
 mod content;
 mod context;
 mod error;
@@ -109,7 +112,6 @@ mod session;
 mod spawn;
 mod tool;
 
-pub use config::RuntimeConfig;
 pub use content::Block;
 pub use content::Content;
 pub use content::Image;

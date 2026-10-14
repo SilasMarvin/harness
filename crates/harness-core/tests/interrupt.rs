@@ -60,17 +60,24 @@ impl DynTool for Hang {
     }
 }
 
-/// Runs until the model answers; after an interrupt, tells the model to go on and runs again.
-#[derive(Default)]
+/// Runs until the model answers, running at most `concurrency` tool calls at a time; after an
+/// interrupt, tells the model to go on and runs again.
 struct Persist {
     interrupts: AtomicUsize,
+    concurrency: NonZeroUsize,
+}
+
+impl Persist {
+    fn new(concurrency: NonZeroUsize) -> Self {
+        Self { interrupts: AtomicUsize::new(0), concurrency }
+    }
 }
 
 #[async_trait]
 impl Policy for Persist {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         loop {
-            match run_to_answer(session).await {
+            match run_to_answer(session, self.concurrency).await {
                 Err(Error::Interrupted) => {
                     self.interrupts.fetch_add(1, Ordering::SeqCst);
                     session.push(Message::user("go on")).await?;
@@ -81,10 +88,10 @@ impl Policy for Persist {
     }
 }
 
-async fn run_to_answer(session: &mut Session) -> Result<Arc<Message>> {
+async fn run_to_answer(session: &mut Session, concurrency: NonZeroUsize) -> Result<Arc<Message>> {
     loop {
         let request = session.build_request().await?;
-        let outcome = session.step(request).await?;
+        let outcome = session.step(request, concurrency).await?;
         if outcome.tool_uses().is_empty() {
             return Ok(outcome.message);
         }
@@ -153,7 +160,7 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
         Step::tool_call("c1", "hang", json!({})),
         Step::text("done"),
     ]));
-    let policy = Arc::new(Persist::default());
+    let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider.clone(), policy.clone()).tool(hang.clone());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
@@ -175,9 +182,10 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_model_call_appends_nothing() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut events = harness.subscribe();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let provider = Arc::new(Hanging::new(1, [Step::text("done")]));
-    let agent = Agent::new(provider.clone(), Arc::new(Persist::default()));
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     provider.started.notified().await;
     handle.interrupt();
@@ -198,8 +206,7 @@ async fn an_interrupted_model_call_appends_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_keeps_finished_tool_results_and_never_starts_waiting_calls() {
-    let config = RuntimeConfig { max_tool_concurrency: NonZeroUsize::MIN, ..Default::default() };
-    let harness = Harness::builder(Arc::new(NoopJournal)).config(config).build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls([
@@ -209,7 +216,7 @@ async fn an_interrupt_keeps_finished_tool_results_and_never_starts_waiting_calls
         ]),
         Step::text("done"),
     ]));
-    let agent = Agent::new(provider, Arc::new(Persist::default()))
+    let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::MIN)))
         .tool(Arc::new(EchoTool))
         .tool(hang.clone());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -240,9 +247,12 @@ impl Policy for PauseBeforeDispatch {
         session.call(request).await?;
         self.paused.notify_one();
         self.release.notified().await;
-        assert!(matches!(session.dispatch().await, Err(Error::Interrupted)));
+        assert!(matches!(
+            session.dispatch(NonZeroUsize::new(16).unwrap()).await,
+            Err(Error::Interrupted)
+        ));
         assert!(session.unanswered_tool_uses().is_empty(), "the interrupt answered the tool use");
-        run_to_answer(session).await
+        run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
     }
 }
 
@@ -276,7 +286,7 @@ impl Policy for Receive {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let delivery = session.recv().await?;
         session.push(Message::new(Role::User, delivery.into_content())).await?;
-        run_to_answer(session).await
+        run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
     }
 }
 
@@ -315,7 +325,7 @@ async fn agents_are_interrupted_by_id_and_unknown_ids_fail() {
         Step::tool_call("c1", "hang", json!({})),
         Step::text("done"),
     ]));
-    let policy = Arc::new(Persist::default());
+    let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(hang.clone());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
@@ -355,7 +365,7 @@ async fn a_tool_can_interrupt_its_own_agent() {
         Step::tool_call("c1", "interrupt", json!({})),
         Step::text("done"),
     ]));
-    let policy = Arc::new(Persist::default());
+    let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(Arc::new(InterruptSelf));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
@@ -450,7 +460,7 @@ async fn an_interrupted_context_update_ends_the_sub_agents_of_its_call_only() {
     let harness = Harness::builder(journal.clone()).build();
     let layer = Arc::new(SpawnInContext::default());
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
-    let policy = Arc::new(Persist::default());
+    let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).layer_context(layer.clone());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     layer.spawned.kept_started.notified().await;
@@ -509,7 +519,8 @@ async fn an_interrupted_tool_call_ends_its_nested_calls_and_the_sub_agents_of_it
         Step::tool_call("c1", "nest", json!({})),
         Step::text("done"),
     ]));
-    let agent = Agent::new(provider, Arc::new(Persist::default())).tool(nest.clone());
+    let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())))
+        .tool(nest.clone());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
     nest.spawned.kept_started.notified().await;
@@ -583,7 +594,7 @@ async fn a_tool_cancelling_its_own_token_stops_only_its_call() {
         Step::tool_calls([("q1", "quit", json!({})), ("k1", "keep", json!({}))]),
         Step::text("done"),
     ]));
-    let policy = Arc::new(Persist::default());
+    let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(Arc::new(Quit)).tool(keep.clone());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
@@ -638,7 +649,8 @@ async fn a_nested_call_has_its_own_token_that_ends_with_it() {
         Step::tool_call("o1", "outer", json!({})),
         Step::text("done"),
     ]));
-    let agent = Agent::new(provider, Arc::new(Persist::default())).tool(Arc::new(outer));
+    let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())))
+        .tool(Arc::new(outer));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let result = result_of(&handle.snapshot().history, "o1");
@@ -668,11 +680,11 @@ struct RetryOnce(Mutex<Option<Error>>);
 #[async_trait]
 impl Policy for RetryOnce {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        match run_to_answer(session).await {
+        match run_to_answer(session, NonZeroUsize::new(16).unwrap()).await {
             Err(e) => *self.0.lock().unwrap() = Some(e),
             ok => return ok,
         }
-        run_to_answer(session).await
+        run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
     }
 }
 
@@ -702,11 +714,14 @@ struct PauseAfterStep {
 impl Policy for PauseAfterStep {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
-        session.step(request).await?;
+        session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         self.paused.notify_one();
         self.release.notified().await;
-        assert!(matches!(run_to_answer(session).await, Err(Error::Interrupted)));
-        run_to_answer(session).await
+        assert!(matches!(
+            run_to_answer(session, NonZeroUsize::new(16).unwrap()).await,
+            Err(Error::Interrupted)
+        ));
+        run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
     }
 }
 
@@ -757,7 +772,7 @@ struct ToAnswer;
 #[async_trait]
 impl Policy for ToAnswer {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        run_to_answer(session).await
+        run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
     }
 }
 
@@ -845,7 +860,7 @@ async fn a_tool_waiting_for_a_delivery_does_not_start_new_work() {
         Step::tool_call("w1", "wait", json!({})),
         Step::text("done"),
     ]));
-    let policy = Arc::new(Persist::default());
+    let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(Arc::new(WaitThenHang(started.clone())));
     let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
     started.notified().await;
@@ -872,7 +887,7 @@ impl Policy for WaitThenWork {
         session.cx().wait_for_delivery().await?;
         let delivery = session.try_recv()?.expect("a delivery is queued");
         session.push(Message::new(Role::User, delivery.into_content())).await?;
-        run_to_answer(session).await
+        run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
     }
 }
 
@@ -943,7 +958,7 @@ async fn an_interrupt_during_a_checkpoint_write_lets_it_complete_and_fails_the_n
     });
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
-    let policy = Arc::new(Persist::default());
+    let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider.clone(), policy.clone())
         .layer_context(Arc::new(SummarizeOnce::default()));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();

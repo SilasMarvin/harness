@@ -1,5 +1,6 @@
 //! `Session::last_reply` and when its usage measures the history.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -25,7 +26,7 @@ impl Policy for Measure {
 
         // The history as built.
         let request = session.build_request().await?;
-        session.step(request).await?;
+        session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         assert!(measures(session));
         assert_eq!(session.last_reply().unwrap().outcome.usage, usage(100));
 
@@ -146,7 +147,7 @@ struct Answer;
 impl Policy for Answer {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
-        Ok(session.step(request).await?.message)
+        Ok(session.step(request, NonZeroUsize::new(16).unwrap()).await?.message)
     }
 }
 
@@ -155,7 +156,7 @@ struct AnswerAndCheckpoint;
 impl Policy for AnswerAndCheckpoint {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
-        let outcome = session.step(request).await?;
+        let outcome = session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         let replacement = vec![Arc::new(Message::user("summary")), outcome.message.clone()];
         session.checkpoint_context(replacement).await?;
         Ok(outcome.message)

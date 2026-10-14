@@ -1,5 +1,6 @@
 //! Agent messaging: identity, routing, sender attribution, request/reply, and inbox waiting.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -257,7 +258,7 @@ async fn received(events: Events) -> Vec<Arc<Event>> {
 #[tokio::test]
 async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let main = harness.endpoint();
     let told = Arc::new(tokio::sync::Notify::new());
     let mut handle = harness.spawn(agent(FinishWhenTold(told.clone()))).execute().await.unwrap();
@@ -298,7 +299,7 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
 async fn deliveries_left_in_a_dropped_mailbox_are_reported() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mailbox = harness.mailbox();
     let id = mailbox.id();
     main.send(mailbox.id(), text("never read")).unwrap();
@@ -333,7 +334,7 @@ impl Policy for DiscardAll {
 #[tokio::test]
 async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     let to = mailbox.id();
@@ -373,7 +374,7 @@ async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
     journal.fail_after(0);
     let harness = Harness::builder(journal).build();
     let main = harness.endpoint();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), text("never read")).unwrap();
     let spawn = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
@@ -488,7 +489,7 @@ async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
 
     let main = harness.endpoint();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let dropped = harness.spawn(agent(Recorder)).execute().await.unwrap();
     let dropped_id = dropped.id();
     drop(dropped);
@@ -716,7 +717,7 @@ impl harness_core::DynTool for Ask {
 async fn run_turn(session: &mut Session) -> Result<Arc<Message>> {
     loop {
         let request = session.build_request().await?;
-        let outcome = session.step(request).await?;
+        let outcome = session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         if outcome.tool_uses().is_empty() {
             return Ok(outcome.message);
         }

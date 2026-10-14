@@ -2,6 +2,7 @@
 //! The model's program calls both tools at once and combines their results; the example prints
 //! what the model was told and what it got back.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -94,8 +95,11 @@ async fn main() -> Result<()> {
     let harness = Harness::builder(Arc::new(NoopJournal))
         .layer_tool(Arc::new(SchemaValidation::new()))
         .build();
-    let agent =
-        Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new())).tool(Arc::new(code));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(harness_policies::Chat::new(NonZeroUsize::new(16).unwrap())),
+    )
+    .tool(Arc::new(code));
     let mut handle = harness.spawn(agent).prompt("Combine the tools.").execute().await?;
     let outcome = handle.join().await;
     harness.shutdown().await;

@@ -410,7 +410,6 @@ impl Terminal<Spawn> for SpawnTerminal {
             restored,
             inbox,
             snapshot_tx: snap_tx,
-            config: shared.config.clone(),
             last_reply,
             measured_samples: Default::default(),
             appending: false,

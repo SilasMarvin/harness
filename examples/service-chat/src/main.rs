@@ -9,6 +9,7 @@
 //! - `HARNESS_MODEL` (required): model id
 
 use std::io::Write as _;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ async fn main() -> Result<()> {
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
     let provider = Arc::new(AnthropicBuilder::from_env()?.model(model).max_tokens(16_000).build()?);
 
-    let agent = Agent::new(provider, Arc::new(Service::new()))
+    let agent = Agent::new(provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap())))
         .instructions("You are a helpful assistant. Keep answers short.");
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

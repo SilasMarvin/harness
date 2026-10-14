@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -86,7 +87,7 @@ fn program(calls: &Arc<Calls>, input: Value) -> (Agent, Arc<ScriptedProvider>) {
 async fn a_nested_call_runs_through_the_tool_chain_and_stays_out_of_the_history() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let mut events = harness.subscribe();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let calls = Arc::new(Calls::default());
     let (agent, provider) = program(&calls, json!({"tool": "echo", "input": {"text": "nested"}}));
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();

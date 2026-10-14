@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,10 +21,12 @@ impl Middleware<ContextUpdate> for CountPreparation {
 #[tokio::test]
 async fn every_reference_policy_runs_context_layers_before_sampling() {
     let policies: Vec<Arc<dyn Policy>> = vec![
-        Arc::new(harness_policies::Chat::new()),
-        Arc::new(harness_policies::Service::new()),
-        Arc::new(harness_policies::Collaborative::new()),
-        Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new()),
+        Arc::new(harness_policies::Chat::new(NonZeroUsize::new(16).unwrap())),
+        Arc::new(harness_policies::Service::new(NonZeroUsize::new(16).unwrap())),
+        Arc::new(harness_policies::Collaborative::new(NonZeroUsize::new(16).unwrap())),
+        Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new(
+            NonZeroUsize::new(16).unwrap(),
+        )),
     ];
     for policy in policies {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));

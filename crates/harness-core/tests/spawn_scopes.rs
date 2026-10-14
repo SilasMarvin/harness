@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -235,7 +236,11 @@ impl Policy for RaceDispatch {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
-        let raced = tokio::time::timeout(Duration::from_millis(50), session.dispatch()).await;
+        let raced = tokio::time::timeout(
+            Duration::from_millis(50),
+            session.dispatch(NonZeroUsize::new(16).unwrap()),
+        )
+        .await;
         assert!(raced.is_err(), "the call never returns");
         let cancelled = tokio::time::timeout(Duration::from_secs(2), self.cancelled.notified());
         assert!(cancelled.await.is_ok(), "dropping dispatch cancels the call's sub-agent");

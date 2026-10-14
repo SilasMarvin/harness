@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -71,7 +72,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mut handle = harness.spawn(agent).prompt("do both").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
@@ -249,9 +250,7 @@ async fn parallel_tool_calls_run_concurrently() {
         Step::tool_calls(vec![("a", "slow", json!({})), ("b", "slow", json!({}))]),
         Step::text("done"),
     ]));
-    let harness = Harness::builder(Arc::new(NoopJournal))
-        .config(harness_core::RuntimeConfig::default())
-        .build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_millis(150) }));
     let start = std::time::Instant::now();
@@ -276,7 +275,7 @@ async fn parallel_tool_calls_run_concurrently() {
 async fn message_appended_fold_reconstructs_history() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let mut handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let _ = handle.join().await.unwrap();

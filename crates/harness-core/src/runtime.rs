@@ -2,6 +2,7 @@ mod agent;
 mod call;
 mod writer;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -18,7 +19,6 @@ use tokio_util::task::TaskTracker;
 pub(crate) use writer::Writer;
 
 use crate::cancel::CancelScope;
-use crate::config::RuntimeConfig;
 use crate::context::Extensions;
 use crate::error::Error;
 use crate::error::Result;
@@ -49,7 +49,6 @@ pub(crate) struct RuntimeShared {
     pub(crate) extensions: Extensions,
     pub(crate) events: Arc<EventBus>,
     pub(crate) live_agents: Arc<AtomicUsize>,
-    pub(crate) config: Arc<RuntimeConfig>,
     /// Every agent's scope descends from it. Shutdown cancels its token without marking it.
     pub(crate) root: CancelScope,
     /// Replaced once shutdown has stopped every agent, so the runtime no longer holds the
@@ -149,7 +148,6 @@ impl Harness {
             model_mw: Vec::new(),
             context_mw: Vec::new(),
             tool_mw: Vec::new(),
-            config: RuntimeConfig::default(),
         }
     }
 
@@ -200,11 +198,12 @@ impl Harness {
         endpoint
     }
 
-    /// A subscription to every event emitted from now on; see [`Events`]. Subscribe before
-    /// spawning to see an agent's whole life. After [`shutdown`](Self::shutdown) it has already
-    /// ended.
-    pub fn subscribe(&self) -> Events {
-        self.shared.events.subscribe()
+    /// A subscription to every event emitted from now on; see [`Events`]. It queues up to
+    /// `capacity` events before it misses one and is sent a [`Lagged`](crate::Lagged). Subscribe
+    /// before spawning to see an agent's whole life. After [`shutdown`](Self::shutdown) it has
+    /// already ended.
+    pub fn subscribe(&self, capacity: NonZeroUsize) -> Events {
+        self.shared.events.subscribe(capacity)
     }
 
     /// Cancel every agent and wait for each to finish, so its `AgentFinished` is journaled and
@@ -258,7 +257,6 @@ pub struct HarnessBuilder {
     model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
     context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
     tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
-    config: RuntimeConfig,
 }
 
 impl HarnessBuilder {
@@ -294,20 +292,13 @@ impl HarnessBuilder {
         self
     }
 
-    /// Replace the default [`RuntimeConfig`].
-    pub fn config(mut self, c: RuntimeConfig) -> Self {
-        self.config = c;
-        self
-    }
-
     /// Start the runtime. Must be called within a Tokio runtime.
     pub fn build(self) -> Harness {
         let model_mw = self.model_mw;
         let spawn_mw = self.spawn_mw;
-        let config = Arc::new(self.config);
 
         let live_agents = Arc::new(AtomicUsize::new(0));
-        let events = Arc::new(EventBus::new(config.subscription_capacity));
+        let events = Arc::new(EventBus::new());
 
         let shared = Arc::new(RuntimeShared {
             spawn_mw,
@@ -320,7 +311,6 @@ impl HarnessBuilder {
             extensions: self.extensions,
             events,
             live_agents,
-            config,
             root: CancelScope::new(),
             journal: parking_lot::RwLock::new(self.journal),
             router: Arc::new(Router::default()),

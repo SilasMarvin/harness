@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -662,10 +663,13 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
     steps.push(Step::text("done"));
     let provider = Arc::new(ScriptedProvider::new(steps));
     let h = Harness::builder(Arc::new(NoopJournal)).build();
-    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new()))
-        .instructions("trusted")
-        .tool(Arc::new(harness_testing::EchoTool))
-        .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(8)));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(harness_policies::Chat::new(NonZeroUsize::new(16).unwrap())),
+    )
+    .instructions("trusted")
+    .tool(Arc::new(harness_testing::EchoTool))
+    .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(8)));
     let mut handle = h.spawn(agent).prompt("do it").execute().await.unwrap();
     handle.join().await.unwrap();
 
@@ -684,7 +688,7 @@ struct TwoTurns;
 impl Policy for TwoTurns {
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
-        s.step(request).await?;
+        s.step(request, NonZeroUsize::new(16).unwrap()).await?;
         s.push(Message::user("follow-up")).await?;
         s.build_request().await?;
         Ok(Arc::new(Message::assistant("checked")))

@@ -1,5 +1,6 @@
 //! `ToolCall` middleware: schema validation, approval, and output validation.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -41,7 +42,9 @@ async fn run_one_call(
 ) -> (String, bool) {
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_call("c1", name, input), Step::text("done")]));
-    let mut agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_tool(mw);
+    let mut agent =
+        Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+            .layer_tool(mw);
     for tool in tools {
         agent = agent.tool(tool);
     }

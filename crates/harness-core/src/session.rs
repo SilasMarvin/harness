@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -9,7 +10,6 @@ use tokio::task::JoinError;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::RuntimeConfig;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
@@ -78,7 +78,6 @@ pub struct Session {
     pub(crate) restored: usize,
     pub(crate) inbox: Inbox,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
-    pub(crate) config: Arc<RuntimeConfig>,
     /// The latest reply appended; see [`last_reply`](Self::last_reply).
     pub(crate) last_reply: Option<LastReply>,
     /// Replies [`sample`](Self::sample) drew from a request holding the whole history, with the
@@ -370,11 +369,15 @@ impl Session {
         }
     }
 
-    /// One model call, then [`dispatch`](Self::dispatch) of the reply's tool uses, whatever the
-    /// stop reason.
-    pub async fn step(&mut self, request: Request) -> Result<Outcome> {
+    /// One model call, then [`dispatch`](Self::dispatch) of the reply's tool uses, at most
+    /// `max_concurrency` at a time, whatever the stop reason.
+    pub async fn step(
+        &mut self,
+        request: Request,
+        max_concurrency: NonZeroUsize,
+    ) -> Result<Outcome> {
         let outcome = self.call(request).await?;
-        self.dispatch().await?;
+        self.dispatch(max_concurrency).await?;
         Ok(outcome)
     }
 
@@ -567,7 +570,7 @@ impl Session {
     }
 
     /// Answer the [unanswered tool uses](Self::unanswered_tool_uses): run them concurrently
-    /// through the tool chain, at most [`RuntimeConfig::max_tool_concurrency`] at a time, and
+    /// through the tool chain, at most `max_concurrency` at a time, and
     /// append each call's result as its own tool message as soon as the call finishes, failed
     /// calls included. Sub-agents a call spawned are cancelled when it returns, and its result
     /// waits until they have finished. Does nothing when every tool use is answered.
@@ -587,7 +590,7 @@ impl Session {
     /// the calls its journal left unanswered with `interrupted`. Either way, the sub-agents of
     /// every call have finished when this returns. Dropping this future aborts the calls, but
     /// then their sub-agents are only cancelled; the agent waits for them when it finishes.
-    pub async fn dispatch(&mut self) -> Result<()> {
+    pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {
         self.check_consistent()?;
         let calls = self.unanswered_tool_uses();
         if calls.is_empty() {
@@ -599,7 +602,7 @@ impl Session {
         // cannot be appended. A stopped task still closes its call's scope, and a call that
         // finished keeps its result while its sub-agents close.
         let stop = work.token.child_token();
-        let concurrency = self.config.max_tool_concurrency.get();
+        let concurrency = max_concurrency.get();
         let mut join_set: JoinSet<Result<ToolValue, ToolError>> = JoinSet::new();
         let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
         let mut answered = vec![false; calls.len()];

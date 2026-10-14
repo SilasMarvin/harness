@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -115,7 +116,7 @@ async fn canceled_spawn_with_gated_append(fail: bool) {
     let journal = GatedJournal::new(true, fail);
     let _release = ReleaseOnDrop(journal.clone());
     let harness = Arc::new(Harness::builder(journal.clone()).build());
-    let events = harness.subscribe();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let spawner = harness.clone();
     let spawn = tokio::spawn(async move {
         spawner
@@ -164,7 +165,7 @@ async fn cancelled_or_concurrent_shutdown_waiters_wait_for_agents() {
     for cancel_first in [true, false] {
         let release = Arc::new(Notify::new());
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
-        let events = harness.subscribe();
+        let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
         let policy = FinishWhenReleased(release.clone());
         harness
             .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(policy)))
@@ -220,7 +221,7 @@ async fn canceled_session_write_and_nested_finish_settle_on_the_closed_tracker()
     let journal = GatedJournal::new(false, false);
     let _release = ReleaseOnDrop(journal.clone());
     let harness = Harness::builder(journal.clone()).build();
-    let events = harness.subscribe();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PushUntilCancel(journal.clone())));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
@@ -242,7 +243,7 @@ async fn failed_session_append_reports_journal_error_and_is_not_observed() {
     let journal = GatedJournal::new(false, true);
     let _release = ReleaseOnDrop(journal.clone());
     let harness = Harness::builder(journal.clone()).build();
-    let events = harness.subscribe();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PushUntilCancel(journal.clone())));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
@@ -295,7 +296,7 @@ async fn abandoned_custom_write_failure_reaches_later_appends_and_agent_finish()
             let _release = ReleaseOnDrop(journal.clone());
             let abandoned = Arc::new(Notify::new());
             let harness = Harness::builder(journal.clone()).build();
-            let events = harness.subscribe();
+            let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
             let policy =
                 DropRecord { journal: journal.clone(), abandoned: abandoned.clone(), append_after };
             let mut handle = harness

@@ -1,6 +1,7 @@
 //! The agent tree: lineage and depth for sub-agents and resumed agents, and telling shutdown
 //! from cancel.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -380,7 +381,7 @@ async fn agents_are_cancelled_by_id_from_an_endpoint_or_another_agent() {
     let main = harness.endpoint();
     let waiting = |child| agent(AwaitCancel { child, causes: causes.clone() });
 
-    let mut events = harness.subscribe();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mut parent = harness.spawn(waiting(true)).prompt("").execute().await.unwrap();
     let mut spawned = 0;
     while spawned < 2 {

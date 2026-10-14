@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
+use common::ToolLoopAt;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
@@ -33,7 +34,6 @@ use harness_core::ProviderEvent;
 use harness_core::Record;
 use harness_core::Request;
 use harness_core::Result;
-use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolResult;
 use harness_core::is_open;
@@ -232,7 +232,7 @@ async fn agent_finished_records_the_returned_message() {
 async fn subscriptions_see_each_agents_events_in_order() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let log = Log::record(harness.subscribe(), Duration::ZERO);
+    let log = Log::record(harness.subscribe(NonZeroUsize::new(1024).unwrap()), Duration::ZERO);
 
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -281,7 +281,8 @@ async fn subscriptions_see_each_agents_events_in_order() {
 async fn shutdown_queues_every_agents_last_event_then_ends_subscriptions() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let log = Log::record(harness.subscribe(), Duration::from_millis(2));
+    let log =
+        Log::record(harness.subscribe(NonZeroUsize::new(1024).unwrap()), Duration::from_millis(2));
 
     let mut ids = Vec::new();
     for _ in 0..3 {
@@ -320,7 +321,7 @@ async fn shutdown_queues_every_agents_last_event_then_ends_subscriptions() {
 async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let mut rx = harness.subscribe();
+    let mut rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
         ("fast", "echo", json!({"text": "x"})),
         ("stuck", "slow", json!({})),
@@ -372,14 +373,14 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_before_a_call_starts_still_answers_it() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder(journal.clone())
-        .config(RuntimeConfig { max_tool_concurrency: NonZeroUsize::MIN, ..Default::default() })
-        .build();
+    let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
         ("stuck", "slow", json!({})),
         ("queued", "echo", json!({"text": "never"})),
     ])]));
-    let agent = tool_agent(provider).tool(Arc::new(SlowTool { delay: Duration::from_secs(30) }));
+    let agent = Agent::new(provider, Arc::new(ToolLoopAt(NonZeroUsize::MIN)))
+        .tool(Arc::new(EchoTool))
+        .tool(Arc::new(SlowTool { delay: Duration::from_secs(30) }));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -771,7 +772,7 @@ async fn abandon_closes_out_an_open_agent_without_running_it() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let id = crashed_run(&journal, vec![Message::user("go"), tool_uses(&["a"])]).await;
-    let mut events = harness.subscribe();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     assert_eq!(open_in(&journal, id).await, (true, true));
 
     harness.abandon(id).await.unwrap();
@@ -1062,7 +1063,7 @@ async fn resume_continues_the_turn_counter() {
         async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
             let before = session.cx().turn();
             let request = session.build_request().await?;
-            session.step(request).await?;
+            session.step(request, NonZeroUsize::new(16).unwrap()).await?;
             Ok(Arc::new(Message::assistant(format!("{before}->{}", session.cx().turn()))))
         }
     }
@@ -1097,9 +1098,8 @@ async fn spawning_after_shutdown_fails() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lagging_subscription_is_told_how_many_events_it_missed() {
-    let config = RuntimeConfig { subscription_capacity: NonZeroUsize::MIN, ..Default::default() };
-    let harness = Harness::builder(Arc::new(NoopJournal)).config(config).build();
-    let log = Log::record(harness.subscribe(), Duration::from_millis(20));
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let log = Log::record(harness.subscribe(NonZeroUsize::MIN), Duration::from_millis(20));
     let handle = harness.spawn(tool_agent(Arc::new(ScriptedProvider::new(two_echo_calls()))));
     handle.prompt("go").execute().await.unwrap().join().await.unwrap();
     harness.shutdown().await;

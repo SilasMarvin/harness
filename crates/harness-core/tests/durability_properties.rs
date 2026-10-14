@@ -36,7 +36,6 @@ use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
-use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::Text;
@@ -286,6 +285,7 @@ async fn wait_for_driver(released: &Notify, token: &CancellationToken) {
 /// probe.
 struct Loop {
     probe: Arc<Probe>,
+    concurrency: NonZeroUsize,
 }
 
 #[async_trait]
@@ -297,13 +297,13 @@ impl Policy for Loop {
         if self.probe.pause_at_start.load(Ordering::SeqCst) {
             wait_for_driver(&self.probe.released, &cx.cancel_token()).await;
         }
-        let result = drive(session).await;
+        let result = drive(session, self.concurrency).await;
         *self.probe.live.lock().unwrap() = Some(session.history().to_vec());
         result
     }
 }
 
-async fn drive(session: &mut Session) -> Result<Arc<Message>> {
+async fn drive(session: &mut Session, concurrency: NonZeroUsize) -> Result<Arc<Message>> {
     loop {
         if matches!(session.try_recv(), Err(Error::Closed)) {
             return Ok(session
@@ -312,7 +312,7 @@ async fn drive(session: &mut Session) -> Result<Arc<Message>> {
                 .unwrap_or_else(|| Arc::new(Message::assistant(""))));
         }
         let request = session.build_request().await?;
-        let outcome = session.step(request).await?;
+        let outcome = session.step(request, concurrency).await?;
         if outcome.stop == StopReason::EndTurn {
             return Ok(outcome.message);
         }
@@ -360,8 +360,8 @@ impl DynTool for PlanTool {
     }
 }
 
-fn agent(provider: Arc<ScriptedProvider>, probe: &Arc<Probe>) -> Agent {
-    let mut agent = Agent::new(provider, Arc::new(Loop { probe: probe.clone() }));
+fn agent(provider: Arc<ScriptedProvider>, probe: &Arc<Probe>, concurrency: NonZeroUsize) -> Agent {
+    let mut agent = Agent::new(provider, Arc::new(Loop { probe: probe.clone(), concurrency }));
     for kind in ToolKind::ALL {
         agent = agent.tool(Arc::new(PlanTool { kind, probe: probe.clone() }));
     }
@@ -601,16 +601,14 @@ async fn run_case(plan: Plan) {
     let (probe, mut from_probe) = Probe::new(trigger.clone());
     let journal =
         Arc::new(StopJournal { inner: memory.clone(), probe: probe.clone(), attempts: 0.into() });
-    let config = RuntimeConfig {
-        max_tool_concurrency: NonZeroUsize::new(plan.concurrency).unwrap(),
-        ..Default::default()
-    };
-    let harness = Harness::builder(journal.clone()).config(config).build();
+    let concurrency = NonZeroUsize::new(plan.concurrency).unwrap();
+    let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new(script(&plan.steps, 0)));
 
     let parent = probe.parent.get_or_init(|| Cx::for_test(&harness));
     let lineage = parent.lineage().child(parent.agent_id());
-    let spawned = parent.spawn(agent(provider.clone(), &probe)).prompt("go").execute().await;
+    let spawned =
+        parent.spawn(agent(provider.clone(), &probe, concurrency)).prompt("go").execute().await;
     if fail_after == Some(0) {
         assert!(matches!(spawned, Err(Error::Journal(_))), "spawn: {:?}", spawned.err());
         assert!(memory.records().is_empty());
@@ -702,7 +700,7 @@ async fn run_case(plan: Plan) {
     let (resumed_probe, _) = Probe::new(None);
     let harness = Harness::builder(memory.clone()).build();
     let mut resumed = harness
-        .resume(id, agent(resumed_provider.clone(), &resumed_probe))
+        .resume(id, agent(resumed_provider.clone(), &resumed_probe, concurrency))
         .execute()
         .await
         .unwrap();

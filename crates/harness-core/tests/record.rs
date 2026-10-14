@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -138,7 +139,7 @@ async fn concurrent_records_reach_the_journal_and_subscribers_in_one_order() {
         (format!("c{i}"), "checkpoint".to_string(), json!({"tag": format!("t{i}"), "count": 20}))
     });
     let steps = vec![Step::tool_calls(calls), Step::text("done")];
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
@@ -343,7 +344,7 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_subscribers()
         release: tokio::sync::Notify::new(),
     });
     let harness = Harness::builder(journal.clone()).build();
-    let events = harness.subscribe();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({})), Step::text("done")];
     let agent = Agent::new(Arc::new(ScriptedProvider::new(steps)), Arc::new(ToolLoop))
         .tool(Arc::new(ArmThenRecord(journal.clone())));

@@ -9,6 +9,7 @@
 //! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
 //! - `HARNESS_MODEL` (required): model id
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -38,7 +39,7 @@ async fn main() -> Result<()> {
 
     let cwd = std::env::current_dir()?;
 
-    let sub = Agent::new(provider.clone(), Arc::new(Chat::new()))
+    let sub = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
         .tool(Arc::new(ReadFileTool::new(&cwd)?))
         .tool(Arc::new(EditFileTool::new(&cwd)?))
         .tool(Arc::new(WriteFileTool::new(&cwd)?))
@@ -50,7 +51,7 @@ async fn main() -> Result<()> {
         sub,
     ));
 
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new()))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
         .tool(Arc::new(ReadFileTool::new(&cwd)?))
         .tool(Arc::new(EditFileTool::new(&cwd)?))
         .tool(Arc::new(WriteFileTool::new(&cwd)?))
@@ -58,7 +59,7 @@ async fn main() -> Result<()> {
         .tool(task);
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let printer = print_events(harness.subscribe(), "");
+    let printer = print_events(harness.subscribe(NonZeroUsize::new(1024).unwrap()), "");
 
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;

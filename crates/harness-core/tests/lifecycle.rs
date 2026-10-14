@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,7 +53,7 @@ fn idle() -> Agent {
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_harness_stops_its_agents_as_shutdown_does() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let events = harness.subscribe();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mut handle = harness.spawn(idle()).execute().await.unwrap();
     drop(harness);
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
@@ -64,7 +65,7 @@ async fn dropping_the_harness_stops_its_agents_as_shutdown_does() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_ends_with_the_last_event_after_shutdown() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let events = harness.subscribe();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let handle = harness.spawn(idle()).execute().await.unwrap();
     harness.shutdown().await;
     let received = tokio::time::timeout(Duration::from_secs(3), events.collect::<Vec<_>>())
@@ -75,7 +76,10 @@ async fn a_subscription_ends_with_the_last_event_after_shutdown() {
         _ => None,
     };
     assert_eq!(last.map(|f| f.agent), Some(handle.id()), "AgentFinished is queued before the end");
-    assert!(harness.subscribe().recv().await.is_err(), "a later subscription has already ended");
+    assert!(
+        harness.subscribe(NonZeroUsize::new(1024).unwrap()).recv().await.is_err(),
+        "a later subscription has already ended"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -108,7 +112,7 @@ impl Policy for SpawnAndReturn {
 async fn sub_agents_are_cancelled_when_their_parent_finishes() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let parent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(SpawnAndReturn));
     let mut parent = harness.spawn(parent).execute().await.unwrap();
     let child = parent.join().await.unwrap().text().parse().unwrap();

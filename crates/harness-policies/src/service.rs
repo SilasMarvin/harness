@@ -1,5 +1,6 @@
 //! Sequential delivery handling for long-lived service agents.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -48,17 +49,19 @@ pub struct Service {
     delivery_content: DeliveryContent,
     max_continuations: u32,
     batch_deliveries: bool,
+    max_tool_concurrency: NonZeroUsize,
 }
 
 impl Service {
-    /// A service with no limit on the model calls one delivery may take, that continues up to 3
-    /// cut-off replies in a row.
-    pub fn new() -> Self {
+    /// A service that runs at most `max_tool_concurrency` tool calls at a time, with no limit on
+    /// the model calls one delivery may take, that continues up to 3 cut-off replies in a row.
+    pub fn new(max_tool_concurrency: NonZeroUsize) -> Self {
         Self {
             max_turns_per_delivery: None,
             delivery_content: DeliveryContent::default(),
             max_continuations: DEFAULT_MAX_CONTINUATIONS,
             batch_deliveries: false,
+            max_tool_concurrency,
         }
     }
 
@@ -97,12 +100,6 @@ impl Service {
     pub fn max_continuations(mut self, max: u32) -> Self {
         self.max_continuations = max;
         self
-    }
-}
-
-impl Default for Service {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -176,7 +173,7 @@ impl Service {
             }
             turns += 1;
             let request = session.build_request().await?;
-            let outcome = session.step(request).await?;
+            let outcome = session.step(request, self.max_tool_concurrency).await?;
             if let Action::Finish = continuations.next_action(session, &outcome).await? {
                 return Ok(outcome.message);
             }

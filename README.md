@@ -11,6 +11,7 @@ implement the ones most programs want.
 One agent with one typed tool, on any Anthropic-compatible API:
 
 ```rust
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use harness_anthropic::AnthropicBuilder;
@@ -45,8 +46,8 @@ impl Tool for Adder {
 async fn main() -> anyhow::Result<()> {
     let model = std::env::var("HARNESS_MODEL")?;
     let provider = AnthropicBuilder::from_env()?.model(model).max_tokens(16_000);
-    let agent =
-        Agent::new(Arc::new(provider.build()?), Arc::new(Chat::new())).tool(Arc::new(Adder));
+    let chat = Chat::new(NonZeroUsize::new(16).unwrap());
+    let agent = Agent::new(Arc::new(provider.build()?), Arc::new(chat)).tool(Arc::new(Adder));
 
     // NoopJournal keeps nothing; a JSONL or SQLite journal makes agents resumable.
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

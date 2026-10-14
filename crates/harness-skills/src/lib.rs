@@ -1,6 +1,7 @@
 //! Named skills with descriptions in the system prompt and full instructions loaded on demand.
 //!
 //! ```no_run
+//! use std::num::NonZeroUsize;
 //! use std::sync::Arc;
 //!
 //! use harness_core::Agent;
@@ -18,7 +19,7 @@
 //!     prompt: "Trace changed behavior through its callers. Report concrete failures.".into(),
 //! }])?;
 //! let provider = Arc::new(ScriptedProvider::new([]));
-//! let agent = Agent::new(provider, Arc::new(Chat::new()))
+//! let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
 //!     .instructions(skills.instructions("You are a Rust reviewer."))
 //!     .tool(Arc::new(skills));
 //! let harness = Harness::builder(Arc::new(NoopJournal)).build();

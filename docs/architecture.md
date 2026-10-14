@@ -59,7 +59,7 @@ flowchart LR
 What each connection promises:
 
 - **Journal.** Each durable event is journaled before it is emitted, and a message is journaled before the agent takes its next step. A failed write fails the agent. A journaled event whose tag this build does not know loads as `Event::Unknown` and saves back unchanged. Resuming is explicit: after a crash or shutdown, your program starts the agent again with `Harness::resume(id, agent)`, and the runtime rebuilds its history from the journal.
-- **Subscriptions.** `Harness::subscribe()` returns an `Events`, which receives every event emitted after it was created through a bounded queue. Each is an `Arc<Event>`, an enum with one variant per kind of event. A slow subscriber misses events, telemetry before durable events, and is told how many it missed; the agent never waits for it. Every subscription ends once `shutdown` has emitted the last event; shutdown does not wait for subscribers to handle them.
+- **Subscriptions.** `Harness::subscribe(capacity)` returns an `Events`, which receives every event emitted after it was created through a queue of that capacity. Each is an `Arc<Event>`, an enum with one variant per kind of event. A slow subscriber misses events, telemetry before durable events, and is told how many it missed; the agent never waits for it. Every subscription ends once `shutdown` has emitted the last event; shutdown does not wait for subscribers to handle them.
 - **Messages.** Agents reach each other by id, in memory. Harness runs in a single process; agents in other processes are out of scope.
 
 ## Crates
@@ -231,9 +231,10 @@ let harness = Harness::builder(journal)    // durable history
     .layer_spawn(budget.clone())            // every spawn in this runtime
     .layer_model(budget)                    // every model call in this runtime
     .build();
-let events = harness.subscribe();           // every event from now on
+let events = harness.subscribe(NonZeroUsize::new(1024).unwrap()); // every event from now on
 
-let agent = Agent::new(provider, Arc::new(Chat::new()))
+let chat = Chat::new(NonZeroUsize::new(16).unwrap());   // up to 16 tool calls at once
+let agent = Agent::new(provider, Arc::new(chat))
     .tool(Arc::new(ReadFileTool::new(std::env::current_dir()?)?))
     .layer_model(Arc::new(TurnLimit::new(16)))              // only this agent's model calls
     .layer_tool(Arc::new(Approval::new(approver)));         // only this agent's tool calls

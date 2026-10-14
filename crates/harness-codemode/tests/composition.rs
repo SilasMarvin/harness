@@ -1,6 +1,7 @@
 mod common;
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -22,7 +23,6 @@ use harness_core::Middleware;
 use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
-use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolCall;
 use harness_core::ToolCallReq;
@@ -86,7 +86,7 @@ struct Batch;
 impl Policy for Batch {
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let request = session.build_request().await?;
-        session.step(request).await?;
+        session.step(request, NonZeroUsize::new(2).unwrap()).await?;
         let results = session
             .history()
             .iter()
@@ -184,12 +184,8 @@ fn wrapper(vm: &Arc<Vm>, name: &str, tools: &[Arc<dyn DynTool>]) -> Result<Arc<d
     Ok(Arc::new(common::code_tool(vm.clone(), tools.to_vec()).name(name).build()?))
 }
 fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> Harness {
-    let mut builder = Harness::builder(journal.clone())
-        .config(RuntimeConfig {
-            max_tool_concurrency: std::num::NonZeroUsize::new(2).unwrap(),
-            ..Default::default()
-        })
-        .layer_tool(Arc::new(Audit(trace.clone(), "runtime")));
+    let mut builder =
+        Harness::builder(journal.clone()).layer_tool(Arc::new(Audit(trace.clone(), "runtime")));
     if rewrite {
         builder = builder.layer_tool(Arc::new(Rewrite));
     }

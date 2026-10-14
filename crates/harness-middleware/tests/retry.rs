@@ -1,5 +1,6 @@
 //! `Retry`: which failures are retried, and how attempts are reported.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,8 +28,9 @@ async fn a_transient_failure_is_retried_and_each_attempt_reported() {
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::provider_error(overloaded), Step::text("ok")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let rx = harness.subscribe();
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_model(retry());
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+        .layer_model(retry());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "ok");
     assert_eq!(provider.calls(), 2);
@@ -50,7 +52,8 @@ async fn a_transient_failure_is_retried_and_each_attempt_reported() {
 async fn a_permanent_failure_is_not_retried_and_attempts_are_bounded() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(ScriptedProvider::new(vec![Step::error("bad request")]));
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_model(retry());
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+        .layer_model(retry());
     let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
     assert!(result.is_err());
     assert_eq!(provider.calls(), 1);
@@ -58,7 +61,8 @@ async fn a_permanent_failure_is_not_retried_and_attempts_are_bounded() {
     let busy = || Step::provider_error(ProviderError::new(ProviderErrorKind::RateLimited, "slow"));
     let provider =
         Arc::new(ScriptedProvider::new(vec![busy(), busy(), busy(), Step::text("never")]));
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_model(retry());
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+        .layer_model(retry());
     let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
     assert!(matches!(result, Err(harness_core::Error::Provider(_))), "got: {result:?}");
     assert_eq!(provider.calls(), 3);
@@ -71,9 +75,10 @@ async fn an_interrupt_during_the_backoff_ends_the_call_without_retrying() {
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::provider_error(overloaded), Step::text("ok")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut events = harness.subscribe();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let slow = Retry::new().max_attempts(3).backoff(Duration::from_secs(3600), Duration::MAX);
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_model(Arc::new(slow));
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+        .layer_model(Arc::new(slow));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptFailed(_)) {}
     handle.interrupt();

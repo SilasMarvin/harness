@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -394,7 +395,7 @@ impl harness_core::Policy for Answer {
             return Ok(answer.clone());
         }
         let request = session.build_request().await?;
-        Ok(session.step(request).await?.message)
+        Ok(session.step(request, NonZeroUsize::new(16).unwrap()).await?.message)
     }
 }
 

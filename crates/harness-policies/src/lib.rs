@@ -27,6 +27,7 @@ mod collaborative;
 mod service;
 mod structured;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -56,12 +57,14 @@ pub use structured::StructuredOutput;
 #[derive(Clone, Debug)]
 pub struct Chat {
     max_continuations: u32,
+    max_tool_concurrency: NonZeroUsize,
 }
 
 impl Chat {
-    /// A policy that continues up to 3 cut-off replies in a row.
-    pub fn new() -> Self {
-        Self { max_continuations: DEFAULT_MAX_CONTINUATIONS }
+    /// A policy that runs at most `max_tool_concurrency` tool calls at a time and continues up to
+    /// 3 cut-off replies in a row.
+    pub fn new(max_tool_concurrency: NonZeroUsize) -> Self {
+        Self { max_continuations: DEFAULT_MAX_CONTINUATIONS, max_tool_concurrency }
     }
 
     /// Continue at most `max` replies in a row cut off at the output token limit; see
@@ -69,12 +72,6 @@ impl Chat {
     pub fn max_continuations(mut self, max: u32) -> Self {
         self.max_continuations = max;
         self
-    }
-}
-
-impl Default for Chat {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -86,26 +83,29 @@ impl Policy for Chat {
             Start::Answered(answer) => Ok(answer),
             Start::Failed(stop) => Err(Error::UnexpectedStop(stop)),
             Start::Pending { .. } => {
-                run_until_end_turn(session, self.max_continuations, |_| {}).await
+                let (max, concurrency) = (self.max_continuations, self.max_tool_concurrency);
+                run_until_end_turn(session, max, concurrency, |_| {}).await
             }
         }
     }
 }
 
 /// Step the session until [`Continuations::next_action`] says the turn is over, continuing at most
-/// `max_continuations` cut-off replies in a row, and return the final reply. Each request is passed
+/// `max_continuations` cut-off replies in a row and running at most `max_tool_concurrency` tool
+/// calls at a time, and return the final reply. Each request is passed
 /// to `shape` before it is sent, as to add a message or narrow its tools; only the request changes,
 /// not the history. Pass `|_| {}` to send requests as built.
 pub async fn run_until_end_turn(
     session: &mut Session,
     max_continuations: u32,
+    max_tool_concurrency: NonZeroUsize,
     mut shape: impl FnMut(&mut Request),
 ) -> Result<Arc<Message>> {
     let mut continuations = Continuations::new(max_continuations);
     loop {
         let mut request = session.build_request().await?;
         shape(&mut request);
-        let outcome = session.step(request).await?;
+        let outcome = session.step(request, max_tool_concurrency).await?;
         if let Action::Finish = continuations.next_action(session, &outcome).await? {
             return Ok(outcome.message);
         }

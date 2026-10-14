@@ -1,6 +1,7 @@
 //! Session invariants: every tool use in the history gets answered, the history stays valid
 //! provider input, and agents emit only their own telemetry.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -38,7 +39,7 @@ struct StepOnce;
 impl Policy for StepOnce {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let request = session.build_request().await?;
-        Ok(session.step(request).await?.message)
+        Ok(session.step(request, NonZeroUsize::new(16).unwrap()).await?.message)
     }
 }
 
@@ -101,7 +102,7 @@ impl Policy for ShapedStep {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut request = session.build_request().await?;
         (self.0)(&mut request);
-        session.step(request).await?;
+        session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         Ok(session.history().last().unwrap().clone())
     }
 }
@@ -117,7 +118,7 @@ impl Policy for CommitEdited {
         let mut edited = session.sample(request).await?;
         edited.message = Arc::new((*edited.message).clone());
         session.commit(&edited).await?;
-        session.dispatch().await?;
+        session.dispatch(NonZeroUsize::new(16).unwrap()).await?;
         Ok(session.history().last().unwrap().clone())
     }
 }
@@ -131,9 +132,9 @@ impl Policy for PushAfterNarrowed {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut request = session.build_request().await?;
         request.tools.retain(|t| t.name == "noop");
-        session.step(request).await?;
+        session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         session.push(echo_use("c2")).await?;
-        session.dispatch().await?;
+        session.dispatch(NonZeroUsize::new(16).unwrap()).await?;
         Ok(session.history().last().unwrap().clone())
     }
 }
@@ -146,7 +147,7 @@ impl Policy for CommitBuilt {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let usage = harness_core::Usage::default();
         session.commit(&Outcome::new(Arc::new(echo_use("c1")), StopReason::ToolUse, usage)).await?;
-        session.dispatch().await?;
+        session.dispatch(NonZeroUsize::new(16).unwrap()).await?;
         Ok(session.history().last().unwrap().clone())
     }
 }
@@ -290,7 +291,7 @@ impl harness_core::CustomEvent for Progress {
 #[tokio::test(flavor = "multi_thread")]
 async fn emit_sends_the_agents_custom_event_as_telemetry() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut events = harness.subscribe();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let cx = Cx::for_test(&harness);
 
     cx.emit(&Progress { done: 3 }).unwrap();
@@ -325,7 +326,7 @@ impl Policy for CallUntilOk {
 async fn a_failed_call_counts_no_turn_and_reports_the_turn_it_attempted() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::error("boom"), Step::text("ok")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(CallUntilOk));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "0,1");
@@ -351,7 +352,7 @@ async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
     ]));
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(StepOnce)).tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
@@ -411,7 +412,7 @@ async fn sample_calls_the_model_without_appending() {
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::text("a").usage(usage), Step::text("b")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(SampleTwice));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "b");
@@ -469,7 +470,7 @@ async fn concurrent_samples_number_their_attempts_separately_and_commit_keeps_us
     ]));
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(TwoSamples)).layer_model(Arc::new(FailFirstAttempt));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
@@ -623,7 +624,8 @@ impl Policy for AnswerThreeWays {
         session.push(Message::tool_results(vec![pushed])).await?;
         assert_eq!(results(session, &outcome), [("p".into(), "pushed".into(), false)]);
 
-        assert!(matches!(session.dispatch().await, Err(Error::Cancelled)));
+        let one_at_a_time = NonZeroUsize::MIN;
+        assert!(matches!(session.dispatch(one_at_a_time).await, Err(Error::Cancelled)));
         assert_eq!(
             results(session, &outcome),
             [
@@ -647,11 +649,7 @@ async fn tool_results_answer_a_reply_in_tool_use_order_however_each_was_added() 
         ])
     };
     let provider = Arc::new(ScriptedProvider::new(vec![uses(), uses()]));
-    let one_at_a_time = harness_core::RuntimeConfig {
-        max_tool_concurrency: std::num::NonZeroUsize::MIN,
-        ..Default::default()
-    };
-    let harness = Harness::builder(Arc::new(NoopJournal)).config(one_at_a_time).build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let entered = Arc::new(tokio::sync::Notify::new());
     let agent = Agent::new(provider, Arc::new(AnswerThreeWays))
         .tool(Arc::new(EchoTool))

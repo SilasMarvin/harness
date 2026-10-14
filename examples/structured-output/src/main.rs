@@ -8,6 +8,7 @@
 //! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
 //! - `HARNESS_MODEL` (required): model id
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -46,9 +47,11 @@ async fn main() -> Result<()> {
     let city = std::env::args().nth(1).unwrap_or_else(|| "Lisbon".to_string());
 
     let policy =
-        StructuredOutput::<Itinerary>::new().check(|itinerary, _| match itinerary.days.len() {
-            DAYS => Ok(()),
-            n => Err(format!("the itinerary has {n} days; it must have exactly {DAYS}")),
+        StructuredOutput::<Itinerary>::new(NonZeroUsize::new(16).unwrap()).check(|itinerary, _| {
+            match itinerary.days.len() {
+                DAYS => Ok(()),
+                n => Err(format!("the itinerary has {n} days; it must have exactly {DAYS}")),
+            }
         });
     let agent = Agent::new(provider, Arc::new(policy));
 

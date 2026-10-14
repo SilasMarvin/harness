@@ -8,6 +8,7 @@
 //! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
 //! - `HARNESS_MODEL` (required): model id
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -39,10 +40,12 @@ async fn main() -> Result<()> {
         Arc::new(AnthropicBuilder::from_env()?.model(model).max_tokens(16_000).build()?);
 
     let review = Arc::new(ReviewTool::new(provider.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
-    let agent = Agent::new(provider, Arc::new(Chat::new())).name("main").tool(review);
+    let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+        .name("main")
+        .tool(review);
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let printer = print_events(harness.subscribe(), "");
+    let printer = print_events(harness.subscribe(NonZeroUsize::new(1024).unwrap()), "");
 
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;

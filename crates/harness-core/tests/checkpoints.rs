@@ -1,5 +1,6 @@
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -103,7 +104,7 @@ async fn resumed_and_uninterrupted_context_counters_and_suffix_are_equivalent() 
     assert!(!raw.iter().any(|m| m.text() == "summary"), "raw projection ignores checkpoint events");
     let rebuilt = serde_json::to_value(history(journal.records()).unwrap()).unwrap();
     let resumed = Harness::builder(journal).build();
-    let mut events = resumed.subscribe();
+    let mut events = resumed.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new(vec![Step::text("next")])), Arc::new(Continue))
             .instructions("trusted");
@@ -395,7 +396,10 @@ impl Policy for FaultPolicy {
             params: ModelParams::default(),
         };
         assert!(matches!(session.sample(request).await, Err(Error::Journal(_))));
-        assert!(matches!(session.dispatch().await, Err(Error::Journal(_))));
+        assert!(matches!(
+            session.dispatch(NonZeroUsize::new(16).unwrap()).await,
+            Err(Error::Journal(_))
+        ));
         assert!(matches!(session.build_request().await, Err(Error::Journal(_))));
         let proposed = replacement(session);
         assert!(matches!(session.checkpoint_context(proposed).await, Err(Error::Journal(_))));

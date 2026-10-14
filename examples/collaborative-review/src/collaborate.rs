@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use harness_core::Agent;
@@ -61,7 +62,9 @@ impl Tool for ReviewTool {
             return Err(ToolError::message("task must be non-empty"));
         }
 
-        let policy: Arc<dyn Policy> = Arc::new(Collaborative::new().exit_on_tool("finish_review"));
+        let policy: Arc<dyn Policy> = Arc::new(
+            Collaborative::new(NonZeroUsize::new(16).unwrap()).exit_on_tool("finish_review"),
+        );
 
         // Each agent needs the other's id as a peer before either is spawned.
         let m1 = cx.mailbox();

@@ -29,7 +29,7 @@ Compaction belongs in context middleware, not in each policy. `Session::build_re
 
 ```rust,ignore
 let request = session.build_request().await?;
-let outcome = session.step(request).await?;
+let outcome = session.step(request, NonZeroUsize::new(16).unwrap()).await?;
 ```
 
 `sample` and `step` take whatever request they're given and never run context middleware. A policy that hand-builds a request, such as a summarizer's own prompt, bypasses compaction deliberately.

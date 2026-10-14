@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,7 +35,10 @@ async fn run(policy: Arc<dyn Policy>, steps: Vec<Step>) -> (Result<Arc<Message>>
 }
 
 fn policies() -> [(&'static str, Arc<dyn Policy>); 2] {
-    [("chat", Arc::new(Chat::new())), ("collaborative", Arc::new(Collaborative::new()))]
+    [
+        ("chat", Arc::new(Chat::new(NonZeroUsize::new(16).unwrap()))),
+        ("collaborative", Arc::new(Collaborative::new(NonZeroUsize::new(16).unwrap()))),
+    ]
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -78,8 +82,11 @@ async fn pause_calls_the_model_again() {
 
 fn bounded(max: u32) -> [(&'static str, Arc<dyn Policy>); 2] {
     [
-        ("chat", Arc::new(Chat::new().max_continuations(max))),
-        ("collaborative", Arc::new(Collaborative::new().max_continuations(max))),
+        ("chat", Arc::new(Chat::new(NonZeroUsize::new(16).unwrap()).max_continuations(max))),
+        (
+            "collaborative",
+            Arc::new(Collaborative::new(NonZeroUsize::new(16).unwrap()).max_continuations(max)),
+        ),
     ]
 }
 
@@ -110,7 +117,11 @@ async fn cut_off_replies_past_the_bound_fail() {
             assert_eq!(calls, steps, "{name}");
         }
     }
-    let (result, calls) = run(Arc::new(Chat::new()), (0..4).map(|_| cut_off("x")).collect()).await;
+    let (result, calls) = run(
+        Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
+        (0..4).map(|_| cut_off("x")).collect(),
+    )
+    .await;
     assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::MaxTokens))));
     assert_eq!(calls, 4, "3 continuations by default");
 }
@@ -206,13 +217,14 @@ async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
 async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_again() {
     let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
     for (first, expected) in [(Step::text("done"), Ok("done")), (cut_short(), Err(()))] {
-        let chat = Chat::new().max_continuations(0);
+        let chat = Chat::new(NonZeroUsize::new(16).unwrap()).max_continuations(0);
         let agent = Agent::new(Arc::new(ScriptedProvider::new(vec![first])), Arc::new(chat));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let first_result = handle.join().await.map(|m| m.text());
 
         let provider = Arc::new(ScriptedProvider::new(Vec::new()));
-        let resumed = Agent::new(provider.clone(), Arc::new(Chat::new()));
+        let resumed =
+            Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())));
         let mut resumed = harness.resume(handle.id(), resumed).execute().await.unwrap();
         let result = resumed.join().await;
         assert_eq!(provider.calls(), 0, "the journaled reply is read, not asked for again");
@@ -225,7 +237,10 @@ async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_agai
         }
     }
 
-    let empty = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Chat::new()));
+    let empty = Agent::new(
+        Arc::new(ScriptedProvider::new(Vec::new())),
+        Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
+    );
     let mut empty = harness.spawn(empty).execute().await.unwrap();
     assert!(matches!(empty.join().await, Err(Error::Policy(_))));
     harness.shutdown().await;
@@ -241,7 +256,7 @@ async fn a_tool_use_stop_without_tool_uses_fails() {
         Arc::new(ScriptedProvider::new(vec![Step::text("hmm").stop(StopReason::ToolUse)]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness
-        .spawn(Agent::new(provider, Arc::new(Chat::new())))
+        .spawn(Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap()))))
         .prompt("go")
         .execute()
         .await

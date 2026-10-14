@@ -7,6 +7,7 @@
 //! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
 //! - `HARNESS_MODEL` (required): model id
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -105,7 +106,7 @@ async fn main() -> Result<()> {
 
     let notepad = Arc::new(Notepad::default());
 
-    let agent = Agent::new(provider, Arc::new(Chat::new()))
+    let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
         .tool(Arc::new(FileSize))
         .tool(notepad.clone())
         .layer_model(Arc::new(TurnLimit::new(8)));

@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::INTERRUPTED;
 use common::ToolLoop;
+use common::ToolLoopAt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
@@ -28,7 +29,6 @@ use harness_core::NoopJournal;
 use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
-use harness_core::RuntimeConfig;
 use harness_core::ToolCall;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
@@ -93,10 +93,8 @@ fn results(messages: &[Arc<Message>]) -> Vec<(String, String, bool)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder(journal.clone())
-        .config(RuntimeConfig { max_tool_concurrency: NonZeroUsize::MIN, ..Default::default() })
-        .build();
-    let mut events = harness.subscribe();
+    let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let b_entered = Arc::new(Notify::new());
     let b_release = Arc::new(Notify::new());
     let c_entered = Arc::new(AtomicBool::new(false));
@@ -105,11 +103,12 @@ async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued()
         ("b", "controlled", json!({"id":"b"})),
         ("c", "controlled", json!({"id":"c"})),
     ])]));
-    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(GatedCalls {
-        b_entered: b_entered.clone(),
-        b_release,
-        c_entered: c_entered.clone(),
-    }));
+    let agent =
+        Agent::new(provider, Arc::new(ToolLoopAt(NonZeroUsize::MIN))).tool(Arc::new(GatedCalls {
+            b_entered: b_entered.clone(),
+            b_release,
+            c_entered: c_entered.clone(),
+        }));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let b_started =
         tokio::time::timeout(Duration::from_secs(2), b_entered.notified()).await.is_ok();
@@ -256,13 +255,8 @@ async fn result_waits_for_outer_middleware_and_persists_its_output() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reversed_completions_are_appended_once_in_observed_completion_order() {
     let journal = Arc::new(MemoryJournal::new());
-    let harness = Harness::builder(journal.clone())
-        .config(RuntimeConfig {
-            max_tool_concurrency: NonZeroUsize::new(2).unwrap(),
-            ..Default::default()
-        })
-        .build();
-    let mut events = harness.subscribe();
+    let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let provider = Arc::new(ScriptedProvider::new([
@@ -272,11 +266,12 @@ async fn reversed_completions_are_appended_once_in_observed_completion_order() {
         ]),
         Step::text("done"),
     ]));
-    let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(GatedCalls {
-        b_entered: entered.clone(),
-        b_release: release.clone(),
-        c_entered: Arc::new(AtomicBool::new(false)),
-    }));
+    let agent = Agent::new(provider.clone(), Arc::new(ToolLoopAt(NonZeroUsize::new(2).unwrap())))
+        .tool(Arc::new(GatedCalls {
+            b_entered: entered.clone(),
+            b_release: release.clone(),
+            c_entered: Arc::new(AtomicBool::new(false)),
+        }));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let reached = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.is_ok();
     let early = tokio::time::timeout(Duration::from_secs(2), async {
@@ -474,11 +469,10 @@ async fn held_result_append_survives_stop(shutdown: bool) {
         fail_after_commit: false,
     });
     let _release = ReleaseAppend(journal.clone());
-    let harness = Harness::builder(journal.clone())
-        .config(RuntimeConfig { max_tool_concurrency: NonZeroUsize::MIN, ..Default::default() })
-        .build();
+    let harness = Harness::builder(journal.clone()).build();
     let provider = two_echoes();
-    let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
+    let agent = Agent::new(provider.clone(), Arc::new(ToolLoopAt(NonZeroUsize::MIN)))
+        .tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let reached =
         tokio::time::timeout(Duration::from_secs(2), journal.entered.notified()).await.is_ok();
@@ -531,11 +525,12 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
         fail_after_commit: true,
     });
     let _release = ReleaseAppend(journal.clone());
-    let harness = Harness::builder(journal.clone())
-        .config(RuntimeConfig { max_tool_concurrency: NonZeroUsize::MIN, ..Default::default() })
-        .build();
+    let harness = Harness::builder(journal.clone()).build();
     let mut handle = harness
-        .spawn(Agent::new(two_echoes(), Arc::new(ToolLoop)).tool(Arc::new(EchoTool)))
+        .spawn(
+            Agent::new(two_echoes(), Arc::new(ToolLoopAt(NonZeroUsize::MIN)))
+                .tool(Arc::new(EchoTool)),
+        )
         .prompt("go")
         .execute()
         .await
@@ -594,17 +589,12 @@ async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first(
         fail_after_commit: false,
     });
     let _release = ReleaseAppend(journal.clone());
-    let harness = Harness::builder(journal.clone())
-        .config(RuntimeConfig {
-            max_tool_concurrency: NonZeroUsize::new(2).unwrap(),
-            ..Default::default()
-        })
-        .build();
+    let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([Step::tool_calls(vec![
         ("a", "echo", json!({"text":"a"})),
         ("b", "stopped", json!({})),
     ])]));
-    let agent = Agent::new(provider, Arc::new(ToolLoop))
+    let agent = Agent::new(provider, Arc::new(ToolLoopAt(NonZeroUsize::new(2).unwrap())))
         .tool(Arc::new(EchoTool))
         .tool(Arc::new(StoppedByShutdown));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -657,12 +647,7 @@ impl DynTool for Gated {
 
 #[tokio::test]
 async fn no_more_calls_run_at_once_than_the_concurrency_limit() {
-    let harness = Harness::builder(Arc::new(NoopJournal))
-        .config(RuntimeConfig {
-            max_tool_concurrency: NonZeroUsize::new(2).unwrap(),
-            ..Default::default()
-        })
-        .build();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let gated = Arc::new(Gated::default());
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_calls(vec![
@@ -672,7 +657,8 @@ async fn no_more_calls_run_at_once_than_the_concurrency_limit() {
         ]),
         Step::text("done"),
     ]));
-    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(gated.clone());
+    let agent = Agent::new(provider, Arc::new(ToolLoopAt(NonZeroUsize::new(2).unwrap())))
+        .tool(gated.clone());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     while gated.calls.lock().unwrap().len() < 2 {
         tokio::task::yield_now().await;
@@ -697,10 +683,14 @@ impl harness_core::Policy for Redispatch {
     async fn run(&self, session: &mut harness_core::Session) -> Result<Arc<harness_core::Message>> {
         let request = session.build_request().await?;
         session.call(request).await?;
-        let first = tokio::time::timeout(Duration::from_millis(50), session.dispatch()).await;
+        let first = tokio::time::timeout(
+            Duration::from_millis(50),
+            session.dispatch(NonZeroUsize::new(16).unwrap()),
+        )
+        .await;
         assert!(first.is_err(), "the slow call holds the first dispatch");
         assert_eq!(session.unanswered_tool_uses().len(), 1);
-        session.dispatch().await?;
+        session.dispatch(NonZeroUsize::new(16).unwrap()).await?;
         let request = session.build_request().await?;
         Ok(session.call(request).await?.message)
     }

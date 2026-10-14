@@ -27,8 +27,7 @@ use crate::event::Lagged;
 /// each agent's order, ending once [`Harness::shutdown`](crate::Harness::shutdown) has emitted the
 /// last event. Read it with [`recv`](Self::recv) or as a [`Stream`].
 ///
-/// A slow subscriber never blocks agents. Its queue holds
-/// [`RuntimeConfig::subscription_capacity`](crate::RuntimeConfig::subscription_capacity) events;
+/// A slow subscriber never blocks agents. Its queue holds the capacity it was subscribed with;
 /// when it overflows, the subscription misses events, telemetry before durable events and oldest
 /// first, and next receives a [`Lagged`] saying how many. Dropping it unsubscribes.
 pub struct Events {
@@ -185,12 +184,11 @@ impl Queue {
 pub(crate) struct EventBus {
     /// `None` once closed.
     subscribers: parking_lot::Mutex<Option<Vec<Weak<Queue>>>>,
-    capacity: NonZeroUsize,
 }
 
 impl EventBus {
-    pub(crate) fn new(capacity: NonZeroUsize) -> Self {
-        Self { subscribers: parking_lot::Mutex::new(Some(Vec::new())), capacity }
+    pub(crate) fn new() -> Self {
+        Self { subscribers: parking_lot::Mutex::new(Some(Vec::new())) }
     }
 
     /// Queue `ev` for every live subscription, forgetting dropped ones. Does nothing once closed.
@@ -212,10 +210,10 @@ impl EventBus {
         }
     }
 
-    /// A subscription to every event emitted from now on; one that has already ended if the bus
-    /// is closed.
-    pub(crate) fn subscribe(&self) -> Events {
-        let queue = Arc::new(Queue::new(self.capacity));
+    /// A subscription to every event emitted from now on, queueing up to `capacity` of them; one
+    /// that has already ended if the bus is closed.
+    pub(crate) fn subscribe(&self, capacity: NonZeroUsize) -> Events {
+        let queue = Arc::new(Queue::new(capacity));
         match self.subscribers.lock().as_mut() {
             Some(subscribers) => subscribers.push(Arc::downgrade(&queue)),
             None => queue.close().run(),
@@ -385,9 +383,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_subscription_sees_only_later_events_and_ends_after_close() {
-        let bus = EventBus::new(cap(4));
+        let bus = EventBus::new();
         bus.emit(ev());
-        let mut events = bus.subscribe();
+        let mut events = bus.subscribe(cap(4));
         let later = ev();
         bus.emit(later.clone());
         bus.close();
@@ -398,15 +396,15 @@ mod tests {
             matches!(events.recv().await, Err(Error::Closed)),
             "an ended subscription stays ended"
         );
-        let after = bus.subscribe().recv().await;
+        let after = bus.subscribe(cap(4)).recv().await;
         assert!(matches!(after, Err(Error::Closed)), "a subscription after close has ended");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dropped_subscription_is_forgotten() {
-        let bus = EventBus::new(cap(4));
-        let kept = bus.subscribe();
-        drop(bus.subscribe());
+        let bus = EventBus::new();
+        let kept = bus.subscribe(cap(4));
+        drop(bus.subscribe(cap(4)));
         bus.emit(ev());
         assert_eq!(bus.subscribers.lock().as_ref().unwrap().len(), 1);
         drop(kept);

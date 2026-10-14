@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,7 +37,7 @@ async fn chat_emits_expected_event_sequence() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").streamed()]));
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
 
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -64,7 +65,7 @@ async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
     ]));
     let journal = Arc::new(harness_testing::MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
@@ -86,7 +87,7 @@ async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
 async fn each_attempt_reports_the_providers_model() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let rx = harness.subscribe();
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();

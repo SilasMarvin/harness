@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,8 +26,8 @@ fn text(text: &str) -> Content {
 async fn a_service_ends_when_its_inbox_is_closed() {
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let rx = harness.subscribe();
-    let agent = Agent::new(provider, Arc::new(Service::new()));
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let agent = Agent::new(provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let handle = harness.spawn(agent).execute().await.unwrap();
     handle.close();
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
@@ -40,9 +41,9 @@ async fn service_two_agents_exchange_messages() {
     let b_provider = Arc::new(ScriptedProvider::new(vec![Step::text("reply-b")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let rx = harness.subscribe();
-    let a_agent = Agent::new(a_provider, Arc::new(Service::new()));
-    let b_agent = Agent::new(b_provider, Arc::new(Service::new()));
+    let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let a_agent = Agent::new(a_provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
+    let b_agent = Agent::new(b_provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let a_handle = harness.spawn(a_agent).execute().await.unwrap();
     let b_handle = harness.spawn(b_agent).execute().await.unwrap();
     let a_id = a_handle.id();
@@ -78,7 +79,9 @@ async fn service_calls_model_again_after_tool_dispatch() {
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let agent = Agent::new(provider.clone(), Arc::new(Service::new())).tool(Arc::new(EchoTool));
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Service::new(NonZeroUsize::new(16).unwrap())))
+            .tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     main.send(handle.id(), text("use echo")).unwrap();
     main.close(handle.id()).unwrap();
@@ -97,7 +100,10 @@ async fn close_then_join_ends_a_service_after_its_queued_work() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("answered")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let handle = harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await;
+    let handle = harness
+        .spawn(Agent::new(provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap()))))
+        .execute()
+        .await;
     let mut handle = handle.unwrap();
     main.send(handle.id(), text("question")).unwrap();
     handle.close();
@@ -118,7 +124,10 @@ async fn a_service_answers_requests_and_keeps_serving_after_a_failed_turn() {
         Arc::new(ScriptedProvider::new(vec![Step::error("boom"), Step::text("answered")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let service = harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await;
+    let service = harness
+        .spawn(Agent::new(provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap()))))
+        .execute()
+        .await;
     let service = service.unwrap();
     let to = service.id();
 
@@ -140,8 +149,11 @@ async fn max_turns_per_delivery_fails_only_that_delivery() {
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let agent = Agent::new(provider, Arc::new(Service::new().max_turns_per_delivery(1)))
-        .tool(Arc::new(EchoTool));
+    let agent = Agent::new(
+        provider,
+        Arc::new(Service::new(NonZeroUsize::new(16).unwrap()).max_turns_per_delivery(1)),
+    )
+    .tool(Arc::new(EchoTool));
     let service = harness.spawn(agent).execute().await.unwrap();
     let to = service.id();
 
@@ -161,7 +173,8 @@ async fn a_service_answers_its_seed_before_any_delivery() {
         Arc::new(ScriptedProvider::new(vec![Step::text("seed answered"), Step::text("second")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let service = harness.spawn(agent).prompt("first").execute().await.unwrap();
     let reply = main.request(service.id(), text("next"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "second");
@@ -176,14 +189,15 @@ async fn a_service_answers_its_seed_before_any_delivery() {
 async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("served")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut events = harness.subscribe();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     let to = mailbox.id();
     let gave_up = main.request(to, text("early"), Duration::from_millis(10)).await;
     assert!(matches!(gave_up, Err(harness_core::Error::TimedOut)));
 
-    let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let service = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
     let reply = main.request(to, text("late"), Duration::from_secs(3)).await.unwrap();
     assert_eq!(reply.text(), "served");
@@ -220,14 +234,15 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_serves_past_it_if_that
         }])),
     ];
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("seed answered")]));
-    let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let mut service = harness.spawn(agent).seed(interrupted.clone()).execute().await.unwrap();
     service.close();
     assert_eq!(service.join().await.unwrap().text(), "seed answered");
     assert_eq!(provider.calls(), 1);
 
     let failing = Arc::new(ScriptedProvider::new(vec![Step::error("boom"), Step::text("next")]));
-    let agent = Agent::new(failing, Arc::new(Service::new()));
+    let agent = Agent::new(failing, Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let mut service = harness.spawn(agent).seed(interrupted).execute().await.unwrap();
     let reply = harness.endpoint().request(service.id(), text("q"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "next", "a failed seed is served past");
@@ -243,7 +258,7 @@ async fn a_service_serves_past_a_prompt_whose_turn_fails() {
         Step::text("answered"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let policy = Service::new().max_turns_per_delivery(1);
+    let policy = Service::new(NonZeroUsize::new(16).unwrap()).max_turns_per_delivery(1);
     let agent = Agent::new(provider, Arc::new(policy)).tool(Arc::new(EchoTool));
     let mut service = harness.spawn(agent).prompt("loop").execute().await.unwrap();
     let reply = harness.endpoint().request(service.id(), text("q"), Duration::from_secs(3)).await;
@@ -268,13 +283,17 @@ async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
     ] {
         let provider =
             Arc::new(ScriptedProvider::new([Step::text("saved reply").stop(stop.clone())]));
-        let agent = Agent::new(provider, Arc::new(Service::new().max_continuations(0)));
+        let agent = Agent::new(
+            provider,
+            Arc::new(Service::new(NonZeroUsize::new(16).unwrap()).max_continuations(0)),
+        );
         let mut first = harness.spawn(agent).prompt("go").execute().await.unwrap();
         first.close();
         let first_result = first.join().await;
 
         let provider = Arc::new(ScriptedProvider::new([]));
-        let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+        let agent =
+            Agent::new(provider.clone(), Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
         let mut resumed = harness.resume(first.id(), agent).execute().await.unwrap();
         resumed.close();
         let resumed_result = resumed.join().await;
@@ -300,8 +319,11 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
     let harness = Harness::builder(Arc::new(harness_testing::MemoryJournal::new())).build();
     let provider =
         Arc::new(ScriptedProvider::new([Step::text("refused").stop(StopReason::Refusal)]));
-    let mut first =
-        harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await.unwrap();
+    let mut first = harness
+        .spawn(Agent::new(provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap()))))
+        .execute()
+        .await
+        .unwrap();
     let failed = harness.endpoint().request(first.id(), text("one"), Duration::from_secs(3)).await;
     assert!(matches!(failed, Err(harness_core::Error::ErrorReply(_))));
     first.close();
@@ -309,7 +331,10 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("two answered")]));
     let mut resumed = harness
-        .resume(first.id(), Agent::new(provider.clone(), Arc::new(Service::new())))
+        .resume(
+            first.id(),
+            Agent::new(provider.clone(), Arc::new(Service::new(NonZeroUsize::new(16).unwrap()))),
+        )
         .execute()
         .await
         .unwrap();
@@ -329,7 +354,9 @@ fn rate_limited() -> Step {
 async fn a_service_with_only_instructions_waits_for_a_delivery() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("hello")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let agent = Agent::new(provider.clone(), Arc::new(Service::new())).instructions("be brief");
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Service::new(NonZeroUsize::new(16).unwrap())))
+            .instructions("be brief");
     let service = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
@@ -347,14 +374,15 @@ async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
     let harness = Harness::builder(Arc::new(harness_testing::MemoryJournal::new())).build();
     let main = harness.endpoint();
     let provider = Arc::new(ScriptedProvider::new([rate_limited()]));
-    let agent = Agent::new(provider, Arc::new(Service::new()));
+    let agent = Agent::new(provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let mut first = harness.spawn(agent).execute().await.unwrap();
     main.send(first.id(), text("one")).unwrap();
     first.close();
     first.join().await.unwrap();
 
     let provider = Arc::new(ScriptedProvider::new([rate_limited(), Step::text("two answered")]));
-    let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
+    let agent =
+        Agent::new(provider.clone(), Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let mut resumed = harness.resume(first.id(), agent).execute().await.unwrap();
     let reply = main.request(resumed.id(), text("two"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "two answered");
@@ -370,13 +398,14 @@ async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
 async fn a_resumed_service_serves_past_the_input_it_was_resumed_with_when_it_fails() {
     let harness = Harness::builder(Arc::new(harness_testing::MemoryJournal::new())).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("first answered")]));
-    let agent = Agent::new(provider, Arc::new(Service::new()));
+    let agent = Agent::new(provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let mut first = harness.spawn(agent).prompt("first").execute().await.unwrap();
     first.close();
     first.join().await.unwrap();
 
     let provider = ScriptedProvider::new([rate_limited(), Step::text("answered")]);
-    let agent = Agent::new(Arc::new(provider), Arc::new(Service::new()));
+    let agent =
+        Agent::new(Arc::new(provider), Arc::new(Service::new(NonZeroUsize::new(16).unwrap())));
     let resumed = harness.resume(first.id(), agent).prompt("again").execute().await.unwrap();
     let reply = harness.endpoint().request(resumed.id(), text("q"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "answered");
@@ -388,7 +417,8 @@ async fn a_service_appends_the_content_its_delivery_hook_builds() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let policy = Service::new().delivery_content(|d| text(&format!("{}: {}", d.from(), d.text())));
+    let policy = Service::new(NonZeroUsize::new(16).unwrap())
+        .delivery_content(|d| text(&format!("{}: {}", d.from(), d.text())));
     let service = harness.spawn(Agent::new(provider.clone(), Arc::new(policy))).execute().await;
     let reply = main.request(service.unwrap().id(), text("hi"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "hello");
@@ -407,7 +437,10 @@ async fn a_service_continues_a_cut_off_reply_up_to_the_bound() {
             Step::text("tial"),
         ]));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
-        let agent = Agent::new(provider, Arc::new(Service::new().max_continuations(max)));
+        let agent = Agent::new(
+            provider,
+            Arc::new(Service::new(NonZeroUsize::new(16).unwrap()).max_continuations(max)),
+        );
         let service = harness.spawn(agent).execute().await.unwrap();
         let reply =
             harness.endpoint().request(service.id(), text("q"), Duration::from_secs(3)).await;
@@ -433,7 +466,11 @@ async fn a_batching_service_serves_every_queued_delivery_in_one_turn() {
         let main = harness.endpoint();
         let mailbox = harness.mailbox();
         main.send(mailbox.id(), text("a")).unwrap();
-        let policy = if batch { Service::new().batch_deliveries() } else { Service::new() };
+        let policy = if batch {
+            Service::new(NonZeroUsize::new(16).unwrap()).batch_deliveries()
+        } else {
+            Service::new(NonZeroUsize::new(16).unwrap())
+        };
         let agent = Agent::new(provider.clone(), Arc::new(policy));
         let (b, c, _service) = tokio::join!(
             main.request(mailbox.id(), text("b"), Duration::from_secs(3)),
