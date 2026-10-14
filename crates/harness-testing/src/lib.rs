@@ -268,7 +268,23 @@ impl MemoryJournal {
 
 #[async_trait]
 impl Journal for MemoryJournal {
+    /// Fails with [`Error::Journal`], storing nothing, for an event that is not durable or that
+    /// belongs to no agent.
     async fn append(&self, events: &[Arc<Event>]) -> harness_core::Result<()> {
+        for event in events {
+            let refuse = |why: &str| {
+                Error::Journal(format!(
+                    "MemoryJournal: `{}` {why} and cannot be journaled",
+                    event.tag()
+                ))
+            };
+            if event.agent().is_none() {
+                return Err(refuse("belongs to no agent"));
+            }
+            if !event.durable() {
+                return Err(refuse("is not durable"));
+            }
+        }
         if let Some(remaining) = self.remaining_appends.lock().unwrap().as_mut() {
             if *remaining == 0 {
                 return Err(Error::Journal("MemoryJournal: injected failure".into()));
@@ -433,6 +449,31 @@ mod tests {
             .map(|id| ToolResult { id: (*id).into(), content: Vec::new(), is_error: false })
             .collect();
         Arc::new(Message::tool_results(results))
+    }
+
+    #[test]
+    fn memory_journal_refuses_events_that_are_not_durable_or_belong_to_no_agent() {
+        let journal = MemoryJournal::new();
+        let agent = AgentId::new();
+        let finished = Arc::new(Event::from(harness_core::AgentFinished {
+            agent,
+            message: None,
+            error: None,
+            cancel_cause: None,
+        }));
+        let delta =
+            Arc::new(Event::from(harness_core::TextDelta { agent, call: 1, text: "hi".into() }));
+        let err =
+            futures::executor::block_on(journal.append(&[finished.clone(), delta])).unwrap_err();
+        assert!(matches!(&err, Error::Journal(m) if m.contains("not durable")), "got: {err:?}");
+        let orphan: Event = serde_json::from_value(serde_json::json!({"event": "gone"})).unwrap();
+        let err =
+            futures::executor::block_on(journal.append(&[finished.clone(), Arc::new(orphan)]))
+                .unwrap_err();
+        assert!(matches!(&err, Error::Journal(m) if m.contains("no agent")), "got: {err:?}");
+        assert!(journal.records().is_empty());
+        futures::executor::block_on(journal.append(&[finished])).unwrap();
+        assert_eq!(journal.records().len(), 1);
     }
 
     #[test]
