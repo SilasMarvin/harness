@@ -42,7 +42,7 @@ const DAYS: usize = 3;
 async fn main() -> Result<()> {
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
     let provider = Arc::new(
-        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
+        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(16_000).build()?,
     );
     let city = std::env::args().nth(1).unwrap_or_else(|| "Lisbon".to_string());
 

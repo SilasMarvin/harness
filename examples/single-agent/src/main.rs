@@ -21,7 +21,7 @@ use harness_policies::Chat;
 async fn main() -> Result<()> {
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
     let provider = Arc::new(
-        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
+        AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(16_000).build()?,
     );
     let harness = Harness::builder().build();
 

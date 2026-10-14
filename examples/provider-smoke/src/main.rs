@@ -63,9 +63,14 @@ fn provider_from_env() -> Result<Arc<dyn Provider>> {
     let provider = std::env::var("HARNESS_PROVIDER").unwrap_or_else(|_| "anthropic".into());
     Ok(match provider.as_str() {
         "anthropic" => Arc::new(
-            AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
+            AnthropicBuilder::from_env()?
+                .default_model(model)
+                .default_max_tokens(16_000)
+                .build()?,
         ),
-        "openai" => Arc::new(OpenAIBuilder::from_env()?.default_model(model).build()?),
+        "openai" => Arc::new(
+            OpenAIBuilder::from_env()?.default_model(model).default_max_tokens(16_000).build()?,
+        ),
         other => anyhow::bail!("HARNESS_PROVIDER must be `anthropic` or `openai`, got `{other}`"),
     })
 }
