@@ -28,13 +28,17 @@ Each needs a design before code.
   use id), since journaled events keep their wire format.
 - Declined: one shared type for the messaging methods `Cx`, `Endpoint` and `AgentHandle` each
   have; it would add a concept to save repeated docs.
+- Declined earlier: `layer_*_inner` (a spawn middleware places a layer innermost); a
+  `Harness::chat` helper (the `service-chat` example covers it); grep, glob, path-confinement and
+  stale-write tools; per-agent and restart-surviving budgets; `Harness::record`; journal migration
+  helpers; `Provider::name`; a fresh context per `Service` delivery; a messaging toolkit; `Vm::eval`
+  or a narrower ban on code tools calling code tools.
 
 ## Smaller
 
 - Journal retention: no journal deletes or prunes records, and `Journal` has no contract for
   removing them.
-- Unverified: switching to the Anthropic provider in the middle of a tool loop with thinking
-  enabled fails with a 400 even through `LowerBlocks`, because the last assistant message must
-  start with a thinking block.
-- `Harness::abandon` can journal a second `AgentFinished` if another runtime resumes and finishes
-  the agent between abandon's read and its append.
+- Unverified: moving an agent to the Anthropic provider in the middle of a tool loop with
+  thinking enabled, by resuming it on that provider or replacing the provider in model middleware,
+  fails with a 400 even through `LowerBlocks`, because the last assistant message must start with
+  a thinking block.
