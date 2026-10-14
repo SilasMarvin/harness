@@ -550,7 +550,7 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_middleware_sees_parent_and_depth() {
-    type SpawnLog = Arc<Mutex<Vec<(Option<AgentId>, usize)>>>;
+    type SpawnLog = Arc<Mutex<Vec<(Option<AgentId>, u32)>>>;
     struct RecordSpawn(SpawnLog);
     #[async_trait]
     impl Middleware<Spawn> for RecordSpawn {

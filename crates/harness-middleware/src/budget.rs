@@ -36,7 +36,7 @@ use harness_core::SpawnReq;
 /// [`Error::BudgetExceeded`] naming it: [`Limit::Depth`], [`Limit::Live`], or [`Limit::Tokens`].
 #[derive(Debug, Default)]
 pub struct Budget {
-    max_depth: Option<usize>,
+    max_depth: Option<u32>,
     max_live: Option<usize>,
     max_tokens: Option<u64>,
     tokens: AtomicU64,
@@ -50,7 +50,7 @@ impl Budget {
 
     /// Reject spawning an agent deeper than `max`. A root agent has depth 1, so `max_depth(1)`
     /// allows no sub-agents and `max_depth(2)` allows a root and its direct sub-agents.
-    pub fn max_depth(mut self, max: usize) -> Self {
+    pub fn max_depth(mut self, max: u32) -> Self {
         self.max_depth = Some(max);
         self
     }
@@ -77,17 +77,15 @@ impl Budget {
 #[async_trait]
 impl Middleware<Spawn> for Budget {
     async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
-        let exceeded = |limit, max: usize, spent: usize| Error::BudgetExceeded {
-            limit,
-            max: max as u64,
-            spent: spent as u64,
-        };
         let depth = req.lineage().depth();
         if let Some(max) = self.max_depth.filter(|&max| depth > max) {
-            return Err(exceeded(Limit::Depth, max, depth));
+            let (max, spent) = (u64::from(max), u64::from(depth));
+            return Err(Error::BudgetExceeded { limit: Limit::Depth, max, spent });
         }
-        if let Some(max) = self.max_live.filter(|&max| req.live_agents() > max) {
-            return Err(exceeded(Limit::Live, max, req.live_agents()));
+        let live = req.live_agents();
+        if let Some(max) = self.max_live.filter(|&max| live > max) {
+            let (max, spent) = (max as u64, live as u64);
+            return Err(Error::BudgetExceeded { limit: Limit::Live, max, spent });
         }
         next.run(req).await
     }

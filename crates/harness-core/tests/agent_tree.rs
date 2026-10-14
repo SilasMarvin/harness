@@ -27,7 +27,7 @@ use harness_core::Stop;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 
-type Seen = Arc<Mutex<Vec<(AgentId, Lineage, usize)>>>;
+type Seen = Arc<Mutex<Vec<(AgentId, Lineage, u32)>>>;
 
 fn agent(policy: impl Policy + 'static) -> Agent {
     Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(policy))
@@ -38,7 +38,7 @@ fn agent(policy: impl Policy + 'static) -> Agent {
 #[derive(Clone)]
 struct Nest {
     seen: Seen,
-    levels: usize,
+    levels: u32,
 }
 
 #[async_trait]
@@ -97,11 +97,11 @@ fn finish_error(journal: &MemoryJournal, id: AgentId) -> Option<String> {
         .clone()
 }
 
-type Depths = Arc<Mutex<Vec<(Option<AgentId>, usize)>>>;
+type Depths = Arc<Mutex<Vec<(Option<AgentId>, u32)>>>;
 
 /// Records the lineage every spawn reports and rejects spawns deeper than `max`.
 struct MaxDepth {
-    max: usize,
+    max: u32,
     seen: Depths,
 }
 
