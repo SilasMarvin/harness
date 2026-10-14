@@ -38,19 +38,19 @@ async fn finished(handle: Result<AgentHandle>) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_tells_instructions_answers_and_restored_input_apart() {
     let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
-    assert_eq!(finished(harness.spawn(report()).execute().await).await, "Nothing");
+    assert_eq!(finished(harness.spawn(report()).execute().await).await, "NoInput");
 
     let mut instructed = harness.spawn(report().instructions("be brief")).execute().await.unwrap();
-    assert_eq!(instructed.join().await.unwrap().text(), "Nothing");
+    assert_eq!(instructed.join().await.unwrap().text(), "NoInput");
     let resumed = harness.spawn(report()).resume_from(instructed.id()).execute().await;
-    assert_eq!(finished(resumed).await, "Nothing", "a resume restores only the instructions");
+    assert_eq!(finished(resumed).await, "NoInput", "a resume restores only the instructions");
 
     let mut prompted = harness.spawn(report()).prompt("go").execute().await.unwrap();
-    assert_eq!(prompted.join().await.unwrap().text(), "Unanswered { restored: false }");
+    assert_eq!(prompted.join().await.unwrap().text(), "Pending { restored: false }");
     let resumed = harness.spawn(report()).resume_from(prompted.id()).execute().await;
-    assert_eq!(finished(resumed).await, "Unanswered { restored: true }");
+    assert_eq!(finished(resumed).await, "Pending { restored: true }");
     let resumed = harness.spawn(report()).resume_from(prompted.id()).prompt("again");
-    assert_eq!(finished(resumed.execute().await).await, "Unanswered { restored: false }");
+    assert_eq!(finished(resumed.execute().await).await, "Pending { restored: false }");
 
     let chat = Agent::new(Arc::new(ScriptedProvider::new([Step::text("done")])), Arc::new(Chat));
     let mut answered = harness.spawn(chat).prompt("go").execute().await.unwrap();

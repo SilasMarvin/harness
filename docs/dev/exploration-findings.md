@@ -211,7 +211,7 @@ ergonomics before doing any work, and recovery after a crash, which the docs did
 
 | Finding | Change | PR |
 |---|---|---|
-| `Service` and `Collaborative` read an instructions-only history as input and called the model with a lone system message, which Anthropic-compatible APIs reject, so every resume died too; `Chat` called the model instead of asking for a prompt | A history is classified once, as a `harness_policies::Start`; only system messages is `Nothing`; `answered` removed | #13 |
+| `Service` and `Collaborative` read an instructions-only history as input and called the model with a lone system message, which Anthropic-compatible APIs reject, so every resume died too; `Chat` called the model instead of asking for a prompt | A history is classified once, as a `harness_policies::Start`; only system messages is `NoInput`; `answered` removed | #13 |
 | A resumed `Service` failed on the restored input's turn, and failed every later resume the same way | `Session::restored()`; `Service` serves restored input and serves past its failure | #13 |
 | Policies re-derived which results answer an outcome | `Session::tool_results(&Outcome)` | #13 |
 | Adding to each request meant copying the turn loop | `run_until_end_turn(session, shape)` shapes each request | #13 |

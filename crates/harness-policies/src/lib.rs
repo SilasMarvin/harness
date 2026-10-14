@@ -51,10 +51,10 @@ pub struct Chat;
 impl Policy for Chat {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         match start(&session) {
-            Start::Nothing => Err(needs_prompt(&session, "Chat")),
+            Start::NoInput => Err(needs_prompt(&session, "Chat")),
             Start::Answered(answer) => Ok(answer),
-            Start::StoppedShort(stop) => Err(Error::UnexpectedStop(stop)),
-            Start::Unanswered { .. } => run_until_end_turn(&mut session, |_| {}).await,
+            Start::Failed(stop) => Err(Error::UnexpectedStop(stop)),
+            Start::Pending { .. } => run_until_end_turn(&mut session, |_| {}).await,
         }
     }
 }
@@ -107,24 +107,19 @@ fn action(stop: &StopReason, used_tools: bool) -> Result<Action> {
 /// What a history asks of the policy given it; see [`start`].
 #[derive(Clone, Debug)]
 pub enum Start {
-    /// No input: the history is empty or holds only system messages, such as the agent's
-    /// instructions, which configure the model but ask it nothing.
-    Nothing,
-    /// The history ends with a finished answer, as when a finished agent is resumed with no new
-    /// input: its last message is a model reply ([`Session::last_reply`]) that [`next_action`]
-    /// reads as finished.
+    /// The history is empty or holds only system messages.
+    NoInput,
+    /// The history ends with a model reply that [`next_action`] reads as finished.
     Answered(Arc<Message>),
-    /// The model has more to do: the last message is anything else (including an assistant
-    /// message a policy pushed itself, which the next call continues), or a reply that paused or
-    /// used tools.
-    Unanswered {
-        /// The input came from the journal: this spawn added nothing but system messages after the
-        /// [restored](Session::restored) history.
+    /// The model has more to do: the history ends with anything but a finished or failed reply.
+    Pending {
+        /// This spawn added nothing but system messages after the [restored](Session::restored)
+        /// history.
         restored: bool,
     },
-    /// The history ends with a model reply that stopped short with this stop reason, which
-    /// [`next_action`] fails with [`Error::UnexpectedStop`]. Its turn has already failed.
-    StoppedShort(StopReason),
+    /// The history ends with a model reply whose stop reason [`next_action`] fails with
+    /// [`Error::UnexpectedStop`].
+    Failed(StopReason),
 }
 
 /// Classify the history `session` holds, as a policy does when it starts: whether it has input,
@@ -132,7 +127,7 @@ pub enum Start {
 pub fn start(session: &Session) -> Start {
     let history = session.history();
     if history.iter().all(|m| m.role == Role::System) {
-        return Start::Nothing;
+        return Start::NoInput;
     }
     if let (Some(last), Some(reply)) = (history.last(), session.last_reply())
         && Arc::ptr_eq(last, &reply.outcome.message)
@@ -140,14 +135,14 @@ pub fn start(session: &Session) -> Start {
         match action(&reply.outcome.stop, !last.tool_uses().is_empty()) {
             Ok(Action::Finish) => return Start::Answered(last.clone()),
             Ok(Action::Continue) => {}
-            Err(_) => return Start::StoppedShort(reply.outcome.stop.clone()),
+            Err(_) => return Start::Failed(reply.outcome.stop.clone()),
         }
     }
     let restored = history.iter().skip(session.restored()).all(|m| m.role == Role::System);
-    Start::Unanswered { restored }
+    Start::Pending { restored }
 }
 
-/// The [`Error::Policy`] for a history with no input ([`Start::Nothing`]).
+/// The [`Error::Policy`] for [`Start::NoInput`].
 pub(crate) fn needs_prompt(session: &Session, policy: &str) -> Error {
     let why = if session.history().is_empty() {
         "the history is empty"

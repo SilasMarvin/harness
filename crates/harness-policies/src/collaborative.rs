@@ -21,7 +21,7 @@ use crate::start;
 /// Mailbox-driven policy for multi-agent conversations. Each iteration drains pending signals
 /// without blocking (deliveries become user messages), calls the model with a forced tool call,
 /// and dispatches the resulting tool calls. With no input, an empty history or only instructions
-/// ([`Start::Nothing`]), it first waits for a delivery. A history that already ends with a finished
+/// ([`Start::NoInput`]), it first waits for a delivery. A history that already ends with a finished
 /// answer is returned without calling the model, and one ending in a reply that stopped short
 /// fails as that turn did.
 ///
@@ -54,10 +54,10 @@ impl Collaborative {
 impl Policy for Collaborative {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let mut waiting = match start(&session) {
-            Start::Nothing => true,
+            Start::NoInput => true,
             Start::Answered(answer) => return Ok(answer),
-            Start::StoppedShort(stop) => return Err(Error::UnexpectedStop(stop)),
-            Start::Unanswered { .. } => false,
+            Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
+            Start::Pending { .. } => false,
         };
         loop {
             if waiting {

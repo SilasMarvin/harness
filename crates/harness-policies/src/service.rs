@@ -36,7 +36,7 @@ use crate::start;
 /// it to end. So while one of its own tools waits on a request, it serves nothing, and two
 /// services whose tools request each other both wait until a request times out.
 ///
-/// Input the service is spawned with that the model has yet to answer ([`Start::Unanswered`]) is
+/// Input the service is spawned with that the model has yet to answer ([`Start::Pending`]) is
 /// served first, before any delivery; if that turn fails, the agent fails, since nobody else would
 /// learn of it. Unanswered input a resume restored from the journal, with no new input, is served
 /// first too, but a failure is served past as a delivery's is: its sender is gone, and failing
@@ -76,13 +76,13 @@ impl Service {
 impl Policy for Service {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         let mut last_answer = match start(&session) {
-            Start::Nothing => None,
+            Start::NoInput => None,
             Start::Answered(answer) => Some(answer),
             // A reply that stopped short was reported when its turn failed. It is not an answer,
             // and asking again would repeat the turn.
-            Start::StoppedShort(_) => None,
-            Start::Unanswered { restored: false } => Some(self.serve(&mut session).await?),
-            Start::Unanswered { restored: true } => match self.serve(&mut session).await {
+            Start::Failed(_) => None,
+            Start::Pending { restored: false } => Some(self.serve(&mut session).await?),
+            Start::Pending { restored: true } => match self.serve(&mut session).await {
                 Ok(answer) => Some(answer),
                 Err(e) if can_serve_past(&e) => None,
                 Err(e) => return Err(e),
