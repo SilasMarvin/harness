@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -70,16 +71,19 @@ impl std::fmt::Debug for Gate {
 
 #[derive(Clone, Debug)]
 enum StepKind {
-    Reply {
-        text: Option<String>,
-        streamed: bool,
-        /// The most characters of a tool use's input in one delta; `None` for the whole input.
-        input_piece: Option<usize>,
-        tool_uses: Vec<ToolUse>,
-        usage: Usage,
-        stop: Option<StopReason>,
-    },
+    Reply(Reply),
     Error(ProviderError),
+}
+
+#[derive(Clone, Debug)]
+struct Reply {
+    text: Option<String>,
+    streamed: bool,
+    /// The most characters of a tool use's input in one delta; `None` for the whole input.
+    input_piece: Option<NonZeroUsize>,
+    tool_uses: Vec<ToolUse>,
+    usage: Usage,
+    stop: Option<StopReason>,
 }
 
 impl Step {
@@ -115,35 +119,27 @@ impl Step {
         Self { kind: StepKind::Error(error), gate: None }
     }
 
-    /// Put a text block before this reply's tool calls. No effect on an error step.
-    pub fn with_text(mut self, text: impl Into<String>) -> Self {
-        if let StepKind::Reply { text: t, .. } = &mut self.kind {
-            *t = Some(text.into());
-        }
-        self
-    }
-
-    /// Stream this reply's text as one delta per character, then each tool use's input as one
-    /// delta, before the final content.
-    pub fn streamed(mut self) -> Self {
-        if let StepKind::Reply { streamed, .. } = &mut self.kind {
-            *streamed = true;
-        }
-        self
-    }
-
-    /// Stream this reply as [`streamed`](Self::streamed) does, but each tool use's input in pieces
-    /// of at most `chars` characters.
+    /// Put a text block before this reply's tool calls.
     ///
     /// # Panics
     ///
-    /// If `chars` is zero.
-    pub fn streamed_tool_input(mut self, chars: usize) -> Self {
-        assert!(chars > 0, "a tool input piece must hold at least one character");
-        if let StepKind::Reply { streamed, input_piece, .. } = &mut self.kind {
-            *streamed = true;
-            *input_piece = Some(chars);
-        }
+    /// On an error step.
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.reply_mut("with_text").text = Some(text.into());
+        self
+    }
+
+    /// Stream this reply before the final content: its text as one delta per character, then each
+    /// tool use's input in deltas of at most `tool_input_piece` characters, or as one delta when
+    /// `None`.
+    ///
+    /// # Panics
+    ///
+    /// On an error step.
+    pub fn streamed(mut self, tool_input_piece: Option<NonZeroUsize>) -> Self {
+        let reply = self.reply_mut("streamed");
+        reply.streamed = true;
+        reply.input_piece = tool_input_piece;
         self
     }
 
@@ -154,33 +150,44 @@ impl Step {
         self
     }
 
+    /// Report `usage` for this reply.
+    ///
+    /// # Panics
+    ///
+    /// On an error step.
     pub fn usage(mut self, usage: Usage) -> Self {
-        if let StepKind::Reply { usage: u, .. } = &mut self.kind {
-            *u = usage;
-        }
+        self.reply_mut("usage").usage = usage;
         self
     }
 
-    /// Stop with `reason` instead of the one implied by the reply's tool calls. No effect on an
-    /// error step.
+    /// Stop with `reason` instead of the one implied by the reply's tool calls.
+    ///
+    /// # Panics
+    ///
+    /// On an error step.
     pub fn stop(mut self, reason: StopReason) -> Self {
-        if let StepKind::Reply { stop, .. } = &mut self.kind {
-            *stop = Some(reason);
-        }
+        self.reply_mut("stop").stop = Some(reason);
         self
     }
 
     fn reply(text: Option<String>, tool_uses: Vec<ToolUse>) -> Self {
         Self {
-            kind: StepKind::Reply {
+            kind: StepKind::Reply(Reply {
                 text,
                 streamed: false,
                 input_piece: None,
                 tool_uses,
                 usage: Usage::default(),
                 stop: None,
-            },
+            }),
             gate: None,
+        }
+    }
+
+    fn reply_mut(&mut self, setter: &str) -> &mut Reply {
+        match &mut self.kind {
+            StepKind::Reply(reply) => reply,
+            StepKind::Error(_) => panic!("Step::{setter} on an error step, which has no reply"),
         }
     }
 
@@ -193,11 +200,9 @@ impl Step {
     }
 
     fn events(kind: StepKind) -> Vec<ProviderEvent> {
-        let (text, streamed, input_piece, tool_uses, usage, stop) = match kind {
+        let Reply { text, streamed, input_piece, tool_uses, usage, stop } = match kind {
             StepKind::Error(error) => return vec![ProviderEvent::Error(error)],
-            StepKind::Reply { text, streamed, input_piece, tool_uses, usage, stop } => {
-                (text, streamed, input_piece, tool_uses, usage, stop)
-            }
+            StepKind::Reply(reply) => reply,
         };
         let mut events = Vec::new();
         let mut content: Content = Vec::new();
@@ -215,7 +220,7 @@ impl Step {
         if streamed {
             for t in &tool_uses {
                 let json: Vec<char> = t.input.to_string().chars().collect();
-                let piece = input_piece.unwrap_or(json.len());
+                let piece = input_piece.map_or(json.len(), NonZeroUsize::get);
                 events.extend(json.chunks(piece).map(|piece| {
                     ProviderEvent::Delta(Delta::ToolInput {
                         tool_use: t.id.clone(),
@@ -651,7 +656,7 @@ mod tests {
     #[test]
     fn a_tool_input_streams_in_pieces_that_concatenate_to_its_json() {
         let input = serde_json::json!({"path": "a/b"});
-        let step = Step::tool_call("t1", "read", input.clone()).streamed_tool_input(4);
+        let step = Step::tool_call("t1", "read", input.clone()).streamed(NonZeroUsize::new(4));
         let provider = ScriptedProvider::new([step]);
         let events =
             futures::executor::block_on(provider.complete(request("a")).collect::<Vec<_>>());
@@ -667,6 +672,19 @@ mod tests {
             .collect();
         assert_eq!(pieces, ["{\"pa", "th\":", "\"a/b", "\"}"]);
         assert_eq!(pieces.concat(), input.to_string());
+    }
+
+    #[test]
+    fn a_reply_setter_on_an_error_step_panics() {
+        let setters: [fn(Step) -> Step; 4] = [
+            |step| step.with_text("x"),
+            |step| step.streamed(None),
+            |step| step.usage(Usage::default()),
+            |step| step.stop(StopReason::EndTurn),
+        ];
+        for set in setters {
+            assert!(std::panic::catch_unwind(|| set(Step::error("e"))).is_err());
+        }
     }
 
     #[test]

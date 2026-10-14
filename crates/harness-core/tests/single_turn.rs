@@ -16,7 +16,7 @@ use harness_testing::Step;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn single_turn_no_tools() {
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello world").streamed()]));
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello world").streamed(None)]));
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop));
@@ -34,7 +34,7 @@ async fn single_turn_no_tools() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_emits_expected_event_sequence() {
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").streamed()]));
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").streamed(None)]));
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
@@ -60,7 +60,7 @@ async fn chat_emits_expected_event_sequence() {
 #[tokio::test]
 async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).streamed(),
+        Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).streamed(None),
         Step::text("done"),
     ]));
     let journal = Arc::new(harness_testing::MemoryJournal::new());
