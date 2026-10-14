@@ -20,7 +20,8 @@ use crate::DeliveryContent;
 use crate::Start;
 use crate::start;
 
-/// Serves deliveries one at a time, in the order they arrive: each becomes a user message
+/// Serves deliveries one at a time, in the order they arrive, or all those queued together with
+/// [`batch_deliveries`](Self::batch_deliveries): each becomes a user message
 /// ([`delivery_content`](Self::delivery_content)), and the model is called, its tool calls
 /// dispatched, until it answers. The history keeps every delivery and answer.
 ///
@@ -46,6 +47,7 @@ pub struct Service {
     max_turns_per_delivery: Option<u32>,
     delivery_content: DeliveryContent,
     max_continuations: u32,
+    batch_deliveries: bool,
 }
 
 impl Service {
@@ -56,6 +58,7 @@ impl Service {
             max_turns_per_delivery: None,
             delivery_content: DeliveryContent::default(),
             max_continuations: DEFAULT_MAX_CONTINUATIONS,
+            batch_deliveries: false,
         }
     }
 
@@ -77,6 +80,15 @@ impl Service {
         f: impl Fn(&Delivery) -> Content + Send + Sync + 'static,
     ) -> Self {
         self.delivery_content = DeliveryContent::new(f);
+        self
+    }
+
+    /// Serve every delivery queued when the service takes one together, in one turn: each is
+    /// appended as a user message, in the order they arrived, before the model is called, and
+    /// every request among them is answered with that turn's reply or error.
+    /// [`max_turns_per_delivery`](Self::max_turns_per_delivery) then caps the turn as a whole.
+    pub fn batch_deliveries(mut self) -> Self {
+        self.batch_deliveries = true;
         self
     }
 
@@ -110,28 +122,40 @@ impl Policy for Service {
             },
         };
         loop {
-            let delivery = match session.recv().await {
-                Ok(delivery) => delivery,
+            let mut received = match session.recv().await {
+                Ok(delivery) => vec![delivery],
                 Err(Error::Closed) => break,
                 Err(e) => return Err(e),
             };
-            if delivery.is_withdrawn() {
-                session.discard(delivery);
+            if self.batch_deliveries {
+                while let Some(delivery) = queued(session)? {
+                    received.push(delivery);
+                }
+            }
+            let mut served = Vec::new();
+            for delivery in received {
+                if delivery.is_withdrawn() {
+                    session.discard(delivery);
+                } else {
+                    session.push(self.delivery_content.message(&delivery)).await?;
+                    served.push(delivery);
+                }
+            }
+            if served.is_empty() {
                 continue;
             }
-            session.push(self.delivery_content.message(&delivery)).await?;
             let result = self.serve(session).await;
             match &result {
                 Ok(answer) => last_answer = Some(answer.clone()),
                 Err(e) if !can_serve_past(e) => return result,
                 Err(_) => {}
             }
-            if delivery.reply_to().is_some() {
-                let cx = session.cx();
+            let cx = session.cx();
+            for delivery in served.iter().filter(|d| d.reply_to().is_some()) {
                 // The requester may have stopped waiting; nobody else needs the reply.
                 let _ = match &result {
-                    Ok(message) => cx.reply(&delivery, clone_content(&message.content)),
-                    Err(e) => cx.reply_error(&delivery, e.to_string()),
+                    Ok(message) => cx.reply(delivery, clone_content(&message.content)),
+                    Err(e) => cx.reply_error(delivery, e.to_string()),
                 };
             }
         }
@@ -157,6 +181,14 @@ impl Service {
                 return Ok(outcome.message);
             }
         }
+    }
+}
+
+/// The next queued delivery, or `None` if nothing is queued or the inbox is closed.
+fn queued(session: &mut Session) -> Result<Option<Delivery>> {
+    match session.try_recv() {
+        Err(Error::Closed) => Ok(None),
+        next => next,
     }
 }
 

@@ -423,3 +423,39 @@ async fn a_service_continues_a_cut_off_reply_up_to_the_bound() {
         harness.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batching_service_serves_every_queued_delivery_in_one_turn() {
+    for (batch, calls) in [(true, 1), (false, 3)] {
+        let provider = Arc::new(ScriptedProvider::new([
+            Step::text("one"),
+            Step::text("two"),
+            Step::text("three"),
+        ]));
+        let harness = Harness::builder().build();
+        let main = harness.endpoint();
+        let mailbox = harness.mailbox();
+        main.send(mailbox.id(), text("a")).unwrap();
+        let policy = if batch { Service::new().batch_deliveries() } else { Service::new() };
+        let agent = Agent::new(provider.clone(), Arc::new(policy));
+        let (b, c, _service) = tokio::join!(
+            main.request(mailbox.id(), text("b"), Duration::from_secs(3)),
+            main.request(mailbox.id(), text("c"), Duration::from_secs(3)),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                harness.spawn(agent).inbox(&mailbox).execute().await.unwrap()
+            },
+        );
+        let replies = [b.unwrap().text(), c.unwrap().text()];
+        assert_eq!(provider.calls(), calls, "batch: {batch}");
+        if batch {
+            assert_eq!(replies, ["one", "one"], "both requests get the turn's reply");
+            let texts: Vec<String> =
+                provider.requests()[0].messages.iter().map(|m| m.text()).collect();
+            assert_eq!(texts, ["a", "b", "c"]);
+        } else {
+            assert_eq!(replies, ["two", "three"]);
+        }
+        harness.shutdown().await;
+    }
+}
