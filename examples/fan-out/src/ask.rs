@@ -14,11 +14,13 @@ use harness_core::Tool;
 use harness_core::ToolError;
 use harness_middleware::TurnLimit;
 use harness_policies::Chat;
+use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::Seat;
+use crate::turns;
 
 pub const ROLE: &str = "Answer from the code, not from guesses: read what you need, cite file:line \
                         for each claim, and keep your answer under 200 words.";
@@ -45,8 +47,9 @@ pub fn subagent(
             seats.len(),
             root.display(),
         );
-        let read = ReadFileTool::new(&root).map_err(|e| Error::Policy(e.to_string()))?;
-        Ok(Agent::new(seat.provider.clone(), Arc::new(Chat))
+        let read = ReadFileTool::new(&root, ReadFileOptions::default())
+            .map_err(|e| Error::Policy(e.to_string()))?;
+        Ok(Agent::new(seat.provider.clone(), Arc::new(Chat::new(turns())))
             .name(format!("eng-{}", i + 1))
             .instructions(instructions)
             .params(seat.params.clone())
@@ -62,11 +65,9 @@ pub fn subagent(
 #[derive(Deserialize, JsonSchema)]
 pub struct SearchInput {
     /// Text to find, matched case-sensitively within a line. Omit it to list files.
-    #[serde(default)]
-    pattern: String,
+    pattern: Option<String>,
     /// A file or directory under the repository; the whole repository when omitted.
-    #[serde(default)]
-    path: String,
+    path: Option<String>,
 }
 
 /// Lists files under the root, or the lines containing a text as `file:line: text`.
@@ -86,7 +87,7 @@ impl Tool for Search {
     }
 
     async fn call(&self, input: SearchInput, _cx: Cx) -> Result<String, ToolError> {
-        let path = Path::new(&input.path);
+        let path = Path::new(input.path.as_deref().unwrap_or_default());
         let path = path.strip_prefix(&self.0).unwrap_or(path);
         let normal = |c: Component| matches!(c, Component::Normal(_) | Component::CurDir);
         if !path.components().all(normal) {
@@ -98,15 +99,13 @@ impl Tool for Search {
         let mut out = String::new();
         for file in files {
             let name = file.strip_prefix(&self.0).unwrap_or(&file).display().to_string();
-            if input.pattern.is_empty() {
-                out += &format!("{name}\n");
-            } else {
+            if let Some(pattern) = input.pattern.as_deref().filter(|p| !p.is_empty()) {
                 let text = std::fs::read_to_string(&file).unwrap_or_default();
-                for (n, line) in
-                    text.lines().enumerate().filter(|(_, l)| l.contains(&input.pattern))
-                {
+                for (n, line) in text.lines().enumerate().filter(|(_, l)| l.contains(pattern)) {
                     out += &format!("{name}:{}: {}\n", n + 1, line.trim());
                 }
+            } else {
+                out += &format!("{name}\n");
             }
             if out.len() > SEARCH_MAX {
                 let cut = &out[..out.floor_char_boundary(SEARCH_MAX)];

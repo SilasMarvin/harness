@@ -7,24 +7,29 @@ change the code in its own git worktree, and the variant you pick of the lead's 
 
 ## What makes it work
 
-- `FanOut<P>`, the lead's `Policy` (about 100 lines in `src/lib.rs`): for each message in its
-  inbox it builds N `Agent`s from a template closure `Fn(index) -> Agent`, spawns them with
-  `Cx::spawn` so they are its children (cancelling the lead cancels them), joins them with
-  `AgentHandle::join`, appends the message and their replies as one user message with
+- `Service::new(Arc::new(FanOut))`: the lead is a `harness_policies::Service`, which reads its
+  inbox, appends each message to the history, runs the inner policy on it, and answers the
+  `Endpoint::request` that sent it. `FanOut<P>` (about 60 lines in `src/lib.rs`) is that inner
+  policy: it builds N `Agent`s from a template closure `Fn(index) -> Agent`, spawns them with
+  `Cx::spawn(agent, Lifetime::Agent)` so they are its children (cancelling the lead cancels
+  them), joins them with `AgentHandle::join`, appends their replies as one user message with
   `Session::push`, and runs its fan-in policy `P` on the session. No model decides to fan out,
   and no forced `tool_choice` is involved.
 - The fan-in is any `Policy`: `Chat` for `ask`, `StructuredOutput<Ranking>` for `code`, whose
   `check` only accepts variants that changed something.
-- The lead keeps one conversation: `main` sends each message with `Endpoint::request` and gets the
-  answer back; the sub-agents' prompt carries the lead's previous answer so follow-ups work.
-- `ask` engineers have `ReadFileTool` and a typed `Tool` (`search`) that lists files or finds
-  lines; no shell, no edits.
+- The lead keeps one conversation; the sub-agents' prompt carries the lead's previous answer
+  (`Session::last_reply`) so follow-ups work.
+- `ask` engineers have `ReadFileTool` and a typed `Tool` (`search`, with `Option` fields) that
+  lists files or finds lines; no shell, no edits.
 - `code` engineers run under a policy that wraps `Chat` and, when it returns, commits the
   worktree, runs the tests there, and replies with summary, test result and diff. A
-  `Middleware<ToolCall>` (`Confine`) refuses file paths outside the worktree, and a `Worktrees`
-  guard removes every worktree and branch after each message, on errors and on Ctrl-C.
-- `Agent::params` spreads the N across models and temperatures; a runtime `Middleware<ModelCall>`
-  meters calls and tokens per model; `Retry` rides out rate limits.
+  `Middleware<ToolCall>` (`Confine`) refuses file paths outside the worktree, `BashTool` gets an
+  environment without credentials, and a `Worktrees` guard removes every worktree and branch
+  after each message, on errors and on Ctrl-C.
+- `Agent::params` spreads the N across models and temperatures, with
+  `ModelParams::disable_thinking` so the temperature applies; `TurnLimit` warns each engineer
+  before its turns run out; a runtime `Middleware<ModelCall>` meters calls and tokens per
+  `Provider::model`; `Retry` rides out rate limits.
 
 ## Run
 
@@ -44,49 +49,48 @@ request. The provider comes from the environment as in `showcase-term`.
 
 ## Runs (MiMo, trimmed)
 
-`ask` with `--n 10`, two messages. Each took 1–2 minutes and about 80k–100k tokens (2–3 cents).
-The ten split on the follow-up exactly along the model mix: the five on `mimo-v2.6-pro` (odd
-numbers) against the five on `mimo-v2.6-flash`.
+`ask` with `--n 3`, two messages: 1m31s and 27k tokens, then 38s and 20k tokens (under a cent
+each). The lead settled the engineers' disagreements from the code they quoted, and on the
+follow-up, which reached the engineers with its previous answer, it refused to invent a ranking
+the replies did not support.
 
 ```
-» ask × 10 on /private/var/folders/.../fan-out-UDINR6
+» ask × 3 on /private/var/folders/.../fan-out-NmKhMy
+you> Where does the ledger parse amounts, and what input does it reject?
 [eng-1] spawned
 ...
-[eng-10] spawned
-[eng-3] → search {"pattern":"currency"}
-[eng-3] ✓ search TASKS.md:9: 4. Feature: multiple currencies. Entries may carry a currency (`EUR 12.50`); a conversion table
+[eng-2] → search {}
+[eng-3] → search {"pattern":"parse","path":"/private/var/folders/.../fan-out-NmKhMy"}
 ...
-[lead] **Agreed by all 10:** add `currency: str = "USD"` to `Money` (money.py:5) and guard `__add__`/`__sub__` (money.py:10-14) against mismatched currencies; ...
-[lead] **Disagreements:**
-[lead] - **Where the currency lives on an entry:** Replies 1, 3, 4, 7, 8 add a currency field to `Entry` (book.py:8); Replies 2, 5, 6, 9, 10 keep it on `Money` only. The second is right — `Entry.amount` is already a `Money`, so a separate field duplicates state.
+[lead] **Where:** `parse_money()` in `ledger/money.py:25-36`, invoked by the CLI `add` command at `ledger/cli.py:48`. ...
+[lead] **What it rejects:** nothing deliberately. All three confirm there is no validation or error path anywhere in the repo; malformed input is only rejected incidentally by `int()` at `money.py:35` raising a bare `ValueError` (uncaught by the CLI)
+[lead] **Disagreements, settled by the agreed code shape:**
+[lead] - Empty input: Reply 1 says `""` → `Money(0)`; Reply 3 says `""` raises; ... Reply 1 is right — the fraction is padded to two digits at money.py:30-34 *before* `int()` at line 35 ...
+[lead] - `"1-2"` → 1200¢ (Reply 2): contradicts the sign handling the others quote — `lstrip("+-")` at money.py:29 strips from the left only, so a mid-string `-` stays and `int("1-2")` raises. ...
+» 1m31s mimo-v2.6-flash: 5 calls, 9.1k in, 471 out; mimo-v2.6-pro: 9 calls, 13.6k in, 4.0k out
+you> Which of those rejections is least tested?
 ...
-» 1m47s mimo-v2.6-flash: 23 calls, 39.6k in, 3.0k out; mimo-v2.6-pro: 21 calls, 32.7k in, 3.5k out
-you> And which of those is the riskiest to change?
-...
-[lead] **Split 5–5.** Replies 1, 3, 5, 7, 9 say the `Money` dataclass change (money.py:4-14); Replies 2, 4, 6, 8, 10 say the `load`/`save` JSON format change (cli.py:11-29). Both sides' code facts check out, but the file-format change is the riskiest, for the reasons Replies 2/4/8/10 establish:
-[lead] - **It can destroy data silently.** `save` (cli.py:23-29) rewrites the whole file on every `add` (cli.py:49). If the new `load` mis-detects the old plain-list shape — `for r in rows` (cli.py:18) iterates a dict's *keys* — the book loads empty and the next save overwrites the user's entries with no error.
-...
-» 0m47s mimo-v2.6-flash: 18 calls, 49.6k in, 2.7k out; mimo-v2.6-pro: 19 calls, 45.3k in, 3.5k out
+[lead] **All three agree: there is no "least tested" rejection — rejection coverage is uniformly zero.** The only `parse_money` tests are three happy-path assertions in `tests/test_money.py:7-10` ...
+[lead] The replies diverge only on how to break the tie, and that's speculation, not evidence ...
+» 0m38s mimo-v2.6-flash: 3 calls, 4.6k in, 511 out; mimo-v2.6-pro: 7 calls, 13.6k in, 1.3k out
 ```
 
-`code` with four engineers on TASKS.md item 1: 2m38s and about 240k tokens (8 cents). The lead
-left out the one-line fix with no test.
+`code` with two engineers on TASKS.md item 1: 3m25s and about 115k tokens (3 cents). Both made
+the same one-line fix; the lead ranked the one with regression tests first, and it landed.
 
 ```
 you> Fix TASKS.md item 1.
 ...
 [eng-1] minimal    mimo-v2.6-pro t0.2  tests pass  1 file changed, 1 insertion(+), 1 deletion(-)
-[eng-4] polish     mimo-v2.6-flash t1  tests pass  2 files changed, 24 insertions(+), 1 deletion(-)
-[eng-3] refactor   mimo-v2.6-pro t0.7  tests pass  2 files changed, 22 insertions(+), 3 deletions(-)
-[eng-2] test-first mimo-v2.6-flash t0.5  tests pass  3 files changed, 85 insertions(+), 3 deletions(-)
-» 2m38s mimo-v2.6-flash: 21 calls, 93.7k in, 3.2k out; mimo-v2.6-pro: 25 calls, 138.1k in, 6.2k out
-» #1  eng-4  2 files changed, 24 insertions(+), 1 deletion(-)
-»     what: Makes `Book.month()` half-open (`start <= e.day < end`) so first-of-month entries appear in their month, and adds regression tests in `tests/test_book.py` for first-day inclusion, adjacent-month leakage, Dec→Jan rollover, and leap day.
-»     why:  It is the minimal correct one-character-class fix paired with focused regression tests that cover every boundary the bug touches, with no unrelated changes.
-» #2  eng-3  2 files changed, 22 insertions(+), 3 deletions(-)
-»     what: Applies the same `start <= e.day < end` fix and adds three regression tests for first-day inclusion, next-month exclusion, and year rollover, while extracting the next-month date computation into a `_next_month()` helper.
-»     why:  Correct and well-tested, but the helper extraction is a pure refactor the bug did not require, making the diff slightly larger than needed.
-» trade-off: Picking variant 4 keeps the diff to the actual fix plus tight regression tests; variant 3 gains a slightly more readable month-boundary helper and a docstring clarification at the cost of touching code the bug didn't require.
+[eng-2] test-first mimo-v2.6-flash t1.0  tests pass  3 files changed, 58 insertions(+), 3 deletions(-)
+» 3m25s mimo-v2.6-flash: 16 calls, 89.1k in, 2.3k out; mimo-v2.6-pro: 8 calls, 22.2k in, 1.3k out
+» #1  eng-2  3 files changed, 58 insertions(+), 3 deletions(-)
+»     what: Fixes `Book.month` to use `start <= e.day < end` so first-of-month entries land in the right month, adds six regression tests covering month boundaries, year rollover and the rent scenario, and marks TASKS.md item 1 fixed.
+»     why:  It delivers the same one-line correct fix as variant 1 but proves it with regression tests that fail before and pass after, making the bug genuinely locked down.
+» #2  eng-1  1 file changed, 1 insertion(+), 1 deletion(-)
+»     what: Changes only the `Book.month` filter from `start < e.day < end` to `start <= e.day < end`, letting a 2026-04-01 rent entry appear in April's report.
+»     why:  It is the identical, perfectly minimal core fix with all existing tests passing, but it adds no regression coverage for the boundary bug it repairs.
+» trade-off: Picking variant 2 over variant 1 gets you regression tests that prevent the boundary bug from returning, at the cost of extra scope: ...
 pick 1 or 2, none, or a new request> 1
-» landed eng-4
+» landed eng-2
 ```

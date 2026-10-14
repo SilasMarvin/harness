@@ -2,6 +2,7 @@
 //! best two. When an engineer is done, its changes are committed on the worktree's branch, the
 //! tests run there, and its reply is its summary, test result and diff.
 
+use std::num::NonZeroU32;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -26,8 +27,11 @@ use harness_core::ToolValue;
 use harness_middleware::TurnLimit;
 use harness_policies::Chat;
 use harness_policies::StructuredOutput;
+use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use harness_tools::EditFileTool;
+use harness_tools::FileOptions;
+use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use harness_tools::WriteFileTool;
 use schemars::JsonSchema;
@@ -35,6 +39,7 @@ use serde::Deserialize;
 use showcase_term as term;
 
 use crate::Seat;
+use crate::turns;
 
 pub const ROLE: &str = "Do the request completely, then reply with a short summary of what you \
                         changed and why.";
@@ -86,7 +91,7 @@ pub fn subagent(
             seats.len(),
             dir.display(),
         );
-        let model = seat.params.model.clone().unwrap_or(seat.provider.default_model().into());
+        let model = seat.provider.model();
         let temperature = seat.params.temperature.map(|t| format!(" t{t:.1}")).unwrap_or_default();
         let tested = Tested {
             dir: dir.clone(),
@@ -99,10 +104,10 @@ pub fn subagent(
             .name(format!("eng-{}", i + 1))
             .instructions(instructions)
             .params(seat.params.clone())
-            .tool(Arc::new(ReadFileTool::new(&dir).map_err(tool)?))
-            .tool(Arc::new(WriteFileTool::new(&dir).map_err(tool)?))
-            .tool(Arc::new(EditFileTool::new(&dir).map_err(tool)?))
-            .tool(Arc::new(BashTool::new(&dir).map_err(tool)?))
+            .tool(Arc::new(ReadFileTool::new(&dir, ReadFileOptions::default()).map_err(tool)?))
+            .tool(Arc::new(WriteFileTool::new(&dir, FileOptions::default()).map_err(tool)?))
+            .tool(Arc::new(EditFileTool::new(&dir, FileOptions::default()).map_err(tool)?))
+            .tool(Arc::new(BashTool::new(&dir, without_secrets()).map_err(tool)?))
             .layer_tool(Arc::new(Confine(dir)))
             .layer_model(Arc::new(TurnLimit::new(MAX_TURNS).warn_within(5, |left| {
                 format!("{left} turns left: wrap up and reply with your summary.")
@@ -112,7 +117,8 @@ pub fn subagent(
 
 /// The lead's fan-in: a [`Ranking`] of up to two variants that changed something.
 pub fn lead(trees: Arc<Worktrees>) -> StructuredOutput<Ranking> {
-    StructuredOutput::<Ranking>::new().check(move |ranking| {
+    let attempts = NonZeroU32::new(3).expect("nonzero");
+    StructuredOutput::<Ranking>::new(turns(), attempts).check(move |ranking, _| {
         let changed = trees.changed();
         let want = changed.len().min(2);
         let picked: Vec<usize> = ranking.top.iter().map(|c| c.variant).collect();
@@ -157,8 +163,12 @@ struct Tested {
 
 #[async_trait]
 impl Policy for Tested {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Tested".into()
+    }
+
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let summary = match Chat.run(session).await {
+        let summary = match Chat::new(turns()).run(session).await {
             Ok(reply) => reply.text(),
             Err(e @ (Error::Cancelled | Error::ShutDown)) => return Err(e),
             Err(e) => format!("(stopped: {e})"),
@@ -193,6 +203,18 @@ impl Tested {
             cut_front(&diff, DIFF_MAX),
         ))
     }
+}
+
+/// Bash options whose environment leaves out credentials.
+fn without_secrets() -> BashOptions {
+    let remove_env = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let name = name.to_string_lossy().to_uppercase();
+            ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|s| name.contains(s))
+        })
+        .collect();
+    BashOptions { remove_env, ..BashOptions::default() }
 }
 
 /// Run `test` in `dir`: whether it passed, and the end of its output.

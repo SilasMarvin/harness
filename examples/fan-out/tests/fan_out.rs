@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -8,26 +9,42 @@ use fan_out::Seat;
 use fan_out::ask;
 use fan_out::code;
 use fan_out::code::Worktrees;
+use fan_out::turns;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::CancelCause;
 use harness_core::Event;
+use harness_core::Events;
 use harness_core::Harness;
 use harness_core::ModelParams;
+use harness_core::NoopJournal;
+use harness_core::Policy;
 use harness_core::Request;
 use harness_core::Role;
-use harness_core::Stop;
 use harness_core::text_content;
 use harness_policies::Chat;
+use harness_policies::Service;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::drain_bus;
+use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use serde_json::json;
 
 const WAIT: Duration = Duration::from_secs(10);
 
 fn seat(provider: &Arc<ScriptedProvider>) -> Seat {
-    Seat { provider: provider.clone(), params: ModelParams::default() }
+    Seat { provider: provider.clone(), params: ModelParams::new() }
+}
+
+fn harness() -> (Harness, Events) {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let events = harness.subscribe(NonZeroUsize::new(4096).unwrap());
+    (harness, events)
+}
+
+fn lead(model: Arc<ScriptedProvider>, fan_out: impl Policy + 'static) -> Agent {
+    Agent::new(model, Arc::new(Service::new(Arc::new(fan_out))))
 }
 
 fn last_user(request: &Request) -> String {
@@ -62,10 +79,9 @@ async fn every_message_fans_out_to_n_children_and_the_lead_sees_every_reply() {
     let template = ask::subagent(root.path().to_path_buf(), ask::ROLE.into(), seats);
     let lead_model =
         Arc::new(ScriptedProvider::new([Step::text("merged one"), Step::text("merged two")]));
-    let lead = Agent::new(lead_model.clone(), Arc::new(FanOut::new(n, template, Chat)));
+    let lead = lead(lead_model.clone(), FanOut::new(n, template, Chat::new(turns())));
 
-    let harness = Harness::builder().build();
-    let events = harness.subscribe();
+    let (harness, events) = harness();
     let lead = harness.spawn(lead).execute().await.unwrap();
     let me = harness.endpoint();
     for (message, answer) in [("Where is the needle?", "merged one"), ("And why?", "merged two")] {
@@ -81,8 +97,10 @@ async fn every_message_fans_out_to_n_children_and_the_lead_sees_every_reply() {
     assert_eq!(requests.len(), 2);
     for (request, (message, round)) in requests.iter().zip([("Where", "first"), ("why", "second")])
     {
-        let brief = last_user(request);
-        assert!(brief.contains(message), "{brief}");
+        let [asked, brief] = &request.messages[request.messages.len() - 2..] else { panic!() };
+        assert_eq!(asked.role, Role::User);
+        assert!(asked.text().contains(message), "{}", asked.text());
+        let brief = brief.text();
         for i in 1..=n {
             assert!(brief.contains(&format!("eng-{i} answers the {round}")), "{brief}");
         }
@@ -105,19 +123,18 @@ async fn cancelling_the_lead_cancels_its_children() {
     let template = move |_| {
         let sleep = Step::tool_call("b", "bash", json!({ "command": "sleep 60" }));
         let model = Arc::new(ScriptedProvider::new([sleep]));
-        let bash = BashTool::new(&path).unwrap();
-        Ok(Agent::new(model, Arc::new(Chat)).tool(Arc::new(bash)))
+        let bash = BashTool::new(&path, BashOptions::default()).unwrap();
+        Ok(Agent::new(model, Arc::new(Chat::new(turns()))).tool(Arc::new(bash)))
     };
     let lead =
-        Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(FanOut::new(n, template, Chat)));
+        lead(Arc::new(ScriptedProvider::new([])), FanOut::new(n, template, Chat::new(turns())));
 
-    let harness = Harness::builder().build();
-    let mut events = harness.subscribe();
+    let (harness, mut events) = harness();
     let mut lead = harness.spawn(lead).execute().await.unwrap();
     harness.endpoint().send(lead.id(), text_content("Go.")).unwrap();
     let mut sleeping = 0;
     while sleeping < n {
-        if let Event::ToolCallRequested(_) = &*events.recv().await.unwrap() {
+        if let Event::ToolCallStarted(_) = &*events.recv().await.unwrap() {
             sleeping += 1;
         }
     }
@@ -126,7 +143,7 @@ async fn cancelling_the_lead_cancels_its_children() {
     assert!(joined.is_err());
     let rest = drain_bus(events, n + 1, WAIT).await;
     let cancelled = rest.iter().filter(|e| {
-        matches!(&***e, Event::AgentFinished(f) if f.agent != lead.id() && f.cancel_cause == Some(Stop::Cancelled))
+        matches!(&***e, Event::AgentFinished(f) if f.agent != lead.id() && f.cancel_cause == Some(CancelCause::Cancelled))
     });
     assert_eq!(cancelled.count(), n);
     harness.shutdown().await;
@@ -177,9 +194,9 @@ async fn in_the_code_preset_the_pick_lands_and_the_worktrees_go() {
     let ranking = json!({"top": [choice(3), choice(1)], "tradeoff": "t"}).to_string();
     let lead_model = Arc::new(ScriptedProvider::new([Step::text(ranking)]));
     let fan_out = FanOut::new(answers.len(), template, code::lead(trees.clone()));
-    let lead = Agent::new(lead_model.clone(), Arc::new(fan_out));
+    let lead = lead(lead_model.clone(), fan_out);
 
-    let harness = Harness::builder().build();
+    let (harness, _) = harness();
     let lead = harness.spawn(lead).execute().await.unwrap();
     let reply = harness.endpoint().request(lead.id(), text_content("Say ok."), WAIT).await.unwrap();
     let message = harness_core::Message::assistant(reply.text());

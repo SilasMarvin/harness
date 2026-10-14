@@ -16,6 +16,8 @@
 //! environment, as in `showcase-term`.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -30,6 +32,7 @@ use fan_out::ask;
 use fan_out::code;
 use fan_out::code::Ranking;
 use fan_out::code::Worktrees;
+use fan_out::turns;
 use harness_core::Agent;
 use harness_core::Harness;
 use harness_core::Message;
@@ -38,11 +41,13 @@ use harness_core::ModelCall;
 use harness_core::ModelCallReq;
 use harness_core::ModelParams;
 use harness_core::Next;
+use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::text_content;
 use harness_middleware::Retry;
 use harness_policies::Chat;
+use harness_policies::Service;
 use harness_policies::StructuredOutput;
 use showcase_term as term;
 
@@ -126,8 +131,7 @@ fn seats(n: usize, models: &str) -> anyhow::Result<Vec<Seat>> {
     let seat = |i: usize| {
         let is_fast = models == "fast" || (models == "mix" && i % 2 == 1);
         let t = if n == 1 { 0.5 } else { 0.2 + 0.8 * i as f32 / (n - 1) as f32 };
-        let mut params = ModelParams { temperature: Some(t), ..Default::default() };
-        params.extra.insert("thinking".into(), serde_json::json!({"type": "disabled"}));
+        let params = ModelParams::new().temperature(t).disable_thinking();
         Seat { provider: if is_fast { fast.clone() } else { pro.clone() }, params }
     };
     Ok((0..n).map(seat).collect())
@@ -135,25 +139,29 @@ fn seats(n: usize, models: &str) -> anyhow::Result<Vec<Seat>> {
 
 async fn session(args: Args, repo: PathBuf, trees: Arc<Worktrees>) -> anyhow::Result<()> {
     let seats = seats(args.n, &args.models)?;
-    let lead: Arc<dyn Policy> = if args.code {
+    let fan_out: Arc<dyn Policy> = if args.code {
         let role = args.role.unwrap_or(code::ROLE.into());
         let subagent = code::subagent(trees.clone(), args.test.clone(), role, seats);
         Arc::new(FanOut::new(args.n, subagent, code::lead(trees.clone())))
     } else {
         let role = args.role.unwrap_or(ask::ROLE.into());
-        Arc::new(FanOut::new(args.n, ask::subagent(repo.clone(), role, seats), Chat))
+        Arc::new(FanOut::new(args.n, ask::subagent(repo.clone(), role, seats), Chat::new(turns())))
     };
     let instructions = args.lead.unwrap_or(if args.code { code::LEAD } else { ASK_LEAD }.into());
-    let lead = Agent::new(term::provider()?, lead).name("lead").instructions(instructions);
+    let lead = Agent::new(term::provider()?, Arc::new(Service::new(fan_out)))
+        .name("lead")
+        .instructions(instructions);
 
     let meter = Arc::new(Meter::default());
-    let harness = Harness::builder()
+    let retry =
+        Retry::new(NonZeroU32::new(6).unwrap(), Duration::from_secs(1), Duration::from_secs(30));
+    let harness = Harness::builder(Arc::new(NoopJournal))
         .layer_model(meter.clone())
-        .layer_model(Arc::new(Retry::new().max_attempts(6)))
+        .layer_model(Arc::new(retry))
         .build();
     let printer = term::Printer::new().hide_thinking();
     let printer = if args.code { printer.hide("lead") } else { printer };
-    let printer = printer.spawn(harness.subscribe());
+    let printer = printer.spawn(harness.subscribe(NonZeroUsize::new(1 << 16).unwrap()));
     let mut lead = harness.spawn(lead).execute().await?;
     let me = harness.endpoint();
     let preset = if args.code { "code" } else { "ask" };
@@ -249,7 +257,7 @@ impl Middleware<ModelCall> for Meter {
         req: ModelCallReq,
         next: Next<ModelCall>,
     ) -> harness_core::Result<Outcome> {
-        let model = req.request.params.model.clone().unwrap_or(req.provider.default_model().into());
+        let model = req.provider.model().to_string();
         let outcome = next.run(req).await?;
         let mut counts = self.0.lock().unwrap();
         let entry = counts.entry(model).or_default();
