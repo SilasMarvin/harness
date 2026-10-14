@@ -353,7 +353,7 @@ pub async fn drain_bus(mut events: Events, finished: usize, timeout: Duration) -
         let mut out = Vec::new();
         let mut seen = 0;
         while seen < finished {
-            let Some(ev) = events.recv().await else { break };
+            let Ok(ev) = events.recv().await else { break };
             if matches!(*ev, Event::AgentFinished(_)) {
                 seen += 1;
             }

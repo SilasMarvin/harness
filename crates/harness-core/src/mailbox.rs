@@ -497,9 +497,9 @@ impl std::fmt::Debug for Mailbox {
 }
 
 /// A registered inbox with no agent behind it, for code outside any agent (such as `main`) to
-/// exchange messages with agents: receive deliveries, send, make requests, and reply. Create one
-/// with [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent: nothing journals its
-/// messages, and it has no lineage, middleware, or cancellation.
+/// exchange messages with agents: receive deliveries, send, make requests, reply, and close
+/// inboxes. Create one with [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent:
+/// nothing journals its messages, and it has no lineage, middleware, or cancellation.
 ///
 /// Inboxes are unbounded, so sending, replying, and closing never wait; only
 /// [`recv`](Self::recv) and [`request`](Self::request) wait.

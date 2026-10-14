@@ -74,7 +74,7 @@ async fn a_subscription_ends_with_the_last_event_after_shutdown() {
         _ => None,
     };
     assert_eq!(last.map(|f| f.agent), Some(handle.id()), "AgentFinished is queued before the end");
-    assert!(harness.subscribe().recv().await.is_none(), "a later subscription has already ended");
+    assert!(harness.subscribe().recv().await.is_err(), "a later subscription has already ended");
 }
 
 #[tokio::test(flavor = "multi_thread")]

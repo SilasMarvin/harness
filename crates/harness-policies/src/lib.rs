@@ -2,9 +2,9 @@
 //!
 //! - [`Chat`]: request/response. Calls the model, dispatches tool calls, and repeats until the
 //!   model ends its turn.
-//! - [`Service`]: mailbox-driven. Idles until a peer delivers a message, runs a full turn on it,
+//! - [`Service`]: inbox-driven. Idles until a peer delivers a message, runs a full turn on it,
 //!   answers it if the sender asked for a reply, then waits again.
-//! - [`Collaborative`]: mailbox-aware worker for multi-agent conversations. Works continuously,
+//! - [`Collaborative`]: inbox-driven worker for multi-agent conversations. Works continuously,
 //!   folding delivered messages into history as they arrive.
 //! - [`StructuredOutput`]: like `Chat`, but the final reply must be a JSON value of a given type; a
 //!   reply that is not is sent back to the model with the reason.

@@ -26,7 +26,7 @@ pub(crate) fn print_events(
 ) -> tokio::task::JoinHandle<()> {
     let label = label.into();
     tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
+        while let Ok(event) = events.recv().await {
             if let Some(line) = format_event(&event) {
                 let mut stderr = std::io::stderr().lock();
                 let _ = writeln!(stderr, "{label}{line}");

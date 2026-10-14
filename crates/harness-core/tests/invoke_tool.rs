@@ -111,7 +111,7 @@ async fn a_nested_call_runs_through_the_tool_chain_and_stays_out_of_the_history(
     assert_eq!((result.id.as_str(), render_text(&result.content)), ("c1", "echoed: nested".into()));
     assert_eq!(requests[1].messages.len(), 3, "user, tool use, one tool result");
     let mut completed = Vec::new();
-    while let Some(event) = events.recv().await {
+    while let Ok(event) = events.recv().await {
         if let Event::ToolCallCompleted(done) = event.as_ref() {
             completed.push(done.tool_use.clone());
         }

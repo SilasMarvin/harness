@@ -72,8 +72,9 @@ pub enum Error {
     Join(String),
 
     /// This agent's or endpoint's own inbox is closed: it accepts no more deliveries, or it is
-    /// closed and drained. Also returned for anything this agent tries after it has finished.
-    #[error("mailbox closed")]
+    /// closed and drained. Also returned for anything this agent tries after it has finished,
+    /// and by an [`Events`](crate::Events) subscription that has ended and is drained.
+    #[error("closed")]
     Closed,
 
     /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting deliveries: it never

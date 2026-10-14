@@ -18,7 +18,7 @@ pub(crate) fn print_events(
 ) -> tokio::task::JoinHandle<()> {
     let mut printer = Printer { label: label.into(), names: HashMap::new() };
     tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
+        while let Ok(event) = events.recv().await {
             printer.print(&event);
         }
     })

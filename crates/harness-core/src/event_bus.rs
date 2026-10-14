@@ -18,6 +18,8 @@ use std::task::Waker;
 use futures::Stream;
 use futures::StreamExt;
 
+use crate::error::Error;
+use crate::error::Result;
 use crate::event::Event;
 use crate::event::Lagged;
 
@@ -34,17 +36,22 @@ pub struct Events {
 }
 
 impl Events {
-    /// The next event, or `None` once the subscription has ended and every event queued for it
-    /// has been received; `None` again on every later call. Cancel-safe: dropping the future
-    /// loses no event.
-    pub async fn recv(&mut self) -> Option<Arc<Event>> {
-        self.next().await
+    /// The next event, waiting for one. Fails with [`Error::Closed`] once the subscription has
+    /// ended and every event queued for it has been received, and on every later call.
+    /// Cancel-safe: dropping the future loses no event.
+    pub async fn recv(&mut self) -> Result<Arc<Event>> {
+        self.next().await.ok_or(Error::Closed)
     }
 
-    /// The next queued event, without waiting; `None` when none is queued, whether or not the
-    /// subscription has ended.
-    pub fn try_recv(&mut self) -> Option<Arc<Event>> {
-        self.queue.state.lock().pop()
+    /// The next queued event, or `None` if none is queued. Fails with [`Error::Closed`] once the
+    /// subscription has ended and every event queued for it has been received.
+    pub fn try_recv(&mut self) -> Result<Option<Arc<Event>>> {
+        let mut state = self.queue.state.lock();
+        match state.pop() {
+            Some(event) => Ok(Some(event)),
+            None if state.closed => Err(Error::Closed),
+            None => Ok(None),
+        }
     }
 }
 
@@ -335,15 +342,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn try_recv_takes_what_is_queued_without_waiting() {
         let (q, mut events) = queue(4);
-        assert!(events.try_recv().is_none());
+        assert!(events.try_recv().unwrap().is_none());
         let first = ev();
         push(&q, first.clone());
-        assert!(Arc::ptr_eq(&events.try_recv().unwrap(), &first));
-        assert!(events.try_recv().is_none());
+        assert!(Arc::ptr_eq(&events.try_recv().unwrap().unwrap(), &first));
+        assert!(events.try_recv().unwrap().is_none());
         push(&q, ev());
         q.close().run();
-        assert!(events.try_recv().is_some(), "an ended subscription still yields what was queued");
-        assert!(events.try_recv().is_none());
+        let queued = events.try_recv().unwrap();
+        assert!(queued.is_some(), "an ended subscription still yields what was queued");
+        assert!(matches!(events.try_recv(), Err(Error::Closed)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -364,7 +372,7 @@ mod tests {
         push(&q, ev());
         let waiter = tokio::spawn(async move {
             let mut n = 0;
-            while events.recv().await.is_some() {
+            while events.recv().await.is_ok() {
                 n += 1;
             }
             n
@@ -385,9 +393,13 @@ mod tests {
         bus.close();
         bus.emit(ev());
         assert!(Arc::ptr_eq(&events.recv().await.unwrap(), &later));
-        assert!(events.recv().await.is_none());
-        assert!(events.recv().await.is_none(), "an ended subscription stays ended");
-        assert!(bus.subscribe().recv().await.is_none(), "a subscription after close has ended");
+        assert!(matches!(events.recv().await, Err(Error::Closed)));
+        assert!(
+            matches!(events.recv().await, Err(Error::Closed)),
+            "an ended subscription stays ended"
+        );
+        let after = bus.subscribe().recv().await;
+        assert!(matches!(after, Err(Error::Closed)), "a subscription after close has ended");
     }
 
     #[tokio::test(flavor = "multi_thread")]

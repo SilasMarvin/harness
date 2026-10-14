@@ -67,7 +67,7 @@ impl Log {
     fn record(mut events: Events, delay: Duration) -> tokio::task::JoinHandle<Log> {
         tokio::spawn(async move {
             let mut seen = Vec::new();
-            while let Some(ev) = events.recv().await {
+            while let Ok(ev) = events.recv().await {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
