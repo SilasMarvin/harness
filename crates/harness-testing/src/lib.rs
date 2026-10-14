@@ -500,14 +500,11 @@ pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
     if pending.is_empty() { Ok(()) } else { Err(format!("tool uses {pending:?} are unanswered")) }
 }
 
-/// Collect events from `events` until `finished` `AgentFinished` events have been seen or the
-/// subscription ends. Lag markers are collected like any other event. Panics after `timeout`.
 /// Every message appended to an agent's history, in order: the messages of its
 /// `MessageAppended` records. Every other event is ignored, context checkpoints included, so this
 /// keeps messages a checkpoint has since removed from the history; [`harness_core::history`]
-/// rebuilds the history as a resume does. Pass one agent's records, as
-/// [`Journal::load`] returns them: another agent's messages would be
-/// interleaved.
+/// rebuilds the history as a resume does. Pass one agent's records, as [`Journal::load`] returns
+/// them: another agent's messages would be interleaved.
 pub fn transcript(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>> {
     let appended = records.into_iter().filter_map(|r| match &*r.event {
         Event::MessageAppended(appended) => Some(appended.message.clone()),
@@ -516,6 +513,8 @@ pub fn transcript(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>
     appended.collect()
 }
 
+/// Collect events from `events` until `finished` `AgentFinished` events have been seen or the
+/// subscription ends. Lag markers are collected like any other event. Panics after `timeout`.
 pub async fn drain_bus(mut events: Events, finished: usize, timeout: Duration) -> Vec<Arc<Event>> {
     let drain = async {
         let mut out = Vec::new();

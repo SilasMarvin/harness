@@ -312,7 +312,7 @@ sequenceDiagram
 
 ## After a crash
 
-Resuming is explicit and per agent: the program starts each agent it wants back with `Harness::resume(id, agent)`, and the agent's policy runs again from its journaled history. The JSONL journal's file lock and the SQLite journal's per-agent locks are released by the OS when a process dies, so a restarted process can resume at once. What a crash loses:
+Resuming is explicit and per agent: the program starts each agent it wants back with `Harness::resume(id, agent)`, and the agent's policy runs again from its journaled history. The [`service-chat`](../examples/service-chat) example resumes its chat agent this way. The JSONL journal's file lock and the SQLite journal's per-agent locks are released by the OS when a process dies, so a restarted process can resume at once. What a crash loses:
 
 - **A tool call may run twice.** A call whose result was not journaled when the process stopped is answered on resume with an error result reading `interrupted: the process stopped while this call ran; it may or may not have taken effect`. The model may call the tool again, with a new tool-use id, so a tool whose effect must not repeat needs an idempotency key of its own; `Cx::tool_use_id` is not one.
 - **`interrupted` means unknown.** The call may have finished, failed, or not started its effect. Shutdown writes the same result for calls it stops.

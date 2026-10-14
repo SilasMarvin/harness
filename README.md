@@ -80,7 +80,6 @@ harness-core = { git = "https://github.com/SilasMarvin/harness" }
 harness-policies = { git = "https://github.com/SilasMarvin/harness" }
 harness-anthropic = { git = "https://github.com/SilasMarvin/harness" }
 anyhow = "1"
-async-trait = "0.1"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

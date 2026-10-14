@@ -127,7 +127,7 @@ impl Tool for ReviewTool {
     }
 }
 
-/// A failure naming `reviewer`, except that a cancellation or shutdown stays a stop.
+/// A failure naming `reviewer`, except that a cancellation or shutdown stays a cancellation.
 fn join_error(reviewer: &str, e: harness_core::Error) -> ToolError {
     match e {
         harness_core::Error::Cancelled | harness_core::Error::ShutDown => ToolError::from(e),

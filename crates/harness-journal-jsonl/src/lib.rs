@@ -1,10 +1,10 @@
 //! A [`Journal`] that appends one JSON [`Record`] per line to a file.
 //!
 //! Every append is flushed and `fsync`ed before it returns, and completes even if its caller stops
-//! waiting. Opening the journal scans the file
-//! once to recover the next sequence number and an index of each agent's records, so
-//! [`Journal::load`] reads only that agent's lines. A final line without a newline is an append
-//! that never returned (the process died mid-write); opening truncates it.
+//! waiting. Opening the journal scans the file once to recover the next sequence number and an
+//! index of each agent's records, so [`Journal::load`] reads only that agent's lines. A final line
+//! without a newline is an append that never returned (the process died mid-write); opening
+//! truncates it.
 //!
 //! An open journal holds an exclusive advisory lock on its file, so no other `JsonlJournal`, in
 //! this process or another, can append to it at the same time. On macOS, a process spawned while

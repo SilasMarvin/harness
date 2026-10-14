@@ -22,7 +22,7 @@ several code tools over different tools with `name`.
 `tool` adds any tool, as `Agent::tool` does. A code tool runs only when the model calls it: one
 given to `tool` is declared like any other, but a program that calls it gets an error. The
 [composition example](examples/composition.rs) runs offline:
-`mise exec -- cargo run -p harness-codemode --example composition`.
+`cargo run -p harness-codemode --example composition`.
 
 ## Debug builds
 
