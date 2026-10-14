@@ -16,6 +16,7 @@ mod summarize;
 
 pub use approval::Approval;
 pub use approval::Approver;
+pub use approval::Decision;
 pub use budget::Budget;
 pub use budget::TurnLimit;
 pub use cache::Cache;

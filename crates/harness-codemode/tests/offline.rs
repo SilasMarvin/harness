@@ -39,6 +39,7 @@ use harness_core::render_text;
 use harness_core::text_content;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
+use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -173,8 +174,12 @@ impl Middleware<ToolCall> for Observe {
 struct Gate;
 #[async_trait]
 impl Approver for Gate {
-    async fn approve(&self, req: &ToolCallReq) -> std::result::Result<(), String> {
-        if req.name == "deny" { Err("fixture approval denied".into()) } else { Ok(()) }
+    async fn approve(&self, req: &ToolCallReq) -> Decision {
+        if req.name == "deny" {
+            Decision::Deny("fixture approval denied".into())
+        } else {
+            Decision::Approve
+        }
     }
 }
 struct RunOnce;

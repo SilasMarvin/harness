@@ -21,6 +21,7 @@ use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
+use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_policies::Chat;
 use harness_testing::EchoTool;
@@ -288,8 +289,26 @@ struct AllowOnly(&'static str);
 
 #[async_trait]
 impl Approver for AllowOnly {
-    async fn approve(&self, req: &ToolCallReq) -> Result<(), String> {
-        if req.name == self.0 { Ok(()) } else { Err(format!("only `{}` may run", self.0)) }
+    async fn approve(&self, req: &ToolCallReq) -> Decision {
+        if req.name == self.0 {
+            Decision::Approve
+        } else {
+            Decision::Deny(format!("only `{}` may run", self.0))
+        }
+    }
+}
+
+/// Cannot decide: cancelled if it holds `true`, otherwise offline.
+struct Fails(bool);
+
+#[async_trait]
+impl Approver for Fails {
+    async fn approve(&self, _req: &ToolCallReq) -> Decision {
+        if self.0 {
+            Decision::Fail(harness_core::Error::Cancelled)
+        } else {
+            Decision::Fail(harness_core::Error::Policy("approver offline".into()))
+        }
     }
 }
 
@@ -304,8 +323,20 @@ async fn approval_denial_is_an_error_and_skips_the_tool() {
     )
     .await;
     assert!(is_error);
-    assert_eq!(text, "approval denied for tool `count`: only `other` may run");
+    assert_eq!(text, "only `other` may run", "the denial is the approver's text");
     assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approver_that_cannot_decide_fails_the_call_with_its_error() {
+    for (cancelled, expected) in [(true, "cancelled"), (false, "approver offline")] {
+        let tool = Arc::new(CountingTool::default());
+        let mw = Arc::new(Approval::new(Arc::new(Fails(cancelled))));
+        let (text, is_error) = run_one_call(vec![tool.clone()], mw, "count", json!({})).await;
+        assert!(is_error);
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

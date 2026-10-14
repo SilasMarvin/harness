@@ -36,6 +36,7 @@ use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
+use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -84,8 +85,12 @@ impl Middleware<ToolCall> for Audit {
 struct Gate;
 #[async_trait]
 impl Approver for Gate {
-    async fn approve(&self, call: &ToolCallReq) -> std::result::Result<(), String> {
-        if call.name == "deny" { Err("fixture denied".into()) } else { Ok(()) }
+    async fn approve(&self, call: &ToolCallReq) -> Decision {
+        if call.name == "deny" {
+            Decision::Deny("fixture denied".into())
+        } else {
+            Decision::Approve
+        }
     }
 }
 struct Once;
