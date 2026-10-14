@@ -252,6 +252,28 @@ impl Usage {
     }
 }
 
+/// What one agent's model calls have used: see [`AgentHandle::usage`](crate::AgentHandle::usage).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUsage {
+    /// Model calls that returned a reply.
+    pub model_calls: u64,
+    /// Their token counts, summed field by field, each saturating at `u64::MAX`.
+    pub tokens: Usage,
+}
+
+impl AgentUsage {
+    pub(crate) fn add(&mut self, usage: Usage) {
+        let tokens = &mut self.tokens;
+        self.model_calls = self.model_calls.saturating_add(1);
+        tokens.input_tokens = tokens.input_tokens.saturating_add(usage.input_tokens);
+        tokens.output_tokens = tokens.output_tokens.saturating_add(usage.output_tokens);
+        tokens.cache_read_input_tokens =
+            tokens.cache_read_input_tokens.saturating_add(usage.cache_read_input_tokens);
+        tokens.cache_creation_input_tokens =
+            tokens.cache_creation_input_tokens.saturating_add(usage.cache_creation_input_tokens);
+    }
+}
+
 /// Whether and which tools the model must call.
 #[derive(Clone, Debug, Default)]
 pub enum ToolChoice {
