@@ -18,7 +18,12 @@ use jsonschema::Validator;
 use parking_lot::RwLock;
 use serde_json::Value;
 
-/// Validates each tool call's input against the input schema its [`ToolSet`] shows the model.
+/// Validates each tool call's input against the input schema its [`ToolSet`] shows the model, and
+/// its result against the tool's output schema. It is for a [`DynTool`] whose schemas are known
+/// only at run time, which nothing else checks, and for constraints serde does not check, such as
+/// `maximum` or `maxLength`: a typed [`Tool`](harness_core::Tool) already fails input that does
+/// not deserialize into its input type.
+///
 /// Invalid input fails the call before the tool runs, listing every violation, one per line, each
 /// prefixed with the JSON Pointer of the offending value (`/` for the whole input). A `null` for a
 /// property its object does not require counts as absent, and the tool receives the input as
