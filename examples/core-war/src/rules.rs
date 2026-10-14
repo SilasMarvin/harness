@@ -19,14 +19,12 @@ use crate::arena::Team;
 /// Refuses cancels and interrupts of your own team or of a commander, every Red cancel, and
 /// spawns past the fan-out; makes each Blue cancel charge before it fires; charges Red for each
 /// spawn that succeeds. Assumes an agent's tool calls run one at a time.
-pub struct RuleBook;
+pub struct RuleBook(pub Arc<Arena>);
 
 #[async_trait]
 impl Middleware<ToolCall> for RuleBook {
     async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
-        let Some(arena) = req.cx.extension::<Arc<Arena>>().cloned() else {
-            return next.run(req).await;
-        };
+        let arena = &self.0;
         let me = arena.state().node(req.cx.agent_id()).cloned();
         let Some(me) = me else { return next.run(req).await };
         let refuse = |why: String| {
@@ -50,7 +48,7 @@ impl Middleware<ToolCall> for RuleBook {
                 if me.team == Team::Red {
                     return refuse("Red cannot cancel".into());
                 }
-                let charge = Charge::start(&arena, me.id, &me.name, name);
+                let charge = Charge::start(arena, me.id, &me.name, name);
                 tokio::time::sleep(arena.rules.charge).await;
                 charge.fired();
                 next.run(req).await

@@ -2,6 +2,7 @@
 //! ps, cancel, interrupt, whisper), the rules as tool middleware, and a [`Referee`] that runs
 //! timed rounds on one [`Harness`] under a live-agent cap and a token budget.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,8 +11,8 @@ use anyhow::Context as _;
 use harness_core::AgentId;
 use harness_core::Endpoint;
 use harness_core::Harness;
+use harness_core::NoopJournal;
 use harness_core::Provider;
-use harness_core::RuntimeConfig;
 use harness_core::text_content;
 use harness_middleware::Retry;
 use tokio::task::JoinHandle;
@@ -31,6 +32,7 @@ use crate::arena::Node;
 
 const SITREP_GAP: Duration = Duration::from_millis(1500);
 const BELL_GRACE: Duration = Duration::from_secs(10);
+const RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// Runs the match: deploys both commanders each round, feeds them situation reports, retires
 /// troops past their lifetime, scores, and clears the board at the bell.
@@ -45,19 +47,15 @@ pub struct Referee {
 impl Referee {
     pub fn new(rules: Rules, commanders: Arc<dyn Provider>, troops: Arc<dyn Provider>) -> Self {
         let arena = Arena::new(rules, troops);
-        let config = RuntimeConfig {
-            max_tool_concurrency: NonZeroUsize::MIN,
-            subscription_capacity: NonZeroUsize::new(1 << 16).expect("nonzero"),
-        };
-        let harness = Harness::builder()
-            .config(config)
-            .extension(arena.clone())
+        let retry = Retry::new(NonZeroU32::new(3).expect("nonzero"), RETRY_WAIT, 4 * RETRY_WAIT);
+        let harness = Harness::builder(Arc::new(NoopJournal))
             .layer_spawn(arena.budget.clone())
-            .layer_model(Arc::new(Retry::new()))
+            .layer_model(Arc::new(retry))
             .layer_model(arena.budget.clone())
-            .layer_tool(Arc::new(rules::RuleBook))
+            .layer_tool(Arc::new(rules::RuleBook(arena.clone())))
             .build();
-        let watcher = arena.clone().watch(harness.subscribe());
+        let capacity = NonZeroUsize::new(1 << 16).expect("nonzero");
+        let watcher = arena.clone().watch(harness.subscribe(capacity));
         let endpoint = harness.endpoint();
         Self { harness, arena, commanders, endpoint, watcher }
     }

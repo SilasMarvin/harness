@@ -7,11 +7,11 @@ use std::sync::MutexGuard;
 use std::time::Duration;
 
 use harness_core::AgentId;
+use harness_core::CancelCause;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Provider;
 use harness_core::Role;
-use harness_core::Stop;
 use harness_middleware::Budget;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -155,7 +155,7 @@ pub struct Score {
     pub blue: i64,
 }
 
-/// The referee's record of the match, shared with tools and middleware as a runtime extension.
+/// The referee's record of the match, shared with the tools and the rules.
 pub struct Arena {
     pub rules: Rules,
     pub budget: Arc<Budget>,
@@ -240,17 +240,24 @@ impl State {
         None
     }
 
-    fn finish(&mut self, id: AgentId, cause: Option<Stop>, error: Option<&String>, points: i64) {
+    fn finish(
+        &mut self,
+        id: AgentId,
+        cause: Option<CancelCause>,
+        error: Option<&String>,
+        points: i64,
+    ) {
         let Some(node) = self.node(id).filter(|node| node.alive()) else { return };
         let death = match cause {
             _ if self.bell => Death::Bell,
-            Some(Stop::ShutDown) => Death::Bell,
-            Some(Stop::Cancelled) => match (self.kills.get(&id), self.killed_ancestor(node)) {
+            Some(CancelCause::ShutDown) => Death::Bell,
+            Some(CancelCause::Cancelled) => match (self.kills.get(&id), self.killed_ancestor(node))
+            {
                 (Some(by), _) => Death::Cancelled { by: by.clone() },
                 (None, Some(with)) => Death::Collapsed { with },
                 (None, None) => Death::Cancelled { by: "?".into() },
             },
-            Some(Stop::ParentFinished) => {
+            Some(CancelCause::ParentFinished) => {
                 let parent = node.parent.and_then(|parent| self.node(parent));
                 Death::ParentFinished { parent: parent.map_or("?".into(), |p| p.name.clone()) }
             }

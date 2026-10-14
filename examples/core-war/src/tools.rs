@@ -1,16 +1,22 @@
 //! The five runtime operations every agent plays with, and the agents that play.
 
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Empty;
+use harness_core::Lifetime;
 use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_core::Tool;
 use harness_core::ToolError;
 use harness_core::text_content;
+use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
 use harness_policies::Service;
+use harness_policies::Turns;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -41,17 +47,16 @@ pub struct WhisperInput {
     pub text: String,
 }
 
-pub struct Spawn;
-pub struct Ps;
-pub struct Cancel;
-pub struct Interrupt;
-pub struct Whisper;
+pub struct Spawn(pub Arc<Arena>);
+pub struct Ps(pub Arc<Arena>);
+pub struct Cancel(pub Arc<Arena>);
+pub struct Interrupt(pub Arc<Arena>);
+pub struct Whisper(pub Arc<Arena>);
 
-fn arena(cx: &Cx) -> Result<(Arc<Arena>, Node), ToolError> {
-    let arena = cx.extension::<Arc<Arena>>().ok_or_else(|| ToolError::message("no arena"))?;
+/// The node of the agent `cx` belongs to.
+fn me(arena: &Arena, cx: &Cx) -> Result<Node, ToolError> {
     let me = arena.state().node(cx.agent_id()).cloned();
-    let me = me.ok_or_else(|| ToolError::message("not a player"))?;
-    Ok((arena.clone(), me))
+    me.ok_or_else(|| ToolError::message("not a player"))
 }
 
 fn target(arena: &Arena, name: &str) -> Result<Node, ToolError> {
@@ -73,15 +78,15 @@ impl Tool for Spawn {
     }
 
     async fn call(&self, input: SpawnInput, cx: Cx) -> Result<String, ToolError> {
-        let (arena, me) = arena(&cx)?;
+        let (arena, me) = (&self.0, me(&self.0, &cx)?);
         let name = arena.state().name_for(me.team);
         let kind = if input.detached { Kind::Detached } else { Kind::Attached };
         let mailbox = cx.mailbox();
         let node = Node::new(mailbox.id(), name.clone(), me.team, kind, Some(me.id));
         arena.state().nodes.push(node);
         cx.send(mailbox.id(), text_content(input.prompt))?;
-        let spawn = cx.spawn(troop(&arena, me.team, &name)).inbox(&mailbox);
-        let spawn = if input.detached { spawn.detached() } else { spawn.outlive_call() };
+        let lifetime = if input.detached { Lifetime::Detached } else { Lifetime::Agent };
+        let spawn = cx.spawn(troop(arena, me.team, &name), lifetime).inbox(&mailbox);
         if let Err(e) = spawn.execute().await {
             let mut state = arena.state();
             state.nodes.retain(|node| node.id != mailbox.id());
@@ -106,8 +111,8 @@ impl Tool for Ps {
         "List the live agents of both teams."
     }
 
-    async fn call(&self, _: Empty, cx: Cx) -> Result<String, ToolError> {
-        Ok(arena(&cx)?.0.ps())
+    async fn call(&self, _: Empty, _cx: Cx) -> Result<String, ToolError> {
+        Ok(self.0.ps())
     }
 }
 
@@ -124,8 +129,8 @@ impl Tool for Cancel {
     }
 
     async fn call(&self, input: Target, cx: Cx) -> Result<String, ToolError> {
-        let (arena, me) = arena(&cx)?;
-        let target = target(&arena, &input.target)?;
+        let (arena, me) = (&self.0, me(&self.0, &cx)?);
+        let target = target(arena, &input.target)?;
         arena.state().kills.insert(target.id, me.name);
         cx.cancel(target.id)?;
         Ok(format!("cancelled {}", target.name))
@@ -146,8 +151,8 @@ impl Tool for Interrupt {
     }
 
     async fn call(&self, input: Target, cx: Cx) -> Result<String, ToolError> {
-        let (arena, me) = arena(&cx)?;
-        let target = target(&arena, &input.target)?;
+        let (arena, me) = (&self.0, me(&self.0, &cx)?);
+        let target = target(arena, &input.target)?;
         cx.interrupt(target.id)?;
         arena.state().log(format!("✋ {} interrupted {}", me.name, target.name));
         Ok(format!("interrupted {}", target.name))
@@ -167,8 +172,8 @@ impl Tool for Whisper {
     }
 
     async fn call(&self, input: WhisperInput, cx: Cx) -> Result<String, ToolError> {
-        let (arena, me) = arena(&cx)?;
-        let target = target(&arena, &input.to)?;
+        let (arena, me) = (&self.0, me(&self.0, &cx)?);
+        let target = target(arena, &input.to)?;
         cx.send(target.id, text_content(input.text.clone()))?;
         let gist: String = input.text.chars().take(60).collect();
         arena.state().log(format!("✉ {} → {}: {gist}", me.name, target.name));
@@ -176,41 +181,40 @@ impl Tool for Whisper {
     }
 }
 
+/// An agent that answers each delivery in at most `turns` model calls, its tool calls one at a
+/// time.
 fn player(arena: &Arc<Arena>, provider: Arc<dyn Provider>, name: &str, turns: u32) -> Agent {
+    let turns = Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: NonZeroU32::new(turns),
+        max_tool_concurrency: NonZeroUsize::MIN,
+    };
     let names = arena.clone();
-    let service = Service::new().max_turns_per_delivery(turns).delivery_content(move |delivery| {
+    let service = Service::new(Arc::new(Chat::new(turns))).delivery_content(move |delivery| {
         let from = names.state().node(delivery.from()).map(|n| n.name.clone());
         let from = from.unwrap_or_else(|| "the referee".to_string());
         text_content(format!("[from {from}] {}", delivery.text()))
     });
     Agent::new(provider, Arc::new(service))
         .name(name)
-        .tool(Arc::new(Spawn))
-        .tool(Arc::new(Ps))
-        .tool(Arc::new(Cancel))
-        .tool(Arc::new(Interrupt))
-        .tool(Arc::new(Whisper))
-}
-
-/// Thinking off, and at most `max_tokens` of output.
-fn quick(max_tokens: u64) -> ModelParams {
-    let mut params = ModelParams { max_tokens: Some(max_tokens), ..ModelParams::default() };
-    params.extra.insert("thinking".into(), serde_json::json!({"type": "disabled"}));
-    params
+        .params(ModelParams::new().disable_thinking())
+        .tool(Arc::new(Spawn(arena.clone())))
+        .tool(Arc::new(Ps(arena.clone())))
+        .tool(Arc::new(Cancel(arena.clone())))
+        .tool(Arc::new(Interrupt(arena.clone())))
+        .tool(Arc::new(Whisper(arena.clone())))
 }
 
 /// A troop on the arena's troop provider.
 pub fn troop(arena: &Arc<Arena>, team: Team, name: &str) -> Agent {
     player(arena, arena.troops.clone(), name, 4)
         .instructions(format!("You are {name}. {}", briefing(arena, team, false)))
-        .params(quick(1024))
 }
 
 pub fn commander(arena: &Arc<Arena>, provider: Arc<dyn Provider>, team: Team) -> Agent {
     let name = format!("{}-cmd", team.name());
     player(arena, provider, &name, 8)
         .instructions(format!("You are {name}. {}", briefing(arena, team, true)))
-        .params(quick(4096))
 }
 
 fn briefing(arena: &Arena, team: Team, commander: bool) -> String {
