@@ -16,6 +16,12 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    /// The agent was interrupted ([`AgentHandle::interrupt`](crate::AgentHandle::interrupt)):
+    /// the session call that failed with it ended without finishing its work. What the agent does
+    /// next is up to its policy.
+    #[error("interrupted by request")]
+    Interrupted,
+
     /// For middleware and policies that enforce resource limits: `spent` of `limit` reached its
     /// `max`.
     #[error("budget exceeded: {limit} limit is {max}, spent {spent}")]
@@ -108,6 +114,14 @@ pub enum Error {
     #[error("an agent cannot request a reply from itself")]
     RequestToSelf,
 
+    /// A [`Cx::request`](crate::Cx::request) would close a cycle of agents each waiting on a
+    /// request to the next; holds them, the requester first. An agent waits on another from when
+    /// a `Cx::request` it made to it, on the task of its policy or of one of its tool calls, is
+    /// queued until that request completes or is dropped; requests made on other tasks and an
+    /// [`Endpoint`](crate::Endpoint)'s requests never count.
+    #[error("the request would close a cycle of agents waiting on each other: {}", cycle(.0))]
+    RequestCycle(Vec<AgentId>),
+
     /// A request's timeout expired before its reply arrived.
     #[error("timed out")]
     TimedOut,
@@ -124,6 +138,12 @@ pub enum Error {
     /// For extensions (journals, tools) doing JSON (de)serialization.
     #[error("serde error: {0}")]
     Serde(Arc<serde_json::Error>),
+}
+
+/// `agents` as `a -> b -> a`.
+fn cycle(agents: &[AgentId]) -> String {
+    let ids = agents.iter().chain(agents.first()).map(AgentId::to_string);
+    ids.collect::<Vec<_>>().join(" -> ")
 }
 
 /// A resource limit named by [`Error::BudgetExceeded`].

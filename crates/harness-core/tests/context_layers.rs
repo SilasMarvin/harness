@@ -240,3 +240,48 @@ async fn core_checkpoints_layer_rewrites_of_system_and_latest_messages() {
         h.shutdown().await;
     }
 }
+
+/// Says it started, then never returns, whatever its `Cx` says.
+struct Stuck(Arc<tokio::sync::Notify>);
+#[async_trait]
+impl Middleware<ContextUpdate> for Stuck {
+    async fn handle(
+        &self,
+        _input: ContextUpdateReq,
+        _next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Prepares one request and returns its error's text.
+struct PrepareError;
+#[async_trait]
+impl Policy for PrepareError {
+    async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
+        let error = s.build_request().await.expect_err("the preparation is stopped");
+        Ok(Arc::new(Message::assistant(error.to_string())))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_or_an_interrupt_ends_a_context_layer_that_ignores_it() {
+    for cancel in [true, false] {
+        let harness = Harness::builder().build();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareError))
+            .layer_context(Arc::new(Stuck(started.clone())));
+        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        started.notified().await;
+        let expected = if cancel {
+            handle.cancel();
+            Error::Cancelled
+        } else {
+            handle.interrupt();
+            Error::Interrupted
+        };
+        assert_eq!(handle.join().await.unwrap().text(), expected.to_string());
+        harness.shutdown().await;
+    }
+}

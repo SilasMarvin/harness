@@ -60,8 +60,8 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 ///
 /// The kept messages are the most recent ones adding up to at least `keep_recent_tokens` by
 /// estimate, and never start with tool results. They do not reach back to the latest user
-/// message: in a long turn, the request itself and the early tool calls are summarized, and the
-/// summarizer is told to state that request in full.
+/// message: when the work on one request runs long, the request itself and the early tool calls are
+/// summarized, and the summarizer is told to state that request in full.
 ///
 /// The summary is written by a short-lived child agent that samples once with no tools. Runtime
 /// model middleware applies to it, but context middleware does not, so it never recurses; add

@@ -1,0 +1,248 @@
+//! What each reference policy does when it is interrupted.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use harness_core::Agent;
+use harness_core::AgentHandle;
+use harness_core::Cx;
+use harness_core::DynTool;
+use harness_core::Error;
+use harness_core::Harness;
+use harness_core::Policy;
+use harness_core::ToolError;
+use harness_core::ToolResult;
+use harness_core::ToolSpec;
+use harness_core::ToolValue;
+use harness_core::render_text;
+use harness_core::text_content;
+use harness_policies::Chat;
+use harness_policies::Collaborative;
+use harness_policies::Service;
+use harness_policies::StructuredOutput;
+use harness_testing::EchoTool;
+use harness_testing::MemoryJournal;
+use harness_testing::ScriptedProvider;
+use harness_testing::Step;
+use harness_testing::check_tool_pairing;
+use serde_json::Value;
+use serde_json::json;
+use tokio::sync::Notify;
+
+/// A tool named `hang` that says it started, then runs until its call is stopped.
+#[derive(Default)]
+struct Hang(Arc<Notify>);
+
+#[async_trait]
+impl DynTool for Hang {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "hang".into(),
+            description: "Run until stopped.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, _cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+fn agent(
+    provider: &Arc<ScriptedProvider>,
+    policy: impl Policy + 'static,
+    hang: &Arc<Hang>,
+) -> Agent {
+    Agent::new(provider.clone(), Arc::new(policy)).tool(hang.clone()).tool(Arc::new(EchoTool))
+}
+
+fn hang_step() -> Step {
+    Step::tool_call("h1", "hang", json!({}))
+}
+
+/// The text of the result answering tool use `id` in `handle`'s history.
+fn result_of(handle: &AgentHandle, id: &str) -> String {
+    let snapshot = handle.snapshot();
+    let result = snapshot
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .find(|r| r.id == id)
+        .map(|r| render_text(&r.content));
+    result.unwrap_or_else(|| panic!("tool use {id} has no result"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_fails_when_interrupted_and_resumes_from_its_history() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([hang_step()]));
+    let mut handle =
+        harness.spawn(agent(&provider, Chat, &hang)).prompt("go").execute().await.unwrap();
+    hang.0.notified().await;
+    handle.interrupt();
+    assert!(matches!(handle.join().await, Err(Error::Interrupted)));
+    assert_eq!(result_of(&handle, "h1"), "cancelled");
+
+    let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
+    let resumed = agent(&provider, Chat, &hang);
+    let mut resumed = harness.resume(handle.id(), resumed).prompt("again").execute().await.unwrap();
+    assert_eq!(resumed.join().await.unwrap().text(), "resumed");
+    check_tool_pairing(&provider.requests()[0].messages).unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn structured_output_fails_when_interrupted() {
+    let harness = Harness::builder().build();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([hang_step()]));
+    let policy = StructuredOutput::<u32>::new();
+    let structured = agent(&provider, policy, &hang);
+    let mut handle = harness.spawn(structured).prompt("n").execute().await.unwrap();
+    hang.0.notified().await;
+    handle.interrupt();
+    assert!(matches!(handle.join().await, Err(Error::Interrupted)));
+    check_tool_pairing(&handle.snapshot().messages).unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_next() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([
+        hang_step(),
+        Step::tool_call("h2", "hang", json!({})),
+        Step::text("second answer"),
+    ]));
+    let service = agent(&provider, Service::new(), &hang);
+    let mut handle = harness.spawn(service).prompt("first").execute().await.unwrap();
+    hang.0.notified().await;
+    handle.interrupt();
+
+    let request = main.request(handle.id(), text_content("q1"), Duration::MAX);
+    let interrupt = async {
+        hang.0.notified().await;
+        handle.interrupt();
+    };
+    let (reply, ()) = tokio::join!(request, interrupt);
+    let interrupted = Error::Interrupted.to_string();
+    assert!(matches!(reply, Err(Error::ErrorReply(m)) if m == interrupted));
+
+    let reply = main.request(handle.id(), text_content("q2"), Duration::MAX).await.unwrap();
+    assert_eq!(reply.text(), "second answer");
+    handle.close();
+    assert_eq!(handle.join().await.unwrap().text(), "second answer");
+    check_tool_pairing(&handle.snapshot().messages).unwrap();
+    assert_eq!(
+        result_of(&handle, "h1"),
+        "cancelled",
+        "interrupting its first request did not end it"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collaborative_waits_for_a_delivery_after_an_interrupt() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([hang_step(), Step::text("done")]));
+    let policy = Collaborative::new();
+    let collaborative = agent(&provider, policy, &hang);
+    let mut handle = harness.spawn(collaborative).prompt("work").execute().await.unwrap();
+    hang.0.notified().await;
+    handle.interrupt();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(provider.calls(), 1, "it waits for a delivery before calling the model again");
+
+    main.send(handle.id(), text_content("more")).unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(result_of(&handle, "h1"), "cancelled");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].messages.last().unwrap().text(), "more");
+    check_tool_pairing(&requests[1].messages).unwrap();
+    harness.shutdown().await;
+}
+
+/// Yield `n` times, to interrupt at a point that varies with `n`: in later iterations of a race,
+/// the interrupt lands later in the work or after its end.
+async fn yields(n: u64) {
+    for _ in 0..n {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resumes() {
+    for i in 0..60 {
+        let journal = Arc::new(MemoryJournal::new());
+        let harness = Harness::builder().journal(journal.clone()).build();
+        let provider = Arc::new(ScriptedProvider::new([
+            Step::tool_call("c1", "echo", json!({"text": "a"})),
+            Step::text("done"),
+        ]));
+        let chat = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(EchoTool));
+        let mut handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
+        yields(i * i).await;
+        handle.interrupt();
+        let interrupted = match handle.join().await {
+            Ok(answer) => {
+                assert_eq!(answer.text(), "done");
+                false
+            }
+            Err(Error::Interrupted) => true,
+            Err(e) => panic!("iteration {i}: {e}"),
+        };
+        check_tool_pairing(&handle.snapshot().messages).unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
+        let resumed = Agent::new(provider.clone(), Arc::new(Chat)).tool(Arc::new(EchoTool));
+        let resume = harness.resume(handle.id(), resumed);
+        let resume = if interrupted { resume.prompt("again") } else { resume };
+        let answer = resume.execute().await.unwrap().join().await.unwrap();
+        assert_eq!(answer.text(), if interrupted { "resumed" } else { "done" });
+        if interrupted {
+            check_tool_pairing(&provider.requests()[0].messages).unwrap();
+        }
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let steps = (0..120).map(|i| Step::text(format!("answer {i}")));
+    let provider = Arc::new(ScriptedProvider::new(steps));
+    let service = Agent::new(provider, Arc::new(Service::new()));
+    let mut handle = harness.spawn(service).execute().await.unwrap();
+    let interrupted = Error::Interrupted.to_string();
+    for i in 0..60 {
+        let request = main.request(handle.id(), text_content("q"), Duration::MAX);
+        let interrupt = async {
+            yields(i * 3).await;
+            handle.interrupt();
+        };
+        match tokio::join!(request, interrupt).0 {
+            Ok(reply) => assert!(reply.text().starts_with("answer"), "{}", reply.text()),
+            Err(Error::ErrorReply(m)) => assert_eq!(m, interrupted),
+            Err(e) => panic!("iteration {i}: {e}"),
+        }
+    }
+    let reply = main.request(handle.id(), text_content("last"), Duration::MAX).await.unwrap();
+    assert!(reply.text().starts_with("answer"));
+    handle.close();
+    handle.join().await.unwrap();
+    check_tool_pairing(&handle.snapshot().messages).unwrap();
+    harness.shutdown().await;
+}

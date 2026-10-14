@@ -17,25 +17,28 @@ use crate::Start;
 use crate::next_action;
 use crate::start;
 
-/// Serves deliveries one at a time, in the order they arrive: each becomes a user message,
-/// followed by a full turn. The history keeps every delivery and answer.
+/// Serves deliveries one at a time, in the order they arrive: each becomes a user message, and
+/// the model is called, its tool calls dispatched, until it answers. The history keeps every
+/// delivery and answer.
 ///
-/// A request ([`Cx::request`](harness_core::Cx::request)) is answered with the turn's final
-/// message, or with [`reply_error`](harness_core::Cx::reply_error) if the turn fails. A request
-/// whose sender stopped waiting before its turn
+/// A request ([`Cx::request`](harness_core::Cx::request)) is answered with the model's final
+/// message, or with [`reply_error`](harness_core::Cx::reply_error) if serving it fails. A request
+/// whose sender stopped waiting before it was served
 /// ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn)) is skipped with
-/// [`Session::discard`]. The inbox is read only between turns, so while one of the service's own
-/// tools waits on a request, it serves nothing.
+/// [`Session::discard`]. The inbox is read only between deliveries, so while one of the service's
+/// own tools waits on a request, it serves nothing.
 ///
 /// Input the model has yet to answer when the service starts ([`Start::Pending`]) is served
-/// before any delivery. If that turn fails, the agent fails, unless the input was restored from
+/// before any delivery. If serving it fails, the agent fails, unless the input was restored from
 /// the journal with no new input: then the failure is served past and the input stays unanswered.
 /// A history with no input, or ending in an answer or a failed reply, is not served.
 ///
-/// A failed turn does not end the service. It ends once its inbox is closed and drained, or on an
-/// error that leaves it unable to continue: cancellation, shutdown, or a journal failure. Its
-/// result is the last turn that succeeded. Cancelled while idle, it fails with
-/// [`Error::Cancelled`].
+/// A delivery whose serving fails does not end the service, and neither does an interrupt
+/// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
+/// on: a request it was serving is answered with an error reply, and the service waits for the
+/// next delivery. It ends once its inbox is closed and drained, or on an error that leaves it
+/// unable to continue: cancellation, shutdown, or a journal failure. Its result is the last
+/// answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
 #[derive(Debug, Default)]
 pub struct Service {
     max_turns_per_delivery: Option<u32>,
@@ -47,8 +50,8 @@ impl Service {
         Self::default()
     }
 
-    /// Fail a delivery's turn with [`Error::BudgetExceeded`] once it has made `max` model calls
-    /// without ending. The service then serves the next delivery.
+    /// Fail the delivery with [`Error::BudgetExceeded`] once serving it has made `max` model
+    /// calls without an answer. The service then serves the next delivery.
     ///
     /// A lifetime cap such as `harness_middleware::TurnLimit`, once spent, instead fails every
     /// later delivery while the service keeps running.
@@ -67,7 +70,11 @@ impl Policy for Service {
             // A reply that stopped short was reported when its turn failed. It is not an answer,
             // and asking again would repeat the turn.
             Start::Failed(_) => None,
-            Start::Pending { restored: false } => Some(self.serve(session).await?),
+            Start::Pending { restored: false } => match self.serve(session).await {
+                Ok(answer) => Some(answer),
+                Err(Error::Interrupted) => None,
+                Err(e) => return Err(e),
+            },
             Start::Pending { restored: true } => match self.serve(session).await {
                 Ok(answer) => Some(answer),
                 Err(e) if can_serve_past(&e) => None,
@@ -124,8 +131,8 @@ impl Service {
     }
 }
 
-/// Errors that end one turn but leave the history valid and the service able to take the next
-/// delivery. Anything else ends the service.
+/// Errors that end serving one delivery but leave the history valid and the service able to take
+/// the next delivery. Anything else ends the service.
 fn can_serve_past(e: &Error) -> bool {
     matches!(
         e,
@@ -134,5 +141,6 @@ fn can_serve_past(e: &Error) -> bool {
             | Error::BudgetExceeded { .. }
             | Error::Policy(_)
             | Error::UnansweredToolUses(_)
+            | Error::Interrupted
     )
 }

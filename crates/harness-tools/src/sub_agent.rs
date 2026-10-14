@@ -411,7 +411,7 @@ mod tests {
         let call = tool.invoke(json!({ "prompt": "x" }), cx.clone());
         let (result, ()) = tokio::join!(call, async {
             started.notified().await;
-            cx.cancel();
+            cx.cancel(cx.agent_id()).unwrap();
         });
         assert!(matches!(result, Err(ToolError::Stopped(Stop::Cancelled))), "{result:?}");
         harness.shutdown().await;

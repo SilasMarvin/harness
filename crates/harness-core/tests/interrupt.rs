@@ -1,0 +1,965 @@
+//! Interrupting an agent: what it cancels, what it leaves running, and the history it leaves.
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use harness_core::*;
+use harness_testing::EchoTool;
+use harness_testing::MemoryJournal;
+use harness_testing::ScriptedProvider;
+use harness_testing::Step;
+use harness_testing::check_tool_pairing;
+use serde_json::Value;
+use serde_json::json;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+/// A tool named `hang` that says it started, then runs until its call is stopped. Keeps the
+/// cancel token of every call.
+#[derive(Default)]
+struct Hang {
+    started: Arc<Notify>,
+    tokens: Mutex<Vec<CancellationToken>>,
+}
+
+impl Hang {
+    fn calls(&self) -> usize {
+        self.tokens.lock().unwrap().len()
+    }
+
+    fn all_stopped(&self) -> bool {
+        self.tokens.lock().unwrap().iter().all(CancellationToken::is_cancelled)
+    }
+}
+
+#[async_trait]
+impl DynTool for Hang {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "hang".into(),
+            description: "Run until stopped.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        self.tokens.lock().unwrap().push(cx.cancel_token());
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Runs until the model answers; after an interrupt, tells the model to go on and runs again.
+#[derive(Default)]
+struct Persist {
+    interrupts: AtomicUsize,
+}
+
+#[async_trait]
+impl Policy for Persist {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        loop {
+            match run_to_answer(session).await {
+                Err(Error::Interrupted) => {
+                    self.interrupts.fetch_add(1, Ordering::SeqCst);
+                    session.push(Message::user("go on")).await?;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+async fn run_to_answer(session: &mut Session) -> Result<Arc<Message>> {
+    loop {
+        let request = session.build_request().await?;
+        let outcome = session.step(request).await?;
+        if outcome.tool_uses().is_empty() {
+            return Ok(outcome.message);
+        }
+    }
+}
+
+/// A provider whose first `hangs` calls say they started and never answer; later calls follow
+/// `then`.
+struct Hanging {
+    hangs: AtomicUsize,
+    started: Arc<Notify>,
+    then: ScriptedProvider,
+}
+
+impl Hanging {
+    fn new(hangs: usize, then: impl IntoIterator<Item = Step>) -> Self {
+        let started = Arc::new(Notify::new());
+        Self { hangs: AtomicUsize::new(hangs), started, then: ScriptedProvider::new(then) }
+    }
+}
+
+impl Provider for Hanging {
+    fn default_model(&self) -> &str {
+        self.then.default_model()
+    }
+
+    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
+        let hang = self.hangs.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if hang.is_ok() {
+            self.started.notify_one();
+            return futures::stream::pending().boxed();
+        }
+        self.then.complete(request)
+    }
+}
+
+/// The text and error flag of the result answering tool use `id`.
+fn result_of(history: &[Arc<Message>], id: &str) -> (String, bool) {
+    history
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .find(|r| r.id == id)
+        .map(|r| (render_text(&r.content), r.is_error))
+        .unwrap_or_else(|| panic!("tool use {id} has no result"))
+}
+
+/// The error and cancel cause of `agent`'s `AgentFinished`.
+fn finished(journal: &MemoryJournal, agent: AgentId) -> (Option<String>, Option<Stop>) {
+    journal
+        .events_of(agent)
+        .iter()
+        .find_map(|e| match e.as_ref() {
+            Event::AgentFinished(f) => Some((f.error.clone(), f.cancel_cause)),
+            _ => None,
+        })
+        .expect("the agent finished")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c1", "hang", json!({})),
+        Step::text("done"),
+    ]));
+    let policy = Arc::new(Persist::default());
+    let agent = Agent::new(provider.clone(), policy.clone()).tool(hang.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    hang.started.notified().await;
+    handle.interrupt();
+
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
+    assert!(hang.all_stopped(), "the tool saw the interrupt through its cancel token");
+    let snapshot = handle.snapshot();
+    check_tool_pairing(&snapshot.messages).unwrap();
+    assert_eq!(result_of(&snapshot.messages, "c1"), ("cancelled".into(), true));
+    assert_eq!(snapshot.turn, 2);
+    let last = provider.requests().pop().unwrap();
+    assert_eq!(last.messages.last().unwrap().text(), "go on");
+    assert_eq!(finished(&journal, handle.id()), (None, None), "an interrupt is not a cancel");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_model_call_appends_nothing() {
+    let harness = Harness::builder().build();
+    let mut events = harness.subscribe();
+    let provider = Arc::new(Hanging::new(1, [Step::text("done")]));
+    let agent = Agent::new(provider.clone(), Arc::new(Persist::default()));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    provider.started.notified().await;
+    handle.interrupt();
+
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    let snapshot = handle.snapshot();
+    let texts: Vec<String> = snapshot.messages.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, ["go", "go on", "done"]);
+    assert_eq!(snapshot.turn, 1, "the interrupted call counts no turn");
+    loop {
+        if let Event::ModelCallFailed(failed) = &*events.recv().await.unwrap() {
+            assert_eq!(failed.error, Error::Interrupted.to_string());
+            break;
+        }
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_keeps_finished_tool_results_and_never_starts_waiting_calls() {
+    let config = RuntimeConfig { max_tool_concurrency: NonZeroUsize::MIN, ..Default::default() };
+    let harness = Harness::builder().config(config).build();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_calls([
+            ("c1", "echo", json!({"text": "a"})),
+            ("c2", "hang", json!({})),
+            ("c3", "hang", json!({})),
+        ]),
+        Step::text("done"),
+    ]));
+    let agent = Agent::new(provider, Arc::new(Persist::default()))
+        .tool(Arc::new(EchoTool))
+        .tool(hang.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    hang.started.notified().await;
+    handle.interrupt();
+
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    let history = handle.snapshot().messages.clone();
+    check_tool_pairing(&history).unwrap();
+    assert_eq!(result_of(&history, "c1"), ("echoed: a".into(), false));
+    assert_eq!(result_of(&history, "c2"), ("cancelled".into(), true));
+    assert_eq!(result_of(&history, "c3"), ("cancelled".into(), true));
+    assert_eq!(hang.calls(), 1, "a call waiting to start never starts");
+    harness.shutdown().await;
+}
+
+/// Calls the model, then waits for `paused` to be released before dispatching. The dispatch
+/// must fail with `Interrupted`; then runs until the model answers.
+struct PauseBeforeDispatch {
+    paused: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Policy for PauseBeforeDispatch {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        session.call(request).await?;
+        self.paused.notify_one();
+        self.release.notified().await;
+        assert!(matches!(session.dispatch().await, Err(Error::Interrupted)));
+        assert!(session.unanswered_tool_uses().is_empty(), "the interrupt answered the tool use");
+        run_to_answer(session).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_between_session_calls_fails_the_next_one() {
+    let harness = Harness::builder().build();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c1", "hang", json!({})),
+        Step::text("ok"),
+    ]));
+    let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let policy = PauseBeforeDispatch { paused: paused.clone(), release: release.clone() };
+    let agent = Agent::new(provider, Arc::new(policy)).tool(hang.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    paused.notified().await;
+    handle.interrupt();
+    release.notify_one();
+
+    assert_eq!(handle.join().await.unwrap().text(), "ok");
+    assert_eq!(hang.calls(), 0, "the interrupted tool use was never run");
+    assert_eq!(result_of(&handle.snapshot().messages, "c1"), ("cancelled".into(), true));
+    harness.shutdown().await;
+}
+
+/// Waits for a delivery, then runs on it until the model answers.
+struct Receive;
+
+#[async_trait]
+impl Policy for Receive {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let delivery = session.recv().await?;
+        session.push(Message::new(Role::User, delivery.into_content())).await?;
+        run_to_answer(session).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_while_waiting_for_input_does_nothing() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
+    let agent = Agent::new(provider, Arc::new(Receive));
+    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    handle.interrupt();
+    main.interrupt(handle.id()).unwrap();
+    main.send(handle.id(), text_content("question")).unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "answer");
+
+    handle.interrupt();
+    let err = main.interrupt(handle.id()).unwrap_err();
+    assert!(matches!(err, Error::UnknownAgent(id) if id == handle.id()), "got: {err:?}");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_are_interrupted_by_id_and_unknown_ids_fail() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let cx = Cx::for_test(&harness);
+    for id in [AgentId::new(), main.id(), harness.mailbox().id()] {
+        let err = main.interrupt(id).unwrap_err();
+        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        let err = cx.interrupt(id).unwrap_err();
+        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+    }
+
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c1", "hang", json!({})),
+        Step::text("done"),
+    ]));
+    let policy = Arc::new(Persist::default());
+    let agent = Agent::new(provider, policy.clone()).tool(hang.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    hang.started.notified().await;
+    cx.interrupt(handle.id()).unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+/// A tool named `interrupt` that interrupts its own agent, then stops when the interrupt reaches
+/// it.
+struct InterruptSelf;
+
+#[async_trait]
+impl DynTool for InterruptSelf {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "interrupt".into(),
+            description: "Interrupt this agent.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        cx.interrupt(cx.agent_id())?;
+        cx.cancel_token().cancelled().await;
+        Err(ToolError::Stopped(Stop::Cancelled))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_can_interrupt_its_own_agent() {
+    let harness = Harness::builder().build();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c1", "interrupt", json!({})),
+        Step::text("done"),
+    ]));
+    let policy = Arc::new(Persist::default());
+    let agent = Agent::new(provider, policy.clone()).tool(Arc::new(InterruptSelf));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
+    assert_eq!(result_of(&handle.snapshot().messages, "c1"), ("cancelled".into(), true));
+    harness.shutdown().await;
+}
+
+/// Says it started, then runs until cancelled.
+struct WaitForCancel(Arc<Notify>);
+
+#[async_trait]
+impl Policy for WaitForCancel {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        self.0.notify_one();
+        session.cx().cancel_token().cancelled().await;
+        Err(Error::Cancelled)
+    }
+}
+
+fn waiting(started: &Arc<Notify>) -> Agent {
+    Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(WaitForCancel(started.clone())))
+}
+
+/// The sub-agents a call spawned: one that belongs to the call, which the call joins, and one
+/// spawned to outlive it.
+#[derive(Default)]
+struct Spawned {
+    call_started: Arc<Notify>,
+    kept_started: Arc<Notify>,
+    call: Mutex<Option<AgentId>>,
+    kept: Mutex<Option<AgentId>>,
+}
+
+impl Spawned {
+    /// Spawn both through `cx` and join the one that belongs to the call.
+    async fn spawn_and_join(&self, cx: &Cx) -> Result<()> {
+        let kept = cx.spawn(waiting(&self.kept_started)).outlive_call().execute().await?;
+        *self.kept.lock().unwrap() = Some(kept.id());
+        let mut call = cx.spawn(waiting(&self.call_started)).execute().await?;
+        *self.call.lock().unwrap() = Some(call.id());
+        call.join().await?;
+        Ok(())
+    }
+
+    fn ids(&self) -> (AgentId, AgentId) {
+        (self.call.lock().unwrap().unwrap(), self.kept.lock().unwrap().unwrap())
+    }
+}
+
+/// On the first context update only, spawns sub-agents and joins one of them.
+#[derive(Default)]
+struct SpawnInContext {
+    spawned: Spawned,
+    done: AtomicBool,
+}
+
+#[async_trait]
+impl Middleware<ContextUpdate> for SpawnInContext {
+    async fn handle(
+        &self,
+        input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        if !self.done.swap(true, Ordering::SeqCst) {
+            self.spawned.spawn_and_join(&input.cx).await?;
+        }
+        next.run(input).await
+    }
+}
+
+/// The sequence number of `agent`'s `AgentFinished`.
+fn finished_seq(journal: &MemoryJournal, agent: AgentId) -> u64 {
+    let records = journal.records();
+    let finished =
+        records.iter().find(|r| matches!(&*r.event, Event::AgentFinished(f) if f.agent == agent));
+    finished.expect("the agent finished").seq
+}
+
+/// The sequence number of the first model reply `agent` appended.
+fn reply_seq(journal: &MemoryJournal, agent: AgentId) -> u64 {
+    let records = journal.records();
+    let reply = records.iter().find(
+        |r| matches!(&*r.event, Event::MessageAppended(m) if m.agent == agent && m.stop.is_some()),
+    );
+    reply.expect("the agent replied").seq
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_context_update_ends_the_sub_agents_of_its_call_only() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let layer = Arc::new(SpawnInContext::default());
+    let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
+    let policy = Arc::new(Persist::default());
+    let agent = Agent::new(provider, policy.clone()).layer_context(layer.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    layer.spawned.kept_started.notified().await;
+    layer.spawned.call_started.notified().await;
+    handle.interrupt();
+
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
+    let (call, kept) = layer.spawned.ids();
+    assert!(finished_seq(&journal, call) < reply_seq(&journal, handle.id()));
+    assert_eq!(finished(&journal, call).1, Some(Stop::Cancelled));
+    assert_eq!(
+        finished(&journal, kept).1,
+        Some(Stop::ParentFinished),
+        "a sub-agent spawned to outlive the call runs until its parent finishes"
+    );
+    let checkpoints = journal.events_of(handle.id());
+    assert!(!checkpoints.iter().any(|e| matches!(e.as_ref(), Event::ContextCheckpoint(_))));
+    harness.shutdown().await;
+}
+
+/// A tool named `nest` that spawns sub-agents, then calls `hang` and joins its sub-agent at once.
+struct Nest {
+    spawned: Spawned,
+    tools: Arc<ToolSet>,
+}
+
+#[async_trait]
+impl DynTool for Nest {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "nest".into(),
+            description: "Call a tool and a sub-agent.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        let nested = cx.invoke_tool(self.tools.clone(), "hang", json!({}));
+        let (nested, joined) = tokio::join!(nested, self.spawned.spawn_and_join(&cx));
+        joined?;
+        nested
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_tool_call_ends_its_nested_calls_and_the_sub_agents_of_its_call() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let hang = Arc::new(Hang::default());
+    let tools = Arc::new(ToolSet::new(vec![hang.clone() as Arc<dyn DynTool>]).unwrap());
+    let nest = Arc::new(Nest { spawned: Spawned::default(), tools });
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c1", "nest", json!({})),
+        Step::text("done"),
+    ]));
+    let agent = Agent::new(provider, Arc::new(Persist::default())).tool(nest.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    hang.started.notified().await;
+    nest.spawned.kept_started.notified().await;
+    nest.spawned.call_started.notified().await;
+    handle.interrupt();
+
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert!(hang.all_stopped(), "the nested call saw the interrupt");
+    let (call, kept) = nest.spawned.ids();
+    let result = journal.records().iter().find_map(|r| match &*r.event {
+        Event::MessageAppended(m) if m.agent == handle.id() && m.message.role == Role::Tool => {
+            Some(r.seq)
+        }
+        _ => None,
+    });
+    assert!(finished_seq(&journal, call) < result.unwrap(), "the call waited for its sub-agent");
+    assert_eq!(finished(&journal, call).1, Some(Stop::Cancelled));
+    assert_eq!(finished(&journal, kept).1, Some(Stop::ParentFinished));
+    assert_eq!(result_of(&handle.snapshot().messages, "c1"), ("cancelled".into(), true));
+    harness.shutdown().await;
+}
+
+/// A tool named `quit` that cancels its own call's token, then stops when that reaches it.
+struct Quit;
+
+#[async_trait]
+impl DynTool for Quit {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "quit".into(),
+            description: "Cancel this call.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        cx.cancel_token().cancel();
+        Err(ToolError::Stopped(Stop::Cancelled))
+    }
+}
+
+/// A tool named `keep` that keeps its call's token and returns at once.
+#[derive(Default)]
+struct Keep(Mutex<Option<CancellationToken>>);
+
+#[async_trait]
+impl DynTool for Keep {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "keep".into(),
+            description: "Keep the call's token.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        *self.0.lock().unwrap() = Some(cx.cancel_token());
+        Ok(ToolValue::text("kept"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_cancelling_its_own_token_stops_only_its_call() {
+    let harness = Harness::builder().build();
+    let keep = Arc::new(Keep::default());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_calls([("q1", "quit", json!({})), ("k1", "keep", json!({}))]),
+        Step::text("done"),
+    ]));
+    let policy = Arc::new(Persist::default());
+    let agent = Agent::new(provider, policy.clone()).tool(Arc::new(Quit)).tool(keep.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(policy.interrupts.load(Ordering::SeqCst), 0, "nothing was interrupted");
+    let history = handle.snapshot().messages.clone();
+    assert_eq!(result_of(&history, "q1"), ("cancelled".into(), true));
+    assert_eq!(result_of(&history, "k1"), ("kept".into(), false));
+    let token = keep.0.lock().unwrap().clone().unwrap();
+    assert!(token.is_cancelled(), "a call's token is cancelled when the call ends");
+    harness.shutdown().await;
+}
+
+/// A tool named `outer` that calls `quit` and `keep` through `invoke_tool`, then reports whether
+/// its own token survived them and whether `keep`'s token ended with its call.
+struct Outer {
+    keep: Arc<Keep>,
+    tools: Arc<ToolSet>,
+}
+
+#[async_trait]
+impl DynTool for Outer {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "outer".into(),
+            description: "Call nested tools.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        let quit = cx.invoke_tool(self.tools.clone(), "quit", json!({})).await;
+        assert!(matches!(quit, Err(ToolError::Stopped(_))), "got: {quit:?}");
+        cx.invoke_tool(self.tools.clone(), "keep", json!({})).await?;
+        tokio::task::yield_now().await;
+        let nested = self.keep.0.lock().unwrap().clone().expect("keep ran");
+        let report =
+            format!("outer {} nested {}", cx.cancel_token().is_cancelled(), nested.is_cancelled());
+        Ok(ToolValue::text(report))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_call_has_its_own_token_that_ends_with_it() {
+    let harness = Harness::builder().build();
+    let keep = Arc::new(Keep::default());
+    let nested = vec![Arc::new(Quit) as Arc<dyn DynTool>, keep.clone()];
+    let outer = Outer { keep, tools: Arc::new(ToolSet::new(nested).unwrap()) };
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("o1", "outer", json!({})),
+        Step::text("done"),
+    ]));
+    let agent = Agent::new(provider, Arc::new(Persist::default())).tool(Arc::new(outer));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    let result = result_of(&handle.snapshot().messages, "o1");
+    assert_eq!(result, ("outer false nested true".into(), false));
+    harness.shutdown().await;
+}
+
+/// On the first model call only, cancels its own call's token and fails as a cancel does.
+#[derive(Default)]
+struct CancelOwnCall(AtomicBool);
+
+#[async_trait]
+impl Middleware<ModelCall> for CancelOwnCall {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        if !self.0.swap(true, Ordering::SeqCst) {
+            req.cx.cancel_token().cancel();
+            return Err(Error::Cancelled);
+        }
+        next.run(req).await
+    }
+}
+
+/// Runs until the model answers; if that fails, records the error and runs again.
+#[derive(Default)]
+struct RetryOnce(Mutex<Option<Error>>);
+
+#[async_trait]
+impl Policy for RetryOnce {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        match run_to_answer(session).await {
+            Err(e) => *self.0.lock().unwrap() = Some(e),
+            ok => return ok,
+        }
+        run_to_answer(session).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_call_cancelling_its_own_token_fails_as_an_ordinary_error() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
+    let policy = Arc::new(RetryOnce::default());
+    let agent =
+        Agent::new(provider, policy.clone()).layer_model(Arc::new(CancelOwnCall::default()));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    let error = policy.0.lock().unwrap().take();
+    assert!(matches!(error, Some(Error::Policy(_))), "got: {error:?}");
+    assert_eq!(finished(&journal, handle.id()), (None, None), "the agent was not cancelled");
+    harness.shutdown().await;
+}
+
+/// Runs one step, then waits for `release` and runs until the model answers.
+struct PauseAfterStep {
+    paused: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Policy for PauseAfterStep {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        session.step(request).await?;
+        self.paused.notify_one();
+        self.release.notified().await;
+        assert!(matches!(run_to_answer(session).await, Err(Error::Interrupted)));
+        run_to_answer(session).await
+    }
+}
+
+/// Keeps the token of every model call it sees.
+#[derive(Default)]
+struct KeepModelTokens(Mutex<Vec<CancellationToken>>);
+
+#[async_trait]
+impl Middleware<ModelCall> for KeepModelTokens {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        self.0.lock().unwrap().push(req.cx.cancel_token());
+        next.run(req).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_after_a_call_returned_leaves_its_result() {
+    let harness = Harness::builder().build();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("k1", "keep", json!({})),
+        Step::text("done"),
+    ]));
+    let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let policy = PauseAfterStep { paused: paused.clone(), release: release.clone() };
+    let kept = Arc::new(KeepModelTokens::default());
+    let agent = Agent::new(provider.clone(), Arc::new(policy))
+        .tool(Arc::new(Keep::default()))
+        .layer_model(kept.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    paused.notified().await;
+    assert!(kept.0.lock().unwrap()[0].is_cancelled(), "a model call's token ends with it");
+    handle.interrupt();
+    release.notify_one();
+
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(result_of(&handle.snapshot().messages, "k1"), ("kept".into(), false));
+    assert_eq!(
+        provider.calls(),
+        2,
+        "only the call after the interrupt was interrupted, before the model"
+    );
+    harness.shutdown().await;
+}
+
+/// Runs on its prompt until the model answers.
+struct ToAnswer;
+
+#[async_trait]
+impl Policy for ToAnswer {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        run_to_answer(session).await
+    }
+}
+
+/// On every context update, spawns a sub-agent that hangs in a tool call, and joins it.
+struct JoinHangingSubAgent {
+    hang: Arc<Hang>,
+    spawned: Mutex<Option<AgentId>>,
+}
+
+#[async_trait]
+impl Middleware<ContextUpdate> for JoinHangingSubAgent {
+    async fn handle(
+        &self,
+        input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        let provider = Arc::new(ScriptedProvider::new([Step::tool_call("h", "hang", json!({}))]));
+        let sub = Agent::new(provider, Arc::new(ToAnswer)).tool(self.hang.clone());
+        let mut sub = input.cx.spawn(sub).prompt("work").execute().await?;
+        *self.spawned.lock().unwrap() = Some(sub.id());
+        sub.join().await?;
+        next.run(input).await
+    }
+}
+
+/// Prepares one request and returns its error's text.
+struct PrepareError;
+
+#[async_trait]
+impl Policy for PrepareError {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let error = session.build_request().await.expect_err("the preparation fails");
+        Ok(Arc::new(Message::assistant(format!("{error:?}"))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_agents_interrupt_is_an_ordinary_failure_of_the_call_that_joined_it() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let hang = Arc::new(Hang::default());
+    let layer = Arc::new(JoinHangingSubAgent { hang: hang.clone(), spawned: Mutex::default() });
+    let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareError))
+        .layer_context(layer.clone());
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    hang.started.notified().await;
+    let sub = layer.spawned.lock().unwrap().unwrap();
+    main.interrupt(sub).unwrap();
+
+    let error = handle.join().await.unwrap().text();
+    assert!(error.starts_with("Policy("), "got: {error}");
+    harness.shutdown().await;
+}
+
+/// A tool named `wait` that waits for a delivery to this agent, then runs until stopped.
+struct WaitThenHang(Arc<Notify>);
+
+#[async_trait]
+impl DynTool for WaitThenHang {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "wait".into(),
+            description: "Wait for a delivery.".into(),
+            schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        cx.wait_for_delivery().await?;
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_waiting_for_a_delivery_does_not_start_new_work() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let mailbox = harness.mailbox();
+    main.send(mailbox.id(), text_content("queued")).unwrap();
+    let started = Arc::new(Notify::new());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("w1", "wait", json!({})),
+        Step::text("done"),
+    ]));
+    let policy = Arc::new(Persist::default());
+    let agent = Agent::new(provider, policy.clone()).tool(Arc::new(WaitThenHang(started.clone())));
+    let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
+    started.notified().await;
+    handle.interrupt();
+
+    let joined = tokio::time::timeout(Duration::from_secs(5), handle.join()).await;
+    assert_eq!(joined.expect("the interrupt reached the tool").unwrap().text(), "done");
+    assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+/// Waits for `release`, then for a delivery through its own `Cx`, then runs on it until the model
+/// answers.
+struct WaitThenWork {
+    paused: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Policy for WaitThenWork {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        self.paused.notify_one();
+        self.release.notified().await;
+        session.cx().wait_for_delivery().await?;
+        let delivery = session.try_recv()?.expect("a delivery is queued");
+        session.push(Message::new(Role::User, delivery.into_content())).await?;
+        run_to_answer(session).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_waiting_for_a_delivery_starts_new_work() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
+    let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let policy = WaitThenWork { paused: paused.clone(), release: release.clone() };
+    let mut handle = harness.spawn(Agent::new(provider, Arc::new(policy))).execute().await.unwrap();
+    paused.notified().await;
+    handle.interrupt();
+    main.send(handle.id(), text_content("question")).unwrap();
+    release.notify_one();
+    assert_eq!(handle.join().await.unwrap().text(), "answer", "the wait discarded the interrupt");
+    harness.shutdown().await;
+}
+
+/// A journal that holds the append of a context checkpoint until released.
+struct GatedCheckpoints {
+    inner: MemoryJournal,
+    writing: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl Journal for GatedCheckpoints {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        if events.iter().any(|e| matches!(e.as_ref(), Event::ContextCheckpoint(_))) {
+            self.writing.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.append(events).await
+    }
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
+        self.inner.load(agent)
+    }
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.inner.agents()
+    }
+}
+
+/// On the first context update only, replaces the history with a summary.
+#[derive(Default)]
+struct SummarizeOnce(AtomicBool);
+
+#[async_trait]
+impl Middleware<ContextUpdate> for SummarizeOnce {
+    async fn handle(
+        &self,
+        mut input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        if !self.0.swap(true, Ordering::SeqCst) {
+            input.messages = vec![Arc::new(Message::user("summary"))];
+        }
+        next.run(input).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_during_a_checkpoint_write_lets_it_complete_and_fails_the_next_call() {
+    let journal = Arc::new(GatedCheckpoints {
+        inner: MemoryJournal::new(),
+        writing: Notify::new(),
+        release: Notify::new(),
+    });
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
+    let policy = Arc::new(Persist::default());
+    let agent = Agent::new(provider.clone(), policy.clone())
+        .layer_context(Arc::new(SummarizeOnce::default()));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    journal.writing.notified().await;
+    handle.interrupt();
+    journal.release.notify_one();
+
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        provider.calls(),
+        1,
+        "the call after the checkpoint was interrupted before the model"
+    );
+    let texts: Vec<String> = handle.snapshot().messages.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, ["summary", "go on", "done"]);
+    let events = journal.inner.events_of(handle.id());
+    assert!(events.iter().any(|e| matches!(e.as_ref(), Event::ContextCheckpoint(_))));
+    harness.shutdown().await;
+}

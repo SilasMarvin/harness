@@ -421,6 +421,42 @@ async fn attached_summary_is_cancelled_by_parent_cancel_or_runtime_shutdown() {
     }
 }
 
+/// Prepares one request and returns its error's text.
+struct PrepareFails;
+#[async_trait]
+impl Policy for PrepareFails {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let error = session.build_request().await.expect_err("the preparation is stopped");
+        Ok(Arc::new(Message::assistant(error.to_string())))
+    }
+}
+
+#[tokio::test]
+async fn an_interrupt_cancels_the_summary_and_keeps_the_history() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let layer = Summarize::new(Arc::new(ScriptedProvider::new([])), 0)
+        .keep_recent_tokens(0)
+        .layer_model(Arc::new(Blocking { started: started.clone(), dropped: dropped.clone() }));
+    let h = Harness::builder().build();
+    let mut handle = h
+        .spawn(
+            Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareFails))
+                .layer_context(Arc::new(layer)),
+        )
+        .seed(history())
+        .execute()
+        .await
+        .unwrap();
+    started.notified().await;
+    handle.interrupt();
+    assert_eq!(handle.join().await.unwrap().text(), Error::Interrupted.to_string());
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    let kept = serde_json::to_value(&handle.snapshot().messages).unwrap();
+    assert_eq!(kept, serde_json::to_value(history()).unwrap());
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_single_aged_out_original_message_is_summarized() {
     struct PrepareOnce;

@@ -149,7 +149,7 @@ flowchart LR
 - **Writer.** Every durable event goes through the agent's single writer, one at a time: spawn, every appended message, custom events from `Cx::record`, and finish. That is why the journal and every subscription see an agent's events in the same order.
 - **Messages and telemetry.** Messages go straight to the recipient's inbox. Telemetry goes straight to the event bus, best-effort and never journaled.
 
-## One turn, step by step
+## One prompt, step by step
 
 This is the `Chat` policy handling one prompt where the model uses one tool and then answers.
 
@@ -263,17 +263,19 @@ After a cancel, the history is still valid model input: any tool use that was ru
 
 ## Talking between agents
 
-Agents address each other by `AgentId`: `send`, `request`, and `close` take the recipient's id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, reply, and close.
+Agents address each other by `AgentId`: `send`, `request`, `close`, `cancel`, and `interrupt` take the recipient's id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, reply, close, cancel, and interrupt. `Harness::shutdown` closes every endpoint's inbox once the agents have stopped, so `Endpoint::recv` returns what they sent and then fails with `Closed`.
 
 - **`send`** is fire-and-forget. The message lands in the recipient's inbox. One still queued there when the recipient finishes is discarded, and subscribers see a `DeliveryDropped` event for it.
-- **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
-- **`close`** closes the recipient's inbox: it takes no more input. What is already queued is still received and handled, then receiving fails with `Closed`, and later sends fail. `Service` ends once it has served what was queued; `Collaborative` ends at the first drain after the model has had a turn on what was queued. `AgentHandle::cancel` is the immediate stop. Closing an inbox that is already closed succeeds; closing an id where nothing is registered fails with `UnknownAgent`. `AgentHandle::close` does the same for the agent it holds.
+- **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`. A request an agent makes that would close a cycle of agents each waiting on a request to the next fails at once with `RequestCycle`; that error's documentation says which requests count as waits, and the others fall back to their timeouts.
+- **`close`** closes the recipient's inbox: it takes no more input. What is already queued is still received and handled, then receiving fails with `Closed`, and later sends fail. `Service` ends once it has served what was queued; `Collaborative` ends at the first drain after the model has replied to what was queued. `AgentHandle::cancel` is the immediate stop. Closing an inbox that is already closed succeeds; closing an id where nothing is registered fails with `UnknownAgent`. `AgentHandle::close` does the same for the agent it holds.
+- **`cancel`** cancels the agent at that id and its descendants, as `AgentHandle::cancel` does; an agent cancels itself with `cx.cancel(cx.agent_id())`. Cancelling an id where no agent is running, an endpoint's included, fails with `UnknownAgent`.
+- **`interrupt`** interrupts the agent's work in progress without ending the agent. The work it interrupts is everything the agent has done since it last waited for input (`Session::recv`, `Cx::wait_for_delivery`), which may span several model replies, so an interrupt while the agent waits does nothing. The model call, context update, and tool calls the session is running for that work are cancelled as a cancel would: tool uses without a result get `cancelled` results, and a model call appends nothing. The session call that was running fails with `Interrupted`, or, between calls, the next one does. Sub-agents that belong to an interrupted call are cancelled with it; those that belong to the agent or are detached keep running. `Service` answers the request it was serving with an error reply and waits for the next delivery, `Collaborative` goes back to waiting, and `Chat` and `StructuredOutput` fail with `Interrupted`. Nothing is journaled for an interrupt, so a resumed agent can run the interrupted input again. `AgentHandle::interrupt` does the same for the agent it holds.
 
-Inboxes are unbounded, so `send`, `reply`, and `close` are synchronous: they return at once, and can be called from code that cannot await, such as a GUI's event handler. `request` waits for its reply.
+Inboxes are unbounded, so `send`, `reply`, and `close` are synchronous, as are `cancel` and `interrupt`: they return at once, and can be called from code that cannot await, such as a GUI's event handler. `request` waits for its reply.
 
 To give peers an agent's id before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its id, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.
 
-What an agent does with inbox messages is its policy's choice. `Service` runs a turn on each one and answers requests with the turn's final message; `Collaborative` folds them into its history as it works.
+What an agent does with inbox messages is its policy's choice. `Service` serves each one until the model answers and replies to requests with that answer; `Collaborative` folds them into its history as it works.
 
 ```mermaid
 sequenceDiagram

@@ -28,6 +28,7 @@ use crate::event::DeliveryDropped;
 use crate::event::DropReason;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
+use crate::router::Owner;
 use crate::router::Router;
 
 /// A message for an agent, built by [`Cx::send`](crate::Cx::send),
@@ -293,21 +294,36 @@ impl Drop for PendingReply {
     }
 }
 
-/// Send `content` from `me` to `to` as a request and wait for its reply. `cancel`, when given,
-/// abandons the wait with [`Error::Cancelled`]. A reply sent with `reply_error` fails with
-/// [`Error::ErrorReply`].
+/// Who makes a request.
+pub(crate) enum Requester<'a> {
+    /// An agent, whose cancel abandons the wait with [`Error::Cancelled`], and whose wait the
+    /// router tracks if `blocks`.
+    Agent { id: AgentId, cancel: &'a CancellationToken, blocks: bool },
+    /// An endpoint.
+    Endpoint(AgentId),
+}
+
+/// Send `content` from `me` to `to` as a request and wait for its reply. A reply sent with
+/// `reply_error` fails with [`Error::ErrorReply`].
 pub(crate) async fn request(
-    me: AgentId,
+    requester: Requester<'_>,
     inbox: &Arc<InboxShared>,
     router: &Router,
     to: AgentId,
     content: Content,
     timeout: Duration,
-    cancel: Option<&CancellationToken>,
 ) -> Result<Delivery> {
+    let (me, cancel, blocks) = match requester {
+        Requester::Agent { id, cancel, blocks } => (id, Some(cancel), blocks),
+        Requester::Endpoint(id) => (id, None, false),
+    };
     let correlation = Uuid::now_v7();
     let mut pending = inbox.expect_reply(correlation)?;
     let route = router.route(to)?;
+    let _wait = match blocks {
+        true => Some(router.wait(me, to)?),
+        false => None,
+    };
     let stopped = route.shared.stopped();
     let delivery = Delivery {
         withdrawn: Some(pending.withdrawn.clone()),
@@ -501,12 +517,13 @@ impl std::fmt::Debug for Mailbox {
 }
 
 /// A registered inbox with no agent behind it, for code outside any agent (such as `main`) to
-/// exchange messages with agents: receive deliveries, send, make requests, reply, and close
-/// inboxes. Create one with [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent:
-/// nothing journals its messages, and it has no lineage, middleware, or cancellation.
+/// exchange messages with agents: receive deliveries, send, make requests, reply, close inboxes,
+/// cancel agents, and interrupt them. Create one with
+/// [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent: nothing journals its
+/// messages, it has no lineage or middleware, and nothing can cancel it.
 ///
-/// Inboxes are unbounded, so sending, replying, and closing never wait; only
-/// [`recv`](Self::recv) and [`request`](Self::request) wait.
+/// Only [`recv`](Self::recv) and [`request`](Self::request) wait; inboxes are unbounded, so
+/// sending, replying, and closing return at once, as cancelling and interrupting do.
 ///
 /// Dropping it unregisters its id. Requests agents made to it then fail with [`Error::NoReply`],
 /// and replies to its own requests are refused.
@@ -516,7 +533,9 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub(crate) fn new(router: Arc<Router>) -> Self {
-        Self { mailbox: Mailbox::reserve(router, None) }
+        let mailbox = Mailbox::reserve(router, None);
+        mailbox.router().set_owner(mailbox.id(), Owner::Endpoint);
+        Self { mailbox }
     }
 
     fn inbox(&self) -> &Inbox {
@@ -533,7 +552,7 @@ impl Endpoint {
     }
 
     /// The next delivery sent to it, waiting for one. Fails with [`Error::Closed`] once its inbox
-    /// is closed and drained. Shutdown does not end the wait.
+    /// is closed and drained, as [`Harness::shutdown`](crate::Harness::shutdown) leaves it.
     pub async fn recv(&self) -> Result<Delivery> {
         self.inbox().recv().await
     }
@@ -561,6 +580,20 @@ impl Endpoint {
         self.mailbox.router().close(to)
     }
 
+    /// Cancel agent `to` and its descendants, as
+    /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) does. Fails with
+    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    pub fn cancel(&self, to: AgentId) -> Result<()> {
+        self.mailbox.router().cancel(to)
+    }
+
+    /// Interrupt the work agent `to` has in progress, without ending the agent, as
+    /// [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does. Fails with
+    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    pub fn interrupt(&self, to: AgentId) -> Result<()> {
+        self.mailbox.router().interrupt(to)
+    }
+
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
     /// [`Cx::reply`](crate::Cx::reply). Pass [`Duration::MAX`] to wait as long as the recipient
     /// runs. The request is queued when the returned future is first polled. The reply is handed
@@ -575,7 +608,8 @@ impl Endpoint {
         content: Content,
         timeout: Duration,
     ) -> Result<Delivery> {
-        request(self.id(), self.shared(), self.mailbox.router(), to, content, timeout, None).await
+        let me = Requester::Endpoint(self.id());
+        request(me, self.shared(), self.mailbox.router(), to, content, timeout).await
     }
 
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a

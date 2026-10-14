@@ -2,8 +2,8 @@
 //!
 //! - [`Chat`]: request/response. Calls the model, dispatches tool calls, and repeats until the
 //!   model ends its turn.
-//! - [`Service`]: inbox-driven. Idles until a peer delivers a message, runs a full turn on it,
-//!   answers it if the sender asked for a reply, then waits again.
+//! - [`Service`]: inbox-driven. Idles until a peer delivers a message, calls the model on it until
+//!   it answers, replies if the sender asked for a reply, then waits again.
 //! - [`Collaborative`]: inbox-driven worker for multi-agent conversations. Works continuously,
 //!   folding delivered messages into history as they arrive.
 //! - [`StructuredOutput`]: like `Chat`, but the final reply must be a JSON value of a given type; a
@@ -14,7 +14,9 @@
 //! [`Error::UnexpectedStop`]; a reply with tool uses continues so the model sees their results;
 //! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` end the turn; and a
 //! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
-//! successful terminal tool before interpreting the stop reason. Each reads the history it is
+//! successful terminal tool before interpreting the stop reason. An interrupt
+//! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
+//! [`Collaborative`] back to waiting for a delivery. Each reads the history it is
 //! spawned or resumed with through [`start`] first: instructions alone are not input, a finished
 //! answer is not asked again, and, except in [`Service`], a reply that stopped short fails again.
 //! Custom policies can reuse [`run_until_end_turn`], [`next_action`], and [`start`].
@@ -44,7 +46,8 @@ pub use structured::StructuredOutput;
 /// A history that already ends with a finished answer, as when a finished agent is resumed with no
 /// new input, is returned without calling the model, and one ending in a reply that stopped short
 /// fails as that turn did; see [`start`]. A history with no input, empty or holding only
-/// instructions, fails with [`Error::Policy`].
+/// instructions, fails with [`Error::Policy`]. An interrupt fails it with
+/// [`Error::Interrupted`].
 pub struct Chat;
 
 #[async_trait]
