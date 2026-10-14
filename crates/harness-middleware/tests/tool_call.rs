@@ -39,7 +39,7 @@ async fn run_one_call(
 ) -> (String, bool) {
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_call("c1", name, input), Step::text("done")]));
-    let mut agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_tool(mw);
+    let mut agent = Agent::new(provider.clone(), Arc::new(Chat::new())).layer_tool(mw);
     for tool in tools {
         agent = agent.tool(tool);
     }

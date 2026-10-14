@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
 
     let cwd = std::env::current_dir()?;
 
-    let sub = Agent::new(provider.clone(), Arc::new(Chat))
+    let sub = Agent::new(provider.clone(), Arc::new(Chat::new()))
         .tool(Arc::new(ReadFileTool::new(&cwd)?))
         .tool(Arc::new(EditFileTool::new(&cwd)?))
         .tool(Arc::new(WriteFileTool::new(&cwd)?))
@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
         sub,
     ));
 
-    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new()))
         .tool(Arc::new(ReadFileTool::new(&cwd)?))
         .tool(Arc::new(EditFileTool::new(&cwd)?))
         .tool(Arc::new(WriteFileTool::new(&cwd)?))

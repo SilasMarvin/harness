@@ -248,7 +248,7 @@ async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
     ] {
         let provider =
             Arc::new(ScriptedProvider::new([Step::text("saved reply").stop(stop.clone())]));
-        let agent = Agent::new(provider, Arc::new(Service::new()));
+        let agent = Agent::new(provider, Arc::new(Service::new().max_continuations(0)));
         let mut first = harness.spawn(agent).prompt("go").execute().await.unwrap();
         first.close();
         let first_result = first.join().await;
@@ -282,7 +282,7 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
     let harness =
         Harness::builder().journal(Arc::new(harness_testing::MemoryJournal::new())).build();
     let provider =
-        Arc::new(ScriptedProvider::new([Step::text("cut short").stop(StopReason::MaxTokens)]));
+        Arc::new(ScriptedProvider::new([Step::text("refused").stop(StopReason::Refusal)]));
     let mut first =
         harness.spawn(Agent::new(provider, Arc::new(Service::new()))).execute().await.unwrap();
     let failed = harness.endpoint().request(first.id(), text("one"), Duration::from_secs(3)).await;
@@ -380,4 +380,28 @@ async fn a_service_appends_the_content_its_delivery_hook_builds() {
     let user = &provider.requests()[0].messages[0];
     assert_eq!((user.role, user.text()), (Role::User, format!("{}: hi", main.id())));
     harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_continues_a_cut_off_reply_up_to_the_bound() {
+    use harness_core::StopReason;
+
+    for (max, expected) in [(1, Ok("tial")), (0, Err(()))] {
+        let provider = Arc::new(ScriptedProvider::new([
+            Step::text("par").stop(StopReason::MaxTokens),
+            Step::text("tial"),
+        ]));
+        let harness = Harness::builder().build();
+        let agent = Agent::new(provider, Arc::new(Service::new().max_continuations(max)));
+        let service = harness.spawn(agent).execute().await.unwrap();
+        let reply =
+            harness.endpoint().request(service.id(), text("q"), Duration::from_secs(3)).await;
+        match expected {
+            Ok(answer) => assert_eq!(reply.unwrap().text(), answer),
+            Err(()) => {
+                assert!(matches!(reply, Err(harness_core::Error::ErrorReply(_))), "{reply:?}")
+            }
+        }
+        harness.shutdown().await;
+    }
 }

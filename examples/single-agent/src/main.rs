@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
         std::env::args().nth(1).unwrap_or_else(|| "Say hello in one short sentence.".to_string());
 
     let budget = Arc::new(Budget::new().max_tokens(100_000));
-    let agent = Agent::new(provider, Arc::new(Chat))
+    let agent = Agent::new(provider, Arc::new(Chat::new()))
         .layer_model(budget)
         .layer_model(Arc::new(TurnLimit::new(16)));
 

@@ -166,3 +166,24 @@ async fn described_by_prompt_adds_nothing_to_the_request() {
     assert_eq!(roles, [Role::User]);
     harness.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_reply_is_continued_up_to_the_bound() {
+    for (max, accepted) in [(1, true), (0, false)] {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Step::text("{\"n\":").stop(harness_core::StopReason::MaxTokens),
+            Step::text("{\"n\": 4}"),
+        ]));
+        let harness = Harness::builder().build();
+        let policy = StructuredOutput::<Count>::new().max_continuations(max);
+        let agent = Agent::new(provider.clone(), Arc::new(policy));
+        let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
+        let result = handle.join().await;
+        if accepted {
+            assert_eq!(StructuredOutput::<Count>::parse(&result.unwrap()).unwrap(), Count { n: 4 });
+        } else {
+            assert!(matches!(result, Err(Error::UnexpectedStop(_))), "{result:?}");
+        }
+        harness.shutdown().await;
+    }
+}

@@ -234,7 +234,7 @@ let harness = Harness::builder()
     .build();
 let events = harness.subscribe();           // every event from now on
 
-let agent = Agent::new(provider, Arc::new(Chat))
+let agent = Agent::new(provider, Arc::new(Chat::new()))
     .tool(Arc::new(ReadFileTool::new(std::env::current_dir()?)?))
     .layer_model(Arc::new(TurnLimit::new(16)))              // only this agent's model calls
     .layer_tool(Arc::new(Approval::new(approver)));         // only this agent's tool calls

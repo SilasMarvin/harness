@@ -40,7 +40,8 @@ fn is_exceeded<T>(result: &harness_core::Result<T>, limit: Limit) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn turn_limit_is_inclusive() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("ok")]));
-    let agent = Agent::new(provider, Arc::new(Chat)).layer_model(Arc::new(TurnLimit::new(1)));
+    let agent =
+        Agent::new(provider, Arc::new(Chat::new())).layer_model(Arc::new(TurnLimit::new(1)));
     let harness = Harness::builder().build();
     let result = harness.spawn(agent).prompt("go").execute().await;
     let result = result.unwrap().join().await;
@@ -53,8 +54,8 @@ async fn turn_limit_rejects_the_call_after_the_limit_before_it_runs() {
         Step::tool_call("c1", "ghost", json!({})),
         Step::text("done"),
     ]));
-    let agent =
-        Agent::new(provider.clone(), Arc::new(Chat)).layer_model(Arc::new(TurnLimit::new(1)));
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new()))
+        .layer_model(Arc::new(TurnLimit::new(1)));
     let harness = Harness::builder().build();
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
@@ -66,8 +67,9 @@ async fn turn_limit_rejects_the_call_after_the_limit_before_it_runs() {
 async fn turn_limit_counts_turns_from_before_a_resume() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder().journal(journal).build();
-    let agent =
-        |provider| Agent::new(provider, Arc::new(Chat)).layer_model(Arc::new(TurnLimit::new(1)));
+    let agent = |provider| {
+        Agent::new(provider, Arc::new(Chat::new())).layer_model(Arc::new(TurnLimit::new(1)))
+    };
 
     let first = harness.spawn(agent(Arc::new(ScriptedProvider::new([Step::text("one")]))));
     let mut first = first.prompt("go").execute().await.unwrap();
@@ -88,7 +90,8 @@ async fn turn_limit_counts_each_agent_separately() {
     let limit = Arc::new(TurnLimit::new(1));
     let harness = Harness::builder().layer_model(limit).build();
     for _ in 0..3 {
-        let agent = Agent::new(Arc::new(ScriptedProvider::new([Step::text("ok")])), Arc::new(Chat));
+        let agent =
+            Agent::new(Arc::new(ScriptedProvider::new([Step::text("ok")])), Arc::new(Chat::new()));
         let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
         assert!(result.is_ok(), "each agent gets its own turn: {:?}", result.err());
     }
@@ -103,7 +106,7 @@ async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
         Step::text("done"),
     ]));
     let limit = TurnLimit::new(3).warn_within(2, |left| format!("{left} turns left"));
-    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new()))
         .tool(Arc::new(EchoTool))
         .layer_model(Arc::new(limit));
     let harness = Harness::builder().build();
@@ -131,7 +134,7 @@ async fn tokens_count_cached_input() {
     };
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").usage(usage)]));
     let budget = Arc::new(Budget::new().max_tokens(100));
-    let agent = Agent::new(provider, Arc::new(Chat)).layer_model(budget.clone());
+    let agent = Agent::new(provider, Arc::new(Chat::new())).layer_model(budget.clone());
     let harness = Harness::builder().build();
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.expect("the call that crosses the limit keeps its reply");
@@ -218,7 +221,7 @@ async fn a_shared_budget_pools_tokens_across_agents() {
     let harness = Harness::builder().layer_model(budget.clone()).build();
     let agent = || {
         let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").usage(usage(30, 30))]));
-        Agent::new(provider, Arc::new(Chat))
+        Agent::new(provider, Arc::new(Chat::new()))
     };
     let first = harness.spawn(agent()).prompt("go").execute().await.unwrap().join().await;
     assert!(first.is_ok());
@@ -260,8 +263,10 @@ impl DynTool for SpawnChild {
         json!({})
     }
     async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
-        let child =
-            Agent::new(Arc::new(ScriptedProvider::new([Step::text("child done")])), Arc::new(Chat));
+        let child = Agent::new(
+            Arc::new(ScriptedProvider::new([Step::text("child done")])),
+            Arc::new(Chat::new()),
+        );
         let reply = cx.spawn(child).prompt("go").execute().await?.join().await?;
         Ok(ToolValue::text(reply.text()))
     }
@@ -276,7 +281,7 @@ async fn max_depth_rejects_a_sub_agent_below_the_limit() {
             Step::tool_call("c1", "spawn_child", json!({})),
             Step::text("done"),
         ]));
-        let agent = Agent::new(provider.clone(), Arc::new(Chat)).tool(Arc::new(SpawnChild));
+        let agent = Agent::new(provider.clone(), Arc::new(Chat::new())).tool(Arc::new(SpawnChild));
         harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
 
         let tool_msg = provider.requests()[1].messages.last().unwrap().clone();
@@ -297,7 +302,8 @@ async fn max_depth_applies_to_a_resumed_sub_agent() {
     let journal = Arc::new(MemoryJournal::new());
     let first = Harness::builder().journal(journal.clone()).build();
     let parent = Cx::for_test(&first);
-    let agent = || Agent::new(Arc::new(ScriptedProvider::new([Step::text("ok")])), Arc::new(Chat));
+    let agent =
+        || Agent::new(Arc::new(ScriptedProvider::new([Step::text("ok")])), Arc::new(Chat::new()));
     let mut child = parent.spawn(agent()).prompt("go").execute().await.unwrap();
     let id = child.id();
     child.join().await.unwrap();

@@ -52,7 +52,8 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
     let resumed = harness.resume(prompted.id(), report()).prompt("again");
     assert_eq!(finished(resumed.execute().await).await, "Pending { restored: false }");
 
-    let chat = Agent::new(Arc::new(ScriptedProvider::new([Step::text("done")])), Arc::new(Chat));
+    let chat =
+        Agent::new(Arc::new(ScriptedProvider::new([Step::text("done")])), Arc::new(Chat::new()));
     let mut answered = harness.spawn(chat).prompt("go").execute().await.unwrap();
     answered.join().await.unwrap();
     let resumed = harness.resume(answered.id(), report()).execute().await;
@@ -64,7 +65,7 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
 async fn chat_and_structured_output_need_a_prompt_besides_instructions() {
     let harness = Harness::builder().build();
     let policies: [Arc<dyn Policy>; 2] =
-        [Arc::new(Chat), Arc::new(StructuredOutput::<serde_json::Value>::new())];
+        [Arc::new(Chat::new()), Arc::new(StructuredOutput::<serde_json::Value>::new())];
     for policy in policies {
         let provider = Arc::new(ScriptedProvider::new([Step::text("{}")]));
         let agent = Agent::new(provider.clone(), policy).instructions("be brief");

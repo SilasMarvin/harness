@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
     );
 
     let review = Arc::new(ReviewTool::new(provider.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
-    let agent = Agent::new(provider, Arc::new(Chat)).name("main").tool(review);
+    let agent = Agent::new(provider, Arc::new(Chat::new())).name("main").tool(review);
 
     let harness = Harness::builder().build();
     let printer = print_events(harness.subscribe(), "");

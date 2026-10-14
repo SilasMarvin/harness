@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
 
     let notepad = Arc::new(Notepad::default());
 
-    let agent = Agent::new(provider, Arc::new(Chat))
+    let agent = Agent::new(provider, Arc::new(Chat::new()))
         .tool(Arc::new(FileSize))
         .tool(notepad.clone())
         .layer_model(Arc::new(TurnLimit::new(8)));

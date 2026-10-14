@@ -84,14 +84,14 @@ async fn chat_fails_when_interrupted_and_resumes_from_its_history() {
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step()]));
     let mut handle =
-        harness.spawn(agent(&provider, Chat, &hang)).prompt("go").execute().await.unwrap();
+        harness.spawn(agent(&provider, Chat::new(), &hang)).prompt("go").execute().await.unwrap();
     hang.0.notified().await;
     handle.interrupt();
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
     assert_eq!(result_of(&handle, "h1"), "cancelled");
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
-    let resumed = agent(&provider, Chat, &hang);
+    let resumed = agent(&provider, Chat::new(), &hang);
     let mut resumed = harness.resume(handle.id(), resumed).prompt("again").execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "resumed");
     check_tool_pairing(&provider.requests()[0].messages).unwrap();
@@ -191,7 +191,7 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
             Step::tool_call("c1", "echo", json!({"text": "a"})),
             Step::text("done"),
         ]));
-        let chat = Agent::new(provider, Arc::new(Chat)).tool(Arc::new(EchoTool));
+        let chat = Agent::new(provider, Arc::new(Chat::new())).tool(Arc::new(EchoTool));
         let mut handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
         yields(i * i).await;
         handle.interrupt();
@@ -206,7 +206,7 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
         check_tool_pairing(&handle.snapshot().history).unwrap();
 
         let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
-        let resumed = Agent::new(provider.clone(), Arc::new(Chat)).tool(Arc::new(EchoTool));
+        let resumed = Agent::new(provider.clone(), Arc::new(Chat::new())).tool(Arc::new(EchoTool));
         let resume = harness.resume(handle.id(), resumed);
         let resume = if interrupted { resume.prompt("again") } else { resume };
         let answer = resume.execute().await.unwrap().join().await.unwrap();

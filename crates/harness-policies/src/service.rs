@@ -14,9 +14,10 @@ use harness_core::Session;
 use harness_core::clone_content;
 
 use crate::Action;
+use crate::Continuations;
+use crate::DEFAULT_MAX_CONTINUATIONS;
 use crate::DeliveryContent;
 use crate::Start;
-use crate::next_action;
 use crate::start;
 
 /// Serves deliveries one at a time, in the order they arrive: each becomes a user message
@@ -41,16 +42,22 @@ use crate::start;
 /// next delivery. It ends once its inbox is closed and drained, or on an error that leaves it
 /// unable to continue: cancellation, shutdown, or a journal failure. Its result is the last
 /// answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Service {
     max_turns_per_delivery: Option<u32>,
     delivery_content: DeliveryContent,
+    max_continuations: u32,
 }
 
 impl Service {
-    /// A service with no limit on the model calls one delivery may take.
+    /// A service with no limit on the model calls one delivery may take, that continues up to 3
+    /// cut-off replies in a row.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            max_turns_per_delivery: None,
+            delivery_content: DeliveryContent::default(),
+            max_continuations: DEFAULT_MAX_CONTINUATIONS,
+        }
     }
 
     /// Fail the delivery with [`Error::BudgetExceeded`] once serving it has made `max` model
@@ -72,6 +79,19 @@ impl Service {
     ) -> Self {
         self.delivery_content = DeliveryContent::new(f);
         self
+    }
+
+    /// Continue at most `max` replies in a row cut off at the output token limit; see
+    /// [`Continuations`](crate::Continuations). 0 fails the delivery at the first.
+    pub fn max_continuations(mut self, max: u32) -> Self {
+        self.max_continuations = max;
+        self
+    }
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -128,6 +148,7 @@ impl Policy for Service {
 impl Service {
     async fn serve(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut turns = 0;
+        let mut continuations = Continuations::new(self.max_continuations);
         loop {
             if let Some(max) = self.max_turns_per_delivery
                 && turns >= max
@@ -138,7 +159,7 @@ impl Service {
             turns += 1;
             let request = session.build_request().await?;
             let outcome = session.step(request).await?;
-            if let Action::Finish = next_action(&outcome)? {
+            if let Action::Finish = continuations.next_action(session, &outcome).await? {
                 return Ok(outcome.message);
             }
         }

@@ -662,7 +662,7 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
     steps.push(Step::text("done"));
     let provider = Arc::new(ScriptedProvider::new(steps));
     let h = Harness::builder().build();
-    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat))
+    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new()))
         .instructions("trusted")
         .tool(Arc::new(harness_testing::EchoTool))
         .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(8)));

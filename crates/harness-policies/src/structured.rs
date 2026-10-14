@@ -13,6 +13,7 @@ use harness_core::input_schema_for;
 use harness_core::schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
+use crate::DEFAULT_MAX_CONTINUATIONS;
 use crate::Start;
 use crate::needs_prompt;
 use crate::run_until_end_turn;
@@ -38,6 +39,7 @@ type Check<T> = dyn Fn(&T) -> std::result::Result<(), String> + Send + Sync;
 pub struct StructuredOutput<T> {
     check: Option<Box<Check<T>>>,
     max_attempts: u32,
+    max_continuations: u32,
     /// The system message added to every request, stating `T`'s schema.
     schema: Option<Arc<Message>>,
     _output: PhantomData<fn() -> T>,
@@ -63,7 +65,13 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
     }
 
     fn with_schema(schema: Option<Arc<Message>>) -> Self {
-        Self { check: None, max_attempts: 3, schema, _output: PhantomData }
+        Self {
+            check: None,
+            max_attempts: 3,
+            max_continuations: DEFAULT_MAX_CONTINUATIONS,
+            schema,
+            _output: PhantomData,
+        }
     }
 
     /// Also require `check` to accept the parsed value. Its error is shown to the model.
@@ -78,6 +86,13 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
     /// Fail after `max` replies that are not accepted. Fewer than one is treated as one.
     pub fn max_attempts(mut self, max: u32) -> Self {
         self.max_attempts = max.max(1);
+        self
+    }
+
+    /// Continue at most `max` replies in a row cut off at the output token limit; see
+    /// [`Continuations`](crate::Continuations). 0 fails at the first.
+    pub fn max_continuations(mut self, max: u32) -> Self {
+        self.max_continuations = max;
         self
     }
 
@@ -116,7 +131,7 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
             let reply = match reply.take() {
                 Some(reply) => reply,
                 None => {
-                    run_until_end_turn(session, |request| {
+                    run_until_end_turn(session, self.max_continuations, |request| {
                         request.messages.extend(self.schema.clone())
                     })
                     .await?

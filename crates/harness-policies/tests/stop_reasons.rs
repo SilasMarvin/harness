@@ -8,6 +8,7 @@ use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::StopReason;
+use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::Collaborative;
 use harness_testing::EchoTool;
@@ -32,7 +33,7 @@ async fn run(policy: Arc<dyn Policy>, steps: Vec<Step>) -> (Result<Arc<Message>>
 }
 
 fn policies() -> [(&'static str, Arc<dyn Policy>); 2] {
-    [("chat", Arc::new(Chat)), ("collaborative", Arc::new(Collaborative::new()))]
+    [("chat", Arc::new(Chat::new())), ("collaborative", Arc::new(Collaborative::new()))]
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -74,9 +75,85 @@ async fn pause_calls_the_model_again() {
     }
 }
 
+fn bounded(max: u32) -> [(&'static str, Arc<dyn Policy>); 2] {
+    [
+        ("chat", Arc::new(Chat::new().max_continuations(max))),
+        ("collaborative", Arc::new(Collaborative::new().max_continuations(max))),
+    ]
+}
+
+fn cut_off(text: &str) -> Step {
+    Step::text(text).stop(StopReason::MaxTokens)
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn max_tokens_refusal_and_other_fail() {
-    let reasons = [StopReason::MaxTokens, StopReason::Refusal, StopReason::Other("mystery".into())];
+async fn a_cut_off_reply_is_continued_with_a_prompt() {
+    for (name, policy) in policies() {
+        let provider = Arc::new(ScriptedProvider::new(vec![cut_off("par"), Step::text("tial")]));
+        let harness = Harness::builder().build();
+        let agent = Agent::new(provider.clone(), policy);
+        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        assert_eq!(handle.join().await.expect(name).text(), "tial", "{name}");
+        let texts: Vec<String> = provider.requests()[1].messages.iter().map(|m| m.text()).collect();
+        assert_eq!(texts, ["go", "par", CONTINUE_PROMPT], "{name}");
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cut_off_replies_past_the_bound_fail() {
+    for (max, steps) in [(0, 1), (2, 3)] {
+        for (name, policy) in bounded(max) {
+            let (result, calls) = run(policy, (0..steps).map(|_| cut_off("x")).collect()).await;
+            assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::MaxTokens))), "{name}");
+            assert_eq!(calls, steps, "{name}");
+        }
+    }
+    let (result, calls) = run(Arc::new(Chat::new()), (0..4).map(|_| cut_off("x")).collect()).await;
+    assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::MaxTokens))));
+    assert_eq!(calls, 4, "3 continuations by default");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bound_counts_cut_off_replies_in_a_row() {
+    for (name, policy) in bounded(1) {
+        let steps = vec![
+            cut_off("a"),
+            Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(StopReason::MaxTokens),
+            Step::tool_call("c2", "echo", json!({"text": "hi"})),
+            cut_off("b"),
+            Step::text("done"),
+        ];
+        let provider = Arc::new(ScriptedProvider::new(steps));
+        let harness = Harness::builder().build();
+        let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
+        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let result = handle.join().await;
+        assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::MaxTokens))), "{name}");
+        assert_eq!(provider.calls(), 2, "{name}");
+        harness.shutdown().await;
+    }
+    for (name, policy) in bounded(1) {
+        let steps = vec![
+            cut_off("a"),
+            Step::tool_call("c1", "echo", json!({"text": "hi"})),
+            Step::tool_call("c2", "echo", json!({"text": "hi"})).stop(StopReason::MaxTokens),
+            Step::text("done"),
+        ];
+        let provider = Arc::new(ScriptedProvider::new(steps));
+        let harness = Harness::builder().build();
+        let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
+        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        assert_eq!(handle.join().await.expect(name).text(), "done", "{name}");
+        let last = provider.requests()[3].messages.last().unwrap().clone();
+        assert_eq!(last.role, harness_core::Role::Tool, "{name}");
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusal_and_other_fail() {
+    let reasons = [StopReason::Refusal, StopReason::Other("mystery".into())];
     for (name, policy) in policies() {
         for reason in reasons.clone() {
             let steps = vec![Step::text("x").stop(reason.clone())];
@@ -107,7 +184,7 @@ async fn tool_uses_under_end_turn_are_answered_and_continue() {
 async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
     for (name, policy) in policies() {
         let provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(StopReason::MaxTokens),
+            Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(StopReason::Refusal),
         ]));
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder().journal(journal.clone()).build();
@@ -115,7 +192,7 @@ async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let id = handle.id();
         let result = handle.join().await;
-        assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::MaxTokens))), "{name}");
+        assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::Refusal))), "{name}");
         let history = harness_core::transcript(
             journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
         );
@@ -128,12 +205,13 @@ async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
 async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_again() {
     let harness = Harness::builder().journal(Arc::new(MemoryJournal::new())).build();
     for (first, expected) in [(Step::text("done"), Ok("done")), (cut_short(), Err(()))] {
-        let agent = Agent::new(Arc::new(ScriptedProvider::new(vec![first])), Arc::new(Chat));
+        let chat = Chat::new().max_continuations(0);
+        let agent = Agent::new(Arc::new(ScriptedProvider::new(vec![first])), Arc::new(chat));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let first_result = handle.join().await.map(|m| m.text());
 
         let provider = Arc::new(ScriptedProvider::new(Vec::new()));
-        let resumed = Agent::new(provider.clone(), Arc::new(Chat));
+        let resumed = Agent::new(provider.clone(), Arc::new(Chat::new()));
         let mut resumed = harness.resume(handle.id(), resumed).execute().await.unwrap();
         let result = resumed.join().await;
         assert_eq!(provider.calls(), 0, "the journaled reply is read, not asked for again");
@@ -146,7 +224,7 @@ async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_agai
         }
     }
 
-    let empty = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Chat));
+    let empty = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Chat::new()));
     let mut empty = harness.spawn(empty).execute().await.unwrap();
     assert!(matches!(empty.join().await, Err(Error::Policy(_))));
     harness.shutdown().await;
@@ -161,8 +239,12 @@ async fn a_tool_use_stop_without_tool_uses_fails() {
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::text("hmm").stop(StopReason::ToolUse)]));
     let harness = Harness::builder().build();
-    let mut handle =
-        harness.spawn(Agent::new(provider, Arc::new(Chat))).prompt("go").execute().await.unwrap();
+    let mut handle = harness
+        .spawn(Agent::new(provider, Arc::new(Chat::new())))
+        .prompt("go")
+        .execute()
+        .await
+        .unwrap();
     let result = handle.join().await;
     assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::ToolUse))), "{result:?}");
     harness.shutdown().await;

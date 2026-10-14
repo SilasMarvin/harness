@@ -15,9 +15,10 @@ use harness_core::Session;
 use harness_core::ToolChoice;
 
 use crate::Action;
+use crate::Continuations;
+use crate::DEFAULT_MAX_CONTINUATIONS;
 use crate::DeliveryContent;
 use crate::Start;
-use crate::next_action;
 use crate::start;
 
 /// Inbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
@@ -35,16 +36,21 @@ use crate::start;
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)) does not end it: it waits
 /// for the next delivery, then goes on with everything the model has not had a turn on. Its result
 /// is the latest assistant message.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Collaborative {
     exit_on_tool: Option<String>,
     delivery_content: DeliveryContent,
+    max_continuations: u32,
 }
 
 impl Collaborative {
-    /// A policy with no exit tool.
+    /// A policy with no exit tool, that continues up to 3 cut-off replies in a row.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            exit_on_tool: None,
+            delivery_content: DeliveryContent::default(),
+            max_continuations: DEFAULT_MAX_CONTINUATIONS,
+        }
     }
 
     /// Also end once a call to the tool `name` has returned a result that is not an error. A
@@ -68,6 +74,19 @@ impl Collaborative {
         self.delivery_content = DeliveryContent::new(f);
         self
     }
+
+    /// Continue at most `max` replies in a row cut off at the output token limit; see
+    /// [`Continuations`](crate::Continuations). 0 fails at the first.
+    pub fn max_continuations(mut self, max: u32) -> Self {
+        self.max_continuations = max;
+        self
+    }
+}
+
+impl Default for Collaborative {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[async_trait]
@@ -81,6 +100,7 @@ impl Policy for Collaborative {
         };
         // Whether the history holds input the model has not had a turn on.
         let mut unseen = !waiting;
+        let mut continuations = Continuations::new(self.max_continuations);
         loop {
             if waiting {
                 match session.cx().wait_for_delivery().await {
@@ -118,7 +138,7 @@ impl Policy for Collaborative {
             unseen = false;
             let exit =
                 self.exit_on_tool.as_deref().is_some_and(|name| succeeded(session, &outcome, name));
-            if exit || next_action(&outcome)? == Action::Finish {
+            if exit || continuations.next_action(session, &outcome).await? == Action::Finish {
                 break;
             }
         }
