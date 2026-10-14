@@ -67,8 +67,6 @@ where
                     blocks[index] = Some(block);
                 }
                 StreamEvent::ContentBlockDelta { index, delta } => {
-                    let arguments_progress = matches!(&delta,
-                        ContentDelta::InputJsonDelta { partial_json } if !partial_json.is_empty());
                     match &delta {
                         ContentDelta::TextDelta { text } => {
                             yield ProviderEvent::Delta(Delta::Text(text.clone()));
@@ -84,12 +82,23 @@ where
                         )));
                         return;
                     };
+                    let tool_input = match (&*slot, &delta) {
+                        (
+                            StreamingBlock::ToolUse { id, name, .. },
+                            ContentDelta::InputJsonDelta { partial_json },
+                        ) if !partial_json.is_empty() => Some(Delta::ToolInput {
+                            tool_use: id.clone(),
+                            name: name.clone(),
+                            json: partial_json.clone(),
+                        }),
+                        _ => None,
+                    };
                     if let Err(e) = slot.apply_delta(delta) {
                         yield ProviderEvent::Error(e);
                         return;
                     }
-                    if arguments_progress {
-                        yield ProviderEvent::Progress(harness_core::ProviderProgress::ToolArguments);
+                    if let Some(delta) = tool_input {
+                        yield ProviderEvent::Delta(delta);
                     }
                 }
                 StreamEvent::MessageDelta { delta, usage: msg_usage } => {

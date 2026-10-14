@@ -73,8 +73,21 @@ fn sse(data: &str) -> eventsource_stream::Event {
     }
 }
 
+/// Every `Delta::ToolInput` in `events`, as (tool use, name, json).
+fn tool_input_deltas(events: &[ProviderEvent]) -> Vec<(String, String, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::Delta(Delta::ToolInput { tool_use, name, json }) => {
+                Some((tool_use.clone(), name.clone(), json.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn tool_argument_fragments_report_only_nonempty_progress() {
+async fn tool_input_deltas_skip_empty_fragments() {
     let events = vec![
         sse(
             r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t","function":{"name":"echo","arguments":""}}]}}]}"#,
@@ -85,17 +98,23 @@ async fn tool_argument_fragments_report_only_nonempty_progress() {
         sse("[DONE]"),
     ];
     let received: Vec<_> = assemble(sse_stream(events)).collect().await;
-    assert_eq!(
-        received
-            .iter()
-            .filter(|e| matches!(
-                e,
-                ProviderEvent::Progress(harness_core::ProviderProgress::ToolArguments)
-            ))
-            .count(),
-        1
-    );
+    assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), "{}".into())]);
     assert!(matches!(received.last(), Some(ProviderEvent::Done { .. })));
+}
+
+#[tokio::test]
+async fn tool_input_that_arrives_before_the_id_streams_once_the_id_is_known() {
+    let events = vec![
+        sse(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"echo","arguments":"{\"te"}}]}}]}"#,
+        ),
+        sse(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t","function":{"arguments":"xt\":1}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ),
+        sse("[DONE]"),
+    ];
+    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), r#"{"text":1}"#.into())]);
 }
 
 fn sse_stream(
@@ -565,9 +584,9 @@ async fn assembler_streams_reasoning_and_puts_thinking_first() {
         match ev {
             ProviderEvent::Delta(Delta::Thinking(t)) => thinking_deltas.push(t),
             ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
+            ProviderEvent::Delta(Delta::ToolInput { .. }) => {}
             ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
-            ProviderEvent::Progress(_) => {}
         }
     }
     assert_eq!(thinking_deltas, ["Let me ", "think."]);
@@ -600,14 +619,17 @@ async fn assembler_stitches_partial_tool_call_args() {
         sse(r#"[DONE]"#),
     ];
 
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
-    let mut done = None;
-    while let Some(ev) = s.next().await {
-        if let ProviderEvent::Done { content, stop, .. } = ev {
-            done = Some((content, stop));
-        }
-    }
-    let (content, stop) = done.expect("Done event");
+    let received: Vec<_> = assemble(sse_stream(chunks)).collect().await;
+    assert_eq!(
+        tool_input_deltas(&received),
+        [
+            ("call_1".into(), "get_weather".into(), r#"{"loc"#.into()),
+            ("call_1".into(), "get_weather".into(), r#"ation": "NYC"}"#.into()),
+        ]
+    );
+    let Some(ProviderEvent::Done { content, stop, .. }) = received.into_iter().last() else {
+        panic!("expected Done last");
+    };
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 1);
     let tu = content[0].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
@@ -655,14 +677,17 @@ async fn assembler_handles_multiple_tool_calls_in_one_completion() {
         sse(r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#),
         sse(r#"[DONE]"#),
     ];
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
-    let mut done = None;
-    while let Some(ev) = s.next().await {
-        if let ProviderEvent::Done { content, stop, .. } = ev {
-            done = Some((content, stop));
-        }
-    }
-    let (content, stop) = done.expect("Done event");
+    let received: Vec<_> = assemble(sse_stream(chunks)).collect().await;
+    assert_eq!(
+        tool_input_deltas(&received),
+        [
+            ("call_a".into(), "f1".into(), "{}".into()),
+            ("call_b".into(), "f2".into(), r#"{"k":1}"#.into()),
+        ]
+    );
+    let Some(ProviderEvent::Done { content, stop, .. }) = received.into_iter().last() else {
+        panic!("expected Done last");
+    };
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 2);
     let a = content[0].as_any().downcast_ref::<ToolUse>().unwrap();
@@ -964,10 +989,10 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Delta(Delta::Text(t)) => deltas.push_str(&t),
+            ProviderEvent::Delta(Delta::ToolInput { .. }) => {}
             ProviderEvent::Delta(Delta::Thinking(t)) => panic!("unexpected thinking: {t}"),
             ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
-            ProviderEvent::Progress(_) => {}
         }
     }
     let (content, stop) = done.expect("Done event");
@@ -1004,7 +1029,7 @@ async fn assemble_result_from(
         match ev {
             ProviderEvent::Done { stop, .. } => return Ok(stop),
             ProviderEvent::Error(e) => return Err(e),
-            ProviderEvent::Delta(_) | ProviderEvent::Progress(_) => {}
+            ProviderEvent::Delta(_) => {}
         }
     }
     panic!("stream ended without Done or Error");
@@ -1037,7 +1062,7 @@ async fn assembled_tool_input(
                 return Ok(tu.input.clone());
             }
             ProviderEvent::Error(e) => return Err(e),
-            ProviderEvent::Delta(_) | ProviderEvent::Progress(_) => {}
+            ProviderEvent::Delta(_) => {}
         }
     }
     panic!("stream ended without Done or Error");

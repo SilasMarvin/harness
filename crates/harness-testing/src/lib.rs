@@ -104,7 +104,8 @@ impl Step {
         self
     }
 
-    /// Stream this reply's text as one delta per character before the final content.
+    /// Stream this reply's text as one delta per character, then each tool use's input as one
+    /// delta, before the final content.
     pub fn streamed(mut self) -> Self {
         if let StepKind::Reply { streamed, .. } = &mut self.kind {
             *streamed = true;
@@ -160,6 +161,15 @@ impl Step {
         } else {
             StopReason::ToolUse
         });
+        if streamed {
+            events.extend(tool_uses.iter().map(|t| {
+                ProviderEvent::Delta(Delta::ToolInput {
+                    tool_use: t.id.clone(),
+                    name: t.name.clone(),
+                    json: t.input.to_string(),
+                })
+            }));
+        }
         content.extend(tool_uses.into_iter().map(|t| Box::new(t) as _));
         events.push(ProviderEvent::Done { content, stop, usage });
         events

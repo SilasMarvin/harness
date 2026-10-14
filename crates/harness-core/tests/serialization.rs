@@ -21,6 +21,7 @@ use harness_core::TextDelta;
 use harness_core::Thinking;
 use harness_core::ToolCallCompleted;
 use harness_core::ToolCallRequested;
+use harness_core::ToolInputDelta;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use serde_json::json;
@@ -95,6 +96,17 @@ fn events_round_trip_with_stable_tags() {
             "text_delta",
             json!({"text": "x"}),
             Event::from(TextDelta { agent, call: 1, text: "x".into() }),
+        ),
+        (
+            "tool_input_delta",
+            json!({}),
+            Event::from(ToolInputDelta {
+                agent,
+                call: 1,
+                tool_use: "c1".into(),
+                name: "echo".into(),
+                json: "{\"x\"".into(),
+            }),
         ),
         (
             "message_appended",

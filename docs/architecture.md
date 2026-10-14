@@ -141,7 +141,7 @@ flowchart LR
     writer -- "1. append, wait<br/>until durable" --> journal
     writer -- "2. emit" --> bus
     session -. "telemetry: model-call and<br/>tool-call markers" .-> bus
-    mt -. "telemetry: text deltas" .-> bus
+    mt -. "telemetry: deltas" .-> bus
     cx -- "cx.send(), request(), reply()" --> peers
 ```
 
@@ -216,7 +216,7 @@ Middleware sits in front of the journal, not behind it:
 - **Results are journaled.** The session journals what the chain returns. A model middleware that rewrites the reply changes what is persisted, and the tool results journaled are the ones the tool chain returned.
 - **Requests are not.** A rewritten request, such as one `Rag` extended or `LowerBlocks` rewrote, is sent to the model but never journaled; the agent's history is unchanged.
 - **The policy's request binds the tools.** `dispatch` runs a reply's tool uses against the agent's tools that the policy's request offered (its `tools`, narrowed by `tool_choice`), so a policy narrows what the model may call by narrowing the request. A model middleware that removes a tool from the request only stops offering it; to forbid a tool, refuse its calls in tool middleware.
-- **Deltas are the raw stream.** Text and thinking deltas are what the provider streams: the model terminal emits them as they arrive, before any model middleware sees the reply. A middleware that rewrites the reply changes what is appended, not what was streamed, and after a retry the earlier attempt's deltas are void (a new `ModelAttemptStarted` says so). The reply's `MessageAppended` is authoritative.
+- **Deltas are the raw stream.** Text, thinking and tool-input deltas are what the provider streams: the model terminal emits them as they arrive, before any model middleware sees the reply. A middleware that rewrites the reply changes what is appended, not what was streamed, and after a retry the earlier attempt's deltas are void (a new `ModelAttemptStarted` says so). The reply's `MessageAppended` is authoritative.
 
 The spawn chain belongs to the agent being spawned: it is the runtime's spawn layers followed by that new agent's own spawn layers. An agent's spawn layers do not wrap the sub-agents it spawns.
 
