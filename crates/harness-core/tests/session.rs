@@ -24,12 +24,12 @@ use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::ToolUse;
-use harness_core::transcript;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::check_tool_pairing;
+use harness_testing::transcript;
 use serde_json::json;
 
 /// Steps once and returns the reply.

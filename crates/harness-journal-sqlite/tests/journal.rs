@@ -529,7 +529,7 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
         let resume = db.load_resume(id).try_collect::<Vec<_>>().await.unwrap();
         assert!(matches!(*resume[0].event, Event::ContextCheckpoint(_)));
         assert!(full.len() > resume.len());
-        assert!(harness_core::transcript(full).iter().any(|m| m.text() == "old"));
+        assert!(harness_testing::transcript(full).iter().any(|m| m.text() == "old"));
         let history = harness_core::history(resume).unwrap();
         assert_eq!(serde_json::to_value(&history).unwrap(), expected);
         let harness = Harness::builder(db.clone()).build();

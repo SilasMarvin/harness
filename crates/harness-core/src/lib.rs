@@ -166,7 +166,6 @@ pub use journal::Record;
 pub use journal::history;
 pub use journal::is_open;
 pub use journal::now_millis;
-pub use journal::transcript;
 pub use lineage::Lineage;
 pub use mailbox::Delivery;
 pub use mailbox::Endpoint;

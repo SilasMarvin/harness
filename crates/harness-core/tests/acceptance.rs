@@ -38,11 +38,11 @@ use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::render_text;
-use harness_core::transcript;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
+use harness_testing::transcript;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]

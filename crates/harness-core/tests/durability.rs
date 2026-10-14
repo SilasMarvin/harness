@@ -345,7 +345,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Cancelled)), "got: {:?}", result.map(|m| m.text()));
 
-    let history = harness_core::transcript(
+    let history = harness_testing::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
     let results: Vec<(String, String, bool)> = history
@@ -389,7 +389,7 @@ async fn cancel_before_a_call_starts_still_answers_it() {
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Cancelled)), "got: {:?}", result.map(|m| m.text()));
 
-    let history = harness_core::transcript(
+    let history = harness_testing::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
     check_tool_pairing(&history).unwrap();

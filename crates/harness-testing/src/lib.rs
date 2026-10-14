@@ -5,6 +5,7 @@
 //! - [`EchoTool`]: a tool with a required-field schema that echoes its input.
 //! - [`MemoryJournal`]: an in-memory journal that can be told to fail.
 //! - [`check_tool_pairing`]: checks that a history is valid provider input with respect to tools.
+//! - [`transcript`]: every message journaled for an agent, ignoring context checkpoints.
 //! - [`drain_bus`]: collects a subscription's events until a number of agents have finished.
 //! - [`serve_once`]: a one-request HTTP server that captures the request, for exercising providers.
 
@@ -496,6 +497,20 @@ pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
 
 /// Collect events from `events` until `finished` `AgentFinished` events have been seen or the
 /// subscription ends. Lag markers are collected like any other event. Panics after `timeout`.
+/// Every message appended to an agent's history, in order: the messages of its
+/// `MessageAppended` records. Every other event is ignored, context checkpoints included, so this
+/// keeps messages a checkpoint has since removed from the history; [`harness_core::history`]
+/// rebuilds the history as a resume does. Pass one agent's records, as
+/// [`Journal::load`] returns them: another agent's messages would be
+/// interleaved.
+pub fn transcript(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>> {
+    let appended = records.into_iter().filter_map(|r| match &*r.event {
+        Event::MessageAppended(appended) => Some(appended.message.clone()),
+        _ => None,
+    });
+    appended.collect()
+}
+
 pub async fn drain_bus(mut events: Events, finished: usize, timeout: Duration) -> Vec<Arc<Event>> {
     let drain = async {
         let mut out = Vec::new();

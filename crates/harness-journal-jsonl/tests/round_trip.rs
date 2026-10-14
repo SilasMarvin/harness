@@ -16,8 +16,8 @@ use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::Record;
 use harness_core::TextDelta;
-use harness_core::transcript;
 use harness_journal_jsonl::JsonlJournal;
+use harness_testing::transcript;
 
 fn message(agent: AgentId, text: &str) -> Arc<Event> {
     Arc::new(Event::from(MessageAppended {

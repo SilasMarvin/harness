@@ -205,7 +205,7 @@ async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
         let id = handle.id();
         let result = handle.join().await;
         assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::Refusal))), "{name}");
-        let history = harness_core::transcript(
+        let history = harness_testing::transcript(
             journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
         );
         check_tool_pairing(&history).unwrap_or_else(|e| panic!("{name}: {e}"));

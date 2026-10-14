@@ -408,7 +408,7 @@ impl Journal for StopJournal {
 }
 
 async fn journaled_history(journal: &MemoryJournal, id: AgentId) -> Vec<Arc<Message>> {
-    harness_core::transcript(journal.load(id).try_collect::<Vec<_>>().await.unwrap())
+    harness_testing::transcript(journal.load(id).try_collect::<Vec<_>>().await.unwrap())
 }
 
 fn as_json(messages: &[Arc<Message>]) -> Vec<Value> {

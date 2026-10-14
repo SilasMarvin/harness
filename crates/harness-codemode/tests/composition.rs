@@ -356,7 +356,7 @@ async fn named_wrappers_and_ordinary_tool_compose_with_same_name_native_schemas(
         );
     }
     ensure!(
-        harness_core::transcript(journal.records())
+        harness_testing::transcript(journal.records())
             .iter()
             .flat_map(|message| &message.content)
             .filter(|block| block.as_any().is::<harness_core::ToolUse>())
@@ -499,7 +499,7 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
         trace.active.load(Ordering::SeqCst) == 0,
         "scoped native work survived batch settlement"
     );
-    let results = harness_core::transcript(journal.records())
+    let results = harness_testing::transcript(journal.records())
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|block| block.as_any().downcast_ref::<ToolResult>())

@@ -12,6 +12,7 @@ use harness_middleware::Summarize;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
+use harness_testing::transcript;
 
 fn history() -> Vec<Arc<Message>> {
     vec![

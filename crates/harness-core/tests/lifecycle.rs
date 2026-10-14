@@ -267,7 +267,7 @@ async fn a_wrapping_policy_acts_on_the_session_after_the_inner_policy_returns() 
     let agent = Agent::new(provider, Arc::new(Noted(ToolLoop)));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "answer");
-    let history = harness_core::transcript(
+    let history = harness_testing::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(handle.id())),
     );
     let texts: Vec<String> = history.iter().map(|m| m.text()).collect();
@@ -302,7 +302,7 @@ async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     harness.shutdown().await;
 
-    let history = harness_core::transcript(
+    let history = harness_testing::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>().cloned();
@@ -454,7 +454,7 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
         harness.shutdown().await;
 
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
-        let history = harness_core::transcript(records);
+        let history = harness_testing::transcript(records);
         let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
         assert_eq!(render_text(&result.unwrap().content), INTERRUPTED);
     }

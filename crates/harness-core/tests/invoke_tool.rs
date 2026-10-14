@@ -16,6 +16,7 @@ use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
+use harness_testing::transcript;
 use serde_json::Value;
 use serde_json::json;
 

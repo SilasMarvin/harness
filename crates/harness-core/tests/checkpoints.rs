@@ -12,6 +12,7 @@ use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::check_tool_pairing;
+use harness_testing::transcript;
 
 /// The stop reason of the reply the history ends with, if it ends with one.
 fn final_stop(session: &Session) -> Option<StopReason> {
