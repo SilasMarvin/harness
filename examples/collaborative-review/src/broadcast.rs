@@ -72,11 +72,10 @@ impl BroadcastTool {
     }
 }
 
-/// Block until a peer's message or an interrupt is queued. Non-consuming: the signal stays in the
-/// inbox for the policy to handle on its next iteration.
+/// Block until a peer's message is queued, leaving it for the policy to receive.
 async fn wait(cx: &Cx) -> Result<String, harness_core::Error> {
-    match cx.wait_for_signal().await {
-        Ok(()) => Ok("; a peer message or interrupt arrived".into()),
+    match cx.wait_for_delivery().await {
+        Ok(()) => Ok("; a peer message arrived".into()),
         Err(harness_core::Error::Closed) => Ok("; inbox closed, not waiting".into()),
         Err(e) => Err(e),
     }

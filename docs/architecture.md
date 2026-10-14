@@ -89,7 +89,7 @@ flowchart LR
 
 ## Inside one agent
 
-A running agent is a task that runs its policy. The policy owns a `Session` and drives it: `call` goes to the model, `dispatch` runs the tools the model asked for, `push` appends a message, and `next_signal` reads the inbox. Tools and policies reach the rest of the system through `Cx`.
+A running agent is a task that runs its policy. The policy owns a `Session` and drives it: `call` goes to the model, `dispatch` runs the tools the model asked for, `push` appends a message, and `recv` reads the inbox. Tools and policies reach the rest of the system through `Cx`.
 
 ```mermaid
 flowchart LR
@@ -101,7 +101,7 @@ flowchart LR
         writer["Writer<br/>(one per agent)"]
         inbox["Inbox<br/>(messages from other agents)"]
         policy -- "drives" --> session
-        inbox -- "next_signal()" --> session
+        inbox -- "recv()" --> session
         session -- "every appended message:<br/>replies, tool results, push()" --> writer
         cx -- "record()" --> writer
     end
@@ -263,13 +263,13 @@ After a cancel, the history is still valid model input: any tool use that was ru
 
 ## Talking between agents
 
-Agents address each other by `AgentId`: `send`, `request`, and `interrupt` take the recipient's id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, reply, and interrupt.
+Agents address each other by `AgentId`: `send`, `request`, and `close` take the recipient's id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, reply, and close.
 
 - **`send`** is fire-and-forget. The message lands in the recipient's inbox. One still queued there when the recipient finishes is discarded, and subscribers see a `DeliveryDropped` event for it.
 - **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
-- **`interrupt`** queues `Signal::Interrupt`: a request to stop, which the recipient's policy interprets.
+- **`close`** closes the recipient's inbox, the one graceful stop. What is already queued is still received, then receiving fails with `Closed`, and later sends fail. `Service` ends once it has served what was queued; `Collaborative` ends at its next drain of the inbox. `AgentHandle::close` does the same for the agent it holds.
 
-Inboxes are unbounded, so `send`, `reply`, and `interrupt` are synchronous: they queue the signal and return, and can be called from code that cannot await, such as a GUI's event handler. `request` waits for its reply.
+Inboxes are unbounded, so `send`, `reply`, and `close` are synchronous: they return at once, and can be called from code that cannot await, such as a GUI's event handler. `request` waits for its reply.
 
 To give peers an agent's id before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its id, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.
 
@@ -283,7 +283,7 @@ sequenceDiagram
 
     A->>R: cx.request(B, content, timeout)
     R->>B: into B's inbox
-    B->>B: next_signal(), handle it
+    B->>B: recv(), handle it
     B->>R: cx.reply(delivery, answer)
     R-->>A: answer returned from request()
 ```

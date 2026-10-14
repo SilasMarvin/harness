@@ -10,7 +10,6 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
-use harness_core::Signal;
 use harness_core::ToolChoice;
 
 use crate::Action;
@@ -18,26 +17,22 @@ use crate::Start;
 use crate::next_action;
 use crate::start;
 
-/// Mailbox-driven policy for multi-agent conversations. Each iteration drains pending signals
-/// without blocking (deliveries become user messages), calls the model with a forced tool call,
-/// and dispatches the resulting tool calls. With no input, an empty history or only instructions
-/// ([`Start::NoInput`]), it first waits for a delivery. A history that already ends with a finished
-/// answer is returned without calling the model, and one ending in a reply that stopped short
-/// fails as that turn did.
+/// Mailbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
+/// waiting (deliveries become user messages), calls the model with a forced tool call, and
+/// dispatches the resulting tool calls. With no input ([`Start::NoInput`]), it first waits for a
+/// delivery. A history that already ends with a finished answer is returned without calling the
+/// model, and one ending in a failed reply fails as that turn did.
 ///
-/// Every request forces a tool call, so a model that follows it never ends its turn on its own.
-/// The policy ends when an `Interrupt` is drained, when its inbox closes while it waits for a
-/// delivery, or, if [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has
-/// succeeded. A reply that ends the turn without a tool use, from a model that ignores the forced
-/// call, ends it too. Its result is the latest assistant message.
+/// The policy ends when a drain or a wait finds its inbox closed, or, if
+/// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded. A reply
+/// that ends the turn without a tool use ends it too. Its result is the latest assistant message.
 #[derive(Debug, Default)]
 pub struct Collaborative {
     exit_on_tool: Option<String>,
 }
 
 impl Collaborative {
-    /// A policy with no exit tool: it ends on an `Interrupt`, or when its inbox closes while it
-    /// waits for a delivery.
+    /// A policy with no exit tool: it ends when its inbox is closed.
     pub fn new() -> Self {
         Self::default()
     }
@@ -61,21 +56,21 @@ impl Policy for Collaborative {
         };
         loop {
             if waiting {
-                match session.cx().wait_for_signal().await {
+                match session.cx().wait_for_delivery().await {
                     Ok(()) => {}
                     Err(Error::Closed) => break,
                     Err(e) => return Err(e),
                 }
             }
-            // A signal a tool is waiting on via `cx.wait_for_signal()` stays queued until this
-            // drain picks it up.
-            while let Some(signal) = session.try_signal() {
-                match signal {
-                    Signal::Deliver(d) => {
+            loop {
+                match session.try_recv() {
+                    Ok(Some(d)) => {
                         session.push(Message::new(Role::User, d.into_content())).await?;
                         waiting = false;
                     }
-                    Signal::Interrupt => return Ok(last_assistant(&session)),
+                    Ok(None) => break,
+                    Err(Error::Closed) => return Ok(last_assistant(&session)),
+                    Err(e) => return Err(e),
                 }
             }
             if waiting {

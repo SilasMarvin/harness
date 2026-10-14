@@ -15,12 +15,15 @@ use harness_core::Session;
 use harness_journal_sqlite::SqliteJournal;
 use harness_testing::ScriptedProvider;
 
-struct WaitForInterrupt;
+struct WaitForClose;
 
 #[async_trait]
-impl Policy for WaitForInterrupt {
+impl Policy for WaitForClose {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>, Error> {
-        session.next_signal().await?;
+        match session.recv().await {
+            Ok(_) | Err(Error::Closed) => {}
+            Err(e) => return Err(e),
+        }
         Ok(Arc::new(Message::assistant("done")))
     }
 }
@@ -42,15 +45,14 @@ async fn a_thousand_agents_run_under_a_low_open_file_limit() {
     let harness = Harness::builder().journal(journal).build();
     limit_open_files(64);
 
-    let agent =
-        || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForInterrupt));
+    let agent = || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForClose));
     let mut running = Vec::new();
     for _ in 0..1000 {
         running.push(harness.spawn(agent()).execute().await.unwrap());
     }
     let main = harness.endpoint();
     for handle in &mut running {
-        main.interrupt(handle.id()).unwrap();
+        main.close(handle.id()).unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "done");
     }
     harness.shutdown().await;

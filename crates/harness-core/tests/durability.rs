@@ -90,7 +90,7 @@ struct WaitForever;
 impl Policy for WaitForever {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         loop {
-            session.next_signal().await?;
+            session.recv().await?;
         }
     }
 }
@@ -568,7 +568,7 @@ async fn a_rejected_resume_releases_the_id() {
     let rejected = agent().layer_spawn(Arc::new(Reject));
     let result = harness.spawn(rejected).resume_from(id).execute().await;
     assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
-    let err = harness.endpoint().interrupt(id).unwrap_err();
+    let err = harness.endpoint().close(id).unwrap_err();
     assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
 
     let mut resumed = harness.spawn(agent()).resume_from(id).execute().await.unwrap();
@@ -576,13 +576,19 @@ async fn a_rejected_resume_releases_the_id() {
     harness.shutdown().await;
 }
 
-/// Waits for a signal, then appends its last message and returns it.
+/// Waits until its inbox is closed, then appends its last message and returns it.
 struct LastWord;
 
 #[async_trait]
 impl Policy for LastWord {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
-        session.next_signal().await?;
+        loop {
+            match session.recv().await {
+                Ok(_) => {}
+                Err(Error::Closed) => break,
+                Err(e) => return Err(e),
+            }
+        }
         let last = Arc::new(Message::assistant("last word"));
         session.push(last.clone()).await?;
         Ok(last)
@@ -641,7 +647,7 @@ async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
-    first.endpoint().interrupt(id).unwrap();
+    first.endpoint().close(id).unwrap();
     running.join().await.unwrap();
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
@@ -673,7 +679,7 @@ async fn finished_agents_are_unreachable_by_id() {
             .await
             .unwrap();
         handle.join().await.unwrap();
-        let err = main.interrupt(handle.id()).unwrap_err();
+        let err = main.close(handle.id()).unwrap_err();
         assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
     }
     harness.shutdown().await;

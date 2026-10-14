@@ -589,14 +589,17 @@ async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsuppor
     assert_eq!(db.load(agent).try_collect::<Vec<_>>().await.unwrap().len(), 5);
 }
 
-struct WaitForInterrupt;
+struct WaitForClose;
 #[async_trait]
-impl harness_core::Policy for WaitForInterrupt {
+impl harness_core::Policy for WaitForClose {
     async fn run(
         &self,
         mut session: harness_core::Session,
     ) -> Result<Arc<harness_core::Message>, Error> {
-        session.next_signal().await?;
+        match session.recv().await {
+            Ok(_) | Err(Error::Closed) => {}
+            Err(e) => return Err(e),
+        }
         Ok(Arc::new(harness_core::Message::assistant("done")))
     }
 }
@@ -608,7 +611,7 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     use harness_testing::ScriptedProvider;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
-    let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForInterrupt));
+    let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
     let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
     let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
 
@@ -618,13 +621,13 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     let still_running = format!("agent {id} is still running, in this process or another");
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
-    first.endpoint().interrupt(id).unwrap();
+    first.endpoint().close(id).unwrap();
     running.join().await.unwrap();
     let mut resumed = second.spawn(agent()).resume_from(id).execute().await.unwrap();
     let err = first.spawn(agent()).resume_from(id).execute().await.err().unwrap();
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
-    second.endpoint().interrupt(id).unwrap();
+    second.endpoint().close(id).unwrap();
     resumed.join().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;
@@ -657,7 +660,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     use harness_testing::ScriptedProvider;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
-    let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForInterrupt));
+    let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
     let first = Harness::builder().journal(Arc::new(open(&path).await)).build();
     let second = Harness::builder().journal(Arc::new(open(&path).await)).build();
     let mut running = first.spawn(agent()).prompt("hello").execute().await.unwrap();
@@ -670,7 +673,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
-    first.endpoint().interrupt(id).unwrap();
+    first.endpoint().close(id).unwrap();
     running.join().await.unwrap();
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
@@ -678,7 +681,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
 
     let mut resumed = second.spawn(agent()).resume_from(id).execute().await.unwrap();
-    second.endpoint().interrupt(id).unwrap();
+    second.endpoint().close(id).unwrap();
     resumed.join().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;

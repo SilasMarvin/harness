@@ -20,15 +20,9 @@ Each needs a design before code. The evidence is in
 - **Events as an enum.** Only core defines event types now, so `Event` could be a
   `#[non_exhaustive]` enum that subscribers `match`, instead of downcasting `Arc<dyn Event>`.
   Touches `Events`, `Journal::append`, `Record` and the journals' tagged JSON.
-- **Two graceful stops, three ways to receive.** `Signal::Interrupt` (sent with `interrupt(id)`,
-  interpreted by the policy) and `AgentHandle::close` (refuses later sends) overlap. Keep one;
-  `close` makes late sends fail loudly, `interrupt` is the only stop a holder of just an id has.
-  Receiving from an inbox has three names for one thing: `Session::next_signal`/`try_signal`,
-  `Endpoint::recv`/`try_recv`, and `Cx::wait_for_signal` (which waits without consuming); one pair
-  of names would do.
 - **Stopping a long-lived agent's turn without ending it.** `Service` reads its inbox only between
-  turns, so an interrupt takes effect after the turn, and ends the service; `AgentHandle::cancel`
-  ends the agent at once. A UI's stop button has no way to abandon the current turn and keep the
+  turns, so a close takes effect after the turn, and ends the service; `AgentHandle::cancel` ends
+  the agent at once. A UI's stop button has no way to abandon the current turn and keep the
   conversation, short of resuming from the journal.
 - **The model is set in two places.** A provider's `default_model` and `ModelParams::model` both
   carry it, and `ModelAttempt.model` is `None` when the default applies, so a UI cannot show which
@@ -66,8 +60,8 @@ Each needs a design before code. The evidence is in
 - Failed attempts' usage is lost: providers report usage only on success.
 - `Delta::ToolInput` for streaming tool arguments; closing out an orphaned sub-agent without
   running it.
-- `Endpoint::recv` waits for a signal and nothing else, so a receive loop does not end on
-  shutdown; it needs its own timeout or select.
+- `Endpoint::recv` waits for a delivery or a close and nothing else, so a receive loop does not
+  end on shutdown; it needs its own timeout or select.
 - Journal retention: no journal deletes or prunes records, and `Journal` has no contract for
   removing them.
 - `write_file` and `edit` replace a file with a new one, which keeps owner, group and mode but not

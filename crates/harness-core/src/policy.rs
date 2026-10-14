@@ -7,7 +7,7 @@ use crate::content::Message;
 use crate::error::Result;
 use crate::session::Session;
 
-/// Drives a [`Session`]: decides when to call the model, when to wait for signals, and when the
+/// Drives a [`Session`]: decides when to call the model, when to wait for deliveries, and when the
 /// agent is done.
 #[async_trait]
 pub trait Policy: Send + Sync {

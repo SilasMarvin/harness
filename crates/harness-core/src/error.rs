@@ -71,13 +71,13 @@ pub enum Error {
     #[error("agent task failed: {0}")]
     Join(String),
 
-    /// This agent's own inbox is closed: it accepts no more signals, or it closed while the agent
-    /// waited for one. Also returned for anything this agent tries after it has finished.
+    /// This agent's or endpoint's own inbox is closed: it accepts no more deliveries, or it is
+    /// closed and drained. Also returned for anything this agent tries after it has finished.
     #[error("mailbox closed")]
     Closed,
 
-    /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting signals: it never
-    /// existed, has finished, or has closed its inbox.
+    /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting deliveries: it never
+    /// existed, has finished, or its inbox is closed.
     #[error("no route to agent {0}")]
     UnknownAgent(AgentId),
 

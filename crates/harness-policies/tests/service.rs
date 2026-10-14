@@ -71,8 +71,7 @@ async fn service_two_agents_exchange_messages() {
 #[tokio::test(flavor = "multi_thread")]
 async fn service_calls_model_again_after_tool_dispatch() {
     // A delivery whose first model response is a tool call must be followed by
-    // another model call that sees the tool result, before the next signal
-    // (the interrupt) is handled.
+    // another model call that sees the tool result, before the closed inbox ends the service.
     let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "echo", json!({"text": "ping"})),
         Step::text("done"),
@@ -82,11 +81,11 @@ async fn service_calls_model_again_after_tool_dispatch() {
     let agent = Agent::new(provider.clone(), Arc::new(Service::new())).tool(Arc::new(EchoTool));
     let mut handle = harness.spawn(agent).execute().await.unwrap();
     main.send(handle.id(), text("use echo")).unwrap();
-    main.interrupt(handle.id()).unwrap();
+    main.close(handle.id()).unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
-        .expect("Service must finish on interrupt")
+        .expect("Service must finish once its inbox is closed")
         .unwrap();
     assert_eq!(msg.text(), "done");
     assert_eq!(provider.calls(), 2);

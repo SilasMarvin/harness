@@ -18,15 +18,15 @@ use harness_testing::Step;
 use serde_json::Value;
 use serde_json::json;
 
-/// Sends `Interrupt` to the agent that calls it.
-struct InterruptSelf;
+/// Closes the inbox of the agent that calls it.
+struct CloseOwnInbox;
 
 #[async_trait]
-impl DynTool for InterruptSelf {
+impl DynTool for CloseOwnInbox {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "interrupt_self".into(),
-            description: "Send an interrupt to the calling agent.".into(),
+            name: "close_own_inbox".into(),
+            description: "Close the calling agent's inbox.".into(),
             schema: json!({"type": "object"}),
         }
     }
@@ -34,17 +34,17 @@ impl DynTool for InterruptSelf {
         json!({})
     }
     async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
-        cx.interrupt(cx.agent_id())?;
-        Ok(ToolValue::text("interrupt sent"))
+        cx.close(cx.agent_id())?;
+        Ok(ToolValue::text("inbox closed"))
     }
 }
 
 #[tokio::test]
-async fn interrupt_before_first_call_ends_without_calling_model() {
+async fn a_closed_inbox_before_the_first_call_ends_without_calling_the_model() {
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
     let harness = Harness::builder().build();
     let mailbox = harness.mailbox();
-    harness.endpoint().interrupt(mailbox.id()).unwrap();
+    harness.endpoint().close(mailbox.id()).unwrap();
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new()));
     let seed = vec![Arc::new(Message::user("hi")), Arc::new(Message::assistant("earlier"))];
@@ -52,32 +52,32 @@ async fn interrupt_before_first_call_ends_without_calling_model() {
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
-        .expect("Collaborative must finish on interrupt")
-        .expect("interrupt must end the policy without calling the model");
+        .expect("Collaborative must finish once its inbox is closed")
+        .expect("a closed inbox must end the policy without calling the model");
     assert_eq!(msg.text(), "earlier");
     assert_eq!(provider.calls(), 0);
     harness.shutdown().await;
 }
 
 #[tokio::test]
-async fn interrupt_during_run_ends_before_next_model_call() {
-    // The only scripted step is a tool call that interrupts the agent. If the
+async fn closing_the_inbox_during_a_run_ends_before_the_next_model_call() {
+    // The only scripted step is a tool call that closes the agent's inbox. If the
     // policy called the model again, the exhausted script would fail the agent.
     let provider =
-        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "interrupt_self", json!({}))]));
+        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "close_own_inbox", json!({}))]));
     let harness = Harness::builder().build();
     let mailbox = harness.mailbox();
 
     let agent =
-        Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(InterruptSelf));
+        Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(CloseOwnInbox));
     let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
-        .expect("Collaborative must finish on interrupt")
-        .expect("interrupt must end the policy without another model call");
+        .expect("Collaborative must finish once its inbox is closed")
+        .expect("a closed inbox must end the policy without another model call");
     assert_eq!(msg.tool_uses().len(), 1);
-    assert_eq!(msg.tool_uses()[0].name, "interrupt_self");
+    assert_eq!(msg.tool_uses()[0].name, "close_own_inbox");
     assert_eq!(provider.calls(), 1);
     harness.shutdown().await;
 }
@@ -85,19 +85,19 @@ async fn interrupt_during_run_ends_before_next_model_call() {
 #[tokio::test]
 async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
     let provider =
-        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "interrupt_self", json!({}))]));
+        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "close_own_inbox", json!({}))]));
     let harness = Harness::builder().build();
     let main = harness.endpoint();
     let mailbox = harness.mailbox();
     main.send(mailbox.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
 
     let agent =
-        Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(InterruptSelf));
+        Agent::new(provider.clone(), Arc::new(Collaborative::new())).tool(Arc::new(CloseOwnInbox));
     let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
-        .expect("Collaborative must finish on interrupt")
+        .expect("Collaborative must finish once its inbox is closed")
         .unwrap();
     let request = &provider.requests()[0];
     let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();

@@ -30,7 +30,6 @@ use crate::event::ToolCallCompleted;
 use crate::event::ToolCallRequested;
 use crate::mailbox::Delivery;
 use crate::mailbox::Inbox;
-use crate::mailbox::Signal;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
 use crate::middleware::LastReply;
@@ -655,19 +654,20 @@ impl Session {
         Ok(())
     }
 
-    /// Next signal from this agent's inbox, waiting for one. Fails with [`Error::Closed`] once
-    /// the inbox is closed and drained, and with [`Error::Cancelled`] if the agent is cancelled
-    /// first.
-    pub async fn next_signal(&mut self) -> Result<Signal> {
+    /// The next delivery to this agent's inbox, waiting for one. Fails with [`Error::Closed`]
+    /// once the inbox is closed and drained, and with [`Error::Cancelled`] if the agent is
+    /// cancelled first.
+    pub async fn recv(&mut self) -> Result<Delivery> {
         tokio::select! {
             biased;
             _ = self.cx.inner.scope.token.cancelled() => Err(Error::Cancelled),
-            signal = self.inbox.recv() => signal.ok_or(Error::Closed),
+            delivery = self.inbox.recv() => delivery,
         }
     }
 
-    /// Next queued signal, without waiting.
-    pub fn try_signal(&mut self) -> Option<Signal> {
+    /// The next queued delivery, or `None` if nothing is queued. Fails with [`Error::Closed`]
+    /// once the inbox is closed and drained.
+    pub fn try_recv(&mut self) -> Result<Option<Delivery>> {
         self.inbox.try_recv()
     }
 

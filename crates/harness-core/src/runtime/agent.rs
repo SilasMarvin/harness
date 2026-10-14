@@ -128,7 +128,7 @@ impl Agent {
 }
 
 /// A spawned agent. Dropping the handle leaves the agent running and reachable by its id;
-/// stop it with [`close`](Self::close), [`cancel`](Self::cancel), or an interrupt.
+/// stop it with [`close`](Self::close) or [`cancel`](Self::cancel).
 pub struct AgentHandle {
     id: AgentId,
     scope: CancelScope,
@@ -158,10 +158,9 @@ impl AgentHandle {
         Arc::new(self.snapshot_rx.borrow().clone())
     }
 
-    /// Close the agent's inbox: the agent still receives the signals already queued, then
-    /// [`Session::next_signal`] fails with [`Error::Closed`], so a policy that waits on its inbox
-    /// exits. Further sends fail with [`Error::UnknownAgent`]; replies to the agent's in-flight
-    /// [`Cx::request`]s still arrive.
+    /// Close the agent's inbox: the agent still receives the deliveries already queued, then
+    /// [`Session::recv`] fails with [`Error::Closed`]. Further sends fail with
+    /// [`Error::UnknownAgent`]; replies to the agent's in-flight [`Cx::request`]s still arrive.
     pub fn close(&self) {
         self.inbox.close();
     }
@@ -174,7 +173,7 @@ impl AgentHandle {
     ///
     /// Joining leaves the inbox open, so agents can keep messaging each other while they are
     /// joined. An agent whose policy runs until its inbox closes, such as one serving deliveries,
-    /// finishes only after [`close`](Self::close), an interrupt, or cancellation.
+    /// finishes only after its inbox is closed or it is cancelled.
     pub async fn join(&mut self) -> Result<Arc<Message>> {
         if let Join::Running(task) = &mut self.join {
             let result = task.await.unwrap_or_else(|e| Err(Error::Join(e.to_string())));

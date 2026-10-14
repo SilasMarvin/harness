@@ -41,7 +41,6 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::RuntimeConfig;
 use harness_core::Session;
-use harness_core::Signal;
 use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::ToolError;
@@ -104,7 +103,7 @@ enum StepPlan {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum StopKind {
     Cancel,
-    Interrupt,
+    Close,
     Shutdown,
 }
 
@@ -165,8 +164,7 @@ fn draw_plan(tc: &TestCase) -> Plan {
         0 => Stop::None,
         1 => Stop::JournalFailsAfter(draw_index(tc, 24)),
         _ => {
-            let kind =
-                [StopKind::Cancel, StopKind::Interrupt, StopKind::Shutdown][draw_index(tc, 2)];
+            let kind = [StopKind::Cancel, StopKind::Close, StopKind::Shutdown][draw_index(tc, 2)];
             let at = if !call_ids.is_empty() && tc.draw(gs::booleans()) {
                 StopAt::InTool(call_ids[draw_index(tc, call_ids.len() - 1)].clone())
             } else {
@@ -228,9 +226,9 @@ struct Probe {
     fired: AtomicBool,
     /// The agent's parent; cancelling it cancels the agent from outside.
     parent: OnceLock<Cx>,
-    /// Stops the driver performs: interrupt and shutdown.
+    /// Stops the driver performs: close and shutdown.
     to_driver: mpsc::UnboundedSender<StopKind>,
-    /// The driver has sent its interrupt.
+    /// The driver has closed the agent's inbox.
     released: Notify,
     /// The agent's cancel token, once its policy has started.
     agent_token: Mutex<Option<CancellationToken>>,
@@ -268,8 +266,8 @@ impl Probe {
         Some(kind)
     }
 
-    /// Hands an interrupt or shutdown to the driver and holds the agent still until it has
-    /// landed: until the driver has sent the interrupt, or the agent's token is cancelled.
+    /// Hands a close or shutdown to the driver and holds the agent still until it has landed:
+    /// until the driver has closed the agent's inbox, or the agent's token is cancelled.
     async fn hand_to_driver(&self, kind: StopKind, token: Option<CancellationToken>) {
         self.to_driver.send(kind).unwrap();
         match token {
@@ -287,7 +285,8 @@ async fn wait_for_driver(released: &Notify, token: &CancellationToken) {
 }
 
 /// Calls the model and dispatches tool calls until the model ends its turn, stopping between
-/// steps on an interrupt. Records its lineage and, when it returns, its history in the probe.
+/// steps once its inbox is closed. Records its lineage and, when it returns, its history in the
+/// probe.
 struct Loop {
     probe: Arc<Probe>,
 }
@@ -309,13 +308,11 @@ impl Policy for Loop {
 
 async fn drive(session: &mut Session) -> Result<Arc<Message>> {
     loop {
-        while let Some(signal) = session.try_signal() {
-            if matches!(signal, Signal::Interrupt) {
-                return Ok(session
-                    .last_reply()
-                    .map(|reply| reply.outcome.message.clone())
-                    .unwrap_or_else(|| Arc::new(Message::assistant(""))));
-            }
+        if matches!(session.try_recv(), Err(Error::Closed)) {
+            return Ok(session
+                .last_reply()
+                .map(|reply| reply.outcome.message.clone())
+                .unwrap_or_else(|| Arc::new(Message::assistant(""))));
         }
         let request = session.build_request().await?;
         let outcome = session.step(request).await?;
@@ -619,8 +616,8 @@ async fn run_case(plan: Plan) {
         tokio::select! {
             result = &mut join => break result,
             Some(kind) = from_probe.recv() => match kind {
-                StopKind::Interrupt => {
-                    parent.interrupt(id).unwrap();
+                StopKind::Close => {
+                    parent.close(id).unwrap();
                     probe.released.notify_one();
                 }
                 StopKind::Shutdown => harness.shutdown().await,
@@ -670,7 +667,7 @@ async fn run_case(plan: Plan) {
             Some(StopKind::Shutdown) => {
                 matches!(result, Err(Error::ShutDown)) || is_final_reply(&result, &live)
             }
-            Some(StopKind::Interrupt) => match &result {
+            Some(StopKind::Close) => match &result {
                 Ok(m) => match live.iter().rev().find(|m| m.role == Role::Assistant) {
                     Some(last) => same(m, last),
                     None => m.text().is_empty(),
