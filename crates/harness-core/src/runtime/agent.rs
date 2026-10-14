@@ -394,7 +394,7 @@ impl Terminal<Spawn> for SpawnTerminal {
                 }
                 let cause = agent_cx.cancel_cause();
                 // Sub-agents never outlive their parent.
-                agent_cx.inner.children.close().await;
+                agent_cx.inner.children.close_for(Stop::ParentFinished).await;
                 let result = match result {
                     Err(Error::Cancelled) if cause == Some(Stop::ShutDown) => Err(Error::ShutDown),
                     other => other,

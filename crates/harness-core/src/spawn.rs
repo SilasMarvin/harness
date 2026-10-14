@@ -110,10 +110,9 @@ impl Spawner for crate::context::Cx {
                     let Some(tokens) = scope.admit() else {
                         // Closed on purpose, as when its call ended, unless only the shutdown
                         // closed it.
-                        return Err(if cancel.cancelled_on_purpose() {
-                            Error::Cancelled
-                        } else {
-                            Error::ShutDown
+                        return Err(match cancel.cause() {
+                            Some(_) => Error::Cancelled,
+                            None => Error::ShutDown,
                         });
                     };
                     (cancel.clone(), tokens)

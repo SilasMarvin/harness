@@ -312,7 +312,11 @@ fn agent_finished_requires_its_message_and_cancel_cause() {
 
 #[test]
 fn a_journaled_agent_finished_with_a_cancel_cause_loads_and_saves_unchanged() {
-    for (name, cause) in [("cancelled", Stop::Cancelled), ("shut_down", Stop::ShutDown)] {
+    for (name, cause) in [
+        ("cancelled", Stop::Cancelled),
+        ("parent_finished", Stop::ParentFinished),
+        ("shut_down", Stop::ShutDown),
+    ] {
         let line = format!(
             r#"{{"seq":3,"ts_millis":1700000000000,"event":{{"event":"agent_finished","agent":"0191e4f2-7c1a-7d3e-8a55-2b6f0c9d1e47","message":null,"error":"cancelled","cancel_cause":"{name}"}}}}"#
         );

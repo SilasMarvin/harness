@@ -226,20 +226,19 @@ impl Cx {
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is
-    /// [`Stop::Cancelled`] if this agent or an ancestor was cancelled on purpose, and
-    /// [`Stop::ShutDown`] if only the runtime's shutdown cancelled it. A token cancelled
-    /// directly counts as a cancel unless the runtime is shutting down. The cause is fixed the
-    /// first time it is read after the cancel.
+    /// [`Stop::Cancelled`] if this agent or an ancestor was cancelled on purpose, or the call it
+    /// was spawned under ended, [`Stop::ParentFinished`] if the agent it belongs to finished, and
+    /// [`Stop::ShutDown`] if only the runtime's shutdown cancelled it. Whichever reached the
+    /// agent first is the cause. A token cancelled directly counts as a cancel unless the runtime
+    /// is shutting down. The cause is fixed the first time it is read after the cancel.
     pub fn cancel_cause(&self) -> Option<Stop> {
         if !self.inner.scope.is_cancelled() {
             return None;
         }
-        Some(*self.inner.cause.get_or_init(|| {
-            if self.inner.scope.cancelled_on_purpose() || !self.inner.rt.is_shutting_down() {
-                Stop::Cancelled
-            } else {
-                Stop::ShutDown
-            }
+        Some(*self.inner.cause.get_or_init(|| match self.inner.scope.cause() {
+            Some(cause) => cause,
+            None if self.inner.rt.is_shutting_down() => Stop::ShutDown,
+            None => Stop::Cancelled,
         }))
     }
 

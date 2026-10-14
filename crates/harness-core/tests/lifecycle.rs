@@ -119,7 +119,7 @@ async fn sub_agents_are_cancelled_when_their_parent_finishes() {
         _ => None,
     });
     let finished = finished.expect("the child finished without being joined or cancelled");
-    assert_eq!(finished.cancel_cause, Some(Stop::Cancelled));
+    assert_eq!(finished.cancel_cause, Some(Stop::ParentFinished));
     assert_eq!(finished.error.as_deref(), Some("cancelled"));
     harness.shutdown().await;
 }
