@@ -544,7 +544,7 @@ async fn an_interrupted_tool_call_ends_its_nested_calls_and_the_sub_agents_of_it
     harness.shutdown().await;
 }
 
-/// A tool named `quit` that cancels its own call's token, then stops when that reaches it.
+/// A tool named `quit` that cancels the token its `Cx` hands it, then fails as a cancel does.
 struct Quit;
 
 #[async_trait]
@@ -588,7 +588,7 @@ impl DynTool for Keep {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tool_cancelling_its_own_token_stops_only_its_call() {
+async fn a_tool_cancelling_its_token_stops_nothing_but_its_own_work() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let keep = Arc::new(Keep::default());
     let provider = Arc::new(ScriptedProvider::new([
@@ -606,6 +606,31 @@ async fn a_tool_cancelling_its_own_token_stops_only_its_call() {
     assert_eq!(result_of(&history, "k1"), ("kept".into(), false));
     let token = keep.0.lock().unwrap().clone().unwrap();
     assert!(token.is_cancelled(), "a call's token is cancelled when the call ends");
+    harness.shutdown().await;
+}
+
+/// Cancels a token from the agent's own `Cx`, then runs until the model answers.
+struct CancelAgentToken;
+
+#[async_trait]
+impl Policy for CancelAgentToken {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let token = session.cx().cancel_token();
+        token.cancel();
+        assert!(!session.cx().cancel_token().is_cancelled(), "each token is a child");
+        run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_an_agents_cancel_token_does_not_cancel_the_agent() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
+    let agent = Agent::new(provider, Arc::new(CancelAgentToken));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(finished(&journal, handle.id()), (None, None), "the agent was not cancelled");
     harness.shutdown().await;
 }
 
@@ -659,7 +684,7 @@ async fn a_nested_call_has_its_own_token_that_ends_with_it() {
     harness.shutdown().await;
 }
 
-/// On the first model call only, cancels its own call's token and fails as a cancel does.
+/// On the first model call only, cancels the token its `Cx` hands it and fails as a cancel does.
 #[derive(Default)]
 struct CancelOwnCall(AtomicBool);
 
@@ -690,7 +715,7 @@ impl Policy for RetryOnce {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_call_cancelling_its_own_token_fails_as_an_ordinary_error() {
+async fn a_model_call_failing_as_a_cancel_without_one_fails_as_an_ordinary_error() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));

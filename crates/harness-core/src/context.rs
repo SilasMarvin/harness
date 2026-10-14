@@ -232,17 +232,16 @@ impl Cx {
         self.inner.turn.load(Ordering::SeqCst)
     }
 
-    /// The token that tells code holding this `Cx` to stop. It is cancelled with the agent and its
+    /// A token that tells code holding this `Cx` to stop. It is cancelled with the agent and its
     /// ancestors, and, for a `Cx` handed to a model call, context update or tool call, including
     /// one made with [`invoke_tool`](Self::invoke_tool), when that call ends or is interrupted
-    /// ([`interrupt`](Self::interrupt)); cancelling such a call's token stops only that call.
-    /// Cancelling the agent's own token directly records no cause: the agent then counts as
-    /// cancelled only if the runtime is not shutting down when the cause is first read, and as
-    /// shut down otherwise. Use [`cancel`](Self::cancel) instead.
+    /// ([`interrupt`](Self::interrupt)). Each call returns a new child token: cancelling it stops
+    /// only work derived from it, never the agent or the call. Cancel an agent with
+    /// [`cancel`](Self::cancel).
     pub fn cancel_token(&self) -> CancellationToken {
         match &self.stop {
-            Some(stop) => stop.clone(),
-            None => self.inner.scope.token(),
+            Some(stop) => stop.child_token(),
+            None => self.inner.scope.token.child_token(),
         }
     }
 
@@ -264,8 +263,7 @@ impl Cx {
     /// [`CancelCause::Cancelled`] if this agent or an ancestor was cancelled on purpose, or the
     /// call it was spawned under ended, [`CancelCause::ParentFinished`] if the agent it belongs
     /// to finished, and [`CancelCause::ShutDown`] if only the runtime's shutdown cancelled it.
-    /// Whichever reached the agent first is the cause. A token cancelled directly counts as a
-    /// cancel unless the runtime is shutting down. The cause is fixed the first time it is read
+    /// Whichever reached the agent first is the cause. The cause is fixed the first time it is read
     /// after the cancel.
     pub fn cancel_cause(&self) -> Option<CancelCause> {
         if !self.inner.scope.is_cancelled() {
@@ -421,7 +419,7 @@ impl Cx {
         }
         let _caller_open = self.spawn_scope().hold();
         let tool_depth = if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 };
-        let stop = self.cancel_token().child_token();
+        let stop = self.cancel_token();
         let cx = Cx { call: None, tool_depth, stop: Some(stop.clone()), ..self.clone() };
         let (cx, scope) = cx.scoped();
         let req = ToolCallReq {

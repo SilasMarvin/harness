@@ -83,7 +83,7 @@ async fn cancelled_calls_do_not_write_or_spawn() {
     let dir = tempfile::tempdir().unwrap();
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
-    cx.cancel_token().cancel();
+    cx.cancel(cx.agent_id()).unwrap();
     let write = WriteFileTool::new(dir.path()).unwrap();
     let error = write
         .invoke(json!({"file_path":"nested/no", "content":"x"}), cx.clone())
@@ -379,7 +379,7 @@ async fn edit_batch_contract_and_failures_leave_original_untouched() {
             ),
         })
     );
-    cx.cancel_token().cancel();
+    cx.cancel(cx.agent_id()).unwrap();
     assert!(
         edit.invoke(json!({"file_path":"file", "edits":[{"old_text":"c", "new_text":"C"}]}), cx)
             .await
