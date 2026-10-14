@@ -5,7 +5,7 @@ are async functions in that program, so one call can run many tools, concurrentl
 their results before any of it reaches the model.
 
 ```rust,ignore
-let vm = Arc::new(Vm::new()?); // compile once, during setup
+let vm = Arc::new(Vm::new(Limits::default())?); // compile once, during setup
 let code = Arc::new(CodeTool::builder(vm).tool(lookup_customer).tool(list_orders).build()?);
 let agent = Agent::new(provider, policy).tool(code);
 ```

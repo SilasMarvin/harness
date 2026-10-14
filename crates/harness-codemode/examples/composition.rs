@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use harness_codemode::CodeTool;
+use harness_codemode::Limits;
 use harness_codemode::Vm;
 use harness_core::Agent;
 use harness_core::Cx;
@@ -73,7 +74,7 @@ impl Tool for Shout {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let code = CodeTool::builder(Arc::new(Vm::new()?))
+    let code = CodeTool::builder(Arc::new(Vm::new(Limits::default())?))
         .tool(Arc::new(Double))
         .tool(Arc::new(Shout))
         .build()?;

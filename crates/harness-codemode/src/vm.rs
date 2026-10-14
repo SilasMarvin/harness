@@ -92,14 +92,9 @@ pub struct Vm {
 }
 
 impl Vm {
-    /// Compile the embedded guest with the default [`Limits`]. Compiling takes a moment, so do it
-    /// once, during setup, and share the result.
-    pub fn new() -> Result<Self, BuildError> {
-        Self::with_limits(Limits::default())
-    }
-
-    /// Compile the embedded guest with `limits`.
-    pub fn with_limits(limits: Limits) -> Result<Self, BuildError> {
+    /// Compile the embedded guest with `limits`. Compiling takes a moment, so do it once, during
+    /// setup, and share the result.
+    pub fn new(limits: Limits) -> Result<Self, BuildError> {
         Self::from_guest(GUEST, limits)
     }
 

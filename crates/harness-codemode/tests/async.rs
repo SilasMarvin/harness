@@ -119,7 +119,7 @@ fn vm() -> Result<Arc<Vm>> {
         image_decoded_bytes: 12 * 1024,
         ..Default::default()
     };
-    Ok(Arc::new(Vm::with_limits(limits)?))
+    Ok(Arc::new(Vm::new(limits)?))
 }
 fn setup(
     vm: Arc<Vm>,
@@ -509,7 +509,7 @@ async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_fills_its_output_still_reports_the_calls_it_left_running() -> Result<()> {
-    let vm = Vm::with_limits(Limits { max_blocks: 4, max_images: 4, ..Default::default() })?;
+    let vm = Vm::new(Limits { max_blocks: 4, max_images: 4, ..Default::default() })?;
     let trace = Arc::new(Trace::default());
     let (content, error) = execute(
         Arc::new(vm),

@@ -12,6 +12,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use async_trait::async_trait;
 use common::returned;
+use harness_codemode::Limits;
 use harness_codemode::Vm;
 use harness_core::Agent;
 use harness_core::Cx;
@@ -173,7 +174,7 @@ impl Middleware<ToolCall> for Rewrite {
     }
 }
 fn vm() -> Result<Arc<Vm>> {
-    Ok(Arc::new(Vm::new()?))
+    Ok(Arc::new(Vm::new(Limits::default())?))
 }
 fn native(
     name: &'static str,

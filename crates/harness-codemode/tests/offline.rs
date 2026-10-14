@@ -220,7 +220,7 @@ struct Case {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_runtime_fixtures() -> Result<()> {
-    let vm = Arc::new(Vm::with_limits(fixture_limits())?);
+    let vm = Arc::new(Vm::new(fixture_limits())?);
     let mut cases = vec![
         Case{name:"undeclared_tool",source:"await callTool('hidden',{});".into(),error:true,options:json!({})},
         Case{name:"caught_cancel",source:"try{await tools.cancel_fail({});}catch(e){return 'caught success';}".into(),error:false,options:json!({})},
@@ -556,7 +556,7 @@ async fn cancellation(vm: Arc<Vm>) -> Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> {
-    let vm = Arc::new(Vm::with_limits(fixture_limits())?);
+    let vm = Arc::new(Vm::new(fixture_limits())?);
     let trace = Arc::new(Trace::default());
     let (harness, agent, _, _) =
         setup(vm, json!({"source":"while(true){}","timeout_ms":2000}), trace.clone());
@@ -616,7 +616,7 @@ async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_defaults_support_bounded_screenshot_media() -> Result<()> {
-    let vm = Arc::new(Vm::new()?);
+    let vm = Arc::new(Vm::new(Limits::default())?);
     for (name, bytes, error) in [
         ("media_default_at_limit", 2 * 1024 * 1024, false),
         ("media_default_over_limit", 2 * 1024 * 1024 + 1, true),
@@ -637,7 +637,7 @@ async fn startup_defaults_support_bounded_screenshot_media() -> Result<()> {
 
 #[tokio::test]
 async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() -> Result<()> {
-    let vm = Arc::new(Vm::with_limits(fixture_limits())?);
+    let vm = Arc::new(Vm::new(fixture_limits())?);
     let trace = Arc::new(Trace::default());
     let (harness, agent, _, _) =
         setup(vm, json!({"source":"return await tools.slow({});"}), trace.clone());
@@ -670,7 +670,7 @@ async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() 
 #[tokio::test]
 async fn final_serialization_rechecks_rejections_and_overflow_without_running_late_jobs()
 -> Result<()> {
-    let vm = Arc::new(Vm::with_limits(fixture_limits())?);
+    let vm = Arc::new(Vm::new(fixture_limits())?);
     for case in [
         Case { name:"getter_late_rejection",source:"return {get value(){Promise.reject(Error('late getter rejection'));return 3;}};".into(),error:true,options:json!({}) },
         Case { name:"getter_late_tool_rejection",source:"return {get value(){tools.echo({text:'must not execute'});return 3;}};".into(),error:true,options:json!({}) },
@@ -688,7 +688,7 @@ async fn final_serialization_rechecks_rejections_and_overflow_without_running_la
 
 #[tokio::test]
 async fn returned_json_snapshots_getters_and_to_json_once() -> Result<()> {
-    let vm = Arc::new(Vm::with_limits(fixture_limits())?);
+    let vm = Arc::new(Vm::new(fixture_limits())?);
     for (name, source) in [
         (
             "getter_snapshot",
@@ -726,7 +726,7 @@ async fn returned_json_snapshots_getters_and_to_json_once() -> Result<()> {
 
 #[tokio::test]
 async fn unawaited_promises_are_rejected_in_output_and_native_arguments() -> Result<()> {
-    let vm = Arc::new(Vm::with_limits(fixture_limits())?);
+    let vm = Arc::new(Vm::new(fixture_limits())?);
     for source in [
         "text(Promise.resolve(3));",
         "text({nested:Promise.resolve(3)});",
@@ -749,7 +749,7 @@ async fn unawaited_promises_are_rejected_in_output_and_native_arguments() -> Res
 
 /// A code tool with no tools whose output is capped at `cap` bytes.
 fn capped(cap: usize) -> Result<CodeTool> {
-    let vm = Vm::with_limits(Limits { output_bytes: cap, ..fixture_limits() })?;
+    let vm = Vm::new(Limits { output_bytes: cap, ..fixture_limits() })?;
     Ok(common::code_tool(Arc::new(vm), vec![]).build()?)
 }
 
@@ -826,7 +826,7 @@ async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
         (Limits::MAX_QJS_STACK, "call stack exhausted"),
     ] {
         let limits = Limits { qjs_stack, ..fixture_limits() };
-        let code = common::code_tool(Arc::new(Vm::with_limits(limits)?), vec![]).build()?;
+        let code = common::code_tool(Arc::new(Vm::new(limits)?), vec![]).build()?;
         let source = "function f(n){return n===0?0:1+f(n-1);} return f(1e7);";
         let error =
             code.invoke(json!({"source": source}), Cx::for_test(&harness)).await.unwrap_err();
@@ -841,7 +841,7 @@ async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
 
 #[tokio::test]
 async fn invalid_inputs_are_reported_as_such() -> Result<()> {
-    let code = common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), vec![]).build()?;
+    let code = common::code_tool(Arc::new(Vm::new(fixture_limits())?), vec![]).build()?;
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     for (input, expected) in [
         (json!({"source": 7}), "invalid type: integer `7`, expected a string"),
@@ -861,7 +861,7 @@ async fn invalid_inputs_are_reported_as_such() -> Result<()> {
 async fn results_a_program_never_read_are_reported() -> Result<()> {
     let trace = Arc::new(Trace::default());
     let tools: Vec<Arc<dyn DynTool>> = vec![Arc::new(FixtureTool { name: "echo", trace })];
-    let code = common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), tools).build()?;
+    let code = common::code_tool(Arc::new(Vm::new(fixture_limits())?), tools).build()?;
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let source =
         "tools.echo({text:'unread'}); const t=Date.now(); while(Date.now()-t<100){} return 1;";
@@ -877,8 +877,7 @@ async fn results_a_program_never_read_are_reported() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runs_sharing_a_vm_do_not_share_state() -> Result<()> {
-    let code =
-        Arc::new(common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), vec![]).build()?);
+    let code = Arc::new(common::code_tool(Arc::new(Vm::new(fixture_limits())?), vec![]).build()?);
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let run = |n: u32| {
         let (code, cx) = (code.clone(), Cx::for_test(&harness));
@@ -893,7 +892,7 @@ async fn runs_sharing_a_vm_do_not_share_state() -> Result<()> {
 
 #[tokio::test]
 async fn the_item_limit_is_named_when_reached() -> Result<()> {
-    let vm = Vm::with_limits(Limits { max_blocks: 4, max_images: 4, ..fixture_limits() })?;
+    let vm = Vm::new(Limits { max_blocks: 4, max_images: 4, ..fixture_limits() })?;
     let code = common::code_tool(Arc::new(vm), vec![]).build()?;
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let source = "try { for (let i = 0; i < 10; i++) console.log(i); } catch (e) { exit(); }";
@@ -914,7 +913,7 @@ async fn the_item_limit_is_named_when_reached() -> Result<()> {
 
 #[tokio::test]
 async fn positions_on_the_first_line_count_from_the_start_of_the_program() -> Result<()> {
-    let code = common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), vec![]).build()?;
+    let code = common::code_tool(Arc::new(Vm::new(fixture_limits())?), vec![]).build()?;
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut errors = Vec::new();
     for source in [

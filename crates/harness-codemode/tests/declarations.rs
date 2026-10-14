@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_codemode::CodeTool;
+use harness_codemode::Limits;
 use harness_codemode::Vm;
 use harness_core::Cx;
 use harness_core::DynTool;
@@ -215,7 +216,9 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
 fn description(tools: Vec<Arc<dyn DynTool>>) -> String {
     let code = tools
         .into_iter()
-        .fold(CodeTool::builder(Arc::new(Vm::new().unwrap())), |code, tool| code.tool(tool))
+        .fold(CodeTool::builder(Arc::new(Vm::new(Limits::default()).unwrap())), |code, tool| {
+            code.tool(tool)
+        })
         .build()
         .unwrap();
     code.description().to_string()
