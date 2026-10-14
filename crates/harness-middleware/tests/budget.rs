@@ -239,6 +239,8 @@ async fn max_depth_zero_rejects_a_root_agent() {
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Service::new()));
     let result = harness.spawn(agent).execute().await;
     assert!(is_exceeded(&result, Limit::Depth), "got: {:?}", result.err());
+    let message = result.err().unwrap().to_string();
+    assert_eq!(message, "budget exceeded: depth limit is 0, and the agent would be at depth 1");
     harness.shutdown().await;
 }
 
@@ -359,6 +361,8 @@ async fn rejected_and_finished_spawns_release_their_slot() {
     let first = harness.spawn(service()).execute().await.unwrap();
     let second = harness.spawn(service()).execute().await;
     assert!(is_exceeded(&second, Limit::Live), "got: {:?}", second.err());
+    let message = second.err().unwrap().to_string();
+    assert_eq!(message, "budget exceeded: live limit is 1, and the spawn would make 2 agents live");
 
     let rx = harness.subscribe();
     first.close();

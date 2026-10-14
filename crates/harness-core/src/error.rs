@@ -24,7 +24,7 @@ pub enum Error {
 
     /// For middleware and policies that enforce resource limits: `spent` of `limit` reached its
     /// `max`.
-    #[error("budget exceeded: {limit} limit is {max}, spent {spent}")]
+    #[error("budget exceeded: {}", exceeded(*limit, *max, *spent))]
     BudgetExceeded {
         /// The limit exceeded.
         limit: Limit,
@@ -168,6 +168,15 @@ impl std::fmt::Display for Limit {
             Limit::Tokens => "tokens",
             Limit::Turns => "turns",
         })
+    }
+}
+
+/// What a [`Error::BudgetExceeded`] says about its limit, in that limit's terms.
+fn exceeded(limit: Limit, max: u64, spent: u64) -> String {
+    match limit {
+        Limit::Depth => format!("depth limit is {max}, and the agent would be at depth {spent}"),
+        Limit::Live => format!("live limit is {max}, and the spawn would make {spent} agents live"),
+        Limit::Tokens | Limit::Turns => format!("{limit} limit is {max}, spent {spent}"),
     }
 }
 
