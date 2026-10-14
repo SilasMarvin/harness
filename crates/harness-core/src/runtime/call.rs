@@ -17,6 +17,7 @@ use crate::event::ModelAttemptFailed;
 use crate::event::ModelAttemptStarted;
 use crate::event::TextDelta;
 use crate::event::ThinkingDelta;
+use crate::event::ToolInputDelta;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
 use crate::middleware::ModelCall;
@@ -40,16 +41,19 @@ pub(super) struct ModelCallTerminal;
 #[async_trait]
 impl Terminal<ModelCall> for ModelCallTerminal {
     async fn run(&self, req: ModelCallReq) -> Result<Outcome> {
-        let ModelCallReq { request, provider, cx } = req;
+        let ModelCallReq { mut request, provider, cx } = req;
         let agent = cx.agent_id();
         let (call, attempt) = cx.next_attempt();
-        let model = request.params.model.clone();
-        cx.telemetry(ModelAttemptStarted { agent, call, attempt, model });
+        let model = request.params.model.get_or_insert_with(|| provider.default_model().into());
+        cx.telemetry(ModelAttemptStarted { agent, call, attempt, model: model.clone() });
         let events = cx.inner.events.clone();
         let on_delta = move |delta: Delta| {
             let event = match delta {
                 Delta::Text(text) => Event::from(TextDelta { agent, call, text }),
                 Delta::Thinking(text) => Event::from(ThinkingDelta { agent, call, text }),
+                Delta::ToolInput { tool_use, name, json } => {
+                    Event::from(ToolInputDelta { agent, call, tool_use, name, json })
+                }
             };
             events.emit(Arc::new(event));
         };
@@ -88,7 +92,6 @@ async fn run_provider_stream(
                 let Some(ev) = next else { break };
                 match ev {
                     ProviderEvent::Delta(delta) => on_delta(delta),
-                    ProviderEvent::Progress(_) => {}
                     ProviderEvent::Done { content, stop, usage } => {
                         final_content = Some(content);
                         final_stop = Some(stop);

@@ -73,15 +73,25 @@ impl From<String> for StopReason {
     }
 }
 
-/// Live streaming deltas. They drive [`TextDelta`](crate::TextDelta) and
-/// [`ThinkingDelta`](crate::ThinkingDelta) events and are never stored in history; the final
-/// content arrives in `ProviderEvent::Done`.
+/// Live streaming deltas. They drive [`TextDelta`](crate::TextDelta),
+/// [`ThinkingDelta`](crate::ThinkingDelta) and [`ToolInputDelta`](crate::ToolInputDelta) events
+/// and are never stored in history; the final content arrives in `ProviderEvent::Done`.
 #[derive(Debug)]
 pub enum Delta {
     /// A piece of reply text.
     Text(String),
     /// A piece of reasoning text.
     Thinking(String),
+    /// A non-empty piece of a tool use's input. In order, a tool use's pieces concatenate to the
+    /// JSON text the model wrote, which need not be valid until it is complete.
+    ToolInput {
+        /// The tool use's id, as in its [`ToolUse`](crate::ToolUse).
+        tool_use: String,
+        /// The tool's name.
+        name: String,
+        /// The piece of JSON text.
+        json: String,
+    },
 }
 
 /// One item of a [`Provider::complete`] stream. A successful stream ends with `Done`.
@@ -89,9 +99,6 @@ pub enum Delta {
 pub enum ProviderEvent {
     /// Streaming progress.
     Delta(Delta),
-    /// Progress that carries no content, so a consumer can tell a slow reply from a stalled one.
-    /// Core ignores it.
-    Progress(ProviderProgress),
     /// The complete reply.
     Done {
         /// The reply's blocks.
@@ -103,13 +110,6 @@ pub enum ProviderEvent {
     },
     /// The call failed.
     Error(ProviderError),
-}
-
-/// What a [`ProviderEvent::Progress`] reports. Keepalives and empty fragments are not progress.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProviderProgress {
-    /// A non-empty piece of a tool call's arguments arrived.
-    ToolArguments,
 }
 
 /// What went wrong in a [`ProviderError`].
@@ -268,8 +268,9 @@ pub enum ToolChoice {
 /// provider's default.
 #[derive(Clone, Debug, Default)]
 pub struct ModelParams {
-    /// Model name. Like `extra`, it belongs to the agent: a middleware that sends the request to
-    /// a different provider should set the model that provider expects.
+    /// Model name; `None` for the provider's [`default_model`](Provider::default_model). A set
+    /// model belongs to the agent, like `extra`: a middleware that sends the request to a
+    /// different provider should set the model that provider expects.
     pub model: Option<String>,
     /// Sampling temperature.
     pub temperature: Option<f32>,
@@ -311,7 +312,13 @@ pub struct Request {
 
 /// A model backend.
 pub trait Provider: Send + Sync {
+    /// The model for a request whose [`ModelParams::model`] is unset. The model terminal sets
+    /// that field to it before calling [`complete`](Self::complete).
+    fn default_model(&self) -> &str;
+
     /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
-    /// yields a [`ProviderEvent::Error`].
+    /// yields a [`ProviderEvent::Error`]. Through the model chain, `request.params.model` is always
+    /// set; code calling `complete` directly may leave it unset, which means
+    /// [`default_model`](Self::default_model).
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent>;
 }

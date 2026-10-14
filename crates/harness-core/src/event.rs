@@ -77,6 +77,7 @@ events! {
     ModelAttemptFailed = "model_attempt_failed",
     ThinkingDelta = "thinking_delta",
     TextDelta = "text_delta",
+    ToolInputDelta = "tool_input_delta",
     MessageAppended = "message_appended",
     ToolCallRequested = "tool_call_requested",
     ToolCallCompleted = "tool_call_completed",
@@ -100,6 +101,7 @@ impl Event {
             | Event::ModelAttemptFailed(ModelAttemptFailed { agent, .. })
             | Event::ThinkingDelta(ThinkingDelta { agent, .. })
             | Event::TextDelta(TextDelta { agent, .. })
+            | Event::ToolInputDelta(ToolInputDelta { agent, .. })
             | Event::MessageAppended(MessageAppended { agent, .. })
             | Event::ToolCallRequested(ToolCallRequested { agent, .. })
             | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
@@ -126,6 +128,7 @@ impl Event {
             | Event::ModelAttemptFailed(_)
             | Event::ThinkingDelta(_)
             | Event::TextDelta(_)
+            | Event::ToolInputDelta(_)
             | Event::ToolCallRequested(_)
             | Event::ToolCallCompleted(_)
             | Event::ModelCallCompleted(_)
@@ -244,9 +247,9 @@ pub struct ModelCallStarted {
 }
 
 /// Telemetry: the model terminal is sending a request to the provider. A middleware that retries
-/// runs the terminal again, so a new attempt within one call means the text and thinking deltas
-/// streamed since the call's previous attempt were discarded. A middleware that answers without
-/// calling the provider, such as a cache hit, makes no attempt.
+/// runs the terminal again, so a new attempt within one call means the deltas streamed since the
+/// call's previous attempt were discarded. A middleware that answers without calling the
+/// provider, such as a cache hit, makes no attempt.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModelAttemptStarted {
     /// The agent the event belongs to.
@@ -256,9 +259,9 @@ pub struct ModelAttemptStarted {
     pub call: u64,
     /// 1 for the first attempt of the call, counting up with each retry.
     pub attempt: u32,
-    /// The model requested, from the request's [`ModelParams::model`](crate::ModelParams::model);
-    /// `None` for the provider's default.
-    pub model: Option<String>,
+    /// The model requested: the request's [`ModelParams::model`](crate::ModelParams::model), or
+    /// the provider's [`default_model`](crate::Provider::default_model) when that is unset.
+    pub model: String,
 }
 
 /// Telemetry: an attempt reported by [`ModelAttemptStarted`] failed. Its streamed deltas are void;
@@ -298,6 +301,23 @@ pub struct TextDelta {
     pub call: u64,
     /// The streamed text.
     pub text: String,
+}
+
+/// Telemetry: a piece of a tool use's input as the model streams it. The tool use's input in the
+/// appended reply is authoritative.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToolInputDelta {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// The model call, numbered from 1 in each run of the agent; see
+    /// [`Cx::model_call_id`](crate::Cx::model_call_id).
+    pub call: u64,
+    /// The tool use the input belongs to.
+    pub tool_use: String,
+    /// The tool's name.
+    pub name: String,
+    /// The streamed piece of JSON text, which need not be valid JSON on its own.
+    pub json: String,
 }
 
 /// Durable: a message was appended to an agent's history.

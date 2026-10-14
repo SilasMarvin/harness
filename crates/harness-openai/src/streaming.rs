@@ -30,7 +30,7 @@ where
         let mut thinking = String::new();
         let mut text = String::new();
         let mut refusal = String::new();
-        let mut tool_calls: HashMap<usize, (Option<String>, String, String)> = HashMap::new();
+        let mut tool_calls: HashMap<usize, PendingCall> = HashMap::new();
         // OpenAI preserves tool_call order by `index`; we record insertion order
         // so the final `Done.content` matches what the model emitted.
         let mut tool_order: Vec<usize> = Vec::new();
@@ -81,21 +81,21 @@ where
                     yield ProviderEvent::Delta(Delta::Text(r));
                 }
                 for tc in delta.tool_calls {
-                    let entry = tool_calls.entry(tc.index).or_insert_with(|| {
+                    let call = tool_calls.entry(tc.index).or_insert_with(|| {
                         tool_order.push(tc.index);
-                        (None, String::new(), String::new())
+                        PendingCall::default()
                     });
                     if let Some(id) = tc.id.filter(|id| !id.is_empty()) {
-                        entry.0 = Some(id);
+                        call.id = Some(id);
                     }
                     if let Some(name) = tc.function.name {
-                        entry.1.push_str(&name);
+                        call.name.push_str(&name);
                     }
                     if let Some(args) = tc.function.arguments {
-                        entry.2.push_str(&args);
-                        if !args.is_empty() {
-                            yield ProviderEvent::Progress(harness_core::ProviderProgress::ToolArguments);
-                        }
+                        call.arguments.push_str(&args);
+                    }
+                    if let Some(delta) = call.unstreamed() {
+                        yield ProviderEvent::Delta(delta);
                     }
                 }
             }
@@ -121,7 +121,7 @@ where
             }
         };
         for idx in tool_order {
-            if let Some((id, name, args)) = tool_calls.remove(&idx) {
+            if let Some(PendingCall { id, name, arguments: args, .. }) = tool_calls.remove(&idx) {
                 let Some(id) = id else {
                     yield ProviderEvent::Error(ProviderError::stream(format!(
                         "tool call {idx} ({name}) has no id"
@@ -136,6 +136,29 @@ where
             stop,
             usage: usage_of(usage),
         };
+    }
+}
+
+/// A tool call being streamed.
+#[derive(Default)]
+struct PendingCall {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+    /// Bytes of `arguments` already streamed as deltas.
+    streamed: usize,
+}
+
+impl PendingCall {
+    /// The arguments not yet streamed, once the call's id and name are known.
+    fn unstreamed(&mut self) -> Option<Delta> {
+        let id = self.id.as_ref()?;
+        if self.name.is_empty() || self.arguments.len() == self.streamed {
+            return None;
+        }
+        let json = self.arguments[self.streamed..].to_string();
+        self.streamed = self.arguments.len();
+        Some(Delta::ToolInput { tool_use: id.clone(), name: self.name.clone(), json })
     }
 }
 

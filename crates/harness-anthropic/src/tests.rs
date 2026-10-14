@@ -42,6 +42,12 @@ fn provider_at(url: &str) -> Anthropic {
     Anthropic::builder().api_key("test").default_model("claude-test").base_url(url).build().unwrap()
 }
 
+#[test]
+fn default_model_is_the_builders() {
+    use harness_core::Provider;
+    assert_eq!(provider().default_model(), "claude-test");
+}
+
 fn request(messages: Vec<Arc<Message>>) -> Request {
     Request { messages, tools: Vec::new(), params: ModelParams::default() }
 }
@@ -77,6 +83,19 @@ async fn drain(
         }
     }
     (out, usage)
+}
+
+/// Every `Delta::ToolInput` in `events`, as (tool use, name, json).
+fn tool_input_deltas(events: &[ProviderEvent]) -> Vec<(String, String, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::Delta(Delta::ToolInput { tool_use, name, json }) => {
+                Some((tool_use.clone(), name.clone(), json.clone()))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 // -----------------------------------------------------------------------------
@@ -453,14 +472,17 @@ async fn assembler_stitches_partial_json_into_tool_use() {
         sse(r#"{"type":"message_stop"}"#),
     ];
 
-    let mut s = std::pin::pin!(assemble(sse_stream(events)));
-    let mut done = None;
-    while let Some(ev) = s.next().await {
-        if let ProviderEvent::Done { content, stop, .. } = ev {
-            done = Some((content, stop));
-        }
-    }
-    let (content, stop) = done.expect("Done event");
+    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    assert_eq!(
+        tool_input_deltas(&received),
+        [
+            ("toolu_1".into(), "get_weather".into(), r#"{"loca"#.into()),
+            ("toolu_1".into(), "get_weather".into(), r#"tion": "NYC"}"#.into()),
+        ]
+    );
+    let Some(ProviderEvent::Done { content, stop, .. }) = received.into_iter().last() else {
+        panic!("expected Done last");
+    };
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 1);
     let tu = content[0].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
@@ -506,9 +528,9 @@ async fn assembler_streams_thinking_deltas_and_captures_signature() {
         match ev {
             ProviderEvent::Delta(Delta::Thinking(t)) => thinking_deltas.push(t),
             ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
+            ProviderEvent::Delta(Delta::ToolInput { .. }) => {}
             ProviderEvent::Done { content, .. } => done = Some(content),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
-            ProviderEvent::Progress(_) => {}
         }
     }
     assert_eq!(thinking_deltas, ["Hmm", ", maybe"]);
@@ -741,7 +763,7 @@ async fn stream_error(
         match ev {
             ProviderEvent::Error(e) => return e,
             ProviderEvent::Done { .. } => panic!("expected an error, got Done"),
-            ProviderEvent::Delta(_) | ProviderEvent::Progress(_) => {}
+            ProviderEvent::Delta(_) => {}
         }
     }
     panic!("stream ended without an error");
@@ -755,7 +777,7 @@ async fn done(
         match ev {
             ProviderEvent::Done { content, stop, usage } => return (content, stop, usage),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
-            ProviderEvent::Delta(_) | ProviderEvent::Progress(_) => {}
+            ProviderEvent::Delta(_) => {}
         }
     }
     panic!("stream ended without Done");
@@ -998,22 +1020,13 @@ fn tool_use_events(start: serde_json::Value, partial_json: &str) -> Vec<eventsou
 }
 
 #[tokio::test]
-async fn tool_argument_progress_is_nonempty_payload_free_and_not_a_keepalive() {
+async fn tool_input_deltas_skip_keepalives_and_empty_fragments() {
     let start = json!({"type":"tool_use","id":"t","name":"echo","input":{}});
     let mut events = tool_use_events(start, "{}");
     events.insert(2, sse(r#"{"type":"ping"}"#));
     events.insert(3, sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}"#));
     let received: Vec<_> = assemble(sse_stream(events)).collect().await;
-    assert_eq!(
-        received
-            .iter()
-            .filter(|e| matches!(
-                e,
-                ProviderEvent::Progress(harness_core::ProviderProgress::ToolArguments)
-            ))
-            .count(),
-        1
-    );
+    assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), "{}".into())]);
     assert!(matches!(received.last(), Some(ProviderEvent::Done { .. })));
 }
 

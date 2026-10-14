@@ -56,65 +56,53 @@ async fn chat_emits_expected_event_sequence() {
 }
 
 #[tokio::test]
-async fn argument_progress_is_consumed_without_becoming_content_or_a_completed_reply() {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
+async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).streamed(),
+        Step::text("done"),
+    ]));
+    let journal = Arc::new(harness_testing::MemoryJournal::new());
+    let harness = Harness::builder().journal(journal.clone()).build();
+    let rx = harness.subscribe();
+    let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    handle.join().await.unwrap();
 
-    use futures::StreamExt;
-    use futures::stream::BoxStream;
-    use harness_core::Provider;
-    use harness_core::ProviderEvent;
-    use harness_core::ProviderProgress;
-    use harness_core::Request;
-    use harness_core::StopReason;
-    use harness_core::Usage;
+    let deltas: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &**e {
+            Event::ToolInputDelta(d) => Some((d.agent, d.call, &*d.tool_use, &*d.name, &*d.json)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, [(handle.id(), 1, "c1", "echo", r#"{"text":"hi"}"#)]);
+    assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ToolInputDelta(_))));
+    harness.shutdown().await;
+}
 
-    struct ProgressOnly {
-        completed: bool,
-        consumed: Arc<AtomicUsize>,
-    }
-    impl Provider for ProgressOnly {
-        fn complete(&self, _: Request) -> BoxStream<'static, ProviderEvent> {
-            let mut events = vec![ProviderEvent::Progress(ProviderProgress::ToolArguments)];
-            if self.completed {
-                events.push(ProviderEvent::Done {
-                    content: harness_core::text_content("finished"),
-                    stop: StopReason::EndTurn,
-                    usage: Usage::default(),
-                });
-            }
-            let consumed = self.consumed.clone();
-            futures::stream::iter(events)
-                .inspect(move |event| {
-                    if matches!(event, ProviderEvent::Progress(_)) {
-                        consumed.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .boxed()
-        }
-    }
-    for completed in [true, false] {
-        let consumed = Arc::new(AtomicUsize::new(0));
-        let journal = Arc::new(harness_testing::MemoryJournal::new());
-        let harness = Harness::builder().journal(journal.clone()).build();
-        let provider = Arc::new(ProgressOnly { completed, consumed: consumed.clone() });
-        let mut handle = harness
-            .spawn(Agent::new(provider, Arc::new(ToolLoop)))
-            .prompt("request")
-            .execute()
-            .await
-            .unwrap();
-        let result = handle.join().await;
-        assert_eq!(consumed.load(Ordering::SeqCst), 1);
-        if completed {
-            let message = result.unwrap();
-            assert_eq!(message.text(), "finished");
-            assert_eq!(message.content.len(), 1);
-        } else {
-            assert!(matches!(result, Err(harness_core::Error::Provider(_))));
-        }
-        assert_eq!(handle.snapshot().messages.len(), if completed { 2 } else { 1 });
-        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::TextDelta(_))));
+#[tokio::test]
+async fn an_unset_model_resolves_to_the_provider_default_before_the_attempt() {
+    for (model, expected) in [(None, ScriptedProvider::MODEL), (Some("chosen"), "chosen")] {
+        let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok")]));
+        let harness = Harness::builder().build();
+        let rx = harness.subscribe();
+        let params =
+            harness_core::ModelParams { model: model.map(Into::into), ..Default::default() };
+        let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).params(params);
+        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        handle.join().await.unwrap();
+        let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+
+        let attempted: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &**e {
+                Event::ModelAttemptStarted(a) => Some(a.model.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempted, [expected]);
+        assert_eq!(provider.requests()[0].params.model.as_deref(), Some(expected));
         harness.shutdown().await;
     }
 }

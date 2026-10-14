@@ -59,6 +59,10 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Every [`ModelParams`](harness_core::ModelParams) field is sent: `stop` as `stop_sequences`, and
 /// each `extra` entry as a top-level request field. An `extra` key naming a field the provider
 /// already sets fails the call as unsupported.
+///
+/// [`Thinking`] blocks are sent as given. The Anthropic API rejects one without a signature with a
+/// 400, so for history from another provider, drop or convert unsigned `Thinking` blocks in
+/// requests with `harness_middleware::LowerBlocks`.
 #[derive(Clone, Debug)]
 pub struct Anthropic {
     client: Client,
@@ -357,6 +361,10 @@ fn wire_tool_choice(c: &ToolChoice) -> Option<WireToolChoice> {
 }
 
 impl Provider for Anthropic {
+    fn default_model(&self) -> &str {
+        &self.default_model
+    }
+
     fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
         let wire = match self.build_wire(&request) {
             Ok(w) => w,
