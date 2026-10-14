@@ -4,7 +4,7 @@ monorepo_root = true
 config_roots = ["crates/*"]
 
 [tools]
-rust = "stable"
+rust = "1.99.0"
 
 [settings]
 experimental = true
