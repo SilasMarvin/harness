@@ -7,9 +7,11 @@ use harness_core::AgentId;
 use harness_core::Cx;
 use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::ModelParams;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::Tool;
+use harness_core::ToolChoice;
 use harness_core::ToolError;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Collaborative;
@@ -142,6 +144,7 @@ fn build_agent(
     let cwd = std::env::current_dir().map_err(ToolError::message)?;
     Ok(Agent::new(provider, policy)
         .name(name)
+        .params(ModelParams::new().tool_choice(ToolChoice::Required))
         .tool(Arc::new(BroadcastTool::new(vec![peer])))
         .tool(Arc::new(FinishReviewTool))
         .tool(Arc::new(

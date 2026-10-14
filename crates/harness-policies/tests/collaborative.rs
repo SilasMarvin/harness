@@ -9,9 +9,11 @@ use harness_core::DynTool;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::ModelParams;
 use harness_core::NoopJournal;
 use harness_core::Role;
 use harness_core::Text;
+use harness_core::ToolChoice;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
@@ -409,66 +411,18 @@ async fn deliveries_become_user_messages_holding_the_content_the_delivery_hook_b
 }
 
 #[tokio::test]
-async fn the_forced_tool_call_can_be_turned_off() {
-    for (policy, forced) in [
-        (Collaborative::new(turns()), true),
-        (Collaborative::new(turns()).force_tool_use(false), false),
-    ] {
+async fn requests_keep_the_tool_choice_the_agent_sets() {
+    for (choice, required) in [(ToolChoice::Auto, false), (ToolChoice::Required, true)] {
         let provider = Arc::new(ScriptedProvider::new(vec![Step::text("done")]));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
-        let agent = Agent::new(provider.clone(), Arc::new(policy));
+        let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
+            .params(ModelParams::new().tool_choice(choice));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "done");
-        let choice = &provider.requests()[0].params.tool_choice;
-        assert_eq!(matches!(choice, harness_core::ToolChoice::Required), forced, "{choice:?}");
+        let sent = &provider.requests()[0].params.tool_choice;
+        assert_eq!(matches!(sent, ToolChoice::Required), required, "{sent:?}");
         harness.shutdown().await;
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_held_answer_ends_the_policy_once_its_condition_holds() {
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("first"), Step::text("second")]));
-    let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let (done, watch) = tokio::sync::watch::channel(false);
-    let policy = Collaborative::new(turns()).hold_until(move |_| {
-        let mut watch = watch.clone();
-        async move {
-            let _ = watch.wait_for(|done| *done).await;
-        }
-    });
-    let agent = Agent::new(provider.clone(), Arc::new(policy));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-    let early = tokio::time::timeout(Duration::from_millis(50), handle.join()).await;
-    assert!(early.is_err(), "the first answer is held");
-    assert_eq!(provider.calls(), 1);
-
-    harness.endpoint().send(handle.id(), vec![Box::new(Text { text: "more".into() })]).unwrap();
-    while provider.calls() < 2 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let early = tokio::time::timeout(Duration::from_millis(50), handle.join()).await;
-    assert!(early.is_err(), "an answer to a delivery is held too");
-
-    done.send(true).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await;
-    assert_eq!(result.expect("released").unwrap().text(), "second");
-    assert_eq!(provider.calls(), 2);
-    harness.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn closing_the_inbox_ends_a_held_policy() {
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("answer")]));
-    let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let policy = Collaborative::new(turns()).hold_until(|_| std::future::pending());
-    let agent = Agent::new(provider.clone(), Arc::new(policy));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-    let early = tokio::time::timeout(Duration::from_millis(50), handle.join()).await;
-    assert!(early.is_err(), "the answer is held");
-    handle.close();
-    let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await;
-    assert_eq!(result.expect("closed").unwrap().text(), "answer");
-    harness.shutdown().await;
 }
 
 fn turns() -> Turns {
