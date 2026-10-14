@@ -68,6 +68,16 @@ async fn main() -> anyhow::Result<()> {
     for (n, note) in report.notes.iter().enumerate() {
         term::note(format!("  ✉ {}: {note}", n + 1));
     }
+    for (name, usage) in [("driver", report.driver), ("navigator", report.navigator)] {
+        let tokens = usage.tokens;
+        term::note(format!(
+            "{name}: {} model calls, {} input tokens ({} cached), {} output",
+            usage.model_calls,
+            tokens.total_input(),
+            tokens.cache_read_input_tokens,
+            tokens.output_tokens
+        ));
+    }
     let tests = Command::new("python3")
         .args(["-m", "unittest", "discover", "-s", "tests", "-q"])
         .current_dir(&repo)

@@ -33,7 +33,7 @@ fn gate(inner: &Arc<ScriptedProvider>, from: usize, open: Open) -> Arc<Gate> {
 }
 
 impl Provider for Gate {
-    fn default_model(&self) -> &str {
+    fn model(&self) -> &str {
         "gate"
     }
 
@@ -61,7 +61,7 @@ fn repo() -> tempfile::TempDir {
 }
 
 fn edit(id: &str, old: &str, new: &str) -> Step {
-    let edits = [json!({"oldText": old, "newText": new})];
+    let edits = [json!({"old_text": old, "new_text": new})];
     Step::tool_call(id, "edit", json!({"file_path": "ledger/money.py", "edits": edits}))
 }
 
@@ -96,6 +96,7 @@ async fn an_edit_reaches_the_navigator_and_its_note_the_drivers_next_turn() {
     let navigator = Arc::new(ScriptedProvider::new([
         Step::tool_call("n1", "tell_driver", json!({"message": NOTE})),
         Step::text("ok"),
+        Step::text("ok"),
     ]));
     // The driver's second call waits for the navigator's note, so its third turn is the first
     // that can see it.
@@ -114,6 +115,9 @@ async fn an_edit_reaches_the_navigator_and_its_note_the_drivers_next_turn() {
     assert_eq!(report.reply.unwrap(), "done");
     assert_eq!(report.edits, 1);
     assert_eq!(report.notes, [NOTE]);
+    let answer = (Role::User, "The driver says it is done:\ndone".to_string());
+    assert_eq!(last_message(&navigator, 2), answer, "the navigator reviewed the answer");
+    assert_eq!(report.navigator.model_calls, 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -129,6 +133,8 @@ async fn a_note_after_the_final_answer_reopens_the_driver() {
         Step::tool_call("n1", "tell_driver", json!({"message": NOTE})),
         Step::text("ok"),
         Step::text("ok"),
+        Step::text("ok"),
+        Step::text("ok"),
     ]));
     let answered = driver.clone();
     let held = gate(&navigator, 0, Arc::new(move || answered.calls() >= 2));
@@ -141,9 +147,13 @@ async fn a_note_after_the_final_answer_reopens_the_driver() {
     assert_eq!((answer.role, answer.text()), (Role::Assistant, "done".into()));
     assert_eq!((note.role, note.text()), (Role::User, format!("navigator: {NOTE}")));
 
-    assert_eq!(navigator.calls(), 3, "the run ended before the fix was reviewed");
-    let (_, fix) = last_message(&navigator, 2);
-    assert!(fix.starts_with("Edit 2, to ledger/money.py:"), "{fix}");
+    let last = navigator.requests().last().unwrap().messages.clone();
+    let seen = last.iter().map(|m| m.text()).collect::<Vec<_>>().join("\n");
+    assert!(seen.contains("Edit 2, to ledger/money.py:"), "{seen}");
+    assert!(
+        seen.ends_with("The driver says it is done:\nfixed"),
+        "the run ended before the fix was reviewed"
+    );
     assert_eq!(report.edits, 2);
     let money = std::fs::read_to_string(repo.path().join("ledger/money.py")).unwrap();
     assert_eq!(money, "\"\"\"An amount in whole cents.\"\"\"\n");

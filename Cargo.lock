@@ -1553,6 +1553,7 @@ dependencies = [
  "serde",
  "serde_json",
  "showcase-term",
+ "similar",
  "tempfile",
  "tokio",
 ]

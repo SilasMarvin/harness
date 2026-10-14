@@ -13,11 +13,12 @@ harness-policies   = { workspace = true }
 harness-middleware = { workspace = true }
 harness-tools      = { workspace = true }
 showcase-term      = { path = "../showcase-term" }
-tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "process", "io-util"] }
+tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync"] }
 anyhow             = { workspace = true }
 async-trait        = { workspace = true }
 serde              = { workspace = true }
 schemars           = { workspace = true }
+similar            = { version = "3.2", default-features = false, features = ["text"] }
 
 [dev-dependencies]
 harness-testing    = { workspace = true }
