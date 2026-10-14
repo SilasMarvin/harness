@@ -371,7 +371,7 @@ impl Policy for FaultPolicy {
                 result=&mut pending=>panic!("checkpoint must pause: {result:?}"),
                 _=self.0.committed.notified()=>{}
             }
-            cx.cancel();
+            cx.cancel(cx.agent_id()).unwrap();
             drop(pending);
             self.0.release.notify_one();
         } else {
@@ -604,7 +604,7 @@ impl Policy for CancelDuringPreparation {
             result = &mut pending => panic!("must wait for durable write: {}", result.is_ok()),
             _ = self.0.committed.notified() => {}
         }
-        cx.cancel();
+        cx.cancel(cx.agent_id()).unwrap();
         self.0.release.notify_one();
         let request = pending.await?;
         assert!(request.messages.iter().any(|m| m.text() == "summary"));

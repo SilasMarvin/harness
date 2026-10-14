@@ -339,7 +339,7 @@ impl DynTool for PlanTool {
     async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let tag = input["tag"].as_str().expect("a tag").to_string();
         match self.probe.due(|at| *at == StopAt::InTool(tag.clone())) {
-            Some(StopKind::Cancel) => cx.cancel(),
+            Some(StopKind::Cancel) => cx.cancel(cx.agent_id()).expect("the agent is running"),
             Some(kind) => self.probe.hand_to_driver(kind, Some(cx.cancel_token())).await,
             None => {}
         }
@@ -384,7 +384,10 @@ impl Journal for StopJournal {
             return Ok(());
         }
         match self.probe.due(|at| *at == StopAt::AfterAppend(n)) {
-            Some(StopKind::Cancel) => self.probe.parent.get().expect("the parent is set").cancel(),
+            Some(StopKind::Cancel) => {
+                let parent = self.probe.parent.get().expect("the parent is set");
+                parent.cancel(parent.agent_id()).expect("the parent is running");
+            }
             Some(kind) => {
                 let token = self.probe.agent_token.lock().unwrap().clone();
                 self.probe.hand_to_driver(kind, token).await;

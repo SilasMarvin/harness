@@ -263,13 +263,14 @@ After a cancel, the history is still valid model input: any tool use that was ru
 
 ## Talking between agents
 
-Agents address each other by `AgentId`: `send`, `request`, and `close` take the recipient's id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, reply, and close.
+Agents address each other by `AgentId`: `send`, `request`, `close`, and `cancel` take the recipient's id. Code outside any agent, such as `main`, takes part through an `Endpoint` from `Harness::endpoint`: an inbox with an id but no policy, which can receive, send, request, reply, close, and cancel.
 
 - **`send`** is fire-and-forget. The message lands in the recipient's inbox. One still queued there when the recipient finishes is discarded, and subscribers see a `DeliveryDropped` event for it.
 - **`request`** waits for the recipient to call `reply`. The reply goes straight back to the waiting call without entering the requester's inbox. Every request states a timeout. It fails with `NoReply` if the recipient stops without replying and `TimedOut` when the timeout expires; a reply that arrives after that is refused, and the replier is told with `RequestWithdrawn`.
 - **`close`** closes the recipient's inbox: it takes no more input. What is already queued is still received and handled, then receiving fails with `Closed`, and later sends fail. `Service` ends once it has served what was queued; `Collaborative` ends at the first drain after the model has had a turn on what was queued. `AgentHandle::cancel` is the immediate stop. Closing an inbox that is already closed succeeds; closing an id where nothing is registered fails with `UnknownAgent`. `AgentHandle::close` does the same for the agent it holds.
+- **`cancel`** cancels the agent at that id and its descendants, as `AgentHandle::cancel` does; an agent cancels itself with `cx.cancel(cx.agent_id())`. Cancelling an id where no agent is running, an endpoint's included, fails with `UnknownAgent`.
 
-Inboxes are unbounded, so `send`, `reply`, and `close` are synchronous: they return at once, and can be called from code that cannot await, such as a GUI's event handler. `request` waits for its reply.
+Inboxes are unbounded, so `send`, `reply`, and `close` are synchronous, as is `cancel`: they return at once, and can be called from code that cannot await, such as a GUI's event handler. `request` waits for its reply.
 
 To give peers an agent's id before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its id, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.
 

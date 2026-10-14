@@ -34,6 +34,8 @@ use crate::middleware::compose;
 use crate::policy::Policy;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
+use crate::router::Control;
+use crate::router::Owner;
 use crate::router::Router;
 use crate::session::HistorySnapshot;
 use crate::session::Session;
@@ -274,9 +276,10 @@ impl Terminal<Spawn> for SpawnTerminal {
             None => shared.mailbox(),
         };
         let (child_id, inbox, router) = mailbox.take()?;
+        let scope = req.parent_scope.child();
+        router.set_owner(child_id, Owner::Agent(Control { scope: scope.clone() }));
         let events = shared.events.clone();
         let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };
-        let scope = req.parent_scope.child();
         let live = req.reservation;
         let scopes = req.scopes;
         let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { messages: Vec::new(), turn: 0 });

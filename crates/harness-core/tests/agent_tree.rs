@@ -253,7 +253,7 @@ async fn cancelling_a_test_cx_cancels_only_it_and_its_sub_agents() {
     let child = AwaitCancel { child: false, causes: causes.clone() };
     let mut child = cx.spawn(agent(child)).prompt("").execute().await.unwrap();
 
-    cx.cancel();
+    cx.cancel(cx.agent_id()).unwrap();
     assert_eq!(cx.cancel_cause(), Some(Stop::Cancelled));
     assert!(matches!(child.join().await, Err(Error::Cancelled)));
     assert_eq!(causes.lock().unwrap().len(), 1, "the bystander is still running");
@@ -368,5 +368,52 @@ async fn agent_spawned_names_the_concrete_policy() {
         .map(|s| s.policy.clone())
         .collect();
     assert_eq!(names, vec!["Nest".to_string()]);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_are_cancelled_by_id_from_an_endpoint_or_another_agent() {
+    let harness = Harness::builder().build();
+    let causes = Causes::default();
+    let main = harness.endpoint();
+    let waiting = |child| agent(AwaitCancel { child, causes: causes.clone() });
+
+    let mut events = harness.subscribe();
+    let mut parent = harness.spawn(waiting(true)).prompt("").execute().await.unwrap();
+    let mut spawned = 0;
+    while spawned < 2 {
+        if let Event::AgentSpawned(_) = &*events.recv().await.unwrap() {
+            spawned += 1;
+        }
+    }
+    main.cancel(parent.id()).unwrap();
+    assert!(matches!(parent.join().await, Err(Error::Cancelled)));
+    assert_eq!(causes.lock().unwrap().len(), 2, "the parent's sub-agent is cancelled with it");
+
+    let mut target = harness.spawn(waiting(false)).prompt("").execute().await.unwrap();
+    let cx = Cx::for_test(&harness);
+    cx.cancel(target.id()).unwrap();
+    assert!(matches!(target.join().await, Err(Error::Cancelled)));
+    assert_eq!(causes.lock().unwrap().last(), Some(&(target.id(), Some(Stop::Cancelled))));
+    assert_eq!(cx.cancel_cause(), None, "cancelling another agent leaves the caller running");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_an_id_with_no_running_agent_fails() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let cx = Cx::for_test(&harness);
+    let mailbox = harness.mailbox();
+    let done = agent(Nest { seen: Seen::default(), levels: 1 });
+    let mut finished = harness.spawn(done).prompt("").execute().await.unwrap();
+    finished.join().await.unwrap();
+
+    for id in [AgentId::new(), main.id(), mailbox.id(), finished.id()] {
+        let err = main.cancel(id).unwrap_err();
+        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        let err = cx.cancel(id).unwrap_err();
+        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+    }
     harness.shutdown().await;
 }

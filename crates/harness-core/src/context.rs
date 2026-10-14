@@ -30,6 +30,8 @@ use crate::middleware::Next;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
 use crate::middleware::compose;
+use crate::router::Control;
+use crate::router::Owner;
 use crate::runtime::Agent;
 use crate::runtime::RuntimeShared;
 use crate::runtime::Writer;
@@ -220,9 +222,11 @@ impl Cx {
         self.inner.scope.token()
     }
 
-    /// Cancel this agent and its descendants.
-    pub fn cancel(&self) {
-        self.inner.scope.cancel();
+    /// Cancel agent `to`, which may be this agent, and its descendants, as
+    /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) does. Fails with
+    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    pub fn cancel(&self, to: AgentId) -> Result<()> {
+        self.inner.rt.router.cancel(to)
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is
@@ -444,7 +448,8 @@ impl Cx {
         let scope = shared.root.child();
         let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
         let identity = Identity { id, name: None, lineage: Lineage::root() };
-        let mut cx = Self::for_agent(identity, 0, scope, shared, inbox, tool_chain);
+        let mut cx = Self::for_agent(identity, 0, scope.clone(), shared.clone(), inbox, tool_chain);
+        shared.router.set_owner(id, Owner::Agent(Control { scope }));
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx
     }
