@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
 
+use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
@@ -29,6 +30,7 @@ use crate::event::ModelCallFailed;
 use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallRequested;
+use crate::journal::Record;
 use crate::mailbox::Delivery;
 use crate::mailbox::Inbox;
 use crate::middleware::ContextUpdate;
@@ -110,6 +112,14 @@ impl Session {
     /// not resumed. Fixed at spawn: a context checkpoint does not change it.
     pub fn restored(&self) -> usize {
         self.restored
+    }
+
+    /// Every journal record of this agent, in sequence order, as
+    /// [`Journal::load`](crate::Journal::load) returns them: those of earlier runs, before a
+    /// resume, and of this one. A policy reads back the custom events it recorded with
+    /// [`Cx::record`] with [`Record::custom`]. Empty without a journal.
+    pub fn records(&self) -> BoxStream<'static, Result<Record>> {
+        self.cx.inner.rt.journal().load(self.cx.agent_id())
     }
 
     /// The agent's tools.

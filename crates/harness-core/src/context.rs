@@ -338,7 +338,8 @@ impl Cx {
     /// Journal `event` as a durable [`Custom`] event of this agent, then send it to subscribers.
     /// It takes its place in the agent's order: the journal and every subscription see it in the
     /// same position relative to the agent's other durable events. Journal readers get it back
-    /// with [`Record::custom`](crate::Record::custom). Returns once it is journaled; a failed
+    /// with [`Record::custom`](crate::Record::custom), and the agent's policy, after a resume,
+    /// from [`Session::records`](crate::Session::records). Returns once it is journaled; a failed
     /// write is an [`Error::Journal`]. A write that has started completes even if this future is
     /// dropped, as when a cancel stops the calling tool.
     ///
