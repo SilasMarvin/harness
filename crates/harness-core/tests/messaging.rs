@@ -18,7 +18,7 @@ use harness_core::Result;
 use harness_core::Session;
 use harness_core::Signal;
 use harness_core::Text;
-use harness_core::text_of;
+use harness_core::render_text;
 use harness_testing::ScriptedProvider;
 
 fn text(t: &str) -> Content {
@@ -51,7 +51,7 @@ struct Responder;
 impl Policy for Responder {
     async fn run(&self, mut session: Session) -> Result<Arc<Message>> {
         while let Ok(Signal::Deliver(d)) = session.next_signal().await {
-            let reply = format!("re: {}", text_of(d.content()));
+            let reply = format!("re: {}", render_text(d.content()));
             session.cx().reply(&d, text(&reply)).await?;
         }
         Ok(Arc::new(Message::assistant("")))
@@ -73,7 +73,7 @@ impl Policy for Requester {
             ));
         }
         let from = reply.from().expect("replies are attributed");
-        Ok(Arc::new(Message::assistant(format!("{from}|{}", text_of(reply.content())))))
+        Ok(Arc::new(Message::assistant(format!("{from}|{}", render_text(reply.content())))))
     }
 }
 
@@ -154,9 +154,9 @@ impl Policy for SelfRequester {
         let Signal::Deliver(d) = session.next_signal().await? else {
             return Err(harness_core::Error::Policy("expected the request".into()));
         };
-        session.cx().reply(&d, text(&format!("re: {}", text_of(d.content())))).await?;
+        session.cx().reply(&d, text(&format!("re: {}", render_text(d.content())))).await?;
         let reply = request.await.expect("the request task")?;
-        Ok(Arc::new(Message::assistant(text_of(reply.content()))))
+        Ok(Arc::new(Message::assistant(render_text(reply.content()))))
     }
 }
 
@@ -295,7 +295,7 @@ async fn dropping_the_handle_does_not_fail_an_in_flight_request() {
     impl Policy for ReportingRequester {
         async fn run(&self, session: Session) -> Result<Arc<Message>> {
             let reply = session.cx().request(&self.to, text("ping"), Duration::MAX).await;
-            let reply = reply.map(|d| text_of(d.content()));
+            let reply = reply.map(|d| render_text(d.content()));
             let _ = self.done.lock().unwrap().take().unwrap().send(reply);
             Ok(Arc::new(Message::assistant("")))
         }

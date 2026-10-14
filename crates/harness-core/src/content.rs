@@ -1,5 +1,7 @@
 use std::any::Any;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -7,6 +9,8 @@ use serde::de::Error as _;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::error::Error;
+use crate::error::Result;
 use crate::event::intern;
 
 /// The content of a message or tool result: an ordered list of blocks.
@@ -28,15 +32,12 @@ pub fn json_content(value: impl Serialize) -> serde_json::Result<Content> {
     Ok(vec![Box::new(Json { value: serde_json::to_value(value)? })])
 }
 
-/// The concatenated text of `content`'s [`Text`] blocks.
-pub fn text_of(content: &[Box<dyn Block>]) -> String {
-    let mut out = String::new();
-    for block in content {
-        if let Some(t) = block.as_any().downcast_ref::<Text>() {
-            out.push_str(&t.text);
-        }
-    }
-    out
+/// `content` as text: each block's [`Block::render_text`], joined with `"\n"`. A text block is its
+/// text and a JSON block its compact JSON; blocks without a text form, such as images, reasoning
+/// and tool uses, are left out.
+pub fn render_text(content: &[Box<dyn Block>]) -> String {
+    let lines: Vec<String> = content.iter().filter_map(|block| block.render_text()).collect();
+    lines.join("\n")
 }
 
 /// Deserializes [`Content`], reading a block whose `type` is not registered as an
@@ -79,6 +80,11 @@ pub trait Block: std::fmt::Debug + Send + Sync + 'static {
     fn as_any(&self) -> &dyn Any;
     /// A boxed deep copy of the block.
     fn clone_box(&self) -> Box<dyn Block>;
+    /// The block as text, as [`render_text`] shows it, or `None`, the default, for a block without
+    /// a text form, which [`render_text`] leaves out.
+    fn render_text(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Plain text.
@@ -96,6 +102,9 @@ impl Block for Text {
     fn clone_box(&self) -> Box<dyn Block> {
         Box::new(self.clone())
     }
+    fn render_text(&self) -> Option<String> {
+        Some(self.text.clone())
+    }
 }
 
 /// An inline image.
@@ -105,6 +114,31 @@ pub struct Image {
     pub media_type: String,
     /// Base64-encoded image bytes.
     pub data: String,
+}
+
+impl Image {
+    /// An image of `bytes`, base64-encoded, with the media type their signature shows. Fails with
+    /// [`Error::UnsupportedImage`] unless they start like a PNG, JPEG, GIF or WebP image, the
+    /// formats model APIs accept.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Image> {
+        let media_type = media_type(bytes).ok_or(Error::UnsupportedImage)?;
+        Ok(Image { media_type: media_type.into(), data: STANDARD.encode(bytes) })
+    }
+}
+
+/// The media type whose signature `bytes` start with, of those model APIs accept.
+fn media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 #[typetag::serde(name = "image")]
@@ -132,6 +166,9 @@ impl Block for Json {
     }
     fn clone_box(&self) -> Box<dyn Block> {
         Box::new(self.clone())
+    }
+    fn render_text(&self) -> Option<String> {
+        Some(self.value.to_string())
     }
 }
 
@@ -337,14 +374,15 @@ impl Message {
         Self { role: Role::System, content: vec![Box::new(Text { text: text.into() })] }
     }
 
-    /// A tool message carrying `results`, which should be [`ToolResult`] blocks.
-    pub fn tool_results(results: Content) -> Self {
-        Self { role: Role::Tool, content: results }
+    /// A tool message carrying `results`.
+    pub fn tool_results(results: Vec<ToolResult>) -> Self {
+        let content = results.into_iter().map(|result| Box::new(result) as Box<dyn Block>);
+        Self { role: Role::Tool, content: content.collect() }
     }
 
-    /// The concatenated text of the message's [`Text`] blocks.
+    /// The message as text: [`render_text`] of its content.
     pub fn text(&self) -> String {
-        text_of(&self.content)
+        render_text(&self.content)
     }
 
     /// The message's [`ToolUse`] blocks, in order.
@@ -377,6 +415,36 @@ mod tests {
         }
     }
 
+    /// A block that renders itself as text.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct Score(u32);
+
+    #[typetag::serde(name = "score_test_block")]
+    impl Block for Score {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn clone_box(&self) -> Box<dyn Block> {
+            Box::new(self.clone())
+        }
+        fn render_text(&self) -> Option<String> {
+            Some(format!("score: {}", self.0))
+        }
+    }
+
+    #[test]
+    fn content_renders_as_the_text_of_the_blocks_that_have_one() {
+        let content: Content = vec![
+            Box::new(Text { text: "hi".into() }),
+            Box::new(Json { value: serde_json::json!({"a": [1, "b"]}) }),
+            Box::new(Image { media_type: "image/png".into(), data: String::new() }),
+            Box::new(Score(3)),
+            Box::new(Opaque),
+        ];
+        assert_eq!(render_text(&content), "hi\n{\"a\":[1,\"b\"]}\nscore: 3");
+        assert_eq!(render_text(&[]), "");
+    }
+
     #[test]
     fn an_unregistered_block_round_trips_verbatim_even_inside_a_tool_result() {
         let json = serde_json::json!({"role": "tool", "content": [{
@@ -388,7 +456,7 @@ mod tests {
         let unknown = result.content[0].as_any().downcast_ref::<UnknownBlock>().unwrap();
         assert_eq!(unknown.tag(), "gone_block");
         assert_eq!(block_type(unknown), "gone_block");
-        assert_eq!(text_of(&result.content), "hi");
+        assert_eq!(render_text(&result.content), "hi");
         assert_eq!(serde_json::to_value(&message).unwrap(), json);
     }
 
@@ -405,5 +473,25 @@ mod tests {
     fn block_type_is_the_typetag_name_without_serializing() {
         assert_eq!(block_type(&Text { text: "x".into() }), "text");
         assert_eq!(block_type(&Opaque), "opaque_test_block");
+    }
+
+    #[test]
+    fn an_image_from_bytes_has_the_media_type_its_signature_shows() {
+        let webp = b"RIFF\0\0\0\0WEBPrest";
+        let cases: [(&[u8], &str); 5] = [
+            (b"\x89PNG\r\n\x1a\nrest", "image/png"),
+            (b"\xff\xd8\xffrest", "image/jpeg"),
+            (b"GIF87arest", "image/gif"),
+            (b"GIF89arest", "image/gif"),
+            (webp, "image/webp"),
+        ];
+        for (bytes, media_type) in cases {
+            let image = Image::from_bytes(bytes).unwrap();
+            assert_eq!(image.media_type, media_type);
+            assert_eq!(STANDARD.decode(&image.data).unwrap(), bytes);
+        }
+        for bytes in [&b""[..], b"<svg/>", b"RIFF\0\0\0\0WAVE"] {
+            assert!(matches!(Image::from_bytes(bytes), Err(Error::UnsupportedImage)));
+        }
     }
 }

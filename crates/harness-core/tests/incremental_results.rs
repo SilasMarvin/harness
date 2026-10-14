@@ -34,8 +34,8 @@ use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use harness_core::ToolValue;
+use harness_core::render_text;
 use harness_core::text_content;
-use harness_core::text_of;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -87,7 +87,7 @@ fn results(messages: &[Arc<Message>]) -> Vec<(String, String, bool)> {
         .iter()
         .flat_map(|m| &m.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        .map(|r| (r.id.clone(), text_of(&r.content), r.is_error))
+        .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
         .collect()
 }
 
@@ -166,11 +166,11 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
                 })
                 .collect(),
         ),
-        Message::tool_results(vec![Box::new(ToolResult {
+        Message::tool_results(vec![ToolResult {
             id: "b".into(),
             content: text_content("b survived"),
             is_error: false,
-        })]),
+        }]),
     ];
     let mut events: Vec<Arc<dyn Event>> = vec![Arc::new(AgentSpawned {
         agent: id,

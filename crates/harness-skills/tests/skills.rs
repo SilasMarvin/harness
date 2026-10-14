@@ -7,6 +7,7 @@ use harness_core::ContextCheckpoint;
 use harness_core::ContextUpdate;
 use harness_core::ContextUpdateReq;
 use harness_core::Cx;
+use harness_core::DynTool;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Middleware;
@@ -18,11 +19,11 @@ use harness_core::Session;
 use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
-use harness_core::text_of;
+use harness_core::render_text;
 use harness_policies::Action;
 use harness_policies::Chat;
 use harness_policies::next_action;
-use harness_skills::Error;
+use harness_skills::BuildError;
 use harness_skills::Skill;
 use harness_skills::Skills;
 use harness_testing::EchoTool;
@@ -78,7 +79,9 @@ fn results(request: &Request) -> Vec<&ToolResult> {
 async fn initial_request(skills: &Skills, base: &str) -> Request {
     let harness = Harness::builder().build();
     let provider = ScriptedProvider::new([Step::text("done")]);
-    let agent = skills.attach(Agent::new(provider.clone(), Arc::new(Chat)), base).unwrap();
+    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+        .instructions(skills.instructions(base))
+        .tool(Arc::new(skills.clone()));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;
@@ -94,9 +97,10 @@ async fn descriptions_are_in_one_system_prompt_and_bodies_load_only_when_read() 
         Step::tool_call("unknown", "read_skill", json!({"name": "missing"})),
         Step::text("done"),
     ]);
-    let agent = catalog(false, REVIEW)
-        .attach(Agent::new(provider.clone(), Arc::new(Chat)), "Base instructions.")
-        .unwrap();
+    let skills = catalog(false, REVIEW);
+    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+        .instructions(skills.instructions("Base instructions."))
+        .tool(Arc::new(skills));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let requests = provider.requests();
@@ -122,12 +126,12 @@ async fn descriptions_are_in_one_system_prompt_and_bodies_load_only_when_read() 
     assert_eq!(known.len(), 1);
     assert_eq!(known[0].id, "known");
     assert!(!known[0].is_error);
-    assert_eq!(text_of(&known[0].content), REVIEW);
+    assert_eq!(render_text(&known[0].content), REVIEW);
     let final_results = results(&requests[2]);
     assert_eq!(final_results.len(), 2);
     assert_eq!(final_results[1].id, "unknown");
     assert!(final_results[1].is_error);
-    assert_eq!(text_of(&final_results[1].content), "unknown skill: missing");
+    assert_eq!(render_text(&final_results[1].content), "unknown skill: missing");
     assert_eq!(handle.snapshot().messages[0].text(), prompt);
     let records: Vec<_> = journal
         .records()
@@ -171,9 +175,7 @@ async fn prompt_and_schema_bytes_are_stable_across_order_and_body_changes() {
 #[tokio::test]
 async fn reader_returns_exact_bodies_and_rejects_unknown_or_invalid_arguments() {
     let harness = Harness::builder().build();
-    let provider = ScriptedProvider::new([]);
-    let agent = catalog(false, REVIEW).attach(Agent::new(provider, Arc::new(Chat)), "").unwrap();
-    let reader = agent.tools()[0].clone();
+    let reader: Arc<dyn DynTool> = Arc::new(catalog(false, REVIEW));
     let cx = Cx::for_test(&harness);
     assert_eq!(
         reader.call(json!({"name": "review"}), cx.clone()).await.unwrap().to_string(),
@@ -196,59 +198,51 @@ async fn reader_returns_exact_bodies_and_rejects_unknown_or_invalid_arguments() 
 }
 
 #[tokio::test]
-async fn empty_catalog_and_empty_base_instructions_are_handled_without_extra_messages() {
-    assert_eq!(Skills::new([]).unwrap().instructions("base\n"), "base\n");
-    let empty = initial_request(&Skills::new([]).unwrap(), "base").await;
-    assert_eq!(empty.messages.len(), 2);
-    assert_eq!(empty.messages[0].text(), "base");
-    assert!(empty.tools.is_empty());
+async fn empty_base_instructions_are_handled_without_extra_messages() {
     let no_base = initial_request(&catalog(false, REVIEW), "").await;
     assert_eq!(no_base.messages.len(), 2);
     assert!(no_base.messages[0].text().starts_with("Available skills"));
     assert_eq!(no_base.messages[0].text(), catalog(false, REVIEW).instructions(""));
 }
 
-#[test]
-fn blank_and_duplicate_names_and_duplicate_reader_registration_are_errors() {
-    assert_eq!(Skills::new([skill("  ", "d", "p")]).unwrap_err(), Error::EmptyName);
+#[tokio::test]
+async fn an_empty_catalog_blank_and_duplicate_names_and_a_second_reader_are_errors() {
+    assert_eq!(Skills::new([]).unwrap_err(), BuildError::Empty);
+    assert_eq!(Skills::new([skill("  ", "d", "p")]).unwrap_err(), BuildError::EmptyName);
     assert_eq!(
         Skills::new([skill("review", "a", "p"), skill("review", "b", "q")]).unwrap_err(),
-        Error::DuplicateName("review".into())
+        BuildError::DuplicateName("review".into())
     );
-    let skills = catalog(false, REVIEW);
-    let agent =
-        skills.attach(Agent::new(ScriptedProvider::new([]), Arc::new(Chat)), "base").unwrap();
-    assert!(matches!(
-        Skills::new([]).unwrap().attach(agent.clone(), "base"),
-        Err(Error::ReadSkillAlreadyRegistered)
-    ));
-    assert!(matches!(skills.attach(agent, "base"), Err(Error::ReadSkillAlreadyRegistered)));
-    let agent =
-        skills.register_reader(Agent::new(ScriptedProvider::new([]), Arc::new(Chat))).unwrap();
-    assert!(matches!(skills.register_reader(agent), Err(Error::ReadSkillAlreadyRegistered)));
+    let harness = Harness::builder().build();
+    let agent = Agent::new(ScriptedProvider::new([]), Arc::new(Chat))
+        .tool(Arc::new(catalog(false, REVIEW)))
+        .tool(Arc::new(changed_catalog()));
+    let spawned = harness.spawn(agent).prompt("go").execute().await;
+    assert!(matches!(spawned, Err(harness_core::Error::InvalidTools(_))));
+    harness.shutdown().await;
 }
 
 #[tokio::test]
-async fn attaching_preserves_existing_tools_and_explicitly_replaces_configured_instructions() {
+async fn the_reader_sits_beside_the_agents_other_tools() {
     let harness = Harness::builder().build();
     let provider = ScriptedProvider::new([
         Step::tool_call("echo", "echo", json!({"text": "retained"})),
         Step::text("done"),
     ]);
+    let skills = catalog(false, REVIEW);
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
-        .instructions("old base")
-        .tool(Arc::new(EchoTool));
-    let agent = catalog(false, REVIEW).attach(agent, "new base").unwrap();
-    assert_eq!(agent.tools().len(), 2);
+        .tool(Arc::new(EchoTool))
+        .instructions(skills.instructions("base"))
+        .tool(Arc::new(skills));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     let requests = provider.requests();
-    assert!(requests[0].messages[0].text().starts_with("new base\n\nAvailable skills"));
-    assert!(!requests[0].messages[0].text().contains("old base"));
+    assert!(requests[0].messages[0].text().starts_with("base\n\nAvailable skills"));
+    assert_eq!(requests[0].tools.len(), 2);
     assert_eq!(requests[0].tools[0].name, "echo");
     assert_eq!(requests[0].tools[1].name, "read_skill");
     assert!(!results(&requests[1])[0].is_error);
-    assert!(text_of(&results(&requests[1])[0].content).contains("retained"));
+    assert!(render_text(&results(&requests[1])[0].content).contains("retained"));
     harness.shutdown().await;
 }
 
@@ -270,18 +264,18 @@ async fn main_and_sub_agent_catalogs_are_isolated_even_for_the_same_skill_name()
         Step::tool_call("worker-unknown", "read_skill", json!({"name": "delegate"})),
         Step::text("worker done"),
     ]);
-    let worker = worker_skills
-        .attach(Agent::new(worker_provider.clone(), Arc::new(Chat)), "worker")
-        .unwrap();
+    let worker = Agent::new(worker_provider.clone(), Arc::new(Chat))
+        .instructions(worker_skills.instructions("worker"))
+        .tool(Arc::new(worker_skills));
     let main_provider = ScriptedProvider::new([
         Step::tool_call("main-known", "read_skill", json!({"name": "plan"})),
         Step::tool_call("spawn-worker", "task", json!({"prompt": "do the task"})),
         Step::text("main done"),
     ]);
-    let main = main_skills
-        .attach(Agent::new(main_provider.clone(), Arc::new(Chat)), "main")
-        .unwrap()
-        .tool(Arc::new(TaskTool::new(worker)));
+    let main = Agent::new(main_provider.clone(), Arc::new(Chat))
+        .instructions(main_skills.instructions("main"))
+        .tool(Arc::new(main_skills))
+        .tool(Arc::new(TaskTool::new("task", "Hand a task to the worker.", worker)));
     let mut handle = harness.spawn(main).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "main done");
     let main_requests = main_provider.requests();
@@ -292,11 +286,11 @@ async fn main_and_sub_agent_catalogs_are_isolated_even_for_the_same_skill_name()
     assert!(!main_requests[0].messages[0].text().contains("Implement a task."));
     assert!(worker_requests[0].messages[0].text().contains("Implement a task."));
     assert!(!worker_requests[0].messages[0].text().contains("Delegate work."));
-    assert_eq!(text_of(&results(&main_requests[1])[0].content), "MAIN_PLAN_BODY");
-    assert_eq!(text_of(&results(&worker_requests[1])[0].content), "WORKER_PLAN_BODY");
+    assert_eq!(render_text(&results(&main_requests[1])[0].content), "MAIN_PLAN_BODY");
+    assert_eq!(render_text(&results(&worker_requests[1])[0].content), "WORKER_PLAN_BODY");
     let worker_unknown = results(&worker_requests[2])[1];
     assert!(worker_unknown.is_error);
-    assert_eq!(text_of(&worker_unknown.content), "unknown skill: delegate");
+    assert_eq!(render_text(&worker_unknown.content), "unknown skill: delegate");
     for request in &main_requests {
         assert!(!wire(request).contains("WORKER_PLAN_BODY"));
         check_tool_pairing(&request.messages).unwrap();
@@ -321,7 +315,9 @@ async fn cloned_agents_and_resume_keep_one_journaled_index_and_restore_the_reade
         Step::text("clone"),
     ]);
     let skills = catalog(false, REVIEW);
-    let agent = skills.attach(Agent::new(provider.clone(), Arc::new(Chat)), "base").unwrap();
+    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+        .instructions(skills.instructions("base"))
+        .tool(Arc::new(skills));
     let mut first = harness.spawn(agent.clone()).prompt("go").execute().await.unwrap();
     first.join().await.unwrap();
     let mut resumed = harness
@@ -341,7 +337,7 @@ async fn cloned_agents_and_resume_keep_one_journaled_index_and_restore_the_reade
         assert_eq!(serde_json::to_string(&request.messages[0]).unwrap(), first_prompt);
         assert_eq!(request.messages[0].text().matches("Available skills").count(), 1);
     }
-    assert_eq!(text_of(&results(&requests[3])[1].content), REVIEW);
+    assert_eq!(render_text(&results(&requests[3])[1].content), REVIEW);
     harness.shutdown().await;
 }
 
@@ -352,8 +348,10 @@ async fn journaled_history() -> (Arc<MemoryJournal>, AgentId, Vec<Arc<Message>>)
         Step::tool_call("original-read", "read_skill", json!({"name": "review"})),
         Step::text("original answer"),
     ]);
-    let agent =
-        catalog(false, REVIEW).attach(Agent::new(provider, Arc::new(Chat)), "old base").unwrap();
+    let skills = catalog(false, REVIEW);
+    let agent = Agent::new(provider, Arc::new(Chat))
+        .instructions(skills.instructions("old base"))
+        .tool(Arc::new(skills));
     let mut handle = harness.spawn(agent).prompt("original request").execute().await.unwrap();
     handle.join().await.unwrap();
     let id = handle.id();
@@ -371,15 +369,17 @@ fn changed_catalog() -> Skills {
 }
 
 #[tokio::test]
-async fn attaching_changed_skills_after_restart_restores_reader_but_keeps_journaled_prompt() {
+async fn changed_skills_after_restart_restore_the_reader_but_keep_the_journaled_prompt() {
     let (journal, id, history) = journaled_history().await;
     let harness = Harness::builder().journal(journal.clone()).build();
     let provider = ScriptedProvider::new([
         Step::tool_call("new-skill", "read_skill", json!({"name": "build"})),
         Step::text("resumed"),
     ]);
-    let agent =
-        changed_catalog().attach(Agent::new(provider.clone(), Arc::new(Chat)), "new base").unwrap();
+    let skills = changed_catalog();
+    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+        .instructions(skills.instructions("new base"))
+        .tool(Arc::new(skills));
     let mut handle =
         harness.spawn(agent).resume_from(id).prompt("continue").execute().await.unwrap();
     handle.join().await.unwrap();
@@ -391,7 +391,7 @@ async fn attaching_changed_skills_after_restart_restores_reader_but_keeps_journa
         serde_json::to_value(&requests[0].messages[..history.len()]).unwrap(),
         serde_json::to_value(&history).unwrap()
     );
-    assert_eq!(text_of(&results(&requests[1]).last().unwrap().content), BUILD);
+    assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), BUILD);
     assert!(
         !journal.records().iter().any(|record| record.event.as_any().is::<ContextCheckpoint>())
     );
@@ -445,9 +445,9 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
         Step::tool_call("new-skill", "read_skill", json!({"name": "build"})),
         Step::text("migrated"),
     ]);
-    let agent = skills
-        .attach(Agent::new(provider.clone(), Arc::new(Chat)), "new base")
-        .unwrap()
+    let agent = Agent::new(provider.clone(), Arc::new(Chat))
+        .instructions(instructions.clone())
+        .tool(Arc::new(skills.clone()))
         .layer_context(Arc::new(RefreshInstructions {
             text: instructions.clone(),
             upgrade_notice: None,
@@ -469,7 +469,7 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
         check_tool_pairing(&request.messages).unwrap();
     }
     assert!(!wire(&requests[0]).contains(BUILD));
-    assert_eq!(text_of(&results(&requests[1]).last().unwrap().content), BUILD);
+    assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), BUILD);
     assert_eq!(
         journal
             .records()
@@ -482,8 +482,9 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
 
     let restarted = Harness::builder().journal(journal.clone()).build();
     let next_provider = ScriptedProvider::new([Step::text("next answer")]);
-    let next_agent =
-        skills.attach(Agent::new(next_provider.clone(), Arc::new(Chat)), "ignored base").unwrap();
+    let next_agent = Agent::new(next_provider.clone(), Arc::new(Chat))
+        .instructions(skills.instructions("ignored base"))
+        .tool(Arc::new(skills));
     let mut next_handle =
         restarted.spawn(next_agent).resume_from(id).prompt("next request").execute().await.unwrap();
     next_handle.join().await.unwrap();
@@ -519,9 +520,9 @@ async fn explicit_catalog_revision_refreshes_loaded_bodies_once_without_cache_ch
         Step::text("next answer"),
     ]);
     let make_agent = || {
-        skills
-            .attach(Agent::new(provider.clone(), Arc::new(Chat)), "unused on resume")
-            .unwrap()
+        Agent::new(provider.clone(), Arc::new(Chat))
+            .instructions(skills.instructions("unused on resume"))
+            .tool(Arc::new(skills.clone()))
             .layer_context(Arc::new(RefreshInstructions {
                 text: instructions.clone(),
                 upgrade_notice: Some(notice.into()),
@@ -540,7 +541,7 @@ async fn explicit_catalog_revision_refreshes_loaded_bodies_once_without_cache_ch
     );
     assert!(wire(&requests[0]).contains(REVIEW));
     assert!(!wire(&requests[0]).contains(updated_body));
-    assert_eq!(text_of(&results(&requests[1]).last().unwrap().content), updated_body);
+    assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), updated_body);
     harness.shutdown().await;
 
     let restarted = Harness::builder().journal(journal.clone()).build();
@@ -587,7 +588,7 @@ impl Policy for RolePrompt {
 }
 
 #[tokio::test]
-async fn reader_only_binding_refreshes_policy_owned_prompts_on_resume_without_touching_history() {
+async fn a_policy_owned_prompt_refreshes_on_resume_without_touching_history() {
     let journal = MemoryJournal::new();
     let harness = Harness::builder().journal(journal.clone()).build();
     let old_skills = catalog(false, REVIEW);
@@ -595,9 +596,8 @@ async fn reader_only_binding_refreshes_policy_owned_prompts_on_resume_without_to
         Step::tool_call("old-read", "read_skill", json!({"name": "review"})),
         Step::text("old answer"),
     ]);
-    let old_agent = old_skills
-        .register_reader(Agent::new(old_provider.clone(), Arc::new(RolePrompt(old_skills.clone()))))
-        .unwrap();
+    let old_agent = Agent::new(old_provider.clone(), Arc::new(RolePrompt(old_skills.clone())))
+        .tool(Arc::new(old_skills));
     let mut old_handle = harness.spawn(old_agent).prompt("old request").execute().await.unwrap();
     old_handle.join().await.unwrap();
     let id = old_handle.id();
@@ -612,9 +612,8 @@ async fn reader_only_binding_refreshes_policy_owned_prompts_on_resume_without_to
         Step::tool_call("new-read", "read_skill", json!({"name": "build"})),
         Step::text("new answer"),
     ]);
-    let new_agent = new_skills
-        .register_reader(Agent::new(new_provider.clone(), Arc::new(RolePrompt(new_skills.clone()))))
-        .unwrap();
+    let new_agent = Agent::new(new_provider.clone(), Arc::new(RolePrompt(new_skills.clone())))
+        .tool(Arc::new(new_skills.clone()));
     let mut new_handle =
         restarted.spawn(new_agent).resume_from(id).prompt("new request").execute().await.unwrap();
     new_handle.join().await.unwrap();
@@ -633,7 +632,7 @@ async fn reader_only_binding_refreshes_policy_owned_prompts_on_resume_without_to
     }
     assert!(wire(&requests[0]).contains(REVIEW));
     assert!(!wire(&requests[0]).contains(BUILD));
-    assert_eq!(text_of(&results(&requests[1]).last().unwrap().content), BUILD);
+    assert_eq!(render_text(&results(&requests[1]).last().unwrap().content), BUILD);
     assert!(new_handle.snapshot().messages.iter().all(|message| message.role != Role::System));
     assert!(
         !journal.records().iter().any(|record| record.event.as_any().is::<ContextCheckpoint>())

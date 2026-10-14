@@ -12,7 +12,6 @@ include = ["src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "guest.wasm", "RE
 
 [dependencies]
 anyhow      = { workspace = true }
-async-trait = { workspace = true }
 base64      = { workspace = true }
 futures     = { workspace = true }
 harness-core = { workspace = true }
@@ -24,6 +23,7 @@ tokio       = { workspace = true, features = ["macros", "rt", "time"] }
 wasmtime    = { workspace = true }
 
 [dev-dependencies]
+async-trait        = { workspace = true }
 tokio              = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 harness-middleware = { workspace = true }
 harness-policies   = { workspace = true }

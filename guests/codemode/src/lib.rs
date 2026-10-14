@@ -9,11 +9,13 @@ use rquickjs::Persistent;
 use rquickjs::Promise;
 use rquickjs::Runtime;
 use rquickjs::Value;
+use rquickjs::context::EvalOptions;
 use rquickjs::promise::PromiseState;
 
 #[link(wasm_import_module = "harness")]
 unsafe extern "C" {
     fn tool_start(name: *const u8, name_len: usize, input: *const u8, input_len: usize) -> i32;
+    fn tool_resume(input: *const u8, input_len: usize) -> i32;
     fn tool_next(output: *mut u8, capacity: usize) -> i32;
     fn emit(kind: i32, payload: *const u8, payload_len: usize) -> i32;
 }
@@ -22,6 +24,15 @@ unsafe extern "C" {
 /// The prelude emits the other kinds: text (0), an image (1), the return value (2) and a
 /// `console` line (4).
 const EMIT_DISCARDED_JOBS: i32 = 3;
+
+/// The program runs as the body of an async function whose parameters are the globals, inside a
+/// block of its own so that its declarations shadow them. The opening shares the program's first
+/// line.
+const OPENING: &str = "(async function(tools,callTool,text,image,console,exit){\"use strict\";{";
+const CLOSING: &str = "\n}})";
+
+/// The file the program's stack traces name.
+const PROGRAM_FILE: &str = "eval_script";
 
 #[unsafe(no_mangle)]
 pub extern "C" fn allocate(len: usize) -> *mut u8 {
@@ -116,18 +127,25 @@ fn drive(
             unsafe { emit(kind, payload.as_ptr(), payload.len()) }
         })
         .map_err(|e| e.to_string())?;
+        let resume = Function::new(cx.clone(), |input: String| -> i32 {
+            unsafe { tool_resume(input.as_ptr(), input.len()) }
+        })
+        .map_err(|e| e.to_string())?;
         let is_promise = Function::new(cx.clone(), |value: Value<'_>| value.is_promise())
             .map_err(|e| e.to_string())?;
-        let factory =
-            cx.eval::<Function, _>(include_str!("prelude.js")).map_err(|e| e.to_string())?;
+        let factory = cx
+            .eval_with_options::<Function, _>(include_str!("prelude.js"), file("prelude"))
+            .map_err(|e| e.to_string())?;
+        let (tools, limits) = (payload["tools"].to_string(), payload["limits"].to_string());
         let api: Object = factory
-            .call((start, emit, is_promise, payload["names"].to_string()))
+            .call((start, resume, emit, is_promise, tools, limits))
             .map_err(|e| e.to_string())?;
         // A separate eval gives user code no lexical access to the helper closure.
         let function = cx
-            .eval::<Function, _>(format!(
-                "(async function(tools,callTool,text,image,console,exit){{\"use strict\";{source}\n}})"
-            ))
+            .eval_with_options::<Function, _>(
+                format!("{OPENING}{source}{CLOSING}"),
+                file(PROGRAM_FILE),
+            )
             .map_err(|e| describe(&cx, &api, e))?;
         let main: Promise = api
             .get::<_, Function>("run")
@@ -200,7 +218,7 @@ fn drive(
         if rt.is_job_pending() {
             jobs += 1;
             if jobs > max_jobs {
-                return Err("Promise job count exceeds bound".into());
+                return Err(format!("Promise job count exceeds bound ({max_jobs})"));
             }
             if let Err(error) = rt.execute_pending_job() {
                 return Err(error.0.with(|cx| {
@@ -237,6 +255,34 @@ fn drive(
     }
 }
 
+/// Options to evaluate a script that stack traces name `name`.
+fn file(name: &str) -> EvalOptions {
+    let mut options = EvalOptions::default();
+    options.filename = Some(name.into());
+    options
+}
+
+/// `description` with each column on the program's first line counted from the start of the
+/// program, not of the [`OPENING`] before it. A position within the opening, such as the start
+/// of the block QuickJS attributes a first statement to, is the program's first column.
+fn program_columns(description: &str) -> String {
+    let first_line = format!("{PROGRAM_FILE}:1:");
+    let mut fixed = String::with_capacity(description.len());
+    let mut rest = description;
+    while let Some(at) = rest.find(&first_line) {
+        let (before, after) = rest.split_at(at + first_line.len());
+        fixed.push_str(before);
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        match after[..digits].parse::<usize>() {
+            Ok(column) => fixed.push_str(&column.saturating_sub(OPENING.len()).max(1).to_string()),
+            Err(_) => fixed.push_str(&after[..digits]),
+        }
+        rest = &after[digits..];
+    }
+    fixed.push_str(rest);
+    fixed
+}
+
 /// `text` cut at a character boundary to fit `cap` bytes, marked when cut.
 fn truncated(mut text: String, cap: usize) -> String {
     const MARK: &str = "… (truncated)";
@@ -267,7 +313,7 @@ pub unsafe extern "C" fn run(ptr: *const u8, len: usize, memory: usize) -> u64 {
             Ok(()) => serde_json::json!({"ok":true}),
             Err(error) => {
                 let cap = payload["diagnostic_bytes"].as_u64().unwrap_or(0) as usize;
-                serde_json::json!({"ok":false,"error":truncated(error, cap)})
+                serde_json::json!({"ok":false,"error":truncated(program_columns(&error), cap)})
             }
         },
         Err(error) => serde_json::json!({"ok":false,"error":truncated(error.to_string(), 256)}),

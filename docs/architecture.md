@@ -74,7 +74,7 @@ flowchart LR
         tools["harness-tools<br/>read_file, write_file, edit, bash, task"]
         codemode["harness-codemode<br/>CodeTool: model-written JavaScript over tools"]
         skills["harness-skills<br/>skill descriptions and read_skill"]
-        mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation, ValidateOutput"]
+        mw["harness-middleware<br/>Budget, TurnLimit, Summarize, Cache, Rag,<br/>Approval, SchemaValidation"]
         jsonl["harness-journal-jsonl<br/>Journal"]
     end
 
@@ -203,7 +203,7 @@ A middleware receives the operation's input and a `Next`. It can rewrite the inp
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, seed messages, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
 | Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `Cache`, `Rag`, `LowerBlocks` |
 | Context | `Session::build_request`, before each model step | `ContextUpdateReq`: the history, `Cx` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
-| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | `ToolInvoke`: tool name, input, tool set, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation`, `ValidateOutput` |
+| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | `ToolInvoke`: tool name, input, tool set, `Cx` | Looks the tool up and calls it | `Approval`, `SchemaValidation` |
 
 Middleware sits in front of the journal, not behind it:
 
@@ -235,7 +235,7 @@ let reply = handle.join().await?;
 
 ## Agents spawning agents
 
-A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `task` tool does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, and so does an agent finishing: sub-agents never outlive their parent. A tool that starts background work spawns it `detached()`: it keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
+A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, and so does an agent finishing: sub-agents never outlive their parent. A tool that starts background work spawns it `detached()`: it keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
 
 ```mermaid
 flowchart LR

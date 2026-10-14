@@ -37,7 +37,7 @@ use harness_core::RuntimeConfig;
 use harness_core::Session;
 use harness_core::ToolCallCompleted;
 use harness_core::ToolResult;
-use harness_core::text_of;
+use harness_core::render_text;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -337,7 +337,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        .map(|r| (r.id.clone(), text_of(&r.content), r.is_error))
+        .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
         .collect();
     assert_eq!(
         results,
@@ -384,7 +384,7 @@ async fn cancel_before_a_call_starts_still_answers_it() {
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        .map(|r| (r.id.clone(), text_of(&r.content)))
+        .map(|r| (r.id.clone(), render_text(&r.content)))
         .collect();
     assert_eq!(
         results,
@@ -539,14 +539,11 @@ fn tool_uses(ids: &[&str]) -> Message {
 }
 
 fn answered(ids: &[&str]) -> Message {
-    let content = ids
+    let results = ids
         .iter()
-        .map(|id| {
-            Box::new(ToolResult { id: (*id).into(), content: Vec::new(), is_error: false })
-                as Box<dyn harness_core::Block>
-        })
+        .map(|id| ToolResult { id: (*id).into(), content: Vec::new(), is_error: false })
         .collect();
-    Message::tool_results(content)
+    Message::tool_results(results)
 }
 
 /// Journal `messages` for a fresh agent id as a run that stopped without finishing.
@@ -592,7 +589,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
             .content
             .iter()
             .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-            .map(|r| (r.id.clone(), text_of(&r.content), r.is_error))
+            .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
             .collect();
         let expected: Vec<(String, String, bool)> =
             interrupted.iter().map(|id| (id.to_string(), "interrupted".into(), true)).collect();

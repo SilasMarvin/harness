@@ -609,7 +609,7 @@ impl Session {
             is_error,
         };
         let result = ToolResult { id: call.id.clone(), content, is_error };
-        self.push(Message::tool_results(vec![Box::new(result)])).await?;
+        self.push(Message::tool_results(vec![result])).await?;
         self.cx.telemetry(completed);
         Ok(())
     }

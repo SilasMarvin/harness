@@ -1,11 +1,9 @@
-use async_trait::async_trait;
 use harness_core::Address;
 use harness_core::Block;
 use harness_core::Cx;
 use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolError;
-use harness_tools::Error as ToolsError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -28,7 +26,6 @@ pub struct BroadcastArgs {
     wait_for_response: bool,
 }
 
-#[async_trait]
 impl Tool for BroadcastTool {
     type Input = BroadcastArgs;
     type Output = String;
@@ -44,10 +41,7 @@ impl Tool for BroadcastTool {
     async fn call(&self, input: BroadcastArgs, cx: Cx) -> harness_core::Result<String, ToolError> {
         let BroadcastArgs { content, wait_for_response } = input;
         if content.trim().is_empty() {
-            return Err(ToolsError::InvalidArguments {
-                message: "content must be non-empty".into(),
-            }
-            .into());
+            return Err(ToolError::message("content must be non-empty"));
         }
         let sent_summary = self.broadcast(&cx, &content).await;
         if !wait_for_response {

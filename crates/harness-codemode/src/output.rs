@@ -84,7 +84,7 @@ impl Output {
     /// each is numbered.
     pub(crate) fn render(self, elapsed: Duration, error: Option<&str>) -> Vec<Part> {
         let status = if error.is_none() { "Script completed" } else { "Script failed" };
-        let header = format!("{status}\nWall time {:.1} seconds\nOutput:\n", elapsed.as_secs_f64());
+        let header = format!("{status}\nWall time {:.1} seconds\nOutput:", elapsed.as_secs_f64());
         let mut parts = vec![Part::text(header)];
         let texts = self.items.iter().filter(|item| matches!(item, Part::Json(_))).count();
         let mut index = 0;
@@ -218,8 +218,7 @@ pub(crate) fn validated_image(value: &Value, limits: &Limits) -> Result<Image, I
     if bytes.len() > limits.image_decoded_bytes {
         return Err(ImageError::TooLarge);
     }
-    let media_type = media_type(&bytes).ok_or(ImageError::Invalid)?;
-    Ok(Image { media_type: media_type.into(), data })
+    Image::from_bytes(&bytes).map_err(|_| ImageError::Invalid)
 }
 
 /// The base64 data of a `data:` URL.
@@ -232,21 +231,6 @@ fn data_url(url: &str) -> Result<&str, ImageError> {
     let (header, data) = rest.split_once(',').ok_or(ImageError::Invalid)?;
     let base64 = header.split(';').skip(1).any(|part| part.eq_ignore_ascii_case("base64"));
     if base64 { Ok(data) } else { Err(ImageError::Invalid) }
-}
-
-/// The media type whose signature `bytes` start with, of those providers accept.
-fn media_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -343,7 +327,18 @@ mod tests {
             ["Script failed\nWall time 0.0 seconds\nOutput:\npartial\nScript error:\nError: boom"]
         );
         let content = Output::new(&Limits::default()).render(Duration::ZERO, None);
-        assert_eq!(shown(&content), ["Script completed\nWall time 0.0 seconds\nOutput:\n"]);
+        assert_eq!(shown(&content), ["Script completed\nWall time 0.0 seconds\nOutput:"]);
+    }
+
+    #[test]
+    fn an_image_follows_the_header_with_no_blank_line() {
+        let mut output = Output::new(&Limits::default());
+        output.add_image(Image { media_type: "image/png".into(), data: png() }).unwrap();
+        let content = output.render(Duration::ZERO, None);
+        assert_eq!(
+            shown(&content),
+            ["Script completed\nWall time 0.0 seconds\nOutput:", "<image>"]
+        );
     }
 
     #[test]

@@ -51,7 +51,8 @@ pub fn shown(result: &(impl Shown + ?Sized)) -> String {
 /// error after `Script error:`, which is all a result without output shows.
 pub fn body(result: &(impl Shown + ?Sized)) -> String {
     let text = shown(result);
-    let output = text.split_once("\nOutput:\n").map_or(text.as_str(), |(_, output)| output);
+    let output = text.split_once("\nOutput:").map_or(text.as_str(), |(_, output)| output);
+    let output = output.strip_prefix('\n').unwrap_or(output);
     output.strip_prefix("Script error:\n").unwrap_or(output).to_string()
 }
 
@@ -77,7 +78,5 @@ pub fn code_tool(
     vm: std::sync::Arc<harness_codemode::Vm>,
     tools: Vec<std::sync::Arc<dyn harness_core::DynTool>>,
 ) -> harness_codemode::CodeToolBuilder {
-    tools
-        .into_iter()
-        .fold(harness_codemode::CodeTool::builder(vm), |code, tool| code.dyn_tool(tool))
+    tools.into_iter().fold(harness_codemode::CodeTool::builder(vm), |code, tool| code.tool(tool))
 }

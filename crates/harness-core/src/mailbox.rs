@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::content::Content;
 use crate::content::clone_content;
-use crate::content::text_of;
+use crate::content::render_text;
 use crate::error::Error;
 use crate::error::Result;
 use crate::id::AgentId;
@@ -63,9 +63,9 @@ impl Delivery {
         self.content
     }
 
-    /// The concatenated text of the content's [`Text`](crate::Text) blocks.
+    /// The content as text: [`render_text`](crate::render_text) of it.
     pub fn text(&self) -> String {
-        text_of(&self.content)
+        render_text(&self.content)
     }
 
     /// Pairs a request with its reply.

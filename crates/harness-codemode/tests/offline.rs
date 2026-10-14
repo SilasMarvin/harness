@@ -33,13 +33,11 @@ use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
+use harness_core::render_text;
 use harness_core::text_content;
-use harness_core::text_of;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
-use harness_middleware::OutputValidator;
 use harness_middleware::SchemaValidation;
-use harness_middleware::ValidateOutput;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -110,7 +108,9 @@ impl DynTool for FixtureTool {
                 self.trace.effects.fetch_add(1, Ordering::SeqCst);
                 Ok(ToolValue::text("hidden executed"))
             }
-            "missing" => cx.invoke_tool(Arc::new(ToolSet::new(vec![])), "absent", input).await,
+            "missing" => {
+                cx.invoke_tool(Arc::new(ToolSet::new(vec![]).unwrap()), "absent", input).await
+            }
             "cancel_fail" => Err(Error::Cancelled.into()),
             "shutdown_fail" => Err(Error::ShutDown.into()),
             "huge_error" => Err(ToolError::message("x".repeat(100_000))),
@@ -175,17 +175,6 @@ struct Gate;
 impl Approver for Gate {
     async fn approve(&self, invoke: &ToolInvoke) -> std::result::Result<(), String> {
         if invoke.name == "deny" { Err("fixture approval denied".into()) } else { Ok(()) }
-    }
-}
-struct OutputCheck;
-#[async_trait]
-impl OutputValidator for OutputCheck {
-    async fn validate(
-        &self,
-        _invoke: &ToolInvoke,
-        _output: &ToolValue,
-    ) -> std::result::Result<(), String> {
-        Ok(())
     }
 }
 struct RunOnce;
@@ -291,9 +280,9 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case{name:"exit_in_to_json",source:"text('kept'); return {toJSON(){ exit(); }};".into(),error:false,options:json!({})},
         Case{name:"exit_after_caught_exit_in_to_json",source:"return {toJSON(){ try{exit()}catch{}; return 'after'; }};".into(),error:false,options:json!({})},
         Case{name:"exit_in_error_getter",source:"const e=new Error('x'); Object.defineProperty(e,'message',{get(){exit()}}); throw e;".into(),error:false,options:json!({})},
-        Case{name:"undescribable_throw",source:"throw Object.create(null);".into(),error:true,options:json!({})},
+        Case{name:"non_error_throw",source:"throw Object.assign(Object.create(null), {code: 42});".into(),error:true,options:json!({})},
         Case{name:"stack_read_once",source:"const e=new Error('m'); Object.defineProperty(e,'stack',{get(){ text('injected'); return 'S'}}); throw e;".into(),error:true,options:json!({})},
-        Case{name:"failure_value",source:"try { await tools.fail_json({}); } catch (e) { return [e.message, e.value.kind]; }".into(),error:false,options:json!({})},
+        Case{name:"failure_value",source:"try { await tools.fail_json({}); } catch (e) { return [e.message, e.tool, e.value.kind]; }".into(),error:false,options:json!({})},
         Case{name:"console_output",source:"console.log('a', 1, {b:2}, [3]); text('t'); console.error(new TypeError('e')); console.warn(undefined, null); return 'r';".into(),error:false,options:json!({})},
         Case{name:"console_in_failure",source:"console.info('before'); throw Error('boom');".into(),error:true,options:json!({})},
         Case{name:"text_primitives",source:"text(undefined); text(null); text(5); text('s'); return true;".into(),error:false,options:json!({})},
@@ -301,6 +290,12 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case{name:"exit_in_callback",source:"await tools.echo({text:'1'}).then(() => exit()); text('unreached');".into(),error:false,options:json!({})},
         Case{name:"exit_caught",source:"try { exit(); } catch {} try { text('after'); } catch {} try { await tools.echo({text:'late'}); } catch {} console.log('late'); return 'late';".into(),error:false,options:json!({})},
         Case{name:"exit_cancels_calls",source:"tools.slow({}); await Promise.resolve(); exit();".into(),error:false,options:json!({})},
+        Case{name:"no_argument_call",source:"return await tools.null();".into(),error:false,options:json!({})},
+        Case{name:"declarations_shadow_globals",source:"const tools = 2; let text = 3; function exit() { return 4; } return tools + text + exit();".into(),error:false,options:json!({})},
+        Case{name:"rejection_stack",source:"\n\nawait tools.fail({});".into(),error:true,options:json!({})},
+        Case{name:"call_tool_rejection_stack",source:"\nawait callTool('fail', {});".into(),error:true,options:json!({})},
+        Case{name:"returned_image",source:"return await tools.image({});".into(),error:false,options:json!({})},
+        Case{name:"nested_returned_image",source:"return [await tools.image({})];".into(),error:true,options:json!({})},
     ]);
     for case in cases {
         run_case(vm.clone(), case).await?;
@@ -329,7 +324,6 @@ fn setup(
         .layer_tool(Arc::new(Observe(trace.clone(), "runtime")))
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
-        .layer_tool(Arc::new(ValidateOutput::new(Arc::new(OutputCheck))))
         .build();
     let provider = ScriptedProvider::new([Step::tool_call("code-1", "code", input)]);
     let mut native: Vec<Arc<dyn DynTool>> =
@@ -382,7 +376,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "{}: unexpected status {}: {}",
         case.name,
         result.is_error,
-        text_of(&result.content)
+        render_text(&result.content)
     );
     ensure!(
         provider.requests()[0].tools.len() == 1 && provider.requests()[0].tools[0].name == "code",
@@ -473,9 +467,9 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "exit_in_to_json" => ensure!(text == "kept", "exit() while serializing the return value failed the run: {text}"),
         "exit_after_caught_exit_in_to_json" => ensure!(text.is_empty(), "exit() while serializing the return value failed the run: {text}"),
         "exit_in_error_getter" => ensure!(text.is_empty(), "exit() while describing an error failed the run: {text}"),
-        "undescribable_throw" => ensure!(text.contains("[object Object]"), "a value without toString was not described: {text}"),
+        "non_error_throw" => ensure!(text == r#"{"code":42}"#, "a thrown value was not described as JSON: {text}"),
         "stack_read_once" => ensure!(text.matches("injected").count() == 1, "the stack was read more than once: {text}"),
-        "failure_value" => ensure!(text == r#"["{\"kind\":\"file_not_found\",\"path\":\"/x\"}","file_not_found"]"#, "a failure's value did not reach the script: {text}"),
+        "failure_value" => ensure!(text == r#"["tools.fail_json failed: {\"kind\":\"file_not_found\",\"path\":\"/x\"}","fail_json","file_not_found"]"#, "a failure's value did not reach the script: {text}"),
         "console_output" => ensure!(text=="==> text 1/2 <==\nt\n==> text 2/2 <==\nr\n<console_output>\na 1 {\"b\":2} [3]\nTypeError: e\nundefined null\n</console_output>", "console output: {text}"),
         "console_in_failure" => ensure!(text.starts_with("<console_output>\nbefore\n</console_output>\nScript error:\nError: boom"), "console output lost on failure: {text}"),
         "text_primitives" => ensure!(text=="==> text 1/5 <==\nundefined\n==> text 2/5 <==\nnull\n==> text 3/5 <==\n5\n==> text 4/5 <==\ns\n==> text 5/5 <==\ntrue", "primitives: {text}"),
@@ -483,6 +477,13 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "exit_in_callback" => ensure!(text.is_empty() && trace.effects.load(Ordering::SeqCst)==1, "exit in a callback: {text}"),
         "exit_caught" => ensure!(text.is_empty() && trace.effects.load(Ordering::SeqCst)==0, "a caught exit let the program go on: {text}"),
         "exit_cancels_calls" => ensure!(text=="Code mode: cancelled 1 unfinished tool calls and discarded 0 unread results.", "exit left a call running: {text}"),
+        "no_argument_call" => ensure!(text == "null" && calls.iter().any(|c| c["name"] == "null" && c["input"] == json!({})), "a call without arguments did not pass {{}}: {text}"),
+        "declarations_shadow_globals" => ensure!(text == "9", "the program could not redeclare a global: {text}"),
+        "rejection_stack" => ensure!(text.starts_with("Error: tools.fail failed: fixture failed\n    at <anonymous> (eval_script:3:"), "a rejection did not name its call and line: {text}"),
+        "call_tool_rejection_stack" => ensure!(text.starts_with("Error: tools.fail failed: fixture failed\n    at <anonymous> (eval_script:2:"), "a callTool rejection did not name its call and line: {text}"),
+        "returned_image" => ensure!(text.is_empty() && result.content.len() == 2 && result.content[1].as_any().is::<Image>(), "a returned image was not output as one: {text}"),
+        "nested_returned_image" => ensure!(text.contains("holds a NativeImage") && !result.content.iter().any(|b| b.as_any().is::<Image>()), "an image inside a return value was accepted: {text}"),
+        "call_count_bound" => ensure!(text.contains("as many tool calls as it may (32)"), "the call limit was not named: {text}"),
         "output_order" => ensure!(result.content.len()==3 && result.content[0].as_any().is::<harness_core::Text>() && result.content[1].as_any().is::<Image>() && result.content[2].as_any().is::<harness_core::Text>(), "output reordered"),
         "cpu_deadline" | "host_deadline" => ensure!(started.elapsed()<Duration::from_millis(500) && text.contains("the program ran past its 100 ms timeout"),"timeout did not interrupt tool work: {text}"),
         "serial_await_middleware" => ensure!(
@@ -598,7 +599,7 @@ async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
     let message = handle.join().await?;
     let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
     ensure!(
-        result.is_error && text_of(&result.content).contains("unknown tool: echo"),
+        result.is_error && render_text(&result.content).contains("unknown tool: echo"),
         "unregistered tool did not fail lookup"
     );
     ensure!(trace.effects.load(Ordering::SeqCst) == 0, "direct tool executed");
@@ -654,7 +655,7 @@ async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() 
             .downcast_ref::<ToolResult>()
             .is_some_and(|result| result.id == "code-1"
                 && result.is_error
-                && text_of(&result.content).contains("interrupted")))),
+                && render_text(&result.content).contains("interrupted")))),
         "shutdown did not append an interrupted outer result"
     );
     Ok(())
@@ -896,8 +897,37 @@ async fn the_item_limit_is_named_when_reached() -> Result<()> {
     harness.shutdown().await;
     let text = error.err().map(|e| e.to_string()).unwrap_or_default();
     ensure!(
-        text.contains("the output has as many items as it may"),
+        text.contains("the output has as many items as it may (4)"),
         "the item limit was misnamed: {text}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn positions_on_the_first_line_count_from_the_start_of_the_program() -> Result<()> {
+    let code = common::code_tool(Arc::new(Vm::with_limits(fixture_limits())?), vec![]).build()?;
+    let harness = Harness::builder().build();
+    let mut errors = Vec::new();
+    for source in [
+        "null.x;",
+        "let n = null; n.x;",
+        "\nlet n = null; n.x;",
+        "const a = 1; const a = 2;",
+        "\nconst a = 1; const a = 2;",
+    ] {
+        let error = code.call(json!({"source": source}), Cx::for_test(&harness)).await;
+        let text = error.err().map(|e| e.to_string()).unwrap_or_default();
+        errors.push(text.split_once("Script error:\n").map(|(_, e)| e.to_string()).unwrap_or(text));
+    }
+    harness.shutdown().await;
+    ensure!(errors[0].contains("(eval_script:1:1)"), "{}", errors[0]);
+    for pair in [&errors[1..3], &errors[3..5]] {
+        ensure!(
+            pair[0].contains("eval_script:1:") && pair[0].replace(":1:", ":2:") == pair[1],
+            "the first line is placed differently: {} and {}",
+            pair[0],
+            pair[1]
+        );
+    }
     Ok(())
 }

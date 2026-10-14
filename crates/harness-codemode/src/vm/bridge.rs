@@ -11,6 +11,8 @@ use wasmtime::Memory;
 
 use super::Completion;
 use super::HostState;
+use super::PendingCalls;
+use super::Waiting;
 use crate::MAX_NAME_BYTES;
 use crate::bounded::BoundedBuffer;
 use crate::bounded::ByteCounter;
@@ -38,8 +40,9 @@ fn read(caller: &mut Caller<'_, HostState>, ptr: i32, len: usize) -> Result<Stri
     Ok(String::from_utf8(bytes)?)
 }
 
-/// Link the guest's `harness` imports: `tool_start` begins a tool call and returns its id, or a
-/// negative code the prelude names; `tool_next` waits for the next finished call and writes its
+/// Link the guest's `harness` imports: `tool_start` makes a tool call and returns its id, 0 if it
+/// waits to start, or a negative code the prelude names; `tool_resume` starts the oldest waiting
+/// call if there is room for it; `tool_next` waits for the next finished call and writes its
 /// result into the guest's buffer; `emit` adds to the output, or returns a negative code. A
 /// failure of any is a fault in the guest and ends the run.
 pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
@@ -61,6 +64,13 @@ pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
             })
         },
     )?;
+    linker.func_wrap(
+        "harness",
+        "tool_resume",
+        |mut caller: Caller<'_, HostState>, input_ptr: i32, input_len: i32| {
+            resume(&mut caller, (input_ptr, input_len)).map_err(|error| host_error(&caller, error))
+        },
+    )?;
     linker.func_wrap_async(
         "harness",
         "tool_next",
@@ -75,6 +85,7 @@ pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
                     );
                     let mut pending = caller.data().pending.clone().lock_owned().await;
                     let completion = pending
+                        .running
                         .join_next()
                         .await
                         .ok_or_else(|| anyhow!("no tool call is in flight"))?
@@ -91,9 +102,12 @@ pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
-/// Start the call to the tool named at `name` with the arguments at `input`, both `(pointer,
-/// length)` in guest memory, and return its id. A call the program may not make is refused with
-/// a negative code.
+/// Make the call to the tool named at `name` with the arguments at `input`, both `(pointer,
+/// length)` in guest memory, and return its id. A call that would take the calls running past
+/// [`Limits::max_pending`](crate::Limits::max_pending) or
+/// [`Limits::pending_bytes`](crate::Limits::pending_bytes), or that follows a call still waiting,
+/// waits instead: it returns 0, and the guest keeps its arguments until [`resume`] starts it. A
+/// call the program may not make is refused with a negative code.
 fn start(caller: &mut Caller<'_, HostState>, name: (i32, i32), input: (i32, i32)) -> Result<i32> {
     let ((name_ptr, name_len), (input_ptr, input_len)) = (name, input);
     ensure!(
@@ -109,32 +123,71 @@ fn start(caller: &mut Caller<'_, HostState>, name: (i32, i32), input: (i32, i32)
     if !state.allowed.contains(&name) {
         return Ok(-1);
     }
-    let pending = state.pending.try_lock().expect("one host call runs at a time").len();
-    if pending >= state.config.max_pending {
-        return Ok(-2);
-    }
     if state.calls >= state.config.max_calls {
         return Ok(-3);
     }
     let argument_bytes = input_len + name_len;
-    if argument_bytes > state.config.pending_bytes.saturating_sub(state.argument_bytes) {
+    if argument_bytes > state.config.pending_bytes {
         return Ok(-4);
     }
+    let pending = state.pending.clone();
+    let mut pending = pending.try_lock().expect("one host call runs at a time");
+    let starts = pending.waiting.is_empty() && fits(state, &pending, argument_bytes);
     let input_text = read(caller, input_ptr, input_len)?;
     let Ok(input) = serde_json::from_str::<Value>(&input_text) else {
         return Ok(-5);
     };
     let state = caller.data_mut();
     state.calls += 1;
+    let call = Waiting { id: state.calls, name, argument_bytes };
+    if !starts {
+        pending.waiting.push_back(call);
+        return Ok(0);
+    }
+    let id = call.id;
+    launch(state, &mut pending, call, input);
+    Ok(id as i32)
+}
+
+/// Start the oldest waiting call, whose arguments the guest passes at `input`, `(pointer,
+/// length)` in guest memory, and return its id; or return 0 while the calls running leave no
+/// room for it.
+fn resume(caller: &mut Caller<'_, HostState>, (input_ptr, input_len): (i32, i32)) -> Result<i32> {
+    ensure!(input_ptr >= 0 && input_len >= 0, "invalid guest pointer");
+    let state = caller.data();
+    let pending = state.pending.clone();
+    let mut pending = pending.try_lock().expect("one host call runs at a time");
+    let next = pending.waiting.front().ok_or_else(|| anyhow!("no tool call is waiting"))?;
+    if !fits(state, &pending, next.argument_bytes) {
+        return Ok(0);
+    }
+    ensure!(
+        input_len as usize + next.name.len() == next.argument_bytes,
+        "the arguments are not the waiting call's"
+    );
+    let input = serde_json::from_str::<Value>(&read(caller, input_ptr, input_len as usize)?)
+        .map_err(|_| anyhow!("the waiting call's arguments are not valid JSON"))?;
+    let call = pending.waiting.pop_front().expect("a call is waiting");
+    let id = call.id;
+    launch(caller.data_mut(), &mut pending, call, input);
+    Ok(id as i32)
+}
+
+/// Whether a call with `argument_bytes` of arguments may start beside the calls running.
+fn fits(state: &HostState, pending: &PendingCalls, argument_bytes: usize) -> bool {
+    pending.running.len() < state.config.max_pending
+        && argument_bytes <= state.config.pending_bytes - state.argument_bytes
+}
+
+/// Run `call` with `input` as its own task.
+fn launch(state: &mut HostState, pending: &mut PendingCalls, call: Waiting, input: Value) {
+    let Waiting { id, name, argument_bytes } = call;
     state.argument_bytes += argument_bytes;
-    let id = state.calls;
     let (cx, tools) = (state.cx.clone(), state.tools.clone());
-    let mut pending = state.pending.try_lock().expect("one host call runs at a time");
-    pending.spawn(async move {
+    pending.running.spawn(async move {
         let result = cx.invoke_tool(tools, &name, input).await;
         Completion { id, argument_bytes, result }
     });
-    Ok(id as i32)
 }
 
 /// Add the `kind` of output at `ptr..ptr + len` in guest memory: text (0), an image (1), the
@@ -228,8 +281,9 @@ fn encode(
                 value.to_json().map_err(|e| anyhow!("the tool's result is not JSON: {e}"))?;
             // The envelope around the value takes at most 64 bytes.
             let mut counter = ByteCounter { remaining: cap.saturating_sub(64), written: 0 };
-            serde_json::to_writer(&mut counter, &value)
-                .map_err(|_| anyhow!("the tool's result exceeds the bridge limit"))?;
+            serde_json::to_writer(&mut counter, &value).map_err(|_| {
+                anyhow!("the tool's result exceeds the bridge limit of {cap} bytes")
+            })?;
             let envelope = Success { id, ok: true, value };
             serde_json::to_writer(&mut encoded, &envelope)?;
         }

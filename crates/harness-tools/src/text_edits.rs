@@ -1,13 +1,13 @@
 //! Batch matching adapted from Pi's edit-diff.ts; see THIRD_PARTY_NOTICES.
 use std::ops::Range;
 
+use harness_core::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::Error;
-use crate::error::recoverable;
+use crate::error::failed;
 
 /// One replacement in an `edit` call.
 #[derive(Deserialize, JsonSchema)]
@@ -27,8 +27,8 @@ struct Replacement<'a> {
     text: &'a str,
 }
 
-fn failure(kind: &str, message: impl Into<String>) -> Error {
-    recoverable(json!({"kind": kind, "message": message.into()}))
+fn failure(kind: &str, message: impl Into<String>) -> ToolError {
+    failed(json!({"kind": kind, "message": message.into()}))
 }
 
 fn lf(text: &str) -> String {
@@ -60,7 +60,7 @@ fn fuzzy(text: &str) -> String {
         .collect()
 }
 
-fn append(out: &mut String, text: &str, max_bytes: u64) -> Result<(), Error> {
+fn append(out: &mut String, text: &str, max_bytes: u64) -> Result<(), ToolError> {
     if (out.len() as u64).saturating_add(text.len() as u64) > max_bytes {
         return Err(failure("file_too_large", "Edited file exceeds the configured byte limit"));
     }
@@ -74,7 +74,7 @@ fn replace_into(
     replacements: &[Replacement<'_>],
     region: Range<usize>,
     max_bytes: u64,
-) -> Result<(), Error> {
+) -> Result<(), ToolError> {
     let mut cursor = region.start;
     for replacement in replacements {
         append(out, &base[cursor..replacement.range.start], max_bytes)?;
@@ -84,7 +84,11 @@ fn replace_into(
     append(out, &base[cursor..region.end], max_bytes)
 }
 
-pub(crate) fn apply_edits(original: &str, edits: &[Edit], max_bytes: u64) -> Result<String, Error> {
+pub(crate) fn apply_edits(
+    original: &str,
+    edits: &[Edit],
+    max_bytes: u64,
+) -> Result<String, ToolError> {
     if edits.is_empty() {
         return Err(failure("empty_edits", "edits must contain at least one replacement"));
     }
@@ -235,7 +239,7 @@ mod tests {
             .collect()
     }
 
-    fn apply(text: &str, pairs: &[(&str, &str)]) -> Result<String, Error> {
+    fn apply(text: &str, pairs: &[(&str, &str)]) -> Result<String, ToolError> {
         apply_edits(text, &edits(pairs), 1024)
     }
 

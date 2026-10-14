@@ -1,46 +1,46 @@
-//! [`Error`], the error type of the reference tools.
+//! [`BuildError`], and the failures the reference tools' calls report.
 
-use harness_core::Stop;
+use std::fmt::Display;
+use std::path::PathBuf;
+
 use harness_core::ToolError;
 use harness_core::ToolValue;
 use serde_json::Value;
 
-/// Why a reference tool could not be built, or a call to one failed.
-///
-/// A call's error reaches the model as its error result: a [`Recoverable`](Error::Recoverable)
-/// failure as a JSON block, so the model can branch on its `kind` and read its fields, such as
-/// `{"kind":"file_not_found","path":"/tmp/x"}`, and any other as its message. A call stopped by
-/// cancellation is reported to the runtime as cancelled instead.
+/// Why a reference tool could not be built.
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
-    /// The call's input does not match what the tool accepts.
-    #[error("invalid arguments: {message}")]
-    InvalidArguments { message: String },
+pub enum BuildError {
+    /// The working directory is not an existing absolute directory.
+    #[error("working directory {} must be an existing absolute directory", .0.display())]
+    NotADirectory(PathBuf),
 
-    /// A structured failure the model can act on, such as a missing file.
-    #[error("{}", serde_json::to_string(value).unwrap_or_else(|_| "{}".into()))]
-    Recoverable { value: Value },
+    /// The working directory could not be resolved to its canonical path.
+    #[error("resolve working directory {}: {source}", path.display())]
+    ResolveDirectory {
+        /// The working directory given.
+        path: PathBuf,
+        /// Why resolving it failed.
+        #[source]
+        source: std::io::Error,
+    },
 
-    /// The tool could not do its work.
-    #[error("execution failed: {message}")]
-    Execution { message: String },
-
-    /// The call was cancelled before it finished.
-    #[error("cancelled")]
-    Cancelled,
+    /// An option is out of range. The message says which.
+    #[error("invalid options: {0}")]
+    InvalidOptions(String),
 }
 
-impl From<Error> for ToolError {
-    fn from(e: Error) -> Self {
-        match e {
-            Error::Recoverable { value } => ToolError::Failed(ToolValue::Json(value)),
-            Error::Cancelled => ToolError::Stopped(Stop::Cancelled),
-            e => ToolError::message(e.to_string()),
-        }
-    }
+/// A structured failure the model can branch on by its `kind`, such as
+/// `{"kind":"file_not_found","path":"/tmp/x"}`.
+pub(crate) fn failed(value: Value) -> ToolError {
+    ToolError::Failed(ToolValue::Json(value))
 }
 
-/// Build a recoverable error from a JSON value.
-pub(crate) fn recoverable(value: Value) -> Error {
-    Error::Recoverable { value }
+/// A call whose input the tool does not accept.
+pub(crate) fn invalid_arguments(message: impl Display) -> ToolError {
+    ToolError::message(format!("invalid arguments: {message}"))
+}
+
+/// A call the tool could not carry out.
+pub(crate) fn execution_failed(message: impl Display) -> ToolError {
+    ToolError::message(format!("execution failed: {message}"))
 }

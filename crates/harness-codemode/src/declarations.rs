@@ -1,7 +1,7 @@
-//! The description a code tool gives the model: how scripts run, the globals they have, and each
-//! tool as a TypeScript declaration generated from its JSON Schemas (draft 7, with the keywords
-//! common to later drafts). Property descriptions, and constraints TypeScript cannot express such
-//! as bounds and patterns, become `//` comments above the properties.
+//! The description a code tool gives the model: how scripts run and their limits, the globals they
+//! have, and each tool as a TypeScript declaration generated from its JSON Schemas (draft 7, with
+//! the keywords common to later drafts). Property descriptions, and constraints TypeScript cannot
+//! express such as bounds and patterns, become `//` comments above the properties.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -11,6 +11,8 @@ use harness_core::DynTool;
 use harness_core::Image;
 use harness_core::ToolOutput;
 use serde_json::Value;
+
+use crate::Limits;
 
 /// Deeper schemas are declared `unknown`, so a pathological schema cannot blow up the
 /// description.
@@ -85,17 +87,19 @@ const RESERVED: &[&str] = &[
 const INTRO: &str = "Run JavaScript that calls other tools. `source` runs as the body of an \
 async function in a QuickJS sandbox, so top-level `await` and `return` work. There is no file \
 system, network, timers, or state between runs.
-- `await tools.<name>(args)` resolves to the result its declaration gives. When the call fails it \
-rejects with an Error whose message says why and whose `value`, if set, is the tool's failure \
-value. A tool whose name is not an identifier is `tools[\"name\"]`. Run \
-independent calls at once with `Promise.all` or `Promise.allSettled`. Calls still running when the \
-script ends are cancelled. Calls that finished keep their effects even if the script fails.";
+- `await tools.<name>(args)` resolves to the result its declaration gives. If the tool fails, \
+the call rejects with an Error whose `value`, if set, is the tool's failure value. A tool whose \
+name is not an identifier is `tools[\"name\"]`. Run independent calls at once with `Promise.all` or \
+`Promise.allSettled`. Calls still running when the script ends are cancelled. Calls that finished \
+keep their effects even if the script fails.";
 
 const GLOBALS: &str = "Globals:
 - `text(value)`, `image(image)`, `console.log(...)`, and top-level `return` add output; `exit()` \
-ends the script. Strings are added as they are, other values as JSON. With several text items, \
-each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one \
-`<console_output>` block.
+ends the script. Strings are added as they are, other values as JSON, except that a returned \
+`NativeImage` is added as an image. A return value holding a `NativeImage` anywhere else fails \
+the script; add images with `image()`. With several text items, each starts with a \
+`==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` \
+block.
 - `image()` takes a `NativeImage` such as tools return, an image block \
 `{ type: \"image\", data, mimeType }`, a base64 `data:` URL, or `{ image_url }` holding one. The \
 data must be a PNG, JPEG, GIF, or WebP image.
@@ -105,11 +109,19 @@ data must be a PNG, JPEG, GIF, or WebP image.
 type NativeImage = { type: \"image\"; media_type: string; data: string };
 ```";
 
-/// What a code tool over `tools` tells the model: how scripts run, their globals, and a section
-/// for each tool.
-pub(crate) fn description(tools: &[Arc<dyn DynTool>]) -> String {
+/// What a code tool over `tools`, running within `limits`, tells the model: how scripts run,
+/// their limits and globals, and a section for each tool.
+pub(crate) fn description(tools: &[Arc<dyn DynTool>], limits: &Limits) -> String {
     let mut aliases = Aliases::default();
-    let mut description = format!("{INTRO}\n\n{GLOBALS}");
+    let limits = format!(
+        "- A script makes at most {} tool calls and runs for at most {} seconds, or `timeout_ms` \
+         if less. At most {} calls run at once; calls beyond that wait to start until one \
+         finishes.",
+        limits.max_calls,
+        limits.timeout.as_secs_f64(),
+        limits.max_pending
+    );
+    let mut description = format!("{INTRO}\n{limits}\n\n{GLOBALS}");
     if !tools.is_empty() {
         description.push_str("\n\nNested tools:");
     }
@@ -133,14 +145,37 @@ fn section(tool: &dyn DynTool, aliases: &mut Aliases) -> String {
     let mut declaration = String::new();
     for name in std::mem::take(&mut aliases.created) {
         let body = aliases.bodies[&name].as_deref().unwrap_or("unknown");
-        let _ = writeln!(declaration, "type {name} = {body};");
+        let _ = writeln!(declaration, "type {name} ={};", spaced(body));
     }
+    let optional = if takes_no_arguments(&tool.schema()) { "?" } else { "" };
     let _ = write!(
         declaration,
-        "declare const tools: {{\n  {}(args: {input}): Promise<{output}>;\n}};",
-        property_name(tool.name())
+        "declare const tools: {{\n  {}(args{optional}:{}): Promise<{output}>;\n}};",
+        property_name(tool.name()),
+        spaced(&input)
     );
-    format!("### `{}`\n{}\n\n```ts\n{declaration}\n```", tool.name(), tool.description().trim())
+    let heading = tool_expression(tool.name());
+    format!("### {heading}\n{}\n\n```ts\n{declaration}\n```", tool.description().trim())
+}
+
+/// How a program names the tool `name`: `tools.name`, or `tools["name"]` when the name is not an
+/// identifier.
+pub(crate) fn tool_expression(name: &str) -> String {
+    let property = property_name(name);
+    if property == name { format!("tools.{name}") } else { format!("tools[{property}]") }
+}
+
+/// Whether `schema` takes `{}`, which a program passes when it calls a tool with no arguments:
+/// an object schema, or one without a type, with no required properties, references,
+/// combinations or literal values.
+fn takes_no_arguments(schema: &Value) -> bool {
+    let Some(fields) = schema.as_object() else { return false };
+    let object = fields.get("type").is_none_or(|kind| kind == "object");
+    let required = fields.get("required").and_then(Value::as_array).is_some_and(|r| !r.is_empty());
+    let combined = ["$ref", "allOf", "anyOf", "oneOf", "not", "enum", "const"]
+        .iter()
+        .any(|keyword| fields.contains_key(*keyword));
+    object && !required && !combined
 }
 
 /// The type of a tool's arguments: with constraint tags if it fits [`MAX_INPUT_CHARS`], without
@@ -234,11 +269,11 @@ impl<'a> Printer<'a> {
         let ty = if let Some(reference) = fields.get("$ref").and_then(Value::as_str) {
             self.reference(reference)
         } else if let Some(all) = fields.get("allOf").and_then(Value::as_array) {
-            self.join(all, " & ", indent, depth)
+            self.intersection(all, indent, depth)
         } else if let Some(any) =
             fields.get("anyOf").or(fields.get("oneOf")).and_then(Value::as_array)
         {
-            self.join(any, " | ", indent, depth)
+            self.union(any, indent, depth)
         } else if let Some(value) = fields.get("const") {
             value.to_string()
         } else if let Some(values) = fields.get("enum").and_then(Value::as_array) {
@@ -275,23 +310,65 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn join(&mut self, schemas: &[Value], separator: &str, indent: usize, depth: usize) -> String {
+    fn intersection(&mut self, schemas: &[Value], indent: usize, depth: usize) -> String {
         let types: Vec<String> = schemas
             .iter()
             .map(|schema| {
                 let ty = self.ty(schema, indent, depth + 1);
-                if separator == " & " && ty.contains(" | ") { format!("({ty})") } else { ty }
+                if ty.contains(" | ") { format!("({ty})") } else { ty }
             })
             .collect();
-        if types.is_empty() { "unknown".into() } else { types.join(separator) }
+        if types.is_empty() { "unknown".into() } else { types.join(" & ") }
+    }
+
+    /// A union type: on one line when no member has a description, and otherwise one member per
+    /// line, each below its description. A tagged enum's tag is each member's first property.
+    fn union(&mut self, schemas: &[Value], indent: usize, depth: usize) -> String {
+        let descriptions: Vec<Vec<String>> = schemas.iter().map(description_lines).collect();
+        let described = descriptions.iter().any(|lines| !lines.is_empty());
+        let indent = if described { indent + 1 } else { indent };
+        let tag = tag_property(schemas);
+        let types: Vec<String> = schemas
+            .iter()
+            .map(|schema| {
+                let ty = match tag.and_then(|tag| tag_first(schema, tag)) {
+                    Some(reordered) => self.ty(&reordered, indent, depth + 1),
+                    None => self.ty(schema, indent, depth + 1),
+                };
+                // A union written one member per line starts with `|`, which cannot follow one.
+                if ty.starts_with('\n') { format!("({ty})") } else { ty }
+            })
+            .collect();
+        if types.is_empty() {
+            return "unknown".into();
+        }
+        if !described {
+            return types.join(" | ");
+        }
+        let pad = "  ".repeat(indent);
+        let mut union = String::new();
+        for (lines, ty) in descriptions.iter().zip(types) {
+            for line in lines {
+                let _ = write!(union, "\n{pad}// {line}");
+            }
+            let _ = write!(union, "\n{pad}| {ty}");
+        }
+        union
     }
 
     fn array(&mut self, schema: &Value, indent: usize, depth: usize) -> String {
         match schema.get("prefixItems").or(schema.get("items")) {
             Some(Value::Array(items)) => {
-                let items: Vec<String> =
-                    items.iter().map(|item| self.ty(item, indent, depth + 1)).collect();
-                format!("[{}]", items.join(", "))
+                let mut tuple = String::from("[");
+                for (i, item) in items.iter().enumerate() {
+                    let item = self.ty(item, indent, depth + 1);
+                    if i == 0 {
+                        tuple.push_str(&item);
+                    } else {
+                        let _ = write!(tuple, ",{}", spaced(&item));
+                    }
+                }
+                tuple + "]"
             }
             Some(items) => format!("Array<{}>", self.ty(items, indent, depth + 1)),
             None => "Array<unknown>".into(),
@@ -307,7 +384,7 @@ impl<'a> Printer<'a> {
             return match extra {
                 Some(Value::Bool(false)) => "{}".into(),
                 Some(extra @ Value::Object(_)) => {
-                    format!("Record<string, {}>", self.ty(extra, indent, depth + 1))
+                    format!("Record<string,{}>", spaced(&self.ty(extra, indent, depth + 1)))
                 }
                 _ => "Record<string, unknown>".into(),
             };
@@ -321,7 +398,7 @@ impl<'a> Printer<'a> {
         for (name, property) in properties {
             let optional = if required.contains(&name.as_str()) { "" } else { "?" };
             let ty = self.ty(property, indent + 1, depth + 1);
-            let member = format!("{}{optional}: {ty};", property_name(name));
+            let member = format!("{}{optional}:{};", property_name(name), spaced(&ty));
             members.push((self.comment(property), member));
         }
         if matches!(extra, Some(Value::Object(_))) {
@@ -346,13 +423,7 @@ impl<'a> Printer<'a> {
 
     /// The lines of a property's comment: its description, then its constraint tags.
     fn comment(&self, property: &Value) -> Vec<String> {
-        let description = property.get("description").and_then(Value::as_str).unwrap_or_default();
-        let mut lines: Vec<String> = description
-            .split(is_line_terminator)
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(String::from)
-            .collect();
+        let mut lines = description_lines(property);
         let tags = if self.tags { tags(property) } else { String::new() };
         if !tags.is_empty() {
             lines.push(tags);
@@ -384,6 +455,54 @@ impl<'a> Printer<'a> {
         self.aliases.bodies.insert(name.clone(), Some(body));
         name
     }
+}
+
+/// `ty` as written after `:`, `=` or `,`: after a space, unless it is a union written one member
+/// per line, which starts on the next line.
+fn spaced(ty: &str) -> String {
+    if ty.starts_with('\n') { ty.into() } else { format!(" {ty}") }
+}
+
+/// The non-empty lines of a schema's description.
+fn description_lines(schema: &Value) -> Vec<String> {
+    let description = schema.get("description").and_then(Value::as_str).unwrap_or_default();
+    description
+        .split(is_line_terminator)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// The tag of a union that is a tagged enum: the first property of the first member that every
+/// member is an object with, fixed to one value.
+fn tag_property(members: &[Value]) -> Option<&str> {
+    let fixed = |member: &Value, name: &str| {
+        member.get("properties").and_then(|properties| properties.get(name)).is_some_and(
+            |property| {
+                property.get("const").is_some()
+                    || property.get("enum").and_then(Value::as_array).is_some_and(|v| v.len() == 1)
+            },
+        )
+    };
+    let first = members.first()?.get("properties")?.as_object()?;
+    first.keys().map(String::as_str).find(|name| members.iter().all(|member| fixed(member, name)))
+}
+
+/// `member` with its property `tag` moved first, or `None` if it is first already.
+fn tag_first(member: &Value, tag: &str) -> Option<Value> {
+    let properties = member.get("properties")?.as_object()?;
+    if properties.keys().next().is_some_and(|first| first == tag) {
+        return None;
+    }
+    let mut reordered = serde_json::Map::new();
+    reordered.insert(tag.into(), properties.get(tag)?.clone());
+    for (name, property) in properties.iter().filter(|(name, _)| *name != tag) {
+        reordered.insert(name.clone(), property.clone());
+    }
+    let mut member = member.clone();
+    member["properties"] = Value::Object(reordered);
+    Some(member)
 }
 
 /// The constraints of a property its type cannot express, as tags such as
@@ -558,6 +677,7 @@ mod tests {
     use serde_json::json;
 
     use super::description;
+    use crate::Limits;
 
     /// A tool with the given name, input schema, and output schema, a string's by default.
     struct Schemas(&'static str, Value, Option<Value>);
@@ -582,7 +702,7 @@ mod tests {
     }
 
     fn declare(name: &'static str, input: Value, output: Option<Value>) -> String {
-        description(&[Arc::new(Schemas(name, input, output))])
+        description(&[Arc::new(Schemas(name, input, output))], &Limits::default())
     }
 
     fn declare_all(tools: Vec<(&'static str, Value, Option<Value>)>) -> String {
@@ -590,7 +710,7 @@ mod tests {
             .into_iter()
             .map(|(name, input, output)| Arc::new(Schemas(name, input, output)) as Arc<dyn DynTool>)
             .collect();
-        description(&tools)
+        description(&tools, &Limits::default())
     }
 
     /// An object schema with one required property `p` of `property`, and `definitions`.
@@ -615,7 +735,7 @@ mod tests {
 
 Nested tools:
 
-### `search`
+### tools.search
 Look up a fixture.
 
 ```ts
@@ -633,7 +753,7 @@ declare const tools: {
         assert!(actual.ends_with(expected), "{actual}");
         assert!(actual.starts_with("Run JavaScript that calls other tools."), "{actual}");
         assert!(actual.contains("\n\nGlobals:\n- `text(value)`"), "{actual}");
-        assert!(!description(&[]).contains("Nested tools"));
+        assert!(!description(&[], &Limits::default()).contains("Nested tools"));
     }
 
     #[test]
@@ -641,9 +761,110 @@ declare const tools: {
         let input = json!({"type": "object", "properties": {}});
         let actual = declare("shot", input, Some(<Image as ToolOutput>::schema()));
         assert!(
-            actual.contains("shot(args: Record<string, unknown>): Promise<NativeImage>;"),
+            actual.contains("shot(args?: Record<string, unknown>): Promise<NativeImage>;"),
             "{actual}"
         );
+    }
+
+    #[test]
+    fn the_description_states_the_limits_of_a_run() {
+        let limits = Limits {
+            max_calls: 40,
+            max_pending: 5,
+            timeout: std::time::Duration::from_millis(90_500),
+            ..Default::default()
+        };
+        let actual = description(&[], &limits);
+        let expected = "\n- A script makes at most 40 tool calls and runs for at most 90.5 seconds, \
+                        or `timeout_ms` if less. At most 5 calls run at once; calls beyond that \
+                        wait to start until one finishes.\n\nGlobals:";
+        assert!(actual.contains(expected), "{actual}");
+    }
+
+    #[test]
+    fn arguments_are_optional_when_the_schema_takes_an_empty_object() {
+        for (input, optional) in [
+            (json!({}), true),
+            (json!({"type": "object"}), true),
+            (json!({"type": "object", "properties": {"a": {"type": "string"}}}), true),
+            (json!({"type": "object", "required": [], "properties": {}}), true),
+            (json!({"type": "object", "required": ["a"], "properties": {"a": {}}}), false),
+            (json!({"type": "object", "oneOf": [{"required": ["a"]}, {"required": ["b"]}]}), false),
+            (json!({"$ref": "#/definitions/d", "definitions": {"d": {"type": "object"}}}), false),
+            (json!({"type": "string"}), false),
+        ] {
+            let actual = declare("t", input.clone(), None);
+            let args = if optional { "t(args?: " } else { "t(args: " };
+            assert!(actual.contains(args), "{input}: {actual}");
+        }
+    }
+
+    #[test]
+    fn sections_are_titled_as_programs_call_their_tools() {
+        let input = json!({"type": "object"});
+        assert!(declare("look_up", input.clone(), None).contains("\n### tools.look_up\n"));
+        assert!(declare("look-up", input, None).contains("\n### tools[\"look-up\"]\n"));
+    }
+
+    #[test]
+    fn union_members_keep_their_descriptions_and_a_tag_comes_first() {
+        let input = json!({
+            "type": "object",
+            "required": ["edit", "order"],
+            "properties": {
+                "edit": {"oneOf": [
+                    {"type": "object", "required": ["op", "sku", "qty"], "description": "Add qty units.", "properties": {
+                        "sku": {"type": "string"},
+                        "qty": {"type": "integer", "minimum": 0},
+                        "op": {"type": "string", "const": "add"},
+                    }},
+                    {"type": "object", "required": ["op", "sku"], "description": "Remove the sku.\nAll of it.", "properties": {
+                        "sku": {"type": "string"},
+                        "op": {"type": "string", "enum": ["remove"]},
+                    }},
+                ]},
+                "order": {"anyOf": [
+                    {"oneOf": [
+                        {"type": "string", "const": "asc", "description": "Smallest first."},
+                        {"type": "string", "const": "desc"},
+                    ]},
+                    {"type": "null"},
+                ]},
+                "plain": {"oneOf": [
+                    {"type": "object", "properties": {"b": {"type": "number"}, "kind": {"const": "b"}}},
+                    {"type": "object", "properties": {"kind": {"const": "a"}}},
+                ]},
+                "nested": {"anyOf": [
+                    {"type": "string"},
+                    {"oneOf": [{"const": 1, "description": "One."}, {"const": 2}]},
+                ]},
+            },
+        });
+        let actual = declare("t", input, None);
+        let expected = "  t(args: {
+    edit:
+      // Add qty units.
+      | {
+        op: \"add\";
+        sku: string;
+        // @integer @minimum 0
+        qty: number;
+      }
+      // Remove the sku.
+      // All of it.
+      | { op: \"remove\"; sku: string; };
+    order: (
+      // Smallest first.
+      | \"asc\"
+      | \"desc\") | null;
+    plain?: { kind?: \"b\"; b?: number; } | { kind?: \"a\"; };
+    nested?: string | (
+      // One.
+      | 1
+      | 2);
+  }): Promise<string>;";
+        assert!(actual.contains(expected), "{actual}");
+        assert!(!actual.lines().any(|line| line.ends_with(' ')), "{actual}");
     }
 
     #[test]
@@ -895,7 +1116,7 @@ declare const tools: {
                 None,
             ),
         ]);
-        assert!(actual.contains("big(args: unknown): Promise<string>;"), "{actual}");
+        assert!(actual.contains("big(args?: unknown): Promise<string>;"), "{actual}");
         // The aliases of the rejected attempts are neither declared nor take names.
         assert!(!actual.contains("type BigD"), "{actual}");
         assert!(actual.contains("type NextD = string;"), "{actual}");

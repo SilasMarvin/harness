@@ -34,9 +34,7 @@ use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
-use harness_middleware::OutputValidator;
 use harness_middleware::SchemaValidation;
-use harness_middleware::ValidateOutput;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -51,6 +49,7 @@ struct Trace {
     peak: AtomicUsize,
     calls: Mutex<Vec<Value>>,
     completed: Mutex<Vec<String>>,
+    started: Mutex<Vec<String>>,
     children: Mutex<Vec<String>>,
     child_started: Notify,
 }
@@ -85,13 +84,6 @@ struct Gate;
 impl Approver for Gate {
     async fn approve(&self, call: &ToolInvoke) -> std::result::Result<(), String> {
         if call.name == "deny" { Err("fixture denied".into()) } else { Ok(()) }
-    }
-}
-struct Check;
-#[async_trait]
-impl OutputValidator for Check {
-    async fn validate(&self, _: &ToolInvoke, _: &ToolValue) -> std::result::Result<(), String> {
-        Ok(())
     }
 }
 struct Once;
@@ -132,7 +124,6 @@ fn setup(
         .layer_tool(Arc::new(Audit(trace.clone(), "runtime")))
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
-        .layer_tool(Arc::new(ValidateOutput::new(Arc::new(Check))))
         .build();
     let provider =
         ScriptedProvider::new([Step::tool_call("async-code", "code", json!({"source":source}))]);
@@ -213,7 +204,7 @@ impl DynTool for Local {
         "Harmless fixture; rendezvous requires two concurrent callers."
     }
     fn schema(&self) -> Value {
-        if matches!(self.name, "hold" | "big" | "wait_child") {
+        if matches!(self.name, "hold" | "big" | "wait_child" | "nap") {
             json!({"type":"object"})
         } else {
             json!({"type":"object","required":["label"],"properties":{"label":{"type":"string","description":"Which result this caller owns."}},"additionalProperties":false})
@@ -249,6 +240,12 @@ impl DynTool for Local {
                 unreachable!()
             }
             "big" => common::json("x".repeat(70000)),
+            "nap" => {
+                let label = input["label"].as_str().unwrap_or_default();
+                self.trace.started.lock().unwrap().push(label.into());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                common::json(&input["label"])
+            }
             "bad_output" => common::json(json!({"label":7})),
             "wait_child" => {
                 self.trace.child_started.notified().await;
@@ -341,7 +338,8 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
         Arc::new(harness_policies::Chat),
     )
     .layer_model(Arc::new(ChildModel(trace.clone(), Some(Arc::new(Barrier::new(2))))));
-    let task: Arc<dyn DynTool> = Arc::new(harness_tools::TaskTool::new(child));
+    let task: Arc<dyn DynTool> =
+        Arc::new(harness_tools::TaskTool::new("task", "Run a child agent.", child));
     let (content, error) = execute(
         vm.clone(),
         "return await Promise.all([tools.task({prompt:'first'}),tools.task({prompt:'second'})]);",
@@ -367,7 +365,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     let child = Agent::new(ScriptedProvider::new([]), Arc::new(harness_policies::Chat))
         .layer_model(Arc::new(ChildModel(trace.clone(), None)));
     let mut tools = local(&["wait_child"], trace.clone());
-    tools.push(Arc::new(harness_tools::TaskTool::new(child)));
+    tools.push(Arc::new(harness_tools::TaskTool::new("task", "Run a child agent.", child)));
     let (content, error) = execute(
         vm,
         "tools.task({prompt:'hold'}); await tools.wait_child({}); return 'settled';",
@@ -376,7 +374,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     )
     .await?;
     ensure!(
-        !error && harness_core::text_of(&content).contains("cancelled 1 unfinished tool calls"),
+        !error && harness_core::render_text(&content).contains("cancelled 1 unfinished tool calls"),
         "floating call was implicitly awaited or silently discarded"
     );
     ensure!(
@@ -387,32 +385,90 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_call_argument_and_result_bounds_are_enforced() -> Result<()> {
+async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Result<()> {
     let vm = vm()?;
-    for (source, expected, peak) in [
+    let twelve: Vec<String> = (0..12).map(|i| format!("n{i}")).collect();
+    for (source, expected, peak, order) in [
         (
-            "for(let i=0;i<8;i++) tools.hold({}); try{await tools.hold({});}catch(e){return e.message;}",
-            "too many tool calls are in flight",
+            "return (await Promise.all(Array.from({length:12},(_,i)=>tools.nap({label:'n'+i})))).join();",
+            json!(twelve.join(",")),
             8,
+            twelve.clone(),
         ),
         (
-            "tools.hold({payload:'x'.repeat(50000)}); tools.hold({payload:'x'.repeat(50000)}); try{await tools.hold({payload:'x'.repeat(50000)});}catch(e){return e.message;}",
-            "arguments of the tool calls in flight are too large",
+            "const p='x'.repeat(50000); return (await Promise.all([1,2,3].map(i=>tools.nap({label:'p'+i,payload:p})))).join();",
+            json!("p1,p2,p3"),
             2,
+            vec!["p1".into(), "p2".into(), "p3".into()],
+        ),
+        // `small` fits beside `big` but waits behind `large`, which fits beside neither, so each
+        // runs alone.
+        (
+            "return (await Promise.all([tools.nap({label:'big',payload:'x'.repeat(70000)}),tools.nap({label:'large',payload:'x'.repeat(131030)}),tools.nap({label:'small'})])).join();",
+            json!("big,large,small"),
+            1,
+            vec!["big".into(), "large".into(), "small".into()],
+        ),
+        (
+            "try{await tools.nap({payload:'x'.repeat(140000)});}catch(e){return [e.message,e.tool];}",
+            json!(["the tool call's arguments exceed the limit of 131072 bytes", "nap"]),
+            0,
+            vec![],
+        ),
+        (
+            "const all=[]; for(let i=0;i<32;i++) all.push(tools.nap({})); try{await tools.nap({});}catch(e){await Promise.all(all); return e.message;}",
+            json!("this program has made as many tool calls as it may (32)"),
+            8,
+            vec![String::new(); 32],
+        ),
+        // A lone surrogate is not valid JSON, which a call that would wait is refused for too.
+        (
+            "const all=Array.from({length:8},(_,i)=>tools.nap({label:'n'+i})); try{await tools.nap({label:'\\ud800'});}catch(e){await Promise.all(all); return e.message;}",
+            json!("the tool arguments are not valid JSON"),
+            8,
+            twelve[..8].to_vec(),
         ),
     ] {
         let trace = Arc::new(Trace::default());
         let (content, error) =
-            execute(vm.clone(), source, local(&["hold"], trace.clone()), trace.clone()).await?;
-        ensure!(
-            !error && harness_core::text_of(&content).contains(expected),
-            "admission bound failed"
-        );
+            execute(vm.clone(), source, local(&["nap"], trace.clone()), trace.clone()).await?;
+        ensure!(!error && returned(&content) == expected, "{source}: {content:?}");
         ensure!(
             trace.peak.load(Ordering::SeqCst) == peak,
-            "active count did not match bounded admission"
+            "{source}: the calls in flight did not stay within the bounds"
+        );
+        // Calls started together reach the tool in either order, but the first `peak` to start
+        // are the first made, and calls that run one at a time start in the order made.
+        let started = trace.started.lock().unwrap().clone();
+        let first = |calls: &[String]| {
+            let mut first = calls[..peak.min(calls.len())].to_vec();
+            first.sort();
+            first
+        };
+        ensure!(
+            started.len() == order.len()
+                && first(&started) == first(&order)
+                && (peak != 1 || started == order),
+            "{source}: calls started out of order: {started:?}"
         );
     }
+    let trace = Arc::new(Trace::default());
+    let (content, error) = execute(
+        vm.clone(),
+        "for(let i=0;i<10;i++) tools.hold({}); await Promise.resolve(); return 1;",
+        local(&["hold"], trace.clone()),
+        trace,
+    )
+    .await?;
+    ensure!(
+        !error
+            && common::body(&content).ends_with(
+                "Code mode: cancelled 8 unfinished tool calls and discarded 0 unread results. 2 \
+                 tool calls waiting to start never ran."
+            ),
+        "calls waiting to start were not reported: {}",
+        common::body(&content)
+    );
     let trace = Arc::new(Trace::default());
     let (content, error) = execute(
         vm.clone(),
@@ -422,7 +478,7 @@ async fn pending_call_argument_and_result_bounds_are_enforced() -> Result<()> {
     )
     .await?;
     ensure!(
-        !error && harness_core::text_of(&content).contains("exceeds the bridge limit"),
+        !error && harness_core::render_text(&content).contains("exceeds the bridge limit"),
         "a result larger than the bridge reached the script"
     );
     let trace = Arc::new(Trace::default());

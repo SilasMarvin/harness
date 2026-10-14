@@ -44,6 +44,11 @@ pub enum Error {
     #[error("invalid spawn: {0}")]
     InvalidSpawn(String),
 
+    /// Tools that cannot form a [`ToolSet`](crate::ToolSet): two share a name, or one takes
+    /// input that is not a JSON object.
+    #[error("invalid tools: {0}")]
+    InvalidTools(String),
+
     /// The harness has been shut down: it accepts no new agents, and an agent it stopped
     /// finishes with this error.
     #[error("the harness is shut down")]
@@ -58,6 +63,10 @@ pub enum Error {
     /// does not accept.
     #[error("invalid event: {0}")]
     InvalidEvent(String),
+
+    /// Bytes given as an image are not a PNG, JPEG, GIF or WebP image.
+    #[error("not a PNG, JPEG, GIF or WebP image")]
+    UnsupportedImage,
 
     /// A journal read or write failed.
     #[error("journal error: {0}")]
@@ -179,9 +188,12 @@ pub enum Stop {
 }
 
 impl ToolError {
-    /// A failure the model sees as `text`.
-    pub fn message(text: impl Into<String>) -> Self {
-        ToolError::Failed(ToolValue::text(text))
+    /// A failure the model sees as `text`, such as an error's message:
+    /// `.map_err(ToolError::message)?` fails a call with any error. A harness
+    /// [`Error`](enum@Error) needs no conversion: `?` alone keeps a cancellation a stop, which
+    /// this would turn into a failure.
+    pub fn message(text: impl std::fmt::Display) -> Self {
+        ToolError::Failed(ToolValue::text(text.to_string()))
     }
 }
 
@@ -215,17 +227,5 @@ impl From<Stop> for Error {
             Stop::Cancelled => Error::Cancelled,
             Stop::ShutDown => Error::ShutDown,
         }
-    }
-}
-
-impl From<std::io::Error> for ToolError {
-    fn from(e: std::io::Error) -> Self {
-        ToolError::message(e.to_string())
-    }
-}
-
-impl From<serde_json::Error> for ToolError {
-    fn from(e: serde_json::Error) -> Self {
-        ToolError::message(e.to_string())
     }
 }

@@ -60,7 +60,9 @@ enum Mode {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind")]
 enum Shape {
+    /// A circle.
     Circle { radius: f64 },
+    /// A square.
     Square { side: f64 },
 }
 
@@ -94,7 +96,6 @@ struct Extra {
 /// A typed tool over every shape above, returning a tree.
 struct Typed;
 
-#[async_trait]
 impl Tool for Typed {
     type Input = Everything;
     type Output = Vec<Shape>;
@@ -206,7 +207,7 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
 fn description(tools: Vec<Arc<dyn DynTool>>) -> String {
     let code = tools
         .into_iter()
-        .fold(CodeTool::builder(Arc::new(Vm::new().unwrap())), |code, tool| code.dyn_tool(tool))
+        .fold(CodeTool::builder(Arc::new(Vm::new().unwrap())), |code, tool| code.tool(tool))
         .build()
         .unwrap();
     DynTool::description(&code).to_string()
@@ -234,7 +235,7 @@ fn declarations(tools: Vec<Arc<dyn DynTool>>) -> String {
 
 /// The TypeScript of the section for the tool `name` in `description`.
 fn section<'a>(description: &'a str, name: &str) -> &'a str {
-    let heading = format!("\n### `{name}`\n");
+    let heading = format!("\n### tools.{name}\n");
     let start = description.find(&heading).unwrap_or_else(|| panic!("no {name} in {description}"));
     let rest = &description[start..];
     let code = rest.find("```ts\n").unwrap() + "```ts\n".len();
@@ -245,7 +246,7 @@ fn section<'a>(description: &'a str, name: &str) -> &'a str {
 #[test]
 fn rust_types_are_declared_as_the_typescript_they_serialize_to() {
     let description = description(vec![Arc::new(Typed)]);
-    assert!(description.contains("\n### `everything`\nTake every shape.\n\n```ts\n"));
+    assert!(description.contains("\n### tools.everything\nTake every shape.\n\n```ts\n"));
     let expected = r#"type EverythingNode = {
   // @integer
   value: number;
@@ -264,7 +265,11 @@ declare const tools: {
     scores: Record<string, number>;
     pair: [string, number];
     mode: "Fast" | "Slow";
-    shape: { radius: number; kind: "Circle"; } | { side: number; kind: "Square"; };
+    shape:
+      // A circle.
+      | { kind: "Circle"; radius: number; }
+      // A square.
+      | { kind: "Square"; side: number; };
     either: number | string;
     action: "Stop" | {
       Move: {
@@ -283,7 +288,11 @@ declare const tools: {
     // @integer @minimum 0 @maximum 255
     "a b"?: number | null;
     note?: string | null;
-  }): Promise<Array<{ radius: number; kind: "Circle"; } | { side: number; kind: "Square"; }>>;
+  }): Promise<Array<
+    // A circle.
+    | { kind: "Circle"; radius: number; }
+    // A square.
+    | { kind: "Square"; side: number; }>>;
 };"#;
     assert_eq!(section(&description, "everything"), expected);
 }
@@ -329,7 +338,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     let edit = r#"declare const tools: {
   edit(args: {
     // File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.
-    path: string;
+    file_path: string;
     // One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.
     // @minItems 1
     edits: Array<{
@@ -360,7 +369,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     {
         assert_eq!(section(&description, name), expected, "{name}");
     }
-    assert!(description.contains("\n### `bash`\nExecute a bash command"), "{description}");
+    assert!(description.contains("\n### tools.bash\nExecute a bash command"), "{description}");
 }
 
 /// Checks the declarations for the whole corpus with the TypeScript compiler, together with a
@@ -384,8 +393,8 @@ async function uses(): Promise<void> {
         const area: number = shape.kind === "Circle" ? shape.radius : shape.side;
     }
     const hits = await tools["mcp-search"]({ query: "q", filters: [{ field: "f", or: [] }] });
-    const deleted: unknown = await tools.delete({});
-    const shot: NativeImage = await tools.screenshot({});
+    const deleted: unknown = await tools.delete();
+    const shot: NativeImage = await tools.screenshot();
     image(shot);
     const plain: string = await tools["3d"]({ image: "x" });
     console.log(plain, deleted);
@@ -546,6 +555,22 @@ fn tool_schema(rng: &mut Rng) -> Value {
     root
 }
 
+/// A random input schema: [`tool_schema`]'s, made a property of an object when it is not an
+/// object schema or has a `type` other than `"object"`, since a tool's input must be an object.
+fn input_schema(rng: &mut Rng) -> Value {
+    let mut root = tool_schema(rng);
+    if root.as_object().is_some_and(|fields| fields.get("type").is_none_or(|kind| kind == "object"))
+    {
+        return root;
+    }
+    let definitions = root.as_object_mut().and_then(|fields| fields.remove("definitions"));
+    let mut input = json!({"type": "object", "properties": {"value": root}});
+    if let Some(definitions) = definitions {
+        input["definitions"] = definitions;
+    }
+    input
+}
+
 /// Declares a few hundred random schemas, with awkward names, nesting and references, and checks
 /// them with the TypeScript compiler. Needs `tsc` on `PATH`.
 #[test]
@@ -558,7 +583,7 @@ fn random_schemas_type_check() {
                 format!("{}{i}", rng.pick(AWKWARD).replace(char::is_control, "")).into_boxed_str(),
             );
             let output = (rng.below(2) == 0).then(|| tool_schema(&mut rng));
-            Arc::new(Raw(name, tool_schema(&mut rng), output)) as Arc<dyn DynTool>
+            Arc::new(Raw(name, input_schema(&mut rng), output)) as Arc<dyn DynTool>
         })
         .collect();
     let dir = tempfile::tempdir().unwrap();
@@ -578,4 +603,5 @@ fn random_schemas_type_check() {
         .map(|n| format!("{n}: {}\n", source.lines().nth(n - 1).unwrap_or_default()))
         .collect();
     assert!(output.status.success(), "{errors}\n{context}");
+    assert!(!source.lines().any(|line| line.ends_with(' ')), "a line ends in a space");
 }

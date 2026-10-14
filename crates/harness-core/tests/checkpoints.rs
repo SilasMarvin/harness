@@ -135,7 +135,7 @@ impl Policy for Inspect {
                 .as_any()
                 .downcast_ref::<ToolResult>()
                 .unwrap();
-            assert_eq!(text_of(&block.content), "interrupted");
+            assert_eq!(render_text(&block.content), "interrupted");
         }
         Ok(Arc::new(Message::assistant("inspected")))
     }
@@ -189,11 +189,11 @@ impl Policy for InvalidReplacements {
         let mut bad = replacement(&session);
         bad.insert(
             1,
-            Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+            Arc::new(Message::tool_results(vec![ToolResult {
                 id: "orphan".into(),
                 content: text_content("x"),
                 is_error: false,
-            })])),
+            }])),
         );
         assert!(session.checkpoint_context(bad).await.is_err());
         assert_eq!(serde_json::to_value(session.history()).unwrap(), original);
@@ -471,11 +471,11 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
         let mut messages = h.snapshot().messages.clone();
         harness.shutdown().await;
         if kind == "pairing" {
-            messages.push(Arc::new(Message::tool_results(vec![Box::new(ToolResult {
+            messages.push(Arc::new(Message::tool_results(vec![ToolResult {
                 id: "orphan".into(),
                 content: text_content("x"),
                 is_error: false,
-            })])));
+            }])));
         }
         journal
             .append(&[Arc::new(ContextCheckpoint {

@@ -30,9 +30,7 @@ use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_middleware::Approval;
 use harness_middleware::Approver;
-use harness_middleware::OutputValidator;
 use harness_middleware::SchemaValidation;
-use harness_middleware::ValidateOutput;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -69,13 +67,6 @@ impl Middleware<ToolCall> for Audit {
         next.run(invoke).await
     }
 }
-struct Check;
-#[async_trait]
-impl OutputValidator for Check {
-    async fn validate(&self, _: &ToolInvoke, _: &ToolValue) -> std::result::Result<(), String> {
-        Ok(())
-    }
-}
 struct Gate;
 #[async_trait]
 impl Approver for Gate {
@@ -93,8 +84,8 @@ impl Policy for Batch {
             .history()
             .iter()
             .flat_map(|m| &m.content)
-            .filter(|block| block.as_any().is::<ToolResult>())
-            .map(|block| block.clone_box())
+            .filter_map(|block| block.as_any().downcast_ref::<ToolResult>())
+            .cloned()
             .collect();
         Ok(Arc::new(Message::tool_results(results)))
     }
@@ -203,7 +194,6 @@ fn harness(trace: &Arc<Trace>, journal: &Arc<MemoryJournal>, rewrite: bool) -> H
     builder
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Approval::new(Arc::new(Gate))))
-        .layer_tool(Arc::new(ValidateOutput::new(Arc::new(Check))))
         .build()
 }
 fn agent(
@@ -289,9 +279,12 @@ async fn one_collection_drives_description_execution_and_native_ownership() -> R
     );
     let requests = provider.requests();
     let advertised = &requests[0].tools[0].description;
-    ensure!(advertised.contains("### `code`\nprivate\n"), "native code documentation was omitted");
     ensure!(
-        advertised.contains("### `lookup`\nother\n") && advertised.contains("  lookup(args:"),
+        advertised.contains("### tools.code\nprivate\n"),
+        "native code documentation was omitted"
+    );
+    ensure!(
+        advertised.contains("### tools.lookup\nother\n") && advertised.contains("  lookup(args:"),
         "second tool is missing from the model catalog"
     );
     let members = advertised
@@ -526,9 +519,10 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
 fn construction_rejects_duplicate_capabilities_and_invalid_wrapper_names() -> Result<()> {
     let vm = vm()?;
     let tool: Arc<dyn DynTool> = Arc::new(EchoTool);
+    let error = common::code_tool(vm.clone(), vec![tool.clone(), tool]).build().err().unwrap();
     ensure!(
-        common::code_tool(vm.clone(), vec![tool.clone(), tool]).build().is_err(),
-        "duplicate capabilities accepted"
+        error.to_string() == "invalid tools: two tools are named `echo`",
+        "duplicate capabilities: {error}"
     );
     ensure!(
         common::code_tool(vm.clone(), vec![]).name("").build().is_err(),
@@ -537,18 +531,6 @@ fn construction_rejects_duplicate_capabilities_and_invalid_wrapper_names() -> Re
     ensure!(
         common::code_tool(vm, vec![]).name("x".repeat(129)).build().is_err(),
         "oversized wrapper name accepted"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_code_tool_built_into_another_is_refused() -> Result<()> {
-    let vm = vm()?;
-    let inner = Arc::new(harness_codemode::CodeTool::builder(vm.clone()).name("inner").build()?);
-    let error = harness_codemode::CodeTool::builder(vm).tool(inner).build().err().unwrap();
-    ensure!(
-        matches!(&error, harness_codemode::Error::CodeTool(name) if name == "inner"),
-        "{error}"
     );
     Ok(())
 }
@@ -572,7 +554,7 @@ impl Policy for RunsCode {
 #[tokio::test]
 async fn a_policy_can_run_a_code_tool() -> Result<()> {
     let code = harness_codemode::CodeTool::builder(vm()?).tool(Arc::new(EchoTool)).build()?;
-    let tools = Arc::new(harness_core::ToolSet::new(vec![Arc::new(code)]));
+    let tools = Arc::new(harness_core::ToolSet::new(vec![Arc::new(code)]).unwrap());
     let harness = Harness::builder().build();
     let agent = Agent::new(ScriptedProvider::new([]), Arc::new(RunsCode(tools)));
     let answer = harness.spawn(agent).execute().await?.join().await?;

@@ -14,14 +14,11 @@ mod limits;
 mod output;
 mod vm;
 
-use std::any::TypeId;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use declarations::description;
-pub use error::Error;
+pub use error::BuildError;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Image;
@@ -31,7 +28,7 @@ use harness_core::ToolError;
 use harness_core::ToolOutput;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
-use harness_core::schema_for;
+use harness_core::input_schema_for;
 pub use limits::Limits;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -66,7 +63,7 @@ pub struct CodeTool {
 impl CodeTool {
     /// A builder for a code tool that runs programs in `vm`.
     pub fn builder(vm: Arc<Vm>) -> CodeToolBuilder {
-        CodeToolBuilder { vm, name: "code".into(), tools: Vec::new(), code_tools: Vec::new() }
+        CodeToolBuilder { vm, name: "code".into(), tools: Vec::new() }
     }
 }
 
@@ -75,8 +72,6 @@ pub struct CodeToolBuilder {
     vm: Arc<Vm>,
     name: String,
     tools: Vec<Arc<dyn DynTool>>,
-    /// The code tools among `tools`, which `build` refuses.
-    code_tools: Vec<String>,
 }
 
 impl CodeToolBuilder {
@@ -86,46 +81,30 @@ impl CodeToolBuilder {
         self
     }
 
-    /// Let programs call `tool`. [`build`](Self::build) fails for a code tool, which runs only
-    /// when the model calls it.
-    pub fn tool<T: Tool>(mut self, tool: Arc<T>) -> Self {
-        if TypeId::of::<T>() == TypeId::of::<CodeTool>() {
-            self.code_tools.push(Tool::name(&*tool).to_string());
-        }
+    /// Let programs call `tool`. A code tool given here is declared like any other, but every
+    /// call a program makes to it is refused, as a code tool runs only when the model calls it.
+    pub fn tool(mut self, tool: Arc<dyn DynTool>) -> Self {
         self.tools.push(tool);
         self
     }
 
-    /// Let programs call `tool`, whose schemas are known only at run time.
-    pub fn dyn_tool(mut self, tool: Arc<dyn DynTool>) -> Self {
-        self.tools.push(tool);
-        self
-    }
-
-    /// The code tool. Fails if a name is empty or longer than 128 bytes, two tools share a name,
-    /// or a tool is a code tool.
-    pub fn build(self) -> Result<CodeTool, Error> {
+    /// The code tool. Fails if a name is empty or longer than 128 bytes, or the tools do not form
+    /// a [`ToolSet`].
+    pub fn build(self) -> Result<CodeTool, BuildError> {
         check_name(&self.name)?;
-        if let Some(name) = self.code_tools.into_iter().next() {
-            return Err(Error::CodeTool(name));
-        }
         let names = self.tools.iter().map(|tool| tool.name().to_string()).collect::<Vec<_>>();
-        let mut seen = HashSet::new();
         for name in &names {
             check_name(name)?;
-            if !seen.insert(name) {
-                return Err(Error::DuplicateTool(name.clone()));
-            }
         }
-        let description = description(&self.tools);
-        let tools = Arc::new(ToolSet::new(self.tools));
-        Ok(CodeTool { vm: self.vm, name: self.name, tools, description, names })
+        let description = description(&self.tools, self.vm.limits());
+        let tools = ToolSet::new(self.tools).map_err(BuildError::Tools)?;
+        Ok(CodeTool { vm: self.vm, name: self.name, tools: Arc::new(tools), description, names })
     }
 }
 
-fn check_name(name: &str) -> Result<(), Error> {
+fn check_name(name: &str) -> Result<(), BuildError> {
     if name.is_empty() || name.len() > MAX_NAME_BYTES {
-        return Err(Error::ToolName(name.into()));
+        return Err(BuildError::ToolName(name.into()));
     }
     Ok(())
 }
@@ -143,9 +122,9 @@ pub struct CodeInput {
 
 /// What a [`CodeTool`] run showed: the header, the program's text and images in order, its
 /// `console` lines and the host's notices, as text and images.
-pub struct ScriptOutput(Vec<Part>);
+pub struct CodeOutput(Vec<Part>);
 
-impl ToolOutput for ScriptOutput {
+impl ToolOutput for CodeOutput {
     fn schema() -> Value {
         serde_json::json!({"type": "array", "items": {"anyOf": [{"type": "string"}, <Image as ToolOutput>::schema()]}})
     }
@@ -154,10 +133,9 @@ impl ToolOutput for ScriptOutput {
     }
 }
 
-#[async_trait]
 impl Tool for CodeTool {
     type Input = CodeInput;
-    type Output = ScriptOutput;
+    type Output = CodeOutput;
 
     fn name(&self) -> &str {
         &self.name
@@ -167,7 +145,7 @@ impl Tool for CodeTool {
     }
     fn schema(&self) -> Value {
         let limits = self.vm.limits();
-        let mut schema = schema_for::<CodeInput>();
+        let mut schema = input_schema_for::<CodeInput>();
         let properties = &mut schema["properties"];
         // `maxLength` counts characters and the limit bytes, so it can only be an upper bound.
         properties["source"]["maxLength"] = limits.source_bytes.into();
@@ -180,7 +158,7 @@ impl Tool for CodeTool {
         properties["timeout_ms"]["maximum"] = (limits.timeout.as_millis() as u64).into();
         schema
     }
-    async fn call(&self, input: CodeInput, cx: Cx) -> Result<ScriptOutput, ToolError> {
+    async fn call(&self, input: CodeInput, cx: Cx) -> Result<CodeOutput, ToolError> {
         if cx.tool_depth() > 0 {
             return Err(ToolError::message(format!(
                 "`{}` is a code tool, which runs only when the model calls it",
@@ -200,6 +178,6 @@ impl Tool for CodeTool {
                     ))
                 })?,
         };
-        self.vm.run(&input.source, &self.names, &self.tools, cx, timeout).await.map(ScriptOutput)
+        self.vm.run(&input.source, &self.names, &self.tools, cx, timeout).await.map(CodeOutput)
     }
 }

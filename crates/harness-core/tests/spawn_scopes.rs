@@ -163,7 +163,7 @@ async fn a_stopped_calls_sub_agents_finish_before_its_cancelled_result() {
     assert!(child_finished < appended_at(&records, handle.id(), Role::Tool));
     let history = project(records);
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
-    assert_eq!(text_of(&result.unwrap().content), "cancelled");
+    assert_eq!(render_text(&result.unwrap().content), "cancelled");
 }
 
 /// Once cancelled, says so and takes a while to stop.
@@ -219,7 +219,7 @@ async fn a_call_that_returned_keeps_its_result_when_cancelled_while_its_sub_agen
 
     let history = project(journal.records());
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
-    assert_eq!(text_of(&result.unwrap().content), "committed");
+    assert_eq!(render_text(&result.unwrap().content), "committed");
 }
 
 /// Dispatches under a timeout that expires while the call is still running, then waits for the

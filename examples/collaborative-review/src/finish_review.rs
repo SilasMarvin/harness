@@ -1,17 +1,14 @@
-use async_trait::async_trait;
 use harness_core::Cx;
 use harness_core::Message;
 use harness_core::Role;
 use harness_core::Tool;
 use harness_core::ToolError;
 use harness_core::ToolUse;
-use harness_tools::Error as ToolsError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 pub struct FinishReviewTool;
 
-#[async_trait]
 impl Tool for FinishReviewTool {
     type Input = FinishArgs;
     type Output = String;
@@ -27,10 +24,7 @@ impl Tool for FinishReviewTool {
     async fn call(&self, input: FinishArgs, _cx: Cx) -> harness_core::Result<String, ToolError> {
         let FinishArgs { summary } = input;
         if summary.trim().is_empty() {
-            return Err(ToolsError::InvalidArguments {
-                message: "summary must be non-empty".into(),
-            }
-            .into());
+            return Err(ToolError::message("summary must be non-empty"));
         }
         Ok(format!("review complete: {summary}"))
     }

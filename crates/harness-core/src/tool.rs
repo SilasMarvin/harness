@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
+use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -12,8 +13,9 @@ use crate::content::Content;
 use crate::content::Image;
 use crate::content::Json;
 use crate::content::Text;
-use crate::content::block_type;
+use crate::content::render_text;
 use crate::context::Cx;
+use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
 use crate::provider::ToolSpec;
@@ -26,6 +28,11 @@ use crate::provider::ToolSpec;
 /// The model sees those schemas, including each field's description, which is its `///` doc
 /// comment: write them for the model, and use `//` for notes it should not see.
 /// `#[schemars(description = "…")]` gives a field a description other than its doc comment.
+///
+/// This is how to write a typed tool; implement [`DynTool`] directly only for a tool whose schemas
+/// are known only at run time. Implement [`call`](Self::call) as a plain `async fn`, without
+/// `#[async_trait]` (unlike [`DynTool`]), whose future must be `Send`. With both traits in scope,
+/// a method both declare is ambiguous (E0034): write `Tool::schema(&tool)`, not `tool.schema()`.
 ///
 /// ```
 /// # use harness_core::{Cx, Result, Tool, ToolError};
@@ -44,7 +51,6 @@ use crate::provider::ToolSpec;
 ///
 /// struct Adder;
 ///
-/// #[async_trait::async_trait]
 /// impl Tool for Adder {
 ///     type Input = Add;
 ///     type Output = Sum;
@@ -59,17 +65,17 @@ use crate::provider::ToolSpec;
 ///     }
 /// }
 /// ```
-#[async_trait]
 pub trait Tool: Send + Sync + 'static {
     /// What the model passes, which must deserialize from a JSON object: model APIs take only an
-    /// object as a tool's input, so a tool without arguments takes `struct Empty {}`, not `()`.
+    /// object as a tool's input, so a tool without arguments takes [`Empty`], not `()`.
     /// Arguments that do not deserialize into it fail the call with an error result reading
     /// `invalid arguments: …`, before [`call`](Self::call) runs.
     type Input: DeserializeOwned + JsonSchema + Send + 'static;
     /// What a successful call returns.
     type Output: ToolOutput;
 
-    /// The name the model calls the tool by. Unique within an agent.
+    /// The name the model calls the tool by. Unique within an agent: a [`ToolSet`] refuses two
+    /// tools with one name.
     fn name(&self) -> &str;
     /// What the tool does and when to use it, shown to the model.
     fn description(&self) -> &str;
@@ -77,12 +83,22 @@ pub trait Tool: Send + Sync + 'static {
     /// Override it to add what only this instance knows, such as a configured maximum, without
     /// admitting input that [`Input`](Self::Input) rejects.
     fn schema(&self) -> Value {
-        schema_for::<Self::Input>()
+        input_schema_for::<Self::Input>()
     }
     /// Run the tool. A [`ToolError::Failed`] is the error result its caller sees: the model, or
     /// a tool that called it with [`Cx::invoke_tool`].
-    async fn call(&self, input: Self::Input, cx: Cx) -> Result<Self::Output, ToolError>;
+    fn call(
+        &self,
+        input: Self::Input,
+        cx: Cx,
+    ) -> impl Future<Output = Result<Self::Output, ToolError>> + Send;
 }
+
+/// The input of a tool that takes no arguments: an empty JSON object. It rejects unknown fields,
+/// so a call that passes any argument fails with `invalid arguments: …`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
 
 /// What a tool returns, and what a failed call shows. The model sees it as content blocks, and a
 /// program calling the tool receives it as [`to_json`](Self::to_json) gives it, which the tool's
@@ -196,39 +212,9 @@ impl Clone for Part {
 }
 
 impl std::fmt::Display for ToolValue {
-    /// The value as text: a string as itself, other JSON compactly, a text block as its text,
-    /// any other block as a placeholder naming its type, and a list one part per line.
+    /// The content the model sees, as [`render_text`] shows it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ToolValue::Json(value) => fmt_json(value, f),
-            ToolValue::Block(block) => fmt_block(block.as_ref(), f),
-            ToolValue::Parts(parts) => {
-                for (i, part) in parts.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str("\n")?;
-                    }
-                    match part {
-                        Part::Json(value) => fmt_json(value, f)?,
-                        Part::Block(block) => fmt_block(block.as_ref(), f)?,
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-fn fmt_json(value: &Value, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match value {
-        Value::String(text) => f.write_str(text),
-        value => write!(f, "{value}"),
-    }
-}
-
-fn fmt_block(block: &dyn Block, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match block.as_any().downcast_ref::<Text>() {
-        Some(text) => f.write_str(&text.text),
-        None => write!(f, "[{} block]", block_type(block)),
+        f.write_str(&render_text(&self.clone().into_content()))
     }
 }
 
@@ -310,23 +296,12 @@ impl ToolOutput for ToolValue {
     }
 }
 
-/// The JSON Schema (draft 7) of a tool's input `T`: [`input_schema_for`], with `"type": "object"`
-/// given to a root that has no `type` of its own, as an internally tagged enum's. Model APIs take
-/// only an object as a tool's input, so `T` must deserialize from a JSON object.
-pub fn schema_for<T: JsonSchema>() -> Value {
-    let mut schema = input_schema_for::<T>();
-    if let Some(fields) = schema.as_object_mut() {
-        fields.entry("type").or_insert_with(|| "object".into());
-    }
-    schema
-}
-
 /// The JSON Schema (draft 7) of the values `T` deserializes from, whatever their JSON type:
 /// subschemas inlined, and without the `$schema`, `title` and top-level `description` keywords,
 /// which name and document the Rust type rather than its use. Descriptions come from doc
-/// comments, with their line wrapping undone. Use it for a value the model writes that is not a
-/// tool's input, such as a reply parsed as `T`. A tool's input takes [`schema_for`], and a tool's
-/// output, which the model reads rather than writes, takes [`output_schema_for`].
+/// comments, with their line wrapping undone. A tool's input schema is this, and so is that of
+/// any other value the model writes, such as a reply parsed as `T`; a tool's output, which the
+/// model reads rather than writes, takes [`output_schema_for`].
 pub fn input_schema_for<T: JsonSchema>() -> Value {
     generate::<T>(SchemaSettings::draft07())
 }
@@ -404,7 +379,8 @@ fn unwrapped(text: &str) -> String {
 /// not known until run time, such as one that forwards to a remote server.
 #[async_trait]
 pub trait DynTool: Send + Sync {
-    /// The name the model calls the tool by. Unique within an agent.
+    /// The name the model calls the tool by. Unique within an agent: a [`ToolSet`] refuses two
+    /// tools with one name.
     fn name(&self) -> &str;
     /// What the tool does and when to use it, shown to the model.
     fn description(&self) -> &str;
@@ -447,17 +423,36 @@ pub struct ToolSet {
 }
 
 impl ToolSet {
-    /// A set holding `tools`.
-    pub fn new(tools: Vec<Arc<dyn DynTool>>) -> Self {
-        let specs = tools
-            .iter()
-            .map(|t| ToolSpec {
-                name: t.name().to_string(),
-                description: t.description().to_string(),
-                schema: t.schema(),
-            })
-            .collect();
-        Self { inner: tools, specs }
+    /// A set holding `tools`. Model APIs take only an object as a tool's input, so a spec's
+    /// schema is given `"type": "object"` when its root has no `type` of its own, as an
+    /// internally tagged enum's or a remote tool's `anyOf`. Fails with [`Error::InvalidTools`] if
+    /// two tools share a name, or a tool's input schema has any other `type` or is not a JSON
+    /// object at all, as a boolean schema such as `true` is not; an agent given such tools fails
+    /// to spawn with it.
+    pub fn new(tools: Vec<Arc<dyn DynTool>>) -> Result<Self> {
+        let mut specs: Vec<ToolSpec> = Vec::with_capacity(tools.len());
+        for tool in &tools {
+            let name = tool.name().to_string();
+            if specs.iter().any(|seen| seen.name == name) {
+                return Err(Error::InvalidTools(format!("two tools are named `{name}`")));
+            }
+            let mut schema = tool.schema();
+            let Some(fields) = schema.as_object_mut() else {
+                return Err(Error::InvalidTools(format!(
+                    "tool `{name}` has the input schema {schema}, but a tool's input schema must \
+                     be a JSON object"
+                )));
+            };
+            let kind = fields.entry("type").or_insert_with(|| "object".into());
+            if kind != "object" {
+                return Err(Error::InvalidTools(format!(
+                    "tool `{name}` takes input of type {kind}, but a tool's input must be a JSON \
+                     object (`Empty` for a tool without arguments)"
+                )));
+            }
+            specs.push(ToolSpec { name, description: tool.description().to_string(), schema });
+        }
+        Ok(Self { inner: tools, specs })
     }
 
     /// Every tool's [`ToolSpec`], in the order the tools were given.

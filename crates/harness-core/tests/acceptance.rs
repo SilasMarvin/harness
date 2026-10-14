@@ -33,7 +33,7 @@ use harness_core::ToolInvoke;
 use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_core::project;
-use harness_core::text_of;
+use harness_core::render_text;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -427,7 +427,7 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        .map(|r| (r.id.clone(), text_of(&r.content), r.is_error))
+        .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
         .collect();
     results.sort();
     assert_eq!(
@@ -435,7 +435,7 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
         vec![
             ("c1".into(), "echoed: hi".into(), false),
             ("c2".into(), "noon".into(), false),
-            ("c3".into(), "unknown tool: ghost".into(), true),
+            ("c3".into(), "unknown tool: ghost; the available tools are echo".into(), true),
         ]
     );
 }
@@ -511,7 +511,7 @@ async fn runtime_extensions_reach_tools_in_every_agent() {
         .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
         .find(|r| r.id == "c1")
         .unwrap();
-    assert_eq!(text_of(&greeting.content), "hello");
+    assert_eq!(render_text(&greeting.content), "hello");
 
     let (sub_text, sub_error) = last_tool_result(&sub_provider);
     assert!(!sub_error);
@@ -546,7 +546,7 @@ fn last_tool_result(provider: &ScriptedProvider) -> (String, bool) {
     let requests = provider.requests();
     let last = requests.last().unwrap().messages.last().unwrap().clone();
     let result = last.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
-    (text_of(&result.content), result.is_error)
+    (render_text(&result.content), result.is_error)
 }
 
 #[test]

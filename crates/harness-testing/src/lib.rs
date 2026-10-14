@@ -249,7 +249,6 @@ pub struct EchoInput {
     pub text: String,
 }
 
-#[async_trait]
 impl Tool for EchoTool {
     type Input = EchoInput;
     type Output = String;
@@ -474,13 +473,11 @@ mod tests {
     }
 
     fn results(ids: &[&str]) -> Arc<Message> {
-        let content = ids
+        let results = ids
             .iter()
-            .map(|id| {
-                Box::new(ToolResult { id: (*id).into(), content: Vec::new(), is_error: false }) as _
-            })
+            .map(|id| ToolResult { id: (*id).into(), content: Vec::new(), is_error: false })
             .collect();
-        Arc::new(Message::tool_results(content))
+        Arc::new(Message::tool_results(results))
     }
 
     #[test]

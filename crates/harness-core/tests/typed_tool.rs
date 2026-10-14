@@ -44,7 +44,6 @@ struct SearchTool {
     ran: AtomicBool,
 }
 
-#[async_trait]
 impl Tool for SearchTool {
     type Input = Search;
     type Output = Hits;
@@ -103,7 +102,6 @@ struct Nothing {}
 /// Returns a clone of its value.
 struct Fixed<O>(O);
 
-#[async_trait]
 impl<O: ToolOutput + Clone + Sync> Tool for Fixed<O> {
     type Input = Nothing;
     type Output = O;
@@ -174,7 +172,6 @@ async fn a_result_that_does_not_serialize_fails_the_call() {
 /// Searches with a configured maximum for `limit`.
 struct Configured(u32);
 
-#[async_trait]
 impl Tool for Configured {
     type Input = Search;
     type Output = Hits;
@@ -185,7 +182,7 @@ impl Tool for Configured {
         "Search."
     }
     fn schema(&self) -> Value {
-        let mut schema = schema_for::<Search>();
+        let mut schema = input_schema_for::<Search>();
         schema["properties"]["limit"]["maximum"] = self.0.into();
         schema
     }
@@ -196,14 +193,13 @@ impl Tool for Configured {
 
 #[test]
 fn a_tool_can_refine_its_derived_schema() {
-    let tools = ToolSet::new(vec![Arc::new(Configured(5))]);
+    let tools = ToolSet::new(vec![Arc::new(Configured(5))]).unwrap();
     assert_eq!(tools.specs()[0].schema["properties"]["limit"]["maximum"], 5);
 }
 
 /// Fails with text and an image.
 struct Shows;
 
-#[async_trait]
 impl Tool for Shows {
     type Input = Nothing;
     type Output = String;
@@ -259,7 +255,7 @@ fn an_output_schema_describes_what_the_output_serializes_to() {
         schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(required, ["out"]);
     assert!(schema["properties"].get("in").is_none());
-    let input = schema_for::<Asymmetric>();
+    let input = input_schema_for::<Asymmetric>();
     assert!(input["properties"].get("in").is_some());
 }
 
@@ -273,10 +269,13 @@ enum Choice {
 }
 
 #[test]
-fn an_input_schema_is_always_an_object() {
-    let schema = schema_for::<Choice>();
-    assert_eq!(schema["type"], "object");
-    assert!(schema.get("oneOf").is_some());
+fn a_spec_gives_an_input_schema_without_a_type_the_object_type() {
+    let schema = input_schema_for::<Choice>();
+    assert!(schema.get("type").is_none() && schema.get("oneOf").is_some());
+    let tools = ToolSet::new(vec![Arc::new(Remote(schema.clone()))]).unwrap();
+    let spec = &tools.specs()[0].schema;
+    assert_eq!(spec["type"], "object");
+    assert_eq!(spec["oneOf"], schema["oneOf"]);
 }
 
 /// Documented with a list and a multi-line default.
@@ -302,7 +301,7 @@ fn two_lines() -> String {
 
 #[test]
 fn descriptions_are_unwrapped_but_lists_and_data_are_kept() {
-    let schema = schema_for::<Documented>();
+    let schema = input_schema_for::<Documented>();
     let choice = &schema["properties"]["choice"];
     assert_eq!(choice["description"], "Pick one:\n- first\n- second\n\nWrapped paragraph.");
     assert_eq!(choice["default"], "a\nb");
@@ -316,8 +315,6 @@ fn runtime_errors_stop_a_call_only_when_it_was_cancelled_or_shut_down() {
     let journal = ToolError::from(Error::Journal("disk full".into()));
     assert!(matches!(&journal, ToolError::Failed(_)), "{journal:?}");
     assert!(journal.to_string().contains("disk full"));
-    let io = ToolError::from(std::io::Error::other("missing"));
-    assert!(matches!(&io, ToolError::Failed(_)) && io.to_string() == "missing");
 }
 
 #[test]
@@ -325,14 +322,18 @@ fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
     let value = ToolValue::block(Text { text: "hi".into() });
     assert_eq!(value.to_json().unwrap(), json!({"type": "text", "text": "hi"}));
     assert_eq!(value.to_string(), "hi");
-    let image = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
-    let image = ToolValue::from(image);
+    let json = ToolValue::block(Json { value: json!({"a": 1}) });
+    assert_eq!(json.to_string(), ToolValue::Json(json!({"a": 1})).to_string());
+    let png = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+    let image = ToolValue::from(png.clone());
     assert_eq!(
         image.to_json().unwrap(),
         json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="})
     );
-    assert_eq!(image.to_string(), "[image block]");
+    assert_eq!(image.to_string(), "");
     assert!(image.into_content()[0].as_any().is::<Image>());
+    let parts = ToolValue::Parts(vec![Part::text("a"), png.into(), Part::text("b")]);
+    assert_eq!(parts.to_string(), "a\nb");
 }
 
 #[tokio::test]
@@ -346,4 +347,118 @@ async fn a_tool_can_return_parts_or_decide_its_shape_as_it_runs() {
     let decided = value_of(ToolValue::text("either")).await.unwrap();
     assert_eq!(decided.to_json().unwrap(), json!("either"));
     assert_eq!(<ToolValue as ToolOutput>::schema(), json!({}));
+}
+
+/// Takes `()`, whose schema is `{"type": "null"}`.
+struct TakesUnit;
+
+impl Tool for TakesUnit {
+    type Input = ();
+    type Output = String;
+    fn name(&self) -> &str {
+        "unit"
+    }
+    fn description(&self) -> &str {
+        "Take nothing, wrongly."
+    }
+    async fn call(&self, _input: (), _cx: Cx) -> Result<String, ToolError> {
+        Ok(String::new())
+    }
+}
+
+/// A tool whose input schema is given at run time.
+struct Remote(Value);
+
+#[async_trait]
+impl DynTool for Remote {
+    fn name(&self) -> &str {
+        "remote"
+    }
+    fn description(&self) -> &str {
+        "Forward to a remote server."
+    }
+    fn schema(&self) -> Value {
+        self.0.clone()
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn call(&self, _input: Value, _cx: Cx) -> Result<ToolValue, ToolError> {
+        Ok(ToolValue::text(""))
+    }
+}
+
+#[test]
+fn a_tool_set_rejects_shared_names_and_inputs_that_are_not_objects() {
+    let error =
+        ToolSet::new(vec![Arc::new(SearchTool::default()), Arc::new(Configured(5))]).err().unwrap();
+    assert!(matches!(&error, Error::InvalidTools(why) if why == "two tools are named `search`"));
+
+    let error = ToolSet::new(vec![Arc::new(TakesUnit)]).err().unwrap();
+    assert!(error.to_string().contains("tool `unit` takes input of type \"null\""), "{error}");
+    let error = ToolSet::new(vec![Arc::new(Remote(json!({"type": "string"})))]).err().unwrap();
+    assert!(error.to_string().contains("must be a JSON object"), "{error}");
+    for boolean in [true, false] {
+        let error = ToolSet::new(vec![Arc::new(Remote(json!(boolean)))]).err().unwrap();
+        assert!(matches!(&error, Error::InvalidTools(_)), "{error}");
+        assert!(error.to_string().contains("input schema must be a JSON object"), "{error}");
+    }
+
+    let untyped = json!({"anyOf": [{"type": "object"}, {"type": "object"}]});
+    let tools = ToolSet::new(vec![Arc::new(Remote(untyped.clone()))]).unwrap();
+    let mut typed = untyped.clone();
+    typed["type"] = "object".into();
+    assert_eq!(tools.specs()[0].schema, typed);
+    assert_eq!(tools.get("remote").unwrap().schema(), untyped);
+}
+
+#[tokio::test]
+async fn an_agent_whose_tools_share_a_name_does_not_spawn() {
+    let harness = Harness::builder().build();
+    let provider = harness_testing::ScriptedProvider::new([]);
+    let agent = Agent::new(provider.clone(), Arc::new(common::ToolLoop))
+        .tool(Arc::new(SearchTool::default()))
+        .tool(Arc::new(Configured(5)));
+    let error = harness.spawn(agent).prompt("go").execute().await.err().unwrap();
+    assert!(matches!(&error, Error::InvalidTools(why) if why.contains("`search`")), "{error}");
+    assert!(provider.requests().is_empty());
+    harness.shutdown().await;
+}
+
+/// Takes no arguments.
+struct Clock;
+
+impl Tool for Clock {
+    type Input = Empty;
+    type Output = u64;
+    fn name(&self) -> &str {
+        "now"
+    }
+    fn description(&self) -> &str {
+        "The time."
+    }
+    async fn call(&self, _input: Empty, _cx: Cx) -> Result<u64, ToolError> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn an_empty_input_is_an_object_without_fields() {
+    assert_eq!(
+        input_schema_for::<Empty>(),
+        json!({"type": "object", "additionalProperties": false})
+    );
+    let harness = Harness::builder().build();
+    let value = DynTool::call(&Clock, json!({}), Cx::for_test(&harness)).await.unwrap();
+    assert_eq!(value.to_json().unwrap(), json!(0));
+    let error = DynTool::call(&Clock, json!({"zone": "utc"}), Cx::for_test(&harness)).await;
+    assert!(error.unwrap_err().to_string().starts_with("invalid arguments: unknown field"));
+    harness.shutdown().await;
+}
+
+#[test]
+fn any_error_becomes_a_failure_showing_its_message() {
+    let error = "rust".parse::<u32>().map_err(ToolError::message).unwrap_err();
+    assert!(matches!(&error, ToolError::Failed(ToolValue::Json(Value::String(_)))), "{error:?}");
+    assert_eq!(error.to_string(), "invalid digit found in string");
 }

@@ -205,11 +205,11 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_fails_if_that_turn_fai
                 input: json!({"text": "x"}),
             })],
         )),
-        Arc::new(harness_core::Message::tool_results(vec![Box::new(harness_core::ToolResult {
+        Arc::new(harness_core::Message::tool_results(vec![harness_core::ToolResult {
             id: "c1".into(),
             content: text("interrupted"),
             is_error: true,
-        })])),
+        }])),
     ];
     let provider = ScriptedProvider::new(vec![Step::text("seed answered")]);
     let agent = Agent::new(provider.clone(), Arc::new(Service::new()));
@@ -289,7 +289,7 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
         .unwrap();
     let reply =
         harness.endpoint().request(&resumed.address(), text("two"), Duration::from_secs(3)).await;
-    assert_eq!(harness_core::text_of(reply.unwrap().content()), "two answered");
+    assert_eq!(harness_core::render_text(reply.unwrap().content()), "two answered");
     resumed.close();
     assert_eq!(resumed.join().await.unwrap().text(), "two answered");
     assert_eq!(provider.calls(), 1);

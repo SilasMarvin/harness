@@ -82,11 +82,6 @@ impl Agent {
         self
     }
 
-    /// The agent's tools.
-    pub fn tools(&self) -> &[Arc<dyn crate::tool::DynTool>] {
-        &self.tools
-    }
-
     /// Wrap this agent's spawn chain in `m`, inside the runtime's layers.
     pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
         self.spawn_mw.push(m);
@@ -221,7 +216,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         if shared.tasks.is_closed() {
             return Err(Error::ShutDown);
         }
-        let tools = Arc::new(ToolSet::new(tools));
+        let tools = Arc::new(ToolSet::new(tools)?);
 
         let scope = req.parent_scope.child();
         let mailbox = match req.inbox {
