@@ -40,6 +40,8 @@ use harness_middleware::Approval;
 use harness_middleware::Approver;
 use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -346,7 +348,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     let trace = Arc::new(Trace::default());
     let child = Agent::new(
         Arc::new(ScriptedProvider::new([Step::text("child done"), Step::text("child done")])),
-        Arc::new(harness_policies::Chat::new(NonZeroUsize::new(16).unwrap())),
+        Arc::new(harness_policies::Chat::new(turns())),
     )
     .layer_model(Arc::new(ChildModel(trace.clone(), Some(Arc::new(Barrier::new(2))))));
     let task: Arc<dyn DynTool> =
@@ -375,7 +377,7 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     let trace = Arc::new(Trace::default());
     let child = Agent::new(
         Arc::new(ScriptedProvider::new([])),
-        Arc::new(harness_policies::Chat::new(NonZeroUsize::new(16).unwrap())),
+        Arc::new(harness_policies::Chat::new(turns())),
     )
     .layer_model(Arc::new(ChildModel(trace.clone(), None)));
     let mut tools = local(&["wait_child"], trace.clone());
@@ -639,4 +641,12 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
         "the call waited for the program to await it: finished after {finished:?}"
     );
     Ok(())
+}
+
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    }
 }

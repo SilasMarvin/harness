@@ -24,7 +24,9 @@ use harness_core::ToolResult;
 use harness_core::render_text;
 use harness_policies::Action;
 use harness_policies::Chat;
-use harness_policies::next_action;
+use harness_policies::OnMaxTokens;
+use harness_policies::TurnLoop;
+use harness_policies::Turns;
 use harness_skills::BuildError;
 use harness_skills::Skill;
 use harness_skills::Skills;
@@ -81,7 +83,7 @@ fn results(request: &Request) -> Vec<&ToolResult> {
 async fn initial_request(skills: &Skills, base: &str) -> Request {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .instructions(skills.instructions(base))
         .tool(Arc::new(skills.clone()));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -100,7 +102,7 @@ async fn descriptions_are_in_one_system_prompt_and_bodies_load_only_when_read() 
         Step::text("done"),
     ]));
     let skills = catalog(false, REVIEW);
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .instructions(skills.instructions("Base instructions."))
         .tool(Arc::new(skills));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -216,12 +218,9 @@ async fn an_empty_catalog_blank_and_duplicate_names_and_a_second_reader_are_erro
         BuildError::DuplicateName("review".into())
     );
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let agent = Agent::new(
-        Arc::new(ScriptedProvider::new([])),
-        Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
-    )
-    .tool(Arc::new(catalog(false, REVIEW)))
-    .tool(Arc::new(changed_catalog()));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Chat::new(turns())))
+        .tool(Arc::new(catalog(false, REVIEW)))
+        .tool(Arc::new(changed_catalog()));
     let spawned = harness.spawn(agent).prompt("go").execute().await;
     assert!(matches!(spawned, Err(harness_core::Error::InvalidTools(_))));
     harness.shutdown().await;
@@ -235,7 +234,7 @@ async fn the_reader_sits_beside_the_agents_other_tools() {
         Step::text("done"),
     ]));
     let skills = catalog(false, REVIEW);
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .tool(Arc::new(EchoTool))
         .instructions(skills.instructions("base"))
         .tool(Arc::new(skills));
@@ -269,20 +268,18 @@ async fn main_and_sub_agent_catalogs_are_isolated_even_for_the_same_skill_name()
         Step::tool_call("worker-unknown", "read_skill", json!({"name": "delegate"})),
         Step::text("worker done"),
     ]));
-    let worker =
-        Agent::new(worker_provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-            .instructions(worker_skills.instructions("worker"))
-            .tool(Arc::new(worker_skills));
+    let worker = Agent::new(worker_provider.clone(), Arc::new(Chat::new(turns())))
+        .instructions(worker_skills.instructions("worker"))
+        .tool(Arc::new(worker_skills));
     let main_provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("main-known", "read_skill", json!({"name": "plan"})),
         Step::tool_call("spawn-worker", "task", json!({"prompt": "do the task"})),
         Step::text("main done"),
     ]));
-    let main =
-        Agent::new(main_provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-            .instructions(main_skills.instructions("main"))
-            .tool(Arc::new(main_skills))
-            .tool(Arc::new(TaskTool::new("task", "Hand a task to the worker.", worker)));
+    let main = Agent::new(main_provider.clone(), Arc::new(Chat::new(turns())))
+        .instructions(main_skills.instructions("main"))
+        .tool(Arc::new(main_skills))
+        .tool(Arc::new(TaskTool::new("task", "Hand a task to the worker.", worker)));
     let mut handle = harness.spawn(main).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "main done");
     let main_requests = main_provider.requests();
@@ -322,7 +319,7 @@ async fn cloned_agents_and_resume_keep_one_journaled_index_and_restore_the_reade
         Step::text("clone"),
     ]));
     let skills = catalog(false, REVIEW);
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .instructions(skills.instructions("base"))
         .tool(Arc::new(skills));
     let mut first = harness.spawn(agent.clone()).prompt("go").execute().await.unwrap();
@@ -351,7 +348,7 @@ async fn journaled_history() -> (Arc<MemoryJournal>, AgentId, Vec<Arc<Message>>)
         Step::text("original answer"),
     ]));
     let skills = catalog(false, REVIEW);
-    let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let agent = Agent::new(provider, Arc::new(Chat::new(turns())))
         .instructions(skills.instructions("old base"))
         .tool(Arc::new(skills));
     let mut handle = harness.spawn(agent).prompt("original request").execute().await.unwrap();
@@ -380,7 +377,7 @@ async fn changed_skills_after_restart_restore_the_reader_and_apply_the_new_promp
     ]));
     let skills = changed_catalog();
     let instructions = skills.instructions("new base");
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .instructions(instructions.clone())
         .tool(Arc::new(skills));
     let mut handle = harness.resume(id, agent).prompt("continue").execute().await.unwrap();
@@ -449,7 +446,7 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
         Step::tool_call("new-skill", "read_skill", json!({"name": "build"})),
         Step::text("migrated"),
     ]));
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .tool(Arc::new(skills.clone()))
         .layer_context(Arc::new(RefreshInstructions {
             text: instructions.clone(),
@@ -485,8 +482,7 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
     let restarted = Harness::builder(journal.clone()).build();
     let next_provider = Arc::new(ScriptedProvider::new([Step::text("next answer")]));
     let next_agent =
-        Agent::new(next_provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-            .tool(Arc::new(skills));
+        Agent::new(next_provider.clone(), Arc::new(Chat::new(turns()))).tool(Arc::new(skills));
     let mut next_handle =
         restarted.resume(id, next_agent).prompt("next request").execute().await.unwrap();
     next_handle.join().await.unwrap();
@@ -522,7 +518,7 @@ async fn explicit_catalog_revision_refreshes_loaded_bodies_once_without_cache_ch
         Step::text("next answer"),
     ]));
     let make_agent = || {
-        Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+        Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
             .tool(Arc::new(skills.clone()))
             .layer_context(Arc::new(RefreshInstructions {
                 text: instructions.clone(),
@@ -573,13 +569,15 @@ impl Policy for RolePrompt {
     }
 
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        let turns = turns();
+        let mut run = TurnLoop::new(&turns);
         loop {
             let mut request = session.build_request().await?;
             request
                 .messages
                 .insert(0, Arc::new(Message::system(self.0.instructions("policy role"))));
-            let outcome = session.step(request, NonZeroUsize::new(16).unwrap()).await?;
-            if let Action::Finish = next_action(&outcome)? {
+            let outcome = session.step(request, turns.max_tool_concurrency).await?;
+            if let Action::Finish = run.next_action(session, &outcome).await? {
                 return Ok(outcome.message);
             }
         }
@@ -640,4 +638,12 @@ async fn a_policy_owned_prompt_refreshes_on_resume_without_touching_history() {
             .any(|record| matches!(*record.event, Event::ContextCheckpoint(_)))
     );
     restarted.shutdown().await;
+}
+
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    }
 }

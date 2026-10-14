@@ -4,6 +4,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::NoopJournal;
 use harness_core::*;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_testing::ScriptedProvider;
 
 struct CountPreparation(Arc<std::sync::atomic::AtomicUsize>);
@@ -21,12 +23,10 @@ impl Middleware<ContextUpdate> for CountPreparation {
 #[tokio::test]
 async fn every_reference_policy_runs_context_layers_before_sampling() {
     let policies: Vec<Arc<dyn Policy>> = vec![
-        Arc::new(harness_policies::Chat::new(NonZeroUsize::new(16).unwrap())),
-        Arc::new(harness_policies::Service::new(NonZeroUsize::new(16).unwrap())),
-        Arc::new(harness_policies::Collaborative::new(NonZeroUsize::new(16).unwrap())),
-        Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new(
-            NonZeroUsize::new(16).unwrap(),
-        )),
+        Arc::new(harness_policies::Chat::new(turns())),
+        Arc::new(harness_policies::Service::new(turns())),
+        Arc::new(harness_policies::Collaborative::new(turns())),
+        Arc::new(harness_policies::StructuredOutput::<serde_json::Value>::new(turns())),
     ];
     for policy in policies {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -46,5 +46,13 @@ async fn every_reference_policy_runs_context_layers_before_sampling() {
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(provider.calls(), 1);
         harness.shutdown().await;
+    }
+}
+
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     }
 }

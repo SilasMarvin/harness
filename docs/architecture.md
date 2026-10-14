@@ -233,7 +233,11 @@ let harness = Harness::builder(journal)    // durable history
     .build();
 let events = harness.subscribe(NonZeroUsize::new(1024).unwrap()); // every event from now on
 
-let chat = Chat::new(NonZeroUsize::new(16).unwrap());   // up to 16 tool calls at once
+let chat = Chat::new(Turns {
+    on_max_tokens: OnMaxTokens::Fail,                       // a cut-off reply fails the agent
+    max_turns: NonZeroU32::new(32),                         // at most 32 model calls per prompt
+    max_tool_concurrency: NonZeroUsize::new(16).unwrap(),   // up to 16 tool calls at once
+});
 let agent = Agent::new(provider, Arc::new(chat))
     .tool(Arc::new(ReadFileTool::new(std::env::current_dir()?, ReadFileOptions::default())?))
     .layer_model(Arc::new(TurnLimit::new(16)))              // only this agent's model calls

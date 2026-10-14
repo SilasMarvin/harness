@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -21,10 +20,10 @@ use harness_core::Session;
 use harness_core::ToolChoice;
 
 use crate::Action;
-use crate::Continuations;
-use crate::DEFAULT_MAX_CONTINUATIONS;
 use crate::DeliveryContent;
 use crate::Start;
+use crate::TurnLoop;
+use crate::Turns;
 use crate::start;
 
 /// Inbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
@@ -49,23 +48,21 @@ use crate::start;
 pub struct Collaborative {
     exit_on_tool: Option<String>,
     delivery_content: DeliveryContent,
-    max_continuations: u32,
     force_tool_use: bool,
     hold: Option<Hold>,
-    max_tool_concurrency: NonZeroUsize,
+    turns: Turns,
 }
 
 impl Collaborative {
-    /// A policy with no exit tool that runs at most `max_tool_concurrency` tool calls at a time
-    /// and continues up to 3 cut-off replies in a row.
-    pub fn new(max_tool_concurrency: NonZeroUsize) -> Self {
+    /// A policy with no exit tool that steps the model under `turns`; [`Turns::max_turns`] caps its
+    /// whole run.
+    pub fn new(turns: Turns) -> Self {
         Self {
             exit_on_tool: None,
             delivery_content: DeliveryContent::default(),
-            max_continuations: DEFAULT_MAX_CONTINUATIONS,
             force_tool_use: true,
             hold: None,
-            max_tool_concurrency,
+            turns,
         }
     }
 
@@ -111,13 +108,6 @@ impl Collaborative {
         self.hold = Some(Hold(Box::new(move |cx| Box::pin(until(cx)))));
         self
     }
-
-    /// Continue at most `max` replies in a row cut off at the output token limit; see
-    /// [`Continuations`](crate::Continuations). 0 fails at the first.
-    pub fn max_continuations(mut self, max: u32) -> Self {
-        self.max_continuations = max;
-        self
-    }
 }
 
 #[async_trait]
@@ -135,7 +125,7 @@ impl Policy for Collaborative {
         };
         // Whether the history holds input the model has not had a turn on.
         let mut unseen = !waiting;
-        let mut continuations = Continuations::new(self.max_continuations);
+        let mut turns = TurnLoop::new(&self.turns);
         // Whether the model has answered and `hold` keeps the policy from ending.
         let mut held = false;
         loop {
@@ -181,7 +171,7 @@ impl Policy for Collaborative {
             unseen = false;
             let exit =
                 self.exit_on_tool.as_deref().is_some_and(|name| succeeded(session, &outcome, name));
-            if exit || continuations.next_action(session, &outcome).await? == Action::Finish {
+            if exit || turns.next_action(session, &outcome).await? == Action::Finish {
                 if self.hold.is_none() {
                     break;
                 }
@@ -200,7 +190,7 @@ impl Collaborative {
         if self.force_tool_use {
             request.params.tool_choice = ToolChoice::Required;
         }
-        session.step(request, self.max_tool_concurrency).await
+        session.step(request, self.turns.max_tool_concurrency).await
     }
 }
 

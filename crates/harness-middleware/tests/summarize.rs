@@ -9,6 +9,8 @@ use harness_core::Event;
 use harness_core::NoopJournal;
 use harness_core::*;
 use harness_middleware::Summarize;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -700,13 +702,10 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
     steps.push(Step::text("done"));
     let provider = Arc::new(ScriptedProvider::new(steps));
     let h = Harness::builder(Arc::new(NoopJournal)).build();
-    let agent = Agent::new(
-        provider.clone(),
-        Arc::new(harness_policies::Chat::new(NonZeroUsize::new(16).unwrap())),
-    )
-    .instructions("trusted")
-    .tool(Arc::new(harness_testing::EchoTool))
-    .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(8)));
+    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns())))
+        .instructions("trusted")
+        .tool(Arc::new(harness_testing::EchoTool))
+        .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(8)));
     let mut handle = h.spawn(agent).prompt("do it").execute().await.unwrap();
     handle.join().await.unwrap();
 
@@ -939,4 +938,12 @@ fn a_json_block_counts_as_its_json_text() {
         harness_middleware::estimate_tokens(&[message]),
         (value.to_string().chars().count() as u64).div_ceil(4)
     );
+}
+
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    }
 }

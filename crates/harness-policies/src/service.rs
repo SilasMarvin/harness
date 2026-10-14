@@ -1,7 +1,6 @@
 //! Sequential delivery handling for long-lived service agents.
 
 use std::borrow::Cow;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,17 +13,17 @@ use harness_core::Result;
 use harness_core::Session;
 use harness_core::clone_content;
 
-use crate::Action;
-use crate::Continuations;
-use crate::DEFAULT_MAX_CONTINUATIONS;
 use crate::DeliveryContent;
 use crate::Start;
+use crate::Turns;
+use crate::run_until_end_turn;
 use crate::start;
 
 /// Serves deliveries one at a time, in the order they arrive, or all those queued together with
 /// [`batch_deliveries`](Self::batch_deliveries): each becomes a user message
-/// ([`delivery_content`](Self::delivery_content)), and the model is called, its tool calls
-/// dispatched, until it answers. The history keeps every delivery and answer.
+/// ([`delivery_content`](Self::delivery_content)), and [`run_until_end_turn`] calls the model, and
+/// dispatches its tool calls, until it answers; [`Turns::max_turns`] caps each delivery. The
+/// history keeps every delivery and answer.
 ///
 /// A request ([`Cx::request`](harness_core::Cx::request)) is answered with the model's final
 /// message, or with [`reply_error`](harness_core::Cx::reply_error) if serving it fails. A request
@@ -45,34 +44,15 @@ use crate::start;
 /// answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
 #[derive(Debug)]
 pub struct Service {
-    max_turns_per_delivery: Option<u32>,
+    turns: Turns,
     delivery_content: DeliveryContent,
-    max_continuations: u32,
     batch_deliveries: bool,
-    max_tool_concurrency: NonZeroUsize,
 }
 
 impl Service {
-    /// A service that runs at most `max_tool_concurrency` tool calls at a time, with no limit on
-    /// the model calls one delivery may take, that continues up to 3 cut-off replies in a row.
-    pub fn new(max_tool_concurrency: NonZeroUsize) -> Self {
-        Self {
-            max_turns_per_delivery: None,
-            delivery_content: DeliveryContent::default(),
-            max_continuations: DEFAULT_MAX_CONTINUATIONS,
-            batch_deliveries: false,
-            max_tool_concurrency,
-        }
-    }
-
-    /// Fail the delivery with [`Error::BudgetExceeded`] once serving it has made `max` model
-    /// calls without an answer. The service then serves the next delivery.
-    ///
-    /// A lifetime cap such as `harness_middleware::TurnLimit`, once spent, instead fails every
-    /// later delivery while the service keeps running.
-    pub fn max_turns_per_delivery(mut self, max: u32) -> Self {
-        self.max_turns_per_delivery = Some(max);
-        self
+    /// A service that serves each delivery under `turns`.
+    pub fn new(turns: Turns) -> Self {
+        Self { turns, delivery_content: DeliveryContent::default(), batch_deliveries: false }
     }
 
     /// Append a user message holding `f(delivery)` for each delivery served, as to show the
@@ -89,16 +69,9 @@ impl Service {
     /// Serve every delivery queued when the service takes one together, in one turn: each is
     /// appended as a user message, in the order they arrived, before the model is called, and
     /// every request among them is answered with that turn's reply or error.
-    /// [`max_turns_per_delivery`](Self::max_turns_per_delivery) then caps the turn as a whole.
+    /// [`Turns::max_turns`] then caps the turn as a whole.
     pub fn batch_deliveries(mut self) -> Self {
         self.batch_deliveries = true;
-        self
-    }
-
-    /// Continue at most `max` replies in a row cut off at the output token limit; see
-    /// [`Continuations`](crate::Continuations). 0 fails the delivery at the first.
-    pub fn max_continuations(mut self, max: u32) -> Self {
-        self.max_continuations = max;
         self
     }
 }
@@ -166,22 +139,7 @@ impl Policy for Service {
 
 impl Service {
     async fn serve(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let mut turns = 0;
-        let mut continuations = Continuations::new(self.max_continuations);
-        loop {
-            if let Some(max) = self.max_turns_per_delivery
-                && turns >= max
-            {
-                let (max, spent) = (u64::from(max), u64::from(turns));
-                return Err(Error::BudgetExceeded { limit: "turns".into(), max, spent });
-            }
-            turns += 1;
-            let request = session.build_request().await?;
-            let outcome = session.step(request, self.max_tool_concurrency).await?;
-            if let Action::Finish = continuations.next_action(session, &outcome).await? {
-                return Ok(outcome.message);
-            }
-        }
+        run_until_end_turn(session, &self.turns, |_| {}).await
     }
 }
 

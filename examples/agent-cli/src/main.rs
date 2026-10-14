@@ -9,6 +9,7 @@
 //! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
 //! - `HARNESS_MODEL` (required): model id
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -19,7 +20,10 @@ use harness_core::Agent;
 use harness_core::Harness;
 use harness_core::NoopJournal;
 use harness_core::Provider;
+use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use harness_tools::EditFileTool;
@@ -42,7 +46,15 @@ async fn main() -> Result<()> {
 
     let cwd = std::env::current_dir()?;
 
-    let sub = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let turns = Turns {
+        on_max_tokens: OnMaxTokens::Continue {
+            in_a_row: NonZeroU32::new(3).unwrap(),
+            prompt: CONTINUE_PROMPT.into(),
+        },
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    };
+    let sub = Agent::new(provider.clone(), Arc::new(Chat::new(turns.clone())))
         .tool(Arc::new(ReadFileTool::new(&cwd, ReadFileOptions::default())?))
         .tool(Arc::new(EditFileTool::new(&cwd, FileOptions::default())?))
         .tool(Arc::new(WriteFileTool::new(&cwd, FileOptions::default())?))
@@ -54,7 +66,7 @@ async fn main() -> Result<()> {
         sub,
     ));
 
-    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns)))
         .tool(Arc::new(ReadFileTool::new(&cwd, ReadFileOptions::default())?))
         .tool(Arc::new(EditFileTool::new(&cwd, FileOptions::default())?))
         .tool(Arc::new(WriteFileTool::new(&cwd, FileOptions::default())?))

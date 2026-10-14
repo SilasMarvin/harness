@@ -144,16 +144,26 @@ mod tests {
     use harness_core::Thinking;
     use harness_core::ToolValue;
     use harness_policies::Chat;
+    use harness_policies::OnMaxTokens;
+    use harness_policies::Turns;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
     use serde_json::json;
 
     use super::*;
 
+    fn turns() -> Turns {
+        Turns {
+            on_max_tokens: OnMaxTokens::Fail,
+            max_turns: None,
+            max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+        }
+    }
+
     #[test]
     fn task_tool_has_the_name_and_description_it_is_given() {
         let provider = Arc::new(ScriptedProvider::new([]));
-        let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())));
+        let agent = Agent::new(provider, Arc::new(Chat::new(turns())));
         let tool = TaskTool::new("review", "Review a draft passed in full.", agent);
         assert_eq!(tool.name(), "review");
         assert_eq!(tool.description(), "Review a draft passed in full.");
@@ -162,7 +172,7 @@ mod tests {
     #[test]
     fn task_schema_requires_prompt() {
         let provider = Arc::new(ScriptedProvider::new([]));
-        let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())));
+        let agent = Agent::new(provider, Arc::new(Chat::new(turns())));
         let schema = TaskTool::new("task", "Delegate a task.", agent).schema();
         let required: Vec<&str> = schema["required"]
             .as_array()
@@ -219,7 +229,7 @@ mod tests {
 
         let sub_provider = Arc::new(ScriptedProvider::new(vec![Step::text("sub-agent reply")]));
 
-        let sub = Agent::new(sub_provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+        let sub = Agent::new(sub_provider, Arc::new(Chat::new(turns())))
             .params(Default::default())
             .layer_model(sub_mw.clone());
 
@@ -232,10 +242,9 @@ mod tests {
             Step::text("parent done"),
         ]));
 
-        let parent =
-            Agent::new(parent_provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-                .params(Default::default())
-                .tool(task);
+        let parent = Agent::new(parent_provider, Arc::new(Chat::new(turns())))
+            .params(Default::default())
+            .tool(task);
 
         let harness = Harness::builder(Arc::new(NoopJournal))
             .layer_model(Arc::new(ParentMw(parent_hits.clone())))
@@ -285,8 +294,8 @@ mod tests {
 
         let sub_provider = Arc::new(ScriptedProvider::new(vec![Step::text("sub-agent reply")]));
 
-        let sub = Agent::new(sub_provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-            .layer_spawn(sub_mw.clone());
+        let sub =
+            Agent::new(sub_provider, Arc::new(Chat::new(turns()))).layer_spawn(sub_mw.clone());
 
         let task = Arc::new(TaskTool::new("task", "Delegate a task.", sub));
 
@@ -295,10 +304,9 @@ mod tests {
             Step::text("parent done"),
         ]));
 
-        let parent =
-            Agent::new(parent_provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-                .params(Default::default())
-                .tool(task);
+        let parent = Agent::new(parent_provider, Arc::new(Chat::new(turns())))
+            .params(Default::default())
+            .tool(task);
 
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let _ = harness.spawn(parent).prompt("go").execute().await.unwrap().join().await.unwrap();
@@ -318,8 +326,7 @@ mod tests {
         // Agent that layers it on, including a root spawn.
         let budget = Arc::new(harness_middleware::Budget::new().max_depth(0));
         let provider = Arc::new(ScriptedProvider::new([]));
-        let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-            .layer_spawn(budget);
+        let agent = Agent::new(provider, Arc::new(Chat::new(turns()))).layer_spawn(budget);
 
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let result = harness.spawn(agent).prompt("go").execute().await;
@@ -339,7 +346,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn task_returns_sub_agent_text() {
         let provider = Arc::new(ScriptedProvider::new(vec![Step::text("sub-agent reply")]));
-        let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())));
+        let agent = Agent::new(provider, Arc::new(Chat::new(turns())));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -368,11 +375,9 @@ mod tests {
                 ("b", vec![Step::text("did b")]),
             ],
         ));
-        let worker =
-            Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())));
-        let main =
-            Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-                .tool(Arc::new(TaskTool::new("task", "Delegate a task.", worker)));
+        let worker = Agent::new(provider.clone(), Arc::new(Chat::new(turns())));
+        let main = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
+            .tool(Arc::new(TaskTool::new("task", "Delegate a task.", worker)));
 
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let mut handle = harness.spawn(main).prompt("go").execute().await.unwrap();
@@ -407,7 +412,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_sub_agent_fails_the_call_with_its_error_and_last_reply() {
         let provider = Arc::new(ScriptedProvider::new(vec![Step::error("upstream 503")]));
-        let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())));
+        let agent = Agent::new(provider, Arc::new(Chat::new(turns())));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -426,7 +431,7 @@ mod tests {
             Step::tool_call("c2", "echo", json!({"text": "b"})),
             Step::error("upstream 503"),
         ]));
-        let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+        let agent = Agent::new(provider, Arc::new(Chat::new(turns())))
             .tool(Arc::new(harness_testing::EchoTool));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
         let error = tool
@@ -508,10 +513,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn task_fails_when_the_sub_agent_cannot_be_spawned() {
-        let agent = Agent::new(
-            Arc::new(ScriptedProvider::new([])),
-            Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
-        );
+        let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Chat::new(turns())));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let budget = Arc::new(harness_middleware::Budget::new().max_depth(0));
@@ -527,7 +529,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn task_rejects_missing_prompt() {
         let provider = Arc::new(ScriptedProvider::new([]));
-        let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())));
+        let agent = Agent::new(provider, Arc::new(Chat::new(turns())));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -544,7 +546,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn task_rejects_empty_prompt() {
         let provider = Arc::new(ScriptedProvider::new([]));
-        let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())));
+        let agent = Agent::new(provider, Arc::new(Chat::new(turns())));
         let tool = TaskTool::new("task", "Delegate a task.", agent);
 
         let harness = Harness::builder(Arc::new(NoopJournal)).build();

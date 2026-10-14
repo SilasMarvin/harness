@@ -8,6 +8,8 @@ use harness_core::Harness;
 use harness_core::Message;
 use harness_middleware::Summarize;
 use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -19,9 +21,14 @@ async fn main() -> anyhow::Result<()> {
     let summarizer = Arc::new(ScriptedProvider::new([Step::text(
         "The user requested a draft itinerary. It remains pending; the assistant only acknowledged it.",
     )]));
+    let turns = Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    };
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new([Step::text("I will include a quiet afternoon.")])),
-        Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
+        Arc::new(Chat::new(turns)),
     )
     .instructions("Be concise and preserve outstanding requests.")
     .layer_context(Arc::new(Summarize::new(summarizer.clone(), 0).keep_recent_tokens(0)));

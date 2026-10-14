@@ -6,6 +6,7 @@
 //! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
 //! - `HARNESS_MODEL` (required): model id
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -17,7 +18,10 @@ use harness_core::Harness;
 use harness_core::NoopJournal;
 use harness_middleware::Budget;
 use harness_middleware::TurnLimit;
+use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -29,7 +33,15 @@ async fn main() -> Result<()> {
         std::env::args().nth(1).unwrap_or_else(|| "Say hello in one short sentence.".to_string());
 
     let budget = Arc::new(Budget::new().max_tokens(100_000));
-    let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
+    let turns = Turns {
+        on_max_tokens: OnMaxTokens::Continue {
+            in_a_row: NonZeroU32::new(3).unwrap(),
+            prompt: CONTINUE_PROMPT.into(),
+        },
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    };
+    let agent = Agent::new(provider, Arc::new(Chat::new(turns)))
         .layer_model(budget)
         .layer_model(Arc::new(TurnLimit::new(16)));
 

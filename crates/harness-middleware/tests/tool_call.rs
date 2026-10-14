@@ -26,6 +26,8 @@ use harness_middleware::Approver;
 use harness_middleware::Decision;
 use harness_middleware::SchemaValidation;
 use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_testing::EchoTool;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -42,9 +44,7 @@ async fn run_one_call(
 ) -> (String, bool) {
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_call("c1", name, input), Step::text("done")]));
-    let mut agent =
-        Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-            .layer_tool(mw);
+    let mut agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns()))).layer_tool(mw);
     for tool in tools {
         agent = agent.tool(tool);
     }
@@ -525,5 +525,13 @@ async fn one_validator_checks_each_tool_against_its_own_output_schema() {
         let (text, is_error) =
             run_one_call(vec![tool.clone()], mw.clone(), "counted", json!({})).await;
         assert_eq!(is_error, fails, "got: {text}");
+    }
+}
+
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     }
 }

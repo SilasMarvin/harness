@@ -8,6 +8,7 @@
 //! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
 //! - `HARNESS_MODEL` (required): model id
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -18,7 +19,10 @@ use harness_core::Agent;
 use harness_core::Harness;
 use harness_core::NoopJournal;
 use harness_core::Provider;
+use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 
 mod broadcast;
 mod collaborate;
@@ -40,9 +44,15 @@ async fn main() -> Result<()> {
         Arc::new(AnthropicBuilder::from_env()?.model(model).max_tokens(16_000).build()?);
 
     let review = Arc::new(ReviewTool::new(provider.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
-    let agent = Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())))
-        .name("main")
-        .tool(review);
+    let turns = Turns {
+        on_max_tokens: OnMaxTokens::Continue {
+            in_a_row: NonZeroU32::new(3).unwrap(),
+            prompt: CONTINUE_PROMPT.into(),
+        },
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    };
+    let agent = Agent::new(provider, Arc::new(Chat::new(turns))).name("main").tool(review);
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let printer = print_events(harness.subscribe(NonZeroUsize::new(1024).unwrap()), "");

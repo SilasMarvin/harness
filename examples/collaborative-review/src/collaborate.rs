@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -10,7 +11,10 @@ use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::Tool;
 use harness_core::ToolError;
+use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Collaborative;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use harness_tools::ReadFileOptions;
@@ -65,9 +69,16 @@ impl Tool for ReviewTool {
             return Err(ToolError::message("task must be non-empty"));
         }
 
-        let policy: Arc<dyn Policy> = Arc::new(
-            Collaborative::new(NonZeroUsize::new(16).unwrap()).exit_on_tool("finish_review"),
-        );
+        let turns = Turns {
+            on_max_tokens: OnMaxTokens::Continue {
+                in_a_row: NonZeroU32::new(3).unwrap(),
+                prompt: CONTINUE_PROMPT.into(),
+            },
+            max_turns: None,
+            max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+        };
+        let policy: Arc<dyn Policy> =
+            Arc::new(Collaborative::new(turns).exit_on_tool("finish_review"));
 
         // Each agent needs the other's id as a peer before either is spawned.
         let m1 = cx.mailbox();

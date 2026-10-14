@@ -12,7 +12,9 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
 use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
 use harness_policies::StructuredOutput;
+use harness_policies::Turns;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -60,7 +62,7 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
 
     let chat = Agent::new(
         Arc::new(ScriptedProvider::new([Step::text("done")])),
-        Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
+        Arc::new(Chat::new(turns())),
     );
     let mut answered = harness.spawn(chat).prompt("go").execute().await.unwrap();
     answered.join().await.unwrap();
@@ -73,8 +75,8 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
 async fn chat_and_structured_output_need_a_prompt_besides_instructions() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let policies: [Arc<dyn Policy>; 2] = [
-        Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
-        Arc::new(StructuredOutput::<serde_json::Value>::new(NonZeroUsize::new(16).unwrap())),
+        Arc::new(Chat::new(turns())),
+        Arc::new(StructuredOutput::<serde_json::Value>::new(turns())),
     ];
     for policy in policies {
         let provider = Arc::new(ScriptedProvider::new([Step::text("{}")]));
@@ -87,4 +89,12 @@ async fn chat_and_structured_output_need_a_prompt_besides_instructions() {
         assert_eq!(provider.calls(), 0);
     }
     harness.shutdown().await;
+}
+
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    }
 }

@@ -9,6 +9,7 @@
 //! - `HARNESS_MODEL` (required): model id
 
 use std::io::Write as _;
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +21,10 @@ use harness_core::Agent;
 use harness_core::Harness;
 use harness_core::NoopJournal;
 use harness_core::text_content;
+use harness_policies::CONTINUE_PROMPT;
+use harness_policies::OnMaxTokens;
 use harness_policies::Service;
+use harness_policies::Turns;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 
@@ -29,7 +33,15 @@ async fn main() -> Result<()> {
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
     let provider = Arc::new(AnthropicBuilder::from_env()?.model(model).max_tokens(16_000).build()?);
 
-    let agent = Agent::new(provider, Arc::new(Service::new(NonZeroUsize::new(16).unwrap())))
+    let turns = Turns {
+        on_max_tokens: OnMaxTokens::Continue {
+            in_a_row: NonZeroU32::new(3).unwrap(),
+            prompt: CONTINUE_PROMPT.into(),
+        },
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    };
+    let agent = Agent::new(provider, Arc::new(Service::new(turns)))
         .instructions("You are a helpful assistant. Keep answers short.");
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

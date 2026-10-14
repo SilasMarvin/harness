@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,8 @@ use harness_core::StopReason;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::Collaborative;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -36,8 +39,8 @@ async fn run(policy: Arc<dyn Policy>, steps: Vec<Step>) -> (Result<Arc<Message>>
 
 fn policies() -> [(&'static str, Arc<dyn Policy>); 2] {
     [
-        ("chat", Arc::new(Chat::new(NonZeroUsize::new(16).unwrap()))),
-        ("collaborative", Arc::new(Collaborative::new(NonZeroUsize::new(16).unwrap()))),
+        ("chat", Arc::new(Chat::new(turns()))),
+        ("collaborative", Arc::new(Collaborative::new(turns()))),
     ]
 }
 
@@ -82,11 +85,8 @@ async fn pause_calls_the_model_again() {
 
 fn bounded(max: u32) -> [(&'static str, Arc<dyn Policy>); 2] {
     [
-        ("chat", Arc::new(Chat::new(NonZeroUsize::new(16).unwrap()).max_continuations(max))),
-        (
-            "collaborative",
-            Arc::new(Collaborative::new(NonZeroUsize::new(16).unwrap()).max_continuations(max)),
-        ),
+        ("chat", Arc::new(Chat::new(continuing(max)))),
+        ("collaborative", Arc::new(Collaborative::new(continuing(max)))),
     ]
 }
 
@@ -95,15 +95,26 @@ fn cut_off(text: &str) -> Step {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cut_off_reply_is_continued_with_a_prompt() {
-    for (name, policy) in policies() {
+async fn a_cut_off_reply_is_continued_with_the_given_prompt() {
+    let turns = Turns {
+        on_max_tokens: OnMaxTokens::Continue {
+            in_a_row: NonZeroU32::new(1).unwrap(),
+            prompt: "keep going".into(),
+        },
+        ..turns()
+    };
+    let policies: [(&str, Arc<dyn Policy>); 2] = [
+        ("chat", Arc::new(Chat::new(turns.clone()))),
+        ("collaborative", Arc::new(Collaborative::new(turns))),
+    ];
+    for (name, policy) in policies {
         let provider = Arc::new(ScriptedProvider::new(vec![cut_off("par"), Step::text("tial")]));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let agent = Agent::new(provider.clone(), policy);
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.expect(name).text(), "tial", "{name}");
         let texts: Vec<String> = provider.requests()[1].messages.iter().map(|m| m.text()).collect();
-        assert_eq!(texts, ["go", "par", CONTINUE_PROMPT], "{name}");
+        assert_eq!(texts, ["go", "par", "keep going"], "{name}");
         harness.shutdown().await;
     }
 }
@@ -117,13 +128,6 @@ async fn cut_off_replies_past_the_bound_fail() {
             assert_eq!(calls, steps, "{name}");
         }
     }
-    let (result, calls) = run(
-        Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
-        (0..4).map(|_| cut_off("x")).collect(),
-    )
-    .await;
-    assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::MaxTokens))));
-    assert_eq!(calls, 4, "3 continuations by default");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -217,14 +221,13 @@ async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
 async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_again() {
     let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
     for (first, expected) in [(Step::text("done"), Ok("done")), (cut_short(), Err(()))] {
-        let chat = Chat::new(NonZeroUsize::new(16).unwrap()).max_continuations(0);
+        let chat = Chat::new(turns());
         let agent = Agent::new(Arc::new(ScriptedProvider::new(vec![first])), Arc::new(chat));
         let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let first_result = handle.join().await.map(|m| m.text());
 
         let provider = Arc::new(ScriptedProvider::new(Vec::new()));
-        let resumed =
-            Agent::new(provider.clone(), Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())));
+        let resumed = Agent::new(provider.clone(), Arc::new(Chat::new(turns())));
         let mut resumed = harness.resume(handle.id(), resumed).execute().await.unwrap();
         let result = resumed.join().await;
         assert_eq!(provider.calls(), 0, "the journaled reply is read, not asked for again");
@@ -237,10 +240,8 @@ async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_agai
         }
     }
 
-    let empty = Agent::new(
-        Arc::new(ScriptedProvider::new(Vec::new())),
-        Arc::new(Chat::new(NonZeroUsize::new(16).unwrap())),
-    );
+    let empty =
+        Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Chat::new(turns())));
     let mut empty = harness.spawn(empty).execute().await.unwrap();
     assert!(matches!(empty.join().await, Err(Error::Policy(_))));
     harness.shutdown().await;
@@ -256,12 +257,67 @@ async fn a_tool_use_stop_without_tool_uses_fails() {
         Arc::new(ScriptedProvider::new(vec![Step::text("hmm").stop(StopReason::ToolUse)]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness
-        .spawn(Agent::new(provider, Arc::new(Chat::new(NonZeroUsize::new(16).unwrap()))))
+        .spawn(Agent::new(provider, Arc::new(Chat::new(turns()))))
         .prompt("go")
         .execute()
         .await
         .unwrap();
     let result = handle.join().await;
     assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::ToolUse))), "{result:?}");
+    harness.shutdown().await;
+}
+
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    }
+}
+
+/// Turns that continue up to `max` cut-off replies in a row, or fail at the first if `max` is 0.
+fn continuing(max: u32) -> Turns {
+    let on_max_tokens = match NonZeroU32::new(max) {
+        Some(in_a_row) => OnMaxTokens::Continue { in_a_row, prompt: CONTINUE_PROMPT.into() },
+        None => OnMaxTokens::Fail,
+    };
+    Turns { on_max_tokens, ..turns() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn max_turns_caps_the_model_calls_of_one_run() {
+    let tool_call = |id: &str| Step::tool_call(id, "echo", json!({"text": "hi"}));
+    for max in [2, 3] {
+        let turns = Turns { max_turns: NonZeroU32::new(max), ..continuing(1) };
+        let policies: [(&str, Arc<dyn Policy>); 2] = [
+            ("chat", Arc::new(Chat::new(turns.clone()))),
+            ("collaborative", Arc::new(Collaborative::new(turns))),
+        ];
+        for (name, policy) in policies {
+            let steps = vec![tool_call("c1"), tool_call("c2"), Step::text("done")];
+            let (result, calls) = run(policy, steps).await;
+            if max == 3 {
+                assert_eq!(result.expect(name).text(), "done", "{name}");
+            } else {
+                let Err(Error::BudgetExceeded { limit, max, spent }) = result else {
+                    panic!("{name}: {result:?}");
+                };
+                assert_eq!((limit.as_ref(), max, spent), ("turns", 2, 2), "{name}");
+            }
+            assert_eq!(calls, max as usize, "{name}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_reply_at_the_turn_cap_fails_without_asking_to_continue() {
+    let turns = Turns { max_turns: NonZeroU32::new(1), ..continuing(1) };
+    let provider = Arc::new(ScriptedProvider::new(vec![cut_off("par")]));
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let agent = Agent::new(provider, Arc::new(Chat::new(turns)));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let result = handle.join().await;
+    assert!(matches!(result, Err(Error::BudgetExceeded { .. })), "{result:?}");
+    assert_eq!(handle.snapshot().history.last().unwrap().text(), "par");
     harness.shutdown().await;
 }

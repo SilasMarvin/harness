@@ -96,11 +96,13 @@ async fn main() -> Result<()> {
     let harness = Harness::builder(Arc::new(NoopJournal))
         .layer_tool(Arc::new(SchemaValidation::new()))
         .build();
-    let agent = Agent::new(
-        provider.clone(),
-        Arc::new(harness_policies::Chat::new(NonZeroUsize::new(16).unwrap())),
-    )
-    .tool(Arc::new(code));
+    let turns = harness_policies::Turns {
+        on_max_tokens: harness_policies::OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    };
+    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns)))
+        .tool(Arc::new(code));
     let mut handle = harness.spawn(agent).prompt("Combine the tools.").execute().await?;
     let outcome = handle.join().await;
     harness.shutdown().await;

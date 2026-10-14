@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -7,7 +8,10 @@ use harness_core::Harness;
 use harness_core::Message;
 use harness_core::NoopJournal;
 use harness_core::Role;
+use harness_policies::CONTINUE_PROMPT;
+use harness_policies::OnMaxTokens;
 use harness_policies::StructuredOutput;
+use harness_policies::Turns;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use schemars::JsonSchema;
@@ -20,7 +24,7 @@ struct Count {
 }
 
 fn positive() -> StructuredOutput<Count> {
-    StructuredOutput::<Count>::new(NonZeroUsize::new(16).unwrap())
+    StructuredOutput::<Count>::new(turns())
         .check(|c, _| if c.n > 0 { Ok(()) } else { Err("n must be positive".into()) })
 }
 
@@ -114,7 +118,7 @@ enum Mixed {
     Known(u32),
 }
 
-/// Runs `StructuredOutput::<T>::new(NonZeroUsize::new(16).unwrap())` on a reply of `reply` and
+/// Runs `StructuredOutput::<T>::new(turns())` on a reply of `reply` and
 /// returns the schema it sent and the value it accepted.
 async fn schema_sent<T>(reply: &str) -> (serde_json::Value, T)
 where
@@ -122,10 +126,7 @@ where
 {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text(reply)]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let agent = Agent::new(
-        provider.clone(),
-        Arc::new(StructuredOutput::<T>::new(NonZeroUsize::new(16).unwrap())),
-    );
+    let agent = Agent::new(provider.clone(), Arc::new(StructuredOutput::<T>::new(turns())));
     let mut handle = harness.spawn(agent).prompt("answer").execute().await.unwrap();
     let accepted = handle.join().await.expect("the reply is accepted");
     harness.shutdown().await;
@@ -161,7 +162,7 @@ struct Plain {
 async fn described_by_prompt_adds_nothing_to_the_request() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("{\"n\": 3}")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let policy = StructuredOutput::<Plain>::described_by_prompt(NonZeroUsize::new(16).unwrap());
+    let policy = StructuredOutput::<Plain>::described_by_prompt(turns());
     let agent = Agent::new(provider.clone(), Arc::new(policy));
     let mut handle = harness.spawn(agent).prompt("reply with {\"n\": 3}").execute().await.unwrap();
     let reply = handle.join().await.unwrap();
@@ -179,8 +180,7 @@ async fn a_cut_off_reply_is_continued_up_to_the_bound() {
             Step::text("{\"n\": 4}"),
         ]));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
-        let policy =
-            StructuredOutput::<Count>::new(NonZeroUsize::new(16).unwrap()).max_continuations(max);
+        let policy = StructuredOutput::<Count>::new(continuing(max));
         let agent = Agent::new(provider.clone(), Arc::new(policy));
         let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
         let result = handle.join().await;
@@ -195,12 +195,10 @@ async fn a_cut_off_reply_is_continued_up_to_the_bound() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_check_reads_each_run_from_its_session() {
-    let policy = Arc::new(StructuredOutput::<Count>::new(NonZeroUsize::new(16).unwrap()).check(
-        |c, session| {
-            let wanted: u32 = session.history()[0].text().parse().unwrap();
-            if c.n == wanted { Ok(()) } else { Err(format!("n must be {wanted}")) }
-        },
-    ));
+    let policy = Arc::new(StructuredOutput::<Count>::new(turns()).check(|c, session| {
+        let wanted: u32 = session.history()[0].text().parse().unwrap();
+        if c.n == wanted { Ok(()) } else { Err(format!("n must be {wanted}")) }
+    }));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     for (prompt, accepted) in [("2", 2), ("3", 3)] {
         let provider = Arc::new(ScriptedProvider::new(vec![
@@ -213,4 +211,21 @@ async fn the_check_reads_each_run_from_its_session() {
         assert_eq!(StructuredOutput::<Count>::parse(&reply).unwrap().n, accepted);
     }
     harness.shutdown().await;
+}
+
+fn turns() -> Turns {
+    Turns {
+        on_max_tokens: OnMaxTokens::Fail,
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    }
+}
+
+/// Turns that continue up to `max` cut-off replies in a row, or fail at the first if `max` is 0.
+fn continuing(max: u32) -> Turns {
+    let on_max_tokens = match NonZeroU32::new(max) {
+        Some(in_a_row) => OnMaxTokens::Continue { in_a_row, prompt: CONTINUE_PROMPT.into() },
+        None => OnMaxTokens::Fail,
+    };
+    Turns { on_max_tokens, ..turns() }
 }

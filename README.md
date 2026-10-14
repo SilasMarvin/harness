@@ -11,12 +11,12 @@ implement the ones most programs want.
 One agent with one typed tool, on any Anthropic-compatible API:
 
 ```rust
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use harness_anthropic::AnthropicBuilder;
 use harness_core::{Agent, Cx, Harness, NoopJournal, Tool, ToolError};
-use harness_policies::Chat;
+use harness_policies::{CONTINUE_PROMPT, Chat, OnMaxTokens, Turns};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -46,7 +46,14 @@ impl Tool for Adder {
 async fn main() -> anyhow::Result<()> {
     let model = std::env::var("HARNESS_MODEL")?;
     let provider = AnthropicBuilder::from_env()?.model(model).max_tokens(16_000);
-    let chat = Chat::new(NonZeroUsize::new(16).unwrap());
+    let chat = Chat::new(Turns {
+        on_max_tokens: OnMaxTokens::Continue {
+            in_a_row: NonZeroU32::new(3).unwrap(),
+            prompt: CONTINUE_PROMPT.into(),
+        },
+        max_turns: None,
+        max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
+    });
     let agent = Agent::new(Arc::new(provider.build()?), Arc::new(chat)).tool(Arc::new(Adder));
 
     // NoopJournal keeps nothing; a JSONL or SQLite journal makes agents resumable.
@@ -59,7 +66,9 @@ async fn main() -> anyhow::Result<()> {
 ```
 
 A tool is a type implementing `Tool`, whose input and output schemas are derived from its Rust
-types. `HARNESS_MODEL` names the model, and `AnthropicBuilder::from_env` reads
+types. `Turns` says how the policy steps the model: a reply cut off at the output token limit is
+continued with `CONTINUE_PROMPT` up to three times in a row, nothing caps the model calls, and at
+most 16 tool calls run at once. `HARNESS_MODEL` names the model, and `AnthropicBuilder::from_env` reads
 `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and `ANTHROPIC_BASE_URL`. The
 [`typed-tool`](examples/typed-tool) example adds a tool that keeps state and one that fails.
 

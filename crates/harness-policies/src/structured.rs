@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,8 +14,8 @@ use harness_core::input_schema_for;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
-use crate::DEFAULT_MAX_CONTINUATIONS;
 use crate::Start;
+use crate::Turns;
 use crate::needs_prompt;
 use crate::run_until_end_turn;
 use crate::start;
@@ -41,8 +40,7 @@ type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send +
 pub struct StructuredOutput<T> {
     check: Option<Box<Check<T>>>,
     max_attempts: u32,
-    max_continuations: u32,
-    max_tool_concurrency: NonZeroUsize,
+    turns: Turns,
     /// The system message added to every request, stating `T`'s schema.
     schema: Option<Arc<Message>>,
     _output: PhantomData<fn() -> T>,
@@ -50,34 +48,25 @@ pub struct StructuredOutput<T> {
 
 impl<T: DeserializeOwned + JsonSchema> StructuredOutput<T> {
     /// A policy accepting any reply that parses as `T`, allowing 3 attempts, that tells the model
-    /// `T`'s schema, as [`input_schema_for`] gives it, and runs at most `max_tool_concurrency`
-    /// tool calls at a time.
-    pub fn new(max_tool_concurrency: NonZeroUsize) -> Self {
+    /// `T`'s schema, as [`input_schema_for`] gives it, and runs each attempt under `turns`.
+    pub fn new(turns: Turns) -> Self {
         let schema = input_schema_for::<T>();
         let note = format!(
             "Your final reply must be only a JSON value that matches this JSON Schema: {schema}"
         );
-        Self::with_schema(Some(Arc::new(Message::system(note))), max_tool_concurrency)
+        Self::with_schema(Some(Arc::new(Message::system(note))), turns)
     }
 }
 
 impl<T: DeserializeOwned> StructuredOutput<T> {
     /// A policy accepting any reply that parses as `T`, allowing 3 attempts, that leaves the shape
-    /// `T` must have to the agent's instructions or prompt, and runs at most
-    /// `max_tool_concurrency` tool calls at a time.
-    pub fn described_by_prompt(max_tool_concurrency: NonZeroUsize) -> Self {
-        Self::with_schema(None, max_tool_concurrency)
+    /// `T` must have to the agent's instructions or prompt, and runs each attempt under `turns`.
+    pub fn described_by_prompt(turns: Turns) -> Self {
+        Self::with_schema(None, turns)
     }
 
-    fn with_schema(schema: Option<Arc<Message>>, max_tool_concurrency: NonZeroUsize) -> Self {
-        Self {
-            check: None,
-            max_attempts: 3,
-            max_continuations: DEFAULT_MAX_CONTINUATIONS,
-            max_tool_concurrency,
-            schema,
-            _output: PhantomData,
-        }
+    fn with_schema(schema: Option<Arc<Message>>, turns: Turns) -> Self {
+        Self { check: None, max_attempts: 3, turns, schema, _output: PhantomData }
     }
 
     /// Also require `check` to accept the parsed value. It is given the agent's session, for data
@@ -94,13 +83,6 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
     /// Fail after `max` replies that are not accepted. Fewer than one is treated as one.
     pub fn max_attempts(mut self, max: u32) -> Self {
         self.max_attempts = max.max(1);
-        self
-    }
-
-    /// Continue at most `max` replies in a row cut off at the output token limit; see
-    /// [`Continuations`](crate::Continuations). 0 fails at the first.
-    pub fn max_continuations(mut self, max: u32) -> Self {
-        self.max_continuations = max;
         self
     }
 
@@ -137,8 +119,7 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
             let reply = match reply.take() {
                 Some(reply) => reply,
                 None => {
-                    let (max, concurrency) = (self.max_continuations, self.max_tool_concurrency);
-                    run_until_end_turn(session, max, concurrency, |request| {
+                    run_until_end_turn(session, &self.turns, |request| {
                         request.messages.extend(self.schema.clone())
                     })
                     .await?
