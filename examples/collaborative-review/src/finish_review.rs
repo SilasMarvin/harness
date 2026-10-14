@@ -10,7 +10,7 @@ use serde::Deserialize;
 pub struct FinishReviewTool;
 
 impl Tool for FinishReviewTool {
-    type Input = FinishArgs;
+    type Input = FinishInput;
     type Output = String;
 
     fn name(&self) -> &str {
@@ -21,8 +21,8 @@ impl Tool for FinishReviewTool {
         "End your turn and return your final review summary."
     }
 
-    async fn call(&self, input: FinishArgs, _cx: Cx) -> harness_core::Result<String, ToolError> {
-        let FinishArgs { summary } = input;
+    async fn call(&self, input: FinishInput, _cx: Cx) -> harness_core::Result<String, ToolError> {
+        let FinishInput { summary } = input;
         if summary.trim().is_empty() {
             return Err(ToolError::message("summary must be non-empty"));
         }
@@ -31,7 +31,7 @@ impl Tool for FinishReviewTool {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct FinishArgs {
+pub struct FinishInput {
     /// Your final review summary.
     summary: String,
 }

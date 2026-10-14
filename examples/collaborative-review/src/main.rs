@@ -1,7 +1,6 @@
-//! Multi-agent example: a parent agent delegates a task to a
-//! two-agent review conversation via the `review` tool. The
-//! parent sees only the synthesis — author/reviewer message routing
-//! and the sub-agent lifecycles are private to the orchestrator.
+//! Multi-agent example: a parent agent delegates a task to a conversation between two symmetric
+//! reviewers, `reviewer-1` and `reviewer-2`, via the `review` tool. The parent sees only the
+//! synthesis; the reviewers' messages to each other and their lifecycles stay inside the tool.
 //!
 //! Environment:
 //! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required): sent as `x-api-key` or as a
@@ -16,9 +15,7 @@ use anyhow::Result;
 use harness_anthropic::AnthropicBuilder;
 use harness_core::Agent;
 use harness_core::Harness;
-use harness_core::ModelParams;
 use harness_core::Provider;
-use harness_core::Text;
 use harness_policies::Chat;
 
 mod broadcast;
@@ -41,12 +38,8 @@ async fn main() -> Result<()> {
         AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
     );
 
-    let params = ModelParams::default();
-
-    let review =
-        Arc::new(ReviewTool::new(provider.clone(), params.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
-
-    let agent = Agent::new(provider, Arc::new(Chat)).params(params).tool(review);
+    let review = Arc::new(ReviewTool::new(provider.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT));
+    let agent = Agent::new(provider, Arc::new(Chat)).name("main").tool(review);
 
     let harness = Harness::builder().build();
     let printer = print_events(harness.subscribe(), "");
@@ -54,12 +47,7 @@ async fn main() -> Result<()> {
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
 
-    for block in &message.content {
-        if let Some(text) = block.as_any().downcast_ref::<Text>() {
-            print!("{}", text.text);
-        }
-    }
-    println!();
+    println!("{}", message.text());
 
     harness.shutdown().await;
     printer.await?;

@@ -16,9 +16,7 @@ use anyhow::Result;
 use harness_anthropic::AnthropicBuilder;
 use harness_core::Agent;
 use harness_core::Harness;
-use harness_core::ModelParams;
 use harness_core::Provider;
-use harness_core::Text;
 use harness_policies::Chat;
 use harness_tools::BashTool;
 use harness_tools::EditFileTool;
@@ -38,11 +36,9 @@ async fn main() -> Result<()> {
         AnthropicBuilder::from_env()?.default_model(model).default_max_tokens(2048).build()?,
     );
 
-    let params = ModelParams::default();
     let cwd = std::env::current_dir()?;
 
     let sub = Agent::new(provider.clone(), Arc::new(Chat))
-        .params(params.clone())
         .tool(Arc::new(ReadFileTool::new(&cwd)?))
         .tool(Arc::new(EditFileTool::new(&cwd)?))
         .tool(Arc::new(WriteFileTool::new(&cwd)?))
@@ -55,7 +51,6 @@ async fn main() -> Result<()> {
     ));
 
     let agent = Agent::new(provider.clone(), Arc::new(Chat))
-        .params(params)
         .tool(Arc::new(ReadFileTool::new(&cwd)?))
         .tool(Arc::new(EditFileTool::new(&cwd)?))
         .tool(Arc::new(WriteFileTool::new(&cwd)?))
@@ -68,12 +63,7 @@ async fn main() -> Result<()> {
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
 
-    for block in &message.content {
-        if let Some(text) = block.as_any().downcast_ref::<Text>() {
-            print!("{}", text.text);
-        }
-    }
-    println!();
+    println!("{}", message.text());
 
     harness.shutdown().await;
     printer.await?;

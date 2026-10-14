@@ -13,7 +13,6 @@ use anyhow::Result;
 use harness_anthropic::AnthropicBuilder;
 use harness_core::Agent;
 use harness_core::Harness;
-use harness_core::Text;
 use harness_middleware::Budget;
 use harness_middleware::TurnLimit;
 use harness_policies::Chat;
@@ -37,10 +36,7 @@ async fn main() -> Result<()> {
     let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
 
-    for block in &message.content {
-        if let Some(text) = block.as_any().downcast_ref::<Text>() {
-            println!("{}", text.text);
-        }
-    }
+    println!("{}", message.text());
+    harness.shutdown().await;
     Ok(())
 }

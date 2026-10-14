@@ -200,7 +200,6 @@ pub(crate) fn atomic_write(
     let result = (|| {
         temporary.write_all(bytes).map_err(|e| io_error("write", temporary.path(), e))?;
         if let Some(metadata) = metadata.as_ref() {
-            // TODO: Preserve ACLs when replacing existing files.
             preserve_metadata(temporary.as_file(), metadata, temporary.path())?;
         }
         temporary.as_file().sync_all().map_err(|e| io_error("sync", temporary.path(), e))?;

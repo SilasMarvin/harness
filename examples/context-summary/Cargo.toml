@@ -1,5 +1,5 @@
 [package]
-name = "context-summary-example"
+name = "context-summary"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

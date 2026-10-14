@@ -11,6 +11,7 @@ use harness_core::ModelCallStarted;
 use harness_core::Role;
 use harness_core::ToolCallCompleted;
 use harness_core::ToolCallRequested;
+use harness_core::render_text;
 
 const INPUT_MAX: usize = 200;
 const TOOL_INPUT_MAX: usize = 150;
@@ -21,7 +22,7 @@ pub(crate) fn print_events(
     mut events: Events,
     label: impl Into<String>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut printer = Printer { label: label.into(), labels: HashMap::new() };
+    let mut printer = Printer { label: label.into(), names: HashMap::new() };
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             printer.print(&*event);
@@ -29,32 +30,15 @@ pub(crate) fn print_events(
     })
 }
 
-/// Names the agent that emits it in this printer's output.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct SubAgentLabel {
-    pub(crate) label: String,
-}
-
-impl harness_core::CustomEvent for SubAgentLabel {
-    const KIND: &'static str = "collaborative_review.sub_agent_label";
-}
-
 struct Printer {
     label: String,
-    /// Map AgentId → human label, populated by `SubAgentLabel` events
-    /// emitted by the orchestrator.
-    /// The first agent to fire `AgentSpawned` is auto-labeled "main"
-    /// so the root agent is distinguishable from sub-agents.
-    labels: HashMap<harness_core::AgentId, String>,
+    /// Each agent's name, from its `AgentSpawned`; an agent without one is shown by short id.
+    names: HashMap<harness_core::AgentId, String>,
 }
 
 impl Printer {
     fn label_for(&self, id: &harness_core::AgentId) -> String {
-        self.labels.get(id).cloned().unwrap_or_else(|| short_agent_id(id))
-    }
-
-    fn remember_label(&mut self, id: harness_core::AgentId, name: String) {
-        self.labels.insert(id, name);
+        self.names.get(id).cloned().unwrap_or_else(|| short_agent_id(id))
     }
 
     fn emit(&self, line: &str) {
@@ -64,20 +48,10 @@ impl Printer {
     }
 
     fn print(&mut self, event: &dyn Event) {
-        // Auto-label the first spawned agent as "main".
-        if event.as_any().downcast_ref::<AgentSpawned>().is_some()
-            && let (true, Some(agent)) = (self.labels.is_empty(), event.agent())
+        if let Some(spawned) = event.as_any().downcast_ref::<AgentSpawned>()
+            && let Some(name) = &spawned.name
         {
-            self.labels.insert(agent, "main".into());
-        }
-        // Sub-agent label registration via a custom event.
-        if let Some(c) = event.as_any().downcast_ref::<harness_core::Custom>()
-            && let Some(parsed) = c.parse::<SubAgentLabel>()
-        {
-            if let Ok(SubAgentLabel { label }) = parsed {
-                self.remember_label(c.agent, label);
-            }
-            return;
+            self.names.insert(spawned.agent, name.clone());
         }
         let who = match event.agent() {
             Some(agent) => self.label_for(&agent),
@@ -124,7 +98,7 @@ fn format_event(event: &dyn Event) -> Option<String> {
 fn format_message(msg: &Arc<harness_core::Message>) -> Option<String> {
     match msg.role {
         Role::User => {
-            let t = text_of(&msg.content);
+            let t = render_text(&msg.content);
             if t.is_empty() { None } else { Some(format!("user {}", truncate(&t, INPUT_MAX))) }
         }
         Role::Assistant => format_assistant(&msg.content),
@@ -136,7 +110,7 @@ fn format_message(msg: &Arc<harness_core::Message>) -> Option<String> {
 fn format_assistant(content: &[Box<dyn harness_core::Block>]) -> Option<String> {
     let tool_uses: Vec<&harness_core::ToolUse> =
         content.iter().filter_map(|b| b.as_any().downcast_ref::<harness_core::ToolUse>()).collect();
-    let text = text_of(content);
+    let text = render_text(content);
 
     if !tool_uses.is_empty() {
         let mut lines = Vec::with_capacity(tool_uses.len() + 1);
@@ -166,7 +140,7 @@ fn format_tool_results(content: &[Box<dyn harness_core::Block>]) -> Option<Strin
     }
     let mut lines = Vec::with_capacity(results.len());
     for r in results {
-        let body = text_of(&r.content);
+        let body = render_text(&r.content);
         let marker = if r.is_error { "tool ← ERROR" } else { "tool ← ok" };
         let rendered = if body.is_empty() {
             marker.to_string()
@@ -176,16 +150,6 @@ fn format_tool_results(content: &[Box<dyn harness_core::Block>]) -> Option<Strin
         lines.push(rendered);
     }
     Some(lines.join("\n"))
-}
-
-fn text_of(content: &[Box<dyn harness_core::Block>]) -> String {
-    let mut s = String::new();
-    for block in content {
-        if let Some(t) = block.as_any().downcast_ref::<harness_core::Text>() {
-            s.push_str(&t.text);
-        }
-    }
-    s
 }
 
 fn truncate(s: &str, max: usize) -> String {

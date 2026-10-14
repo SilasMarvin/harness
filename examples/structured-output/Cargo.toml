@@ -1,0 +1,21 @@
+[package]
+name = "structured-output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "An agent whose result is a validated JSON value of a Rust type, with StructuredOutput."
+
+[[bin]]
+name = "structured-output"
+path = "src/main.rs"
+
+[dependencies]
+harness-core        = { workspace = true }
+harness-policies    = { workspace = true }
+harness-anthropic   = { workspace = true }
+tokio               = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+anyhow              = { workspace = true }
+schemars            = { workspace = true }
+serde               = { workspace = true }

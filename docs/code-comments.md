@@ -2,7 +2,7 @@
 
 Code comments are meant to do exactly one thing: make the code easier to understand.
 
-If a comment is not a `TODO` and does not make the code easier to understand it should not exist.
+If a comment does not make the code easier to understand it should not exist. That includes `TODO`s: open work goes in [`TODO.md`](../TODO.md).
 
 A good comment:
 - is directly about the code it is around

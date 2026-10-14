@@ -390,6 +390,9 @@ impl Session {
     /// journaled with the sample's usage and stop reason, completing a turn, and announcing its
     /// tool uses. The sample's [`ModelCallCompleted`] already reported the call.
     ///
+    /// Any outcome is accepted, including one sampled before the history last changed: it is
+    /// appended as the reply to the history as it is now.
+    ///
     /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses.
     pub async fn commit(&mut self, outcome: &Outcome) -> Result<()> {
         self.check_answered()?;
