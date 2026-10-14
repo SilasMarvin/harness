@@ -1,0 +1,28 @@
+[package]
+name = "core-war"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Two teams of agents fight over one runtime: Red keeps agents alive, Blue cancels them, and a referee scores timed rounds."
+
+[[bin]]
+name = "core-war"
+path = "src/main.rs"
+
+[dependencies]
+harness-core       = { workspace = true }
+harness-middleware = { workspace = true }
+harness-policies   = { workspace = true }
+showcase-term      = { path = "../showcase-term" }
+tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+async-trait        = { workspace = true }
+anyhow             = { workspace = true }
+schemars           = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+
+[dev-dependencies]
+harness-testing    = { workspace = true }
+tokio              = { workspace = true, features = ["test-util"] }
