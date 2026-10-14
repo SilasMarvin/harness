@@ -79,7 +79,7 @@ events! {
     TextDelta = "text_delta",
     ToolInputDelta = "tool_input_delta",
     MessageAppended = "message_appended",
-    ToolCallRequested = "tool_call_requested",
+    ToolCallStarted = "tool_call_started",
     ToolCallCompleted = "tool_call_completed",
     ModelCallCompleted = "model_call_completed",
     ModelCallFailed = "model_call_failed",
@@ -103,7 +103,7 @@ impl Event {
             | Event::TextDelta(TextDelta { agent, .. })
             | Event::ToolInputDelta(ToolInputDelta { agent, .. })
             | Event::MessageAppended(MessageAppended { agent, .. })
-            | Event::ToolCallRequested(ToolCallRequested { agent, .. })
+            | Event::ToolCallStarted(ToolCallStarted { agent, .. })
             | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
             | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
             | Event::ModelCallFailed(ModelCallFailed { agent, .. })
@@ -129,7 +129,7 @@ impl Event {
             | Event::ThinkingDelta(_)
             | Event::TextDelta(_)
             | Event::ToolInputDelta(_)
-            | Event::ToolCallRequested(_)
+            | Event::ToolCallStarted(_)
             | Event::ToolCallCompleted(_)
             | Event::ModelCallCompleted(_)
             | Event::ModelCallFailed(_)
@@ -335,9 +335,11 @@ pub struct MessageAppended {
     pub stop: Option<StopReason>,
 }
 
-/// Telemetry: the model asked for a tool call.
+/// Telemetry: [`Session::dispatch`](crate::Session::dispatch) started running a tool call through
+/// the tool chain. A call waiting for the concurrency limit has not started; one the dispatch
+/// stops before it starts never does, and ends with only a [`ToolCallCompleted`].
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ToolCallRequested {
+pub struct ToolCallStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
     /// The tool use the call answers.

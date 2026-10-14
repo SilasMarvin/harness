@@ -460,6 +460,28 @@ fn two_echoes() -> Arc<ScriptedProvider> {
     ]))
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_call_is_reported_started_when_its_chain_starts() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let agent =
+        Agent::new(two_echoes(), Arc::new(ToolLoopAt(NonZeroUsize::MIN))).tool(Arc::new(EchoTool));
+    harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
+    let events = harness_testing::drain_bus(events, 1, Duration::from_secs(3)).await;
+    let calls: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|e| match e.as_ref() {
+            Event::ToolCallStarted(e) => Some(("started", e.tool_use.as_str())),
+            Event::ToolCallCompleted(e) => Some(("completed", e.tool_use.as_str())),
+            _ => None,
+        })
+        .collect();
+    let one_at_a_time =
+        [("started", "a"), ("completed", "a"), ("started", "b"), ("completed", "b")];
+    assert_eq!(calls, one_at_a_time);
+    harness.shutdown().await;
+}
+
 async fn held_result_append_survives_stop(shutdown: bool) {
     let journal = Arc::new(HeldToolAppend {
         inner: Arc::new(MemoryJournal::new()),

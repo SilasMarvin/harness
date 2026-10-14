@@ -153,7 +153,7 @@ pub use event::ModelCallStarted;
 pub use event::TextDelta;
 pub use event::ThinkingDelta;
 pub use event::ToolCallCompleted;
-pub use event::ToolCallRequested;
+pub use event::ToolCallStarted;
 pub use event::ToolInputDelta;
 pub use event::UnknownEvent;
 pub use event_bus::Events;

@@ -20,7 +20,7 @@ use harness_core::Text;
 use harness_core::TextDelta;
 use harness_core::Thinking;
 use harness_core::ToolCallCompleted;
-use harness_core::ToolCallRequested;
+use harness_core::ToolCallStarted;
 use harness_core::ToolInputDelta;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
@@ -119,9 +119,9 @@ fn events_round_trip_with_stable_tags() {
             }),
         ),
         (
-            "tool_call_requested",
+            "tool_call_started",
             json!({"id": "c1", "name": "echo"}),
-            Event::from(ToolCallRequested {
+            Event::from(ToolCallStarted {
                 agent,
                 tool_use: "c1".into(),
                 name: "echo".into(),

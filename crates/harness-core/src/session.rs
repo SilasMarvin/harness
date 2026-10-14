@@ -30,7 +30,7 @@ use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
 use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
-use crate::event::ToolCallRequested;
+use crate::event::ToolCallStarted;
 use crate::interrupt::Work;
 use crate::journal::Record;
 use crate::mailbox::Delivery;
@@ -416,14 +416,6 @@ impl Session {
                 && usage.total_input().saturating_add(usage.output_tokens) > 0,
         };
         self.append(outcome.message.clone(), Some(reply)).await?;
-        for tu in outcome.tool_uses() {
-            self.cx.telemetry(ToolCallRequested {
-                agent: self.cx.agent_id(),
-                tool_use: tu.id.clone(),
-                name: tu.name.clone(),
-                input: tu.input.clone(),
-            });
-        }
         self.publish_snapshot();
         Ok(())
     }
@@ -582,6 +574,12 @@ impl Session {
             }
             while next_call < calls.len() && join_set.len() < concurrency {
                 let call = &calls[next_call];
+                self.cx.telemetry(ToolCallStarted {
+                    agent: self.cx.agent_id(),
+                    tool_use: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                });
                 let chain = self.cx.inner.tool_chain.clone();
                 let call_stop = stop.child_token();
                 let cx = self.cx.for_tool_use(&call.id).stopped_by(call_stop.clone());

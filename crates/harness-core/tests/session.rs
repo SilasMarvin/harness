@@ -338,9 +338,9 @@ async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
         panic!("{:?}", completed)
     };
     assert_eq!((completed.turn, completed.usage), (Some(1), usage));
-    let requested = find("tool_call_requested").unwrap();
-    let Event::ToolCallRequested(requested) = requested.as_ref() else { panic!("{:?}", requested) };
-    assert_eq!(requested.input, json!({"text": "hi"}));
+    let started = find("tool_call_started").unwrap();
+    let Event::ToolCallStarted(started) = started.as_ref() else { panic!("{:?}", started) };
+    assert_eq!(started.input, json!({"text": "hi"}));
     let done = find("tool_call_completed").unwrap();
     let Event::ToolCallCompleted(done) = done.as_ref() else { panic!("{:?}", done) };
     assert_eq!(

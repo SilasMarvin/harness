@@ -178,7 +178,7 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
             .unwrap();
         handle.join().await.unwrap();
         assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ContextCheckpoint(_))));
-        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ToolCallRequested(_))));
+        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ToolCallStarted(_))));
         h.shutdown().await;
     }
 }
@@ -882,7 +882,7 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
             .unwrap();
         handle.join().await.unwrap();
         assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ContextCheckpoint(_))));
-        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ToolCallRequested(_))));
+        assert!(!journal.records().iter().any(|r| matches!(*r.event, Event::ToolCallStarted(_))));
         harness.shutdown().await;
     }
 }

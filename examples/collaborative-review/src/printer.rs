@@ -67,7 +67,7 @@ fn format_event(event: &Event) -> Option<String> {
         }),
         Event::ModelCallStarted(e) => e.turn.map(|turn| format!("turn {turn:>2} start")),
         Event::MessageAppended(e) => format_message(&e.message),
-        Event::ToolCallRequested(e) => Some(format!("tool → {}", e.name)),
+        Event::ToolCallStarted(e) => Some(format!("tool → {}", e.name)),
         Event::ToolCallCompleted(e) => Some(if e.is_error {
             format!("tool ← error ({})", short_id(&e.tool_use))
         } else {
