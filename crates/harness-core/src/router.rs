@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use parking_lot::RwLock;
 
 use crate::cancel::CancelScope;
@@ -13,11 +14,19 @@ use crate::mailbox::Delivery;
 use crate::mailbox::Route;
 use crate::mailbox::unreachable_as_unknown;
 
+tokio::task_local! {
+    /// The agent whose policy, or one of whose tool calls, runs on this task: its requests made
+    /// here block it, so the router counts their waits.
+    pub(crate) static AGENT_TASK: AgentId;
+}
+
 /// The runtime's map from id to inbox, and to the controls of the agent behind it. An inbox is
 /// registered when its id is reserved and unregistered when its owner stops.
 #[derive(Default)]
 pub(crate) struct Router {
     routes: RwLock<HashMap<AgentId, Registered>>,
+    /// For each agent with requests pending, the agents they wait on, once per request.
+    waits: Mutex<HashMap<AgentId, Vec<AgentId>>>,
 }
 
 struct Registered {
@@ -94,6 +103,18 @@ impl Router {
         Ok(())
     }
 
+    /// Record that `from` waits on a request to `to` until the returned guard drops. Fails with
+    /// [`Error::RequestCycle`] when `to` already waits on `from`, directly or through other
+    /// agents.
+    pub(crate) fn wait(&self, from: AgentId, to: AgentId) -> Result<Wait<'_>> {
+        let mut waits = self.waits.lock();
+        if let Some(path) = path(&waits, to, from) {
+            return Err(Error::RequestCycle(std::iter::once(from).chain(path).collect()));
+        }
+        waits.entry(from).or_default().push(to);
+        Ok(Wait { router: self, from, to })
+    }
+
     /// Close the inbox of every endpoint.
     pub(crate) fn close_endpoints(&self) {
         for registered in self.routes.read().values() {
@@ -115,5 +136,79 @@ impl Router {
     pub(crate) fn interrupt(&self, to: AgentId) -> Result<()> {
         self.control(to)?.interrupts.interrupt();
         Ok(())
+    }
+}
+
+/// A request's wait, recorded in the router until dropped.
+pub(crate) struct Wait<'a> {
+    router: &'a Router,
+    from: AgentId,
+    to: AgentId,
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let mut waits = self.router.waits.lock();
+        if let Some(targets) = waits.get_mut(&self.from) {
+            if let Some(at) = targets.iter().position(|t| *t == self.to) {
+                targets.swap_remove(at);
+            }
+            if targets.is_empty() {
+                waits.remove(&self.from);
+            }
+        }
+    }
+}
+
+/// The agents from `start` to `end`, `end` excluded, along the waits, if `start` waits on `end`
+/// directly or through other agents.
+fn path(
+    waits: &HashMap<AgentId, Vec<AgentId>>,
+    start: AgentId,
+    end: AgentId,
+) -> Option<Vec<AgentId>> {
+    let mut came_from = HashMap::from([(start, start)]);
+    let mut queue = std::collections::VecDeque::from([start]);
+    while let Some(agent) = queue.pop_front() {
+        for &next in waits.get(&agent).into_iter().flatten() {
+            if next == end {
+                let mut path = vec![agent];
+                let mut at = agent;
+                while at != start {
+                    at = came_from[&at];
+                    path.push(at);
+                }
+                path.reverse();
+                return Some(path);
+            }
+            if let Entry::Vacant(slot) = came_from.entry(next) {
+                slot.insert(agent);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_that_closes_a_cycle_fails_and_names_it() {
+        let router = Router::default();
+        let [a, b, c] = [AgentId::new(), AgentId::new(), AgentId::new()];
+        let ab = router.wait(a, b).unwrap();
+        let _bc = router.wait(b, c).unwrap();
+        let err = router.wait(c, a).err().unwrap();
+        assert!(matches!(&err, Error::RequestCycle(cycle) if *cycle == [c, a, b]), "{err:?}");
+        let ac = router.wait(a, c).unwrap();
+
+        drop(ab);
+        let err = router.wait(c, a).err().unwrap();
+        assert!(matches!(&err, Error::RequestCycle(cycle) if *cycle == [c, a]), "{err:?}");
+        drop(ac);
+        let _ca = router.wait(c, a).unwrap();
+        assert!(!router.waits.lock().contains_key(&a), "a dropped wait is forgotten");
     }
 }

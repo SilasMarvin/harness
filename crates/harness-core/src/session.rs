@@ -48,6 +48,7 @@ use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::provider::Request;
 use crate::provider::ToolChoice;
+use crate::router::AGENT_TASK;
 use crate::runtime::run_tool_chain;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
@@ -616,7 +617,7 @@ impl Session {
                     tools: tools.clone(),
                     cx,
                 };
-                let task = join_set.spawn(async move {
+                let task = join_set.spawn(AGENT_TASK.scope(self.cx.agent_id(), async move {
                     let result = tokio::select! {
                         biased;
                         _ = call_stop.cancelled() => Err(Error::Cancelled.into()),
@@ -625,7 +626,7 @@ impl Session {
                     call_stop.cancel();
                     scope.close().await;
                     result
-                });
+                }));
                 call_of_task.insert(task.id(), next_call);
                 next_call += 1;
             }

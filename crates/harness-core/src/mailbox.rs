@@ -294,21 +294,36 @@ impl Drop for PendingReply {
     }
 }
 
-/// Send `content` from `me` to `to` as a request and wait for its reply. `cancel`, when given,
-/// abandons the wait with [`Error::Cancelled`]. A reply sent with `reply_error` fails with
-/// [`Error::ErrorReply`].
+/// Who makes a request.
+pub(crate) enum Requester<'a> {
+    /// An agent, whose cancel abandons the wait with [`Error::Cancelled`], and whose wait the
+    /// router tracks if `blocks`.
+    Agent { id: AgentId, cancel: &'a CancellationToken, blocks: bool },
+    /// An endpoint.
+    Endpoint(AgentId),
+}
+
+/// Send `content` from `me` to `to` as a request and wait for its reply. A reply sent with
+/// `reply_error` fails with [`Error::ErrorReply`].
 pub(crate) async fn request(
-    me: AgentId,
+    requester: Requester<'_>,
     inbox: &Arc<InboxShared>,
     router: &Router,
     to: AgentId,
     content: Content,
     timeout: Duration,
-    cancel: Option<&CancellationToken>,
 ) -> Result<Delivery> {
+    let (me, cancel, blocks) = match requester {
+        Requester::Agent { id, cancel, blocks } => (id, Some(cancel), blocks),
+        Requester::Endpoint(id) => (id, None, false),
+    };
     let correlation = Uuid::now_v7();
     let mut pending = inbox.expect_reply(correlation)?;
     let route = router.route(to)?;
+    let _wait = match blocks {
+        true => Some(router.wait(me, to)?),
+        false => None,
+    };
     let stopped = route.shared.stopped();
     let delivery = Delivery {
         withdrawn: Some(pending.withdrawn.clone()),
@@ -593,7 +608,8 @@ impl Endpoint {
         content: Content,
         timeout: Duration,
     ) -> Result<Delivery> {
-        request(self.id(), self.shared(), self.mailbox.router(), to, content, timeout, None).await
+        let me = Requester::Endpoint(self.id());
+        request(me, self.shared(), self.mailbox.router(), to, content, timeout).await
     }
 
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a

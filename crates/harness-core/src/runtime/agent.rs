@@ -35,6 +35,7 @@ use crate::middleware::compose;
 use crate::policy::Policy;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
+use crate::router::AGENT_TASK;
 use crate::router::Owner;
 use crate::router::Router;
 use crate::session::HistorySnapshot;
@@ -408,7 +409,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         let join = shared.tasks.spawn({
             let shared = shared.clone();
             async move {
-                let result = AssertUnwindSafe(policy.run(&mut session))
+                let result = AssertUnwindSafe(AGENT_TASK.scope(child_id, policy.run(&mut session)))
                     .catch_unwind()
                     .await
                     .unwrap_or_else(|panic| {

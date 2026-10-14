@@ -27,10 +27,12 @@ use crate::mailbox::Delivery;
 use crate::mailbox::Endpoint;
 use crate::mailbox::InboxShared;
 use crate::mailbox::Mailbox;
+use crate::mailbox::Requester;
 use crate::middleware::Next;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
 use crate::middleware::compose;
+use crate::router::AGENT_TASK;
 use crate::router::Control;
 use crate::router::Owner;
 use crate::runtime::Agent;
@@ -315,7 +317,8 @@ impl Cx {
     /// cancelled, and [`Error::Closed`] if this agent finishes first. A reply that arrives after
     /// the request failed is refused, and its sender's `reply` fails with
     /// [`Error::RequestWithdrawn`]. Fails at once with [`Error::RequestToSelf`] when `to` is this
-    /// agent.
+    /// agent, and with [`Error::RequestCycle`] when it would close a cycle of waiting agents, as
+    /// that error defines waiting.
     pub async fn request(
         &self,
         to: AgentId,
@@ -326,16 +329,11 @@ impl Cx {
             return Err(Error::RequestToSelf);
         }
         let cancel = &self.inner.scope.token;
-        crate::mailbox::request(
-            self.agent_id(),
-            &self.inner.inbox,
-            &self.inner.rt.router,
-            to,
-            content,
-            timeout,
-            Some(cancel),
-        )
-        .await
+        let id = self.agent_id();
+        let blocks = AGENT_TASK.try_with(|agent| *agent == id).unwrap_or(false);
+        let me = Requester::Agent { id, cancel, blocks };
+        crate::mailbox::request(me, &self.inner.inbox, &self.inner.rt.router, to, content, timeout)
+            .await
     }
 
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a

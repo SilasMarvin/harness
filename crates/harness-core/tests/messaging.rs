@@ -16,6 +16,7 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
+use harness_core::Mailbox;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::Next;
@@ -665,4 +666,203 @@ async fn dropping_the_harness_closes_every_endpoint_once_the_agents_stop() {
     drop(harness);
     let received = tokio::time::timeout(Duration::from_secs(5), main.recv()).await;
     assert!(matches!(received, Ok(Err(Error::Closed))), "got: {received:?}");
+}
+
+/// A tool named `ask` that requests a reply from the agent `to` names and returns its text,
+/// keeping every error a request fails with. With `own_task`, it awaits the request on a task
+/// of its own, with a short timeout.
+#[derive(Default)]
+struct Ask {
+    errors: Mutex<Vec<Error>>,
+}
+
+#[async_trait]
+impl harness_core::DynTool for Ask {
+    fn spec(&self) -> harness_core::ToolSpec {
+        harness_core::ToolSpec {
+            name: "ask".into(),
+            description: "Ask another agent.".into(),
+            schema: serde_json::json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    async fn invoke(
+        &self,
+        input: serde_json::Value,
+        cx: Cx,
+    ) -> Result<harness_core::ToolValue, harness_core::ToolError> {
+        let to = serde_json::from_value(input["to"].clone()).expect("an agent id");
+        let reply = if input["own_task"] == true {
+            let request =
+                async move { cx.request(to, text("question"), Duration::from_millis(200)).await };
+            tokio::spawn(request).await.expect("the request's task")
+        } else {
+            cx.request(to, text("question"), Duration::from_secs(10)).await
+        };
+        match reply {
+            Ok(reply) => Ok(harness_core::ToolValue::text(reply.text())),
+            Err(e) => {
+                self.errors.lock().unwrap().push(e.clone());
+                Err(harness_core::ToolError::message(e))
+            }
+        }
+    }
+}
+
+/// Runs model turns, with their tool calls, until a reply has no tool use.
+async fn run_turn(session: &mut Session) -> Result<Arc<Message>> {
+    loop {
+        let request = session.build_request().await?;
+        let outcome = session.step(request).await?;
+        if outcome.tool_uses().is_empty() {
+            return Ok(outcome.message);
+        }
+    }
+}
+
+/// Answers each request with a turn on it.
+struct Serve;
+
+#[async_trait]
+impl Policy for Serve {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        while let Ok(delivery) = session.recv().await {
+            let content = harness_core::clone_content(delivery.content());
+            session.push(Message::new(harness_core::Role::User, content)).await?;
+            let answer = run_turn(session).await?;
+            session.cx().reply(&delivery, harness_core::clone_content(&answer.content))?;
+        }
+        Ok(Arc::new(Message::assistant("")))
+    }
+}
+
+/// Runs a turn on its prompt.
+struct Turn;
+
+#[async_trait]
+impl Policy for Turn {
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        run_turn(session).await
+    }
+}
+
+/// A scripted turn that asks `to`, on a task of its own if `own_task`, then answers `answer`.
+fn asking(to: AgentId, answer: &str, own_task: bool) -> Arc<ScriptedProvider> {
+    let input = serde_json::json!({"to": to, "own_task": own_task});
+    let ask = harness_testing::Step::tool_call("ask-1", "ask", input);
+    Arc::new(ScriptedProvider::new([ask, harness_testing::Step::text(answer)]))
+}
+
+/// How the last agent of [`ask_along`]'s chain asks the first.
+#[derive(Clone, Copy, PartialEq)]
+enum Closing {
+    No,
+    OnToolTask,
+    OnOwnTask,
+}
+
+/// Starts a chain of agents in which each asks the next from a tool call, and the last asks the
+/// first as `closing` says. Returns the agents' ids, the first one's answer, and the errors their
+/// requests failed with.
+async fn ask_along(agents: usize, closing: Closing) -> (Vec<AgentId>, String, Vec<Error>) {
+    let harness = Harness::builder().build();
+    let ask = Arc::new(Ask::default());
+    let mailboxes: Vec<_> = (0..agents).map(|_| harness.mailbox()).collect();
+    let mut handles = Vec::new();
+    for (i, mailbox) in mailboxes.iter().enumerate() {
+        let answer = format!("answer {i}");
+        let provider = match mailboxes.get(i + 1) {
+            Some(next) => asking(next.id(), &answer, false),
+            None if closing != Closing::No => {
+                asking(mailboxes[0].id(), &answer, closing == Closing::OnOwnTask)
+            }
+            None => Arc::new(ScriptedProvider::new([harness_testing::Step::text(answer)])),
+        };
+        let policy: Arc<dyn Policy> = if i == 0 { Arc::new(Turn) } else { Arc::new(Serve) };
+        let agent = Agent::new(provider, policy).tool(ask.clone());
+        let spawn = harness.spawn(agent).inbox(mailbox);
+        let spawn = if i == 0 { spawn.prompt("go") } else { spawn };
+        handles.push(spawn.execute().await.unwrap());
+    }
+    let answer = handles[0].join().await.unwrap().text();
+    for handle in &mut handles[1..] {
+        handle.close();
+        handle.join().await.unwrap();
+    }
+    harness.shutdown().await;
+    let errors = std::mem::take(&mut *ask.errors.lock().unwrap());
+    (mailboxes.iter().map(Mailbox::id).collect(), answer, errors)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_closes_a_cycle_of_two_or_three_agents_fails_at_once() {
+    for agents in [2, 3] {
+        let (ids, answer, errors) = ask_along(agents, Closing::OnToolTask).await;
+        assert_eq!(answer, "answer 0", "the cycle's first request is still answered");
+        let [Error::RequestCycle(cycle)] = &errors[..] else { panic!("got: {errors:?}") };
+        let last = ids.len() - 1;
+        let expected: Vec<AgentId> =
+            std::iter::once(ids[last]).chain(ids[..last].iter().copied()).collect();
+        assert_eq!(*cycle, expected, "the requester first, then the agents it would wait on");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_of_requests_that_closes_no_cycle_succeeds() {
+    let (_, answer, errors) = ask_along(3, Closing::No).await;
+    assert_eq!(answer, "answer 0");
+    assert!(errors.is_empty(), "got: {errors:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_awaited_on_a_task_of_its_own_falls_back_to_its_timeout() {
+    let (_, answer, errors) = ask_along(2, Closing::OnOwnTask).await;
+    assert_eq!(answer, "answer 0");
+    assert!(matches!(&errors[..], [Error::TimedOut]), "got: {errors:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_from_a_policy_counts_toward_a_cycle() {
+    let harness = Harness::builder().build();
+    let ask = Arc::new(Ask::default());
+    let (requester, server) = (harness.mailbox(), harness.mailbox());
+    let serve = Agent::new(asking(requester.id(), "served", false), Arc::new(Serve));
+    let mut serve = harness.spawn(serve.tool(ask.clone())).inbox(&server).execute().await.unwrap();
+    let policy = Requester { to: server.id() };
+    let mut requesting = harness.spawn(agent(policy)).inbox(&requester).execute().await.unwrap();
+
+    let answer = requesting.join().await.unwrap().text();
+    assert_eq!(answer, format!("{}|served", server.id()));
+    let errors = std::mem::take(&mut *ask.errors.lock().unwrap());
+    let [Error::RequestCycle(cycle)] = &errors[..] else { panic!("got: {errors:?}") };
+    assert_eq!(*cycle, [server.id(), requester.id()]);
+    serve.close();
+    serve.join().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoints_request_never_counts_toward_a_cycle() {
+    let harness = Harness::builder().build();
+    let main = harness.endpoint();
+    let ask = Arc::new(Ask::default());
+    let serve = Agent::new(asking(main.id(), "served", false), Arc::new(Serve)).tool(ask.clone());
+    let mut serve = harness.spawn(serve).execute().await.unwrap();
+    let answer_back = async {
+        let question = main.recv().await.unwrap();
+        main.reply(&question, text("from main")).unwrap();
+    };
+    let request = main.request(serve.id(), text("go"), Duration::from_secs(10));
+    let both = async { tokio::join!(request, answer_back) };
+    let (reply, ()) =
+        tokio::time::timeout(Duration::from_secs(5), both).await.unwrap_or_else(|_| {
+            panic!("the agent did not ask: {:?}", ask.errors.lock().unwrap());
+        });
+    assert_eq!(reply.unwrap().text(), "served");
+    assert!(ask.errors.lock().unwrap().is_empty());
+    serve.close();
+    serve.join().await.unwrap();
+    harness.shutdown().await;
 }
