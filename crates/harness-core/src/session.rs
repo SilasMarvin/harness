@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::Weak;
 
 use futures::stream::BoxStream;
 use tokio::sync::watch;
@@ -60,7 +59,7 @@ use crate::tool::ToolValue;
 /// The history is always valid provider input: [`call`](Self::call) refuses to run while tool
 /// uses are unanswered, and [`push`](Self::push) refuses anything but a tool message then.
 ///
-/// The methods that journal (`push`, `call`, `commit`, `step`, `dispatch`, `build_request`,
+/// The methods that journal (`push`, `call`, `step`, `dispatch`, `build_request`,
 /// `checkpoint_context`) are not cancel-safe while they write: a write that has started completes
 /// even if the future is dropped, as under a timeout, but the history is not updated. A journal
 /// error is treated the same way, since the failed write may still have committed. Either way,
@@ -80,10 +79,6 @@ pub struct Session {
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
     /// The latest reply appended; see [`last_reply`](Self::last_reply).
     pub(crate) last_reply: Option<LastReply>,
-    /// Replies [`sample`](Self::sample) drew from a request holding the whole history, with the
-    /// history's length then, so [`commit`](Self::commit) can tell whether their usage measures
-    /// it. Cleared by every change to the history; weak, so discarded samples are not kept alive.
-    pub(crate) measured_samples: std::sync::Mutex<Vec<(Weak<Message>, usize)>>,
     /// An append is being journaled. Still set when a session method is called, it means an
     /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
@@ -196,7 +191,6 @@ impl Session {
         } else {
             self.last_reply = None;
         }
-        self.measured_samples.lock().expect("measured samples").clear();
         self.history = replacement;
         self.appending = false;
         self.publish_snapshot();
@@ -228,7 +222,6 @@ impl Session {
         let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await;
         recorded?;
         self.appending = false;
-        self.measured_samples.lock().expect("measured samples").clear();
         if reply.is_some() {
             self.last_reply = reply;
         }
@@ -312,7 +305,7 @@ impl Session {
     /// however they were added: by [`dispatch`](Self::dispatch), including the `cancelled` and
     /// `interrupted` results it appends when stopped, or with [`push`](Self::push). A tool use not
     /// answered yet has no entry. Empty when `outcome`'s message is not in the history, as for a
-    /// [`sample`](Self::sample) that was not committed.
+    /// [`sample`](Self::sample).
     pub fn tool_results(&self, outcome: &Outcome) -> Vec<&ToolResult> {
         let Some(at) = self.history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message)) else {
             return Vec::new();
@@ -330,7 +323,7 @@ impl Session {
             .collect()
     }
 
-    /// The latest reply that [`call`](Self::call) or [`commit`](Self::commit) appended, in this run
+    /// The latest reply that [`call`](Self::call) appended, in this run
     /// or, for a resumed agent, before it, even when other messages have followed it. A context
     /// checkpoint whose replacement does not end in the reply clears it. An assistant message
     /// added with [`push`](Self::push) is not a reply. When the reply's message
@@ -414,23 +407,6 @@ impl Session {
         result
     }
 
-    /// Append the reply of a [`sample`](Self::sample) as [`call`](Self::call) appends its own:
-    /// journaled with the sample's usage and stop reason, completing a turn, and announcing its
-    /// tool uses. The sample's [`ModelCallCompleted`] already reported the call.
-    ///
-    /// Any outcome is accepted, including one sampled before the history last changed: it is
-    /// appended as the reply to the history as it is now.
-    ///
-    /// Fails with [`Error::UnansweredToolUses`] if the history ends with unanswered tool uses.
-    pub async fn commit(&mut self, outcome: &Outcome) -> Result<()> {
-        self.check_answered()?;
-        let measured =
-            self.measured_samples.lock().expect("measured samples").iter().any(|(m, len)| {
-                Weak::as_ptr(m) == Arc::as_ptr(&outcome.message) && *len == self.history.len()
-            });
-        self.append_reply(outcome, measured).await
-    }
-
     /// `measured`: the request that produced `outcome` held the whole history.
     async fn append_reply(&mut self, outcome: &Outcome, measured: bool) -> Result<()> {
         let usage = outcome.usage;
@@ -455,25 +431,17 @@ impl Session {
     /// One model call through the model chain, as [`call`](Self::call) makes, whose reply is
     /// returned but not appended: the history, the journal, and the turn counter are unchanged.
     /// Middleware runs as for any call, so limits still apply and usage is still counted, and
-    /// [`ModelCallCompleted`] reports it. For drawing several candidate replies, concurrently if
-    /// wanted, or validating a reply before keeping it; append a kept reply with
-    /// [`commit`](Self::commit).
+    /// [`ModelCallCompleted`] reports it. For drawing candidate replies, concurrently if
+    /// wanted, or for a reply that is not part of the history, such as a summary.
     ///
     /// Unlike `call`, it does not require every tool use in `request` to be answered: the
-    /// request need not be the history. As for `call`, the tools `request` lets the model call
-    /// bind the reply, and they stay with it through clones and [`commit`](Self::commit).
+    /// request need not be the history.
     pub async fn sample(&self, request: Request) -> Result<Outcome> {
         self.check_consistent()?;
-        let measured = holds_history(&request, &self.history).then_some(self.history.len());
         let (cx, call) = self.cx.for_call();
         self.started(call, None);
         let result = self.run_model_chain(request, cx).await;
         self.ended(call, None, &result);
-        if let (Ok(outcome), Some(len)) = (&result, measured) {
-            let mut samples = self.measured_samples.lock().expect("measured samples");
-            samples.retain(|(m, _)| m.strong_count() > 0);
-            samples.push((Arc::downgrade(&outcome.message), len));
-        }
         result
     }
 

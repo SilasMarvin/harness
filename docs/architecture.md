@@ -89,7 +89,7 @@ flowchart LR
 
 ## Inside one agent
 
-A running agent is a task that runs its policy. The runtime owns the agent's `Session`, and the policy drives it: `call` goes to the model, `dispatch` runs the tools the model asked for, `push` appends a message, and `recv` reads the inbox. Tools and policies reach the rest of the system through `Cx`.
+A running agent is a task that runs its policy. The runtime owns the agent's `Session`, and the policy drives it: `build_request` builds a request for the history, `step` sends it to the model and runs the tools the reply asked for, `push` appends a message, and `recv` reads the inbox. `step` is `call`, which goes to the model, then `dispatch`, which runs the tools; a policy calls the two itself when it needs to look at the reply before its tools run. `sample` calls the model without appending the reply. Tools and policies reach the rest of the system through `Cx`.
 
 ```mermaid
 flowchart LR
@@ -133,9 +133,9 @@ flowchart LR
     peers["Other agents' inboxes"]
 
     session -- "build_request()" --> c1
-    session -- "call()" --> m1
+    session -- "step(): call()" --> m1
     mt --> provider
-    session -- "dispatch()" --> t1
+    session -- "step(): dispatch()" --> t1
     tt --> tool
     cx -- "cx.spawn()" --> s1
     writer -- "1. append, wait<br/>until durable" --> journal

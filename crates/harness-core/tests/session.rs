@@ -107,22 +107,6 @@ impl Policy for ShapedStep {
     }
 }
 
-/// Samples with only `noop` offered, commits an edited copy of the reply, and dispatches.
-struct CommitEdited;
-
-#[async_trait]
-impl Policy for CommitEdited {
-    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let mut request = session.build_request().await?;
-        request.tools.retain(|t| t.name == "noop");
-        let mut edited = session.sample(request).await?;
-        edited.message = Arc::new((*edited.message).clone());
-        session.commit(&edited).await?;
-        session.dispatch(NonZeroUsize::new(16).unwrap()).await?;
-        Ok(session.history().last().unwrap().clone())
-    }
-}
-
 /// After a step whose request offered only `noop`, pushes its own assistant message using `echo`
 /// and dispatches it.
 struct PushAfterNarrowed;
@@ -134,19 +118,6 @@ impl Policy for PushAfterNarrowed {
         request.tools.retain(|t| t.name == "noop");
         session.step(request, NonZeroUsize::new(16).unwrap()).await?;
         session.push(echo_use("c2")).await?;
-        session.dispatch(NonZeroUsize::new(16).unwrap()).await?;
-        Ok(session.history().last().unwrap().clone())
-    }
-}
-
-/// Commits a reply it built itself, using `echo`, and dispatches it.
-struct CommitBuilt;
-
-#[async_trait]
-impl Policy for CommitBuilt {
-    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let usage = harness_core::Usage::default();
-        session.commit(&Outcome::new(Arc::new(echo_use("c1")), StopReason::ToolUse, usage)).await?;
         session.dispatch(NonZeroUsize::new(16).unwrap()).await?;
         Ok(session.history().last().unwrap().clone())
     }
@@ -207,18 +178,10 @@ async fn the_request_binds_which_tool_uses_run() {
     let (result, _) = run(shaped(named)).await;
     assert_eq!(answer(&result.unwrap()), ran, "the named tool runs");
 
-    let committed =
-        Agent::new(Arc::new(ScriptedProvider::new(vec![echo()])), Arc::new(CommitEdited));
-    let (result, _) = run(tools(committed)).await;
-    assert!(refused(answer(&result.unwrap())), "an edited sample keeps its request's tools");
-
     let pushed =
         Agent::new(Arc::new(ScriptedProvider::new(vec![echo()])), Arc::new(PushAfterNarrowed));
     let (result, _) = run(tools(pushed)).await;
     assert_eq!(answer(&result.unwrap()), ran, "a pushed message runs every tool");
-    let built = Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(CommitBuilt));
-    let (result, _) = run(tools(built)).await;
-    assert_eq!(answer(&result.unwrap()), ran, "an outcome built with Outcome::new runs every tool");
 
     let advisory = shaped(|_| {}).layer_model(Arc::new(DropTools));
     let (result, _) = run(advisory).await;
@@ -447,7 +410,7 @@ impl Middleware<ModelCall> for FailFirstAttempt {
     }
 }
 
-/// Samples twice concurrently and commits the first.
+/// Samples twice concurrently and returns the first.
 struct TwoSamples;
 
 #[async_trait]
@@ -456,13 +419,12 @@ impl Policy for TwoSamples {
         let request = session.build_request().await?;
         let (a, b) = tokio::join!(session.sample(request.clone()), session.sample(request));
         let (a, _b) = (a?, b?);
-        session.commit(&a).await?;
         Ok(a.message)
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_samples_number_their_attempts_separately_and_commit_keeps_usage() {
+async fn concurrent_samples_number_their_attempts_separately_and_append_nothing() {
     let usage = harness_core::Usage { input_tokens: 4, output_tokens: 2, ..Default::default() };
     let provider = Arc::new(ScriptedProvider::new(vec![
         Step::text("a").usage(usage),
@@ -498,8 +460,8 @@ async fn concurrent_samples_number_their_attempts_separately_and_commit_keeps_us
         })
         .map(|m| m.usage)
         .collect();
-    assert_eq!(appended, [None, Some(usage)], "the committed sample keeps its usage");
-    assert_eq!(handle.snapshot().turn, 1);
+    assert_eq!(appended, [None], "only the prompt is appended");
+    assert_eq!(handle.snapshot().turn, 0);
     harness.shutdown().await;
 }
 

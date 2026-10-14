@@ -45,21 +45,6 @@ impl Policy for Measure {
         session.call(request).await?;
         assert!(!measures(session));
 
-        // A sample of the history, committed unchanged, measures it.
-        session.push(Message::user("fourth")).await?;
-        let request = session.build_request().await?;
-        let outcome = session.sample(request).await?;
-        session.commit(&outcome).await?;
-        assert!(measures(session));
-
-        // A sample whose history grew before its commit does not.
-        session.push(Message::user("fifth")).await?;
-        let request = session.build_request().await?;
-        let outcome = session.sample(request).await?;
-        session.push(Message::user("sixth")).await?;
-        session.commit(&outcome).await?;
-        assert!(!measures(session));
-
         // Zero usage, as from a cache hit, measures nothing.
         session.push(Message::user("seventh")).await?;
         let request = session.build_request().await?;
@@ -74,16 +59,6 @@ impl Policy for Measure {
         assert!(measures(session));
         let reply = session.last_reply().unwrap().outcome.message.clone();
         assert!(!Arc::ptr_eq(session.history().last().unwrap(), &reply));
-
-        // A sample whose history was checkpointed before its commit does not, even when the
-        // checkpoint kept the history's length.
-        let request = session.build_request().await?;
-        let outcome = session.sample(request).await?;
-        let mut replacement = session.history().to_vec();
-        replacement[0] = Arc::new(Message::user("summary"));
-        session.checkpoint_context(replacement).await?;
-        session.commit(&outcome).await?;
-        assert!(!measures(session));
 
         // A checkpoint ending in the reply ends the measurement but keeps the reply.
         session.push(Message::user("tenth")).await?;
@@ -111,11 +86,8 @@ async fn usage_measures_the_history_only_when_the_request_held_it() {
         Step::text("one").usage(usage(100)),
         Step::text("two").usage(usage(200)),
         Step::text("three").usage(usage(300)),
-        Step::text("four").usage(usage(400)),
-        Step::text("five").usage(usage(500)),
         Step::text("six").usage(Usage::default()),
         Step::text("seven").usage(usage(700)),
-        Step::text("eight").usage(usage(800)),
         Step::text("nine").usage(usage(900)),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -196,8 +168,7 @@ impl Policy for SampleFromNothing {
             messages: vec![Arc::new(Message::user("not in the history"))],
             ..session.build_request().await?
         };
-        let outcome = session.sample(request).await?;
-        session.commit(&outcome).await?;
+        let outcome = session.call(request).await?;
         assert!(!measures(session), "an empty history is not measured by a request around it");
         Ok(outcome.message)
     }

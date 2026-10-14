@@ -411,7 +411,6 @@ impl Terminal<Spawn> for SpawnTerminal {
             inbox,
             snapshot_tx: snap_tx,
             last_reply,
-            measured_samples: Default::default(),
             appending: false,
             usage: usage.clone(),
         };

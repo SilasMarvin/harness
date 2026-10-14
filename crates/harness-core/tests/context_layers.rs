@@ -106,9 +106,9 @@ impl Policy for Boundaries {
     async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
         let request = s.build_request().await?;
         assert_eq!(self.0.lock().unwrap().len(), 2);
-        let out = s.sample(request).await?;
+        s.sample(request.clone()).await?;
         assert_eq!(self.0.lock().unwrap().len(), 2, "sampling runs no context layers");
-        s.commit(&out).await?;
+        let out = s.call(request).await?;
         assert!(matches!(s.build_request().await, Err(Error::UnansweredToolUses(_))));
         assert_eq!(self.0.lock().unwrap().len(), 2);
         s.dispatch(NonZeroUsize::new(16).unwrap()).await?;
@@ -122,10 +122,13 @@ async fn sampling_is_pure_and_hooks_require_completed_tool_cycle() {
     let log = Arc::new(Mutex::new(vec![]));
     let journal = Arc::new(MemoryJournal::new());
     let h = Harness::builder(journal.clone()).build();
-    let p = Arc::new(ScriptedProvider::new([Step::tool_calls([
-        ("a", "missing", serde_json::json!({})),
-        ("b", "missing", serde_json::json!({})),
-    ])]));
+    let uses = || {
+        Step::tool_calls([
+            ("a", "missing", serde_json::json!({})),
+            ("b", "missing", serde_json::json!({})),
+        ])
+    };
+    let p = Arc::new(ScriptedProvider::new([uses(), uses()]));
     let mut handle = h
         .spawn(Agent::new(p, Arc::new(Boundaries(log.clone()))).layer_context(Arc::new(Layer {
             name: "hook",
