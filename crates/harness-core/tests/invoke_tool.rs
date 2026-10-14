@@ -289,7 +289,7 @@ impl DynTool for Report {
     async fn invoke(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         match cx.invoke_tool(self.0.clone(), "misbehave", input).await {
             Ok(_) => Ok(ToolValue::text("ok")),
-            Err(stopped @ ToolError::Stopped(_)) => Err(stopped),
+            Err(stopped @ ToolError::Cancelled(_)) => Err(stopped),
             Err(e) => Ok(ToolValue::text(format!("nested: {e}"))),
         }
     }
@@ -401,7 +401,7 @@ impl DynTool for Background {
         tokio::spawn(async move {
             let result = cx.invoke_tool(tools, "slow_drop", json!({})).await;
             let appended = transcript(journal.records()).iter().any(|m| m.role == Role::Tool);
-            let cancelled = matches!(result, Err(ToolError::Stopped(Stop::Cancelled)));
+            let cancelled = matches!(result, Err(ToolError::Cancelled(CancelCause::Cancelled)));
             *ended.lock().unwrap() = Some((appended, cancelled));
         });
         self.entered.notified().await;

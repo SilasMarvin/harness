@@ -351,8 +351,14 @@ fn descriptions_are_unwrapped_but_lists_and_data_are_kept() {
 
 #[test]
 fn runtime_errors_stop_a_call_only_when_it_was_cancelled_or_shut_down() {
-    assert!(matches!(ToolError::from(Error::Cancelled), ToolError::Stopped(Stop::Cancelled)));
-    assert!(matches!(ToolError::from(Error::ShutDown), ToolError::Stopped(Stop::ShutDown)));
+    assert!(matches!(
+        ToolError::from(Error::Cancelled),
+        ToolError::Cancelled(CancelCause::Cancelled)
+    ));
+    assert!(matches!(
+        ToolError::from(Error::ShutDown),
+        ToolError::Cancelled(CancelCause::ShutDown)
+    ));
     let journal = ToolError::from(Error::Journal("disk full".into()));
     assert!(matches!(&journal, ToolError::Failed(_)), "{journal:?}");
     assert!(journal.to_string().contains("disk full"));

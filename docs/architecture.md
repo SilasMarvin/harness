@@ -259,7 +259,7 @@ flowchart LR
     sub -- "cx.spawn(agent, lifetime)<br/>child of sub's token" --> subsub
 ```
 
-After a cancel, the history is still valid model input: any tool use that was running gets a `cancelled` result. Shutdown also stops agents but is not a cancel: an agent stopped by `Harness::shutdown` finishes with `ShutDown` instead of `Cancelled`, its running tool uses get an `interrupted` result, and that difference is journaled. A sub-agent stopped because its parent finished reports `Stop::ParentFinished` as its cancel cause and finishes with `Cancelled`.
+After a cancel, the history is still valid model input: any tool use that was running gets a `cancelled` result. Shutdown also stops agents but is not a cancel: an agent stopped by `Harness::shutdown` finishes with `ShutDown` instead of `Cancelled`, its running tool uses get an `interrupted` result, and that difference is journaled. A sub-agent stopped because its parent finished reports `CancelCause::ParentFinished` as its cancel cause and finishes with `Cancelled`.
 
 ## Talking between agents
 

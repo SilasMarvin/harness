@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
+use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Event;
@@ -25,7 +26,6 @@ use harness_core::Result;
 use harness_core::Session;
 use harness_core::Spawn;
 use harness_core::SpawnReq;
-use harness_core::Stop;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 
@@ -56,7 +56,7 @@ impl Policy for Nest {
     }
 }
 
-type Causes = Arc<Mutex<Vec<(AgentId, Option<Stop>)>>>;
+type Causes = Arc<Mutex<Vec<(AgentId, Option<CancelCause>)>>>;
 
 /// Waits for its token, then reports its cancel cause and fails with `Cancelled`. With `child`
 /// set, first spawns a local child with the same policy and joins it after the cancel.
@@ -227,8 +227,8 @@ async fn shutdown_is_journaled_as_shut_down_and_a_cancel_as_cancelled() {
 
     let causes = causes.lock().unwrap().clone();
     let cause_of = |id| causes.iter().find(|(a, _)| *a == id).unwrap().1;
-    assert_eq!(cause_of(cancelled_id), Some(Stop::Cancelled));
-    assert_eq!(cause_of(stopped_id), Some(Stop::ShutDown));
+    assert_eq!(cause_of(cancelled_id), Some(CancelCause::Cancelled));
+    assert_eq!(cause_of(stopped_id), Some(CancelCause::ShutDown));
     assert_eq!(finish_error(&journal, cancelled_id).as_deref(), Some("cancelled"));
     assert_eq!(finish_error(&journal, stopped_id).as_deref(), Some("the harness is shut down"));
 
@@ -244,7 +244,8 @@ async fn shutdown_is_journaled_as_shut_down_and_a_cancel_as_cancelled() {
                 _ => None,
             })
             .any(|s| s.lineage.parent() == Some(cancelled_id));
-        let expected = if parent_cancelled { Stop::Cancelled } else { Stop::ShutDown };
+        let expected =
+            if parent_cancelled { CancelCause::Cancelled } else { CancelCause::ShutDown };
         assert_eq!(*cause, Some(expected), "child {child}");
     }
 }
@@ -260,7 +261,7 @@ async fn cancelling_a_test_cx_cancels_only_it_and_its_sub_agents() {
     let mut child = cx.spawn(agent(child), Lifetime::Agent).prompt("").execute().await.unwrap();
 
     cx.cancel(cx.agent_id()).unwrap();
-    assert_eq!(cx.cancel_cause(), Some(Stop::Cancelled));
+    assert_eq!(cx.cancel_cause(), Some(CancelCause::Cancelled));
     assert!(matches!(child.join().await, Err(Error::Cancelled)));
     assert_eq!(causes.lock().unwrap().len(), 1, "the bystander is still running");
     harness.shutdown().await;
@@ -278,7 +279,7 @@ impl Policy for SwallowCancel {
     }
 }
 
-fn finish_cause(journal: &MemoryJournal, id: AgentId) -> Option<Stop> {
+fn finish_cause(journal: &MemoryJournal, id: AgentId) -> Option<CancelCause> {
     journal
         .events_of(id)
         .iter()
@@ -311,8 +312,8 @@ async fn agent_finished_records_the_cancel_cause_whatever_the_policy_returned() 
     assert!(stopped.join().await.is_ok());
 
     assert_eq!(finish_cause(&journal, normal_id), None);
-    assert_eq!(finish_cause(&journal, swallowed_id), Some(Stop::Cancelled));
-    assert_eq!(finish_cause(&journal, stopped_id), Some(Stop::ShutDown));
+    assert_eq!(finish_cause(&journal, swallowed_id), Some(CancelCause::Cancelled));
+    assert_eq!(finish_cause(&journal, stopped_id), Some(CancelCause::ShutDown));
     assert_eq!(finish_error(&journal, swallowed_id), None);
 }
 
@@ -400,7 +401,7 @@ async fn agents_are_cancelled_by_id_from_an_endpoint_or_another_agent() {
     let cx = Cx::for_test(&harness);
     cx.cancel(target.id()).unwrap();
     assert!(matches!(target.join().await, Err(Error::Cancelled)));
-    assert_eq!(causes.lock().unwrap().last(), Some(&(target.id(), Some(Stop::Cancelled))));
+    assert_eq!(causes.lock().unwrap().last(), Some(&(target.id(), Some(CancelCause::Cancelled))));
     assert_eq!(cx.cancel_cause(), None, "cancelling another agent leaves the caller running");
     harness.shutdown().await;
 }

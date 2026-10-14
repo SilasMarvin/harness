@@ -19,9 +19,9 @@ use crate::content::ToolUse;
 use crate::content::clone_content;
 use crate::content::text_content;
 use crate::context::Cx;
+use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
-use crate::error::Stop;
 use crate::error::ToolError;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
@@ -666,7 +666,7 @@ impl Session {
         // A shutdown is not a decision about this call; a resumed agent reads `INTERRUPTED`, as
         // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
-            Some(Stop::ShutDown) => INTERRUPTED,
+            Some(CancelCause::ShutDown) => INTERRUPTED,
             _ => "cancelled",
         };
         for (call, answered) in calls.iter().zip(answered) {
@@ -699,12 +699,12 @@ impl Session {
         let index = call_of_task[&task];
         let (content, is_error) = match result {
             // A tool that stopped because its call was stopped gets the result the stop writes.
-            Err(ToolError::Stopped(_)) if stop.is_cancelled() => {
+            Err(ToolError::Cancelled(_)) if stop.is_cancelled() => {
                 return Ok(());
             }
             Ok(value) => (value.into_content(), false),
             Err(ToolError::Failed(value)) => (value.into_content(), true),
-            Err(error @ ToolError::Stopped(_)) => (text_content(error.to_string()), true),
+            Err(error @ ToolError::Cancelled(_)) => (text_content(error.to_string()), true),
         };
         self.append_tool_result(&calls[index], content, is_error).await?;
         answered[index] = true;

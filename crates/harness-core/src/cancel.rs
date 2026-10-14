@@ -4,12 +4,13 @@ use std::sync::atomic::Ordering;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::error::Stop;
+use crate::error::CancelCause;
 
 /// A cancel token that records why it was cancelled on purpose, so an agent can tell a cancel of
-/// itself or an ancestor ([`Stop::Cancelled`]) or its parent finishing ([`Stop::ParentFinished`])
-/// from a shutdown, which cancels the runtime's root scope's token without recording a cause
-/// ([`Stop::ShutDown`]). Cheap to clone; clones share the scope.
+/// itself or an ancestor ([`CancelCause::Cancelled`]) or its parent finishing
+/// ([`CancelCause::ParentFinished`]) from a shutdown, which cancels the runtime's root scope's
+/// token without recording a cause ([`CancelCause::ShutDown`]). Cheap to clone; clones share the
+/// scope.
 #[derive(Clone, Debug)]
 pub(crate) struct CancelScope {
     pub(crate) token: CancellationToken,
@@ -26,19 +27,19 @@ struct Node {
 
 const NONE: u8 = 0;
 
-fn encode(cause: Stop) -> u8 {
+fn encode(cause: CancelCause) -> u8 {
     match cause {
-        Stop::Cancelled => 1,
-        Stop::ParentFinished => 2,
-        Stop::ShutDown => 3,
+        CancelCause::Cancelled => 1,
+        CancelCause::ParentFinished => 2,
+        CancelCause::ShutDown => 3,
     }
 }
 
-fn decode(cause: u8) -> Option<Stop> {
+fn decode(cause: u8) -> Option<CancelCause> {
     match cause {
-        1 => Some(Stop::Cancelled),
-        2 => Some(Stop::ParentFinished),
-        3 => Some(Stop::ShutDown),
+        1 => Some(CancelCause::Cancelled),
+        2 => Some(CancelCause::ParentFinished),
+        3 => Some(CancelCause::ShutDown),
         _ => None,
     }
 }
@@ -50,14 +51,14 @@ impl CancelScope {
         Self { token: CancellationToken::new(), node }
     }
 
-    /// Cancel the scope and every agent under it, as [`Stop::Cancelled`].
+    /// Cancel the scope and every agent under it, as [`CancelCause::Cancelled`].
     pub(crate) fn cancel(&self) {
-        self.cancel_for(Stop::Cancelled);
+        self.cancel_for(CancelCause::Cancelled);
     }
 
     /// Cancel the scope and every agent under it, recording `cause`. Does nothing to the recorded
     /// cause if the scope was already cancelled, for example by a shutdown.
-    pub(crate) fn cancel_for(&self, cause: Stop) {
+    pub(crate) fn cancel_for(&self, cause: CancelCause) {
         if !self.token.is_cancelled() {
             self.node.cause.store(encode(cause), Ordering::SeqCst);
             self.token.cancel();
@@ -85,7 +86,7 @@ impl CancelScope {
     /// The cause recorded by the nearest of this scope and the scopes it descends from that was
     /// cancelled with [`cancel_for`](Self::cancel_for), which is the one whose cancel reached
     /// this scope first. `None` if none was.
-    pub(crate) fn cause(&self) -> Option<Stop> {
+    pub(crate) fn cause(&self) -> Option<CancelCause> {
         let mut node = Some(&self.node);
         while let Some(n) = node {
             if let Some(cause) = decode(n.cause.load(Ordering::SeqCst)) {
@@ -111,7 +112,7 @@ mod tests {
 
         child.cancel();
         let other = child.child();
-        assert!(other.is_cancelled() && other.cause() == Some(Stop::Cancelled));
+        assert!(other.is_cancelled() && other.cause() == Some(CancelCause::Cancelled));
         assert!(root.cause().is_none());
     }
 
@@ -120,11 +121,15 @@ mod tests {
         let root = CancelScope::new();
         let child = root.child();
         let grandchild = child.child();
-        child.cancel_for(Stop::ParentFinished);
+        child.cancel_for(CancelCause::ParentFinished);
         root.cancel();
-        assert_eq!(grandchild.cause(), Some(Stop::ParentFinished));
+        assert_eq!(grandchild.cause(), Some(CancelCause::ParentFinished));
         child.cancel();
-        assert_eq!(child.cause(), Some(Stop::ParentFinished), "a later cancel records nothing");
+        assert_eq!(
+            child.cause(),
+            Some(CancelCause::ParentFinished),
+            "a later cancel records nothing"
+        );
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use harness_core::CancelCause;
 use harness_core::Cx;
-use harness_core::Stop;
 use harness_core::Tool;
 use harness_core::ToolError;
 use harness_core::input_schema_for;
@@ -280,7 +280,7 @@ async fn run_bash_with_options(
 }
 
 fn cancelled() -> ToolError {
-    ToolError::Stopped(Stop::Cancelled)
+    ToolError::Cancelled(CancelCause::Cancelled)
 }
 
 /// The process group bash leads. Dropping it while held kills the whole group, so abandoning a
@@ -478,7 +478,7 @@ mod tests {
 
         let err = fut.await.expect("join").expect_err("cancellation must error");
         match err {
-            ToolError::Stopped(Stop::Cancelled) => {}
+            ToolError::Cancelled(CancelCause::Cancelled) => {}
             other => panic!("expected Cancelled, got {other:?}"),
         }
     }
@@ -520,7 +520,7 @@ mod tests {
         trigger.cancel();
 
         let err = fut.await.expect("join").expect_err("cancellation must error");
-        assert!(matches!(err, ToolError::Stopped(Stop::Cancelled)), "got {err:?}");
+        assert!(matches!(err, ToolError::Cancelled(CancelCause::Cancelled)), "got {err:?}");
         assert!(start.elapsed() < Duration::from_millis(1500), "elapsed {:?}", start.elapsed());
     }
 

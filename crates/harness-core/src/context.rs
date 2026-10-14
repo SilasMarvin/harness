@@ -9,9 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cancel::CancelScope;
 use crate::content::Content;
+use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
-use crate::error::Stop;
 use crate::error::ToolError;
 use crate::event::Custom;
 use crate::event::CustomEvent;
@@ -74,7 +74,7 @@ pub(crate) struct CxInner {
     /// The sub-agents it spawns, cancelled and waited for when it finishes.
     pub(crate) children: SpawnScope,
     /// Fixed the first time it is read after the agent is cancelled.
-    pub(crate) cause: OnceLock<Stop>,
+    pub(crate) cause: OnceLock<CancelCause>,
     pub(crate) events: Arc<EventBus>,
     pub(crate) rt: Arc<RuntimeShared>,
     pub(crate) turn: AtomicU32,
@@ -261,19 +261,20 @@ impl Cx {
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is
-    /// [`Stop::Cancelled`] if this agent or an ancestor was cancelled on purpose, or the call it
-    /// was spawned under ended, [`Stop::ParentFinished`] if the agent it belongs to finished, and
-    /// [`Stop::ShutDown`] if only the runtime's shutdown cancelled it. Whichever reached the
-    /// agent first is the cause. A token cancelled directly counts as a cancel unless the runtime
-    /// is shutting down. The cause is fixed the first time it is read after the cancel.
-    pub fn cancel_cause(&self) -> Option<Stop> {
+    /// [`CancelCause::Cancelled`] if this agent or an ancestor was cancelled on purpose, or the
+    /// call it was spawned under ended, [`CancelCause::ParentFinished`] if the agent it belongs
+    /// to finished, and [`CancelCause::ShutDown`] if only the runtime's shutdown cancelled it.
+    /// Whichever reached the agent first is the cause. A token cancelled directly counts as a
+    /// cancel unless the runtime is shutting down. The cause is fixed the first time it is read
+    /// after the cancel.
+    pub fn cancel_cause(&self) -> Option<CancelCause> {
         if !self.inner.scope.is_cancelled() {
             return None;
         }
         Some(*self.inner.cause.get_or_init(|| match self.inner.scope.cause() {
             Some(cause) => cause,
-            None if self.inner.rt.is_shutting_down() => Stop::ShutDown,
-            None => Stop::Cancelled,
+            None if self.inner.rt.is_shutting_down() => CancelCause::ShutDown,
+            None => CancelCause::Cancelled,
         }))
     }
 
@@ -402,12 +403,12 @@ impl Cx {
     /// otherwise, and which keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not
     /// part of the history: nothing is appended or journaled for it, and no tool-call events
     /// are sent. A caller outside a tool, such as a policy, converts a failure to its own
-    /// error: a stop into [`Error`] with `From<Stop>`, and a failure as it sees fit.
+    /// error: a cancellation into [`Error`] with `From<CancelCause>`, and a failure as it sees fit.
     ///
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
-    /// call. Fails with [`Stop::Cancelled`](crate::Stop::Cancelled) as soon as the agent is
-    /// cancelled or the call this `Cx` belongs to ends, and that call waits for the returned future
-    /// to finish or be dropped, even when it runs on a task of its own.
+    /// call. Fails with [`CancelCause::Cancelled`](crate::CancelCause::Cancelled) as soon as the
+    /// agent is cancelled or the call this `Cx` belongs to ends, and that call waits for the
+    /// returned future to finish or be dropped, even when it runs on a task of its own.
     pub async fn invoke_tool(
         &self,
         tools: Arc<ToolSet>,

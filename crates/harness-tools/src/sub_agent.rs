@@ -123,6 +123,7 @@ mod tests {
 
     use async_trait::async_trait;
     use harness_core::AgentHandle;
+    use harness_core::CancelCause;
     use harness_core::Content;
     use harness_core::Cx;
     use harness_core::DynTool;
@@ -139,7 +140,6 @@ mod tests {
     use harness_core::Session;
     use harness_core::Spawn;
     use harness_core::SpawnReq;
-    use harness_core::Stop;
     use harness_core::Text;
     use harness_core::Thinking;
     use harness_core::ToolValue;
@@ -494,7 +494,7 @@ mod tests {
             started.notified().await;
             cx.cancel(cx.agent_id()).unwrap();
         });
-        assert!(matches!(result, Err(ToolError::Stopped(Stop::Cancelled))), "{result:?}");
+        assert!(matches!(result, Err(ToolError::Cancelled(CancelCause::Cancelled))), "{result:?}");
         harness.shutdown().await;
     }
 

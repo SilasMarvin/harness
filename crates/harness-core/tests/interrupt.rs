@@ -141,7 +141,7 @@ fn result_of(history: &[Arc<Message>], id: &str) -> (String, bool) {
 }
 
 /// The error and cancel cause of `agent`'s `AgentFinished`.
-fn finished(journal: &MemoryJournal, agent: AgentId) -> (Option<String>, Option<Stop>) {
+fn finished(journal: &MemoryJournal, agent: AgentId) -> (Option<String>, Option<CancelCause>) {
     journal
         .events_of(agent)
         .iter()
@@ -355,7 +355,7 @@ impl DynTool for InterruptSelf {
     async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         cx.interrupt(cx.agent_id())?;
         cx.cancel_token().cancelled().await;
-        Err(ToolError::Stopped(Stop::Cancelled))
+        Err(ToolError::Cancelled(CancelCause::Cancelled))
     }
 }
 
@@ -472,10 +472,10 @@ async fn an_interrupted_context_update_ends_the_sub_agents_of_its_call_only() {
     assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
     let (call, kept) = layer.spawned.ids();
     assert!(finished_seq(&journal, call) < reply_seq(&journal, handle.id()));
-    assert_eq!(finished(&journal, call).1, Some(Stop::Cancelled));
+    assert_eq!(finished(&journal, call).1, Some(CancelCause::Cancelled));
     assert_eq!(
         finished(&journal, kept).1,
-        Some(Stop::ParentFinished),
+        Some(CancelCause::ParentFinished),
         "a sub-agent spawned to outlive the call runs until its parent finishes"
     );
     let checkpoints = journal.events_of(handle.id());
@@ -538,8 +538,8 @@ async fn an_interrupted_tool_call_ends_its_nested_calls_and_the_sub_agents_of_it
         _ => None,
     });
     assert!(finished_seq(&journal, call) < result.unwrap(), "the call waited for its sub-agent");
-    assert_eq!(finished(&journal, call).1, Some(Stop::Cancelled));
-    assert_eq!(finished(&journal, kept).1, Some(Stop::ParentFinished));
+    assert_eq!(finished(&journal, call).1, Some(CancelCause::Cancelled));
+    assert_eq!(finished(&journal, kept).1, Some(CancelCause::ParentFinished));
     assert_eq!(result_of(&handle.snapshot().history, "c1"), ("cancelled".into(), true));
     harness.shutdown().await;
 }
@@ -561,7 +561,7 @@ impl DynTool for Quit {
     }
     async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         cx.cancel_token().cancel();
-        Err(ToolError::Stopped(Stop::Cancelled))
+        Err(ToolError::Cancelled(CancelCause::Cancelled))
     }
 }
 
@@ -630,7 +630,7 @@ impl DynTool for Outer {
     }
     async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let quit = cx.invoke_tool(self.tools.clone(), "quit", json!({})).await;
-        assert!(matches!(quit, Err(ToolError::Stopped(_))), "got: {quit:?}");
+        assert!(matches!(quit, Err(ToolError::Cancelled(_))), "got: {quit:?}");
         cx.invoke_tool(self.tools.clone(), "keep", json!({})).await?;
         tokio::task::yield_now().await;
         let nested = self.keep.0.lock().unwrap().clone().expect("keep ran");

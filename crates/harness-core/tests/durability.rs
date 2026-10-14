@@ -752,7 +752,7 @@ async fn crashed_run(journal: &MemoryJournal, messages: Vec<Message>) -> AgentId
 fn finishes(
     journal: &MemoryJournal,
     agent: AgentId,
-) -> Vec<(Option<String>, Option<harness_core::Stop>)> {
+) -> Vec<(Option<String>, Option<harness_core::CancelCause>)> {
     let events = journal.events_of(agent);
     let finished = events.iter().filter_map(|e| match e.as_ref() {
         Event::AgentFinished(f) => Some((f.error.clone(), f.cancel_cause)),

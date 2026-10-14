@@ -669,8 +669,8 @@ async fn run_case(plan: Plan) {
         );
         assert_eq!(finished.error, result.as_ref().err().map(|e| e.to_string()));
         let expected_cause = match fired {
-            Some(StopKind::Cancel) => Some(harness_core::Stop::Cancelled),
-            Some(StopKind::Shutdown) => Some(harness_core::Stop::ShutDown),
+            Some(StopKind::Cancel) => Some(harness_core::CancelCause::Cancelled),
+            Some(StopKind::Shutdown) => Some(harness_core::CancelCause::ShutDown),
             _ => None,
         };
         assert_eq!(finished.cancel_cause, expected_cause, "result {outcome}");

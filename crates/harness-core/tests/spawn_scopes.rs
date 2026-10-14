@@ -121,7 +121,7 @@ async fn a_calls_sub_agents_are_cancelled_and_waited_for_before_its_result_is_ap
         Event::AgentFinished(e) => Some(e),
         _ => None,
     });
-    assert_eq!(finish.unwrap().cancel_cause, Some(Stop::Cancelled));
+    assert_eq!(finish.unwrap().cancel_cause, Some(CancelCause::Cancelled));
 }
 
 #[tokio::test]
@@ -509,7 +509,7 @@ async fn shutdown_during_a_call_stops_its_sub_agents_as_shut_down() {
         let Event::AgentFinished(finished) = &*r.event else { return None };
         (finished.agent == child).then_some(finished.cancel_cause)
     });
-    assert_eq!(cause, Some(Some(Stop::ShutDown)));
+    assert_eq!(cause, Some(Some(CancelCause::ShutDown)));
 }
 
 #[tokio::test]

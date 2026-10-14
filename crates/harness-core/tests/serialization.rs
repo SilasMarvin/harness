@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use harness_core::AgentFinished;
 use harness_core::AgentSpawned;
+use harness_core::CancelCause;
 use harness_core::Event;
 use harness_core::Lineage;
 use harness_core::Message;
@@ -14,7 +15,6 @@ use harness_core::ModelCallStarted;
 use harness_core::Record;
 use harness_core::RedactedThinking;
 use harness_core::Role;
-use harness_core::Stop;
 use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::TextDelta;
@@ -301,21 +301,21 @@ fn agent_finished_requires_its_message_and_cancel_cause() {
         agent,
         message: None,
         error: Some("the harness is shut down".into()),
-        cancel_cause: Some(Stop::ShutDown),
+        cancel_cause: Some(CancelCause::ShutDown),
     });
     let json = serde_json::to_value(&finished).unwrap();
     assert_eq!(json["cancel_cause"], "shut_down");
     let back: Event = serde_json::from_value(json).unwrap();
     let Event::AgentFinished(back) = back else { panic!("{back:?}") };
-    assert_eq!(back.cancel_cause, Some(Stop::ShutDown));
+    assert_eq!(back.cancel_cause, Some(CancelCause::ShutDown));
 }
 
 #[test]
 fn a_journaled_agent_finished_with_a_cancel_cause_loads_and_saves_unchanged() {
     for (name, cause) in [
-        ("cancelled", Stop::Cancelled),
-        ("parent_finished", Stop::ParentFinished),
-        ("shut_down", Stop::ShutDown),
+        ("cancelled", CancelCause::Cancelled),
+        ("parent_finished", CancelCause::ParentFinished),
+        ("shut_down", CancelCause::ShutDown),
     ] {
         let line = format!(
             r#"{{"seq":3,"ts_millis":1700000000000,"event":{{"event":"agent_finished","agent":"0191e4f2-7c1a-7d3e-8a55-2b6f0c9d1e47","message":null,"error":"cancelled","cancel_cause":"{name}"}}}}"#
