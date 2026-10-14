@@ -1,6 +1,7 @@
 //! `read_file`: page through a UTF-8 text file.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::path::PathBuf;
 
 use harness_core::Cx;
@@ -91,6 +92,12 @@ impl ReadFileTool {
         }
         Ok(Self { cwd: crate::filesystem::working_directory(cwd.into())?, options })
     }
+
+    /// The path a call with `file_path` acts on: an absolute path as given, a relative one joined
+    /// to the canonical working directory. Fails as the call would for any other path.
+    pub fn resolve_path(&self, file_path: &Path) -> Result<PathBuf, ToolError> {
+        crate::filesystem::resolve_path(&self.cwd, file_path)
+    }
 }
 
 impl Tool for ReadFileTool {
@@ -121,7 +128,7 @@ impl Tool for ReadFileTool {
             )));
         }
         read_file_with_options(
-            crate::filesystem::resolve_path(&self.cwd, &file_path)?,
+            self.resolve_path(&file_path)?,
             offset,
             limit,
             cx.cancel_token(),

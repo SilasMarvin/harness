@@ -1,4 +1,5 @@
 //! `edit`: apply a batch of targeted text replacements to one file.
+use std::path::Path;
 use std::path::PathBuf;
 
 use harness_core::Cx;
@@ -6,6 +7,7 @@ use harness_core::Tool;
 use harness_core::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde::Serialize;
 
 use crate::BuildError;
 use crate::FileOptions;
@@ -15,7 +17,7 @@ use crate::text_edits::Edit;
 use crate::text_edits::apply_edits;
 
 // Descriptions and batch matching are adapted from Pi; see THIRD_PARTY_NOTICES.
-const DESCRIPTION: &str = "Apply targeted replacements to one UTF-8 file. Match every oldText against a unique, non-overlapping region of the original file; all edits are validated before one atomic replacement. Combine changes to the same block; keep distant changes separate. Original and resulting files must fit the configured size limit (10 MiB by default).";
+const DESCRIPTION: &str = "Apply targeted replacements to one UTF-8 file. Match every old_text against a unique, non-overlapping region of the original file; all edits are validated before one atomic replacement. Combine changes to the same block; keep distant changes separate. Original and resulting files must fit the configured size limit (10 MiB by default). Returns the path and a unified diff of the change.";
 
 /// What `edit` takes.
 #[derive(Deserialize, JsonSchema)]
@@ -29,6 +31,15 @@ pub struct EditFileInput {
     /// block or nearby lines, merge them into one edit instead.
     #[schemars(length(min = 1))]
     pub edits: Vec<Edit>,
+}
+
+/// What `edit` returns.
+#[derive(Serialize, JsonSchema)]
+pub struct EditFileOutput {
+    /// The absolute path edited.
+    pub path: String,
+    /// A unified diff from the original file to the edited one.
+    pub diff: String,
 }
 
 /// An unconfined batch editor. All edits are validated before atomic replacement.
@@ -51,11 +62,17 @@ impl EditFileTool {
         options.validate()?;
         Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options })
     }
+
+    /// The path a call with `file_path` acts on: an absolute path as given, a relative one joined
+    /// to the canonical working directory. Fails as the call would for any other path.
+    pub fn resolve_path(&self, file_path: &Path) -> Result<PathBuf, ToolError> {
+        filesystem::resolve_path(&self.cwd, file_path)
+    }
 }
 
 impl Tool for EditFileTool {
     type Input = EditFileInput;
-    type Output = String;
+    type Output = EditFileOutput;
 
     fn name(&self) -> &str {
         "edit"
@@ -65,12 +82,12 @@ impl Tool for EditFileTool {
         DESCRIPTION
     }
 
-    async fn call(&self, input: EditFileInput, cx: Cx) -> Result<String, ToolError> {
+    async fn call(&self, input: EditFileInput, cx: Cx) -> Result<EditFileOutput, ToolError> {
         let EditFileInput { file_path, edits } = input;
         if edits.is_empty() {
             return Err(invalid_arguments("edits must contain at least one replacement"));
         }
-        let path = filesystem::resolve_path(&self.cwd, &file_path)?;
+        let path = self.resolve_path(&file_path)?;
         let max_bytes = self.options.max_file_bytes;
         filesystem::mutate(cx.cancel_token(), move |cancel| {
             let contents = filesystem::read_text(&path, max_bytes)?;
@@ -78,7 +95,12 @@ impl Tool for EditFileTool {
             let updated = apply_edits(&contents, &edits, max_bytes)?;
             filesystem::check_cancel(&cancel)?;
             filesystem::atomic_write(&path, updated.as_bytes(), &cancel)?;
-            Ok(format!("Successfully replaced {} block(s) in {}.", edits.len(), path.display()))
+            let path = path.display().to_string();
+            let diff = similar::TextDiff::from_lines(&contents, &updated)
+                .unified_diff()
+                .header(&path, &path)
+                .to_string();
+            Ok(EditFileOutput { path, diff })
         })
         .await
     }

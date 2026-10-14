@@ -343,11 +343,16 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     edits: Array<{
       // Text to replace, copied exactly from the original file. Must identify one unique region without overlapping another edit.
       // @minLength 1
-      oldText: string;
+      old_text: string;
       // Replacement text; use an empty string to delete the matched text.
-      newText: string;
+      new_text: string;
     }>;
-  }): Promise<string>;
+  }): Promise<{
+    // The absolute path edited.
+    path: string;
+    // A unified diff from the original file to the edited one.
+    diff: string;
+  }>;
 };"#;
     let write_file = r#"declare const tools: {
   write_file(args: {

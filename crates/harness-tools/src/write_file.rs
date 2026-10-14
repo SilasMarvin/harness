@@ -1,4 +1,5 @@
 //! Create or replace UTF-8 files with an atomic rename.
+use std::path::Path;
 use std::path::PathBuf;
 
 use harness_core::Cx;
@@ -38,6 +39,12 @@ impl WriteFileTool {
         options.validate()?;
         Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options })
     }
+
+    /// The path a call with `file_path` acts on: an absolute path as given, a relative one joined
+    /// to the canonical working directory. Fails as the call would for any other path.
+    pub fn resolve_path(&self, file_path: &Path) -> Result<PathBuf, ToolError> {
+        filesystem::resolve_path(&self.cwd, file_path)
+    }
 }
 
 /// What `write_file` takes.
@@ -74,7 +81,7 @@ impl Tool for WriteFileTool {
 
     async fn call(&self, input: WriteFileInput, cx: Cx) -> Result<WriteFileOutput, ToolError> {
         let WriteFileInput { file_path, content } = input;
-        let path = filesystem::resolve_path(&self.cwd, &file_path)?;
+        let path = self.resolve_path(&file_path)?;
         filesystem::check_size(&path, content.len(), self.options.max_file_bytes)?;
         filesystem::mutate(cx.cancel_token(), move |cancel| {
             let parent =
