@@ -21,6 +21,7 @@ use crate::event::CustomEvent;
 use crate::event::Event;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
+use crate::interrupt::Interrupts;
 use crate::lineage::Lineage;
 use crate::mailbox::Delivery;
 use crate::mailbox::Endpoint;
@@ -56,6 +57,8 @@ pub struct Cx {
     /// How deeply the tool call this `Cx` was handed to is nested (see [`Cx::tool_depth`]); 0
     /// outside one.
     tool_depth: u32,
+    /// The token that stops the call this `Cx` was handed to, if that call can be interrupted.
+    stop: Option<CancellationToken>,
 }
 
 /// One model call: its id within the agent, and the attempts the model terminal has made at it.
@@ -77,6 +80,7 @@ pub(crate) struct CxInner {
     pub(crate) extensions: Extensions,
     pub(crate) rt: Arc<RuntimeShared>,
     pub(crate) turn: AtomicU32,
+    pub(crate) interrupts: Arc<Interrupts>,
     /// The id of the agent's latest model call.
     calls: AtomicU64,
     pub(crate) inbox: Arc<InboxShared>,
@@ -111,6 +115,7 @@ impl Cx {
                 name,
                 lineage,
                 children: SpawnScope::new(scope.child()),
+                interrupts: Arc::new(Interrupts::new(scope.token())),
                 scope,
                 cause: OnceLock::new(),
                 events: runtime.events.clone(),
@@ -127,7 +132,24 @@ impl Cx {
             tool_use: None,
             spawn_scope: None,
             tool_depth: 0,
+            stop: None,
         }
+    }
+
+    /// What other code can do to this agent through the router.
+    pub(crate) fn control(&self) -> Control {
+        Control { scope: self.inner.scope.clone(), interrupts: self.inner.interrupts.clone() }
+    }
+
+    /// This `Cx`, for a call that `stop` stops.
+    pub(crate) fn stopped_by(self, stop: CancellationToken) -> Cx {
+        Cx { stop: Some(stop), ..self }
+    }
+
+    /// Whether this is the agent's own `Cx`, as its policy holds, rather than one handed to a
+    /// call.
+    fn is_agents_own(&self) -> bool {
+        self.call.is_none() && self.tool_use.is_none() && self.spawn_scope.is_none()
     }
 
     /// A `Cx` for a new model call, with the call's id.
@@ -206,20 +228,26 @@ impl Cx {
         self.inner.lineage.child(self.inner.agent_id)
     }
 
-    /// Turns this agent has completed: the assistant messages it has appended over its life,
-    /// including those before a resume and those a context checkpoint has since removed from its
-    /// history. A model call in progress attempts turn `turn() + 1`; one that fails counts
-    /// nothing.
+    /// Turns this agent has completed, counting model replies: the assistant messages it has
+    /// appended over its life, including those before a resume and those a context checkpoint
+    /// has since removed from its history. A model call in progress attempts turn `turn() + 1`; one
+    /// that fails counts nothing.
     pub fn turn(&self) -> u32 {
         self.inner.turn.load(Ordering::SeqCst)
     }
 
-    /// This agent's cancellation token. It is cancelled with the agent and its ancestors.
-    /// Cancelling it directly records no cause: the agent then counts as cancelled only if the
-    /// runtime is not shutting down when the cause is first read, and as shut down otherwise. Use
-    /// [`cancel`](Self::cancel) instead.
+    /// The token that tells code holding this `Cx` to stop. It is cancelled with the agent and its
+    /// ancestors, and, for a `Cx` handed to a model call, context update or tool call, including
+    /// one made with [`invoke_tool`](Self::invoke_tool), when that call ends or is interrupted
+    /// ([`interrupt`](Self::interrupt)); cancelling such a call's token stops only that call.
+    /// Cancelling the agent's own token directly records no cause: the agent then counts as
+    /// cancelled only if the runtime is not shutting down when the cause is first read, and as
+    /// shut down otherwise. Use [`cancel`](Self::cancel) instead.
     pub fn cancel_token(&self) -> CancellationToken {
-        self.inner.scope.token()
+        match &self.stop {
+            Some(stop) => stop.clone(),
+            None => self.inner.scope.token(),
+        }
     }
 
     /// Cancel agent `to`, which may be this agent, and its descendants, as
@@ -227,6 +255,13 @@ impl Cx {
     /// [`Error::UnknownAgent`] when no agent is running at `to`.
     pub fn cancel(&self, to: AgentId) -> Result<()> {
         self.inner.rt.router.cancel(to)
+    }
+
+    /// Interrupt the work agent `to`, which may be this agent, has in progress, without ending
+    /// the agent, as [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does. Fails with
+    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    pub fn interrupt(&self, to: AgentId) -> Result<()> {
+        self.inner.rt.router.interrupt(to)
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is
@@ -312,7 +347,7 @@ impl Cx {
     /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding `message`. Fails as [`reply`](Self::reply) does.
     ///
-    /// The requester sees only `message`. Replying with the error of a turn that
+    /// The requester sees only `message`. Replying with the error of work that
     /// [`Error::Cancelled`] or [`Error::ShutDown`] stopped gives the requester an `ErrorReply`;
     /// without the reply it fails with [`Error::NoReply`] once this agent finishes.
     pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
@@ -322,13 +357,18 @@ impl Cx {
 
     /// Wait until this agent's inbox holds a delivery, consuming nothing. Fails with
     /// [`Error::Closed`] once the inbox is closed and drained, and with [`Error::Cancelled`] if
-    /// this agent is cancelled first.
+    /// this agent is cancelled first. Through the agent's own `Cx`, as its policy holds, the wait
+    /// starts a new unit of interruptible work, as [`Session::recv`](crate::Session::recv) does.
     pub async fn wait_for_delivery(&self) -> Result<()> {
-        tokio::select! {
+        let ready = tokio::select! {
             biased;
             _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
             ready = self.inner.inbox.wait_for_delivery() => ready,
+        };
+        if self.is_agents_own() {
+            self.inner.interrupts.restart();
         }
+        ready
     }
 
     /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent, never
@@ -394,7 +434,8 @@ impl Cx {
         }
         let _caller_open = self.spawn_scope().hold();
         let tool_depth = if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 };
-        let cx = Cx { call: None, tool_depth, ..self.clone() };
+        let stop = self.cancel_token().child_token();
+        let cx = Cx { call: None, tool_depth, stop: Some(stop.clone()), ..self.clone() };
         let (cx, scope) = cx.scoped();
         let req = ToolCallReq {
             id: format!("invoke-{}", uuid::Uuid::new_v4()),
@@ -408,6 +449,7 @@ impl Cx {
             _ = cancel.cancelled() => Err(Error::Cancelled.into()),
             result = run_tool_chain(self.inner.tool_chain.clone(), req) => result,
         };
+        stop.cancel();
         scope.close().await;
         result
     }
@@ -448,8 +490,8 @@ impl Cx {
         let scope = shared.root.child();
         let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
         let identity = Identity { id, name: None, lineage: Lineage::root() };
-        let mut cx = Self::for_agent(identity, 0, scope.clone(), shared.clone(), inbox, tool_chain);
-        shared.router.set_owner(id, Owner::Agent(Control { scope }));
+        let mut cx = Self::for_agent(identity, 0, scope, shared.clone(), inbox, tool_chain);
+        shared.router.set_owner(id, Owner::Agent(cx.control()));
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx
     }

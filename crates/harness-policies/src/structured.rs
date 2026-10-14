@@ -25,7 +25,8 @@ type Check<T> = dyn Fn(&T) -> std::result::Result<(), String> + Send + Sync;
 /// [`check`](Self::check). A reply wrapped in a single Markdown code fence is accepted. A reply
 /// that fails is kept in history and answered with a user message saying why and asking for a JSON
 /// value of the required shape, and the agent continues. After [`max_attempts`](Self::max_attempts)
-/// failed replies (3 by default) the agent fails with [`Error::Policy`].
+/// failed replies (3 by default) the agent fails with [`Error::Policy`]. An interrupt fails it
+/// with [`Error::Interrupted`].
 ///
 /// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message added
 /// to every request; the history does not keep it. Built with

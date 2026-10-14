@@ -27,8 +27,10 @@ use crate::start;
 /// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded. Closing
 /// its inbox ends it at the first drain after the model has had a turn on all its input,
 /// including deliveries queued before the close; the tool calls of that last turn run, but the
-/// model does not see their results. Cancel the agent to stop it at once. Its result is the
-/// latest assistant message.
+/// model does not see their results. Cancel the agent to stop it at once. An interrupt
+/// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)) does not end it: it waits
+/// for the next delivery, then goes on with everything the model has not had a turn on. Its result
+/// is the latest assistant message.
 #[derive(Debug, Default)]
 pub struct Collaborative {
     exit_on_tool: Option<String>,
@@ -90,9 +92,13 @@ impl Policy for Collaborative {
                 continue;
             }
 
-            let mut request = session.build_request().await?;
-            request.params.tool_choice = ToolChoice::Required;
-            let outcome = session.step(request).await?;
+            let outcome = match self.turn(session).await {
+                Err(Error::Interrupted) => {
+                    waiting = true;
+                    continue;
+                }
+                outcome => outcome?,
+            };
             unseen = false;
             let exit =
                 self.exit_on_tool.as_deref().is_some_and(|name| succeeded(session, &outcome, name));
@@ -101,6 +107,15 @@ impl Policy for Collaborative {
             }
         }
         Ok(last_assistant(session))
+    }
+}
+
+impl Collaborative {
+    /// One model call with a forced tool call, and its tool calls.
+    async fn turn(&self, session: &mut Session) -> Result<Outcome> {
+        let mut request = session.build_request().await?;
+        request.params.tool_choice = ToolChoice::Required;
+        session.step(request).await
     }
 }
 

@@ -502,11 +502,12 @@ impl std::fmt::Debug for Mailbox {
 
 /// A registered inbox with no agent behind it, for code outside any agent (such as `main`) to
 /// exchange messages with agents: receive deliveries, send, make requests, reply, close inboxes,
-/// and cancel agents. Create one with [`Harness::endpoint`](crate::Harness::endpoint). It is not
-/// an agent: nothing journals its messages, and it has no lineage, middleware, or cancellation.
+/// cancel agents, and interrupt them. Create one with
+/// [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent: nothing journals its
+/// messages, it has no lineage or middleware, and nothing can cancel it.
 ///
 /// Only [`recv`](Self::recv) and [`request`](Self::request) wait; inboxes are unbounded, so
-/// sending, replying, and closing return at once, as cancelling does.
+/// sending, replying, and closing return at once, as cancelling and interrupting do.
 ///
 /// Dropping it unregisters its id. Requests agents made to it then fail with [`Error::NoReply`],
 /// and replies to its own requests are refused.
@@ -566,6 +567,13 @@ impl Endpoint {
     /// [`Error::UnknownAgent`] when no agent is running at `to`.
     pub fn cancel(&self, to: AgentId) -> Result<()> {
         self.mailbox.router().cancel(to)
+    }
+
+    /// Interrupt the work agent `to` has in progress, without ending the agent, as
+    /// [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does. Fails with
+    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    pub fn interrupt(&self, to: AgentId) -> Result<()> {
+        self.mailbox.router().interrupt(to)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with

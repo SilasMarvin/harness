@@ -16,6 +16,12 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    /// The agent was interrupted ([`AgentHandle::interrupt`](crate::AgentHandle::interrupt)):
+    /// the session call that failed with it ended without finishing its work. What the agent does
+    /// next is up to its policy.
+    #[error("interrupted by request")]
+    Interrupted,
+
     /// For middleware and policies that enforce resource limits: `spent` of `limit` reached its
     /// `max`.
     #[error("budget exceeded: {limit} limit is {max}, spent {spent}")]

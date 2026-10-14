@@ -93,6 +93,7 @@ mod error;
 mod event;
 mod event_bus;
 mod id;
+mod interrupt;
 mod journal;
 mod lineage;
 mod mailbox;

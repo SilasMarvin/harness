@@ -22,6 +22,7 @@ use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
+use crate::interrupt::Interrupts;
 use crate::mailbox::InboxShared;
 use crate::middleware::ContextUpdate;
 use crate::middleware::Middleware;
@@ -34,7 +35,6 @@ use crate::middleware::compose;
 use crate::policy::Policy;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
-use crate::router::Control;
 use crate::router::Owner;
 use crate::router::Router;
 use crate::session::HistorySnapshot;
@@ -138,6 +138,7 @@ impl Agent {
 pub struct AgentHandle {
     id: AgentId,
     scope: CancelScope,
+    interrupts: Arc<Interrupts>,
     inbox: Arc<InboxShared>,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
     join: Join,
@@ -157,6 +158,29 @@ impl AgentHandle {
     /// Cancel the agent and its descendants.
     pub fn cancel(&self) {
         self.scope.cancel();
+    }
+
+    /// Interrupt the agent's work in progress without ending the agent. What the agent does then
+    /// is up to its policy.
+    ///
+    /// The work it interrupts is the agent's work since it last waited for input, which may span
+    /// several model replies ([`Cx::turn`] counts those). A new unit of work starts when the agent
+    /// starts, when its policy's [`Session::recv`] or [`Cx::wait_for_delivery`] returns, and when
+    /// a session call fails with [`Error::Interrupted`]. Interrupting cancels the model call,
+    /// context update, and tool calls the session is running for the work, as a cancel would:
+    /// tool uses without a result are answered with `cancelled` results, and a model call appends
+    /// nothing. The session call that was running then fails with [`Error::Interrupted`]; if
+    /// none was, the next [`Session::call`], [`sample`](Session::sample),
+    /// [`dispatch`](Session::dispatch), or [`build_request`](Session::build_request) does, after
+    /// answering any tool uses left unanswered. Journal writes already started complete.
+    ///
+    /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
+    /// waits for them; ones that belong to the agent or are detached keep running. Does nothing
+    /// while the agent waits for input or once it has finished. Nothing is journaled for an
+    /// interrupt, so resuming the agent can run the interrupted input again, its history showing
+    /// the `cancelled` results.
+    pub fn interrupt(&self) {
+        self.interrupts.interrupt();
     }
 
     /// The agent's latest history.
@@ -277,7 +301,6 @@ impl Terminal<Spawn> for SpawnTerminal {
         };
         let (child_id, inbox, router) = mailbox.take()?;
         let scope = req.parent_scope.child();
-        router.set_owner(child_id, Owner::Agent(Control { scope: scope.clone() }));
         let events = shared.events.clone();
         let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };
         let live = req.reservation;
@@ -292,7 +315,9 @@ impl Terminal<Spawn> for SpawnTerminal {
             inbox.shared().clone(),
             compose(&shared.tool_mw, &tool_mw, shared.tool_terminal.clone()),
         );
+        shared.router.set_owner(child_id, Owner::Agent(child_cx.control()));
         let writer = child_cx.inner.writer.clone();
+        let interrupts = child_cx.inner.interrupts.clone();
         let closer = inbox.shared().clone();
         let agent_cx = child_cx.clone();
 
@@ -415,6 +440,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         Ok(AgentHandle {
             id: child_id,
             scope,
+            interrupts,
             inbox: closer,
             snapshot_rx: snap_rx,
             join: Join::Running(join),

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -6,6 +7,7 @@ use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::RuntimeConfig;
 use crate::content::Content;
@@ -30,6 +32,7 @@ use crate::event::ModelCallFailed;
 use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallRequested;
+use crate::interrupt::Work;
 use crate::journal::Record;
 use crate::mailbox::Delivery;
 use crate::mailbox::Inbox;
@@ -248,18 +251,24 @@ impl Session {
     /// waits for them. Call it outside any timeout or race: dropping it while the checkpoint is
     /// being written has the same effect as dropping `checkpoint_context`. A middleware error
     /// leaves the history unchanged. Fails with [`Error::UnansweredToolUses`] while tool uses are
-    /// unanswered.
+    /// unanswered. Stops the middleware and fails with [`Error::Cancelled`] as soon as the agent
+    /// is cancelled, and with [`Error::Interrupted`] as soon as it is interrupted, unless the
+    /// checkpoint is already being written.
     pub async fn build_request(&mut self) -> Result<Request> {
         self.check_consistent()?;
         self.check_answered()?;
-        let (cx, scope) = self.cx.clone().scoped();
+        let work = self.cx.inner.interrupts.current();
+        let call = work.token.child_token();
+        let (cx, scope) = self.cx.clone().stopped_by(call.clone()).scoped();
         let input = ContextUpdateReq {
             messages: self.history.clone(),
             last_reply: self.last_reply.clone(),
             cx,
         };
-        let replacement = self.context_chain.clone().run(input).await;
+        let context = self.context_chain.clone().run(input);
+        let replacement = self.until_stopped(&work, &call, context).await;
         scope.close().await;
+        self.report(&work, &replacement);
         let replacement = replacement?;
         if replacement.len() != self.history.len()
             || !replacement.iter().zip(&self.history).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -367,7 +376,8 @@ impl Session {
 
     /// One model call through the model chain. The reply is appended to the history, journaled
     /// with the call's usage first, before this returns, and that append advances the turn
-    /// counter. A call that fails or is cancelled appends nothing and counts no turn.
+    /// counter. A call that fails, is cancelled, or is interrupted appends nothing and counts no
+    /// turn; an interrupted one fails with [`Error::Interrupted`].
     ///
     /// The tools `request` lets the model call bind the reply: [`dispatch`](Self::dispatch) runs
     /// only those of its tool uses. They are the tools `request` lists, none under
@@ -476,24 +486,62 @@ impl Session {
         }
     }
 
-    /// Runs the model chain with `cx`, failing with [`Error::Cancelled`] as soon as the agent is
-    /// cancelled, whatever the middleware is waiting on. Sub-agents the middleware spawned are
-    /// cancelled and waited for before it returns.
+    /// Runs the model chain with `cx`, failing as [`until_stopped`](Self::until_stopped) does.
+    /// Sub-agents the middleware spawned are cancelled and waited for before it returns.
     ///
     /// The returned outcome carries the tools `request` lets the model call, whatever the
     /// middleware set.
     async fn run_model_chain(&self, request: Request, cx: Cx) -> Result<Outcome> {
         let offered = offered(&request);
-        let cancel = self.cx.cancel_token();
-        let (cx, scope) = cx.scoped();
+        let work = self.cx.inner.interrupts.current();
+        let call = work.token.child_token();
+        let (cx, scope) = cx.stopped_by(call.clone()).scoped();
         let req = ModelCallReq { request, provider: self.provider.clone(), cx };
-        let outcome = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled),
-            outcome = self.model_chain.clone().run(req) => outcome,
-        };
+        let outcome = self.until_stopped(&work, &call, self.model_chain.clone().run(req)).await;
         scope.close().await;
+        self.report(&work, &outcome);
         outcome.map(|outcome| Outcome { offered: Some(offered), ..outcome })
+    }
+
+    /// Runs `run`, the call that `call`, a child of `work`'s token, stops, then cancels `call`.
+    /// Fails with [`Error::Cancelled`] as soon as the agent is cancelled and with
+    /// [`Error::Interrupted`] as soon as `work` is interrupted, whatever `run` is waiting on. An
+    /// `Interrupted` or `Cancelled` from `run` while the agent is not cancelled and `work` not
+    /// interrupted, as from a sub-agent it joined or a middleware that cancelled its own token,
+    /// fails it with [`Error::Policy`].
+    async fn until_stopped<T>(
+        &self,
+        work: &Work,
+        call: &CancellationToken,
+        run: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let agent = &self.cx.inner.scope.token;
+        let result = tokio::select! {
+            biased;
+            _ = agent.cancelled() => Err(Error::Cancelled),
+            _ = work.token.cancelled() => Err(Error::Interrupted),
+            result = run => result,
+        };
+        call.cancel();
+        let interrupted = work.token.is_cancelled() && !agent.is_cancelled();
+        match result {
+            // `run` saw the interrupt through its `Cx` before this did.
+            Err(Error::Cancelled) if interrupted => Err(Error::Interrupted),
+            Err(Error::Cancelled) if !work.token.is_cancelled() => Err(Error::Policy(
+                "the call was cancelled, but not by a cancel or an interrupt of its agent".into(),
+            )),
+            Err(Error::Interrupted) if !work.token.is_cancelled() => {
+                Err(Error::Policy("the call failed with another agent's interrupt".into()))
+            }
+            other => other,
+        }
+    }
+
+    /// Start the agent's next unit of work if `work` was interrupted and `result` reports it.
+    fn report<T>(&self, work: &Work, result: &Result<T>) {
+        if matches!(result, Err(Error::Interrupted)) && work.token.is_cancelled() {
+            self.cx.inner.interrupts.end(work);
+        }
     }
 
     /// The tools the latest assistant message's tool uses may run: those its request let the
@@ -524,14 +572,15 @@ impl Session {
     /// replacing [`ToolCallReq::tools`]. A tool that calls other tools, such as a code tool, calls
     /// them from its own set: a request listing it but not them does not keep them from running.
     ///
-    /// If the agent is cancelled meanwhile, in-flight calls are stopped, calls that had already
-    /// finished keep their results, and each call without a result gets an error result reading
-    /// `cancelled`, or `interrupted` when the runtime is shutting down; then this returns
-    /// [`Error::Cancelled`]. If appending a result fails, the calls still running are stopped and
-    /// this returns the [`Error::Journal`]; resuming the agent answers the calls its journal left
-    /// unanswered with `interrupted`. Either way, the sub-agents of every call have finished when
-    /// this returns. Dropping this future aborts the calls, but then their sub-agents are only
-    /// cancelled; the agent waits for them when it finishes.
+    /// If the agent is cancelled or interrupted meanwhile, or before this is called,
+    /// in-flight calls are stopped, calls that had already finished keep their results, and each
+    /// call without a result gets an error result reading `cancelled`, or `interrupted` when the
+    /// runtime is shutting down; then this returns [`Error::Cancelled`], or
+    /// [`Error::Interrupted`] for an interrupt. If appending a result fails, the calls still
+    /// running are stopped and this returns the [`Error::Journal`]; resuming the agent answers
+    /// the calls its journal left unanswered with `interrupted`. Either way, the sub-agents of
+    /// every call have finished when this returns. Dropping this future aborts the calls, but
+    /// then their sub-agents are only cancelled; the agent waits for them when it finishes.
     pub async fn dispatch(&mut self) -> Result<()> {
         self.check_consistent()?;
         let calls = self.unanswered_tool_uses();
@@ -539,11 +588,11 @@ impl Session {
             return Ok(());
         }
         let tools = self.dispatchable();
-        let cancel = self.cx.cancel_token();
-        // Stops the tool chains when the agent is cancelled or a result cannot be appended. A
-        // stopped task still closes its call's scope, and a call that finished keeps its result
-        // while its sub-agents close.
-        let stop = cancel.child_token();
+        let work = self.cx.inner.interrupts.current();
+        // Stops the tool chains when the agent is cancelled or interrupted, or when a result
+        // cannot be appended. A stopped task still closes its call's scope, and a call that
+        // finished keeps its result while its sub-agents close.
+        let stop = work.token.child_token();
         let concurrency = self.config.max_tool_concurrency.get();
         let mut join_set: JoinSet<Result<ToolValue, ToolError>> = JoinSet::new();
         let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
@@ -551,13 +600,15 @@ impl Session {
         let mut next_call = 0;
 
         let mut failure = loop {
-            if cancel.is_cancelled() {
+            if stop.is_cancelled() {
                 break None;
             }
             while next_call < calls.len() && join_set.len() < concurrency {
                 let call = &calls[next_call];
                 let chain = self.cx.inner.tool_chain.clone();
-                let (cx, scope) = self.cx.for_tool_use(&call.id).scoped();
+                let call_stop = stop.child_token();
+                let cx = self.cx.for_tool_use(&call.id).stopped_by(call_stop.clone());
+                let (cx, scope) = cx.scoped();
                 let req = ToolCallReq {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -565,13 +616,13 @@ impl Session {
                     tools: tools.clone(),
                     cx,
                 };
-                let stop = stop.clone();
                 let task = join_set.spawn(async move {
                     let result = tokio::select! {
                         biased;
-                        _ = stop.cancelled() => Err(Error::Cancelled.into()),
+                        _ = call_stop.cancelled() => Err(Error::Cancelled.into()),
                         result = run_tool_chain(chain, req) => result,
                     };
+                    call_stop.cancel();
                     scope.close().await;
                     result
                 });
@@ -580,11 +631,12 @@ impl Session {
             }
             let joined = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => break None,
+                _ = stop.cancelled() => break None,
                 joined = join_set.join_next_with_id() => joined,
             };
             let Some(joined) = joined else { return Ok(()) };
-            if let Err(e) = self.record_result(&calls, &call_of_task, &mut answered, joined).await {
+            let recorded = self.record_result(&calls, &call_of_task, &mut answered, joined, &stop);
+            if let Err(e) = recorded.await {
                 break Some(e);
             }
         };
@@ -594,7 +646,7 @@ impl Session {
         while let Some(joined) = join_set.join_next_with_id().await {
             if failure.is_none()
                 && let Err(e) =
-                    self.record_result(&calls, &call_of_task, &mut answered, joined).await
+                    self.record_result(&calls, &call_of_task, &mut answered, joined, &stop).await
             {
                 failure = Some(e);
             }
@@ -614,17 +666,22 @@ impl Session {
                 self.append_tool_result(call, content, true).await?;
             }
         }
+        if work.token.is_cancelled() && !self.cx.inner.scope.is_cancelled() {
+            self.cx.inner.interrupts.end(&work);
+            return Err(Error::Interrupted);
+        }
         Err(Error::Cancelled)
     }
 
-    /// Append the result of a finished tool task. A task that failed to join yields an error
-    /// result for its call.
+    /// Append the result of a finished tool task, which `stop` stops. A task that failed to join
+    /// yields an error result for its call.
     async fn record_result(
         &mut self,
         calls: &[ToolUse],
         call_of_task: &HashMap<tokio::task::Id, usize>,
         answered: &mut [bool],
         joined: std::result::Result<(tokio::task::Id, Result<ToolValue, ToolError>), JoinError>,
+        stop: &CancellationToken,
     ) -> Result<()> {
         let (task, result) = match joined {
             Ok((task, result)) => (task, result),
@@ -632,9 +689,8 @@ impl Session {
         };
         let index = call_of_task[&task];
         let (content, is_error) = match result {
-            // A tool that stopped because the agent was cancelled or the runtime shut down gets the
-            // result the cancel writes, as a stopped one does.
-            Err(ToolError::Stopped(_)) if self.cx.cancel_token().is_cancelled() => {
+            // A tool that stopped because its call was stopped gets the result the stop writes.
+            Err(ToolError::Stopped(_)) if stop.is_cancelled() => {
                 return Ok(());
             }
             Ok(value) => (value.into_content(), false),
@@ -668,17 +724,22 @@ impl Session {
 
     /// The next delivery to this agent's inbox, waiting for one. Fails with [`Error::Closed`]
     /// once the inbox is closed and drained, and with [`Error::Cancelled`] if the agent is
-    /// cancelled first.
+    /// cancelled first. The wait starts a new unit of interruptible work: an
+    /// [`interrupt`](crate::AgentHandle::interrupt) before or during it does not reach the work
+    /// after it.
     pub async fn recv(&mut self) -> Result<Delivery> {
-        tokio::select! {
+        let delivery = tokio::select! {
             biased;
             _ = self.cx.inner.scope.token.cancelled() => Err(Error::Cancelled),
             delivery = self.inbox.recv() => delivery,
-        }
+        };
+        self.cx.inner.interrupts.restart();
+        delivery
     }
 
     /// The next queued delivery, or `None` if nothing is queued. Fails with [`Error::Closed`]
-    /// once the inbox is closed and drained.
+    /// once the inbox is closed and drained. Unlike [`recv`](Self::recv), it does not start a new
+    /// unit of interruptible work.
     pub fn try_recv(&mut self) -> Result<Option<Delivery>> {
         self.inbox.try_recv()
     }

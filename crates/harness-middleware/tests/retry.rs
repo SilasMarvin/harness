@@ -63,3 +63,23 @@ async fn a_permanent_failure_is_not_retried_and_attempts_are_bounded() {
     assert_eq!(provider.calls(), 3);
     harness.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_during_the_backoff_ends_the_call_without_retrying() {
+    let overloaded = ProviderError::new(ProviderErrorKind::Overloaded, "busy");
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![Step::provider_error(overloaded), Step::text("ok")]));
+    let harness = Harness::builder().build();
+    let mut events = harness.subscribe();
+    let slow = Retry::new().max_attempts(3).backoff(Duration::from_secs(3600), Duration::MAX);
+    let agent = Agent::new(provider.clone(), Arc::new(Chat)).layer_model(Arc::new(slow));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptFailed(_)) {}
+    handle.interrupt();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), handle.join()).await.unwrap();
+    assert!(matches!(result, Err(harness_core::Error::Interrupted)), "got: {result:?}");
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(handle.snapshot().messages.len(), 1, "the interrupted call appended nothing");
+    harness.shutdown().await;
+}

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 
@@ -7,6 +8,7 @@ use crate::cancel::CancelScope;
 use crate::error::Error;
 use crate::error::Result;
 use crate::id::AgentId;
+use crate::interrupt::Interrupts;
 use crate::mailbox::Delivery;
 use crate::mailbox::Route;
 use crate::mailbox::unreachable_as_unknown;
@@ -36,6 +38,7 @@ pub(crate) enum Owner {
 #[derive(Clone)]
 pub(crate) struct Control {
     pub(crate) scope: CancelScope,
+    pub(crate) interrupts: Arc<Interrupts>,
 }
 
 impl Router {
@@ -93,6 +96,13 @@ impl Router {
     /// running at `to`.
     pub(crate) fn cancel(&self, to: AgentId) -> Result<()> {
         self.control(to)?.scope.cancel();
+        Ok(())
+    }
+
+    /// Interrupt the work agent `to` has in progress. Fails with [`Error::UnknownAgent`] when no
+    /// agent is running at `to`.
+    pub(crate) fn interrupt(&self, to: AgentId) -> Result<()> {
+        self.control(to)?.interrupts.interrupt();
         Ok(())
     }
 }

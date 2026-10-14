@@ -179,7 +179,7 @@ impl Harness {
     }
 
     /// Register an [`Endpoint`] under a fresh id, for code outside any agent to receive
-    /// deliveries, send, make requests, reply, close inboxes, and cancel agents.
+    /// deliveries, send, make requests, reply, close inboxes, cancel agents, and interrupt them.
     pub fn endpoint(&self) -> Endpoint {
         Endpoint::new(self.shared.router.clone())
     }
