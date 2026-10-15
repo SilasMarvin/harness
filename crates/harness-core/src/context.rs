@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -9,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cancel::CancelScope;
 use crate::content::Content;
+use crate::content::text_content;
 use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
@@ -16,6 +18,9 @@ use crate::error::ToolError;
 use crate::event::Custom;
 use crate::event::CustomEvent;
 use crate::event::Event;
+use crate::event::ToolCallCompleted;
+use crate::event::ToolCallOrigin;
+use crate::event::ToolCallStarted;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::interrupt::Interrupts;
@@ -29,15 +34,18 @@ use crate::middleware::Next;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
 use crate::middleware::compose;
+use crate::provider::UsageMeter;
 use crate::router::AGENT_TASK;
 use crate::router::Control;
 use crate::router::Owner;
 use crate::runtime::Agent;
+use crate::runtime::LiveAgent;
 use crate::runtime::RuntimeShared;
 use crate::runtime::Writer;
 use crate::runtime::run_tool_chain;
 use crate::scope::CallScope;
 use crate::scope::SpawnScope;
+use crate::spawn::Lifetime;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
@@ -50,6 +58,9 @@ pub struct Cx {
     call: Option<Arc<CallState>>,
     /// The tool use this `Cx` was handed to a tool call for.
     tool_use: Option<Arc<str>>,
+    /// The id of the tool call this `Cx` was handed to: the tool use for a call answering the
+    /// model, the [`ToolCallReq::id`] for an invoked one. `None` outside a tool call.
+    call_id: Option<Arc<str>>,
     /// The scope of the call this `Cx` was handed to, if it has one; otherwise sub-agents join
     /// the agent's own.
     spawn_scope: Option<SpawnScope>,
@@ -67,9 +78,9 @@ pub(crate) struct CallState {
 }
 
 pub(crate) struct CxInner {
-    pub(crate) agent_id: AgentId,
-    name: Option<String>,
-    pub(crate) lineage: Lineage,
+    pub(crate) info: Arc<AgentInfo>,
+    /// What this run's model calls have used, shared with the agent's handle.
+    pub(crate) usage: Arc<UsageMeter>,
     pub(crate) scope: CancelScope,
     /// The sub-agents it spawns, cancelled and waited for when it finishes.
     pub(crate) children: SpawnScope,
@@ -89,17 +100,57 @@ pub(crate) struct CxInner {
     _endpoint: Option<Endpoint>,
 }
 
-/// Who an agent is: its id, its [`name`](crate::Agent::name), and its ancestors.
-pub(crate) struct Identity {
+/// Who an agent is: its id, its [`name`](crate::Agent::name), its ancestors, and what ends it;
+/// and whether it waits for input.
+pub(crate) struct AgentInfo {
     pub(crate) id: AgentId,
     pub(crate) name: Option<String>,
     pub(crate) lineage: Lineage,
+    pub(crate) lifetime: Lifetime,
+    pub(crate) idle: AtomicBool,
+}
+
+impl AgentInfo {
+    pub(crate) fn new(
+        id: AgentId,
+        name: Option<String>,
+        lineage: Lineage,
+        lifetime: Lifetime,
+    ) -> Self {
+        Self { id, name, lineage, lifetime, idle: AtomicBool::new(false) }
+    }
+
+    /// Mark the agent idle until the returned guard drops.
+    pub(crate) fn idle(&self) -> Idle<'_> {
+        self.idle.store(true, Ordering::SeqCst);
+        Idle(&self.idle)
+    }
+
+    pub(crate) fn live(&self) -> LiveAgent {
+        LiveAgent {
+            id: self.id,
+            name: self.name.clone(),
+            lineage: self.lineage.clone(),
+            lifetime: self.lifetime,
+            idle: self.idle.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// Clears an agent's idle mark when dropped.
+pub(crate) struct Idle<'a>(&'a AtomicBool);
+
+impl Drop for Idle<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Cx {
     /// A `Cx` for a new agent whose turn counter starts at `turn`.
     pub(crate) fn for_agent(
-        Identity { id: agent_id, name, lineage }: Identity,
+        info: Arc<AgentInfo>,
+        usage: Arc<UsageMeter>,
         turn: u32,
         scope: CancelScope,
         runtime: Arc<RuntimeShared>,
@@ -108,9 +159,8 @@ impl Cx {
     ) -> Self {
         Self {
             inner: Arc::new(CxInner {
-                agent_id,
-                name,
-                lineage,
+                info,
+                usage,
                 children: SpawnScope::new(scope.child()),
                 interrupts: Arc::new(Interrupts::new(scope.token())),
                 scope,
@@ -126,6 +176,7 @@ impl Cx {
             }),
             call: None,
             tool_use: None,
+            call_id: None,
             spawn_scope: None,
             tool_depth: 0,
             stop: None,
@@ -134,7 +185,11 @@ impl Cx {
 
     /// What other code can do to this agent through the router.
     pub(crate) fn control(&self) -> Control {
-        Control { scope: self.inner.scope.clone(), interrupts: self.inner.interrupts.clone() }
+        Control {
+            scope: self.inner.scope.clone(),
+            interrupts: self.inner.interrupts.clone(),
+            info: self.inner.info.clone(),
+        }
     }
 
     /// This `Cx`, for a call that `stop` stops.
@@ -152,13 +207,26 @@ impl Cx {
     pub(crate) fn for_call(&self) -> (Cx, u64) {
         let id = self.inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let call = Arc::new(CallState { id, attempts: AtomicU32::new(0) });
-        let cx = Cx { call: Some(call), tool_use: None, spawn_scope: None, ..self.clone() };
+        let cx = Cx {
+            call: Some(call),
+            tool_use: None,
+            call_id: None,
+            spawn_scope: None,
+            ..self.clone()
+        };
         (Cx { tool_depth: 0, ..cx }, id)
     }
 
     /// A `Cx` for the tool call answering tool use `id`.
     pub(crate) fn for_tool_use(&self, id: &str) -> Cx {
-        let cx = Cx { call: None, tool_use: Some(id.into()), spawn_scope: None, ..self.clone() };
+        let id: Arc<str> = id.into();
+        let cx = Cx {
+            call: None,
+            tool_use: Some(id.clone()),
+            call_id: Some(id),
+            spawn_scope: None,
+            ..self.clone()
+        };
         Cx { tool_depth: 0, ..cx }
     }
 
@@ -200,22 +268,22 @@ impl Cx {
 
     /// This agent's id.
     pub fn agent_id(&self) -> AgentId {
-        self.inner.agent_id
+        self.inner.info.id
     }
 
     /// This agent's [`name`](crate::Agent::name), if it has one.
     pub fn agent_name(&self) -> Option<&str> {
-        self.inner.name.as_deref()
+        self.inner.info.name.as_deref()
     }
 
     /// This agent's ancestors, nearest first.
     pub fn lineage(&self) -> &Lineage {
-        &self.inner.lineage
+        &self.inner.info.lineage
     }
 
     /// The lineage of a child of this agent, which sub-agents spawned with [`Cx::spawn`] get.
     pub(crate) fn child_lineage(&self) -> Lineage {
-        self.inner.lineage.child(self.inner.agent_id)
+        self.inner.info.lineage.child(self.inner.info.id)
     }
 
     /// Turns this agent has completed, counting model replies: the assistant messages it has
@@ -270,9 +338,21 @@ impl Cx {
         }))
     }
 
+    /// The agents running in this agent's runtime. See
+    /// [`Harness::live_agents`](crate::Harness::live_agents).
+    pub fn live_agents(&self) -> Vec<LiveAgent> {
+        self.inner.rt.router.live_agents()
+    }
+
     /// Reserve an inbox for an agent this agent will spawn. See [`Mailbox`].
     pub fn mailbox(&self) -> Mailbox {
         self.inner.rt.mailbox()
+    }
+
+    /// Reserve an inbox under `id` for an agent this agent will spawn. See
+    /// [`Harness::mailbox_at`](crate::Harness::mailbox_at).
+    pub fn mailbox_at(&self, id: AgentId) -> Result<Mailbox> {
+        self.inner.rt.mailbox_at(id)
     }
 
     /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
@@ -344,6 +424,7 @@ impl Cx {
     /// this agent is cancelled first. Through the agent's own `Cx`, as its policy holds, the wait
     /// starts a new unit of interruptible work, as [`Session::recv`](crate::Session::recv) does.
     pub async fn wait_for_delivery(&self) -> Result<()> {
+        let _idle = self.is_agents_own().then(|| self.inner.info.idle());
         let ready = tokio::select! {
             biased;
             _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
@@ -392,9 +473,13 @@ impl Cx {
     /// Tool middleware sees the call, with a fresh [`id`](ToolCallReq::id) and a `Cx` whose
     /// [`tool_depth`](Self::tool_depth) is one more than this one's if a tool makes it, and 0
     /// otherwise, and which keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not
-    /// part of the history: nothing is appended or journaled for it, and no tool-call events
-    /// are sent. A caller outside a tool, such as a policy, converts a failure to its own
-    /// error: a cancellation into [`Error`] with `From<CancelCause>`, and a failure as it sees fit.
+    /// part of the history: nothing is appended or journaled for it. Subscribers see a
+    /// [`ToolCallStarted`](crate::ToolCallStarted) and a
+    /// [`ToolCallCompleted`](crate::ToolCallCompleted) with origin [`ToolCallOrigin::Invoked`],
+    /// whose `parent` is the id of the tool call this `Cx` was handed to; a call dropped before
+    /// it finishes completes as `cancelled`, and one made after the caller was cancelled sends
+    /// neither. A caller outside a tool, such as a policy, converts a failure to its own error:
+    /// a cancellation into [`Error`] with `From<CancelCause>`, and a failure as it sees fit.
     ///
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
     /// call. Fails with [`CancelCause::Cancelled`](crate::CancelCause::Cancelled) as soon as the
@@ -413,15 +498,35 @@ impl Cx {
         let _caller_open = self.spawn_scope().hold();
         let tool_depth = if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 };
         let stop = self.cancel_token();
-        let cx = Cx { call: None, tool_depth, stop: Some(stop.clone()), ..self.clone() };
-        let (cx, scope) = cx.scoped();
-        let req = ToolCallReq {
-            id: format!("invoke-{}", uuid::Uuid::new_v4()),
-            name: name.to_string(),
-            input,
-            tools,
-            cx,
+        let id = format!("invoke-{}", uuid::Uuid::new_v4());
+        let cx = Cx {
+            call: None,
+            call_id: Some(id.as_str().into()),
+            tool_depth,
+            stop: Some(stop.clone()),
+            ..self.clone()
         };
+        let (cx, scope) = cx.scoped();
+        let origin = ToolCallOrigin::Invoked { parent: self.call_id.as_deref().map(Into::into) };
+        self.telemetry(ToolCallStarted {
+            agent: self.agent_id(),
+            tool_use: id.clone(),
+            name: name.to_string(),
+            input: input.clone(),
+            origin: origin.clone(),
+        });
+        let mut completed = InvokeCompletion {
+            events: self.inner.events.clone(),
+            event: Some(ToolCallCompleted {
+                agent: self.agent_id(),
+                tool_use: id.clone(),
+                name: name.to_string(),
+                content: text_content("cancelled"),
+                is_error: true,
+                origin,
+            }),
+        };
+        let req = ToolCallReq { id, name: name.to_string(), input, tools, cx };
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled.into()),
@@ -429,6 +534,7 @@ impl Cx {
         };
         stop.cancel();
         scope.close().await;
+        completed.finish(&result);
         result
     }
 
@@ -470,8 +576,9 @@ impl Cx {
         let (id, inbox) = (endpoint.id(), endpoint.shared().clone());
         let scope = shared.root.child();
         let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
-        let identity = Identity { id, name: None, lineage: Lineage::root() };
-        let mut cx = Self::for_agent(identity, 0, scope, shared.clone(), inbox, tool_chain);
+        let info = Arc::new(AgentInfo::new(id, None, Lineage::root(), Lifetime::Detached));
+        let usage = Arc::new(UsageMeter::new(None));
+        let mut cx = Self::for_agent(info, usage, 0, scope, shared.clone(), inbox, tool_chain);
         cx.spawn_scope = Some(cx.inner.children.clone());
         shared.router.set_owner(id, Owner::Agent(cx.control()));
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
@@ -479,11 +586,38 @@ impl Cx {
     }
 }
 
+/// Sends an invoked call's [`ToolCallCompleted`] once: from its result, or as `cancelled` if the
+/// call is dropped first.
+struct InvokeCompletion {
+    events: Arc<EventBus>,
+    event: Option<ToolCallCompleted>,
+}
+
+impl InvokeCompletion {
+    fn finish(&mut self, result: &Result<ToolValue, ToolError>) {
+        let Some(mut event) = self.event.take() else { return };
+        (event.content, event.is_error) = match result {
+            Ok(value) => (value.clone().into_content(), false),
+            Err(ToolError::Failed(value)) => (value.clone().into_content(), true),
+            Err(error @ ToolError::Cancelled(_)) => (text_content(error.to_string()), true),
+        };
+        self.events.emit(Arc::new(event.into()));
+    }
+}
+
+impl Drop for InvokeCompletion {
+    fn drop(&mut self) {
+        if let Some(event) = self.event.take() {
+            self.events.emit(Arc::new(event.into()));
+        }
+    }
+}
+
 impl std::fmt::Debug for Cx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cx")
-            .field("agent_id", &self.inner.agent_id)
-            .field("lineage", &self.inner.lineage)
+            .field("agent_id", &self.inner.info.id)
+            .field("lineage", &self.inner.info.lineage)
             .field("turn", &self.turn())
             .finish()
     }

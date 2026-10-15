@@ -16,14 +16,8 @@ Approved in direction; each still needs its design written before code.
   interrupted `TaskTool` call from its journaled child. A resumed `Service` re-serves a restored
   message with no requester, so a client that also retries is answered twice: the journal does
   not record whether a restored message was a request.
-- **Spawn with a chosen `AgentId`**, failing when the journal already holds it, so "one agent per
-  document" can be claimed atomically across processes.
-- **Events for nested tool calls**: `Cx::invoke_tool` sends no tool-call events, so code mode's
-  calls and tools calling tools reach a UI only through a custom middleware.
-- **Runtime introspection**: list live agents with name, parent, detached and idle state; say in
-  `AgentSpawned` whether an agent is detached; an event when an interrupt lands; wait for the next
-  of several agents to finish (`AgentHandle::join` takes `&mut self`, and a lagging subscription
-  can drop `AgentFinished`).
+- **An event when an interrupt lands**: nothing tells a subscriber that an interrupt ended an
+  agent's unit of work.
 
 ## Considered and not done
 
@@ -46,9 +40,3 @@ Approved in direction; each still needs its design written before code.
   stale-write tools; per-agent budgets; `Harness::record`; journal migration
   helpers; `Provider::name`; a fresh context per `Service` delivery; a messaging toolkit; `Vm::eval`
   or a narrower ban on code tools calling code tools.
-
-## Smaller
-
-- Neither `Agent` nor `AgentHandle` exposes the agent's name.
-- `AgentHandle::usage` covers one agent, not its sub-agents; a lead's total needs a model
-  middleware that meters every call.

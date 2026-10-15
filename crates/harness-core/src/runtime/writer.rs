@@ -34,7 +34,8 @@ impl Writer {
     }
 
     /// Journal durable `events`, then emit them to subscribers. Fails with [`Error::Closed`] once
-    /// the agent has finished; any journal failure is an [`Error::Journal`]. After one write has
+    /// the agent has finished; a journal failure is an [`Error::Journal`], or
+    /// [`Error::AlreadyJournaled`] when the journal refuses a new agent. After one write has
     /// failed, every later write fails with that error, so nothing is journaled after a gap but
     /// the agent's `AgentFinished`.
     pub(crate) async fn record(&self, rt: &RuntimeShared, events: Vec<Arc<Event>>) -> Result<()> {
@@ -104,7 +105,7 @@ impl Writer {
                     )))
                 })
                 .map_err(|e| match e {
-                    Error::Journal(_) => e,
+                    Error::Journal(_) | Error::AlreadyJournaled(_) => e,
                     other => Error::Journal(other.to_string()),
                 });
             if let Err(error) = result {

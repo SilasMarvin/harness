@@ -26,10 +26,12 @@ use crate::provider::Provider;
 use crate::provider::Request;
 use crate::provider::StopReason;
 use crate::provider::Usage;
+use crate::provider::UsageMeter;
 use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::LiveReservation;
 use crate::runtime::RuntimeShared;
+use crate::spawn::Lifetime;
 use crate::spawn::ResumeRead;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
@@ -125,7 +127,10 @@ pub struct SpawnReq {
     pub(crate) resumed_read: Option<ResumeRead>,
     pub(crate) last_reply: Option<LastReply>,
     pub(crate) lineage: Lineage,
+    pub(crate) lifetime: Lifetime,
     pub(crate) tool_use: Option<String>,
+    /// The usage of the parent the new agent's model calls also count toward.
+    pub(crate) parent_usage: Option<Arc<UsageMeter>>,
     pub(crate) live_agents: usize,
     pub(crate) inbox: Option<Mailbox>,
     pub(crate) parent_scope: CancelScope,
@@ -140,6 +145,17 @@ impl SpawnReq {
     /// The new agent's ancestors, nearest first. Reported as `AgentSpawned::lineage`.
     pub fn lineage(&self) -> &Lineage {
         &self.lineage
+    }
+
+    /// The name of [`agent`](Self::agent) as it stands, if it has one. Reported as
+    /// `AgentSpawned::name`.
+    pub fn name(&self) -> Option<&str> {
+        self.agent.name.as_deref()
+    }
+
+    /// What will end the new agent. Reported as `AgentSpawned::lifetime`.
+    pub fn lifetime(&self) -> Lifetime {
+        self.lifetime
     }
 
     /// Live agents in this runtime, counting the one being spawned. Its slot is reserved before

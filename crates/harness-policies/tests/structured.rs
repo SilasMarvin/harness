@@ -41,7 +41,7 @@ async fn rejected_replies_are_answered_with_the_reason_until_one_is_accepted() {
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), Arc::new(positive(3)));
-    let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
     let reply = handle.join().await.unwrap();
     assert_eq!(StructuredOutput::<Count>::parse(&reply.text()).unwrap(), Count { n: 2 });
 
@@ -59,7 +59,7 @@ async fn too_many_rejected_replies_fail_the_agent() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("no"), Step::text("still no")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), Arc::new(positive(2)));
-    let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
     let result = handle.join().await;
     assert!(matches!(&result, Err(Error::Policy(m)) if m.contains("2 attempts")), "{result:?}");
     assert_eq!(provider.calls(), 2);
@@ -71,17 +71,17 @@ async fn a_resumed_structured_output_checks_its_journaled_reply_before_asking_ag
     let harness = Harness::builder(Arc::new(harness_testing::MemoryJournal::new())).build();
     let first = Arc::new(ScriptedProvider::new(vec![Step::text("{\"n\": 0}")]));
     let agent = Agent::new(first, Arc::new(positive(1)));
-    let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
     assert!(handle.join().await.is_err(), "n = 0 fails the check");
 
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("{\"n\": 5}")]));
     let agent = Agent::new(provider.clone(), Arc::new(positive(3)));
-    let mut resumed = harness.resume(handle.id(), agent).execute().await.unwrap();
+    let resumed = harness.resume(handle.id(), agent).execute().await.unwrap();
     let reply = resumed.join().await.unwrap();
     assert_eq!(StructuredOutput::<Count>::parse(&reply.text()).unwrap(), Count { n: 5 });
     assert_eq!(provider.calls(), 1, "the journaled reply counted as the first attempt");
     let empty = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(positive(3)));
-    let mut empty = harness.spawn(empty).execute().await.unwrap();
+    let empty = harness.spawn(empty).execute().await.unwrap();
     assert!(matches!(empty.join().await, Err(Error::Policy(_))));
     harness.shutdown().await;
 }
@@ -92,7 +92,7 @@ async fn new_states_the_schema_in_every_request_but_not_in_the_history() {
         Arc::new(ScriptedProvider::new(vec![Step::text("three"), Step::text("{\"n\": 3}")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), Arc::new(positive(3))).instructions("count");
-    let mut handle = harness.spawn(agent).prompt("how many?").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("how many?").execute().await.unwrap();
     handle.join().await.unwrap();
 
     let requests = provider.requests();
@@ -134,7 +134,7 @@ where
         provider.clone(),
         Arc::new(StructuredOutput::<T>::new(turns(), NonZeroU32::new(3).unwrap())),
     );
-    let mut handle = harness.spawn(agent).prompt("answer").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("answer").execute().await.unwrap();
     let accepted = handle.join().await.expect("the reply is accepted");
     harness.shutdown().await;
     let note = provider.requests()[0].messages.last().unwrap().text();
@@ -172,7 +172,7 @@ async fn described_by_prompt_adds_nothing_to_the_request() {
     let policy =
         StructuredOutput::<Plain>::described_by_prompt(turns(), NonZeroU32::new(3).unwrap());
     let agent = Agent::new(provider.clone(), Arc::new(policy));
-    let mut handle = harness.spawn(agent).prompt("reply with {\"n\": 3}").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("reply with {\"n\": 3}").execute().await.unwrap();
     let reply = handle.join().await.unwrap();
     assert_eq!(StructuredOutput::<Plain>::parse(&reply.text()).unwrap().n, 3);
     let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();
@@ -190,7 +190,7 @@ async fn a_cut_off_reply_is_continued_up_to_the_bound() {
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let policy = StructuredOutput::<Count>::new(continuing(max), NonZeroU32::new(3).unwrap());
         let agent = Agent::new(provider.clone(), Arc::new(policy));
-        let mut handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
         let result = handle.join().await;
         if accepted {
             assert_eq!(
@@ -219,7 +219,7 @@ async fn the_check_reads_each_run_from_its_session() {
             Step::text("{\"n\": 3}"),
         ]));
         let agent = Agent::new(provider.clone(), policy.clone());
-        let mut handle = harness.spawn(agent).prompt(prompt).execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt(prompt).execute().await.unwrap();
         let reply = handle.join().await.unwrap();
         assert_eq!(StructuredOutput::<Count>::parse(&reply.text()).unwrap().n, accepted);
     }

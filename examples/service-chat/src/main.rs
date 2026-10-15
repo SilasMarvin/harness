@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
 
     let journal = Arc::new(JsonlJournal::open(&path).await?);
     let harness = harness(journal.clone(), MAX_TOKENS).await?;
-    let mut handle = start(&harness, journal.as_ref(), chat_agent(provider, summarizer)).await?;
+    let handle = start(&harness, journal.as_ref(), chat_agent(provider, summarizer)).await?;
     let me = harness.endpoint();
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -182,7 +182,7 @@ mod tests {
         let journal = Arc::new(JsonlJournal::open(path).await.unwrap());
         let harness = harness(journal.clone(), max_tokens).await.unwrap();
         let summarizer = Arc::new(ScriptedProvider::new([]));
-        let mut handle =
+        let handle =
             start(&harness, journal.as_ref(), chat_agent(provider, summarizer)).await.unwrap();
         let reply = harness
             .endpoint()

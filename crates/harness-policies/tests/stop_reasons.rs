@@ -30,7 +30,7 @@ async fn run(policy: Arc<dyn Policy>, steps: Vec<Step>) -> (Result<Arc<Message>>
     let provider = Arc::new(ScriptedProvider::new(steps));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
         .expect("policy must finish");
@@ -112,7 +112,7 @@ async fn a_cut_off_reply_is_continued_with_the_given_prompt() {
         let provider = Arc::new(ScriptedProvider::new(vec![cut_off("par"), Step::text("tial")]));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let agent = Agent::new(provider.clone(), policy);
-        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.expect(name).text(), "tial", "{name}");
         let texts: Vec<String> = provider.requests()[1].messages.iter().map(|m| m.text()).collect();
         assert_eq!(texts, ["go", "par", "keep going"], "{name}");
@@ -144,7 +144,7 @@ async fn the_bound_counts_cut_off_replies_in_a_row() {
         let provider = Arc::new(ScriptedProvider::new(steps));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
-        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let result = handle.join().await;
         assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::MaxTokens))), "{name}");
         assert_eq!(provider.calls(), 2, "{name}");
@@ -160,7 +160,7 @@ async fn the_bound_counts_cut_off_replies_in_a_row() {
         let provider = Arc::new(ScriptedProvider::new(steps));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
-        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.expect(name).text(), "done", "{name}");
         let last = provider.requests()[3].messages.last().unwrap().clone();
         assert_eq!(last.role, harness_core::Role::Tool, "{name}");
@@ -206,7 +206,7 @@ async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let agent = Agent::new(provider.clone(), policy).tool(Arc::new(EchoTool));
-        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let id = handle.id();
         let result = handle.join().await;
         assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::Refusal))), "{name}");
@@ -224,12 +224,12 @@ async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_agai
     for (first, expected) in [(Step::text("done"), Ok("done")), (cut_short(), Err(()))] {
         let chat = Chat::new(turns());
         let agent = Agent::new(Arc::new(ScriptedProvider::new(vec![first])), Arc::new(chat));
-        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let first_result = handle.join().await.map(|m| m.text());
 
         let provider = Arc::new(ScriptedProvider::new(Vec::new()));
         let resumed = Agent::new(provider.clone(), Arc::new(Chat::new(turns())));
-        let mut resumed = harness.resume(handle.id(), resumed).execute().await.unwrap();
+        let resumed = harness.resume(handle.id(), resumed).execute().await.unwrap();
         let result = resumed.join().await;
         assert_eq!(provider.calls(), 0, "the journaled reply is read, not asked for again");
         match expected {
@@ -243,7 +243,7 @@ async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_agai
 
     let empty =
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Chat::new(turns())));
-    let mut empty = harness.spawn(empty).execute().await.unwrap();
+    let empty = harness.spawn(empty).execute().await.unwrap();
     assert!(matches!(empty.join().await, Err(Error::Policy(_))));
     harness.shutdown().await;
 }
@@ -257,7 +257,7 @@ async fn a_tool_use_stop_without_tool_uses_fails() {
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::text("hmm").stop(StopReason::ToolUse)]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle = harness
+    let handle = harness
         .spawn(Agent::new(provider, Arc::new(Chat::new(turns()))))
         .prompt("go")
         .execute()
@@ -316,7 +316,7 @@ async fn a_cut_off_reply_at_the_turn_cap_fails_without_asking_to_continue() {
     let provider = Arc::new(ScriptedProvider::new(vec![cut_off("par")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(Chat::new(turns)));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
     assert!(matches!(result, Err(Error::BudgetExceeded { .. })), "{result:?}");
     assert_eq!(handle.snapshot().history.last().unwrap().text(), "par");

@@ -236,7 +236,7 @@ async fn canceled_session_write_and_nested_finish_settle_on_the_closed_tracker()
     let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PushUntilCancel(journal.clone())));
-    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let handle = harness.spawn(agent).execute().await.unwrap();
     entered(&journal).await;
     let mut shutdown = Box::pin(harness.shutdown());
     let before_release = tokio::time::timeout(Duration::from_millis(25), &mut shutdown).await;
@@ -258,7 +258,7 @@ async fn failed_session_append_reports_journal_error_and_is_not_observed() {
     let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent =
         Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PushUntilCancel(journal.clone())));
-    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let handle = harness.spawn(agent).execute().await.unwrap();
     entered(&journal).await;
     journal.release.notify_one();
     let result = tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap();
@@ -315,7 +315,7 @@ async fn abandoned_custom_write_failure_reaches_later_appends_and_agent_finish()
             let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
             let policy =
                 DropRecord { journal: journal.clone(), abandoned: abandoned.clone(), append_after };
-            let mut handle = harness
+            let handle = harness
                 .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(policy)))
                 .execute()
                 .await

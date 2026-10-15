@@ -95,6 +95,12 @@ pub enum Error {
     #[error("agent {0} is already registered")]
     DuplicateAgent(AgentId),
 
+    /// A new agent cannot be spawned at this id: the journal already holds records of it, from
+    /// this runtime, an earlier one, or another process sharing the journal. Resume it with
+    /// [`Harness::resume`](crate::Harness::resume) instead, if it is open.
+    #[error("the journal already holds agent {0}")]
+    AlreadyJournaled(AgentId),
+
     /// The agent's last `AgentSpawned` in the journal has an `AgentFinished` after it.
     #[error("agent {0} has already finished")]
     AlreadyFinished(AgentId),

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use futures::stream::BoxStream;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Map;
@@ -277,6 +278,40 @@ impl AgentUsage {
             tokens.cache_read_input_tokens.saturating_add(usage.cache_read_input_tokens);
         tokens.cache_creation_input_tokens =
             tokens.cache_creation_input_tokens.saturating_add(usage.cache_creation_input_tokens);
+    }
+}
+
+/// What an agent's model calls have used, and what its own and its descendants' have, counted
+/// into each ancestor it was spawned under in this run.
+pub(crate) struct UsageMeter {
+    own: Mutex<AgentUsage>,
+    with_descendants: Mutex<AgentUsage>,
+    parent: Option<Arc<UsageMeter>>,
+}
+
+impl UsageMeter {
+    /// A meter that also counts into `parent`'s descendants.
+    pub(crate) fn new(parent: Option<Arc<UsageMeter>>) -> Self {
+        let zero = || Mutex::new(AgentUsage::default());
+        Self { own: zero(), with_descendants: zero(), parent }
+    }
+
+    /// Count one model call that used `usage`.
+    pub(crate) fn add(&self, usage: Usage) {
+        self.own.lock().add(usage);
+        let mut meter = Some(self);
+        while let Some(at) = meter {
+            at.with_descendants.lock().add(usage);
+            meter = at.parent.as_deref();
+        }
+    }
+
+    pub(crate) fn own(&self) -> AgentUsage {
+        *self.own.lock()
+    }
+
+    pub(crate) fn with_descendants(&self) -> AgentUsage {
+        *self.with_descendants.lock()
     }
 }
 

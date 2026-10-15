@@ -30,6 +30,7 @@ use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
 use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
+use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
 use crate::interrupt::Work;
 use crate::journal::Record;
@@ -43,7 +44,6 @@ use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
 use crate::middleware::Outcome;
 use crate::middleware::ToolCallReq;
-use crate::provider::AgentUsage;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::provider::Request;
@@ -82,8 +82,6 @@ pub struct Session {
     /// An append is being journaled. Still set when a session method is called, it means an
     /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
-    /// What this run's model calls have used, shared with the agent's handle.
-    pub(crate) usage: Arc<parking_lot::Mutex<AgentUsage>>,
 }
 
 /// A copy of an agent's history, published by its session after every append.
@@ -469,7 +467,7 @@ impl Session {
     /// Count a call whose [`ModelCallCompleted`] was journaled, or report one that failed.
     fn ended(&self, call: u64, turn: Option<u32>, result: &Result<Outcome>) {
         match result {
-            Ok(outcome) => self.usage.lock().add(outcome.usage),
+            Ok(outcome) => self.cx.inner.usage.add(outcome.usage),
             Err(e) => self.cx.telemetry(ModelCallFailed {
                 agent: self.cx.agent_id(),
                 call,
@@ -603,6 +601,7 @@ impl Session {
                     tool_use: call.id.clone(),
                     name: call.name.clone(),
                     input: call.input.clone(),
+                    origin: ToolCallOrigin::Model,
                 });
                 let chain = self.cx.inner.tool_chain.clone();
                 let call_stop = stop.child_token();
@@ -714,6 +713,7 @@ impl Session {
             name: call.name.clone(),
             content: clone_content(&content),
             is_error,
+            origin: ToolCallOrigin::Model,
         };
         let result = ToolResult { id: call.id.clone(), content, is_error };
         self.push(Message::tool_results(vec![result])).await?;
@@ -727,6 +727,8 @@ impl Session {
     /// [`interrupt`](crate::AgentHandle::interrupt) before or during it does not reach the work
     /// after it.
     pub async fn recv(&mut self) -> Result<Delivery> {
+        let idle = self.cx.inner.info.clone();
+        let _idle = idle.idle();
         let delivery = tokio::select! {
             biased;
             _ = self.cx.inner.scope.token.cancelled() => Err(Error::Cancelled),

@@ -55,7 +55,7 @@ async fn a_closed_inbox_with_no_input_ends_without_calling_the_model() {
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .instructions("be brief");
-    let mut handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -77,7 +77,7 @@ async fn closed_while_working_with_nothing_queued_it_ends_at_the_next_drain() {
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .tool(Arc::new(CloseOwnInbox));
-    let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -101,7 +101,7 @@ async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .tool(Arc::new(CloseOwnInbox));
-    let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -152,7 +152,7 @@ async fn closed_while_working_it_answers_what_was_queued_then_ends() {
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .tool(Arc::new(gate))
         .tool(Arc::new(CloseOwnInbox));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
     main.send(handle.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
@@ -180,7 +180,7 @@ async fn closed_while_waiting_it_answers_what_was_queued_then_ends() {
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .instructions("be brief")
         .tool(Arc::new(CloseOwnInbox));
-    let mut handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(provider.calls(), 1);
@@ -223,7 +223,7 @@ async fn exit_on_tool_waits_for_a_call_that_succeeds() {
     let agent =
         Agent::new(provider.clone(), Arc::new(Collaborative::new(turns()).exit_on_tool("submit")))
             .tool(Arc::new(Submit));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(provider.calls(), 2, "the rejected submit is shown to the model, which retries");
     harness.shutdown().await;
@@ -306,7 +306,7 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
             Arc::new(Message::user("another turn")),
         ]);
     }
-    let mut handle = harness.spawn(agent).seed(seed).execute().await.unwrap();
+    let handle = harness.spawn(agent).seed(seed).execute().await.unwrap();
     let started = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.is_ok();
     let terminal_finished = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -363,7 +363,7 @@ async fn collaborative_with_no_history_waits_for_a_delivery() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())));
-    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "nothing to answer yet");
     main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).unwrap();
@@ -379,7 +379,7 @@ async fn collaborative_with_only_instructions_waits_for_a_delivery() {
     let main = harness.endpoint();
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .instructions("be brief");
-    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
     main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).unwrap();
@@ -401,7 +401,7 @@ async fn deliveries_become_user_messages_holding_the_content_the_delivery_hook_b
     let policy = Collaborative::new(turns())
         .delivery_content(|d| harness_core::text_content(format!("{}: {}", d.from(), d.text())));
     let agent = Agent::new(provider.clone(), Arc::new(policy));
-    let mut handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "heard");
@@ -417,7 +417,7 @@ async fn requests_keep_the_tool_choice_the_agent_sets() {
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
             .params(ModelParams::new().tool_choice(choice));
-        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "done");
         let sent = &provider.requests()[0].params.tool_choice;
         assert_eq!(matches!(sent, ToolChoice::Required), required, "{sent:?}");

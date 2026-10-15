@@ -95,9 +95,8 @@ impl Tool for ReviewTool {
         let kickoff =
             format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
 
-        let mut h1 =
-            cx.spawn(a1, Lifetime::Call).prompt(kickoff.clone()).inbox(&m1).execute().await?;
-        let mut h2 = cx.spawn(a2, Lifetime::Call).prompt(kickoff).inbox(&m2).execute().await?;
+        let h1 = cx.spawn(a1, Lifetime::Call).prompt(kickoff.clone()).inbox(&m1).execute().await?;
+        let h2 = cx.spawn(a2, Lifetime::Call).prompt(kickoff).inbox(&m2).execute().await?;
 
         // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.

@@ -407,7 +407,8 @@ impl MemoryJournal {
 #[async_trait]
 impl Journal for MemoryJournal {
     /// Fails with [`Error::Journal`], storing nothing, for an event that is not durable or that
-    /// belongs to no agent.
+    /// belongs to no agent, and with [`Error::AlreadyJournaled`] for a new agent's
+    /// `AgentSpawned` when it holds a record of that agent.
     async fn append(&self, events: &[Arc<Event>]) -> harness_core::Result<()> {
         for event in events {
             let refuse = |why: &str| {
@@ -423,13 +424,21 @@ impl Journal for MemoryJournal {
                 return Err(refuse("is not durable"));
             }
         }
+        let mut records = self.records.lock().unwrap();
+        for event in events {
+            if let Event::AgentSpawned(spawned) = &**event
+                && !spawned.resumed
+                && records.iter().any(|r| r.event.agent() == Some(spawned.agent))
+            {
+                return Err(Error::AlreadyJournaled(spawned.agent));
+            }
+        }
         if let Some(remaining) = self.remaining_appends.lock().unwrap().as_mut() {
             if *remaining == 0 {
                 return Err(Error::Journal("MemoryJournal: injected failure".into()));
             }
             *remaining -= 1;
         }
-        let mut records = self.records.lock().unwrap();
         let ts_millis = harness_core::now_millis();
         for event in events {
             let seq = records.len() as u64;

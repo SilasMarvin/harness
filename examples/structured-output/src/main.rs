@@ -68,7 +68,7 @@ async fn main() -> Result<()> {
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let prompt = format!("Plan {DAYS} days in {city}.");
-    let mut handle = harness.spawn(agent).prompt(prompt).execute().await?;
+    let handle = harness.spawn(agent).prompt(prompt).execute().await?;
     let reply = handle.join().await?;
     harness.shutdown().await;
 

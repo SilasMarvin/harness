@@ -18,6 +18,7 @@ use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Middleware;
@@ -26,11 +27,13 @@ use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Session;
 use harness_core::ToolCall;
+use harness_core::ToolCallOrigin;
 use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
+use harness_core::render_text;
 use harness_middleware::SchemaValidation;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -227,7 +230,7 @@ async fn execute(
 ) -> Result<(Arc<Message>, Arc<MemoryJournal>)> {
     let journal = Arc::new(MemoryJournal::new());
     let harness = harness(trace, &journal, rewrite);
-    let mut handle = harness.spawn(agent(provider, trace, tools)).execute().await?;
+    let handle = harness.spawn(agent(provider, trace, tools)).execute().await?;
     let result = tokio::time::timeout(Duration::from_secs(5), handle.join()).await?;
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
     let message = result?;
@@ -487,7 +490,7 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
     ])]));
     let journal = Arc::new(MemoryJournal::new());
     let harness = harness(&trace, &journal, false);
-    let mut handle = harness.spawn(agent(&provider, &trace, vec![a, b])).execute().await?;
+    let handle = harness.spawn(agent(&provider, &trace, vec![a, b])).execute().await?;
     tokio::time::timeout(Duration::from_secs(2), barrier.wait()).await?;
     ensure!(trace.active.load(Ordering::SeqCst) == 2, "both scoped native calls did not start");
     handle.cancel();
@@ -513,6 +516,55 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
         "cancelled results were not durably paired"
     );
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribers_see_each_program_call_under_the_code_call() -> Result<()> {
+    let vm = vm()?;
+    let trace = Arc::new(Trace::default());
+    let barrier = Arc::new(Barrier::new(3));
+    let tools = vec![
+        native("lookup", "numbers", true, &trace, Some(barrier.clone())),
+        native("other", "strings", false, &trace, Some(barrier)),
+    ];
+    let code = Arc::new(common::code_tool(vm, tools).build()?);
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+        "outer",
+        "code",
+        json!({"source":"tools.lookup({value:3,hold:true}); const [a,b] = await Promise.all([tools.lookup({value:1}), tools.other({value:'s'})]); return [a.value,b.value];"}),
+    )]));
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = harness(&trace, &journal, false);
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let handle = harness.spawn(agent(&provider, &trace, vec![code])).execute().await?;
+    let message = tokio::time::timeout(Duration::from_secs(5), handle.join()).await??;
+    let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+    let shown = common::shown(&result.content);
+    ensure!(shown.contains("Output:\n[1,\"s\"]"), "the program failed: {shown}");
+    tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
+
+    let invoked = ToolCallOrigin::Invoked { parent: Some("outer".into()) };
+    let (mut started, mut completed) = (Vec::new(), Vec::new());
+    while let Ok(event) = events.recv().await {
+        match event.as_ref() {
+            Event::ToolCallStarted(e) if e.origin == invoked => started.push(e.tool_use.clone()),
+            Event::ToolCallCompleted(e) if e.origin == invoked => {
+                completed.push((e.tool_use.clone(), e.is_error, render_text(&e.content)))
+            }
+            Event::ToolCallCompleted(e) => {
+                ensure!(e.tool_use == "outer" && completed.len() == 3, "the code call ended first")
+            }
+            _ => {}
+        }
+    }
+    ensure!(started.len() == 3, "started: {started:?}");
+    let mut ids: Vec<_> = completed.iter().map(|(id, ..)| id.clone()).collect();
+    ids.sort();
+    started.sort();
+    ensure!(ids == started, "each call completes once: {completed:?}");
+    let cancelled = completed.iter().filter(|(_, error, text)| *error && text == "cancelled");
+    ensure!(cancelled.count() == 1, "the call left running completes cancelled: {completed:?}");
     Ok(())
 }
 

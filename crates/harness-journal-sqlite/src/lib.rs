@@ -9,6 +9,12 @@
 //! close it out. A resume that read the journal before another runtime's last writes to the agent
 //! fails too.
 //!
+//! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the database already
+//! holds a record of that agent. The check runs in the append's transaction, which holds the
+//! database's write lock, so of several journals in any processes starting one agent, exactly one
+//! succeeds. One that waits longer than its `busy_timeout` for the lock fails with
+//! [`Error::Journal`] instead, which says nothing about whether the agent was started.
+//!
 //! A journal records the agents it holds in the database under an owner id, and holds an
 //! exclusive advisory lock on the owner file `<database>-owners/<id>.lock`. An agent is held while
 //! its owner's file is locked, so the operating system releases a crashed process's agents. Each
@@ -245,6 +251,18 @@ fn last_event(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<Option<S
         |r| r.get(0),
     )
     .optional()
+    .map_err(error)
+}
+
+/// Whether `tx` holds any record of `agent`.
+fn has_records(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<bool, Error> {
+    tx.query_row(
+        "SELECT 1 FROM harness_records WHERE agent = ?1 LIMIT 1",
+        [agent.to_string()],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
     .map_err(error)
 }
 
@@ -517,6 +535,7 @@ async fn poll(weak: Weak<Inner>, interval: Duration) {
 impl Journal for SqliteJournal {
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
         let mut spawned = Vec::new();
+        let mut started = Vec::new();
         let mut finished = Vec::new();
         let events = events
             .iter()
@@ -526,8 +545,13 @@ impl Journal for SqliteJournal {
                 if !event.durable() {
                     return Err(error("journal event must be durable"));
                 }
-                match **event {
-                    Event::AgentSpawned(_) => spawned.push(agent),
+                match &**event {
+                    Event::AgentSpawned(event) => {
+                        spawned.push(agent);
+                        if !event.resumed {
+                            started.push(agent);
+                        }
+                    }
                     Event::AgentFinished(_) => finished.push(agent),
                     _ => {}
                 }
@@ -540,6 +564,11 @@ impl Journal for SqliteJournal {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |inner, db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            for agent in started {
+                if has_records(&tx, agent)? {
+                    return Err(Error::AlreadyJournaled(agent));
+                }
+            }
             owners.update(&tx, &spawned, &finished)?;
             let committed = insert(&tx, events)?;
             tx.commit().map_err(error)?;

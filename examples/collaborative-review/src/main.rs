@@ -58,7 +58,7 @@ async fn main() -> Result<()> {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let printer = print_events(harness.subscribe(NonZeroUsize::new(1024).unwrap()));
 
-    let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
+    let handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let message = handle.join().await?;
 
     println!("{}", message.text());

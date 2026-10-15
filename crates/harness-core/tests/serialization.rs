@@ -7,6 +7,7 @@ use harness_core::AgentFinished;
 use harness_core::AgentSpawned;
 use harness_core::CancelCause;
 use harness_core::Event;
+use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
@@ -20,6 +21,7 @@ use harness_core::Text;
 use harness_core::TextDelta;
 use harness_core::Thinking;
 use harness_core::ToolCallCompleted;
+use harness_core::ToolCallOrigin;
 use harness_core::ToolCallStarted;
 use harness_core::ToolInputDelta;
 use harness_core::ToolResult;
@@ -80,6 +82,7 @@ fn events_round_trip_with_stable_tags() {
                 name: None,
                 resumed: false,
                 tool_use: None,
+                lifetime: None,
             }),
         ),
         (
@@ -126,6 +129,7 @@ fn events_round_trip_with_stable_tags() {
                 tool_use: "c1".into(),
                 name: "echo".into(),
                 input: serde_json::json!({"x": 1}),
+                origin: ToolCallOrigin::Model,
             }),
         ),
         (
@@ -137,6 +141,7 @@ fn events_round_trip_with_stable_tags() {
                 name: "echo".into(),
                 content: vec![Box::new(harness_core::Text { text: "ok".into() })],
                 is_error: false,
+                origin: ToolCallOrigin::Invoked { parent: Some("c0".into()) },
             }),
         ),
         (
@@ -268,6 +273,7 @@ fn agent_spawned_round_trips_its_lineage() {
         name: None,
         resumed: true,
         tool_use: Some("toolu_1".into()),
+        lifetime: None,
     });
     let json = serde_json::to_value(&event).unwrap();
     assert_eq!(json["lineage"], json!({"ancestors": [parent]}));
@@ -277,13 +283,34 @@ fn agent_spawned_round_trips_its_lineage() {
 }
 
 #[test]
-fn agent_spawned_journaled_without_a_name_loads_unnamed() {
+fn agent_spawned_journaled_without_a_name_or_lifetime_loads_without_them() {
     let agent = harness_core::AgentId::new();
     let old = json!({"event": "agent_spawned", "agent": agent, "lineage": {"ancestors": []},
         "policy": "p"});
     let event: Event = serde_json::from_value(old).unwrap();
     let Event::AgentSpawned(event) = event else { panic!("{event:?}") };
-    assert_eq!(event.name, None);
+    assert_eq!((event.name, event.lifetime), (None, None));
+}
+
+#[test]
+fn agent_spawned_round_trips_its_lifetime() {
+    for (lifetime, text) in
+        [(Lifetime::Call, "call"), (Lifetime::Agent, "agent"), (Lifetime::Detached, "detached")]
+    {
+        let event = Event::from(AgentSpawned {
+            agent: harness_core::AgentId::new(),
+            lineage: Lineage::root(),
+            policy: "p".into(),
+            name: None,
+            resumed: false,
+            tool_use: None,
+            lifetime: Some(lifetime),
+        });
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["lifetime"], text);
+        let Event::AgentSpawned(back) = serde_json::from_value(json).unwrap() else { panic!() };
+        assert_eq!(back.lifetime, Some(lifetime));
+    }
 }
 
 #[test]

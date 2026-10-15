@@ -49,12 +49,12 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
     let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
     assert_eq!(finished(harness.spawn(report()).execute().await).await, "NoInput");
 
-    let mut instructed = harness.spawn(report().instructions("be brief")).execute().await.unwrap();
+    let instructed = harness.spawn(report().instructions("be brief")).execute().await.unwrap();
     assert_eq!(instructed.join().await.unwrap().text(), "NoInput");
     let resumed = harness.resume(instructed.id(), report()).execute().await;
     assert_eq!(finished(resumed).await, "NoInput", "a resume restores only the instructions");
 
-    let mut prompted = harness.spawn(report()).prompt("go").execute().await.unwrap();
+    let prompted = harness.spawn(report()).prompt("go").execute().await.unwrap();
     assert_eq!(prompted.join().await.unwrap().text(), "Pending { restored: false }");
     let resumed = harness.resume(prompted.id(), report()).execute().await;
     assert_eq!(finished(resumed).await, "Pending { restored: true }");
@@ -65,7 +65,7 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
         Arc::new(ScriptedProvider::new([Step::text("done")])),
         Arc::new(Chat::new(turns())),
     );
-    let mut answered = harness.spawn(chat).prompt("go").execute().await.unwrap();
+    let answered = harness.spawn(chat).prompt("go").execute().await.unwrap();
     answered.join().await.unwrap();
     let resumed = harness.resume(answered.id(), report()).execute().await;
     assert!(finished(resumed).await.starts_with("Answered("));

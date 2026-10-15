@@ -106,7 +106,7 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
     });
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe(NonZeroUsize::new(4096).unwrap());
-    let mut em = harness.spawn(team.em()).execute().await.unwrap();
+    let em = harness.spawn(team.em()).execute().await.unwrap();
     let me = harness.endpoint();
     let ask = |text: &str| me.request(em.id(), text_content(text), Duration::from_secs(30));
 
@@ -187,7 +187,7 @@ async fn proposing_a_new_plan_withdraws_the_approval() {
     });
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe(NonZeroUsize::new(4096).unwrap());
-    let mut em = harness.spawn(team.em()).execute().await.unwrap();
+    let em = harness.spawn(team.em()).execute().await.unwrap();
     let me = harness.endpoint();
     let ask = |text: &str| me.request(em.id(), text_content(text), Duration::from_secs(30));
 

@@ -64,6 +64,13 @@ pub trait Journal: Send + Sync {
     /// durable events only (see [`Event::durable`]); an implementation may fail with
     /// [`Error::Journal`] for any other. A failed append may have persisted a prefix of `events`.
     /// Once it returns `Ok`, `load` and `load_resume` include the events.
+    ///
+    /// An [`AgentSpawned`](crate::AgentSpawned) with `resumed: false` starts a new agent. When
+    /// the journal already holds any record of that agent, the append fails with
+    /// [`Error::AlreadyJournaled`] and appends nothing. The check and the append are one step
+    /// with respect to every other append to the journal: of two appends starting the same
+    /// agent, at most one succeeds. A journal several processes share must make that hold across
+    /// them.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error>;
 
     /// Every record of `agent`, in sequence order.
@@ -294,7 +301,7 @@ fn restored_reply(message: Arc<Message>, stop: StopReason, usage: Usage) -> Last
 }
 
 /// Keeps nothing and loads nothing: a runtime built with it is not durable, and nothing it runs
-/// can be resumed.
+/// can be resumed. It never refuses a new agent.
 pub struct NoopJournal;
 
 #[async_trait]

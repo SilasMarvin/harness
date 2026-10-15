@@ -74,7 +74,7 @@ impl Tool for TaskTool {
         if prompt.trim().is_empty() {
             return Err(invalid_arguments("prompt must be non-empty"));
         }
-        let mut handle =
+        let handle =
             cx.spawn(self.agent.clone(), Lifetime::Call).prompt(prompt).execute().await.map_err(
                 |e| match e {
                     harness_core::Error::Cancelled | harness_core::Error::ShutDown => {
@@ -380,7 +380,7 @@ mod tests {
             .tool(Arc::new(TaskTool::new("task", "Delegate a task.", worker)));
 
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
-        let mut handle = harness.spawn(main).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(main).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "done");
         let requests = provider.requests();
         let last = requests.iter().rfind(|r| r.messages[0].text() == "go").unwrap();

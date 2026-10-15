@@ -6,7 +6,7 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 
 | Term | What it is |
 |---|---|
-| `Harness` | The runtime. Spawns agents and owns the journal, event subscriptions, message routing, and runtime-wide middleware. Everything runs in one process. |
+| `Harness` | The runtime. Spawns agents and owns the journal, event subscriptions, message routing, and runtime-wide middleware. Everything runs in one process. `live_agents` lists the agents running in it, with their name, lineage, lifetime and whether each waits for input. |
 | `Agent` | A recipe for an agent: a provider, a policy, tools, per-agent middleware, and model params. Spawning it starts a running agent with an id. |
 | `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for messages, and when it is done. |
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
@@ -209,7 +209,7 @@ A middleware receives the operation's input and a `Next`. It can rewrite the inp
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
 | Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider, to the provider's model | `Budget` (tokens), `TurnLimit`, `Retry`, `LowerBlocks` |
 | Context | `Session::build_request`, before each model step | `ContextUpdateReq`: the history, `Cx` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
-| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | `ToolCallReq`: tool name, input, the tools it may name, `Cx` | Looks the tool up and calls it | `SchemaValidation` |
+| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool`; each sends `ToolCallStarted` and `ToolCallCompleted` with the call's origin | `ToolCallReq`: tool name, input, the tools it may name, `Cx` | Looks the tool up and calls it | `SchemaValidation` |
 
 Middleware sits in front of the journal, not behind it:
 
@@ -259,13 +259,13 @@ let agent = Agent::new(provider, Arc::new(chat))
     .layer_model(Arc::new(TurnLimit::new(16)))              // only this agent's model calls
     .layer_tool(Arc::new(NoBash));                          // only this agent's tool calls
 
-let mut handle = harness.spawn(agent).prompt("...").execute().await?;
+let handle = harness.spawn(agent).prompt("...").execute().await?;
 let reply = handle.join().await?;
 ```
 
 ## Agents spawning agents
 
-A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, detached sub-agents aside, and so does an agent finishing: only a detached sub-agent outlives its parent. Every `Cx::spawn` names the sub-agent's `Lifetime`. `Lifetime::Call` ties it to the tool call, model call or context update whose `Cx` spawned it: it is cancelled when the call ends, and the call's result waits for it. A policy, whose own `Cx` belongs to no call, and a tool that starts a helper the agent keeps working with, spawn with `Lifetime::Agent`, so the sub-agent belongs to the agent. A tool that starts background work spawns with `Lifetime::Detached`: the sub-agent keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
+A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, detached sub-agents aside, and so does an agent finishing: only a detached sub-agent outlives its parent. Every `Cx::spawn` names the sub-agent's `Lifetime`. `Lifetime::Call` ties it to the tool call, model call or context update whose `Cx` spawned it: it is cancelled when the call ends, and the call's result waits for it. A policy, whose own `Cx` belongs to no call, and a tool that starts a helper the agent keeps working with, spawn with `Lifetime::Agent`, so the sub-agent belongs to the agent. A tool that starts background work spawns with `Lifetime::Detached`: the sub-agent keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply, and so is the lifetime, as `AgentSpawned::lifetime`. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it, and its `AgentSpawned` reports `Lifetime::Detached`, as a root agent's does.
 
 ```mermaid
 flowchart LR
@@ -295,6 +295,8 @@ Inboxes are unbounded, so `send`, `reply`, and `close` are synchronous, as are `
 
 To give peers an agent's id before the agent exists, reserve a `Mailbox` with `Harness::mailbox` or `Cx::mailbox`, hand out its id, and spawn into it with `SpawnBuilder::inbox(&mailbox)`; what is sent meanwhile waits in it. A spawn rejected before the agent takes the mailbox, by spawn middleware or tool validation, leaves it reserved for a retry.
 
+`Harness::mailbox_at(id)` and `Cx::mailbox_at(id)` reserve a chosen id instead, such as a v5 UUID derived from a document's path. Every new agent's `AgentSpawned` fails with `AlreadyJournaled` when the journal already holds a record of its id, and the journal makes that check and the append one step, so of several runtimes spawning at one id, one succeeds. Only the SQLite journal gives that across processes; a JSONL file is open in one process at a time, and `NoopJournal` never refuses.
+
 What an agent does with inbox messages is its policy's choice. `Service` serves each one by running an inner policy, such as `Chat`, and replies to requests with its answer; `Collaborative` folds them into its history as it works.
 
 ```mermaid
@@ -319,4 +321,5 @@ Resuming is explicit and per agent: the program starts each agent it wants back 
 - **Messages in flight are lost.** Inboxes are not journaled, so queued deliveries are gone, and so are pending requests: their requesters were in the same process. A resumed `Service` serves a restored delivery it had not answered, but its reply reaches nobody.
 - **Sub-agents are not resumed with their parent.** `resume` resumes one agent. The parent's tool calls that were waiting on sub-agents read `interrupted`, and the model may start the work again. To keep a sub-agent's work, resume it first and pass its answer to the parent, for example with `resume(parent, agent).prompt(..)`. Each sub-agent's `AgentSpawned` records its lineage and the tool use that spawned it.
 - **Orphans stay open until closed out.** An agent the process stopped has an `AgentSpawned` and no `AgentFinished`. Sub-agents nobody resumes, and helpers such as `Summarize`'s summarizer, stay open in the journal until the program resumes them or closes them out with `Harness::abandon(id)`, which journals an `AgentFinished` with an error without running the agent. `Journal::agents` lists every agent, and `is_open` on an agent's records from `Journal::load` says whether it is open: its last `AgentSpawned` has no `AgentFinished` after it. `SqliteJournal::remove_agent` removes an abandoned or finished agent that nothing will resume.
+- **A claimed id stays claimed.** An agent spawned at a chosen id that a crash stopped is open in the journal, and a new spawn at that id fails with `AlreadyJournaled`. To take it over, read `Journal::load(id)`, and if `is_open` holds, `Harness::resume(id, agent)`; with the SQLite journal that resume fails with `Journal` while the claimer's process is still running it.
 - **Policy state outside the history is lost** unless the policy recorded it as a custom event with `Cx::record`; a resumed policy reads such records back with `Session::records` and `Record::custom`, and the program with `Journal::load`.
