@@ -302,14 +302,15 @@ async fn a_dead_owners_rows_are_removed_and_finishing_alone_takes_no_owner() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
     let dropped = open(&path).await;
-    dropped.append(&[spawned(AgentId::new()), spawned(AgentId::new())]).await.unwrap();
+    let orphan = AgentId::new();
+    dropped.append(&[spawned(orphan), spawned(AgentId::new())]).await.unwrap();
     assert_eq!(owners_running(&path).len(), 2);
     drop(dropped);
 
     let owner_files = || dir.path().join("journal.db-owners").read_dir().unwrap().count();
     let before = owner_files();
     let finishing = open(&path).await;
-    finishing.append(&[finished(AgentId::new())]).await.unwrap();
+    finishing.append(&[finished(orphan)]).await.unwrap();
     assert_eq!(owner_files(), before, "a journal that only finishes takes no owner file");
     assert_eq!(owners_running(&path).len(), 2, "a journal that only finishes changes no claims");
 
@@ -395,7 +396,12 @@ async fn following_reports_backend_failure_instead_of_waiting_forever() {
     let db = open(&path).await;
     let mut tail = db.tail(0, CancellationToken::new());
     assert!(tokio::time::timeout(Duration::from_millis(20), tail.next()).await.is_err());
-    rusqlite::Connection::open(path).unwrap().execute_batch("DROP TABLE harness_records").unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO sqlite_sequence(name, seq) VALUES ('harness_records', 'corrupt')",
+        )
+        .unwrap();
     let failure = tokio::time::timeout(Duration::from_secs(2), tail.next()).await.unwrap();
     assert!(matches!(failure, Some(Err(Error::Journal(_)))));
     assert!(tail.next().await.is_none());
@@ -841,4 +847,240 @@ async fn append_refuses_events_that_are_not_durable() {
     let err = db.append(&[event(agent), delta]).await.unwrap_err();
     assert!(matches!(&err, Error::Journal(m) if m.contains("durable")), "got: {err:?}");
     assert!(db.scan(0).try_collect::<Vec<_>>().await.unwrap().is_empty());
+}
+
+fn checkpoint(agent: AgentId, text: &str) -> Arc<Event> {
+    Arc::new(Event::from(harness_core::ContextCheckpoint {
+        agent,
+        version: 1,
+        lineage: harness_core::Lineage::root(),
+        messages: vec![Arc::new(harness_core::Message::user(text))],
+        turn: 0,
+        last_stop: None,
+        last_usage: None,
+    }))
+}
+
+fn idle_agent() -> harness_core::Agent {
+    use harness_testing::ScriptedProvider;
+    harness_core::Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose))
+}
+
+fn tags(records: &[Record]) -> Vec<String> {
+    records.iter().map(|r| r.event.tag().to_string()).collect()
+}
+
+#[tokio::test]
+async fn removing_a_finished_agent_leaves_nothing_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let (a, b) = (AgentId::new(), AgentId::new());
+    db.append(&[spawned(a), spawned(b), event(a), event(b), finished(a)]).await.unwrap();
+    let before: Vec<Record> = db.load(b).try_collect().await.unwrap();
+
+    assert_eq!(db.remove_agent(a).await.unwrap(), 3);
+    assert!(db.load(a).try_collect::<Vec<_>>().await.unwrap().is_empty());
+    assert_eq!(db.agents().try_collect::<Vec<_>>().await.unwrap(), [b]);
+    let harness = harness_core::Harness::builder(Arc::new(db.clone())).build();
+    let err = harness.resume(a, idle_agent()).execute().await.err().unwrap();
+    assert!(matches!(err, Error::UnknownAgent(id) if id == a), "got: {err:?}");
+    let err = harness.abandon(a).await.unwrap_err();
+    assert!(matches!(err, Error::UnknownAgent(id) if id == a), "got: {err:?}");
+    let after: Vec<Record> = db.load(b).try_collect().await.unwrap();
+    assert_eq!(after.iter().map(|r| r.seq).collect::<Vec<_>>(), [2, 4]);
+    assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&before).unwrap());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn remove_agent_refuses_running_open_and_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let other = open(&path).await;
+    let (mine, theirs) = (AgentId::new(), AgentId::new());
+    db.append(&[spawned(mine)]).await.unwrap();
+    other.append(&[spawned(theirs)]).await.unwrap();
+
+    for agent in [mine, theirs] {
+        let err = db.remove_agent(agent).await.unwrap_err();
+        let running = format!("agent {agent} is still running, in this process or another");
+        assert!(matches!(&err, Error::Journal(m) if m.contains(&running)), "got: {err:?}");
+    }
+    drop(other);
+    let err = db.remove_agent(theirs).await.unwrap_err();
+    let open_message = format!("agent {theirs} is open; abandon it before removing it");
+    assert!(matches!(&err, Error::Journal(m) if m.contains(&open_message)), "got: {err:?}");
+    let unknown = AgentId::new();
+    let err = db.remove_agent(unknown).await.unwrap_err();
+    assert!(matches!(err, Error::UnknownAgent(id) if id == unknown), "got: {err:?}");
+    assert_eq!(db.load(mine).try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    assert_eq!(db.load(theirs).try_collect::<Vec<_>>().await.unwrap().len(), 1);
+
+    let harness = harness_core::Harness::builder(Arc::new(db.clone())).build();
+    harness.abandon(theirs).await.unwrap();
+    assert_eq!(db.remove_agent(theirs).await.unwrap(), 2);
+    assert!(db.load(theirs).try_collect::<Vec<_>>().await.unwrap().is_empty());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn remove_superseded_keeps_what_resume_and_policies_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let agent = AgentId::new();
+    let note = Arc::new(Event::Custom(harness_core::Custom {
+        agent,
+        kind: "note".into(),
+        data: serde_json::json!("kept"),
+        durable: true,
+    }));
+    db.append(&[spawned(agent), event(agent), event(agent), note]).await.unwrap();
+    db.append(&[checkpoint(agent, "first"), event(agent)]).await.unwrap();
+    db.append(&[checkpoint(agent, "second"), event(agent), event(agent)]).await.unwrap();
+    let plain = AgentId::new();
+    db.append(&[spawned(plain), event(plain)]).await.unwrap();
+
+    struct Read {
+        history: serde_json::Value,
+        resume: Vec<u64>,
+        open: bool,
+        notes: Vec<serde_json::Value>,
+        spawned: u64,
+    }
+    let read = || async {
+        let all: Vec<Record> = db.load(agent).try_collect().await.unwrap();
+        let resume: Vec<Record> = db.load_resume(agent).try_collect().await.unwrap();
+        let spawned = all.iter().find(|r| matches!(*r.event, Event::AgentSpawned(_))).unwrap();
+        Read {
+            spawned: spawned.seq,
+            notes: all
+                .iter()
+                .filter_map(|r| match &*r.event {
+                    Event::Custom(custom) => Some(custom.data.clone()),
+                    _ => None,
+                })
+                .collect(),
+            open: harness_core::is_open(all.iter().map(copy)),
+            history: serde_json::to_value(harness_core::history(all).unwrap()).unwrap(),
+            resume: resume.iter().map(|r| r.seq).collect(),
+        }
+    };
+    let before = read().await;
+    assert_eq!(db.remove_superseded(agent).await.unwrap(), 4, "three messages and a checkpoint");
+    let after = read().await;
+    assert_eq!(after.history, before.history);
+    assert_eq!(after.resume, before.resume);
+    assert!(after.open && before.open);
+    assert_eq!(after.notes, [serde_json::json!("kept")]);
+    assert_eq!(after.spawned, before.spawned);
+    let left: Vec<Record> = db.load(agent).try_collect().await.unwrap();
+    assert_eq!(
+        tags(&left),
+        ["agent_spawned", "custom", "context_checkpoint", "message_appended", "message_appended"]
+    );
+    assert_eq!(db.remove_superseded(agent).await.unwrap(), 0);
+    assert_eq!(db.remove_superseded(plain).await.unwrap(), 0, "no checkpoint");
+    assert_eq!(db.load(plain).try_collect::<Vec<_>>().await.unwrap().len(), 2);
+}
+
+fn copy(r: &Record) -> Record {
+    Record { seq: r.seq, ts_millis: r.ts_millis, event: r.event.clone() }
+}
+
+#[tokio::test]
+async fn head_and_cursors_hold_when_the_newest_records_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let (kept, removed) = (AgentId::new(), AgentId::new());
+    db.append(&[spawned(kept), event(kept)]).await.unwrap();
+    db.append(&[spawned(removed), event(removed), finished(removed)]).await.unwrap();
+    assert_eq!(db.head().borrow().clone().unwrap(), Some(5));
+    assert_eq!(db.advance_cursor("before", 6).await.unwrap(), 6);
+
+    assert_eq!(db.remove_agent(removed).await.unwrap(), 3);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(db.head().borrow().clone().unwrap(), Some(5), "after a poll");
+    assert_eq!(db.advance_cursor("after", 6).await.unwrap(), 6);
+    drop(db);
+    let db = open(&path).await;
+    assert_eq!(db.head().borrow().clone().unwrap(), Some(5), "after reopening");
+    db.append(&[event(kept)]).await.unwrap();
+    let seqs: Vec<u64> = db.scan(0).map_ok(|r| r.seq).try_collect().await.unwrap();
+    assert_eq!(seqs, [1, 2, 6]);
+}
+
+#[tokio::test]
+async fn a_resume_that_read_before_removal_fails() {
+    use harness_core::Harness;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let harness = Harness::builder(Arc::new(db.clone())).build();
+    let mut running = harness.spawn(idle_agent()).prompt("hello").execute().await.unwrap();
+    let id = running.id();
+    harness.endpoint().close(id).unwrap();
+    running.join().await.unwrap();
+
+    let gate = Arc::new(Gate::default());
+    let stale = idle_agent().layer_spawn(gate.clone());
+    let resume = async { harness.resume(id, stale).prompt("again").execute().await };
+    let remove = async {
+        gate.arrived.notified().await;
+        let removed = db.remove_agent(id).await.unwrap();
+        gate.release.notify_one();
+        removed
+    };
+    let (result, removed) = tokio::join!(resume, remove);
+    assert!(removed > 0);
+    let message = format!("agent {id}'s records were removed while it was being resumed");
+    let result = result.map(|_| ());
+    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
+    let left: Vec<Record> = db.load(id).try_collect().await.unwrap();
+    assert_eq!(tags(&left), ["agent_spawned", "agent_finished"]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn abandoning_a_removed_agent_after_a_stale_read_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let id = AgentId::new();
+    let crashed = open(&path).await;
+    crashed.append(&[spawned(id)]).await.unwrap();
+    drop(crashed);
+    let db = open(&path).await;
+    let stale: Vec<Record> = db.load_resume(id).try_collect().await.unwrap();
+
+    let other = open(&path).await;
+    other.append(&[spawned(id)]).await.unwrap();
+    other.append(&[finished(id)]).await.unwrap();
+    assert_eq!(other.remove_agent(id).await.unwrap(), 3);
+
+    let journal = Arc::new(StaleReads { db: db.clone(), stale });
+    let harness = harness_core::Harness::builder(journal).build();
+    let err = harness.abandon(id).await.unwrap_err();
+    let message = format!("agent {id} has no records");
+    assert!(matches!(&err, Error::Journal(e) if e.contains(&message)), "got: {err:?}");
+    assert!(db.load(id).try_collect::<Vec<_>>().await.unwrap().is_empty());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn scan_and_tail_skip_removed_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let (a, b) = (AgentId::new(), AgentId::new());
+    db.append(&[spawned(a), spawned(b), event(a), event(b), finished(a)]).await.unwrap();
+    let cursor = db.advance_cursor("consumer", 1).await.unwrap();
+
+    db.remove_agent(a).await.unwrap();
+    let seqs: Vec<u64> = db.scan(0).map_ok(|r| r.seq).try_collect().await.unwrap();
+    assert_eq!(seqs, [2, 4]);
+    let mut tail = db.tail(cursor, CancellationToken::new());
+    assert_eq!(next(&mut tail).await.seq, 2);
+    assert_eq!(next(&mut tail).await.seq, 4);
+    db.append(&[event(b)]).await.unwrap();
+    let record = next(&mut tail).await;
+    assert_eq!((record.seq, record.event.agent()), (6, Some(b)));
 }

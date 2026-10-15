@@ -30,6 +30,7 @@ use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::LiveReservation;
 use crate::runtime::RuntimeShared;
+use crate::spawn::ResumeRead;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
@@ -120,8 +121,8 @@ pub struct SpawnReq {
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
     pub(crate) repair: Option<Arc<Message>>,
     pub(crate) resumed_turn: Option<u32>,
-    /// For a resumed agent, the sequence of the last journal record its history was read from.
-    pub(crate) resumed_through: Option<u64>,
+    /// For a resumed agent, the journal records its history was read from.
+    pub(crate) resumed_read: Option<ResumeRead>,
     pub(crate) last_reply: Option<LastReply>,
     pub(crate) lineage: Lineage,
     pub(crate) tool_use: Option<String>,
