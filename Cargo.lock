@@ -1803,6 +1803,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "quickstart"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "harness-anthropic",
+ "harness-core",
+ "harness-policies",
+ "schemars",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

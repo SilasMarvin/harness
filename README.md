@@ -8,15 +8,48 @@ implement the ones most programs want.
 
 ## Quickstart
 
-One agent with one typed tool, on any Anthropic-compatible API:
+One agent with one typed tool, on the Anthropic API or any Anthropic-compatible one.
+
+1. Create a binary crate:
+
+```sh
+cargo new my-agent
+cd my-agent
+```
+
+2. Add the dependencies to its `Cargo.toml`. The crates are not on crates.io yet, so they come
+   from the repository:
+
+```toml
+[dependencies]
+harness-core = { git = "https://github.com/SilasMarvin/harness" }
+harness-policies = { git = "https://github.com/SilasMarvin/harness" }
+harness-anthropic = { git = "https://github.com/SilasMarvin/harness" }
+anyhow = "1"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+3. Replace `src/main.rs` with:
 
 ```rust
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use anyhow::Context;
 use harness_anthropic::AnthropicBuilder;
-use harness_core::{Agent, Cx, Harness, NoopJournal, Tool, ToolError};
-use harness_policies::{CONTINUE_PROMPT, Chat, OnMaxTokens, Turns};
+use harness_core::Agent;
+use harness_core::Cx;
+use harness_core::Harness;
+use harness_core::NoopJournal;
+use harness_core::Tool;
+use harness_core::ToolError;
+use harness_policies::CONTINUE_PROMPT;
+use harness_policies::Chat;
+use harness_policies::OnMaxTokens;
+use harness_policies::Turns;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -31,12 +64,15 @@ struct Adder;
 impl Tool for Adder {
     type Input = Add;
     type Output = i64;
+
     fn name(&self) -> &str {
         "add"
     }
+
     fn description(&self) -> &str {
         "Add two integers."
     }
+
     async fn call(&self, input: Add, _cx: Cx) -> Result<i64, ToolError> {
         Ok(input.a + input.b)
     }
@@ -44,8 +80,8 @@ impl Tool for Adder {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let model = std::env::var("HARNESS_MODEL")?;
-    let provider = AnthropicBuilder::from_env()?.model(model).max_tokens(16_000);
+    let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
+    let provider = AnthropicBuilder::from_env()?.model(model).max_tokens(16_000).build()?;
     let chat = Chat::new(Turns {
         on_max_tokens: OnMaxTokens::Continue {
             in_a_row: NonZeroU32::new(3).unwrap(),
@@ -54,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
         max_turns: None,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     });
-    let agent = Agent::new(Arc::new(provider.build()?), Arc::new(chat)).tool(Arc::new(Adder));
+    let agent = Agent::new(Arc::new(provider), Arc::new(chat)).tool(Arc::new(Adder));
 
     // NoopJournal keeps nothing; a JSONL or SQLite journal makes agents resumable.
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -65,25 +101,30 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-A tool is a type implementing `Tool`, whose input and output schemas are derived from its Rust
-types. `Turns` says how the policy steps the model: a reply cut off at the output token limit is
-continued with `CONTINUE_PROMPT` up to three times in a row, nothing caps the model calls, and at
-most 16 tool calls run at once. `HARNESS_MODEL` names the model, and `AnthropicBuilder::from_env` reads
-`ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and `ANTHROPIC_BASE_URL`. The
+4. Set the model and a credential. `HARNESS_MODEL` is this program's own variable, not the
+   library's. `AnthropicBuilder::from_env` reads `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`),
+   and `ANTHROPIC_BASE_URL` for an endpoint other than Anthropic's:
+
+```sh
+export HARNESS_MODEL=<model id>
+export ANTHROPIC_API_KEY=<key>
+```
+
+5. Run it with `cargo run`. It prints the model's answer to "What is 1234 + 5678?", which the
+   model got from the `add` tool. A missing variable ends the program with an error naming it.
+
+In a checkout of this repository, `cargo run -p quickstart` runs the same program from
+[`examples/quickstart`](examples/quickstart/src/main.rs).
+
+A tool is a type implementing `Tool`; its input and output schemas are derived from its Rust
+types. `Turns` says how the `Chat` policy steps the model: a reply cut off at the output token
+limit is continued with `CONTINUE_PROMPT` up to three times in a row, no limit is set on the
+number of model calls, and at most 16 tool calls run at once. The
 [`typed-tool`](examples/typed-tool) example adds a tool that keeps state and one that fails.
 
-The crates are not on crates.io; depend on them from the repository (or by `path` in a checkout):
-
-```toml
-[dependencies]
-harness-core = { git = "https://github.com/SilasMarvin/harness" }
-harness-policies = { git = "https://github.com/SilasMarvin/harness" }
-harness-anthropic = { git = "https://github.com/SilasMarvin/harness" }
-anyhow = "1"
-schemars = "1"
-serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-```
+For an OpenAI-compatible API, depend on `harness-openai` and build the provider with
+`harness_openai::OpenAIBuilder::from_env`, which reads `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
+`cargo run -p harness-openai --example smoke` checks a key and endpoint with one streamed reply.
 
 ## Watching agents
 
