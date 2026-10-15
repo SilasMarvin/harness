@@ -22,10 +22,9 @@ use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::event::AgentInterrupted;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
-use crate::event::Event;
-use crate::event::Interrupted;
 use crate::event::MessageAppended;
 use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
@@ -33,17 +32,16 @@ use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
+use crate::event_bus::Event;
 use crate::interrupt::Work;
 use crate::journal::Record;
 use crate::mailbox::Delivery;
 use crate::mailbox::Inbox;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
-use crate::middleware::LastReply;
 use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
-use crate::middleware::Outcome;
 use crate::middleware::ToolCallReq;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
@@ -165,8 +163,8 @@ impl Session {
     }
 
     /// Durably replace the history the model sees with `replacement`, recorded as a
-    /// [`ContextCheckpoint`](crate::ContextCheckpoint). The journal keeps every original record,
-    /// and the turn counter is unchanged. A resume replays from the newest checkpoint.
+    /// [`ContextCheckpoint`](crate::event::ContextCheckpoint). The journal keeps every original
+    /// record, and the turn counter is unchanged. A resume replays from the newest checkpoint.
     ///
     /// Core checks only structure: every tool use in `replacement` must be answered, a non-empty
     /// history cannot become empty, a history ending in a model reply must still end in an
@@ -193,9 +191,9 @@ impl Session {
                 "checkpoint contains more assistant messages than lifetime turns".into(),
             ));
         }
-        let event = crate::ContextCheckpoint {
+        let event = crate::event::ContextCheckpoint {
             agent: self.cx.agent_id(),
-            version: crate::ContextCheckpoint::VERSION,
+            version: crate::event::ContextCheckpoint::VERSION,
             lineage: self.cx.lineage().clone(),
             messages: replacement.clone(),
             turn: self.cx.turn(),
@@ -305,7 +303,7 @@ impl Session {
                 events.push(Arc::new(event.into()));
                 appended.push(message);
             }
-            events.push(Arc::new(Interrupted { agent, note: note.is_some() }.into()));
+            events.push(Arc::new(AgentInterrupted { agent, note: note.is_some() }.into()));
         }
         self.appending = true;
         self.cx.inner.writer.record(&self.cx.inner.rt, events).await?;
@@ -889,6 +887,49 @@ impl Session {
             correlation: delivery.correlation(),
             reason: if withdrawn { DropReason::Withdrawn } else { DropReason::Discarded },
         });
+    }
+}
+
+/// The result of a model call. One a session returns also carries the tools the policy's request
+/// let the model call, which bind [`Session::dispatch`]; clones keep
+/// them, and an outcome built with [`new`](Self::new) has none, so every tool runs.
+#[derive(Clone)]
+pub struct Outcome {
+    /// The assistant reply, appended to the agent's history. Its tool uses are the ones
+    /// [`Session::step`] dispatches.
+    pub message: Arc<Message>,
+    /// Why the model stopped.
+    pub stop: StopReason,
+    /// Tokens the call used.
+    pub usage: Usage,
+    pub(crate) offered: Option<Arc<[String]>>,
+}
+
+/// The latest reply appended to an agent's history, as [`Session::last_reply`] reports it.
+#[derive(Clone)]
+pub struct LastReply {
+    /// The reply, why the model stopped, and the usage of the call that produced it. A context
+    /// checkpoint may since have rewritten the message.
+    pub outcome: Outcome,
+    /// Whether `outcome.usage` measures the current history: the request that produced the reply
+    /// held every message of the history before it, as the same messages and in order, its usage
+    /// is not zero, and no checkpoint or resume has happened since. Its input and output tokens
+    /// are then the size of the history through the reply, plus whatever the request added, such
+    /// as an injected system prompt, retrieved context, or tool schemas. Output tokens can also
+    /// count reasoning the provider does not return in the message, so the count can overstate
+    /// the history.
+    pub measures_context: bool,
+}
+
+impl Outcome {
+    /// An outcome of `message`, which stopped for `stop` and used `usage`.
+    pub fn new(message: Arc<Message>, stop: StopReason, usage: Usage) -> Self {
+        Self { message, stop, usage, offered: None }
+    }
+
+    /// The reply's tool uses, in order.
+    pub fn tool_uses(&self) -> Vec<&ToolUse> {
+        self.message.tool_uses()
     }
 }
 

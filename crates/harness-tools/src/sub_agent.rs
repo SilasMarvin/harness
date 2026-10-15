@@ -195,19 +195,19 @@ mod tests {
     use harness_core::Harness;
     use harness_core::Json;
     use harness_core::Message;
-    use harness_core::Middleware;
-    use harness_core::ModelCall;
-    use harness_core::ModelCallReq;
-    use harness_core::Next;
     use harness_core::NoopJournal;
     use harness_core::Outcome;
     use harness_core::Policy;
     use harness_core::Session;
-    use harness_core::Spawn;
-    use harness_core::SpawnReq;
     use harness_core::Text;
     use harness_core::Thinking;
     use harness_core::ToolValue;
+    use harness_core::middleware::Middleware;
+    use harness_core::middleware::ModelCall;
+    use harness_core::middleware::ModelCallReq;
+    use harness_core::middleware::Next;
+    use harness_core::middleware::Spawn;
+    use harness_core::middleware::SpawnReq;
     use harness_policies::Chat;
     use harness_policies::OnMaxTokens;
     use harness_policies::Turns;
@@ -625,14 +625,14 @@ mod tests {
     }
 
     mod recover {
-        use harness_core::AgentFinished;
-        use harness_core::AgentSpawned;
         use harness_core::Event;
         use harness_core::Journal;
         use harness_core::Lineage;
-        use harness_core::MessageAppended;
         use harness_core::ToolResult;
         use harness_core::ToolUse;
+        use harness_core::event::AgentFinished;
+        use harness_core::event::AgentSpawned;
+        use harness_core::event::MessageAppended;
         use harness_core::render_text;
         use harness_testing::MemoryJournal;
         use serde_json::Value;

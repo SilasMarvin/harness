@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Error;
-use harness_core::Middleware;
-use harness_core::ModelCall;
-use harness_core::ModelCallReq;
-use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Result;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
 
 /// Retries a model call that fails with a [retryable](harness_core::ProviderError::is_retryable)
 /// provider error, up to `max_attempts` attempts in all, waiting between attempts with exponential
@@ -22,8 +22,8 @@ use harness_core::Result;
 /// every attempt and inside middleware that should see the call once. A fallback to another
 /// provider belongs outside it, so the primary is retried before the fallback is tried, and not
 /// tried again on every retry. The model terminal reports each attempt with a
-/// [`ModelAttemptStarted`](harness_core::ModelAttemptStarted) event, so subscribers can discard
-/// text streamed by a failed one.
+/// [`ModelAttemptStarted`](harness_core::event::ModelAttemptStarted) event, so subscribers can
+/// discard text streamed by a failed one.
 #[derive(Debug, Clone)]
 pub struct Retry {
     max_attempts: NonZeroU32,

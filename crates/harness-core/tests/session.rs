@@ -12,10 +12,6 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::ModelCall;
-use harness_core::ModelCallReq;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::Policy;
@@ -24,6 +20,10 @@ use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::ToolUse;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -263,7 +263,7 @@ struct Progress {
     done: u32,
 }
 
-impl harness_core::CustomEvent for Progress {
+impl harness_core::event::CustomEvent for Progress {
     const KIND: &'static str = "session_test.progress";
 }
 

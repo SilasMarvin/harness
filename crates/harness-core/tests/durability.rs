@@ -18,7 +18,6 @@ use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Events;
@@ -27,7 +26,6 @@ use harness_core::Journal;
 use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::MessageAppended;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Provider;
@@ -37,6 +35,8 @@ use harness_core::Request;
 use harness_core::Result;
 use harness_core::Session;
 use harness_core::ToolResult;
+use harness_core::event::AgentSpawned;
+use harness_core::event::MessageAppended;
 use harness_core::is_open;
 use harness_core::render_text;
 use harness_testing::EchoTool;
@@ -583,11 +583,11 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
 struct Reject;
 
 #[async_trait]
-impl harness_core::Middleware<harness_core::Spawn> for Reject {
+impl harness_core::middleware::Middleware<harness_core::middleware::Spawn> for Reject {
     async fn handle(
         &self,
-        _req: harness_core::SpawnReq,
-        _next: harness_core::Next<harness_core::Spawn>,
+        _req: harness_core::middleware::SpawnReq,
+        _next: harness_core::middleware::Next<harness_core::middleware::Spawn>,
     ) -> Result<harness_core::AgentHandle> {
         Err(Error::InvalidSpawn("rejected".into()))
     }
@@ -659,11 +659,11 @@ struct Gate {
 }
 
 #[async_trait]
-impl harness_core::Middleware<harness_core::Spawn> for Gate {
+impl harness_core::middleware::Middleware<harness_core::middleware::Spawn> for Gate {
     async fn handle(
         &self,
-        req: harness_core::SpawnReq,
-        next: harness_core::Next<harness_core::Spawn>,
+        req: harness_core::middleware::SpawnReq,
+        next: harness_core::middleware::Next<harness_core::middleware::Spawn>,
     ) -> Result<harness_core::AgentHandle> {
         self.arrived.notify_one();
         self.release.notified().await;
@@ -838,9 +838,9 @@ async fn abandon_closes_out_an_agent_that_stopped_after_a_checkpoint() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let id = crashed_run(&journal, vec![Message::user("go")]).await;
-    let checkpoint = harness_core::ContextCheckpoint {
+    let checkpoint = harness_core::event::ContextCheckpoint {
         agent: id,
-        version: harness_core::ContextCheckpoint::VERSION,
+        version: harness_core::event::ContextCheckpoint::VERSION,
         lineage: Lineage::root(),
         messages: vec![Arc::new(Message::user("summary"))],
         turn: 0,
@@ -1249,7 +1249,7 @@ struct Done {
     result: String,
 }
 
-impl harness_core::CustomEvent for Done {
+impl harness_core::event::CustomEvent for Done {
     const KIND: &'static str = "durability.done";
 }
 
@@ -1333,9 +1333,9 @@ async fn crashed_with_a_recorded_call(journal: &MemoryJournal, others: &[(&str, 
         [("a", "recorded")].into_iter().chain(others.iter().copied()).collect();
     let id = crashed_run(journal, vec![Message::user("go"), calls(&uses)]).await;
     let done = Done { tool_use: "a".into(), result: "from the journal".into() };
-    let custom = harness_core::Custom {
+    let custom = harness_core::event::Custom {
         agent: id,
-        kind: <Done as harness_core::CustomEvent>::KIND.into(),
+        kind: <Done as harness_core::event::CustomEvent>::KIND.into(),
         data: serde_json::to_value(done).unwrap(),
         durable: true,
     };

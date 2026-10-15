@@ -10,14 +10,14 @@ use harness_core::AgentHandle;
 use harness_core::Error;
 use harness_core::Limit;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::ModelCall;
-use harness_core::ModelCallReq;
-use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Result;
-use harness_core::Spawn;
-use harness_core::SpawnReq;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 
 /// One pool of limits shared by every agent whose chains hold the same `Arc<Budget>`. Layer it on
 /// the `Spawn` chain for the spawn limits and on the `ModelCall` chain for the token limit;
@@ -64,8 +64,8 @@ use harness_core::SpawnReq;
 /// ```
 ///
 /// - Which agents' spend counts is the caller's choice. With a journal that several runtimes share,
-///   pass the records of the agents whose [`AgentSpawned`](harness_core::AgentSpawned) lineage
-///   places them in trees this runtime ran.
+///   pass the records of the agents whose [`AgentSpawned`](harness_core::event::AgentSpawned)
+///   lineage places them in trees this runtime ran.
 /// - Calls billed but still in flight when the process stopped, and failed calls, are not counted,
 ///   by the journal or by `Budget`.
 /// - `Budget` counts what reaches its layer of the model chain and the journal what the agent's

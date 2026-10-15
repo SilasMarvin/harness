@@ -19,8 +19,8 @@ pub enum Error {
 
     /// The agent was interrupted ([`AgentHandle::interrupt`](crate::AgentHandle::interrupt)):
     /// the session call that failed with it ended without finishing its work, and the session
-    /// journals the interrupt ([`Interrupted`](crate::Interrupted)). What the agent does next is
-    /// up to its policy.
+    /// journals the interrupt ([`AgentInterrupted`](crate::event::AgentInterrupted)). What the
+    /// agent does next is up to its policy.
     #[error("interrupted by request")]
     Interrupted,
 
@@ -167,8 +167,8 @@ pub enum Limit {
     /// agent would have.
     Depth,
     /// Agents live in the runtime at once
-    /// ([`SpawnReq::live_agents`](crate::SpawnReq::live_agents)): `spent` is the count the
-    /// spawn would make.
+    /// ([`SpawnReq::live_agents`](crate::middleware::SpawnReq::live_agents)): `spent` is the count
+    /// the spawn would make.
     LiveAgents,
     /// Model tokens: every input token, cached or not, plus output.
     Tokens,

@@ -52,7 +52,7 @@ use harness_core::AgentId;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Provider;
-use harness_core::ToolCallOrigin;
+use harness_core::event::ToolCallOrigin;
 use harness_core::render_text;
 use tokio::task::JoinHandle;
 

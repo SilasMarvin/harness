@@ -18,8 +18,8 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentSpawned;
 use crate::event::ContextCheckpoint;
-use crate::event::Event;
 use crate::event::MessageAppended;
+use crate::event_bus::Event;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::interrupt::Interrupts;
@@ -92,8 +92,8 @@ impl Agent {
     /// [`Message::system`] journaled with the rest of the seed. A resume whose restored history
     /// does not start with this message replaces its leading system message with it, or inserts
     /// it when there is none, and journals the result as a
-    /// [`ContextCheckpoint`](crate::ContextCheckpoint) before the seed. An agent resumed without
-    /// instructions keeps the history's own.
+    /// [`ContextCheckpoint`](crate::event::ContextCheckpoint) before the seed. An agent resumed
+    /// without instructions keeps the history's own.
     pub fn instructions(mut self, text: impl Into<String>) -> Self {
         self.instructions = Some(text.into());
         self
@@ -187,14 +187,14 @@ impl AgentHandle {
     /// started complete.
     ///
     /// The session call that fails with [`Error::Interrupted`] journals the interrupt as an
-    /// [`Interrupted`](crate::Interrupted) event, after what the interrupt left and `note`, a user
-    /// message, if it has one and is not empty. A [`sample`](Session::sample) cannot append, and a
-    /// wait for input journals nothing, so the interrupt they report is journaled by the agent's
-    /// next session call that appends, or when the agent finishes, either way only once every
-    /// tool use in its history is answered: an agent that finishes with tool uses unanswered
-    /// never journals it. A resumed agent reads it with
-    /// [`Session::is_interrupted`]. Once the work is interrupted, a further interrupt does
-    /// nothing, so the first note stays.
+    /// [`AgentInterrupted`](crate::event::AgentInterrupted) event, after what the interrupt left
+    /// and `note`, a user message, if it has one and is not empty. A
+    /// [`sample`](Session::sample) cannot append, and a wait for input journals nothing, so the
+    /// interrupt they report is journaled by the agent's next session call that appends, or
+    /// when the agent finishes, either way only once every tool use in its history is answered:
+    /// an agent that finishes with tool uses unanswered never journals it. A resumed agent
+    /// reads it with [`Session::is_interrupted`]. Once the work is interrupted, a further
+    /// interrupt does nothing, so the first note stays.
     ///
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
     /// waits for them; ones that belong to the agent or are detached keep running. Does nothing

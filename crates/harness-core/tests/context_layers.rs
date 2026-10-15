@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use harness_core::Event;
 use harness_core::NoopJournal;
+use harness_core::middleware::*;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;

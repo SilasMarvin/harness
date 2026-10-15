@@ -6,14 +6,14 @@ use async_trait::async_trait;
 use harness_core::Block;
 use harness_core::Content;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::ModelCall;
-use harness_core::ModelCallReq;
-use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Request;
 use harness_core::Result;
 use harness_core::ToolResult;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
 
 type Lower = dyn Fn(&dyn Block) -> Option<Content> + Send + Sync;
 

@@ -756,14 +756,17 @@ mod tests {
     fn memory_journal_refuses_events_that_are_not_durable_or_belong_to_no_agent() {
         let journal = MemoryJournal::new();
         let agent = AgentId::new();
-        let finished = Arc::new(Event::from(harness_core::AgentFinished {
+        let finished = Arc::new(Event::from(harness_core::event::AgentFinished {
             agent,
             message: None,
             error: None,
             cancel_cause: None,
         }));
-        let delta =
-            Arc::new(Event::from(harness_core::TextDelta { agent, call: 1, text: "hi".into() }));
+        let delta = Arc::new(Event::from(harness_core::event::TextDelta {
+            agent,
+            call: 1,
+            text: "hi".into(),
+        }));
         let err =
             futures::executor::block_on(journal.append(&[finished.clone(), delta])).unwrap_err();
         assert!(matches!(&err, Error::Journal(m) if m.contains("not durable")), "got: {err:?}");

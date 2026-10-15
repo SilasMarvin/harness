@@ -13,6 +13,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use harness_core::Lifetime;
 use harness_core::NoopJournal;
+use harness_core::middleware::*;
 use harness_core::*;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -1062,7 +1063,7 @@ async fn with_its_inbox_closed_a_wait_reports_an_interrupt_and_takes_nothing() {
     let interrupts: Vec<bool> = journaled
         .iter()
         .filter_map(|e| match &**e {
-            Event::Interrupted(interrupted) => Some(interrupted.note),
+            Event::AgentInterrupted(interrupted) => Some(interrupted.note),
             _ => None,
         })
         .collect();
@@ -1210,7 +1211,7 @@ fn journaled(journal: &MemoryJournal, agent: AgentId) -> Vec<String> {
     let events = journal.events_of(agent);
     let described = events.iter().filter_map(|e| match e.as_ref() {
         Event::MessageAppended(m) => Some(format!("{:?}: {}", m.message.role, m.message.text())),
-        Event::Interrupted(i) => Some(format!("interrupted, note: {}", i.note)),
+        Event::AgentInterrupted(i) => Some(format!("interrupted, note: {}", i.note)),
         _ => None,
     });
     described.collect()
@@ -1379,7 +1380,7 @@ impl Policy for SampleThen {
         self.started.notify_one();
         assert!(matches!(session.sample(request).await, Err(Error::Interrupted)));
         let records: Vec<Record> = session.records().map(|r| r.unwrap()).collect().await;
-        assert!(!records.iter().any(|r| matches!(*r.event, Event::Interrupted(_))));
+        assert!(!records.iter().any(|r| matches!(*r.event, Event::AgentInterrupted(_))));
         assert!(!session.is_interrupted(), "a sample's interrupt is not journaled yet");
         if let Some(next) = self.next {
             session.push(Message::user(next)).await?;
@@ -1464,7 +1465,9 @@ async fn a_failed_interrupt_write_fails_the_call_with_the_journal_error() {
 
     let err = handle.join().await.unwrap_err();
     assert!(matches!(err, Error::Journal(_)), "got: {err:?}");
-    assert!(!journal.events_of(handle.id()).iter().any(|e| matches!(**e, Event::Interrupted(_))));
+    assert!(
+        !journal.events_of(handle.id()).iter().any(|e| matches!(**e, Event::AgentInterrupted(_)))
+    );
     harness.shutdown().await;
 }
 

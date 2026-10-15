@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Event;
 use harness_core::NoopJournal;
+use harness_core::middleware::*;
 use harness_core::*;
 use harness_middleware::SUMMARY_INSTRUCTIONS;
 use harness_middleware::Summarize;

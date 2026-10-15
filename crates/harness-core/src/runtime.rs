@@ -21,7 +21,7 @@ pub(crate) use writer::Writer;
 use crate::cancel::CancelScope;
 use crate::error::Error;
 use crate::error::Result;
-use crate::event::Event;
+use crate::event_bus::Event;
 use crate::event_bus::EventBus;
 use crate::event_bus::Events;
 use crate::id::AgentId;
@@ -243,9 +243,9 @@ impl Harness {
     }
 
     /// A subscription to every event emitted from now on; see [`Events`]. It queues up to
-    /// `capacity` events before it misses one and is sent a [`Lagged`](crate::Lagged). Subscribe
-    /// before spawning to see an agent's whole life. After [`shutdown`](Self::shutdown) it has
-    /// already ended.
+    /// `capacity` events before it misses one and is sent a [`Lagged`](crate::event::Lagged).
+    /// Subscribe before spawning to see an agent's whole life. After
+    /// [`shutdown`](Self::shutdown) it has already ended.
     pub fn subscribe(&self, capacity: NonZeroUsize) -> Events {
         self.shared.events.subscribe(capacity)
     }

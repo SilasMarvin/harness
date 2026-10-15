@@ -9,8 +9,6 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
-use harness_core::ContextUpdate;
-use harness_core::ContextUpdateReq;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -18,8 +16,6 @@ use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Role;
@@ -28,6 +24,10 @@ use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
+use harness_core::middleware::ContextUpdate;
+use harness_core::middleware::ContextUpdateReq;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
 use harness_core::render_text;
 use harness_core::text_content;
 use harness_policies::Chat;
@@ -119,7 +119,7 @@ async fn chat_fails_when_interrupted_and_resumes_from_its_history() {
 
 /// Waits until `events` has seen an interrupt journaled.
 async fn journaled_interrupt(events: &mut Events) {
-    while !matches!(&*events.recv().await.unwrap(), Event::Interrupted(_)) {}
+    while !matches!(&*events.recv().await.unwrap(), Event::AgentInterrupted(_)) {}
 }
 
 /// Waits until agent `id` waits for input.
@@ -432,7 +432,7 @@ async fn close_then_interrupt_between_serves_finishes_a_service_now() {
     assert_eq!(handle.join().await.unwrap().text(), "a1");
     assert_eq!(provider.calls(), 1);
     let journaled = journal.events_of(id);
-    let interrupts = journaled.iter().filter(|e| matches!(***e, Event::Interrupted(_)));
+    let interrupts = journaled.iter().filter(|e| matches!(***e, Event::AgentInterrupted(_)));
     assert_eq!(interrupts.count(), 1, "the interrupt is journaled when the service finishes");
     harness.shutdown().await;
 }
@@ -510,7 +510,7 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
         };
         check_tool_pairing(&handle.snapshot().history).unwrap();
         let journaled = journal.events_of(handle.id());
-        let interrupts = journaled.iter().filter(|e| matches!(***e, Event::Interrupted(_)));
+        let interrupts = journaled.iter().filter(|e| matches!(***e, Event::AgentInterrupted(_)));
         assert_eq!(interrupts.count(), usize::from(interrupted), "iteration {i}");
 
         let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));

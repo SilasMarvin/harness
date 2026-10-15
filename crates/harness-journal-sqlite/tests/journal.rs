@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
-use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::ConsumerCursors;
 use harness_core::Error;
@@ -14,12 +13,18 @@ use harness_core::Event;
 use harness_core::Journal;
 use harness_core::JournalRead;
 use harness_core::Record;
+use harness_core::event::AgentFinished;
 use harness_journal_sqlite::SqliteJournal;
 use tokio_util::sync::CancellationToken;
 
 fn event(agent: AgentId) -> Arc<Event> {
     let message = Arc::new(harness_core::Message::user("hi"));
-    Arc::new(Event::from(harness_core::MessageAppended { agent, message, usage: None, stop: None }))
+    Arc::new(Event::from(harness_core::event::MessageAppended {
+        agent,
+        message,
+        usage: None,
+        stop: None,
+    }))
 }
 fn finished(agent: AgentId) -> Arc<Event> {
     Arc::new(Event::from(AgentFinished { agent, message: None, error: None, cancel_cause: None }))
@@ -31,7 +36,7 @@ fn resumed(agent: AgentId) -> Arc<Event> {
     spawn_event(agent, true)
 }
 fn spawn_event(agent: AgentId, resumed: bool) -> Arc<Event> {
-    Arc::new(Event::from(harness_core::AgentSpawned {
+    Arc::new(Event::from(harness_core::event::AgentSpawned {
         agent,
         lineage: harness_core::Lineage::root(),
         policy: "test".into(),
@@ -598,9 +603,9 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
 
 #[tokio::test]
 async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsupported() {
-    use harness_core::ContextCheckpoint;
     use harness_core::Lineage;
     use harness_core::Message;
+    use harness_core::event::ContextCheckpoint;
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir.path().join("checkpoint.db")).await;
     let agent = AgentId::new();
@@ -767,11 +772,11 @@ struct Gate {
 }
 
 #[async_trait]
-impl harness_core::Middleware<harness_core::Spawn> for Gate {
+impl harness_core::middleware::Middleware<harness_core::middleware::Spawn> for Gate {
     async fn handle(
         &self,
-        req: harness_core::SpawnReq,
-        next: harness_core::Next<harness_core::Spawn>,
+        req: harness_core::middleware::SpawnReq,
+        next: harness_core::middleware::Next<harness_core::middleware::Spawn>,
     ) -> Result<harness_core::AgentHandle, Error> {
         self.arrived.notify_one();
         self.release.notified().await;
@@ -890,14 +895,14 @@ async fn append_refuses_events_that_are_not_durable() {
     let db = open(&dir.path().join("journal.db")).await;
     let agent = AgentId::new();
     let delta =
-        Arc::new(Event::from(harness_core::TextDelta { agent, call: 1, text: "hi".into() }));
+        Arc::new(Event::from(harness_core::event::TextDelta { agent, call: 1, text: "hi".into() }));
     let err = db.append(&[event(agent), delta]).await.unwrap_err();
     assert!(matches!(&err, Error::Journal(m) if m.contains("durable")), "got: {err:?}");
     assert!(db.scan(0).try_collect::<Vec<_>>().await.unwrap().is_empty());
 }
 
 fn checkpoint(agent: AgentId, text: &str) -> Arc<Event> {
-    Arc::new(Event::from(harness_core::ContextCheckpoint {
+    Arc::new(Event::from(harness_core::event::ContextCheckpoint {
         agent,
         version: 1,
         lineage: harness_core::Lineage::root(),
@@ -977,13 +982,14 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir.path().join("journal.db")).await;
     let agent = AgentId::new();
-    let note = Arc::new(Event::Custom(harness_core::Custom {
+    let note = Arc::new(Event::Custom(harness_core::event::Custom {
         agent,
         kind: "note".into(),
         data: serde_json::json!("kept"),
         durable: true,
     }));
-    let interrupted = Arc::new(Event::from(harness_core::Interrupted { agent, note: false }));
+    let interrupted =
+        Arc::new(Event::from(harness_core::event::AgentInterrupted { agent, note: false }));
     db.append(&[spawned(agent), event(agent), event(agent), interrupted, note]).await.unwrap();
     db.append(&[checkpoint(agent, "first"), event(agent)]).await.unwrap();
     db.append(&[checkpoint(agent, "second"), event(agent), event(agent)]).await.unwrap();

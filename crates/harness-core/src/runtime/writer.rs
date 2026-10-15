@@ -10,7 +10,7 @@ use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentFinished;
-use crate::event::Event;
+use crate::event_bus::Event;
 use crate::id::AgentId;
 
 /// The single path for one agent's durable events. Each write holds the agent's lock from the

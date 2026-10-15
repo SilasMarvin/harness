@@ -7,18 +7,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Content;
-use harness_core::ContextUpdate;
-use harness_core::ContextUpdateReq;
 use harness_core::Error;
 use harness_core::Image;
 use harness_core::Json;
 use harness_core::Lifetime;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::ModelCall;
-use harness_core::ModelCallReq;
 use harness_core::ModelParams;
-use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Provider;
@@ -33,6 +27,12 @@ use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
+use harness_core::middleware::ContextUpdate;
+use harness_core::middleware::ContextUpdateReq;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
 
 /// Starts every summary message, telling the model what it is and marking it for the next pass.
 const SUMMARY_LABEL: &str =

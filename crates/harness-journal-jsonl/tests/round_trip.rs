@@ -4,18 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::TryStreamExt;
-use harness_core::AgentFinished;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
-use harness_core::Custom;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Journal;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::MessageAppended;
 use harness_core::Record;
-use harness_core::TextDelta;
+use harness_core::event::AgentFinished;
+use harness_core::event::AgentSpawned;
+use harness_core::event::Custom;
+use harness_core::event::MessageAppended;
+use harness_core::event::TextDelta;
 use harness_journal_jsonl::JsonlJournal;
 use harness_testing::transcript;
 

@@ -19,14 +19,14 @@ use harness_core::Lifetime;
 use harness_core::Limit;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
-use harness_core::Spawn;
-use harness_core::SpawnReq;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 

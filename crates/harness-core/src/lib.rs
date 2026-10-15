@@ -1,14 +1,15 @@
 //! Primitives, traits, and runtime for building LLM agents.
 //!
 //! A [`Harness`] is the runtime. It spawns each [`Agent`] (a [`Provider`], a [`Policy`], its
-//! [`Tool`]s, and per-agent [`Middleware`]) and hands the policy a [`Session`], through which it
-//! calls the model, dispatches tool calls, and reads its inbox. [`Middleware`] wraps four
-//! operations: spawning an agent, updating its context before a model call, calling the model, and
-//! calling a tool. The [`Journal`] durably records each agent's spawn, messages, completed model
-//! calls, interrupts, and finish so it can be resumed; agents exchange [`Delivery`]s by id through
-//! their inboxes. A subscription ([`Harness::subscribe`]) receives every [`Event`] emitted after
-//! it subscribed, unless it falls behind, when it misses events and is told how many; it never
-//! blocks an agent. Core holds no opinions: reference implementations live in other crates.
+//! [`Tool`]s, and per-agent [`Middleware`](middleware::Middleware)) and hands the policy a
+//! [`Session`], through which it calls the model, dispatches tool calls, and reads its inbox.
+//! [`Middleware`](middleware::Middleware) wraps four operations: spawning an agent, updating its
+//! context before a model call, calling the model, and calling a tool. The [`Journal`] durably
+//! records each agent's spawn, messages, completed model calls, interrupts, and finish so it can be
+//! resumed; agents exchange [`Delivery`]s by id through their inboxes. A subscription
+//! ([`Harness::subscribe`]) receives every [`Event`] emitted after it subscribed, unless it falls
+//! behind, when it misses events and is told how many; it never blocks an agent. Core holds no
+//! opinions: reference implementations live in other crates.
 //!
 //! See `docs/spec.md` in the repository for the layering, extension points, and guarantees, and
 //! `docs/architecture.md` for how the pieces fit.
@@ -100,14 +101,14 @@ mod checkpoint;
 mod content;
 mod context;
 mod error;
-mod event;
+pub mod event;
 mod event_bus;
 mod id;
 mod interrupt;
 mod journal;
 mod lineage;
 mod mailbox;
-mod middleware;
+pub mod middleware;
 mod policy;
 mod provider;
 mod router;
@@ -141,29 +142,7 @@ pub use error::Error;
 pub use error::Limit;
 pub use error::Result;
 pub use error::ToolError;
-pub use event::AgentFinished;
-pub use event::AgentSpawned;
-pub use event::ContextCheckpoint;
-pub use event::Custom;
-pub use event::CustomEvent;
-pub use event::DeliveryDropped;
-pub use event::DropReason;
-pub use event::Event;
-pub use event::Interrupted;
-pub use event::Lagged;
-pub use event::MessageAppended;
-pub use event::ModelAttemptFailed;
-pub use event::ModelAttemptStarted;
-pub use event::ModelCallCompleted;
-pub use event::ModelCallFailed;
-pub use event::ModelCallStarted;
-pub use event::TextDelta;
-pub use event::ThinkingDelta;
-pub use event::ToolCallCompleted;
-pub use event::ToolCallOrigin;
-pub use event::ToolCallStarted;
-pub use event::ToolInputDelta;
-pub use event::UnknownEvent;
+pub use event_bus::Event;
 pub use event_bus::Events;
 pub use id::AgentId;
 pub use journal::ConsumerCursors;
@@ -179,20 +158,6 @@ pub use lineage::Lineage;
 pub use mailbox::Delivery;
 pub use mailbox::Endpoint;
 pub use mailbox::InboxReservation;
-pub use middleware::ContextUpdate;
-pub use middleware::ContextUpdateReq;
-pub use middleware::LastReply;
-pub use middleware::Middleware;
-pub use middleware::ModelCall;
-pub use middleware::ModelCallReq;
-pub use middleware::Next;
-pub use middleware::Operation;
-pub use middleware::Outcome;
-pub use middleware::Spawn;
-pub use middleware::SpawnReq;
-pub use middleware::Terminal;
-pub use middleware::ToolCall;
-pub use middleware::ToolCallReq;
 pub use policy::Policy;
 pub use provider::AgentUsage;
 pub use provider::Delta;
@@ -212,6 +177,8 @@ pub use runtime::Harness;
 pub use runtime::HarnessBuilder;
 pub use runtime::LiveAgent;
 pub use session::HistorySnapshot;
+pub use session::LastReply;
+pub use session::Outcome;
 pub use session::Session;
 pub use spawn::Lifetime;
 pub use spawn::ResumeBuilder;

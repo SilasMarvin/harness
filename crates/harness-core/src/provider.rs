@@ -79,9 +79,10 @@ impl From<String> for StopReason {
     }
 }
 
-/// Live streaming deltas. They drive [`TextDelta`](crate::TextDelta),
-/// [`ThinkingDelta`](crate::ThinkingDelta) and [`ToolInputDelta`](crate::ToolInputDelta) events
-/// and are never stored in history; the final content arrives in `ProviderEvent::Done`.
+/// Live streaming deltas. They drive [`TextDelta`](crate::event::TextDelta),
+/// [`ThinkingDelta`](crate::event::ThinkingDelta) and
+/// [`ToolInputDelta`](crate::event::ToolInputDelta) events and are never stored in history; the
+/// final content arrives in `ProviderEvent::Done`.
 #[derive(Debug)]
 pub enum Delta {
     /// A piece of reply text.

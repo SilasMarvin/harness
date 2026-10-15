@@ -22,7 +22,7 @@ use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
-use crate::event::Event;
+use crate::event_bus::Event;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::provider::ToolSpec;

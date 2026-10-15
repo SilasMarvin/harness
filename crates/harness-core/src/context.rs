@@ -16,10 +16,10 @@ use crate::error::Result;
 use crate::error::ToolError;
 use crate::event::Custom;
 use crate::event::CustomEvent;
-use crate::event::Event;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
+use crate::event_bus::Event;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::interrupt::Interrupts;
@@ -263,7 +263,7 @@ impl Cx {
 
     /// The id of the tool use this `Cx` was handed to a tool for; `None` outside a tool call. A
     /// sub-agent spawned with this `Cx` records it in
-    /// [`AgentSpawned::tool_use`](crate::AgentSpawned::tool_use).
+    /// [`AgentSpawned::tool_use`](crate::event::AgentSpawned::tool_use).
     pub fn tool_use_id(&self) -> Option<&str> {
         self.tool_use.as_deref()
     }
@@ -502,12 +502,13 @@ impl Cx {
     /// [`tool_depth`](Self::tool_depth) is one more than this one's if a tool makes it, and 0
     /// otherwise, and which keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not
     /// part of the history: nothing is appended or journaled for it. Subscribers see a
-    /// [`ToolCallStarted`](crate::ToolCallStarted) and a
-    /// [`ToolCallCompleted`](crate::ToolCallCompleted) with origin [`ToolCallOrigin::Invoked`],
-    /// whose `parent` is the id of the tool call this `Cx` was handed to; a call dropped before
-    /// it finishes completes as `cancelled`, and one made after the caller was cancelled sends
-    /// neither. A caller outside a tool, such as a policy, converts a failure to its own error:
-    /// a cancellation into [`Error`] with `From<CancelCause>`, and a failure as it sees fit.
+    /// [`ToolCallStarted`](crate::event::ToolCallStarted) and a
+    /// [`ToolCallCompleted`](crate::event::ToolCallCompleted) with origin
+    /// [`ToolCallOrigin::Invoked`], whose `parent` is the id of the tool call this `Cx` was
+    /// handed to; a call dropped before it finishes completes as `cancelled`, and one made
+    /// after the caller was cancelled sends neither. A caller outside a tool, such as a policy,
+    /// converts a failure to its own error: a cancellation into [`Error`] with
+    /// `From<CancelCause>`, and a failure as it sees fit.
     ///
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
     /// call. Fails with [`CancelCause::Cancelled`](crate::CancelCause::Cancelled) as soon as the

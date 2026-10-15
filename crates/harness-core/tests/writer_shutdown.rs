@@ -271,7 +271,7 @@ async fn failed_session_append_reports_journal_error_and_is_not_observed() {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Marker;
 
-impl harness_core::CustomEvent for Marker {
+impl harness_core::event::CustomEvent for Marker {
     const KIND: &'static str = "writer_shutdown.marker";
 }
 

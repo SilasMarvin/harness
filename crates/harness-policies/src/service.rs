@@ -6,7 +6,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use harness_core::Content;
-use harness_core::CustomEvent;
 use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Event;
@@ -16,6 +15,7 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::clone_content;
+use harness_core::event::CustomEvent;
 use serde::Deserialize;
 use serde::Serialize;
 

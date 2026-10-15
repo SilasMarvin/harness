@@ -24,13 +24,13 @@ use crate::lineage::Lineage;
 use crate::mailbox::InboxReservation;
 use crate::provider::Provider;
 use crate::provider::Request;
-use crate::provider::StopReason;
-use crate::provider::Usage;
 use crate::provider::UsageMeter;
 use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::LiveReservation;
 use crate::runtime::RuntimeShared;
+use crate::session::LastReply;
+use crate::session::Outcome;
 use crate::spawn::Lifetime;
 use crate::spawn::ResumeRead;
 use crate::tool::ToolSet;
@@ -193,51 +193,6 @@ pub struct ModelCallReq {
     pub provider: Arc<dyn Provider>,
     /// The calling agent's context.
     pub cx: Cx,
-}
-
-/// The result of a model call. One a session returns also carries the tools the policy's request
-/// let the model call, which bind [`Session::dispatch`](crate::Session::dispatch); clones keep
-/// them, and an outcome built with [`new`](Self::new) has none, so every tool runs.
-#[derive(Clone)]
-pub struct Outcome {
-    /// The assistant reply, appended to the agent's history. Its tool uses are the ones
-    /// [`Session::step`](crate::Session::step) dispatches.
-    pub message: Arc<Message>,
-    /// Why the model stopped.
-    pub stop: StopReason,
-    /// Tokens the call used.
-    pub usage: Usage,
-    pub(crate) offered: Option<Arc<[String]>>,
-}
-
-/// The latest reply appended to an agent's history, as [`Session::last_reply`] reports it.
-///
-/// [`Session::last_reply`]: crate::Session::last_reply
-#[derive(Clone)]
-pub struct LastReply {
-    /// The reply, why the model stopped, and the usage of the call that produced it. A context
-    /// checkpoint may since have rewritten the message.
-    pub outcome: Outcome,
-    /// Whether `outcome.usage` measures the current history: the request that produced the reply
-    /// held every message of the history before it, as the same messages and in order, its usage
-    /// is not zero, and no checkpoint or resume has happened since. Its input and output tokens
-    /// are then the size of the history through the reply, plus whatever the request added, such
-    /// as an injected system prompt, retrieved context, or tool schemas. Output tokens can also
-    /// count reasoning the provider does not return in the message, so the count can overstate
-    /// the history.
-    pub measures_context: bool,
-}
-
-impl Outcome {
-    /// An outcome of `message`, which stopped for `stop` and used `usage`.
-    pub fn new(message: Arc<Message>, stop: StopReason, usage: Usage) -> Self {
-        Self { message, stop, usage, offered: None }
-    }
-
-    /// The reply's tool uses, in order.
-    pub fn tool_uses(&self) -> Vec<&ToolUse> {
-        self.message.tool_uses()
-    }
 }
 
 /// Calling a tool.

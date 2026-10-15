@@ -10,16 +10,16 @@ use async_trait::async_trait;
 use harness_core::Cx;
 use harness_core::Harness;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::ModelCall;
-use harness_core::ModelCallReq;
 use harness_core::ModelParams;
-use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Request;
 use harness_core::StopReason;
-use harness_core::Terminal;
 use harness_core::Usage;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
+use harness_core::middleware::Terminal;
 use harness_testing::ScriptedProvider;
 
 /// A model-call terminal that answers every call with `"ok"` and `usage`, and records requests.
