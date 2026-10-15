@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use futures::stream::BoxStream;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Map;
@@ -25,6 +26,9 @@ pub enum StopReason {
     /// The provider paused a long-running turn; calling the model again with the paused message
     /// in history resumes it.
     Pause,
+    /// An interrupt stopped the model while it streamed this reply. The reply holds the text
+    /// streamed until then. Providers never report it.
+    Interrupted,
     /// A stop reason this crate has no variant for, verbatim from the provider.
     Other(String),
 }
@@ -39,6 +43,7 @@ impl StopReason {
             StopReason::StopSequence => "stop_sequence",
             StopReason::Refusal => "refusal",
             StopReason::Pause => "pause",
+            StopReason::Interrupted => "interrupted",
             StopReason::Other(s) => s,
         }
     }
@@ -68,6 +73,7 @@ impl From<String> for StopReason {
             "stop_sequence" => StopReason::StopSequence,
             "refusal" => StopReason::Refusal,
             "pause" => StopReason::Pause,
+            "interrupted" => StopReason::Interrupted,
             _ => StopReason::Other(s),
         }
     }
@@ -250,9 +256,15 @@ impl Usage {
             .saturating_add(self.cache_read_input_tokens)
             .saturating_add(self.cache_creation_input_tokens)
     }
+
+    /// Every input token, cached or not, plus output, saturating at `u64::MAX`.
+    pub fn total(&self) -> u64 {
+        self.total_input().saturating_add(self.output_tokens)
+    }
 }
 
-/// What one agent's model calls have used: see [`AgentHandle::usage`](crate::AgentHandle::usage).
+/// What model calls have used: one agent's, as [`AgentHandle::usage`](crate::AgentHandle::usage)
+/// reports them, or those a journal recorded, as [`usage`](crate::usage) reads them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentUsage {
     /// Model calls that returned a reply.
@@ -271,6 +283,40 @@ impl AgentUsage {
             tokens.cache_read_input_tokens.saturating_add(usage.cache_read_input_tokens);
         tokens.cache_creation_input_tokens =
             tokens.cache_creation_input_tokens.saturating_add(usage.cache_creation_input_tokens);
+    }
+}
+
+/// What an agent's model calls have used, and what its own and its descendants' have, counted
+/// into each ancestor it was spawned under in this run.
+pub(crate) struct UsageMeter {
+    own: Mutex<AgentUsage>,
+    with_descendants: Mutex<AgentUsage>,
+    parent: Option<Arc<UsageMeter>>,
+}
+
+impl UsageMeter {
+    /// A meter that also counts into `parent`'s descendants.
+    pub(crate) fn new(parent: Option<Arc<UsageMeter>>) -> Self {
+        let zero = || Mutex::new(AgentUsage::default());
+        Self { own: zero(), with_descendants: zero(), parent }
+    }
+
+    /// Count one model call that used `usage`.
+    pub(crate) fn add(&self, usage: Usage) {
+        self.own.lock().add(usage);
+        let mut meter = Some(self);
+        while let Some(at) = meter {
+            at.with_descendants.lock().add(usage);
+            meter = at.parent.as_deref();
+        }
+    }
+
+    pub(crate) fn own(&self) -> AgentUsage {
+        *self.own.lock()
+    }
+
+    pub(crate) fn with_descendants(&self) -> AgentUsage {
+        *self.with_descendants.lock()
     }
 }
 

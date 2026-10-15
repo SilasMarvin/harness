@@ -67,6 +67,13 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// 400, so for history from another provider, drop or convert unsigned `Thinking` blocks in
 /// requests with `harness_middleware::LowerBlocks`.
 ///
+/// With manual extended thinking (an `extra` entry `"thinking": {"type": "enabled", ...}`), the API
+/// requires the assistant turn in progress to begin with a thinking block. A request in that mode
+/// whose turn does not, such as a tool loop begun on another provider or with thinking off, is
+/// sent without `thinking`. The turn in progress is the messages after the last run of
+/// consecutive user messages that holds no tool result. Adaptive thinking has no such requirement
+/// and is sent as given.
+///
 /// A model output block of a type this provider does not parse, such as `server_tool_use`, is kept
 /// as an [`UnknownBlock`], and any `UnknownBlock` is sent as the JSON it holds.
 #[derive(Clone, Debug)]
@@ -118,18 +125,21 @@ impl Anthropic {
             model: self.model.clone(),
             max_tokens: self.max_tokens,
             system,
-            messages,
             tools,
             temperature: req.params.temperature,
             stream: true,
             tool_choice,
             stop_sequences: req.params.stop.clone(),
-            extra: extra_fields(&req.params)?,
+            extra: extra_fields(&req.params, &messages)?,
+            messages,
         })
     }
 }
 
-fn extra_fields(params: &ModelParams) -> Result<Map<String, Value>, ProviderError> {
+fn extra_fields(
+    params: &ModelParams,
+    messages: &[wire::Message],
+) -> Result<Map<String, Value>, ProviderError> {
     let mut extra = params.extra.clone();
     if let Some(key) = extra.keys().find(|k| wire::Request::FIELDS.contains(&k.as_str())) {
         return Err(ProviderError::unsupported(format!(
@@ -144,7 +154,38 @@ fn extra_fields(params: &ModelParams) -> Result<Map<String, Value>, ProviderErro
              `thinking`",
         ));
     }
+    let manual_thinking = extra
+        .get("thinking")
+        .and_then(|thinking| thinking.get("type"))
+        .is_some_and(|kind| kind == "enabled");
+    if manual_thinking && !turn_in_progress_begins_with_thinking(messages) {
+        extra.remove("thinking");
+    }
     Ok(extra)
+}
+
+/// Whether the first assistant message after the last run of user messages holding no tool result
+/// begins with a thinking block; true when there is no such assistant message.
+fn turn_in_progress_begins_with_thinking(messages: &[wire::Message]) -> bool {
+    let mut turn_start = 0;
+    let mut i = 0;
+    while i < messages.len() {
+        let run = messages[i..].iter().take_while(|m| m.role == messages[i].role).count();
+        let holds_tool_result = messages[i..i + run]
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+        if messages[i].role == wire::Role::User && !holds_tool_result {
+            turn_start = i + run;
+        }
+        i += run;
+    }
+    messages[turn_start..].iter().find(|m| m.role == wire::Role::Assistant).is_none_or(|m| {
+        matches!(
+            m.content.first(),
+            Some(ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. })
+        )
+    })
 }
 
 /// Why an [`AnthropicBuilder`] could not build a provider.

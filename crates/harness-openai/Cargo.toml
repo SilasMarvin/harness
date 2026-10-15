@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "OpenAI Chat Completions provider for harness-core."
+readme = "README.md"
+keywords = ["llm", "agent", "ai", "openai"]
+categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
 harness-core         = { workspace = true }

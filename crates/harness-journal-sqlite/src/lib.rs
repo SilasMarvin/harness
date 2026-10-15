@@ -9,6 +9,12 @@
 //! close it out. A resume that read the journal before another runtime's last writes to the agent
 //! fails too.
 //!
+//! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the database already
+//! holds a record of that agent. The check runs in the append's transaction, which holds the
+//! database's write lock, so of several journals in any processes starting one agent, exactly one
+//! succeeds. One that waits longer than its `busy_timeout` for the lock fails with
+//! [`Error::Journal`] instead, which says nothing about whether the agent was started.
+//!
 //! A journal records the agents it holds in the database under an owner id, and holds an
 //! exclusive advisory lock on the owner file `<database>-owners/<id>.lock`. An agent is held while
 //! its owner's file is locked, so the operating system releases a crashed process's agents. Each
@@ -20,7 +26,16 @@
 //! A failed commit can leave it unknown whether its batch landed: reopen the journal before
 //! retrying an append whose duplication matters. Reads fetch pages of at most 64 records and hold
 //! no transaction while a consumer waits. `load_resume` finds the newest context checkpoint by an
-//! index, so it reads nothing that checkpoint covers. Nothing is ever deleted.
+//! index, so it reads nothing that checkpoint covers.
+//!
+//! Records are removed only on request. [`SqliteJournal::remove_superseded`] removes the messages,
+//! interrupts and checkpoints an agent's newest context checkpoint supersedes, and may run at any
+//! time, while the agent runs included. [`SqliteJournal::remove_agent`] removes a finished agent
+//! that nothing will resume; close out an orphan with `Harness::abandon` first. A resume that read
+//! an agent before `remove_agent` removed it fails. Sequences are never reused and `head` never
+//! regresses. A consumer following the journal misses records removed before it reads them, so to
+//! keep one complete, remove an agent's records only once that consumer's cursor is past them.
+//! Removed records' pages are reused by later appends; the file does not shrink.
 
 use std::fs::File;
 use std::path::Path;
@@ -142,7 +157,8 @@ impl Owners {
 
     /// Take `spawned` for this journal and release `finished`, inside `tx`. Fails, taking none,
     /// if a live journal holds any of `spawned`, a live journal other than this one holds any of
-    /// `finished`, or one of `finished` that no journal holds has already finished.
+    /// `finished`, or one of `finished` that no journal holds has no records or has already
+    /// finished.
     fn update(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -152,24 +168,7 @@ impl Owners {
         let me = if spawned.is_empty() { self.held() } else { Some(self.take(tx)?) };
         for agent in spawned {
             let me = me.as_deref().expect("spawning takes an owner id");
-            let owner: Option<String> = tx
-                .query_row(
-                    "SELECT owner FROM harness_running WHERE agent = ?1",
-                    [agent.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(error)?;
-            if let Some(owner) = owner {
-                if owner == me || self.alive(&owner)? {
-                    return Err(error(format!(
-                        "{}: agent {agent} is still running, in this process or another",
-                        self.path.display()
-                    )));
-                }
-                tx.execute("DELETE FROM harness_running WHERE owner = ?1", [owner])
-                    .map_err(error)?;
-            }
+            self.check_not_running(tx, *agent)?;
             tx.execute(
                 "INSERT OR REPLACE INTO harness_running(agent, owner) VALUES (?1, ?2)",
                 params![agent.to_string(), me],
@@ -196,31 +195,75 @@ impl Owners {
                         self.path.display()
                     )));
                 }
-                _ if has_finished(tx, *agent)? => {
-                    return Err(error(format!(
-                        "{}: agent {agent} has already finished",
-                        self.path.display()
-                    )));
-                }
-                _ => {}
+                _ => match last_event(tx, *agent)?.as_deref() {
+                    None => {
+                        return Err(error(format!(
+                            "{}: agent {agent} has no records",
+                            self.path.display()
+                        )));
+                    }
+                    Some("agent_finished") => {
+                        return Err(error(format!(
+                            "{}: agent {agent} has already finished",
+                            self.path.display()
+                        )));
+                    }
+                    Some(_) => {}
+                },
             }
         }
         Ok(())
     }
+
+    /// Fails if a live journal, this one included, holds `agent`. Removes from `tx` the rows of a
+    /// dead owner that held it.
+    fn check_not_running(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        agent: AgentId,
+    ) -> Result<(), Error> {
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner FROM harness_running WHERE agent = ?1",
+                [agent.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(error)?;
+        let Some(owner) = owner else { return Ok(()) };
+        if self.held().as_deref() == Some(owner.as_str()) || self.alive(&owner)? {
+            return Err(error(format!(
+                "{}: agent {agent} is still running, in this process or another",
+                self.path.display()
+            )));
+        }
+        tx.execute("DELETE FROM harness_running WHERE owner = ?1", [owner]).map_err(error)?;
+        Ok(())
+    }
 }
 
-/// Whether `agent`'s last record in `tx` is its `AgentFinished`.
-fn has_finished(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<bool, Error> {
-    let last: Option<String> = tx
-        .query_row(
-            "SELECT json_extract(event, '$.event') FROM harness_records WHERE agent = ?1
-            ORDER BY seq DESC LIMIT 1",
-            [agent.to_string()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(error)?;
-    Ok(last.as_deref() == Some("agent_finished"))
+/// The tag of `agent`'s last record in `tx`, `None` when it has no records.
+fn last_event(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<Option<String>, Error> {
+    tx.query_row(
+        "SELECT json_extract(event, '$.event') FROM harness_records WHERE agent = ?1
+        ORDER BY seq DESC LIMIT 1",
+        [agent.to_string()],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(error)
+}
+
+/// Whether `tx` holds any record of `agent`.
+fn has_records(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<bool, Error> {
+    tx.query_row(
+        "SELECT 1 FROM harness_records WHERE agent = ?1 LIMIT 1",
+        [agent.to_string()],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
+    .map_err(error)
 }
 
 impl Drop for Owners {
@@ -268,8 +311,11 @@ fn error(e: impl std::fmt::Display) -> Error {
     Error::Journal(e.to_string())
 }
 
+/// The highest sequence ever committed, which removing records does not lower.
 fn head_of(db: &Connection) -> Result<Option<u64>, Error> {
-    db.query_row("SELECT MAX(seq) FROM harness_records", [], |r| r.get(0)).map_err(error)
+    db.query_row("SELECT seq FROM sqlite_sequence WHERE name = 'harness_records'", [], |r| r.get(0))
+        .optional()
+        .map_err(error)
 }
 
 fn publish(inner: &Inner, value: Result<Option<u64>, Error>) {
@@ -365,6 +411,69 @@ impl SqliteJournal {
         Ok(Self { inner, owners })
     }
 
+    /// Remove every record of `agent`, which must be finished and not running in any runtime.
+    /// Returns how many records were removed. Afterwards the journal holds nothing for `agent`:
+    /// `load` is empty, `agents` omits it, and resuming or abandoning it fails with
+    /// [`Error::UnknownAgent`]. Its sub-agents are separate agents and are not removed.
+    ///
+    /// Fails with [`Error::UnknownAgent`] when the journal holds nothing for `agent`, and with
+    /// [`Error::Journal`] while a live journal, this one included, holds the agent (it is running)
+    /// or while it is open (its last record is not its `AgentFinished`; close out an orphan with
+    /// `Harness::abandon` first).
+    pub async fn remove_agent(&self, agent: AgentId) -> Result<u64, Error> {
+        let owners = self.owners.clone();
+        run(self.inner.clone(), move |_, db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            owners.check_not_running(&tx, agent)?;
+            match last_event(&tx, agent)?.as_deref() {
+                None => return Err(Error::UnknownAgent(agent)),
+                Some("agent_finished") => {}
+                Some(_) => {
+                    return Err(error(format!(
+                        "{}: agent {agent} is open; abandon it before removing it",
+                        owners.path.display()
+                    )));
+                }
+            }
+            let removed = tx
+                .execute("DELETE FROM harness_records WHERE agent = ?1", [agent.to_string()])
+                .map_err(error)?;
+            tx.commit().map_err(error)?;
+            Ok(removed as u64)
+        })
+        .await
+    }
+
+    /// Remove the `MessageAppended`, `Interrupted` and `ContextCheckpoint` records of `agent` that
+    /// precede its newest `ContextCheckpoint`: the records that checkpoint supersedes. Returns how
+    /// many were removed; 0 when the agent has no checkpoint. Every other record is kept, its
+    /// `AgentSpawned`, `AgentFinished`, `ModelCallCompleted` and custom events included, so
+    /// [`history`](harness_core::history), [`is_open`](harness_core::is_open) and `load_resume`
+    /// return the same for the agent before and after, and a policy still reads back what it
+    /// recorded. Allowed while the agent runs.
+    ///
+    /// A reply journaled before model calls were journaled has no `ModelCallCompleted`: its usage
+    /// is only on its `MessageAppended`. Removing such replies lowers what
+    /// [`usage`](harness_core::usage) reads for the agent.
+    pub async fn remove_superseded(&self, agent: AgentId) -> Result<u64, Error> {
+        run(self.inner.clone(), move |_, db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            let removed = tx
+                .execute(
+                    "DELETE FROM harness_records WHERE agent = ?1
+                    AND seq < (SELECT MAX(seq) FROM harness_records WHERE agent = ?1
+                        AND json_extract(event, '$.event') = 'context_checkpoint')
+                    AND json_extract(event, '$.event')
+                        IN ('message_appended', 'interrupted', 'context_checkpoint')",
+                    [agent.to_string()],
+                )
+                .map_err(error)?;
+            tx.commit().map_err(error)?;
+            Ok(removed as u64)
+        })
+        .await
+    }
+
     fn records(
         &self,
         from: u64,
@@ -431,6 +540,7 @@ async fn poll(weak: Weak<Inner>, interval: Duration) {
 impl Journal for SqliteJournal {
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
         let mut spawned = Vec::new();
+        let mut started = Vec::new();
         let mut finished = Vec::new();
         let events = events
             .iter()
@@ -440,8 +550,13 @@ impl Journal for SqliteJournal {
                 if !event.durable() {
                     return Err(error("journal event must be durable"));
                 }
-                match **event {
-                    Event::AgentSpawned(_) => spawned.push(agent),
+                match &**event {
+                    Event::AgentSpawned(event) => {
+                        spawned.push(agent);
+                        if !event.resumed {
+                            started.push(agent);
+                        }
+                    }
                     Event::AgentFinished(_) => finished.push(agent),
                     _ => {}
                 }
@@ -454,6 +569,11 @@ impl Journal for SqliteJournal {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |inner, db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            for agent in started {
+                if has_records(&tx, agent)? {
+                    return Err(Error::AlreadyJournaled(agent));
+                }
+            }
             owners.update(&tx, &spawned, &finished)?;
             let committed = insert(&tx, events)?;
             tx.commit().map_err(error)?;

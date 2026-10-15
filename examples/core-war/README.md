@@ -11,7 +11,7 @@ cancellation guarantees.
   parent, a detached one survives it. Cancelling a Red parent collapses its whole attached subtree in one
   call; the screen shows the cause of each death from `AgentFinished::cancel_cause`
   (`Cancelled` vs `ParentFinished`).
-- `Cx::cancel(id)` and `Cx::interrupt(id)`: a Blue cancel charges for 3 s inside the tool chain,
+- `Cx::cancel(id)` and `Cx::interrupt(id, note)`: a Blue cancel charges for 3 s inside the tool chain,
   and a Red interrupt during the charge cancels that tool call without killing the hunter. An
   interrupt also cuts a hunter's model call short, so it forgets the order it was acting on.
 - `RuleBook`, one `Middleware<ToolCall>` on the `Harness`: no friendly fire, commanders are
@@ -98,7 +98,7 @@ RED 21 (+21 this round)  BLUE 15 (+15 this round)
  36s  ⌛ red-2 died of old age
  37s  + red-cmd spawned red-17
  37s  + red-cmd spawned red-18
- 38s  ✗ blue-cmd: the recipient replied with an error: budget exceeded: turns limit is 8, spent 8
+ 38s  ✗ blue-cmd: the recipient replied with an error: budget exceeded: turns per run limit is 8, spent 8
  41s  ⌛ blue-2 died of old age
  41s  ⌛ blue-1 died of old age
  45s  bell: red +27, blue +30 this round

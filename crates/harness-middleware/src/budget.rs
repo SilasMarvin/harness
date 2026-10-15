@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use async_trait::async_trait;
 use harness_core::AgentHandle;
 use harness_core::Error;
+use harness_core::Limit;
 use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::ModelCall;
@@ -32,8 +33,44 @@ use harness_core::SpawnReq;
 ///   total can overshoot by what they spend.
 ///
 /// Each limit is unset (unlimited) until configured. Exceeding one fails with
-/// [`Error::BudgetExceeded`] naming it: `depth`, where `spent` is the depth the agent would be at;
-/// `live`, where it is the live agents the spawn would make; or `tokens`.
+/// [`Error::BudgetExceeded`] for [`Limit::Depth`], [`Limit::LiveAgents`] or [`Limit::Tokens`].
+///
+/// # After a restart
+///
+/// Depth and live agents are facts of the running process, but tokens spent before a restart are
+/// not in a new `Budget`'s count. A program restarted on a journal passes them to
+/// [`max_tokens`](Self::max_tokens) as already spent, read from the journal with
+/// [`harness_core::usage`] before anything runs. A reply journaled before model calls were
+/// journaled has its usage only on its `MessageAppended`, so removing the messages a context
+/// checkpoint supersedes from such a journal, as `SqliteJournal::remove_superseded` does, lowers
+/// what `usage` reads, and a budget rebuilt from it starts below what was spent:
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use futures::TryStreamExt;
+/// # use harness_core::Journal;
+/// # use harness_middleware::Budget;
+/// # async fn rebuild(journal: &dyn Journal) -> harness_core::Result<()> {
+/// // Tokens every agent in the journal spent, for a budget that covers the whole runtime.
+/// let mut records = Vec::new();
+/// let mut agents = journal.agents();
+/// while let Some(agent) = agents.try_next().await? {
+///     records.extend(journal.load(agent).try_collect::<Vec<_>>().await?);
+/// }
+/// let spent = harness_core::usage(records).tokens.total();
+/// let budget = Arc::new(Budget::new().max_depth(3).max_tokens(500_000, spent));
+/// # Ok(())
+/// # }
+/// ```
+///
+/// - Which agents' spend counts is the caller's choice. With a journal that several runtimes share,
+///   pass the records of the agents whose [`AgentSpawned`](harness_core::AgentSpawned) lineage
+///   places them in trees this runtime ran.
+/// - Calls billed but still in flight when the process stopped, and failed calls, are not counted,
+///   by the journal or by `Budget`.
+/// - `Budget` counts what reaches its layer of the model chain and the journal what the agent's
+///   session received, so the two differ only when a model middleware outside `Budget` changes
+///   [`Outcome::usage`].
 #[derive(Debug)]
 pub struct Budget {
     max_depth: Option<u32>,
@@ -62,14 +99,18 @@ impl Budget {
         self
     }
 
-    /// Stop admitting model calls once `max` tokens have been spent.
-    pub fn max_tokens(mut self, max: u64) -> Self {
+    /// Stop admitting model calls once `max` tokens have been spent, counting `spent` tokens as
+    /// already spent: 0 for a fresh budget, or, for a program restarted on a journal, what the
+    /// agents that shared this budget spent, as [`harness_core::usage`] reads it.
+    pub fn max_tokens(mut self, max: u64, spent: u64) -> Self {
         self.max_tokens = Some(max);
+        self.tokens = AtomicU64::new(spent);
         self
     }
 
-    /// Tokens spent so far by every model call through this budget, counted whether or not
-    /// [`max_tokens`](Self::max_tokens) is set, saturating at `u64::MAX`.
+    /// Tokens spent: the `spent` given to [`max_tokens`](Self::max_tokens), plus what every model
+    /// call through this budget has spent, counted whether or not `max_tokens` is set, saturating
+    /// at `u64::MAX`.
     pub fn tokens_spent(&self) -> u64 {
         self.tokens.load(Ordering::Acquire)
     }
@@ -81,12 +122,12 @@ impl Middleware<Spawn> for Budget {
         let depth = req.lineage().depth();
         if let Some(max) = self.max_depth.filter(|&max| depth > max) {
             let (max, spent) = (u64::from(max), u64::from(depth));
-            return Err(Error::BudgetExceeded { limit: "depth".into(), max, spent });
+            return Err(Error::BudgetExceeded { limit: Limit::Depth, max, spent });
         }
         let live = req.live_agents();
         if let Some(max) = self.max_live.filter(|&max| live > max) {
             let (max, spent) = (max as u64, live as u64);
-            return Err(Error::BudgetExceeded { limit: "live".into(), max, spent });
+            return Err(Error::BudgetExceeded { limit: Limit::LiveAgents, max, spent });
         }
         next.run(req).await
     }
@@ -97,10 +138,10 @@ impl Middleware<ModelCall> for Budget {
     async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
         let spent = self.tokens_spent();
         if let Some(max) = self.max_tokens.filter(|&max| spent >= max) {
-            return Err(Error::BudgetExceeded { limit: "tokens".into(), max, spent });
+            return Err(Error::BudgetExceeded { limit: Limit::Tokens, max, spent });
         }
         let out = next.run(req).await?;
-        let used = out.usage.total_input().saturating_add(out.usage.output_tokens);
+        let used = out.usage.total();
         self.tokens
             .update(Ordering::AcqRel, Ordering::Acquire, |tokens| tokens.saturating_add(used));
         Ok(out)
@@ -110,7 +151,7 @@ impl Middleware<ModelCall> for Budget {
 /// Caps each agent at `max` completed turns over its whole life, resumes included. The count is
 /// the calling agent's own turn counter ([`Cx::turn`](harness_core::Cx::turn)), so one instance can
 /// be shared: every agent gets its own `max`. A call attempting turn `max + 1` fails with
-/// [`Error::BudgetExceeded`] naming `turns` before it runs. Failed calls complete no turn, so
+/// [`Error::BudgetExceeded`] for [`Limit::Turns`] before it runs. Failed calls complete no turn, so
 /// they do not count. Assistant messages an agent is spawned with, in its seed, count as completed
 /// turns.
 pub struct TurnLimit {
@@ -157,7 +198,7 @@ impl Middleware<ModelCall> for TurnLimit {
         let spent = req.cx.turn();
         if spent >= self.max {
             let (max, spent) = (u64::from(self.max), u64::from(spent));
-            return Err(Error::BudgetExceeded { limit: "turns".into(), max, spent });
+            return Err(Error::BudgetExceeded { limit: Limit::Turns, max, spent });
         }
         let left = self.max - spent;
         if let Some((n, note)) = &self.warning

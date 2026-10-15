@@ -95,7 +95,7 @@ async fn usage_measures_the_history_only_when_the_request_held_it() {
         Step::text("nine").usage(usage(900)),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle = harness
+    let handle = harness
         .spawn(Agent::new(provider, Arc::new(Measure)))
         .prompt("first")
         .execute()
@@ -158,7 +158,7 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let provider = Arc::new(ScriptedProvider::new([Step::text("answer").usage(usage(100))]));
-        let mut handle =
+        let handle =
             harness.spawn(Agent::new(provider, policy)).prompt("question").execute().await.unwrap();
         handle.join().await.unwrap();
         let id = handle.id();
@@ -169,7 +169,7 @@ async fn resume_restores_the_last_reply_without_its_measurement() {
             Arc::new(ScriptedProvider::new([])),
             Arc::new(Inspect(Some(StopReason::EndTurn))),
         );
-        let mut handle = harness.resume(id, agent).execute().await.unwrap();
+        let handle = harness.resume(id, agent).execute().await.unwrap();
         handle.join().await.unwrap();
         harness.shutdown().await;
     }
@@ -198,7 +198,7 @@ impl Policy for SampleFromNothing {
 async fn a_request_does_not_measure_an_empty_history() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer").usage(usage(100))]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle =
+    let handle =
         harness.spawn(Agent::new(provider, Arc::new(SampleFromNothing))).execute().await.unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;

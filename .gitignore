@@ -9,6 +9,24 @@ Cargo.lock.bak
 !.env.example
 *.local
 
+# Local agent state
+.claude/
+.codex/
+
+# Journals written by local runs
+*.jsonl
+!crates/harness-journal-jsonl/tests/fixtures/*.jsonl
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Tool caches
+node_modules/
+__pycache__/
+
 # Editor / IDE
 .idea/
 .vscode/

@@ -24,9 +24,9 @@ use crate::start;
 /// Inbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
 /// waiting (each delivery becomes a user message, [`delivery_content`](Self::delivery_content)),
 /// calls the model with the request as built, and dispatches the resulting tool calls. With no
-/// input ([`Start::NoInput`]), it first waits for a delivery. A history that already ends with a
-/// finished answer is returned without calling the model, and one ending in a failed reply fails
-/// as that turn did.
+/// input ([`Start::NoInput`]), or resumed after an interrupt ([`Start::Interrupted`]), it first
+/// waits for a delivery. A history that already ends with a finished answer is returned without
+/// calling the model, and one ending in a failed reply fails as that turn did.
 ///
 /// The policy ends when a reply ends the turn without a tool use, or, if
 /// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded. It leaves
@@ -37,7 +37,9 @@ use crate::start;
 /// run, but the model does not see their results. Cancel the agent to stop it at once. An
 /// interrupt ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)) does not end it:
 /// it waits for the next delivery, then goes on with everything the model has not had a turn on.
-/// Its result is the latest assistant message.
+/// An interrupt that lands while its inbox is closed ends it, without the deliveries still
+/// queued: close the inbox, then interrupt, to finish it now. Its result is the latest assistant
+/// message.
 ///
 /// It answers no requests: a delivery sent with [`Cx::request`](harness_core::Cx::request) is
 /// folded in as any other, and its requester waits until its timeout or until the agent finishes.
@@ -86,7 +88,7 @@ impl Policy for Collaborative {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut waiting = match start(session) {
-            Start::NoInput => true,
+            Start::NoInput | Start::Interrupted => true,
             Start::Answered(answer) => return Ok(answer),
             Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
             Start::Pending { .. } => false,
@@ -98,7 +100,7 @@ impl Policy for Collaborative {
             if waiting {
                 match session.cx().wait_for_delivery().await {
                     Ok(()) => {}
-                    Err(Error::Closed) => break,
+                    Err(Error::Closed | Error::Interrupted) => break,
                     Err(e) => return Err(e),
                 }
             }
@@ -121,8 +123,12 @@ impl Policy for Collaborative {
                 continue;
             }
 
-            let request = session.build_request().await?;
-            let outcome = match session.step(request, self.turns.max_tool_concurrency).await {
+            let stepped = match session.build_request().await {
+                Ok(request) => session.step(request, self.turns.max_tool_concurrency).await,
+                Err(e) => Err(e),
+            };
+            let outcome = match stepped {
+                Err(Error::Interrupted) if session.inbox_closed() => break,
                 Err(Error::Interrupted) => {
                     waiting = true;
                     continue;

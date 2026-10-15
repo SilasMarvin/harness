@@ -40,7 +40,7 @@ pub struct Delivery {
     content: Content,
     correlation: Option<Uuid>,
     reply_to: Option<AgentId>,
-    error: bool,
+    error: Option<Error>,
     withdrawn: Option<CancellationToken>,
 }
 
@@ -51,7 +51,7 @@ impl Delivery {
         correlation: Option<Uuid>,
         reply_to: Option<AgentId>,
     ) -> Self {
-        Self { from, content, correlation, reply_to, error: false, withdrawn: None }
+        Self { from, content, correlation, reply_to, error: None, withdrawn: None }
     }
 
     /// The sending agent or [`Endpoint`].
@@ -105,7 +105,7 @@ impl Clone for Delivery {
             content: clone_content(&self.content),
             correlation: self.correlation,
             reply_to: self.reply_to,
-            error: self.error,
+            error: self.error.clone(),
             withdrawn: self.withdrawn.clone(),
         }
     }
@@ -130,7 +130,7 @@ struct InboxState {
 }
 
 impl InboxShared {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(InboxState {
                 queue: VecDeque::new(),
@@ -217,6 +217,10 @@ impl InboxShared {
             }
             notified.await;
         }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state.lock().closed
     }
 
     fn try_recv(&self) -> Result<Option<Delivery>> {
@@ -332,7 +336,7 @@ pub(crate) async fn request(
     tokio::select! {
         biased;
         reply = pending.wait() => match reply? {
-            reply if reply.error => Err(Error::ErrorReply(reply.text())),
+            Delivery { error: Some(error), .. } => Err(Error::ErrorReply(Arc::new(error))),
             reply => Ok(reply),
         },
         _ = cancelled => Err(Error::Cancelled),
@@ -341,16 +345,19 @@ pub(crate) async fn request(
     }
 }
 
-/// Answer `to` with `content`, from `me`; with `error`, the requester's `request` fails with
-/// [`Error::ErrorReply`] holding the content's text.
+/// Answer `to` from `me`: the requester's `request` returns the content, or fails with
+/// [`Error::ErrorReply`] holding the error.
 pub(crate) fn reply(
     router: &Router,
     me: AgentId,
     to: &Delivery,
-    content: Content,
-    error: bool,
+    answer: Result<Content, Error>,
 ) -> Result<()> {
     let requester = to.reply_to().ok_or(Error::NoReplyTo)?;
+    let (content, error) = match answer {
+        Ok(content) => (content, None),
+        Err(error) => (Content::new(), Some(error)),
+    };
     let delivery = Delivery { error, ..Delivery::new(me, content, to.correlation(), None) };
     match router.deliver(requester, delivery) {
         Err(Error::UnknownAgent(_)) => Err(Error::RequestWithdrawn),
@@ -383,6 +390,11 @@ impl Inbox {
     pub(crate) fn try_recv(&self) -> Result<Option<Delivery>> {
         self.shared.try_recv()
     }
+
+    /// Whether the inbox is closed: it queues no more deliveries.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shared.is_closed()
+    }
 }
 
 /// The push side of an inbox. The router holds one per registered id.
@@ -413,13 +425,17 @@ pub(crate) fn unreachable_as_unknown(e: Error, id: AgentId) -> Error {
 
 /// An inbox reserved ahead of a spawn, so peers can be given its id before the agent exists.
 /// Reserve one under a fresh id with [`Harness::mailbox`](crate::Harness::mailbox) or
-/// [`Cx::mailbox`](crate::Cx::mailbox); the id is registered immediately, so deliveries sent
+/// [`Cx::mailbox`](crate::Cx::mailbox), or under a chosen id with
+/// [`Harness::mailbox_at`](crate::Harness::mailbox_at) or
+/// [`Cx::mailbox_at`](crate::Cx::mailbox_at); the id is registered immediately, so deliveries sent
 /// before the spawn are queued. Pass it to [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and
 /// the spawned agent takes this id and the deliveries queued for it.
 ///
 /// A spawn that fails before the agent takes the inbox, in spawn middleware or while the agent
-/// is being validated, leaves it reserved, so the spawn can be retried. Once an agent has taken
-/// it, spawning into it again fails with [`Error::InvalidSpawn`]. Dropping the mailbox before an
+/// is being validated, leaves it reserved, so the spawn can be retried. A spawn that fails while
+/// journaling the agent's spawn, as when the journal refuses it with
+/// [`Error::AlreadyJournaled`], consumes it. Once an agent has taken it, spawning into it again
+/// fails with [`Error::InvalidSpawn`]. Dropping the mailbox before an
 /// agent takes it closes it, unregisters the id, and fails requests sent to it with
 /// [`Error::NoReply`], and reports each delivery still queued in it as a [`DeliveryDropped`];
 /// after that, dropping it does nothing.
@@ -579,10 +595,10 @@ impl Endpoint {
     }
 
     /// Interrupt the work agent `to` has in progress, without ending the agent, as
-    /// [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does. Fails with
+    /// [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`. Fails with
     /// [`Error::UnknownAgent`] when no agent is running at `to`.
-    pub fn interrupt(&self, to: AgentId) -> Result<()> {
-        self.mailbox.router().interrupt(to)
+    pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
+        self.mailbox.router().interrupt(to, note)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
@@ -606,14 +622,13 @@ impl Endpoint {
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
     /// reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
     pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
-        reply(self.mailbox.router(), self.id(), to, content, false)
+        reply(self.mailbox.router(), self.id(), to, Ok(content))
     }
 
-    /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
-    /// holding `message`. Fails as [`reply`](Self::reply) does.
-    pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
-        let content = crate::content::text_content(message);
-        reply(self.mailbox.router(), self.id(), to, content, true)
+    /// Answer `to` with `error`: the requester's `request` fails with [`Error::ErrorReply`]
+    /// holding it. Fails as [`reply`](Self::reply) does.
+    pub fn reply_error(&self, to: &Delivery, error: Error) -> Result<()> {
+        reply(self.mailbox.router(), self.id(), to, Err(error))
     }
 }
 
@@ -677,6 +692,16 @@ mod tests {
         assert!(matches!(inbox.recv().await, Err(Error::Closed)));
         assert!(matches!(inbox.try_recv(), Err(Error::Closed)));
         assert!(matches!(inbox.shared.wait_for_delivery().await, Err(Error::Closed)));
+    }
+
+    #[test]
+    fn an_inbox_reads_as_closed_once_closed_with_deliveries_still_queued() {
+        let inbox = Inbox::new();
+        inbox.shared.push(delivery("queued")).unwrap();
+        assert!(!inbox.is_closed());
+        inbox.shared.close();
+        assert!(inbox.is_closed());
+        assert_eq!(inbox.try_recv().unwrap().unwrap().text(), "queued");
     }
 
     #[tokio::test]

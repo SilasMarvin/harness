@@ -915,6 +915,7 @@ name = "harness-middleware"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "harness-core",
  "harness-policies",
  "harness-testing",
@@ -947,6 +948,7 @@ name = "harness-policies"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "harness-core",
  "harness-testing",
  "schemars",
@@ -989,6 +991,7 @@ name = "harness-tools"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "harness-core",
  "harness-middleware",
  "harness-policies",
@@ -1553,7 +1556,6 @@ dependencies = [
  "serde",
  "serde_json",
  "showcase-term",
- "similar",
  "tempfile",
  "tokio",
 ]
@@ -1732,7 +1734,6 @@ dependencies = [
  "serde",
  "serde_json",
  "showcase-term",
- "similar",
  "tempfile",
  "tokio",
 ]
@@ -2045,25 +2046,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
-]
-
-[[package]]
-name = "rewind"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "harness-core",
- "harness-journal-jsonl",
- "harness-middleware",
- "harness-policies",
- "harness-testing",
- "harness-tools",
- "serde",
- "serde_json",
- "showcase-term",
- "tempfile",
- "tokio",
 ]
 
 [[package]]

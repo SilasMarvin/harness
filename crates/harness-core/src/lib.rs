@@ -4,11 +4,11 @@
 //! [`Tool`]s, and per-agent [`Middleware`]) and hands the policy a [`Session`], through which it
 //! calls the model, dispatches tool calls, and reads its inbox. [`Middleware`] wraps four
 //! operations: spawning an agent, updating its context before a model call, calling the model, and
-//! calling a tool. The [`Journal`] durably records each agent's spawn, messages, and finish so it
-//! can be resumed; agents exchange [`Delivery`]s by id through their inboxes. A subscription
-//! ([`Harness::subscribe`]) receives every [`Event`] emitted after it subscribed, unless it falls
-//! behind, when it misses events and is told how many; it never blocks an agent. Core holds no
-//! opinions: reference implementations live in other crates.
+//! calling a tool. The [`Journal`] durably records each agent's spawn, messages, completed model
+//! calls, interrupts, and finish so it can be resumed; agents exchange [`Delivery`]s by id through
+//! their inboxes. A subscription ([`Harness::subscribe`]) receives every [`Event`] emitted after
+//! it subscribed, unless it falls behind, when it misses events and is told how many; it never
+//! blocks an agent. Core holds no opinions: reference implementations live in other crates.
 //!
 //! See `docs/spec.md` in the repository for the layering, extension points, and guarantees, and
 //! `docs/architecture.md` for how the pieces fit.
@@ -86,7 +86,7 @@
 //! let agent = Agent::new(provider, Arc::new(policy)).tool(Arc::new(Adder));
 //!
 //! let harness = Harness::builder(Arc::new(NoopJournal)).build();
-//! let mut handle = harness.spawn(agent).prompt("What is 2 + 3?").execute().await?;
+//! let handle = harness.spawn(agent).prompt("What is 2 + 3?").execute().await?;
 //! assert_eq!(handle.join().await?.text(), "2 + 3 = 5");
 //! harness.shutdown().await;
 //! # Ok(())
@@ -138,6 +138,7 @@ pub use content::text_content;
 pub use context::Cx;
 pub use error::CancelCause;
 pub use error::Error;
+pub use error::Limit;
 pub use error::Result;
 pub use error::ToolError;
 pub use event::AgentFinished;
@@ -148,6 +149,7 @@ pub use event::CustomEvent;
 pub use event::DeliveryDropped;
 pub use event::DropReason;
 pub use event::Event;
+pub use event::Interrupted;
 pub use event::Lagged;
 pub use event::MessageAppended;
 pub use event::ModelAttemptFailed;
@@ -158,6 +160,7 @@ pub use event::ModelCallStarted;
 pub use event::TextDelta;
 pub use event::ThinkingDelta;
 pub use event::ToolCallCompleted;
+pub use event::ToolCallOrigin;
 pub use event::ToolCallStarted;
 pub use event::ToolInputDelta;
 pub use event::UnknownEvent;
@@ -171,6 +174,7 @@ pub use journal::Record;
 pub use journal::history;
 pub use journal::is_open;
 pub use journal::now_millis;
+pub use journal::usage;
 pub use lineage::Lineage;
 pub use mailbox::Delivery;
 pub use mailbox::Endpoint;
@@ -206,6 +210,7 @@ pub use runtime::Agent;
 pub use runtime::AgentHandle;
 pub use runtime::Harness;
 pub use runtime::HarnessBuilder;
+pub use runtime::LiveAgent;
 pub use session::HistorySnapshot;
 pub use session::Session;
 pub use spawn::Lifetime;
@@ -218,4 +223,5 @@ pub use tool::Tool;
 pub use tool::ToolOutput;
 pub use tool::ToolSet;
 pub use tool::ToolValue;
+pub use tool::Unanswered;
 pub use tool::input_schema_for;

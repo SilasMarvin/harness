@@ -5,8 +5,11 @@ use serde::Deserialize;
 use serde::Serialize;
 use uuid::Uuid;
 
-/// Unique agent identity, stable across restarts. A UUIDv7, so ids never collide and
-/// sort by creation time. Serializes as the hyphenated UUID string.
+/// Unique agent identity, stable across restarts. Serializes as the hyphenated UUID string.
+///
+/// A fresh id from [`new`](Self::new) is a UUIDv7, so fresh ids never collide and sort by
+/// creation time. An id built with `From<Uuid>` may be any UUID, such as a v5 UUID derived from a
+/// document's path, and then does not sort by creation time.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AgentId(Uuid);

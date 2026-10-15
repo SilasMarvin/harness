@@ -166,6 +166,7 @@ async fn load_returns_only_that_agents_records_in_order() {
             name: None,
             resumed: false,
             tool_use: None,
+            lifetime: None,
         }))])
         .await
         .unwrap();
@@ -275,4 +276,35 @@ async fn append_refuses_events_that_are_not_durable() {
     }
     assert!(load(&journal, agent).await.unwrap().is_empty());
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_new_agent_at_an_id_in_the_file_is_refused_including_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let spawned = |agent, resumed| {
+        Arc::new(Event::from(AgentSpawned {
+            agent,
+            lineage: Lineage::root(),
+            policy: "p".into(),
+            name: None,
+            resumed,
+            tool_use: None,
+            lifetime: None,
+        }))
+    };
+    let agent = AgentId::new();
+    {
+        let journal = JsonlJournal::open(&path).await.unwrap();
+        journal.append(&[spawned(agent, false), message(agent, "hi")]).await.unwrap();
+        let err = journal.append(&[spawned(agent, false)]).await.unwrap_err();
+        assert!(matches!(err, Error::AlreadyJournaled(a) if a == agent), "got: {err:?}");
+    }
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    let err = journal.append(&[message(agent, "more"), spawned(agent, false)]).await.unwrap_err();
+    assert!(matches!(err, Error::AlreadyJournaled(a) if a == agent), "got: {err:?}");
+    assert_eq!(load(&journal, agent).await.unwrap().len(), 2, "nothing appended");
+    journal.append(&[spawned(agent, true)]).await.unwrap();
+    let other = AgentId::new();
+    journal.append(&[spawned(other, false)]).await.unwrap();
 }

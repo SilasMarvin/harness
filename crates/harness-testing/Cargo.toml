@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Test support for harness-core: a scripted provider, simple tools, and event-bus helpers."
+readme = "README.md"
+keywords = ["llm", "agent", "testing", "mock"]
+categories = ["development-tools::testing"]
 
 [dependencies]
 harness-core  = { workspace = true }

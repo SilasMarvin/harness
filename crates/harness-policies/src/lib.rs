@@ -20,8 +20,10 @@
 //! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
 //! [`Collaborative`] back to waiting for a delivery. Each reads the history it is spawned or
 //! resumed with through [`start`] first: instructions alone are not input, a finished answer is not
-//! asked again, and, except in [`Service`], a reply that stopped short fails again. Custom policies
-//! can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
+//! asked again, and, except in [`Service`], a reply that stopped short fails again. Work an
+//! interrupt ended is not run again: resumed with no new input, [`Chat`] and [`StructuredOutput`]
+//! fail with [`Error::Interrupted`] again, and [`Service`] and [`Collaborative`] wait for a
+//! delivery. Custom policies can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
 
 mod collaborative;
 mod service;
@@ -37,6 +39,7 @@ pub use collaborative::Collaborative;
 use harness_core::Content;
 use harness_core::Delivery;
 use harness_core::Error;
+use harness_core::Limit;
 use harness_core::Message;
 use harness_core::Outcome;
 use harness_core::Policy;
@@ -47,6 +50,7 @@ use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::clone_content;
 pub use service::Service;
+pub use service::Serving;
 pub use structured::REJECTED_PROMPT;
 pub use structured::SCHEMA_PROMPT;
 pub use structured::StructuredOutput;
@@ -57,7 +61,7 @@ pub use structured::StructuredOutput;
 /// new input, is returned without calling the model, and one ending in a reply that stopped short
 /// fails as that turn did; see [`start`]. A history with no input, empty or holding only
 /// instructions, fails with [`Error::Policy`]. An interrupt fails it with
-/// [`Error::Interrupted`].
+/// [`Error::Interrupted`], and so does resuming it with no new input after one.
 #[derive(Clone, Debug)]
 pub struct Chat {
     turns: Turns,
@@ -81,6 +85,7 @@ impl Policy for Chat {
             Start::NoInput => Err(needs_prompt(session, "Chat")),
             Start::Answered(answer) => Ok(answer),
             Start::Failed(stop) => Err(Error::UnexpectedStop(stop)),
+            Start::Interrupted => Err(Error::Interrupted),
             Start::Pending { .. } => run_until_end_turn(session, &self.turns, |_| {}).await,
         }
     }
@@ -92,7 +97,7 @@ pub struct Turns {
     /// What a reply cut off at the output token limit does.
     pub on_max_tokens: OnMaxTokens,
     /// The most model calls one run of the loop makes. A reply that would need one more fails the
-    /// run with [`Error::BudgetExceeded`] naming `turns`. `None` sets no cap.
+    /// run with [`Error::BudgetExceeded`] for [`Limit::TurnsPerRun`]. `None` sets no cap.
     pub max_turns: Option<NonZeroU32>,
     /// The most tool calls run at a time for one reply.
     pub max_tool_concurrency: NonZeroUsize,
@@ -158,8 +163,9 @@ impl<'a> TurnLoop<'a> {
     /// uses, whatever the stop reason. `EndTurn` and `StopSequence` finish. A reply with tool uses
     /// continues, so the model sees their results, and so does `Pause`. `MaxTokens` does what
     /// [`Turns::on_max_tokens`] says. `Refusal`, `Other`, and a `ToolUse` stop with no tool uses
-    /// fail with [`Error::UnexpectedStop`]. A step that would continue once the run has made
-    /// [`Turns::max_turns`] model calls fails with [`Error::BudgetExceeded`] naming `turns`.
+    /// fail with [`Error::UnexpectedStop`], and `Interrupted` with [`Error::Interrupted`]. A step
+    /// that would continue once the run has made [`Turns::max_turns`] model calls fails with
+    /// [`Error::BudgetExceeded`] for [`Limit::TurnsPerRun`].
     pub async fn next_action(
         &mut self,
         session: &mut Session,
@@ -188,7 +194,7 @@ impl<'a> TurnLoop<'a> {
             && self.taken >= max.get()
         {
             let (max, spent) = (u64::from(max.get()), u64::from(self.taken));
-            return Err(Error::BudgetExceeded { limit: "turns".into(), max, spent });
+            return Err(Error::BudgetExceeded { limit: Limit::TurnsPerRun, max, spent });
         }
         if let Some(prompt) = prompt {
             session.push(Message::user(prompt.as_str())).await?;
@@ -209,6 +215,7 @@ pub enum Action {
 /// How a reply with stop reason `stop` reads, `MaxTokens` aside.
 fn action(stop: &StopReason, used_tools: bool) -> Result<Action> {
     match stop {
+        StopReason::Interrupted => Err(Error::Interrupted),
         StopReason::MaxTokens | StopReason::Refusal | StopReason::Other(_) => {
             Err(Error::UnexpectedStop(stop.clone()))
         }
@@ -227,7 +234,8 @@ pub enum Start {
     /// The history ends with a model reply that finished: its stop reason is `EndTurn` or
     /// `StopSequence`, and it has no tool uses.
     Answered(Arc<Message>),
-    /// The model has more to do: the history ends with anything but a finished or failed reply.
+    /// The model has more to do: the history ends with anything but a finished or failed reply,
+    /// and its latest work was not interrupted.
     Pending {
         /// This spawn added nothing but system messages after the [restored](Session::restored)
         /// history.
@@ -236,6 +244,9 @@ pub enum Start {
     /// The history ends with a model reply that stopped short: its stop reason is `MaxTokens`,
     /// `Refusal`, `Other`, or a `ToolUse` with no tool uses.
     Failed(StopReason),
+    /// The history's latest work ended in an interrupt and nothing was added since
+    /// ([`Session::interrupted`]), or it ends with a reply an interrupt cut off.
+    Interrupted,
 }
 
 /// Classify the history `session` holds, as a policy does when it starts: whether it has input,
@@ -245,9 +256,15 @@ pub fn start(session: &Session) -> Start {
     if history.iter().all(|m| m.role == Role::System) {
         return Start::NoInput;
     }
+    if session.interrupted() {
+        return Start::Interrupted;
+    }
     if let (Some(last), Some(reply)) = (history.last(), session.last_reply())
         && Arc::ptr_eq(last, &reply.outcome.message)
     {
+        if reply.outcome.stop == StopReason::Interrupted {
+            return Start::Interrupted;
+        }
         match action(&reply.outcome.stop, !last.tool_uses().is_empty()) {
             Ok(Action::Finish) => return Start::Answered(last.clone()),
             Ok(Action::Continue) => {}

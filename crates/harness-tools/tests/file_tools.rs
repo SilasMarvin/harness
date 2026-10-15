@@ -15,6 +15,8 @@ use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use harness_tools::WriteFileTool;
 use harness_tools::apply_edits;
+use harness_tools::resolve_path;
+use harness_tools::unified_diff;
 use serde_json::Value;
 use serde_json::json;
 
@@ -459,28 +461,59 @@ async fn a_guard_can_resolve_an_edit_and_preview_its_result() {
     let cx = Cx::for_test(&harness);
     let edit = EditFileTool::new(dir.path(), FileOptions::default()).unwrap();
     std::fs::write(dir.path().join("file"), "one\ntwo\n").unwrap();
-    let input = json!({"file_path":"file", "edits":[{"old_text":"two", "new_text":"2"}]});
+    let input = json!({"file_path":"sub/../file", "edits":[{"old_text":"two", "new_text":"2"}]});
 
     let parsed: harness_tools::EditFileInput = serde_json::from_value(input.clone()).unwrap();
-    let path = edit.resolve_path(&parsed.file_path).unwrap();
+    let path = resolve_path(&canonical, &parsed.file_path).unwrap();
     assert_eq!(path, canonical.join("file"));
-    let preview =
-        apply_edits(&std::fs::read_to_string(&path).unwrap(), &parsed.edits, 1024).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    let preview = apply_edits(&before, &parsed.edits, 1024).unwrap();
     assert_eq!(preview, "one\n2\n");
 
-    edit.invoke(input, cx).await.unwrap();
+    let out = edit.invoke(input, cx).await.unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), preview);
-    for resolved in [
-        ReadFileTool::new(dir.path(), ReadFileOptions::default())
-            .unwrap()
-            .resolve_path("file".as_ref())
-            .unwrap(),
-        WriteFileTool::new(dir.path(), FileOptions::default())
-            .unwrap()
-            .resolve_path("file".as_ref())
-            .unwrap(),
-    ] {
-        assert_eq!(resolved, path);
+    assert_eq!(structured(&out)["path"], path.display().to_string());
+    assert_eq!(structured(&out)["diff"], unified_diff("sub/../file", &before, &preview));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn write_returns_a_diff_from_the_previous_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let cx = Cx::for_test(&harness);
+    let write = WriteFileTool::new(dir.path(), FileOptions { max_file_bytes: 8 }).unwrap();
+
+    let out = write.invoke(json!({"file_path":"./f", "content":"a\nb\n"}), cx.clone()).await;
+    assert_eq!(structured(&out.unwrap())["diff"], Value::Null, "a new file has no diff");
+    let out = write.invoke(json!({"file_path":"f", "content":"a\nc\n"}), cx.clone()).await;
+    assert_eq!(structured(&out.unwrap())["diff"], "--- f\n+++ f\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n");
+    let out = write.invoke(json!({"file_path":"f", "content":"a\nc\n"}), cx.clone()).await;
+    assert_eq!(structured(&out.unwrap())["diff"], "");
+
+    std::fs::write(dir.path().join("binary"), [0xff]).unwrap();
+    std::fs::write(dir.path().join("large"), "123456789").unwrap();
+    for name in ["binary", "large"] {
+        let out = write.invoke(json!({"file_path":name, "content":"text"}), cx.clone()).await;
+        assert_eq!(structured(&out.unwrap())["diff"], Value::Null, "{name}");
+        assert_eq!(std::fs::read_to_string(dir.path().join(name)).unwrap(), "text");
     }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_tools_normalise_dot_dot_without_creating_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let canonical = dir.path().canonicalize().unwrap();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let cx = Cx::for_test(&harness);
+    let write = WriteFileTool::new(dir.path(), FileOptions::default()).unwrap();
+    let read = ReadFileTool::new(dir.path(), ReadFileOptions::default()).unwrap();
+
+    let out = write.invoke(json!({"file_path":"missing/../f", "content":"x\n"}), cx.clone()).await;
+    assert_eq!(structured(&out.unwrap())["path"], canonical.join("f").display().to_string());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let page = read.invoke(json!({"file_path":"missing/./../f"}), cx).await.unwrap();
+    assert!(page.to_string().contains("x"), "{page:?}");
     harness.shutdown().await;
 }

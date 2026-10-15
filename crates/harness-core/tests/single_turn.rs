@@ -20,7 +20,7 @@ async fn single_turn_no_tools() {
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop));
-    let mut handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
 
     let texts: Vec<String> = msg
@@ -40,7 +40,7 @@ async fn chat_emits_expected_event_sequence() {
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
 
     let agent = Agent::new(provider, Arc::new(ToolLoop));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
     let kinds: Vec<&str> = events.iter().map(|e| e.tag()).collect();
@@ -67,7 +67,7 @@ async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
     let harness = Harness::builder(journal.clone()).build();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
     handle.join().await.unwrap();
 
@@ -89,7 +89,7 @@ async fn each_attempt_reports_the_providers_model() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(ToolLoop));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
 
@@ -118,7 +118,7 @@ async fn the_handle_sums_the_agents_model_calls() {
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
 
     let expected = harness_core::AgentUsage { model_calls: 2, tokens: usage(15, 3, 7) };

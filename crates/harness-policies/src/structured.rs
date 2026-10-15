@@ -37,7 +37,8 @@ type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send +
 /// [`check`](Self::check). A reply wrapped in a single Markdown code fence is accepted. A reply
 /// that fails is kept in history and answered with a user message, [`REJECTED_PROMPT`] with the
 /// reason in it, and the agent continues. After `max_attempts` failed replies the agent fails with
-/// [`Error::Policy`]. An interrupt fails it with [`Error::Interrupted`].
+/// [`Error::Policy`]. An interrupt fails it with [`Error::Interrupted`], and so does resuming it
+/// with no new input after one.
 ///
 /// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message,
 /// [`SCHEMA_PROMPT`] with the schema in it, added to every request; the history does not keep it.
@@ -45,7 +46,7 @@ type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send +
 /// tells the model nothing: describe the shape `T` must have in the agent's instructions or prompt.
 ///
 /// The agent's result is the accepted reply; read the value from it with
-/// [`parse`](Self::parse).
+/// [`parse(&reply.text())`](Self::parse).
 pub struct StructuredOutput<T> {
     check: Option<Box<Check<T>>>,
     max_attempts: NonZeroU32,
@@ -89,13 +90,15 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
         self
     }
 
-    /// The value in `message`'s text, read as the policy reads a reply.
-    pub fn parse(message: &Message) -> serde_json::Result<T> {
-        serde_json::from_str(unfenced(&message.text()))
+    /// The value in `text`, read as the policy reads a reply's text ([`Message::text`]): trimmed,
+    /// and unwrapped from a single Markdown code fence. Pass `reply.text()` for an agent's result
+    /// or `delivery.text()` for a request's reply.
+    pub fn parse(text: &str) -> serde_json::Result<T> {
+        serde_json::from_str(unfenced(text))
     }
 
     fn accept(&self, message: &Message, session: &Session) -> std::result::Result<(), String> {
-        let value = Self::parse(message)
+        let value = Self::parse(&message.text())
             .map_err(|e| format!("it is not valid JSON of the required shape ({e})"))?;
         match &self.check {
             Some(check) => check(&value, session),
@@ -115,6 +118,7 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
             Start::NoInput => return Err(needs_prompt(session, "StructuredOutput")),
             Start::Answered(answer) => Some(answer),
             Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
+            Start::Interrupted => return Err(Error::Interrupted),
             Start::Pending { .. } => None,
         };
         let mut attempts = 0;

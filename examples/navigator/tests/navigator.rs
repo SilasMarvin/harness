@@ -158,3 +158,23 @@ async fn a_note_after_the_final_answer_reopens_the_driver() {
     let money = std::fs::read_to_string(repo.path().join("ledger/money.py")).unwrap();
     assert_eq!(money, "\"\"\"An amount in whole cents.\"\"\"\n");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_reaches_the_navigator_as_a_diff_from_empty() {
+    let repo = repo();
+    let write = json!({"file_path": "ledger/csv.py", "content": "import csv\n"});
+    let driver = Arc::new(ScriptedProvider::new([
+        Step::tool_call("w1", "write_file", write),
+        Step::text("done"),
+    ]));
+    let navigator = Arc::new(ScriptedProvider::new([Step::text("ok"), Step::text("ok")]));
+
+    let report = pair(repo.path(), driver, navigator.clone()).await;
+
+    let requests = navigator.requests();
+    let seen = requests.iter().flat_map(|r| &r.messages).map(|m| m.text());
+    let seen = seen.collect::<Vec<_>>().join("\n");
+    assert!(seen.contains("Edit 1, to ledger/csv.py:"), "{seen}");
+    assert!(seen.contains("+++ ledger/csv.py\n@@ -0,0 +1 @@\n+import csv\n"), "{seen}");
+    assert_eq!(report.edits, 1);
+}

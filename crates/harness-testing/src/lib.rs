@@ -84,6 +84,8 @@ struct Reply {
     tool_uses: Vec<ToolUse>,
     usage: Usage,
     stop: Option<StopReason>,
+    /// Stream this many characters of the text, then never finish.
+    stall_after: Option<usize>,
 }
 
 impl Step {
@@ -143,6 +145,17 @@ impl Step {
         self
     }
 
+    /// Stream the first `chars` characters of this reply's text, one delta per character, then
+    /// never finish: the call runs until it is stopped.
+    ///
+    /// # Panics
+    ///
+    /// On an error step.
+    pub fn stall_after(mut self, chars: usize) -> Self {
+        self.reply_mut("stall_after").stall_after = Some(chars);
+        self
+    }
+
     /// Hold this step until `ready` completes: the call's stream yields nothing before then. The
     /// call's request is recorded when the call is made.
     pub fn after(mut self, ready: impl Future<Output = ()> + Send + 'static) -> Self {
@@ -179,6 +192,7 @@ impl Step {
                 tool_uses,
                 usage: Usage::default(),
                 stop: None,
+                stall_after: None,
             }),
             gate: None,
         }
@@ -192,18 +206,33 @@ impl Step {
     }
 
     fn into_stream(self) -> BoxStream<'static, ProviderEvent> {
-        let events = futures::stream::iter(Self::events(self.kind));
+        let events = match Self::stalled(&self.kind) {
+            Some(streamed) => {
+                futures::stream::iter(streamed).chain(futures::stream::pending()).boxed()
+            }
+            None => futures::stream::iter(Self::events(self.kind)).boxed(),
+        };
         match self.gate {
             None => events.boxed(),
             Some(Gate(ready)) => ready.map(|()| events).flatten_stream().boxed(),
         }
     }
 
-    fn events(kind: StepKind) -> Vec<ProviderEvent> {
-        let Reply { text, streamed, input_piece, tool_uses, usage, stop } = match kind {
-            StepKind::Error(error) => return vec![ProviderEvent::Error(error)],
-            StepKind::Reply(reply) => reply,
+    /// The deltas a reply that stalls streams.
+    fn stalled(kind: &StepKind) -> Option<Vec<ProviderEvent>> {
+        let StepKind::Reply(Reply { text, stall_after: Some(chars), .. }) = kind else {
+            return None;
         };
+        let text = text.as_deref().unwrap_or_default().chars().take(*chars);
+        Some(text.map(|c| ProviderEvent::Delta(Delta::Text(c.into()))).collect())
+    }
+
+    fn events(kind: StepKind) -> Vec<ProviderEvent> {
+        let Reply { text, streamed, input_piece, tool_uses, usage, stop, stall_after: _ } =
+            match kind {
+                StepKind::Error(error) => return vec![ProviderEvent::Error(error)],
+                StepKind::Reply(reply) => reply,
+            };
         let mut events = Vec::new();
         let mut content: Content = Vec::new();
         if let Some(text) = text.filter(|t| !t.is_empty()) {
@@ -407,7 +436,8 @@ impl MemoryJournal {
 #[async_trait]
 impl Journal for MemoryJournal {
     /// Fails with [`Error::Journal`], storing nothing, for an event that is not durable or that
-    /// belongs to no agent.
+    /// belongs to no agent, and with [`Error::AlreadyJournaled`] for a new agent's
+    /// `AgentSpawned` when it holds a record of that agent.
     async fn append(&self, events: &[Arc<Event>]) -> harness_core::Result<()> {
         for event in events {
             let refuse = |why: &str| {
@@ -423,13 +453,21 @@ impl Journal for MemoryJournal {
                 return Err(refuse("is not durable"));
             }
         }
+        let mut records = self.records.lock().unwrap();
+        for event in events {
+            if let Event::AgentSpawned(spawned) = &**event
+                && !spawned.resumed
+                && records.iter().any(|r| r.event.agent() == Some(spawned.agent))
+            {
+                return Err(Error::AlreadyJournaled(spawned.agent));
+            }
+        }
         if let Some(remaining) = self.remaining_appends.lock().unwrap().as_mut() {
             if *remaining == 0 {
                 return Err(Error::Journal("MemoryJournal: injected failure".into()));
             }
             *remaining -= 1;
         }
-        let mut records = self.records.lock().unwrap();
         let ts_millis = harness_core::now_millis();
         for event in events {
             let seq = records.len() as u64;
@@ -653,6 +691,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_step_streams_its_first_characters_and_never_finishes() {
+        let provider = ScriptedProvider::new([Step::text("hello world").stall_after(5)]);
+        let mut stream = provider.complete(request("a"));
+        let mut text = String::new();
+        for _ in 0..5 {
+            match stream.next().now_or_never() {
+                Some(Some(ProviderEvent::Delta(Delta::Text(t)))) => text.push_str(&t),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(text, "hello");
+        assert!(stream.next().now_or_never().is_none());
+    }
+
+    #[test]
     fn a_tool_input_streams_in_pieces_that_concatenate_to_its_json() {
         let input = serde_json::json!({"path": "a/b"});
         let step = Step::tool_call("t1", "read", input.clone()).streamed(NonZeroUsize::new(4));
@@ -675,7 +728,8 @@ mod tests {
 
     #[test]
     fn a_reply_setter_on_an_error_step_panics() {
-        let setters: [fn(Step) -> Step; 4] = [
+        let setters: [fn(Step) -> Step; 5] = [
+            |step| step.stall_after(1),
             |step| step.with_text("x"),
             |step| step.streamed(None),
             |step| step.usage(Usage::default()),

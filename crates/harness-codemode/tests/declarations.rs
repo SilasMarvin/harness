@@ -313,7 +313,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     let description = description(corpus()[1..5].to_vec());
     let read_file = r#"declare const tools: {
   read_file(args: {
-    // File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.
+    // File path, absolute or relative to the configured working directory. `.` and `..` are resolved by name, without following symlinks; no ~ or environment-variable expansion.
     file_path: string;
     // Line number to start reading from (0-indexed)
     // @integer @minimum 0 @default 0
@@ -348,7 +348,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
 };"#;
     let edit = r#"declare const tools: {
   edit(args: {
-    // File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.
+    // File path, absolute or relative to the configured working directory. `.` and `..` are resolved by name, without following symlinks; no ~ or environment-variable expansion.
     file_path: string;
     // One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.
     // @minItems 1
@@ -368,7 +368,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
 };"#;
     let write_file = r#"declare const tools: {
   write_file(args: {
-    // File path, absolute or relative to the configured working directory. Used literally; no ~ or environment-variable expansion.
+    // File path, absolute or relative to the configured working directory. `.` and `..` are resolved by name, without following symlinks; no ~ or environment-variable expansion.
     file_path: string;
     // Complete UTF-8 file contents.
     content: string;
@@ -378,6 +378,8 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     // The UTF-8 byte count written.
     // @integer @minimum 0
     bytes_written: number;
+    // A unified diff from the file's previous contents to the written ones, labelled with the `file_path` the call gave. Null for a new file, and when the previous contents were not UTF-8 text within the file size limit.
+    diff: string | null;
   }>;
 };"#;
     for (name, expected) in

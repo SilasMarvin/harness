@@ -1,7 +1,6 @@
 //! `read_file`: page through a UTF-8 text file.
 
 use std::fmt::Write as _;
-use std::path::Path;
 use std::path::PathBuf;
 
 use harness_core::Cx;
@@ -41,8 +40,8 @@ const LINE_TRUNCATED_SUFFIX: &str = "… [line truncated, output cap hit]";
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadFileInput {
-    /// File path, absolute or relative to the configured working directory. Used literally; no ~
-    /// or environment-variable expansion.
+    /// File path, absolute or relative to the configured working directory. `.` and `..` are
+    /// resolved by name, without following symlinks; no ~ or environment-variable expansion.
     pub file_path: PathBuf,
     /// Line number to start reading from (0-indexed)
     #[serde(default)]
@@ -82,7 +81,9 @@ impl Default for ReadFileOptions {
 }
 
 impl ReadFileTool {
-    /// Creates an unconfined reader with an absolute working directory and `options`.
+    /// Creates an unconfined reader with an absolute working directory and `options`. A call reads
+    /// the path [`resolve_path`](crate::resolve_path) gives for its `file_path` against the
+    /// canonical form of `cwd`.
     pub fn new(cwd: impl Into<PathBuf>, options: ReadFileOptions) -> Result<Self, BuildError> {
         options.files.validate()?;
         if options.max_lines == 0 || options.max_output_bytes < 128 {
@@ -92,12 +93,6 @@ impl ReadFileTool {
         }
         let description = description(&options);
         Ok(Self { cwd: crate::filesystem::working_directory(cwd.into())?, options, description })
-    }
-
-    /// The path a call with `file_path` acts on: an absolute path as given, a relative one joined
-    /// to the canonical working directory. Fails as the call would for any other path.
-    pub fn resolve_path(&self, file_path: &Path) -> Result<PathBuf, ToolError> {
-        crate::filesystem::resolve_path(&self.cwd, file_path)
     }
 }
 
@@ -129,7 +124,7 @@ impl Tool for ReadFileTool {
             )));
         }
         read_file_with_options(
-            self.resolve_path(&file_path)?,
+            crate::resolve_path(&self.cwd, &file_path)?,
             offset,
             limit,
             cx.cancel_token(),

@@ -212,13 +212,24 @@ pub struct ErrorPayload {
     pub message: String,
 }
 
-/// `delta` payload of a `content_block_delta` event.
+/// `delta` payload of a `content_block_delta` event. A delta of a type not listed here, such as
+/// `citations_delta`, parses as `Unknown`.
 #[derive(Debug, Serialize, Deserialize)]
 #[allow(clippy::enum_variant_names)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentDelta {
-    TextDelta { text: String },
-    InputJsonDelta { partial_json: String },
-    ThinkingDelta { thinking: String },
-    SignatureDelta { signature: String },
+    TextDelta {
+        text: String,
+    },
+    InputJsonDelta {
+        partial_json: String,
+    },
+    ThinkingDelta {
+        thinking: String,
+    },
+    SignatureDelta {
+        signature: String,
+    },
+    #[serde(other)]
+    Unknown,
 }

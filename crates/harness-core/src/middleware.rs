@@ -26,10 +26,13 @@ use crate::provider::Provider;
 use crate::provider::Request;
 use crate::provider::StopReason;
 use crate::provider::Usage;
+use crate::provider::UsageMeter;
 use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::LiveReservation;
 use crate::runtime::RuntimeShared;
+use crate::spawn::Lifetime;
+use crate::spawn::ResumeRead;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
@@ -118,13 +121,19 @@ pub struct SpawnReq {
     /// `AgentSpawned`. For a resumed agent they follow the resumed history.
     pub(crate) seed: Vec<Arc<Message>>,
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
-    pub(crate) repair: Option<Arc<Message>>,
+    /// For a resumed agent, the tool uses its history left unanswered.
+    pub(crate) unanswered: Vec<ToolUse>,
     pub(crate) resumed_turn: Option<u32>,
-    /// For a resumed agent, the sequence of the last journal record its history was read from.
-    pub(crate) resumed_through: Option<u64>,
+    /// For a resumed agent, the journal records its history was read from.
+    pub(crate) resumed_read: Option<ResumeRead>,
+    /// For a resumed agent, whether its journal ends in an interrupt with nothing appended after.
+    pub(crate) resumed_interrupted: bool,
     pub(crate) last_reply: Option<LastReply>,
     pub(crate) lineage: Lineage,
+    pub(crate) lifetime: Lifetime,
     pub(crate) tool_use: Option<String>,
+    /// The usage of the parent the new agent's model calls also count toward.
+    pub(crate) parent_usage: Option<Arc<UsageMeter>>,
     pub(crate) live_agents: usize,
     pub(crate) inbox: Option<Mailbox>,
     pub(crate) parent_scope: CancelScope,
@@ -139,6 +148,17 @@ impl SpawnReq {
     /// The new agent's ancestors, nearest first. Reported as `AgentSpawned::lineage`.
     pub fn lineage(&self) -> &Lineage {
         &self.lineage
+    }
+
+    /// The name of [`agent`](Self::agent) as it stands, if it has one. Reported as
+    /// `AgentSpawned::name`.
+    pub fn name(&self) -> Option<&str> {
+        self.agent.name.as_deref()
+    }
+
+    /// What will end the new agent. Reported as `AgentSpawned::lifetime`.
+    pub fn lifetime(&self) -> Lifetime {
+        self.lifetime
     }
 
     /// Live agents in this runtime, counting the one being spawned. Its slot is reserved before

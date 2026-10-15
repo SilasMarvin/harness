@@ -1,9 +1,9 @@
 //! SSE event → `ProviderEvent` assembly.
 //!
-//! Drives a stream of SSE events into the harness `ProviderEvent` stream. Unknown event types are
-//! skipped. A block of an unknown type is kept as an [`UnknownBlock`]; `input_json_delta`s build
-//! its `input` field, as for `tool_use`. Anything else the assembler does not understand (an
-//! unknown delta type, a delta that does not match its block, or a missing stop reason) ends the
+//! Drives a stream of SSE events into the harness `ProviderEvent` stream. Unknown event types and
+//! unknown delta types are skipped. A block of an unknown type is kept as an [`UnknownBlock`];
+//! `input_json_delta`s build its `input` field, as for `tool_use`. Anything else the assembler
+//! does not understand (a delta that does not match its block, or a missing stop reason) ends the
 //! stream with an error.
 
 use futures::stream::Stream;
@@ -70,6 +70,7 @@ where
                     }
                     blocks[index] = Some(block);
                 }
+                StreamEvent::ContentBlockDelta { delta: ContentDelta::Unknown, .. } => {}
                 StreamEvent::ContentBlockDelta { index, delta } => {
                     match &delta {
                         ContentDelta::TextDelta { text } => {
@@ -140,8 +141,13 @@ where
 
 fn stop_reason_of(s: String) -> StopReason {
     match s.as_str() {
+        "end_turn" => StopReason::EndTurn,
+        "tool_use" => StopReason::ToolUse,
+        "max_tokens" => StopReason::MaxTokens,
+        "stop_sequence" => StopReason::StopSequence,
+        "refusal" => StopReason::Refusal,
         "pause_turn" => StopReason::Pause,
-        _ => StopReason::from(s),
+        _ => StopReason::Other(s),
     }
 }
 

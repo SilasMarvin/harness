@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde::Deserialize;
@@ -14,11 +16,15 @@ use crate::content::Content;
 use crate::content::Image;
 use crate::content::Json;
 use crate::content::Text;
+use crate::content::ToolUse;
 use crate::content::render_text;
 use crate::context::Cx;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::event::Event;
+use crate::id::AgentId;
+use crate::journal::Journal;
 use crate::provider::ToolSpec;
 
 /// A function the model can call, over Rust types. Its input and output schemas are derived from
@@ -92,6 +98,68 @@ pub trait Tool: Send + Sync + 'static {
         input: Self::Input,
         cx: Cx,
     ) -> impl Future<Output = Result<Self::Output, ToolError>> + Send;
+    /// The result of a call to this tool that a resumed agent's journal left unanswered, read
+    /// before the agent runs. `None` answers it with an `interrupted` error result, and so does
+    /// a [`ToolError::Cancelled`]. It runs while the agent is being resumed, so it must only read
+    /// the journal. A tool that records its result with [`Cx::record`] can return it from there.
+    /// The default returns `None`.
+    fn recover(
+        &self,
+        call: Unanswered,
+    ) -> impl Future<Output = Option<Result<Self::Output, ToolError>>> + Send {
+        drop(call);
+        std::future::ready(None)
+    }
+}
+
+/// A call that a resumed agent's journal left unanswered, as when the process stopped while it
+/// ran, passed to [`Tool::recover`].
+pub struct Unanswered {
+    pub(crate) agent: AgentId,
+    pub(crate) tool_use: ToolUse,
+    pub(crate) journal: Arc<dyn Journal>,
+}
+
+impl Unanswered {
+    /// The resumed agent.
+    pub fn agent(&self) -> AgentId {
+        self.agent
+    }
+
+    /// The tool use the call answers.
+    pub fn tool_use(&self) -> &ToolUse {
+        &self.tool_use
+    }
+
+    /// The runtime's journal.
+    pub fn journal(&self) -> &Arc<dyn Journal> {
+        &self.journal
+    }
+
+    /// The sub-agents the call spawned: every agent whose first `AgentSpawned` names the resumed
+    /// agent as its parent and this tool use as its `tool_use`, in the order of their first
+    /// record. Reads every agent's records.
+    pub fn sub_agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        let (journal, parent, tool_use) =
+            (self.journal.clone(), self.agent, self.tool_use.id.clone());
+        Box::pin(async_stream::try_stream! {
+            let mut agents = journal.agents();
+            while let Some(agent) = agents.next().await {
+                let agent = agent?;
+                let mut records = journal.load(agent);
+                while let Some(record) = records.next().await {
+                    if let Event::AgentSpawned(spawned) = &*record?.event {
+                        if spawned.lineage.parent() == Some(parent)
+                            && spawned.tool_use.as_deref() == Some(tool_use.as_str())
+                        {
+                            yield agent;
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+    }
 }
 
 /// The input of a tool that takes no arguments: an empty JSON object. It rejects unknown fields,
@@ -446,6 +514,11 @@ pub trait DynTool: Send + Sync {
     /// Run the tool. A [`ToolError::Failed`] is the error result its caller sees: the model, or
     /// a tool that called it with [`Cx::invoke_tool`].
     async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError>;
+    /// See [`Tool::recover`]. The default returns `None`.
+    async fn recover(&self, call: Unanswered) -> Option<Result<ToolValue, ToolError>> {
+        drop(call);
+        None
+    }
 }
 
 #[async_trait]
@@ -464,6 +537,9 @@ impl<T: Tool> DynTool for T {
         let input = serde_json::from_value(input)
             .map_err(|e| ToolError::message(format!("invalid arguments: {e}")))?;
         self.call(input, cx).await?.into_value()
+    }
+    async fn recover(&self, call: Unanswered) -> Option<Result<ToolValue, ToolError>> {
+        Tool::recover(self, call).await.map(|r| r.and_then(ToolOutput::into_value))
     }
 }
 

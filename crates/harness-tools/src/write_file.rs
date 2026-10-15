@@ -1,5 +1,4 @@
 //! Create or replace UTF-8 files with an atomic rename.
-use std::path::Path;
 use std::path::PathBuf;
 
 use harness_core::Cx;
@@ -13,10 +12,12 @@ use crate::BuildError;
 use crate::FileOptions;
 use crate::error::invalid_arguments;
 use crate::filesystem;
+use crate::resolve_path;
+use crate::unified_diff;
 
 fn description(options: &FileOptions) -> String {
     format!(
-        "Create or replace a UTF-8 file with the complete supplied content, of at most {}. Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path and UTF-8 byte count. External writers are not coordinated.",
+        "Create or replace a UTF-8 file with the complete supplied content, of at most {}. Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path, the UTF-8 byte count, and a unified diff from the previous contents, which is null for a new file and when the previous contents could not be read as text. External writers are not coordinated.",
         crate::byte_size(options.max_file_bytes),
     )
 }
@@ -37,17 +38,12 @@ pub struct WriteFileTool {
 }
 
 impl WriteFileTool {
-    /// Creates a writer with an absolute working directory and `options`.
+    /// Creates a writer with an absolute working directory and `options`. A call writes the path
+    /// [`resolve_path`] gives for its `file_path` against the canonical form of `cwd`.
     pub fn new(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, BuildError> {
         options.validate()?;
         let description = description(&options);
         Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options, description })
-    }
-
-    /// The path a call with `file_path` acts on: an absolute path as given, a relative one joined
-    /// to the canonical working directory. Fails as the call would for any other path.
-    pub fn resolve_path(&self, file_path: &Path) -> Result<PathBuf, ToolError> {
-        filesystem::resolve_path(&self.cwd, file_path)
     }
 }
 
@@ -55,8 +51,8 @@ impl WriteFileTool {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteFileInput {
-    /// File path, absolute or relative to the configured working directory. Used literally; no ~
-    /// or environment-variable expansion.
+    /// File path, absolute or relative to the configured working directory. `.` and `..` are
+    /// resolved by name, without following symlinks; no ~ or environment-variable expansion.
     pub file_path: PathBuf,
     /// Complete UTF-8 file contents.
     pub content: String,
@@ -69,6 +65,10 @@ pub struct WriteFileOutput {
     pub path: String,
     /// The UTF-8 byte count written.
     pub bytes_written: usize,
+    /// A unified diff from the file's previous contents to the written ones, labelled with the
+    /// `file_path` the call gave. Null for a new file, and when the previous contents were not
+    /// UTF-8 text within the file size limit.
+    pub diff: Option<String>,
 }
 
 impl Tool for WriteFileTool {
@@ -85,15 +85,23 @@ impl Tool for WriteFileTool {
 
     async fn call(&self, input: WriteFileInput, cx: Cx) -> Result<WriteFileOutput, ToolError> {
         let WriteFileInput { file_path, content } = input;
-        let path = self.resolve_path(&file_path)?;
-        filesystem::check_size(&path, content.len(), self.options.max_file_bytes)?;
+        let path = resolve_path(&self.cwd, &file_path)?;
+        let label = file_path.display().to_string();
+        let max_bytes = self.options.max_file_bytes;
+        filesystem::check_size(&path, content.len(), max_bytes)?;
         filesystem::mutate(cx.cancel_token(), move |cancel| {
             let parent =
                 path.parent().ok_or_else(|| invalid_arguments("file path must have a parent"))?;
             std::fs::create_dir_all(parent)
                 .map_err(|e| filesystem::io_error("create directory", parent, e))?;
+            let previous = filesystem::read_text(&path, max_bytes).ok();
+            filesystem::check_cancel(&cancel)?;
             filesystem::atomic_write(&path, content.as_bytes(), &cancel)?;
-            Ok(WriteFileOutput { path: path.display().to_string(), bytes_written: content.len() })
+            Ok(WriteFileOutput {
+                path: path.display().to_string(),
+                bytes_written: content.len(),
+                diff: previous.map(|previous| unified_diff(&label, &previous, &content)),
+            })
         })
         .await
     }

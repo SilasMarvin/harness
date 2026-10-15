@@ -11,6 +11,7 @@
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -42,10 +43,11 @@ use harness_tools::ReadFileTool;
 use harness_tools::WriteFileInput;
 use harness_tools::WriteFileTool;
 use harness_tools::apply_edits;
+use harness_tools::resolve_path;
+use harness_tools::unified_diff;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use similar::TextDiff;
 use tokio::sync::Mutex;
 
 /// The judge agent's name.
@@ -205,8 +207,8 @@ pub struct Guard {
     plan: Arc<Mutex<Plan>>,
     task: String,
     judge: Arc<dyn Provider>,
-    edit: Arc<EditFileTool>,
-    write: Arc<WriteFileTool>,
+    /// The canonical directory the file tools work in.
+    root: PathBuf,
 }
 
 impl Guard {
@@ -241,7 +243,7 @@ impl Guard {
             let judge = self.judge_agent(plan.steps.len());
             let reply =
                 cx.spawn(judge, Lifetime::Call).prompt(prompt).execute().await?.join().await?;
-            Ok::<_, anyhow::Error>(StructuredOutput::<Verdict>::parse(&reply)?)
+            Ok::<_, anyhow::Error>(StructuredOutput::<Verdict>::parse(&reply.text())?)
         };
         judged.await.unwrap_or_else(|e| Verdict {
             changes: vec![Change { what: "unknown: the judge failed".into(), step: None }],
@@ -261,23 +263,26 @@ impl Guard {
             }
             "edit" => {
                 let EditFileInput { file_path, edits } = serde_json::from_value(input).ok()?;
-                let current = std::fs::read_to_string(self.edit.resolve_path(&file_path).ok()?);
+                let current = std::fs::read_to_string(resolve_path(&self.root, &file_path).ok()?);
                 let current = current.ok()?;
                 let edited = apply_edits(&current, &edits, FileOptions::default().max_file_bytes);
-                let diff = diff(&current, &edited.ok()?);
                 let path = file_path.display().to_string();
+                let diff = diff(&path, &current, &edited.ok()?);
                 Some((path.clone(), format!("tool: edit\nfile: {path}\n```diff\n{diff}```")))
             }
             "write_file" => {
                 let WriteFileInput { file_path, content } = serde_json::from_value(input).ok()?;
-                let path = self.write.resolve_path(&file_path).ok()?;
-                let change = match std::fs::read_to_string(path) {
-                    Ok(current) => {
-                        format!("replacing the file:\n```diff\n{}```", diff(&current, &content))
-                    }
-                    Err(_) => format!("a new file:\n```\n{}\n```", clip(&content)),
-                };
                 let path = file_path.display().to_string();
+                let change =
+                    match std::fs::read_to_string(resolve_path(&self.root, &file_path).ok()?) {
+                        Ok(current) => {
+                            format!(
+                                "replacing the file:\n```diff\n{}```",
+                                diff(&path, &current, &content)
+                            )
+                        }
+                        Err(_) => format!("a new file:\n```\n{}\n```", clip(&content)),
+                    };
                 Some((path.clone(), format!("tool: write_file\nfile: {path}\n{change}")))
             }
             _ => None,
@@ -369,15 +374,8 @@ pub fn coder(
     plan: Arc<Mutex<Plan>>,
     reviewer: Arc<dyn Reviewer>,
 ) -> anyhow::Result<Agent> {
-    let edit = Arc::new(EditFileTool::new(root, FileOptions::default())?);
-    let write = Arc::new(WriteFileTool::new(root, FileOptions::default())?);
-    let guard = Guard {
-        plan: plan.clone(),
-        task: task.to_string(),
-        judge,
-        edit: edit.clone(),
-        write: write.clone(),
-    };
+    let guard =
+        Guard { plan: plan.clone(), task: task.to_string(), judge, root: root.canonicalize()? };
     let on_max_tokens = OnMaxTokens::Continue {
         in_a_row: NonZeroU32::new(3).unwrap(),
         prompt: CONTINUE_PROMPT.into(),
@@ -386,8 +384,8 @@ pub fn coder(
         .name(CODER)
         .instructions(CODER_INSTRUCTIONS)
         .tool(Arc::new(ReadFileTool::new(root, ReadFileOptions::default())?))
-        .tool(write)
-        .tool(edit)
+        .tool(Arc::new(WriteFileTool::new(root, FileOptions::default())?))
+        .tool(Arc::new(EditFileTool::new(root, FileOptions::default())?))
         .tool(Arc::new(BashTool::new(root, BashOptions::default())?))
         .tool(Arc::new(AmendPlan { plan, reviewer }))
         .layer_tool(Arc::new(guard)))
@@ -406,9 +404,9 @@ fn turns(on_max_tokens: OnMaxTokens, max: u32) -> Turns {
     }
 }
 
-/// `old` to `new` as a unified diff, cut to [`MAX_SHOWN`] characters.
-fn diff(old: &str, new: &str) -> String {
-    clip(&TextDiff::from_lines(old, new).unified_diff().to_string()).to_string()
+/// `old` to `new` as a unified diff labelled `label`, cut to [`MAX_SHOWN`] characters.
+fn diff(label: &str, old: &str, new: &str) -> String {
+    clip(&unified_diff(label, old, new)).to_string()
 }
 
 /// `text` cut to [`MAX_SHOWN`] characters.

@@ -36,7 +36,7 @@ async fn every_reference_policy_runs_context_layers_before_sampling() {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let provider = Arc::new(ScriptedProvider::new([harness_testing::Step::text("{}")]));
-        let mut handle = harness
+        let handle = harness
             .spawn(
                 Agent::new(provider.clone(), policy)
                     .layer_context(Arc::new(CountPreparation(count.clone()))),

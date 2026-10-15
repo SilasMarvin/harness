@@ -130,7 +130,7 @@ async fn cancelling_the_lead_cancels_its_children() {
         lead(Arc::new(ScriptedProvider::new([])), FanOut::new(n, template, Chat::new(turns())));
 
     let (harness, mut events) = harness();
-    let mut lead = harness.spawn(lead).execute().await.unwrap();
+    let lead = harness.spawn(lead).execute().await.unwrap();
     harness.endpoint().send(lead.id(), text_content("Go.")).unwrap();
     let mut sleeping = 0;
     while sleeping < n {
@@ -199,8 +199,8 @@ async fn in_the_code_preset_the_pick_lands_and_the_worktrees_go() {
     let (harness, _) = harness();
     let lead = harness.spawn(lead).execute().await.unwrap();
     let reply = harness.endpoint().request(lead.id(), text_content("Say ok."), WAIT).await.unwrap();
-    let message = harness_core::Message::assistant(reply.text());
-    let ranking = harness_policies::StructuredOutput::<code::Ranking>::parse(&message).unwrap();
+    let ranking =
+        harness_policies::StructuredOutput::<code::Ranking>::parse(&reply.text()).unwrap();
     assert_eq!(ranking.top[0].variant, 3);
 
     let brief = last_user(&lead_model.requests()[0]);

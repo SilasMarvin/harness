@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "examples/*"]
-exclude = ["examples/playground", "examples/showcase-fixture", "guests/codemode"]
+exclude = ["examples/showcase-fixture", "guests/codemode"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,14 +13,14 @@ rust-version = "1.99"
 [workspace.dependencies]
 harness-core        = { path = "crates/harness-core", version = "0.1.0" }
 harness-testing     = { path = "crates/harness-testing", version = "0.1.0" }
-harness-anthropic   = { path = "crates/harness-anthropic" }
-harness-openai      = { path = "crates/harness-openai" }
+harness-anthropic   = { path = "crates/harness-anthropic", version = "0.1.0" }
+harness-openai      = { path = "crates/harness-openai", version = "0.1.0" }
 harness-middleware  = { path = "crates/harness-middleware", version = "0.1.0" }
 harness-policies    = { path = "crates/harness-policies", version = "0.1.0" }
-harness-journal-jsonl = { path = "crates/harness-journal-jsonl" }
-harness-journal-sqlite = { path = "crates/harness-journal-sqlite" }
-harness-tools       = { path = "crates/harness-tools" }
-harness-codemode    = { path = "crates/harness-codemode" }
+harness-journal-jsonl = { path = "crates/harness-journal-jsonl", version = "0.1.0" }
+harness-journal-sqlite = { path = "crates/harness-journal-sqlite", version = "0.1.0" }
+harness-tools       = { path = "crates/harness-tools", version = "0.1.0" }
+harness-codemode    = { path = "crates/harness-codemode", version = "0.1.0" }
 harness-skills      = { path = "crates/harness-skills", version = "0.1.0" }
 
 tokio         = "1.52"

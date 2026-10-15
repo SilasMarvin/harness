@@ -4,12 +4,16 @@
 //! waiting. Opening the journal scans the file once to recover the next sequence number and an
 //! index of each agent's records, so [`Journal::load`] reads only that agent's lines. A final line
 //! without a newline is an append that never returned (the process died mid-write); opening
-//! truncates it.
+//! truncates it. Records are never removed; `harness-journal-sqlite` can remove them.
 //!
 //! An open journal holds an exclusive advisory lock on its file, so no other `JsonlJournal`, in
 //! this process or another, can append to it at the same time. On macOS, a process spawned while
 //! the journal is closing its file can briefly share the lock, so reopening the file in that
 //! moment can be refused.
+//!
+//! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the file already holds
+//! a record of that agent. Only one process can open the file, so this does not let several live
+//! processes claim ids; use the SQLite journal for that.
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -249,6 +253,14 @@ async fn append_locked(
             "{}: a failed append left the file in an unknown state; reopen the journal",
             path.display()
         )));
+    }
+
+    for (agent, event) in &events {
+        if matches!(&**event, Event::AgentSpawned(e) if !e.resumed)
+            && state.lines.contains_key(agent)
+        {
+            return Err(Error::AlreadyJournaled(*agent));
+        }
     }
 
     let ts_millis = now_millis();

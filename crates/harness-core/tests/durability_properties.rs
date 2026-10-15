@@ -623,7 +623,7 @@ async fn run_case(plan: Plan) {
         harness.shutdown().await;
         return;
     }
-    let mut handle = spawned.unwrap();
+    let handle = spawned.unwrap();
     let id = handle.id();
     let join = handle.join();
     tokio::pin!(join);
@@ -707,7 +707,7 @@ async fn run_case(plan: Plan) {
     ));
     let (resumed_probe, _) = Probe::new(None);
     let harness = Harness::builder(memory.clone()).build();
-    let mut resumed = harness
+    let resumed = harness
         .resume(id, agent(resumed_provider.clone(), &resumed_probe, concurrency))
         .execute()
         .await

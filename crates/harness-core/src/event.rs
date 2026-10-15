@@ -17,6 +17,7 @@ use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
+use crate::spawn::Lifetime;
 
 macro_rules! events {
     ($($variant:ident = $tag:literal,)*) => {
@@ -79,6 +80,7 @@ events! {
     TextDelta = "text_delta",
     ToolInputDelta = "tool_input_delta",
     MessageAppended = "message_appended",
+    Interrupted = "interrupted",
     ToolCallStarted = "tool_call_started",
     ToolCallCompleted = "tool_call_completed",
     ModelCallCompleted = "model_call_completed",
@@ -103,6 +105,7 @@ impl Event {
             | Event::TextDelta(TextDelta { agent, .. })
             | Event::ToolInputDelta(ToolInputDelta { agent, .. })
             | Event::MessageAppended(MessageAppended { agent, .. })
+            | Event::Interrupted(Interrupted { agent, .. })
             | Event::ToolCallStarted(ToolCallStarted { agent, .. })
             | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
             | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
@@ -121,6 +124,8 @@ impl Event {
             | Event::ContextCheckpoint(_)
             | Event::AgentFinished(_)
             | Event::MessageAppended(_)
+            | Event::Interrupted(_)
+            | Event::ModelCallCompleted(_)
             | Event::Unknown(_) => true,
             Event::Custom(custom) => custom.durable,
             Event::ModelCallStarted(_)
@@ -131,7 +136,6 @@ impl Event {
             | Event::ToolInputDelta(_)
             | Event::ToolCallStarted(_)
             | Event::ToolCallCompleted(_)
-            | Event::ModelCallCompleted(_)
             | Event::ModelCallFailed(_)
             | Event::DeliveryDropped(_)
             | Event::Lagged(_) => false,
@@ -180,12 +184,17 @@ pub struct AgentSpawned {
     /// The parent's tool use whose call spawned the agent, if a tool spawned it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use: Option<String>,
+    /// What ends the agent in this run: the [`Lifetime`] a sub-agent was spawned with, and
+    /// [`Lifetime::Detached`] for a root agent and for a resumed one, which run under the
+    /// runtime. `None` in records journaled before lifetimes were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<Lifetime>,
 }
 
 /// Durable: an agent's history was replaced, by
 /// [`Session::checkpoint_context`](crate::Session::checkpoint_context). Resuming starts from the
 /// newest checkpoint and replays the messages appended after it. Earlier records stay in the
-/// journal.
+/// journal unless a backend removes them; see [`Journal`](crate::Journal).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ContextCheckpoint {
     /// The owning agent.
@@ -194,7 +203,8 @@ pub struct ContextCheckpoint {
     pub version: u32,
     /// The agent's lineage, unchanged by compaction.
     pub lineage: Lineage,
-    /// Replacement model context. Original message records remain in the journal.
+    /// Replacement model context. Original message records remain in the journal unless a
+    /// backend removes them; see [`Journal`](crate::Journal).
     pub messages: Vec<Arc<Message>>,
     /// Lifetime assistant-message count, not the count in the retained context.
     pub turn: u32,
@@ -204,6 +214,10 @@ pub struct ContextCheckpoint {
     /// The usage of the call that produced that reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<Usage>,
+    /// Whether the agent's latest work had ended in an interrupt with nothing appended since
+    /// ([`Session::interrupted`](crate::Session::interrupted)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
 }
 
 impl ContextCheckpoint {
@@ -334,45 +348,91 @@ pub struct MessageAppended {
     pub stop: Option<StopReason>,
 }
 
-/// Telemetry: [`Session::dispatch`](crate::Session::dispatch) started running a tool call through
-/// the tool chain. A call waiting for the concurrency limit has not started; one the dispatch
-/// stops before it starts never does, and ends with only a [`ToolCallCompleted`].
+/// Durable: a session call reported an interrupt of the agent's work
+/// ([`Error::Interrupted`](crate::Error::Interrupted)). It is journaled together with what the
+/// interrupt left in the history, in one append and after it: the `cancelled` results of the tool
+/// calls it stopped, the reply it cut off, and its note. A resumed agent with nothing appended
+/// after it reads as interrupted ([`Session::interrupted`](crate::Session::interrupted)).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Interrupted {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// Whether the message appended just before this event is the interrupt's note.
+    pub note: bool,
+}
+
+/// Telemetry: a tool call started running through the tool chain, as [`Session::dispatch`]
+/// runs one answering the model and [`Cx::invoke_tool`] runs one a tool, policy or middleware
+/// makes. Every one ends with exactly one [`ToolCallCompleted`]. A dispatched call waiting for the
+/// concurrency limit has not started; one the dispatch stops before it starts never does, and ends
+/// with only a [`ToolCallCompleted`].
+///
+/// [`Session::dispatch`]: crate::Session::dispatch
+/// [`Cx::invoke_tool`]: crate::Cx::invoke_tool
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ToolCallStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The tool use the call answers.
+    /// The call's id: the tool use it answers, or for an invoked call its
+    /// [`ToolCallReq::id`](crate::ToolCallReq::id).
     pub tool_use: String,
     /// The tool name.
     pub name: String,
     /// The tool's arguments.
     pub input: serde_json::Value,
+    /// Where the call came from.
+    pub origin: ToolCallOrigin,
 }
 
-/// Telemetry: a tool call finished, successfully or not, and its result was appended.
+/// Telemetry: a tool call finished, successfully or not. For a call answering the model its
+/// result was appended; an invoked call's result went to its caller.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ToolCallCompleted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The tool use the call answers.
+    /// The call's id, as in its [`ToolCallStarted`].
     pub tool_use: String,
     /// The tool name.
     pub name: String,
-    /// What the tool returned, or the error text when `is_error`: the content of the call's
-    /// tool result.
+    /// What the tool returned, or the error text when `is_error`: for a call answering the
+    /// model, the content of its tool result. An invoked call dropped before it finished reads
+    /// `cancelled`.
     #[serde(deserialize_with = "crate::content::deserialize_content")]
     pub content: Content,
-    /// Whether the tool result is an error.
+    /// Whether the result is an error.
     pub is_error: bool,
+    /// Where the call came from, as in its [`ToolCallStarted`].
+    pub origin: ToolCallOrigin,
 }
 
-/// Telemetry: a model call succeeded. For a [`Session::call`](crate::Session::call) its reply has
-/// been appended; a [`Session::sample`](crate::Session::sample)'s has not.
+/// Where a tool call came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolCallOrigin {
+    /// It answers a tool use in the agent's history:
+    /// [`Session::dispatch`](crate::Session::dispatch) ran it, and its result is appended as a
+    /// tool result.
+    Model,
+    /// [`Cx::invoke_tool`](crate::Cx::invoke_tool) made it. Nothing is appended for it; its result
+    /// went to its caller.
+    Invoked {
+        /// The id of the tool call whose tool made it
+        /// ([`ToolCallReq::id`](crate::ToolCallReq::id)), so calls nest into a tree;
+        /// `None` when it was made outside a tool call, as by a policy or a model-call
+        /// middleware.
+        parent: Option<String>,
+    },
+}
+
+/// Durable: a model call succeeded. A [`Session::call`](crate::Session::call) journals it right
+/// after its reply's [`MessageAppended`], in the same append; a
+/// [`Session::sample`](crate::Session::sample) journals it alone, and appends no reply.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModelCallCompleted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent.
+    /// The model call, numbered from 1 in each run of the agent, so journaled calls of different
+    /// runs can share a number.
     pub call: u64,
     /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
     /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
@@ -383,7 +443,8 @@ pub struct ModelCallCompleted {
     pub usage: Usage,
 }
 
-/// Telemetry: a model call failed or was cancelled, and appended nothing.
+/// Telemetry: a model call failed or was cancelled, and appended nothing, except an interrupted
+/// [`Session::call`](crate::Session::call)'s cut-off reply.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModelCallFailed {
     /// The agent the event belongs to.

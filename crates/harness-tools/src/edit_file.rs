@@ -1,5 +1,4 @@
 //! `edit`: apply a batch of targeted text replacements to one file.
-use std::path::Path;
 use std::path::PathBuf;
 
 use harness_core::Cx;
@@ -13,8 +12,10 @@ use crate::BuildError;
 use crate::FileOptions;
 use crate::error::invalid_arguments;
 use crate::filesystem;
+use crate::resolve_path;
 use crate::text_edits::Edit;
 use crate::text_edits::apply_edits;
+use crate::unified_diff;
 
 // Descriptions and batch matching are adapted from Pi; see THIRD_PARTY_NOTICES.
 fn description(options: &FileOptions) -> String {
@@ -28,8 +29,8 @@ fn description(options: &FileOptions) -> String {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditFileInput {
-    /// File path, absolute or relative to the configured working directory. Used literally; no ~
-    /// or environment-variable expansion.
+    /// File path, absolute or relative to the configured working directory. `.` and `..` are
+    /// resolved by name, without following symlinks; no ~ or environment-variable expansion.
     pub file_path: PathBuf,
     /// One or more targeted replacements. Each edit is matched against the original file, not
     /// incrementally. Do not include overlapping or nested edits. If two changes touch the same
@@ -59,17 +60,12 @@ pub struct EditFileTool {
 }
 
 impl EditFileTool {
-    /// Creates an editor with an absolute working directory and `options`.
+    /// Creates an editor with an absolute working directory and `options`. A call acts on the
+    /// path [`resolve_path`] gives for its `file_path` against the canonical form of `cwd`.
     pub fn new(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, BuildError> {
         options.validate()?;
         let description = description(&options);
         Ok(Self { cwd: filesystem::working_directory(cwd.into())?, options, description })
-    }
-
-    /// The path a call with `file_path` acts on: an absolute path as given, a relative one joined
-    /// to the canonical working directory. Fails as the call would for any other path.
-    pub fn resolve_path(&self, file_path: &Path) -> Result<PathBuf, ToolError> {
-        filesystem::resolve_path(&self.cwd, file_path)
     }
 }
 
@@ -90,7 +86,7 @@ impl Tool for EditFileTool {
         if edits.is_empty() {
             return Err(invalid_arguments("edits must contain at least one replacement"));
         }
-        let path = self.resolve_path(&file_path)?;
+        let path = resolve_path(&self.cwd, &file_path)?;
         let label = file_path.display().to_string();
         let max_bytes = self.options.max_file_bytes;
         filesystem::mutate(cx.cancel_token(), move |cancel| {
@@ -100,10 +96,7 @@ impl Tool for EditFileTool {
             filesystem::check_cancel(&cancel)?;
             filesystem::atomic_write(&path, updated.as_bytes(), &cancel)?;
             let path = path.display().to_string();
-            let diff = similar::TextDiff::from_lines(&contents, &updated)
-                .unified_diff()
-                .header(&label, &label)
-                .to_string();
+            let diff = unified_diff(&label, &contents, &updated);
             Ok(EditFileOutput { path, diff })
         })
         .await

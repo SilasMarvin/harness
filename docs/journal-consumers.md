@@ -10,7 +10,7 @@
 
 Sequences are opaque: global across agents and increasing, but with no promised starting value, and possibly with gaps.
 
-Each record's `event` is an `Arc<Event>`; match it by variant. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
+Each record's `event` is an `Arc<Event>`; match it by variant. Every model call that returned is journaled as a `ModelCallCompleted` with its usage, so cost can be derived from the journal; `harness_core::usage` sums it. An `Interrupted` event marks where an interrupt stopped an agent's work; when its `note` is true, the user message appended just before it is the interrupt's note. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
 
 ## Progress: `ConsumerCursors`
 
@@ -27,3 +27,5 @@ A crash between steps 2 and 3 replays the record, and the idempotent write absor
 ## SQLite
 
 `harness-journal-sqlite` implements `Journal`, `JournalRead` and `ConsumerCursors` over one file that several runtimes can append to. Its [crate docs](../crates/harness-journal-sqlite/src/lib.rs) say how it holds agents, what a failed commit leaves, and how it reads; `SqliteJournal::open` says how soon another process's commits reach `head`.
+
+It can also remove records, on request: an agent's messages, interrupts and checkpoints its newest checkpoint supersedes, or a finished agent whole. A scan skips removed records, sequences are never reused, and `head` keeps its value. A consumer misses a record removed before it reads it, so to keep a consumer complete, remove an agent's records only once its cursor is past them.

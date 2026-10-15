@@ -8,6 +8,7 @@
 //! returns [`ToolError::Cancelled`](harness_core::ToolError::Cancelled).
 
 mod bash;
+mod diff;
 mod edit_file;
 mod error;
 mod filesystem;
@@ -20,11 +21,13 @@ pub use bash::BashInput;
 pub use bash::BashOptions;
 pub use bash::BashOutput;
 pub use bash::BashTool;
+pub use diff::unified_diff;
 pub use edit_file::EditFileInput;
 pub use edit_file::EditFileOutput;
 pub use edit_file::EditFileTool;
 pub use error::BuildError;
 pub use filesystem::FileOptions;
+pub use filesystem::resolve_path;
 pub use read_file::ReadFileInput;
 pub use read_file::ReadFileOptions;
 pub use read_file::ReadFileTool;

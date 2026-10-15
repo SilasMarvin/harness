@@ -818,6 +818,7 @@ async fn assembler_maps_every_stop_reason() {
         ("stop_sequence", StopReason::StopSequence),
         ("refusal", StopReason::Refusal),
         ("pause_turn", StopReason::Pause),
+        ("interrupted", StopReason::Other("interrupted".into())),
         (
             "model_context_window_exceeded",
             StopReason::Other("model_context_window_exceeded".into()),
@@ -1048,6 +1049,29 @@ async fn assembler_skips_unknown_event_types() {
     assert_eq!(content[0].as_any().downcast_ref::<Text>().expect("text").text, "hi");
 }
 
+#[tokio::test]
+async fn assembler_skips_unknown_delta_types() {
+    let events = vec![
+        sse(MESSAGE_START),
+        sse(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        ),
+        sse(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+        ),
+        sse(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location","cited_text":"x"}}}"#,
+        ),
+        sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"!"}}"#),
+        sse(r#"{"type":"content_block_stop","index":0}"#),
+        sse(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#),
+        sse(r#"{"type":"message_stop"}"#),
+    ];
+    let (content, _, _) = done(assemble(sse_stream(events))).await;
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0].as_any().downcast_ref::<Text>().expect("text").text, "hi!");
+}
+
 #[test]
 fn sse_transport_errors_are_retryable_transport_and_parse_errors_are_stream() {
     use eventsource_stream::EventStreamError;
@@ -1150,6 +1174,74 @@ fn disable_thinking_is_sent_as_thinking_disabled() {
     req.params =
         ModelParams::new().disable_thinking().extra("thinking", json!({"type": "enabled"}));
     assert_unsupported(req, "`thinking`");
+}
+
+fn assistant(blocks: Vec<Box<dyn harness_core::Block>>) -> Arc<Message> {
+    Arc::new(Message { role: Role::Assistant, content: blocks })
+}
+
+fn call(id: &str) -> Box<dyn harness_core::Block> {
+    Box::new(ToolUse { id: id.into(), name: "now".into(), input: json!({}) })
+}
+
+fn signed_thinking() -> Box<dyn harness_core::Block> {
+    Box::new(Thinking { text: "hmm".into(), signature: Some("sig".into()) })
+}
+
+fn ok() -> harness_core::Content {
+    vec![Box::new(Text { text: "ok".into() })]
+}
+
+/// The `thinking` field `messages` are sent with under `thinking`.
+fn thinking_sent(thinking: serde_json::Value, messages: Vec<Arc<Message>>) -> serde_json::Value {
+    let mut req = request(messages);
+    req.params = ModelParams::new().extra("thinking", thinking);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    v.get("thinking").cloned().unwrap_or_default()
+}
+
+#[test]
+fn manual_thinking_is_dropped_for_a_tool_loop_that_began_without_it() {
+    let manual = json!({"type": "enabled", "budget_tokens": 1024});
+    let q = || Arc::new(Message::user("q"));
+
+    // A loop begun on another provider, its unsigned thinking dropped by `LowerBlocks`.
+    let begun_elsewhere = vec![q(), assistant(vec![call("a")]), tool_result("a", ok())];
+    let mut req = request(begun_elsewhere.clone());
+    req.params = ModelParams::new().extra("thinking", manual.clone());
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["messages"][1]["content"][0]["type"], "tool_use");
+    assert!(v.get("thinking").is_none(), "{v}");
+
+    let note_after_results = [begun_elsewhere.clone(), vec![q()]].concat();
+    assert_eq!(thinking_sent(manual.clone(), note_after_results), json!(null));
+    let answered = Arc::new(Message::assistant("done"));
+    let new_turn = [begun_elsewhere.clone(), vec![answered, q()]].concat();
+    assert_eq!(thinking_sent(manual.clone(), new_turn), manual, "a new turn needs no thinking");
+    let adaptive = json!({"type": "adaptive"});
+    assert_eq!(thinking_sent(adaptive.clone(), begun_elsewhere), adaptive);
+
+    let interleaved = vec![
+        q(),
+        assistant(vec![signed_thinking(), call("a")]),
+        tool_result("a", ok()),
+        assistant(vec![call("b")]),
+        tool_result("b", ok()),
+    ];
+    assert_eq!(thinking_sent(manual.clone(), interleaved), manual);
+    let redacted: Box<dyn harness_core::Block> = Box::new(RedactedThinking { data: "x".into() });
+    let redacted = vec![q(), assistant(vec![redacted, call("a")]), tool_result("a", ok())];
+    assert_eq!(thinking_sent(manual.clone(), redacted), manual);
+    let after_an_earlier_turn = vec![
+        q(),
+        assistant(vec![call("a")]),
+        tool_result("a", ok()),
+        Arc::new(Message::assistant("done")),
+        q(),
+        assistant(vec![signed_thinking(), call("b")]),
+        tool_result("b", ok()),
+    ];
+    assert_eq!(thinking_sent(manual.clone(), after_an_earlier_turn), manual);
 }
 
 #[test]
