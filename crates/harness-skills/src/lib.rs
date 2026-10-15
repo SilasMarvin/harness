@@ -35,7 +35,7 @@
 //!     .instructions(skills.instructions("You are a Rust reviewer."))
 //!     .tool(Arc::new(skills));
 //! let harness = Harness::builder(Arc::new(NoopJournal)).build();
-//! let mut handle = harness.spawn(agent).prompt("Review this change.").execute().await?;
+//! let handle = harness.spawn(agent).prompt("Review this change.").execute().await?;
 //! let reply = handle.join().await?;
 //! # Ok(())
 //! # }

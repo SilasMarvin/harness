@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Primitives, traits, and runtime for the harness agent library."
+readme = "README.md"
+keywords = ["llm", "agent", "ai", "runtime", "async"]
+categories = ["asynchronous", "development-tools"]
 
 [dependencies]
 tokio        = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

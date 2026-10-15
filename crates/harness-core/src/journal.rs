@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,9 +11,11 @@ use crate::content::Message;
 use crate::content::Role;
 use crate::event::CustomEvent;
 use crate::event::Event;
+use crate::event::MessageAppended;
 use crate::id::AgentId;
 use crate::middleware::LastReply;
 use crate::middleware::Outcome;
+use crate::provider::AgentUsage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
 
@@ -41,18 +44,33 @@ impl Record {
     }
 }
 
-/// Durable storage for agents' durable events: spawn, message, interrupt, and finish events, and
-/// custom events recorded with [`Cx::record`](crate::Cx::record).
+/// Durable storage for agents' durable events: spawn, message, model-call completion, interrupt,
+/// and finish events, and custom events recorded with [`Cx::record`](crate::Cx::record).
 ///
 /// The runtime appends each durable event when it happens and waits for `append` to return before
 /// the agent takes its next step, so an implementation must not return until the events are
 /// durable. A failed append fails the agent. Every journaled event belongs to an agent.
+///
+/// Core never removes records. A backend may offer removal, as `harness-journal-sqlite` does,
+/// provided that: sequence numbers are never reused and [`JournalRead::head`] never regresses;
+/// an agent is removed whole only once it is finished and not running; and otherwise it removes
+/// only `MessageAppended` and `ContextCheckpoint` records that precede the agent's newest
+/// `ContextCheckpoint`, so `load_resume`, [`history`] and [`is_open`] give the same result before
+/// and after. A stream running during a removal may or may not yield a removed record, and yields
+/// every other record as it would have.
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. Takes
     /// durable events only (see [`Event::durable`]); an implementation may fail with
     /// [`Error::Journal`] for any other. A failed append may have persisted a prefix of `events`.
     /// Once it returns `Ok`, `load` and `load_resume` include the events.
+    ///
+    /// An [`AgentSpawned`](crate::AgentSpawned) with `resumed: false` starts a new agent. When
+    /// the journal already holds any record of that agent, the append fails with
+    /// [`Error::AlreadyJournaled`] and appends nothing. The check and the append are one step
+    /// with respect to every other append to the journal: of two appends starting the same
+    /// agent, at most one succeeds. A journal several processes share must make that hold across
+    /// them.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error>;
 
     /// Every record of `agent`, in sequence order.
@@ -84,18 +102,18 @@ pub trait Journal: Send + Sync {
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>>;
 }
 
-/// Optional ordered reads across every agent, for a consumer that follows the journal. Nothing in
-/// it removes records.
+/// Optional ordered reads across every agent, for a consumer that follows the journal.
 pub trait JournalRead: Journal {
-    /// A finite, ascending scan including records with `seq >= from_seq`, bounded by a committed
-    /// high-water mark captured when the stream starts. No uncommitted record may be returned.
-    /// Implementations must fetch incrementally rather than buffer the complete journal.
+    /// A finite, ascending scan of every record not removed with `seq >= from_seq`, bounded by a
+    /// committed high-water mark captured when the stream starts. No uncommitted record may be
+    /// returned. Implementations must fetch incrementally rather than buffer the complete journal.
     fn scan(&self, from_seq: u64) -> BoxStream<'static, Result<Record, Error>>;
 
-    /// The latest committed sequence, or `None` for an empty journal. Updates may coalesce;
-    /// readers recover every record through [`scan`](Self::scan), not through watch messages.
-    /// Errors must be reported here if following the head fails. Cross-process backends may
-    /// publish external commits after a documented polling delay. Values never regress.
+    /// The highest sequence committed, kept after its record is removed; `None` before the first
+    /// commit. Updates may coalesce; readers recover every record through [`scan`](Self::scan),
+    /// not through watch messages. Errors must be reported here if following the head fails.
+    /// Cross-process backends may publish external commits after a documented polling delay.
+    /// Values never regress.
     fn head(&self) -> tokio::sync::watch::Receiver<Result<Option<u64>, Error>>;
 
     /// Replay from `from_seq` (inclusive), then follow committed records without a replay/live
@@ -185,6 +203,36 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
     })
 }
 
+/// What the model calls recorded in `records` used: each journaled
+/// [`ModelCallCompleted`](crate::ModelCallCompleted), and for a reply journaled without one
+/// (written before model calls were journaled, or by an append that persisted only the message)
+/// the usage on its [`MessageAppended`](crate::MessageAppended). Pass records from
+/// [`Journal::load`] or [`JournalRead::scan`], of one agent or many, each agent's in sequence
+/// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
+pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
+    let mut used = AgentUsage::default();
+    // A reply's usage, until the agent's next record shows whether a completion follows it.
+    let mut replies: HashMap<AgentId, Usage> = HashMap::new();
+    for record in records {
+        let Some(agent) = record.event.agent() else { continue };
+        let reply = replies.remove(&agent);
+        if let Event::ModelCallCompleted(completed) = &*record.event {
+            used.add(completed.usage);
+            continue;
+        }
+        if let Some(usage) = reply {
+            used.add(usage);
+        }
+        if let Event::MessageAppended(MessageAppended { usage: Some(usage), .. }) = &*record.event {
+            replies.insert(agent, *usage);
+        }
+    }
+    for usage in replies.into_values() {
+        used.add(usage);
+    }
+    used
+}
+
 /// An agent's model context rebuilt from its records: its history, latest reply, lifetime turn
 /// count, and whether its latest work ended in an interrupt with nothing appended since.
 pub(crate) struct Replay {
@@ -263,7 +311,7 @@ fn restored_reply(message: Arc<Message>, stop: StopReason, usage: Usage) -> Last
 }
 
 /// Keeps nothing and loads nothing: a runtime built with it is not durable, and nothing it runs
-/// can be resumed.
+/// can be resumed. It never refuses a new agent.
 pub struct NoopJournal;
 
 #[async_trait]
@@ -293,7 +341,6 @@ mod tests {
 
     use super::*;
     use crate::event::AgentFinished;
-    use crate::event::MessageAppended;
 
     #[test]
     fn unregistered_tag_loads_as_unknown_and_saves_back_unchanged() {
@@ -345,6 +392,101 @@ mod tests {
         assert_eq!(history([appended(agent), appended(agent)]).unwrap().len(), 2);
         let err = history([appended(agent), appended(AgentId::new())]).unwrap_err();
         assert!(matches!(err, Error::Journal(_)), "got: {err:?}");
+    }
+
+    fn record(event: impl Into<Event>) -> Record {
+        Record { seq: 0, ts_millis: 0, event: Arc::new(event.into()) }
+    }
+
+    fn tokens(input_tokens: u64) -> Usage {
+        Usage { input_tokens, output_tokens: 1, ..Usage::default() }
+    }
+
+    fn reply(agent: AgentId, usage: Usage) -> Record {
+        record(MessageAppended {
+            agent,
+            message: Arc::new(Message::assistant("ok")),
+            usage: Some(usage),
+            stop: Some(StopReason::EndTurn),
+        })
+    }
+
+    fn completed(agent: AgentId, turn: Option<u32>, usage: Usage) -> Record {
+        let stop = StopReason::EndTurn;
+        record(crate::ModelCallCompleted { agent, call: 1, turn, stop, usage })
+    }
+
+    fn prompt(agent: AgentId) -> Record {
+        record(MessageAppended {
+            agent,
+            message: Arc::new(Message::user("go")),
+            usage: None,
+            stop: None,
+        })
+    }
+
+    #[test]
+    fn a_reply_and_its_completion_count_once() {
+        let agent = AgentId::new();
+        let used = usage([
+            prompt(agent),
+            reply(agent, tokens(10)),
+            completed(agent, Some(1), tokens(10)),
+            completed(agent, None, tokens(100)),
+        ]);
+        assert_eq!(used.model_calls, 2);
+        assert_eq!(used.tokens, Usage { input_tokens: 110, output_tokens: 2, ..Usage::default() });
+    }
+
+    #[test]
+    fn a_reply_without_a_completion_counts_its_own_usage() {
+        let agent = AgentId::new();
+        let used = usage([prompt(agent), reply(agent, tokens(10)), prompt(agent)]);
+        assert_eq!((used.model_calls, used.tokens.total()), (1, 11));
+        let used = usage([prompt(agent), reply(agent, tokens(10))]);
+        assert_eq!(
+            (used.model_calls, used.tokens.total()),
+            (1, 11),
+            "a reply the records end with"
+        );
+    }
+
+    #[test]
+    fn interleaved_agents_pair_each_reply_with_its_own_agents_next_record() {
+        let (a, b) = (AgentId::new(), AgentId::new());
+        let used = usage([
+            reply(a, tokens(10)),
+            reply(b, tokens(20)),
+            completed(a, Some(1), tokens(10)),
+            prompt(b),
+            reply(b, tokens(30)),
+            completed(b, Some(2), tokens(30)),
+        ]);
+        assert_eq!(used.model_calls, 3);
+        assert_eq!(used.tokens.input_tokens, 60);
+    }
+
+    #[test]
+    fn a_context_checkpoint_does_not_drop_earlier_usage() {
+        let agent = AgentId::new();
+        let checkpoint = crate::ContextCheckpoint {
+            agent,
+            version: crate::ContextCheckpoint::VERSION,
+            lineage: crate::Lineage::root(),
+            messages: vec![Arc::new(Message::user("summary"))],
+            turn: 1,
+            last_stop: None,
+            last_usage: Some(tokens(1_000)),
+            interrupted: false,
+        };
+        let used = usage([
+            reply(agent, tokens(10)),
+            completed(agent, Some(1), tokens(10)),
+            record(checkpoint),
+            reply(agent, tokens(20)),
+            completed(agent, Some(2), tokens(20)),
+        ]);
+        assert_eq!((used.model_calls, used.tokens.input_tokens), (2, 30));
     }
 
     #[test]

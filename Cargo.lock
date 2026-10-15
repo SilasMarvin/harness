@@ -915,6 +915,7 @@ name = "harness-middleware"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "harness-core",
  "harness-policies",
  "harness-testing",

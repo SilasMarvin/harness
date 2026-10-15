@@ -111,7 +111,7 @@ async fn recorded_events_are_journaled_in_the_agents_order() {
         Step::tool_call("c1", "checkpoint", json!({"tag": "a", "count": 2})),
         Step::text("done"),
     ];
-    let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
 
@@ -121,10 +121,12 @@ async fn recorded_events_are_journaled_in_the_agents_order() {
             "agent_spawned",
             "message:user",
             "message:assistant",
+            "model_call_completed",
             "checkpoint:a-0",
             "checkpoint:a-1",
             "message:tool",
             "message:assistant",
+            "model_call_completed",
             "agent_finished",
         ]
     );
@@ -140,7 +142,7 @@ async fn concurrent_records_reach_the_journal_and_subscribers_in_one_order() {
     });
     let steps = vec![Step::tool_calls(calls), Step::text("done")];
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
     let subscribed = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(5)).await;
@@ -221,7 +223,7 @@ async fn resume_ignores_custom_and_unknown_durable_events() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({"tag": "a"})), Step::text("one")];
-    let mut handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
     let unknown: Record = serde_json::from_value(json!({
@@ -274,11 +276,11 @@ async fn a_resumed_policy_reads_back_the_records_of_its_earlier_runs() {
     let agent = |label| {
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(RecallsLabels(label)))
     };
-    let mut first = harness.spawn(agent("first")).execute().await.unwrap();
+    let first = harness.spawn(agent("first")).execute().await.unwrap();
     assert_eq!(first.join().await.unwrap().text(), "first");
     // Changed instructions journal a checkpoint, which precedes this run's reads.
     let changed = agent("second").instructions("changed");
-    let mut resumed = harness.resume(first.id(), changed).execute().await.unwrap();
+    let resumed = harness.resume(first.id(), changed).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "first");
     let checkpointed = journal.events_of(first.id());
     assert!(checkpointed.iter().any(|e| matches!(e.as_ref(), Event::ContextCheckpoint(_))));
@@ -286,7 +288,7 @@ async fn a_resumed_policy_reads_back_the_records_of_its_earlier_runs() {
     harness.shutdown().await;
 
     let unjournaled = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle = unjournaled.spawn(agent("lost")).execute().await.unwrap();
+    let handle = unjournaled.spawn(agent("lost")).execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "", "nothing is read back without a journal");
     unjournaled.shutdown().await;
 }
@@ -356,7 +358,7 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_subscribers()
     let steps = vec![Step::tool_call("c1", "checkpoint", json!({})), Step::text("done")];
     let agent = Agent::new(Arc::new(ScriptedProvider::new(steps)), Arc::new(ToolLoop))
         .tool(Arc::new(ArmThenRecord(journal.clone())));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
     journal.stored.notified().await;
     handle.cancel();

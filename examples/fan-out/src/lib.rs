@@ -92,7 +92,7 @@ impl<P: Policy> Policy for FanOut<P> {
         let n = self.n;
         let mut brief =
             format!("{n} sub-agents were given this message independently. Their replies:\n");
-        for (i, handle) in handles.iter_mut().enumerate() {
+        for (i, handle) in handles.iter().enumerate() {
             let reply = match handle.join().await {
                 Ok(reply) => reply.text(),
                 Err(e) if cx.cancel_cause().is_some() => return Err(e),

@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 
 use crate::cancel::CancelScope;
 use crate::content::Content;
+use crate::context::AgentInfo;
 use crate::error::Error;
 use crate::error::Result;
 use crate::id::AgentId;
@@ -14,6 +15,7 @@ use crate::interrupt::Interrupts;
 use crate::mailbox::Delivery;
 use crate::mailbox::Route;
 use crate::mailbox::unreachable_as_unknown;
+use crate::runtime::LiveAgent;
 
 tokio::task_local! {
     /// The agent whose policy, or one of whose tool calls, runs on this task: its requests made
@@ -51,6 +53,7 @@ pub(crate) enum Owner {
 pub(crate) struct Control {
     pub(crate) scope: CancelScope,
     pub(crate) interrupts: Arc<Interrupts>,
+    pub(crate) info: Arc<AgentInfo>,
 }
 
 impl Router {
@@ -123,6 +126,21 @@ impl Router {
                 registered.route.close();
             }
         }
+    }
+
+    /// Every running agent, sorted by id.
+    pub(crate) fn live_agents(&self) -> Vec<LiveAgent> {
+        let mut live: Vec<LiveAgent> = self
+            .routes
+            .read()
+            .values()
+            .filter_map(|registered| match &registered.owner {
+                Owner::Agent(control) => Some(control.info.live()),
+                _ => None,
+            })
+            .collect();
+        live.sort_by_key(|agent| agent.id);
+        live
     }
 
     /// Cancel agent `to` and its descendants. Fails with [`Error::UnknownAgent`] when no agent is

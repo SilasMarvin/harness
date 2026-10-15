@@ -54,7 +54,7 @@ async fn tool_round_trip() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut agent = Agent::new(provider, Arc::new(ToolLoop));
     agent = agent.tool(Arc::new(EchoTool));
-    let mut handle = harness.spawn(agent).prompt("use echo").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("use echo").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let text: String = msg
         .content
@@ -74,7 +74,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let mut handle = harness.spawn(agent).prompt("do both").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("do both").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
         msg.content
@@ -131,7 +131,7 @@ async fn tool_panic_isolated() {
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(PanicTool));
-    let mut handle = harness.spawn(agent).prompt("explode").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("explode").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let text: String = msg
         .content
@@ -174,7 +174,7 @@ async fn tool_error_surfaces_as_is_error_result() {
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(ErrTool));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
         msg.content
@@ -255,7 +255,7 @@ async fn parallel_tool_calls_run_concurrently() {
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_millis(150) }));
     let start = std::time::Instant::now();
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let elapsed = start.elapsed();
     let text: String = msg
@@ -278,7 +278,7 @@ async fn message_appended_fold_reconstructs_history() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(ToolLoop));
-    let mut handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let _ = handle.join().await.unwrap();
 
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
@@ -316,7 +316,7 @@ async fn model_middleware_error_fails_agent() {
         async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
             if req.cx.turn() >= 1 {
                 return Err(harness_core::Error::BudgetExceeded {
-                    limit: "turns".into(),
+                    limit: harness_core::Limit::Turns,
                     max: 0,
                     spent: 0,
                 });
@@ -334,7 +334,7 @@ async fn model_middleware_error_fails_agent() {
         .tool(Arc::new(EchoTool))
         .layer_model(Arc::new(TurnLimit))
         .layer_spawn(Arc::new(PassthroughSpawn));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
     assert!(
         matches!(result, Err(harness_core::Error::BudgetExceeded { .. })),
@@ -533,7 +533,7 @@ async fn cancel_mid_tool() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(5) }));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.cancel();
     let joined = tokio::time::timeout(Duration::from_secs(2), handle.join()).await;
     let result = match joined {
@@ -559,7 +559,7 @@ async fn harness_resume_replays_journal_into_history() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let agent1 = Agent::new(provider1, Arc::new(ToolLoop)).tool(Arc::new(EchoTool));
-    let mut handle1 = harness.spawn(agent1).prompt("go").execute().await.unwrap();
+    let handle1 = harness.spawn(agent1).prompt("go").execute().await.unwrap();
     let id = handle1.id();
     handle1.join().await.unwrap();
 

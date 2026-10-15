@@ -5,24 +5,6 @@
 - Run the CI workflow on every pull request once the repository is public: add `pull_request` to
   its triggers. It runs only on manual dispatch until then.
 
-## Designs to build
-
-Approved in direction; each still needs its design written before code.
-
-- **A typed `ErrorReply`**, so a requester can tell a budget error from a cancel.
-- **Restart-surviving `Budget`**: on resume, rebuild what was spent from journaled
-  `ModelCallCompleted` events.
-- **Spawn with a chosen `AgentId`**, failing when the journal already holds it, so "one agent per
-  document" can be claimed atomically across processes.
-- **Events for nested tool calls**: `Cx::invoke_tool` sends no tool-call events, so code mode's
-  calls and tools calling tools reach a UI only through a custom middleware.
-- **Runtime introspection**: list live agents with name, parent, detached and idle state; say in
-  `AgentSpawned` whether an agent is detached; an event when an interrupt lands; wait for the next
-  of several agents to finish (`AgentHandle::join` takes `&mut self`, and a lagging subscription
-  can drop `AgentFinished`).
-- **Journal retention**: no journal deletes or prunes records, and `Journal` has no contract for
-  removing them. Lowest priority.
-
 ## Considered and not done
 
 - Deferred: a `Content` newtype with methods in place of `Vec<Box<dyn Block>>` and its free
@@ -44,11 +26,3 @@ Approved in direction; each still needs its design written before code.
   stale-write tools; per-agent budgets; `Harness::record`; journal migration
   helpers; `Provider::name`; a fresh context per `Service` delivery; a messaging toolkit; `Vm::eval`
   or a narrower ban on code tools calling code tools.
-
-## Smaller
-
-- Neither `Agent` nor `AgentHandle` exposes the agent's name.
-- `StructuredOutput::parse` takes a `Message`, not the `Delivery` a request returns.
-- A turn-cap error is told apart from other budget errors only by `limit == "turns"`.
-- `AgentHandle::usage` covers one agent, not its sub-agents; a lead's total needs a model
-  middleware that meters every call.

@@ -354,7 +354,7 @@ impl Arena {
         let budget = Budget::new()
             .max_live(rules.max_live)
             .max_depth(rules.max_depth)
-            .max_tokens(rules.max_tokens);
+            .max_tokens(rules.max_tokens, 0);
         Arc::new(Self { rules, budget: Arc::new(budget), troops, state: Mutex::default() })
     }
 

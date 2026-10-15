@@ -8,6 +8,10 @@
 //! again. Once the history reaches 100,000 tokens,
 //! `Summarize` replaces all but its most recent 20,000 with a summary.
 //!
+//! Every run on one journal draws on one budget of 2,000,000 tokens, summaries included: a run
+//! starts its `Budget` from what the journal says earlier runs spent, and once the budget is spent
+//! every line is answered with an error.
+//!
 //! Usage: `service-chat <journal.jsonl>`
 //!
 //! Environment:
@@ -36,6 +40,7 @@ use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_core::text_content;
 use harness_journal_jsonl::JsonlJournal;
+use harness_middleware::Budget;
 use harness_middleware::SUMMARY_INSTRUCTIONS;
 use harness_middleware::Summarize;
 use harness_middleware::SummarizeConfig;
@@ -50,6 +55,9 @@ use tokio::io::BufReader;
 /// The chat agent's name, by which a later run finds it in the journal.
 const CHAT: &str = "chat";
 
+/// Tokens every run on one journal may spend together.
+const MAX_TOKENS: u64 = 2_000_000;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let path = std::env::args().nth(1).context("usage: service-chat <journal.jsonl>")?;
@@ -60,8 +68,8 @@ async fn main() -> Result<()> {
         Arc::new(AnthropicBuilder::from_env()?.model(model).max_tokens(4_096).build()?);
 
     let journal = Arc::new(JsonlJournal::open(&path).await?);
-    let harness = Harness::builder(journal.clone()).build();
-    let mut handle = start(&harness, journal.as_ref(), chat_agent(provider, summarizer)).await?;
+    let harness = harness(journal.clone(), MAX_TOKENS).await?;
+    let handle = start(&harness, journal.as_ref(), chat_agent(provider, summarizer)).await?;
     let me = harness.endpoint();
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -87,6 +95,19 @@ async fn main() -> Result<()> {
     handle.join().await?;
     harness.shutdown().await;
     Ok(())
+}
+
+/// A runtime on `journal` whose model calls share a budget of `max_tokens`, of which what every
+/// agent in the journal spent is already spent.
+async fn harness(journal: Arc<JsonlJournal>, max_tokens: u64) -> Result<Harness> {
+    let mut records = Vec::new();
+    let agents: Vec<AgentId> = journal.agents().try_collect().await?;
+    for agent in agents {
+        records.extend(journal.load(agent).try_collect::<Vec<_>>().await?);
+    }
+    let spent = harness_core::usage(records).tokens.total();
+    let budget = Arc::new(Budget::new().max_tokens(max_tokens, spent));
+    Ok(Harness::builder(journal).layer_model(budget).build())
 }
 
 /// The chat agent: `provider` answers, and `summarizer` writes the summaries that compact its
@@ -150,23 +171,35 @@ mod tests {
 
     use super::*;
 
-    /// One run of the chat against the journal at `path`: start it, send `line`, and stop.
-    async fn run(path: &std::path::Path, provider: Arc<ScriptedProvider>, line: &str) -> AgentId {
+    /// One run of the chat against the journal at `path` with a budget of `max_tokens`: start
+    /// it, send `line`, and stop. Returns the chat's id and the reply's text.
+    async fn run_with(
+        path: &std::path::Path,
+        provider: Arc<ScriptedProvider>,
+        line: &str,
+        max_tokens: u64,
+    ) -> (AgentId, harness_core::Result<String>) {
         let journal = Arc::new(JsonlJournal::open(path).await.unwrap());
-        let harness = Harness::builder(journal.clone()).build();
+        let harness = harness(journal.clone(), max_tokens).await.unwrap();
         let summarizer = Arc::new(ScriptedProvider::new([]));
-        let mut handle =
+        let handle =
             start(&harness, journal.as_ref(), chat_agent(provider, summarizer)).await.unwrap();
         let reply = harness
             .endpoint()
             .request(handle.id(), text_content(line), Duration::from_secs(10))
             .await
-            .unwrap();
-        assert!(!reply.text().is_empty());
+            .map(|reply| reply.text());
         handle.close();
         handle.join().await.unwrap();
         harness.shutdown().await;
-        handle.id()
+        (handle.id(), reply)
+    }
+
+    /// One run of the chat with [`MAX_TOKENS`], which must answer `line`.
+    async fn run(path: &std::path::Path, provider: Arc<ScriptedProvider>, line: &str) -> AgentId {
+        let (id, reply) = run_with(path, provider, line, MAX_TOKENS).await;
+        assert!(!reply.unwrap().is_empty());
+        id
     }
 
     #[tokio::test]
@@ -190,5 +223,24 @@ mod tests {
                 "Who am I?"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_run_counts_what_earlier_runs_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let used =
+            harness_core::Usage { input_tokens: 60, output_tokens: 20, ..Default::default() };
+        let answer = |text: &str| Arc::new(ScriptedProvider::new([Step::text(text).usage(used)]));
+
+        let (_, reply) = run_with(&path, answer("Hello, Ada."), "My name is Ada.", 100).await;
+        assert_eq!(reply.unwrap(), "Hello, Ada.");
+        let (_, reply) = run_with(&path, answer("You are Ada."), "Who am I?", 100).await;
+        assert_eq!(reply.unwrap(), "You are Ada.", "80 spent of 100 admits one more call");
+
+        let third = answer("unreachable");
+        let (_, reply) = run_with(&path, third.clone(), "Still there?", 100).await;
+        assert!(reply.is_err(), "160 spent of 100: {reply:?}");
+        assert_eq!(third.calls(), 0);
     }
 }

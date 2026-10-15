@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
     };
     let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns)))
         .tool(Arc::new(code));
-    let mut handle = harness.spawn(agent).prompt("Combine the tools.").execute().await?;
+    let handle = harness.spawn(agent).prompt("Combine the tools.").execute().await?;
     let outcome = handle.join().await;
     harness.shutdown().await;
     outcome?;

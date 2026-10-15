@@ -33,7 +33,8 @@ use crate::start;
 /// while the inner, or one of the agent's tools, waits on a request, the service serves nothing.
 ///
 /// A request ([`Cx::request`](harness_core::Cx::request)) is answered with the inner's result, or
-/// with [`reply_error`](harness_core::Cx::reply_error) if it fails. A request whose sender stopped
+/// with [`reply_error`](harness_core::Cx::reply_error) holding the error the inner failed with. A
+/// request whose sender stopped
 /// waiting before it was served ([`Delivery::is_withdrawn`](harness_core::Delivery::is_withdrawn))
 /// is skipped with [`Session::discard`].
 ///
@@ -46,12 +47,12 @@ use crate::start;
 ///
 /// Input whose serving fails does not end the service, and neither does an interrupt
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
-/// on: a request it was serving is answered with an error reply, and the service waits for the
-/// next delivery. An interrupt that lands while its inbox is closed ends it after that reply,
-/// without serving what is still queued: close the inbox, then interrupt, to finish it now. The
-/// deliveries still queued are dropped as at any finish, and their requesters fail with
-/// [`Error::NoReply`]. The errors it serves past are [`Error::Provider`],
-/// [`Error::UnexpectedStop`], [`Error::BudgetExceeded`], [`Error::Policy`],
+/// on: a request it was serving is answered with an error reply holding [`Error::Interrupted`],
+/// and the service waits for the next delivery. An interrupt that lands while its inbox is closed
+/// ends it after that reply, without serving what is still queued: close the inbox, then
+/// interrupt, to finish it now. The deliveries still queued are dropped as at any finish, and
+/// their requesters fail with [`Error::NoReply`]. The errors it serves past are
+/// [`Error::Provider`], [`Error::UnexpectedStop`], [`Error::BudgetExceeded`], [`Error::Policy`],
 /// [`Error::UnansweredToolUses`] and [`Error::Interrupted`]. It ends once its inbox is closed and
 /// drained, or on any other error, such as cancellation, shutdown, or a journal failure. Its result
 /// is the last answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
@@ -156,7 +157,7 @@ impl Policy for Service {
                 // The requester may have stopped waiting; nobody else needs the reply.
                 let _ = match &result {
                     Ok(message) => cx.reply(delivery, clone_content(&message.content)),
-                    Err(e) => cx.reply_error(delivery, e.to_string()),
+                    Err(e) => cx.reply_error(delivery, e.clone()),
                 };
             }
             if matches!(result, Err(Error::Interrupted)) && session.inbox_closed() {

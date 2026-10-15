@@ -86,7 +86,7 @@ async fn initial_request(skills: &Skills, base: &str) -> Request {
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .instructions(skills.instructions(base))
         .tool(Arc::new(skills.clone()));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;
     provider.requests().remove(0)
@@ -105,7 +105,7 @@ async fn descriptions_are_in_one_system_prompt_and_bodies_load_only_when_read() 
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .instructions(skills.instructions("Base instructions."))
         .tool(Arc::new(skills));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
@@ -238,7 +238,7 @@ async fn the_reader_sits_beside_the_agents_other_tools() {
         .tool(Arc::new(EchoTool))
         .instructions(skills.instructions("base"))
         .tool(Arc::new(skills));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     let requests = provider.requests();
     assert!(requests[0].messages[0].text().starts_with("base\n\nAvailable skills"));
@@ -280,7 +280,7 @@ async fn main_and_sub_agent_catalogs_are_isolated_even_for_the_same_skill_name()
         .instructions(main_skills.instructions("main"))
         .tool(Arc::new(main_skills))
         .tool(Arc::new(TaskTool::new("task", "Hand a task to the worker.", worker)));
-    let mut handle = harness.spawn(main).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(main).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "main done");
     let main_requests = main_provider.requests();
     let worker_requests = worker_provider.requests();
@@ -322,12 +322,12 @@ async fn cloned_agents_and_resume_keep_one_journaled_index_and_restore_the_reade
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .instructions(skills.instructions("base"))
         .tool(Arc::new(skills));
-    let mut first = harness.spawn(agent.clone()).prompt("go").execute().await.unwrap();
+    let first = harness.spawn(agent.clone()).prompt("go").execute().await.unwrap();
     first.join().await.unwrap();
-    let mut resumed =
+    let resumed =
         harness.resume(first.id(), agent.clone()).prompt("again").execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "resumed");
-    let mut cloned = harness.spawn(agent).prompt("clone").execute().await.unwrap();
+    let cloned = harness.spawn(agent).prompt("clone").execute().await.unwrap();
     cloned.join().await.unwrap();
     let requests = provider.requests();
     assert_eq!(requests.len(), 5);
@@ -351,7 +351,7 @@ async fn journaled_history() -> (Arc<MemoryJournal>, AgentId, Vec<Arc<Message>>)
     let agent = Agent::new(provider, Arc::new(Chat::new(turns())))
         .instructions(skills.instructions("old base"))
         .tool(Arc::new(skills));
-    let mut handle = harness.spawn(agent).prompt("original request").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("original request").execute().await.unwrap();
     handle.join().await.unwrap();
     let id = handle.id();
     let history = handle.snapshot().history.clone();
@@ -380,7 +380,7 @@ async fn changed_skills_after_restart_restore_the_reader_and_apply_the_new_promp
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .instructions(instructions.clone())
         .tool(Arc::new(skills));
-    let mut handle = harness.resume(id, agent).prompt("continue").execute().await.unwrap();
+    let handle = harness.resume(id, agent).prompt("continue").execute().await.unwrap();
     handle.join().await.unwrap();
     let requests = provider.requests();
     assert_eq!(requests[0].messages[0].text(), instructions);
@@ -452,7 +452,7 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
             text: instructions.clone(),
             upgrade_notice: None,
         }));
-    let mut handle = harness.resume(id, agent).prompt("continue").execute().await.unwrap();
+    let handle = harness.resume(id, agent).prompt("continue").execute().await.unwrap();
     handle.join().await.unwrap();
     let requests = provider.requests();
     let mut retained = history[1..].to_vec();
@@ -483,7 +483,7 @@ async fn explicit_context_migration_adds_skills_without_losing_history_and_survi
     let next_provider = Arc::new(ScriptedProvider::new([Step::text("next answer")]));
     let next_agent =
         Agent::new(next_provider.clone(), Arc::new(Chat::new(turns()))).tool(Arc::new(skills));
-    let mut next_handle =
+    let next_handle =
         restarted.resume(id, next_agent).prompt("next request").execute().await.unwrap();
     next_handle.join().await.unwrap();
     let next_requests = next_provider.requests();
@@ -525,7 +525,7 @@ async fn explicit_catalog_revision_refreshes_loaded_bodies_once_without_cache_ch
                 upgrade_notice: Some(notice.into()),
             }))
     };
-    let mut handle = harness.resume(id, make_agent()).prompt("continue").execute().await.unwrap();
+    let handle = harness.resume(id, make_agent()).prompt("continue").execute().await.unwrap();
     handle.join().await.unwrap();
     let requests = provider.requests();
     let mut retained = history[1..].to_vec();
@@ -541,7 +541,7 @@ async fn explicit_catalog_revision_refreshes_loaded_bodies_once_without_cache_ch
     harness.shutdown().await;
 
     let restarted = Harness::builder(journal.clone()).build();
-    let mut next_handle =
+    let next_handle =
         restarted.resume(id, make_agent()).prompt("next request").execute().await.unwrap();
     next_handle.join().await.unwrap();
     for request in provider.requests() {
@@ -595,7 +595,7 @@ async fn a_policy_owned_prompt_refreshes_on_resume_without_touching_history() {
     ]));
     let old_agent = Agent::new(old_provider.clone(), Arc::new(RolePrompt(old_skills.clone())))
         .tool(Arc::new(old_skills));
-    let mut old_handle = harness.spawn(old_agent).prompt("old request").execute().await.unwrap();
+    let old_handle = harness.spawn(old_agent).prompt("old request").execute().await.unwrap();
     old_handle.join().await.unwrap();
     let id = old_handle.id();
     let history = old_handle.snapshot().history.clone();
@@ -611,8 +611,7 @@ async fn a_policy_owned_prompt_refreshes_on_resume_without_touching_history() {
     ]));
     let new_agent = Agent::new(new_provider.clone(), Arc::new(RolePrompt(new_skills.clone())))
         .tool(Arc::new(new_skills.clone()));
-    let mut new_handle =
-        restarted.resume(id, new_agent).prompt("new request").execute().await.unwrap();
+    let new_handle = restarted.resume(id, new_agent).prompt("new request").execute().await.unwrap();
     new_handle.join().await.unwrap();
     let requests = new_provider.requests();
     let mut retained = history.clone();

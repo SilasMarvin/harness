@@ -109,7 +109,7 @@ async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued()
             b_release,
             c_entered: c_entered.clone(),
         }));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let b_started =
         tokio::time::timeout(Duration::from_secs(2), b_entered.notified()).await.is_ok();
 
@@ -176,6 +176,7 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
         name: None,
         resumed: false,
         tool_use: None,
+        lifetime: None,
     }))];
     events.extend(messages.into_iter().map(|message| {
         Arc::new(Event::from(MessageAppended {
@@ -188,7 +189,7 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
     journal.append(&events).await.unwrap();
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("resumed")]));
     let harness = Harness::builder(journal.clone()).build();
-    let mut handle = harness
+    let handle = harness
         .resume(id, Agent::new(provider.clone(), Arc::new(ToolLoop)))
         .execute()
         .await
@@ -237,7 +238,7 @@ async fn result_waits_for_outer_middleware_and_persists_its_output() {
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(EchoTool))
         .layer_tool(Arc::new(AfterTerminal { entered: entered.clone(), release: release.clone() }));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let reached = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.is_ok();
     let before = results(&harness_testing::transcript(journal.records()));
     release.notify_one();
@@ -272,7 +273,7 @@ async fn reversed_completions_are_appended_once_in_observed_completion_order() {
             b_release: release.clone(),
             c_entered: Arc::new(AtomicBool::new(false)),
         }));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let reached = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.is_ok();
     let early = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -326,7 +327,7 @@ async fn a_tools_journal_or_shutdown_error_is_its_result_while_the_agents_journa
         ]));
         let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
             .layer_tool(Arc::new(FailWith(error.clone())));
-        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "continued");
         harness.shutdown().await;
         let history = harness_testing::transcript(journal.records());
@@ -396,7 +397,7 @@ async fn a_failed_result_append_aborts_the_other_calls_and_fails_the_agent() {
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
         .tool(Arc::new(EchoTool))
         .tool(Arc::new(Pending));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let failure =
         tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap().unwrap_err();
     harness.shutdown().await;
@@ -495,7 +496,7 @@ async fn held_result_append_survives_stop(shutdown: bool) {
     let provider = two_echoes();
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoopAt(NonZeroUsize::MIN)))
         .tool(Arc::new(EchoTool));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let reached =
         tokio::time::timeout(Duration::from_secs(2), journal.entered.notified()).await.is_ok();
     let waited;
@@ -548,7 +549,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
     });
     let _release = ReleaseAppend(journal.clone());
     let harness = Harness::builder(journal.clone()).build();
-    let mut handle = harness
+    let handle = harness
         .spawn(
             Agent::new(two_echoes(), Arc::new(ToolLoopAt(NonZeroUsize::MIN)))
                 .tool(Arc::new(EchoTool)),
@@ -564,7 +565,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
         tokio::time::timeout(Duration::from_secs(2), handle.join()).await.unwrap().unwrap_err();
     let before = results(&harness_testing::transcript(journal.inner.records()));
     let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
-    let mut resumed = harness
+    let resumed = harness
         .resume(handle.id(), Agent::new(provider.clone(), Arc::new(ToolLoop)))
         .execute()
         .await
@@ -619,7 +620,7 @@ async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first(
     let agent = Agent::new(provider, Arc::new(ToolLoopAt(NonZeroUsize::new(2).unwrap())))
         .tool(Arc::new(EchoTool))
         .tool(Arc::new(StoppedByShutdown));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), journal.entered.notified()).await.unwrap();
     // Shutdown stops `b` while `a`'s result is still being journaled, so `b` returns first.
     let mut stop = Box::pin(harness.shutdown());
@@ -681,7 +682,7 @@ async fn no_more_calls_run_at_once_than_the_concurrency_limit() {
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoopAt(NonZeroUsize::new(2).unwrap())))
         .tool(gated.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     while gated.calls.lock().unwrap().len() < 2 {
         tokio::task::yield_now().await;
     }
@@ -734,7 +735,7 @@ async fn a_dispatch_dropped_between_results_leaves_them_and_runs_only_the_rest_a
         Step::text("done"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(Redispatch)).tool(gated.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     while gated.calls.lock().unwrap().len() < 3 {
         tokio::task::yield_now().await;
     }

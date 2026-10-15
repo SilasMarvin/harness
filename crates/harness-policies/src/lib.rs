@@ -39,6 +39,7 @@ pub use collaborative::Collaborative;
 use harness_core::Content;
 use harness_core::Delivery;
 use harness_core::Error;
+use harness_core::Limit;
 use harness_core::Message;
 use harness_core::Outcome;
 use harness_core::Policy;
@@ -96,7 +97,7 @@ pub struct Turns {
     /// What a reply cut off at the output token limit does.
     pub on_max_tokens: OnMaxTokens,
     /// The most model calls one run of the loop makes. A reply that would need one more fails the
-    /// run with [`Error::BudgetExceeded`] naming `turns`. `None` sets no cap.
+    /// run with [`Error::BudgetExceeded`] for [`Limit::TurnsPerRun`]. `None` sets no cap.
     pub max_turns: Option<NonZeroU32>,
     /// The most tool calls run at a time for one reply.
     pub max_tool_concurrency: NonZeroUsize,
@@ -163,8 +164,8 @@ impl<'a> TurnLoop<'a> {
     /// continues, so the model sees their results, and so does `Pause`. `MaxTokens` does what
     /// [`Turns::on_max_tokens`] says. `Refusal`, `Other`, and a `ToolUse` stop with no tool uses
     /// fail with [`Error::UnexpectedStop`], and `Interrupted` with [`Error::Interrupted`]. A step
-    /// that would continue once the run has made
-    /// [`Turns::max_turns`] model calls fails with [`Error::BudgetExceeded`] naming `turns`.
+    /// that would continue once the run has made [`Turns::max_turns`] model calls fails with
+    /// [`Error::BudgetExceeded`] for [`Limit::TurnsPerRun`].
     pub async fn next_action(
         &mut self,
         session: &mut Session,
@@ -193,7 +194,7 @@ impl<'a> TurnLoop<'a> {
             && self.taken >= max.get()
         {
             let (max, spent) = (u64::from(max.get()), u64::from(self.taken));
-            return Err(Error::BudgetExceeded { limit: "turns".into(), max, spent });
+            return Err(Error::BudgetExceeded { limit: Limit::TurnsPerRun, max, spent });
         }
         if let Some(prompt) = prompt {
             session.push(Message::user(prompt.as_str())).await?;

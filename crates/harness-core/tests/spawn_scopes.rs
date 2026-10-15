@@ -114,7 +114,7 @@ async fn a_calls_sub_agents_are_cancelled_and_waited_for_before_its_result_is_ap
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     harness.shutdown().await;
 
@@ -139,7 +139,7 @@ async fn a_detached_sub_agent_outlives_the_call_and_its_parent() {
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
 
     let child = tool.spawned.lock().unwrap().unwrap();
@@ -157,7 +157,7 @@ async fn a_stopped_calls_sub_agents_finish_before_its_cancelled_result() {
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), tool.started.notified()).await.unwrap();
     handle.cancel();
     assert!(matches!(handle.join().await, Err(Error::Cancelled)));
@@ -221,7 +221,7 @@ async fn a_call_that_returned_keeps_its_result_when_cancelled_while_its_sub_agen
         Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
     let agent =
         Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnSlowStop(stopping.clone())));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), stopping.notified()).await.unwrap();
     handle.cancel();
     assert!(matches!(handle.join().await, Err(Error::Cancelled)));
@@ -287,7 +287,7 @@ async fn dropping_dispatch_cancels_its_calls_sub_agents_and_the_agent_finishes_a
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
     let agent = Agent::new(provider, Arc::new(RaceDispatch { cancelled })).tool(spawn_noticing);
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "raced");
     harness.shutdown().await;
 
@@ -360,7 +360,7 @@ impl Policy for SpawnForNoCall {
 async fn a_call_lifetime_through_an_agents_own_cx_is_an_invalid_spawn() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(SpawnForNoCall));
-    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let handle = harness.spawn(agent).execute().await.unwrap();
     assert!(matches!(handle.join().await, Err(Error::InvalidSpawn(_))));
     harness.shutdown().await;
 }
@@ -373,7 +373,7 @@ async fn an_agent_finishes_only_after_its_sub_agents() {
         Arc::new(ScriptedProvider::new([])),
         Arc::new(SpawnAndFinish(Arc::new(Notify::new()))),
     );
-    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let handle = harness.spawn(agent).execute().await.unwrap();
     let child = handle.join().await.unwrap().text();
     harness.shutdown().await;
 
@@ -461,7 +461,7 @@ async fn sub_agents_of_model_and_context_middleware_end_with_their_call() {
         Agent::new(Arc::new(ScriptedProvider::new([Step::text("done")])), Arc::new(ToolLoop))
             .layer_model(Arc::new(SpawnInModelCall(model_child.clone())))
             .layer_context(Arc::new(SpawnInContextUpdate(context_child.clone())));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;
 
@@ -506,7 +506,7 @@ async fn a_sub_agent_that_outlives_its_call_ends_with_the_agent() {
     ]));
     let agent =
         Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnForAgent(spawned.clone())));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;
 
@@ -524,7 +524,7 @@ async fn shutdown_during_a_call_stops_its_sub_agents_as_shut_down() {
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), tool.started.notified()).await.unwrap();
     harness.shutdown().await;
     assert!(matches!(handle.join().await, Err(Error::ShutDown)));
@@ -577,7 +577,7 @@ impl DynTool for SpawnNested {
             Step::text("child done"),
         ]));
         let child = Agent::new(provider, Arc::new(ToolLoop)).tool(inner.clone());
-        let mut handle = cx.spawn(child, Lifetime::Call).execute().await?;
+        let handle = cx.spawn(child, Lifetime::Call).execute().await?;
         handle.join().await?;
         let grandchild = inner.spawned.lock().unwrap().unwrap();
         self.0.lock().unwrap().extend([handle.id(), grandchild]);
@@ -595,7 +595,7 @@ async fn a_call_waits_for_sub_agents_at_every_depth() {
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnNested(ids.clone())));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;
 
@@ -649,7 +649,7 @@ async fn every_sub_agent_admitted_before_a_call_closes_finishes_before_its_resul
         ]));
         let agent =
             Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnInBackground(ids.clone())));
-        let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         handle.join().await.unwrap();
         harness.shutdown().await;
 

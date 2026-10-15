@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::TryStreamExt;
+use serde::Deserialize;
+use serde::Serialize;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::cancel::CancelScope;
@@ -34,6 +36,7 @@ use crate::mailbox::Mailbox;
 use crate::middleware::LastReply;
 use crate::middleware::SpawnReq;
 use crate::middleware::compose;
+use crate::provider::UsageMeter;
 use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::Harness;
@@ -46,7 +49,8 @@ use crate::tool::Unanswered;
 
 /// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
 /// Cancelling the spawning agent cancels a sub-agent of any lifetime but `Detached`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Lifetime {
     /// The call the `Cx` was handed to: a tool call, model call or context update. When the call
     /// ends, the sub-agent is cancelled, and the call's result waits until it has finished. An
@@ -55,9 +59,9 @@ pub enum Lifetime {
     Call,
     /// The spawning agent, which cancels the sub-agent and waits for it when it finishes.
     Agent,
-    /// The runtime, as a resumed agent runs: the sub-agent keeps its place in the tree (its
-    /// lineage names its parent) but outlives the call and the agent that spawned it, and only
-    /// its own cancel or shutdown stops it.
+    /// The runtime: the sub-agent keeps its place in the tree (its lineage names its parent) but
+    /// outlives the call and the agent that spawned it, and only its own cancel or shutdown stops
+    /// it. A root agent and a resumed agent run this way.
     Detached,
 }
 
@@ -102,7 +106,8 @@ async fn spawn_from_cx(
         }
     };
     let tool_use = cx.tool_use_id().map(str::to_string);
-    let parent = Parent { lineage: cx.child_lineage(), scope, scopes, tool_use };
+    let usage = Some(cx.inner.usage.clone());
+    let parent = Parent { lineage: cx.child_lineage(), lifetime, scope, scopes, tool_use, usage };
     run_spawn(&cx.inner.rt, agent, seed, None, parent, inbox).await
 }
 
@@ -163,30 +168,52 @@ fn first_lineage(records: &[Record]) -> Lineage {
 fn resume_context(records: &[Record], agent: AgentId) -> Result<Resume> {
     let Replay { history, last_reply, turn, interrupted } = replay(records, Some(agent))?;
     let unanswered = unanswered(agent, &history)?;
-    let through = records.iter().map(|r| r.seq).max().unwrap_or(0);
-    Ok(Resume { history, unanswered, last_reply, turn, interrupted, through })
+    let read = ResumeRead {
+        first: records.iter().map(|r| r.seq).min().unwrap_or(0),
+        through: records.iter().map(|r| r.seq).max().unwrap_or(0),
+    };
+    Ok(Resume { history, unanswered, last_reply, turn, interrupted, read })
 }
 
-/// Fails if `agent`'s journal holds anything after record `through`, the last one a resume read,
-/// but the `AgentSpawned` the resume has just journaled: another runtime wrote to the agent
-/// between the resume's read and its `AgentSpawned`, so the history it read is stale.
+/// The sequences of the first and last records a resume read.
+#[derive(Clone, Copy)]
+pub(crate) struct ResumeRead {
+    first: u64,
+    through: u64,
+}
+
+/// Fails if the records a resume of `agent` reads have changed since `read`, but for the
+/// `AgentSpawned` the resume has just journaled: another runtime wrote to the agent, or its
+/// records were removed, between the resume's read and its `AgentSpawned`, so the history it read
+/// is stale.
 pub(crate) async fn check_unchanged(
     runtime: &RuntimeShared,
     agent: AgentId,
-    through: u64,
+    read: ResumeRead,
 ) -> Result<()> {
     let records = load_records(runtime, agent).await?;
-    let mut later = records.iter().filter(|r| r.seq > through);
+    let mut later = records.iter().filter(|r| r.seq > read.through);
     match (later.next(), later.next()) {
-        (Some(only), None) if matches!(*only.event, Event::AgentSpawned(_)) => Ok(()),
-        (None, _) => Err(Error::Journal(format!(
-            "agent {agent}: the journal did not return the resume's AgentSpawned after appending it"
-        ))),
-        _ => Err(Error::Journal(format!(
-            "agent {agent} was written to by another runtime while it was being resumed; resume \
-             it again"
-        ))),
+        (Some(only), None) if matches!(*only.event, Event::AgentSpawned(_)) => {}
+        (None, _) => {
+            return Err(Error::Journal(format!(
+                "agent {agent}: the journal did not return the resume's AgentSpawned after \
+                 appending it"
+            )));
+        }
+        _ => {
+            return Err(Error::Journal(format!(
+                "agent {agent} was written to by another runtime while it was being resumed; \
+                 resume it again"
+            )));
+        }
     }
+    if records.first().map(|r| r.seq) != Some(read.first) {
+        return Err(Error::Journal(format!(
+            "agent {agent}'s records were removed while it was being resumed; resume it again"
+        )));
+    }
+    Ok(())
 }
 
 /// `history` with its leading system message replaced by `instructions`, or with `instructions`
@@ -276,23 +303,32 @@ struct Resume {
     last_reply: Option<LastReply>,
     turn: u32,
     interrupted: bool,
-    /// The sequence of the last record read.
-    through: u64,
+    read: ResumeRead,
 }
 
-/// Where a new agent sits in the agent tree: its lineage, the scope its own is a child of, its
-/// admission to the spawn scopes that wait for it, and the parent's tool use that spawned it.
+/// Where a new agent sits in the agent tree: its lineage, what ends it, the scope its own is a
+/// child of, its admission to the spawn scopes that wait for it, the parent's tool use that
+/// spawned it, and the usage of the parent it counts toward.
 struct Parent {
     lineage: Lineage,
+    lifetime: Lifetime,
     scope: CancelScope,
     scopes: Vec<TaskTrackerToken>,
     tool_use: Option<String>,
+    usage: Option<Arc<UsageMeter>>,
 }
 
 impl Parent {
     /// A place under `harness`'s runtime, with `lineage`.
     fn root(harness: &Harness, lineage: Lineage) -> Self {
-        Self { lineage, scope: harness.shared.root.clone(), scopes: Vec::new(), tool_use: None }
+        Self {
+            lineage,
+            lifetime: Lifetime::Detached,
+            scope: harness.shared.root.clone(),
+            scopes: Vec::new(),
+            tool_use: None,
+            usage: None,
+        }
     }
 }
 
@@ -314,10 +350,10 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, unanswered, last_reply, resumed_turn, resumed_through, resumed_interrupted) =
+    let (resumed, unanswered, last_reply, resumed_turn, resumed_read, resumed_interrupted) =
         match resume {
-            Some(Resume { history, unanswered, last_reply, turn, interrupted, through }) => {
-                (Some(history), unanswered, last_reply, Some(turn), Some(through), interrupted)
+            Some(Resume { history, unanswered, last_reply, turn, interrupted, read }) => {
+                (Some(history), unanswered, last_reply, Some(turn), Some(read), interrupted)
             }
             None => (None, Vec::new(), None, None, None, false),
         };
@@ -328,10 +364,12 @@ async fn run_spawn(
         unanswered,
         last_reply,
         resumed_turn,
-        resumed_through,
+        resumed_read,
         resumed_interrupted,
         lineage: parent.lineage,
+        lifetime: parent.lifetime,
         tool_use: parent.tool_use,
+        parent_usage: parent.usage,
         live_agents,
         inbox,
         parent_scope: parent.scope,
@@ -384,8 +422,7 @@ impl<'a> SpawnBuilder<'a> {
         self
     }
 
-    /// Spawn the agent into a mailbox reserved with [`Harness::mailbox`](crate::Harness::mailbox)
-    /// or [`Cx::mailbox`](crate::Cx::mailbox).
+    /// Spawn the agent into a [`Mailbox`], reserved under a fresh id or a chosen one.
     /// The agent takes the mailbox's id, so sends to that id made before the spawn reach it. See
     /// [`Mailbox`] for what a failed spawn leaves and when a spawn into it fails.
     pub fn inbox(mut self, m: &'a Mailbox) -> Self {
@@ -394,8 +431,9 @@ impl<'a> SpawnBuilder<'a> {
     }
 
     /// Spawn the agent. Returns the [`AgentHandle`] for the new agent. Fails with
-    /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, and as
-    /// [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent.
+    /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, with
+    /// [`Error::AlreadyJournaled`] when the journal already holds records of the mailbox's id,
+    /// and as [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { spawner, agent, seed, inbox } = self;
         let inbox = inbox.map(Mailbox::share);
@@ -452,8 +490,9 @@ impl<'a> ResumeBuilder<'a> {
     /// running or its mailbox is reserved), with [`Error::UnknownAgent`] when the journal holds
     /// nothing for it, and with [`Error::ShutDown`] once [`Harness::shutdown`] has been called.
     /// Also fails with [`Error::Journal`] when another runtime sharing the journal wrote to the
-    /// agent after this resume read it; the resume then journals only its `AgentSpawned` and an
-    /// `AgentFinished` holding the error, and resuming again reads the newer records.
+    /// agent, or the agent's records were removed, after this resume read it; the resume then
+    /// journals only its `AgentSpawned` and an `AgentFinished` holding the error, and resuming
+    /// again reads the newer records.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { harness, id, agent, seed } = self;
         let shared = &harness.shared;

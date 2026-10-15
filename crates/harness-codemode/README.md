@@ -49,8 +49,9 @@ The program is the body of an async function, so its own declarations, even of `
 top-level `await`, `Promise.all` and `Promise.allSettled` work. A call without arguments passes
 `{}`, and a tool whose input schema takes `{}` declares its arguments optional. Each call runs
 through the agent's tool chain with `Cx::invoke_tool`, so tool middleware such as
-`SchemaValidation` or a gate that refuses calls applies, and it is not added to the history. Each
-runs as its own task, so it progresses while the program computes. A tool's error, including a cancelled
+`SchemaValidation` or a gate that refuses calls applies, and it is not added to the history.
+Subscribers see each call's `ToolCallStarted` and `ToolCallCompleted`, with origin
+`ToolCallOrigin::Invoked` naming the `code` call as its parent. Each runs as its own task, so it progresses while the program computes. A tool's error, including a cancelled
 sub-agent's, rejects that call's Promise with an `Error` made where the program made the call, so
 its stack points at the program's line. Its message is `tools.name failed: ` and why, its `tool`
 the tool's name, and its `value` the tool's failure value when there is room for it; the program
@@ -119,3 +120,14 @@ WebAssembly toolchain. After changing the guest, rebuild it with `mise run build
 fetches the Clang it needs. The checked-in `guest.wasm` is built on x86_64 Linux; a rebuild
 on another host gives different bytes. `Vm::from_guest` loads another build, after checking
 its imports, exports and memory.
+
+`guest.wasm` contains QuickJS-NG, rquickjs, wasi-libc and other third-party code, whose notices
+are in `THIRD_PARTY_NOTICES`.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0][apache] or the [MIT license][mit], at
+your option.
+
+[apache]: https://github.com/SilasMarvin/harness/blob/main/LICENSE-APACHE
+[mit]: https://github.com/SilasMarvin/harness/blob/main/LICENSE-MIT

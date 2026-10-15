@@ -60,7 +60,7 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
         Arc::new(ScriptedProvider::new(Vec::new())),
         Arc::new(Capture(Default::default())),
     );
-    let mut handle = first.spawn(agent).seed(vec![Arc::new(message)]).execute().await.unwrap();
+    let handle = first.spawn(agent).seed(vec![Arc::new(message)]).execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
     first.shutdown().await;

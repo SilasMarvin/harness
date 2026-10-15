@@ -28,8 +28,8 @@ pub enum Error {
     /// `max`.
     #[error("budget exceeded: {limit} limit is {max}, spent {spent}")]
     BudgetExceeded {
-        /// The name of the limit exceeded, such as `tokens`.
-        limit: Cow<'static, str>,
+        /// The limit exceeded.
+        limit: Limit,
         /// The configured maximum.
         max: u64,
         /// What was spent, or would have been, when the limit was hit.
@@ -44,7 +44,8 @@ pub enum Error {
     #[error("unexpected stop reason: {0}")]
     UnexpectedStop(StopReason),
 
-    /// For policies: the policy cannot continue. The message says why.
+    /// For policies, and for code answering a request: it cannot continue or answer. The message
+    /// says why.
     #[error("policy error: {0}")]
     Policy(String),
 
@@ -95,6 +96,12 @@ pub enum Error {
     #[error("agent {0} is already registered")]
     DuplicateAgent(AgentId),
 
+    /// A new agent cannot be spawned at this id: the journal already holds records of it, from
+    /// this runtime, an earlier one, or another process sharing the journal. Resume it with
+    /// [`Harness::resume`](crate::Harness::resume) instead, if it is open.
+    #[error("the journal already holds agent {0}")]
+    AlreadyJournaled(AgentId),
+
     /// The agent's last `AgentSpawned` in the journal has an `AgentFinished` after it.
     #[error("agent {0} has already finished")]
     AlreadyFinished(AgentId),
@@ -108,9 +115,17 @@ pub enum Error {
     NoReply(AgentId),
 
     /// A request's recipient answered with an error
-    /// ([`Cx::reply_error`](crate::Cx::reply_error)); holds its message.
+    /// ([`Cx::reply_error`](crate::Cx::reply_error)); holds it. The error is the recipient's, not
+    /// this agent's: `ErrorReply(Cancelled)` means the work answering the request was cancelled,
+    /// while this agent's own cancel is a bare [`Error::Cancelled`].
     #[error("the recipient replied with an error: {0}")]
-    ErrorReply(String),
+    ErrorReply(Arc<Error>),
+
+    /// The recipient dropped the request without handling it
+    /// ([`Session::discard`](crate::Session::discard)). A request receives it inside
+    /// [`Error::ErrorReply`].
+    #[error("the recipient discarded the request")]
+    Discarded,
 
     /// [`Cx::request`](crate::Cx::request) was addressed to the requesting agent.
     #[error("an agent cannot request a reply from itself")]
@@ -140,6 +155,40 @@ pub enum Error {
     /// For extensions (journals, tools) doing JSON (de)serialization.
     #[error("serde error: {0}")]
     Serde(Arc<serde_json::Error>),
+}
+
+/// Which resource limit an [`Error::BudgetExceeded`] reports.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Limit {
+    /// Agent depth ([`Lineage::depth`](crate::Lineage::depth)): `spent` is the depth the spawned
+    /// agent would have.
+    Depth,
+    /// Agents live in the runtime at once
+    /// ([`SpawnReq::live_agents`](crate::SpawnReq::live_agents)): `spent` is the count the
+    /// spawn would make.
+    LiveAgents,
+    /// Model tokens: every input token, cached or not, plus output.
+    Tokens,
+    /// Completed turns over an agent's life ([`Cx::turn`](crate::Cx::turn)). Further input does
+    /// not reset it.
+    Turns,
+    /// Model calls in one run of a policy's turn loop. The next run starts a fresh count.
+    TurnsPerRun,
+    /// A limit that other middleware or a policy enforces, by name.
+    Other(Cow<'static, str>),
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Limit::Depth => "depth",
+            Limit::LiveAgents => "live",
+            Limit::Tokens => "tokens",
+            Limit::Turns => "turns",
+            Limit::TurnsPerRun => "turns per run",
+            Limit::Other(name) => name,
+        })
+    }
 }
 
 /// `agents` as `a -> b -> a`.
@@ -218,7 +267,8 @@ impl std::error::Error for ToolError {}
 
 /// A cancellation or shutdown cancels the call; any other error fails it with its message. A
 /// journal failure needs nothing more: the agent's writer keeps it, refuses every later write, and
-/// the agent finishes with it.
+/// the agent finishes with it. An [`Error::ErrorReply`] fails the call whatever it holds: a
+/// recipient's cancel is not this call's.
 impl From<Error> for ToolError {
     fn from(e: Error) -> Self {
         match e {
@@ -235,5 +285,28 @@ impl From<CancelCause> for Error {
             CancelCause::Cancelled | CancelCause::ParentFinished => Error::Cancelled,
             CancelCause::ShutDown => Error::ShutDown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_display_as_journaled_finish_errors_name_them() {
+        let shown = |limit: Limit| Error::BudgetExceeded { limit, max: 2, spent: 3 }.to_string();
+        assert_eq!(shown(Limit::Depth), "budget exceeded: depth limit is 2, spent 3");
+        assert_eq!(shown(Limit::LiveAgents), "budget exceeded: live limit is 2, spent 3");
+        assert_eq!(shown(Limit::Tokens), "budget exceeded: tokens limit is 2, spent 3");
+        assert_eq!(shown(Limit::Turns), "budget exceeded: turns limit is 2, spent 3");
+        assert_eq!(shown(Limit::TurnsPerRun), "budget exceeded: turns per run limit is 2, spent 3");
+        assert_eq!(shown(Limit::Other("cost".into())), "budget exceeded: cost limit is 2, spent 3");
+    }
+
+    #[test]
+    fn a_recipients_cancel_fails_a_tool_call_rather_than_cancelling_it() {
+        let error = ToolError::from(Error::ErrorReply(Arc::new(Error::Cancelled)));
+        assert!(matches!(error, ToolError::Failed(_)), "{error:?}");
+        assert_eq!(error.to_string(), "the recipient replied with an error: cancelled");
     }
 }

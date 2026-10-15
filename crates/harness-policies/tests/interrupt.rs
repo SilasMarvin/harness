@@ -96,7 +96,7 @@ async fn chat_fails_when_interrupted_and_resumes_from_its_history() {
     let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step()]));
-    let mut handle = harness
+    let handle = harness
         .spawn(agent(&provider, Chat::new(turns()), &hang))
         .prompt("go")
         .execute()
@@ -109,7 +109,7 @@ async fn chat_fails_when_interrupted_and_resumes_from_its_history() {
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
     let resumed = agent(&provider, Chat::new(turns()), &hang);
-    let mut resumed = harness.resume(handle.id(), resumed).prompt("again").execute().await.unwrap();
+    let resumed = harness.resume(handle.id(), resumed).prompt("again").execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "resumed");
     check_tool_pairing(&provider.requests()[0].messages).unwrap();
     harness.shutdown().await;
@@ -136,14 +136,14 @@ async fn chat_resumed_with_a_prompt_sees_the_cut_off_reply_and_note() {
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let provider = Arc::new(ScriptedProvider::new([Step::text("partial answer").stall_after(7)]));
     let chat = Agent::new(provider, Arc::new(Chat::new(turns())));
-    let mut handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
     text_deltas(&mut events, 7).await;
     handle.interrupt(Some(text_content("shorter, please")));
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
     let chat = Agent::new(provider.clone(), Arc::new(Chat::new(turns())));
-    let mut resumed = harness.resume(handle.id(), chat).prompt("again").execute().await.unwrap();
+    let resumed = harness.resume(handle.id(), chat).prompt("again").execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "resumed");
     let sent: Vec<(Role, String)> =
         provider.requests()[0].messages.iter().map(|m| (m.role, m.text())).collect();
@@ -203,7 +203,7 @@ async fn collaborative_resumed_after_an_interrupt_waits_for_a_delivery() {
     let harness = Harness::builder(journal).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let collaborative = agent(&provider, Collaborative::new(turns()), &hang);
-    let mut resumed = harness.resume(handle.id(), collaborative).execute().await.unwrap();
+    let resumed = harness.resume(handle.id(), collaborative).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(provider.calls(), 0, "it waits for a delivery before calling the model");
     harness.endpoint().send(resumed.id(), text_content("more")).unwrap();
@@ -217,14 +217,14 @@ async fn chat_resumed_without_input_after_an_interrupt_fails_without_calling_the
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step()]));
     let chat = agent(&provider, Chat::new(turns()), &hang);
-    let mut handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
     hang.0.notified().await;
     handle.interrupt(None);
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("ran again")]));
     let chat = agent(&provider, Chat::new(turns()), &hang);
-    let mut resumed = harness.resume(handle.id(), chat).execute().await.unwrap();
+    let resumed = harness.resume(handle.id(), chat).execute().await.unwrap();
     assert!(matches!(resumed.join().await, Err(Error::Interrupted)));
     assert_eq!(provider.calls(), 0);
     harness.shutdown().await;
@@ -239,13 +239,13 @@ async fn structured_output_resumed_without_input_after_an_interrupt_fails_again(
         agent(provider, policy, &hang)
     };
     let provider = Arc::new(ScriptedProvider::new([hang_step()]));
-    let mut handle = harness.spawn(structured(&provider)).prompt("n").execute().await.unwrap();
+    let handle = harness.spawn(structured(&provider)).prompt("n").execute().await.unwrap();
     hang.0.notified().await;
     handle.interrupt(None);
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("7")]));
-    let mut resumed = harness.resume(handle.id(), structured(&provider)).execute().await.unwrap();
+    let resumed = harness.resume(handle.id(), structured(&provider)).execute().await.unwrap();
     assert!(matches!(resumed.join().await, Err(Error::Interrupted)));
     assert_eq!(provider.calls(), 0);
     harness.shutdown().await;
@@ -258,7 +258,7 @@ async fn structured_output_fails_when_interrupted() {
     let provider = Arc::new(ScriptedProvider::new([hang_step()]));
     let policy = StructuredOutput::<u32>::new(turns(), NonZeroU32::new(3).unwrap());
     let structured = agent(&provider, policy, &hang);
-    let mut handle = harness.spawn(structured).prompt("n").execute().await.unwrap();
+    let handle = harness.spawn(structured).prompt("n").execute().await.unwrap();
     hang.0.notified().await;
     handle.interrupt(None);
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
@@ -277,7 +277,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
         Step::text("second answer"),
     ]));
     let service = agent(&provider, Service::new(Arc::new(Chat::new(turns()))), &hang);
-    let mut handle = harness.spawn(service).prompt("first").execute().await.unwrap();
+    let handle = harness.spawn(service).prompt("first").execute().await.unwrap();
     hang.0.notified().await;
     handle.interrupt(None);
 
@@ -287,8 +287,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
         handle.interrupt(None);
     };
     let (reply, ()) = tokio::join!(request, interrupt);
-    let interrupted = Error::Interrupted.to_string();
-    assert!(matches!(reply, Err(Error::ErrorReply(m)) if m == interrupted));
+    assert!(matches!(&reply, Err(Error::ErrorReply(e)) if matches!(**e, Error::Interrupted)));
 
     let reply = main.request(handle.id(), text_content("q2"), Duration::MAX).await.unwrap();
     assert_eq!(reply.text(), "second answer");
@@ -311,7 +310,7 @@ async fn collaborative_waits_for_a_delivery_after_an_interrupt() {
     let provider = Arc::new(ScriptedProvider::new([hang_step(), Step::text("done")]));
     let policy = Collaborative::new(turns());
     let collaborative = agent(&provider, policy, &hang);
-    let mut handle = harness.spawn(collaborative).prompt("work").execute().await.unwrap();
+    let handle = harness.spawn(collaborative).prompt("work").execute().await.unwrap();
     hang.0.notified().await;
     handle.interrupt(None);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -334,7 +333,7 @@ async fn close_then_interrupt_finishes_a_service_now() {
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step(), Step::text("unused")]));
     let service = agent(&provider, Service::new(Arc::new(Chat::new(turns()))), &hang);
-    let mut handle = harness.spawn(service).execute().await.unwrap();
+    let handle = harness.spawn(service).execute().await.unwrap();
     let id = handle.id();
     let ask = |q: &'static str| main.request(id, text_content(q), Duration::MAX);
     let finish = async {
@@ -344,8 +343,10 @@ async fn close_then_interrupt_finishes_a_service_now() {
     };
     let (q1, q2, q3, ()) = tokio::join!(ask("q1"), ask("q2"), ask("q3"), finish);
 
-    let interrupted = Error::Interrupted.to_string();
-    assert!(matches!(q1, Err(Error::ErrorReply(m)) if m == interrupted));
+    assert!(
+        matches!(&q1, Err(Error::ErrorReply(e)) if matches!(**e, Error::Interrupted)),
+        "{q1:?}"
+    );
     assert!(matches!(q2, Err(Error::NoReply(_))), "{q2:?}");
     assert!(matches!(q3, Err(Error::NoReply(_))), "{q3:?}");
     assert_eq!(handle.join().await.unwrap().text(), "");
@@ -360,7 +361,7 @@ async fn close_then_interrupt_finishes_collaborative_now() {
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([hang_step(), Step::text("unused")]));
     let collaborative = agent(&provider, Collaborative::new(turns()), &hang);
-    let mut handle = harness.spawn(collaborative).prompt("work").execute().await.unwrap();
+    let handle = harness.spawn(collaborative).prompt("work").execute().await.unwrap();
     hang.0.notified().await;
     main.send(handle.id(), text_content("queued")).unwrap();
     handle.close();
@@ -403,7 +404,7 @@ async fn collaborative_survives_an_interrupt_that_stops_build_request() {
     let collaborative = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .tool(Arc::new(EchoTool))
         .layer_context(Arc::new(interrupt));
-    let mut handle = harness.spawn(collaborative).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(collaborative).prompt("go").execute().await.unwrap();
     journaled_interrupt(&mut events).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(provider.calls(), 1, "it waits for a delivery");
@@ -432,7 +433,7 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
             Step::text("done"),
         ]));
         let chat = Agent::new(provider, Arc::new(Chat::new(turns()))).tool(Arc::new(EchoTool));
-        let mut handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
+        let handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
         yields(i * i).await;
         handle.interrupt(None);
         let interrupted = match handle.join().await {
@@ -469,8 +470,7 @@ async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
     let steps = (0..120).map(|i| Step::text(format!("answer {i}")));
     let provider = Arc::new(ScriptedProvider::new(steps));
     let service = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns())))));
-    let mut handle = harness.spawn(service).execute().await.unwrap();
-    let interrupted = Error::Interrupted.to_string();
+    let handle = harness.spawn(service).execute().await.unwrap();
     for i in 0..60 {
         let request = main.request(handle.id(), text_content("q"), Duration::MAX);
         let interrupt = async {
@@ -479,7 +479,7 @@ async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
         };
         match tokio::join!(request, interrupt).0 {
             Ok(reply) => assert!(reply.text().starts_with("answer"), "{}", reply.text()),
-            Err(Error::ErrorReply(m)) => assert_eq!(m, interrupted),
+            Err(Error::ErrorReply(e)) => assert!(matches!(*e, Error::Interrupted), "{e}"),
             Err(e) => panic!("iteration {i}: {e}"),
         }
     }

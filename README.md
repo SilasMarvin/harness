@@ -58,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
 
     // NoopJournal keeps nothing; a JSONL or SQLite journal makes agents resumable.
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle = harness.spawn(agent).prompt("What is 1234 + 5678?").execute().await?;
+    let handle = harness.spawn(agent).prompt("What is 1234 + 5678?").execute().await?;
     println!("{}", handle.join().await?.text());
     harness.shutdown().await;
     Ok(())
@@ -116,7 +116,8 @@ on a scripted provider.
   budget and a turn limit.
 - [`structured-output`](examples/structured-output): a result that is a validated Rust value.
 - [`service-chat`](examples/service-chat): a terminal chat with a long-lived agent, journaled to
-  a file and resumed from it on the next run, with `Summarize` compacting its history.
+  a file and resumed from it on the next run, with `Summarize` compacting its history and a token
+  `Budget` that counts what earlier runs spent.
 - [`agent-cli`](examples/agent-cli): a coding agent with the file and shell tools and a
   `TaskTool` sub-agent, printing every event.
 - [`collaborative-review`](examples/collaborative-review): several agents. A parent's `review`
@@ -151,3 +152,12 @@ Python project; each README shows a real run.
 - [`docs/context-checkpoints.md`](docs/context-checkpoints.md): compaction and rewinds.
 - [`docs/journal-consumers.md`](docs/journal-consumers.md): reading the journal as it grows.
 - [`docs/skills.md`](docs/skills.md): the skills catalog and `read_skill`.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the
+[MIT license](LICENSE-MIT), at your option. Unless you state otherwise, any contribution you
+submit for inclusion is dual-licensed as above, without additional terms or conditions.
+
+`harness-tools` adapts code from pi-coding-agent and `harness-codemode` embeds QuickJS-NG and other
+third-party code in `guest.wasm`; their notices are in each crate's `THIRD_PARTY_NOTICES`.

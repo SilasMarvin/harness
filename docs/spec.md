@@ -11,7 +11,7 @@ Harness is a general-purpose Rust library for building LLM agents. It is for any
 | Test support | `harness-testing` | Scripted providers, in-memory journal, and helpers for testing code built on core. |
 | Examples | `examples/*` | Consumers of the library. Nothing in core or reference depends on them. |
 
-Core never holds or installs a concrete middleware, policy, tool, provider, journal, or limit. A reference crate uses only core's public API; if it needs anything more, core is missing an extension point.
+Core never holds or installs a concrete middleware, policy, tool, provider, journal, or limit. Core does name, in `Limit`, the limits it and the reference crates report, so a caller can match them; `Limit::Other` keeps the set open. A reference crate uses only core's public API; if it needs anything more, core is missing an extension point.
 
 ## Extension points
 
@@ -26,7 +26,7 @@ Core assumes a single process: a runtime's agents all live in it and message eac
 
 Core enforces these. Nothing else, core included, may weaken them.
 
-- **Durability.** Every runtime is built with a journal (`NoopJournal` is the explicit choice of none). Every message appended to an agent's history is durably journaled before the agent takes its next step. A failed journal write fails the agent; it is never logged and ignored. Spawn, message, interrupt, and finish events are durable, as are custom durable events an agent records with `Cx::record`; each agent's durable events are journaled in that agent's order. Everything else (for example text deltas) is telemetry: best-effort and not journaled. Deliveries waiting in an inbox are not journaled either: an agent's inbox is lost when its process stops, and a resumed agent starts with an empty one.
+- **Durability.** Every runtime is built with a journal (`NoopJournal` is the explicit choice of none). Every message appended to an agent's history is durably journaled before the agent takes its next step. A failed journal write fails the agent; it is never logged and ignored. Spawn, message, model-call completion, interrupt, and finish events are durable, as are custom durable events an agent records with `Cx::record`; each agent's durable events are journaled in that agent's order. Everything else (for example text deltas) is telemetry: best-effort and not journaled. Deliveries waiting in an inbox are not journaled either: an agent's inbox is lost when its process stops, and a resumed agent starts with an empty one.
 - **Ordering.** Each agent's events have a total order, and the journal and every event subscription see them in that order. Sequence numbers increase monotonically within a journal. There is no ordering across agents.
 - **Subscribers never block agents.** A subscription that falls behind drops events, telemetry before durable ones, and is told explicitly how many it missed.
 - **Cancellation.** Every sub-agent is spawned with `Cx::spawn` and a `Lifetime`, which says what ends it:

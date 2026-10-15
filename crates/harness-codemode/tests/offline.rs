@@ -367,7 +367,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
     input["source"] = json!(case.source);
     let (harness, agent, provider, journal) = setup(vm, input, trace.clone());
     let started = Instant::now();
-    let mut handle = harness.spawn(agent).prompt("offline code fixture").execute().await?;
+    let handle = harness.spawn(agent).prompt("offline code fixture").execute().await?;
     let id = handle.id().to_string();
     let joined = tokio::time::timeout(Duration::from_secs(5), handle.join()).await?;
     harness.shutdown().await;
@@ -535,7 +535,7 @@ async fn cancellation(vm: Arc<Vm>) -> Result<()> {
     let trace = Arc::new(Trace::default());
     let (harness, agent, _, _) =
         setup(vm, json!({"source":"return await tools.slow({});"}), trace.clone());
-    let mut handle = harness.spawn(agent).prompt("cancel fixture").execute().await?;
+    let handle = harness.spawn(agent).prompt("cancel fixture").execute().await?;
     tokio::time::timeout(Duration::from_secs(3), trace.slow_entered.notified()).await?;
     // The guest scheduler waits for a completion while the Rust invocation is suspended.
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -561,7 +561,7 @@ async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> 
     let trace = Arc::new(Trace::default());
     let (harness, agent, _, _) =
         setup(vm, json!({"source":"while(true){}","timeout_ms":2000}), trace.clone());
-    let mut handle = harness.spawn(agent).prompt("CPU cancellation").execute().await?;
+    let handle = harness.spawn(agent).prompt("CPU cancellation").execute().await?;
     let started = Instant::now();
     tokio::time::sleep(Duration::from_millis(50)).await;
     ensure!(
@@ -602,7 +602,7 @@ async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
     )]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider.clone(), Arc::new(RunOnce));
-    let mut handle = harness.spawn(agent).prompt("direct native gate").execute().await?;
+    let handle = harness.spawn(agent).prompt("direct native gate").execute().await?;
     let message = handle.join().await?;
     let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
     ensure!(
@@ -642,7 +642,7 @@ async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() 
     let trace = Arc::new(Trace::default());
     let (harness, agent, _, _) =
         setup(vm, json!({"source":"return await tools.slow({});"}), trace.clone());
-    let mut handle = harness.spawn(agent).prompt("shutdown fixture").execute().await?;
+    let handle = harness.spawn(agent).prompt("shutdown fixture").execute().await?;
     tokio::time::timeout(Duration::from_secs(3), trace.slow_entered.notified()).await?;
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
     ensure!(

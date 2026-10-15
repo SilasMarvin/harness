@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "SQLite journal with durable follow and consumer cursors for harness-core."
+readme = "README.md"
+keywords = ["llm", "agent", "journal", "sqlite"]
+categories = ["asynchronous", "database"]
 
 [dependencies]
 harness-core.workspace = true

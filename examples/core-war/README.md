@@ -98,7 +98,7 @@ RED 21 (+21 this round)  BLUE 15 (+15 this round)
  36s  ⌛ red-2 died of old age
  37s  + red-cmd spawned red-17
  37s  + red-cmd spawned red-18
- 38s  ✗ blue-cmd: the recipient replied with an error: budget exceeded: turns limit is 8, spent 8
+ 38s  ✗ blue-cmd: the recipient replied with an error: budget exceeded: turns per run limit is 8, spent 8
  41s  ⌛ blue-2 died of old age
  41s  ⌛ blue-1 died of old age
  45s  bell: red +27, blue +30 this round
