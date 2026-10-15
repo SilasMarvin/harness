@@ -722,8 +722,8 @@ impl Session {
     /// Drop `delivery` without handling it, and say so. Subscribers see a [`DeliveryDropped`],
     /// reason [`Withdrawn`](DropReason::Withdrawn) for a request whose sender has stopped waiting
     /// and [`Discarded`](DropReason::Discarded) otherwise. A request whose sender still waits is
-    /// answered with an error reply, so its `request` fails at once with [`Error::ErrorReply`]
-    /// rather than waiting out its timeout.
+    /// answered with [`Error::Discarded`], so its `request` fails at once with
+    /// [`Error::ErrorReply`] holding it rather than waiting out its timeout.
     pub fn discard(&self, delivery: Delivery) {
         let withdrawn = delivery.reply_to().is_some()
             && (delivery.is_withdrawn()
@@ -731,8 +731,7 @@ impl Session {
                     &self.cx.inner.rt.router,
                     self.cx.agent_id(),
                     &delivery,
-                    text_content("the recipient discarded the request"),
-                    true,
+                    Err(Error::Discarded),
                 )
                 .is_err());
         self.cx.telemetry(DeliveryDropped {

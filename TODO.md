@@ -16,7 +16,6 @@ Approved in direction; each still needs its design written before code.
   interrupted `TaskTool` call from its journaled child. A resumed `Service` re-serves a restored
   message with no requester, so a client that also retries is answered twice: the journal does
   not record whether a restored message was a request.
-- **A typed `ErrorReply`**, so a requester can tell a budget error from a cancel.
 - **Restart-surviving `Budget`**: on resume, rebuild what was spent from journaled
   `ModelCallCompleted` events.
 - **Spawn with a chosen `AgentId`**, failing when the journal already holds it, so "one agent per

@@ -43,7 +43,8 @@ pub enum Error {
     #[error("unexpected stop reason: {0}")]
     UnexpectedStop(StopReason),
 
-    /// For policies: the policy cannot continue. The message says why.
+    /// For policies, and for code answering a request: it cannot continue or answer. The message
+    /// says why.
     #[error("policy error: {0}")]
     Policy(String),
 
@@ -107,9 +108,17 @@ pub enum Error {
     NoReply(AgentId),
 
     /// A request's recipient answered with an error
-    /// ([`Cx::reply_error`](crate::Cx::reply_error)); holds its message.
+    /// ([`Cx::reply_error`](crate::Cx::reply_error)); holds it. The error is the recipient's, not
+    /// this agent's: `ErrorReply(Cancelled)` means the work answering the request was cancelled,
+    /// while this agent's own cancel is a bare [`Error::Cancelled`].
     #[error("the recipient replied with an error: {0}")]
-    ErrorReply(String),
+    ErrorReply(Arc<Error>),
+
+    /// The recipient dropped the request without handling it
+    /// ([`Session::discard`](crate::Session::discard)). A request receives it inside
+    /// [`Error::ErrorReply`].
+    #[error("the recipient discarded the request")]
+    Discarded,
 
     /// [`Cx::request`](crate::Cx::request) was addressed to the requesting agent.
     #[error("an agent cannot request a reply from itself")]
@@ -251,7 +260,8 @@ impl std::error::Error for ToolError {}
 
 /// A cancellation or shutdown cancels the call; any other error fails it with its message. A
 /// journal failure needs nothing more: the agent's writer keeps it, refuses every later write, and
-/// the agent finishes with it.
+/// the agent finishes with it. An [`Error::ErrorReply`] fails the call whatever it holds: a
+/// recipient's cancel is not this call's.
 impl From<Error> for ToolError {
     fn from(e: Error) -> Self {
         match e {
@@ -284,5 +294,12 @@ mod tests {
         assert_eq!(shown(Limit::Turns), "budget exceeded: turns limit is 2, spent 3");
         assert_eq!(shown(Limit::TurnsPerRun), "budget exceeded: turns per run limit is 2, spent 3");
         assert_eq!(shown(Limit::Other("cost".into())), "budget exceeded: cost limit is 2, spent 3");
+    }
+
+    #[test]
+    fn a_recipients_cancel_fails_a_tool_call_rather_than_cancelling_it() {
+        let error = ToolError::from(Error::ErrorReply(Arc::new(Error::Cancelled)));
+        assert!(matches!(error, ToolError::Failed(_)), "{error:?}");
+        assert_eq!(error.to_string(), "the recipient replied with an error: cancelled");
     }
 }

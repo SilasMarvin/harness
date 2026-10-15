@@ -1,16 +1,27 @@
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::DropReason;
+use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Limit;
+use harness_core::Middleware;
+use harness_core::ModelCall;
+use harness_core::ModelCallReq;
+use harness_core::Next;
 use harness_core::NoopJournal;
+use harness_core::Outcome;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
+use harness_core::Result;
 use harness_core::Role;
 use harness_core::Text;
 use harness_policies::CONTINUE_PROMPT;
@@ -23,6 +34,7 @@ use harness_testing::EchoTool;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::json;
+use tokio::sync::Notify;
 
 fn text(text: &str) -> Content {
     vec![Box::new(Text { text: text.into() })]
@@ -113,7 +125,7 @@ async fn close_then_join_ends_a_service_after_its_queued_work() {
     main.send(handle.id(), text("question")).unwrap();
     handle.close();
     let err = main.send(handle.id(), text("too late")).unwrap_err();
-    assert!(matches!(err, harness_core::Error::UnknownAgent(_)), "{err:?}");
+    assert!(matches!(err, Error::UnknownAgent(_)), "{err:?}");
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -138,7 +150,7 @@ async fn a_service_answers_requests_and_keeps_serving_after_a_failed_turn() {
 
     let failed = main.request(to, text("first"), Duration::from_secs(3)).await;
     assert!(
-        matches!(&failed, Err(harness_core::Error::ErrorReply(e)) if e.contains("boom")),
+        matches!(&failed, Err(Error::ErrorReply(e)) if matches!(&**e, Error::Provider(p) if p.message.contains("boom"))),
         "the failed turn's error is the reply: {failed:?}"
     );
     let answered = main.request(to, text("second"), Duration::from_secs(3)).await.unwrap();
@@ -167,7 +179,7 @@ async fn max_turns_fails_only_that_delivery() {
 
     let limited = main.request(to, text("loop"), Duration::from_secs(3)).await;
     assert!(
-        matches!(&limited, Err(harness_core::Error::ErrorReply(e)) if e.contains("turns per run limit is 1")),
+        matches!(&limited, Err(Error::ErrorReply(e)) if matches!(**e, Error::BudgetExceeded { limit: Limit::TurnsPerRun, max: 1, .. })),
         "got: {limited:?}"
     );
     let fine = main.request(to, text("again"), Duration::from_secs(3)).await.unwrap();
@@ -201,7 +213,7 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     let mailbox = harness.mailbox();
     let to = mailbox.id();
     let gave_up = main.request(to, text("early"), Duration::from_millis(10)).await;
-    assert!(matches!(gave_up, Err(harness_core::Error::TimedOut)));
+    assert!(matches!(gave_up, Err(Error::TimedOut)));
 
     let agent = Agent::new(provider.clone(), Arc::new(Service::new(Arc::new(Chat::new(turns())))));
     let service = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
@@ -328,7 +340,10 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
         .await
         .unwrap();
     let failed = harness.endpoint().request(first.id(), text("one"), Duration::from_secs(3)).await;
-    assert!(matches!(failed, Err(harness_core::Error::ErrorReply(_))));
+    assert!(
+        matches!(&failed, Err(Error::ErrorReply(e)) if matches!(**e, Error::UnexpectedStop(StopReason::Refusal))),
+        "{failed:?}"
+    );
     first.close();
     first.join().await.unwrap();
 
@@ -446,7 +461,10 @@ async fn a_service_continues_a_cut_off_reply_up_to_the_bound() {
         match expected {
             Ok(answer) => assert_eq!(reply.unwrap().text(), answer),
             Err(()) => {
-                assert!(matches!(reply, Err(harness_core::Error::ErrorReply(_))), "{reply:?}")
+                assert!(
+                    matches!(&reply, Err(Error::ErrorReply(e)) if matches!(**e, Error::UnexpectedStop(StopReason::MaxTokens))),
+                    "{reply:?}"
+                )
             }
         }
         harness.shutdown().await;
@@ -524,5 +542,64 @@ async fn a_service_answers_each_delivery_with_its_inner_policy() {
     let second = main.request(service.id(), text("and now?"), Duration::from_secs(3)).await;
     assert_eq!(second.unwrap().text(), "4");
     assert_eq!(provider.calls(), 3);
+    harness.shutdown().await;
+}
+
+/// Fails the first model call through it as a spent token budget would.
+#[derive(Default)]
+struct SpentOnce(AtomicBool);
+
+#[async_trait]
+impl Middleware<ModelCall> for SpentOnce {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        if !self.0.swap(true, Ordering::AcqRel) {
+            return Err(Error::BudgetExceeded { limit: Limit::Tokens, max: 100, spent: 120 });
+        }
+        next.run(req).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requester_tells_budget_interrupt_and_cancel_apart() {
+    let started = Arc::new(Notify::new());
+    let hang = |started: Arc<Notify>| {
+        Step::text("never").after(async move {
+            started.notify_one();
+            std::future::pending().await
+        })
+    };
+    let provider = Arc::new(ScriptedProvider::new([hang(started.clone()), hang(started.clone())]));
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let main = harness.endpoint();
+    let agent = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns())))))
+        .layer_model(Arc::new(SpentOnce::default()));
+    let mut service = harness.spawn(agent).execute().await.unwrap();
+    let to = service.id();
+
+    let spent = main.request(to, text("one"), Duration::from_secs(3)).await;
+    assert!(
+        matches!(&spent, Err(Error::ErrorReply(e)) if matches!(**e, Error::BudgetExceeded { limit: Limit::Tokens, .. })),
+        "{spent:?}"
+    );
+
+    let interrupt = async {
+        started.notified().await;
+        service.interrupt();
+    };
+    let (interrupted, ()) =
+        tokio::join!(main.request(to, text("two"), Duration::from_secs(3)), interrupt);
+    assert!(
+        matches!(&interrupted, Err(Error::ErrorReply(e)) if matches!(**e, Error::Interrupted)),
+        "{interrupted:?}"
+    );
+
+    let cancel = async {
+        started.notified().await;
+        service.cancel();
+    };
+    let (cancelled, ()) =
+        tokio::join!(main.request(to, text("three"), Duration::from_secs(3)), cancel);
+    assert!(matches!(cancelled, Err(Error::NoReply(id)) if id == to), "{cancelled:?}");
+    assert!(matches!(service.join().await, Err(Error::Cancelled)));
     harness.shutdown().await;
 }
