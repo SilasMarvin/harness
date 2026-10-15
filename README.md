@@ -151,3 +151,12 @@ Python project; each README shows a real run.
 - [`docs/context-checkpoints.md`](docs/context-checkpoints.md): compaction and rewinds.
 - [`docs/journal-consumers.md`](docs/journal-consumers.md): reading the journal as it grows.
 - [`docs/skills.md`](docs/skills.md): the skills catalog and `read_skill`.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the
+[MIT license](LICENSE-MIT), at your option. Unless you state otherwise, any contribution you
+submit for inclusion is dual-licensed as above, without additional terms or conditions.
+
+`harness-tools` adapts code from pi-coding-agent and `harness-codemode` embeds QuickJS-NG and other
+third-party code in `guest.wasm`; their notices are in each crate's `THIRD_PARTY_NOTICES`.

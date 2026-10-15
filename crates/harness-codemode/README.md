@@ -119,3 +119,14 @@ WebAssembly toolchain. After changing the guest, rebuild it with `mise run build
 fetches the Clang it needs. The checked-in `guest.wasm` is built on x86_64 Linux; a rebuild
 on another host gives different bytes. `Vm::from_guest` loads another build, after checking
 its imports, exports and memory.
+
+`guest.wasm` contains QuickJS-NG, rquickjs, wasi-libc and other third-party code, whose notices
+are in `THIRD_PARTY_NOTICES`.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0][apache] or the [MIT license][mit], at
+your option.
+
+[apache]: https://github.com/SilasMarvin/harness/blob/main/LICENSE-APACHE
+[mit]: https://github.com/SilasMarvin/harness/blob/main/LICENSE-MIT

@@ -1,0 +1,139 @@
+guest.wasm is built from guests/codemode in the harness repository and statically
+contains the following third-party software. Where a component is offered under
+a choice of licenses, it is redistributed here under the MIT license.
+
+--------------------------------------------------------------------------------
+
+QuickJS-NG 0.16.2, as vendored by rquickjs-sys 0.14.0
+https://github.com/quickjs-ng/quickjs
+License: MIT
+
+Copyright (c) 2017-2026 Fabrice Bellard
+Copyright (c) 2017-2024 Charlie Gordon
+Copyright (c) 2023-2026 Ben Noordhuis
+Copyright (c) 2023-2026 Saúl Ibarra Corretgé
+
+--------------------------------------------------------------------------------
+
+rquickjs, rquickjs-core and rquickjs-sys 0.14.0
+https://github.com/DelSkayn/rquickjs
+License: MIT
+
+Copyright (c) 2020 Mees Delzenne
+Copyright (c) 2025 Rquickjs Contributors
+
+--------------------------------------------------------------------------------
+
+wasi-libc, from wasi-sdk 24, as vendored (libc.a) by rquickjs-sys 0.14.0
+https://github.com/WebAssembly/wasi-libc
+License: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+
+It includes code from musl libc (https://musl.libc.org), under the MIT license:
+
+Copyright (c) 2005-2020 Rich Felker, et al.
+
+and the memory allocator dlmalloc by Doug Lea, released to the public domain
+(CC0 1.0).
+
+--------------------------------------------------------------------------------
+
+serde_json 1.0.151 and serde_core 1.0.229
+https://github.com/serde-rs/json, https://github.com/serde-rs/serde
+License: MIT OR Apache-2.0
+Authors: Erick Tryzelaar, David Tolnay
+
+itoa 1.0.18
+https://github.com/dtolnay/itoa
+License: MIT OR Apache-2.0
+Author: David Tolnay
+
+zmij 1.0.23
+https://github.com/dtolnay/zmij
+License: MIT
+Author: David Tolnay
+
+--------------------------------------------------------------------------------
+
+memchr 2.8.3
+https://github.com/BurntSushi/memchr
+License: Unlicense OR MIT
+
+Copyright (c) 2015 Andrew Gallant
+
+--------------------------------------------------------------------------------
+
+hashbrown 0.17.1
+https://github.com/rust-lang/hashbrown
+License: MIT OR Apache-2.0
+
+Copyright (c) 2016 Amanieu d'Antras
+
+allocator-api2 0.2.21
+https://github.com/zakarumych/allocator-api2
+License: MIT OR Apache-2.0
+Author: Zakarum
+
+equivalent 1.0.2
+https://github.com/indexmap-rs/equivalent
+License: Apache-2.0 OR MIT
+
+Copyright (c) 2016--2023
+
+--------------------------------------------------------------------------------
+
+The Rust standard library (core, alloc, std), including dlmalloc 0.2.14 and
+compiler_builtins
+https://github.com/rust-lang/rust
+License: MIT OR Apache-2.0
+Authors: The Rust Project Developers
+
+--------------------------------------------------------------------------------
+
+MIT License
+
+The components above licensed under MIT are provided under the following terms,
+each with its copyright notice given above:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+
+foldhash 0.2.0
+https://github.com/orlp/foldhash
+License: Zlib
+
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
