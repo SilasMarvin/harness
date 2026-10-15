@@ -25,22 +25,23 @@ Writes made through `bash` reach the navigator only if it reads the files itself
 ## Run it
 
 ```sh
-set -a; . ./.env; set +a
-ANTHROPIC_API_KEY="$MIMO_API_KEY" ANTHROPIC_AUTH_TOKEN= \
-ANTHROPIC_BASE_URL=https://token-plan-sgp.xiaomimimo.com/anthropic \
-HARNESS_MODEL=mimo-v2.6-pro HARNESS_FAST_MODEL=mimo-v2.6-flash \
-cargo run -p navigator -- [--repo PATH] [--task TEXT] [--rules TEXT]
+HARNESS_MODEL=<driver model> HARNESS_FAST_MODEL=<navigator model> \
+  cargo run -p navigator -- [--repo PATH] [--task TEXT] [--rules TEXT]
 ```
+
+Credentials and endpoint come from `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and
+`ANTHROPIC_BASE_URL`, as in `showcase-term`.
 
 Without `--repo` the driver works on a fresh git copy of `examples/showcase-fixture/ledger`, on
 TASKS.md item 2 (`report --csv`), under four house rules it is never shown.
 
-The driver runs on `HARNESS_MODEL` and the navigator on `HARNESS_FAST_MODEL`. Flash is enough
-for the navigator: in five runs it caught every broken rule (the copied formatting logic and the
-new test file, each time) with no false alarm. It sometimes repeats a note the driver has not
-read yet, and once in a while calls a tool that does not exist (`till_driver`) and recovers. The
-run below took 11 model calls each: the driver 70k input tokens (61k cached) and 4k output, the
-navigator 39k input (28k cached) and under 1k output, about a cent on MiMo.
+The driver runs on `HARNESS_MODEL` and the navigator on `HARNESS_FAST_MODEL`. On MiMo, with
+`mimo-v2.6-pro` driving and `mimo-v2.6-flash` navigating, flash was enough for the navigator: in
+five runs it caught every broken rule (the copied formatting logic and the new test file, each time)
+with no false alarm. It sometimes repeats a note the driver has not read yet, and once in a while
+calls a tool that does not exist (`till_driver`) and recovers. The run below took 11 model calls
+each: the driver 70k input tokens (61k cached) and 4k output, the navigator 39k input (28k cached)
+and under 1k output, about a cent on MiMo.
 
 ## A run
 
