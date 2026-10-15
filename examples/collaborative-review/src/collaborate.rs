@@ -33,7 +33,7 @@ use crate::repo_context;
 pub const DEFAULT_REVIEW_SYSTEM_PROMPT: &str = "You are one of two agents doing a review. Discuss the work with the other agent. When you are done, you MUST call finish_review with your summary to end your turn — the review is not complete until you do.";
 
 /// The `review` tool. When the parent calls it with a task, the tool spawns two symmetric agents,
-/// wires them to each other via shared mailboxes, kicks off the conversation, and returns the
+/// wires them to each other via reserved inboxes, kicks off the conversation, and returns the
 /// joined `finish_review` summaries as the synthesis.
 pub struct ReviewTool {
     provider: Arc<dyn Provider>,
@@ -83,8 +83,8 @@ impl Tool for ReviewTool {
             Arc::new(Collaborative::new(turns).exit_on_tool("finish_review"));
 
         // Each agent needs the other's id as a peer before either is spawned.
-        let m1 = cx.mailbox();
-        let m2 = cx.mailbox();
+        let m1 = cx.reserve_inbox();
+        let m2 = cx.reserve_inbox();
         let (name1, name2) = ("reviewer-1", "reviewer-2");
         let a1 = build_agent(name1, self.provider.clone(), policy.clone(), m2.id())?;
         let a2 = build_agent(name2, self.provider.clone(), policy.clone(), m1.id())?;

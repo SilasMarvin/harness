@@ -24,11 +24,11 @@ cancellation guarantees.
 - `harness_middleware::Budget` on the spawn and model chains: a hard cap of 12 live agents shared
   by both teams (filling the arena starves the enemy), trees at most three troops deep below a
   commander, and a 400k-token budget for the match. The agents are told all three.
-- `Harness::mailbox` / `Cx::mailbox`: each agent's id is reserved and registered with the referee
-  before it is spawned, and a troop's orders are sent into its mailbox before it exists.
+- `Harness::reserve_inbox` / `Cx::reserve_inbox`: each agent's id is reserved and registered with the referee
+  before it is spawned, and a troop's orders are sent into its reserved inbox before it exists.
 - `Service::new(Arc::new(Chat::new(turns)))` with `delivery_content`: every agent sleeps on its
   inbox; orders and whispers wake it, labelled with their real sender, and `Turns::max_turns`
-  caps the model calls one delivery may take (8 for a commander, 4 for a troop). Old age is `Endpoint::close` plus
+  caps the model calls one delivery may take (8 for a commander, 4 for a troop). Old age is `Endpoint::close_inbox` plus
   `interrupt`, so the troop finishes and its attached children die with `ParentFinished`.
 - `Harness::subscribe(capacity)`: the referee's tree and its activity column come from the event stream.
   The same tree, uncolored, is what the agents get from `ps`.

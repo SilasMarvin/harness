@@ -326,7 +326,7 @@ async fn agents_are_interrupted_by_id_and_unknown_ids_fail() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let cx = Cx::for_test(&harness);
-    for id in [AgentId::new(), main.id(), harness.mailbox().id()] {
+    for id in [AgentId::new(), main.id(), harness.reserve_inbox().id()] {
         let err = main.interrupt(id, None).unwrap_err();
         assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
         let err = cx.interrupt(id, None).unwrap_err();
@@ -915,8 +915,8 @@ impl DynTool for WaitThenHang {
 async fn a_tool_waiting_for_a_delivery_does_not_start_new_work() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let mailbox = harness.mailbox();
-    main.send(mailbox.id(), text_content("queued")).unwrap();
+    let reservation = harness.reserve_inbox();
+    main.send(reservation.id(), text_content("queued")).unwrap();
     let started = Arc::new(Notify::new());
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("w1", "wait", json!({})),
@@ -924,7 +924,7 @@ async fn a_tool_waiting_for_a_delivery_does_not_start_new_work() {
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(Arc::new(WaitThenHang(started.clone())));
-    let handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").inbox(&reservation).execute().await.unwrap();
     started.notified().await;
     handle.interrupt(None);
 
@@ -1036,7 +1036,7 @@ impl Policy for CloseInterruptWait {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let me = session.cx().agent_id();
-        session.cx().close(me)?;
+        session.cx().close_inbox(me)?;
         session.cx().interrupt(me, Some(text_content("stop")))?;
         interrupted(session.recv().await.map(|d| d.into_content().len()))?;
         session.cx().interrupt(me, None)?;
@@ -1050,11 +1050,11 @@ impl Policy for CloseInterruptWait {
 async fn with_its_inbox_closed_a_wait_reports_an_interrupt_and_takes_nothing() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let mailbox = harness.mailbox();
-    let id = mailbox.id();
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
     harness.endpoint().send(id, text_content("queued")).unwrap();
     let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(CloseInterruptWait));
-    let handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).inbox(&reservation).execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "queued");
 
     let journaled = journal.events_of(id);

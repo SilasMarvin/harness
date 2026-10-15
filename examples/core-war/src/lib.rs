@@ -64,12 +64,12 @@ impl Referee {
     pub async fn deploy(&self) -> anyhow::Result<()> {
         self.arena.state().new_round();
         for team in [Team::Red, Team::Blue] {
-            let mailbox = self.harness.mailbox();
+            let reservation = self.harness.reserve_inbox();
             let agent = tools::commander(&self.arena, self.commanders.clone(), team);
             let name = format!("{}-cmd", team.name());
-            let node = Node::new(mailbox.id(), name, team, Kind::Commander, None);
+            let node = Node::new(reservation.id(), name, team, Kind::Commander, None);
             self.arena.state().nodes.push(node);
-            self.harness.spawn(agent).inbox(&mailbox).execute().await?;
+            self.harness.spawn(agent).inbox(&reservation).execute().await?;
         }
         Ok(())
     }
@@ -95,7 +95,7 @@ impl Referee {
             expired.map(|n| n.id).collect()
         };
         for id in expired {
-            let _ = self.endpoint.close(id);
+            let _ = self.endpoint.close_inbox(id);
             let _ = self.endpoint.interrupt(id, None);
         }
     }

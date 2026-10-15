@@ -178,7 +178,7 @@ pub use journal::usage;
 pub use lineage::Lineage;
 pub use mailbox::Delivery;
 pub use mailbox::Endpoint;
-pub use mailbox::Mailbox;
+pub use mailbox::InboxReservation;
 pub use middleware::ContextUpdate;
 pub use middleware::ContextUpdateReq;
 pub use middleware::LastReply;

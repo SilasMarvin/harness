@@ -141,7 +141,7 @@ impl Policy for Service {
             if served.is_empty() {
                 continue;
             }
-            let requests_only = served.iter().all(|d| d.reply_to().is_some());
+            let requests_only = served.iter().all(|d| d.is_request());
             session.cx().record(&Serving { requests_only }).await?;
             for delivery in &served {
                 session.push(self.delivery_content.message(delivery)).await?;
@@ -153,7 +153,7 @@ impl Policy for Service {
                 Err(_) => {}
             }
             let cx = session.cx();
-            for delivery in served.iter().filter(|d| d.reply_to().is_some()) {
+            for delivery in served.iter().filter(|d| d.is_request()) {
                 // The requester may have stopped waiting; nobody else needs the reply.
                 let _ = match &result {
                     Ok(message) => cx.reply(delivery, clone_content(&message.content)),

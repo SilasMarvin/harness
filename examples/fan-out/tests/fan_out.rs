@@ -88,7 +88,7 @@ async fn every_message_fans_out_to_n_children_and_the_lead_sees_every_reply() {
         let reply = me.request(lead.id(), text_content(message), WAIT).await.unwrap();
         assert_eq!(reply.text(), answer);
     }
-    lead.close();
+    lead.close_inbox();
     let events = drain_bus(events, 2 * n + 1, WAIT).await;
     harness.shutdown().await;
 
@@ -221,6 +221,6 @@ async fn in_the_code_preset_the_pick_lands_and_the_worktrees_go() {
     assert!(dirs.iter().all(|d| !d.exists()), "a worktree is left");
     assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
     assert_eq!(git(&repo, &["branch", "--format=%(refname:short)"]).lines().count(), 1);
-    lead.close();
+    lead.close_inbox();
     harness.shutdown().await;
 }

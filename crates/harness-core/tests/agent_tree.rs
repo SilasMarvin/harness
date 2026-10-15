@@ -421,12 +421,12 @@ async fn cancelling_an_id_with_no_running_agent_fails() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let cx = Cx::for_test(&harness);
-    let mailbox = harness.mailbox();
+    let reservation = harness.reserve_inbox();
     let done = agent(Nest { seen: Seen::default(), levels: 1 });
     let finished = harness.spawn(done).prompt("").execute().await.unwrap();
     finished.join().await.unwrap();
 
-    for id in [AgentId::new(), main.id(), mailbox.id(), finished.id()] {
+    for id in [AgentId::new(), main.id(), reservation.id(), finished.id()] {
         let err = main.cancel(id).unwrap_err();
         assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
         let err = cx.cancel(id).unwrap_err();

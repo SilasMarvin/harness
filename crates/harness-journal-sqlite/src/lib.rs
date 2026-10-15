@@ -31,7 +31,7 @@
 //! Records are removed only on request. [`SqliteJournal::remove_superseded`] removes the messages,
 //! interrupts and checkpoints an agent's newest context checkpoint supersedes, and may run at any
 //! time, while the agent runs included. [`SqliteJournal::remove_agent`] removes a finished agent
-//! that nothing will resume; close out an orphan with `Harness::abandon` first. A resume that read
+//! that nothing will resume; abandon an orphan with `Harness::abandon` first. A resume that read
 //! an agent before `remove_agent` removed it fails. Sequences are never reused and `head` never
 //! regresses. A consumer following the journal misses records removed before it reads them, so to
 //! keep one complete, remove an agent's records only once that consumer's cursor is past them.
@@ -418,7 +418,7 @@ impl SqliteJournal {
     ///
     /// Fails with [`Error::NotJournaled`] when the journal holds nothing for `agent`, and with
     /// [`Error::Journal`] while a live journal, this one included, holds the agent (it is running)
-    /// or while it is open (its last record is not its `AgentFinished`; close out an orphan with
+    /// or while it is open (its last record is not its `AgentFinished`; abandon an orphan with
     /// `Harness::abandon` first).
     pub async fn remove_agent(&self, agent: AgentId) -> Result<u64, Error> {
         let owners = self.owners.clone();

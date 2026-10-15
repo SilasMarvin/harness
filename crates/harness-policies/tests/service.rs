@@ -49,7 +49,7 @@ async fn a_service_ends_when_its_inbox_is_closed() {
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns())))));
     let handle = harness.spawn(agent).execute().await.unwrap();
-    handle.close();
+    handle.close_inbox();
     let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
     let saw_finished = events.iter().any(|e| matches!(e.as_ref(), Event::AgentFinished(_)));
     assert!(saw_finished, "Service agent should emit AgentFinished when its inbox closes");
@@ -69,8 +69,8 @@ async fn service_two_agents_exchange_messages() {
     let a_id = a_handle.id();
     let b_id = b_handle.id();
     main.send(a_id, text("hi a")).unwrap();
-    a_handle.close();
-    b_handle.close();
+    a_handle.close_inbox();
+    b_handle.close_inbox();
     let events = harness_testing::drain_bus(rx, 2, Duration::from_secs(3)).await;
     let mut a_finished = false;
     let mut b_finished = false;
@@ -103,7 +103,7 @@ async fn service_calls_model_again_after_tool_dispatch() {
         .tool(Arc::new(EchoTool));
     let handle = harness.spawn(agent).execute().await.unwrap();
     main.send(handle.id(), text("use echo")).unwrap();
-    main.close(handle.id()).unwrap();
+    main.close_inbox(handle.id()).unwrap();
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await
@@ -125,7 +125,7 @@ async fn close_then_join_ends_a_service_after_its_queued_work() {
         .await;
     let handle = handle.unwrap();
     main.send(handle.id(), text("question")).unwrap();
-    handle.close();
+    handle.close_inbox();
     let err = main.send(handle.id(), text("too late")).unwrap_err();
     assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
 
@@ -212,13 +212,13 @@ async fn a_service_skips_a_request_withdrawn_before_its_turn() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let main = harness.endpoint();
-    let mailbox = harness.mailbox();
-    let to = mailbox.id();
+    let reservation = harness.reserve_inbox();
+    let to = reservation.id();
     let gave_up = main.request(to, text("early"), Duration::from_millis(10)).await;
     assert!(matches!(gave_up, Err(Error::TimedOut)));
 
     let agent = Agent::new(provider.clone(), Arc::new(Service::new(Arc::new(Chat::new(turns())))));
-    let service = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
+    let service = harness.spawn(agent).inbox(&reservation).execute().await.unwrap();
     let reply = main.request(to, text("late"), Duration::from_secs(3)).await.unwrap();
     assert_eq!(reply.text(), "served");
     assert_eq!(provider.calls(), 1, "the withdrawn request was never served");
@@ -256,7 +256,7 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_serves_past_it_if_that
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("seed answered")]));
     let agent = Agent::new(provider.clone(), Arc::new(Service::new(Arc::new(Chat::new(turns())))));
     let service = harness.spawn(agent).seed(interrupted.clone()).execute().await.unwrap();
-    service.close();
+    service.close_inbox();
     assert_eq!(service.join().await.unwrap().text(), "seed answered");
     assert_eq!(provider.calls(), 1);
 
@@ -265,7 +265,7 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_serves_past_it_if_that
     let service = harness.spawn(agent).seed(interrupted).execute().await.unwrap();
     let reply = harness.endpoint().request(service.id(), text("q"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "next", "a failed seed is served past");
-    service.close();
+    service.close_inbox();
     assert_eq!(service.join().await.unwrap().text(), "next");
     harness.shutdown().await;
 }
@@ -283,7 +283,7 @@ async fn a_service_serves_past_a_prompt_whose_turn_fails() {
     let service = harness.spawn(agent).prompt("loop").execute().await.unwrap();
     let reply = harness.endpoint().request(service.id(), text("q"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "answered");
-    service.close();
+    service.close_inbox();
     assert_eq!(service.join().await.unwrap().text(), "answered");
     harness.shutdown().await;
 }
@@ -305,14 +305,14 @@ async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
             Arc::new(ScriptedProvider::new([Step::text("saved reply").stop(stop.clone())]));
         let agent = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns())))));
         let first = harness.spawn(agent).prompt("go").execute().await.unwrap();
-        first.close();
+        first.close_inbox();
         let first_result = first.join().await;
 
         let provider = Arc::new(ScriptedProvider::new([]));
         let agent =
             Agent::new(provider.clone(), Arc::new(Service::new(Arc::new(Chat::new(turns())))));
         let resumed = harness.resume(first.id(), agent).execute().await.unwrap();
-        resumed.close();
+        resumed.close_inbox();
         let resumed_result = resumed.join().await;
         assert_eq!(provider.calls(), 0, "a saved reply must not be sampled again");
         match stop {
@@ -346,7 +346,7 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
         matches!(&failed, Err(Error::ErrorReply(e)) if matches!(**e, Error::UnexpectedStop(StopReason::Refusal))),
         "{failed:?}"
     );
-    first.close();
+    first.close_inbox();
     first.join().await.unwrap();
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("two answered")]));
@@ -360,7 +360,7 @@ async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery
         .unwrap();
     let reply = harness.endpoint().request(resumed.id(), text("two"), Duration::from_secs(3)).await;
     assert_eq!(harness_core::render_text(reply.unwrap().content()), "two answered");
-    resumed.close();
+    resumed.close_inbox();
     assert_eq!(resumed.join().await.unwrap().text(), "two answered");
     assert_eq!(provider.calls(), 1);
     harness.shutdown().await;
@@ -396,7 +396,7 @@ async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
     let agent = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns())))));
     let first = harness.spawn(agent).execute().await.unwrap();
     main.send(first.id(), text("one")).unwrap();
-    first.close();
+    first.close_inbox();
     first.join().await.unwrap();
 
     let provider = Arc::new(ScriptedProvider::new([rate_limited(), Step::text("two answered")]));
@@ -404,7 +404,7 @@ async fn a_resumed_service_serves_past_restored_input_that_fails_again() {
     let resumed = harness.resume(first.id(), agent).execute().await.unwrap();
     let reply = main.request(resumed.id(), text("two"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "two answered");
-    resumed.close();
+    resumed.close_inbox();
     assert_eq!(resumed.join().await.unwrap().text(), "two answered");
     let texts: Vec<String> = provider.requests()[0].messages.iter().map(|m| m.text()).collect();
     assert_eq!(texts, ["one"], "the restored input was served first");
@@ -418,7 +418,7 @@ async fn a_resumed_service_serves_past_the_input_it_was_resumed_with_when_it_fai
     let provider = Arc::new(ScriptedProvider::new([Step::text("first answered")]));
     let agent = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns())))));
     let first = harness.spawn(agent).prompt("first").execute().await.unwrap();
-    first.close();
+    first.close_inbox();
     first.join().await.unwrap();
 
     let provider = ScriptedProvider::new([rate_limited(), Step::text("answered")]);
@@ -483,8 +483,8 @@ async fn a_batching_service_serves_every_queued_delivery_in_one_turn() {
         ]));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let main = harness.endpoint();
-        let mailbox = harness.mailbox();
-        main.send(mailbox.id(), text("a")).unwrap();
+        let reservation = harness.reserve_inbox();
+        main.send(reservation.id(), text("a")).unwrap();
         let policy = if batch {
             Service::new(Arc::new(Chat::new(turns()))).batch_deliveries()
         } else {
@@ -492,11 +492,11 @@ async fn a_batching_service_serves_every_queued_delivery_in_one_turn() {
         };
         let agent = Agent::new(provider.clone(), Arc::new(policy));
         let (b, c, _service) = tokio::join!(
-            main.request(mailbox.id(), text("b"), Duration::from_secs(3)),
-            main.request(mailbox.id(), text("c"), Duration::from_secs(3)),
+            main.request(reservation.id(), text("b"), Duration::from_secs(3)),
+            main.request(reservation.id(), text("c"), Duration::from_secs(3)),
             async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                harness.spawn(agent).inbox(&mailbox).execute().await.unwrap()
+                harness.spawn(agent).inbox(&reservation).execute().await.unwrap()
             },
         );
         let replies = [b.unwrap().text(), c.unwrap().text()];
@@ -640,7 +640,7 @@ async fn a_resumed_service_does_not_serve_a_restored_request() {
     let retry = harness.endpoint().request(id, text("q"), Duration::MAX).await.unwrap();
     assert_eq!(retry.text(), "answer");
     assert_eq!(provider.calls(), 1, "the restored request was not served");
-    resumed.close();
+    resumed.close_inbox();
     harness.shutdown().await;
 }
 
@@ -652,7 +652,7 @@ async fn a_resumed_service_skips_a_restored_request_that_had_failed() {
     let first = harness.spawn(service(&provider)).execute().await.unwrap();
     let reply = main.request(first.id(), text("q"), Duration::MAX).await;
     assert!(matches!(reply, Err(Error::ErrorReply(_))), "{reply:?}");
-    first.close();
+    first.close_inbox();
     first.join().await.unwrap();
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
@@ -662,7 +662,7 @@ async fn a_resumed_service_skips_a_restored_request_that_had_failed() {
     assert_eq!(provider.calls(), 1);
     let texts: Vec<String> = provider.requests()[0].messages.iter().map(|m| m.text()).collect();
     assert_eq!(texts, ["q", "q2"], "the skipped request stays in the history");
-    resumed.close();
+    resumed.close_inbox();
     harness.shutdown().await;
 }
 
@@ -678,7 +678,7 @@ async fn a_resumed_service_serves_a_restored_seed() {
     let harness = Harness::builder(journal).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("seed answer")]));
     let resumed = harness.resume(id, service(&provider)).execute().await.unwrap();
-    resumed.close();
+    resumed.close_inbox();
     assert_eq!(resumed.join().await.unwrap().text(), "seed answer");
     harness.shutdown().await;
 }
@@ -694,18 +694,18 @@ async fn a_service_records_serving_before_each_serve() {
         provider.clone(),
         Arc::new(Service::new(Arc::new(Chat::new(turns()))).batch_deliveries()),
     );
-    let mailbox = harness.mailbox();
-    let id = mailbox.id();
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
     main.send(id, text("a send")).unwrap();
     let spawn = async {
         tokio::task::yield_now().await;
-        harness.spawn(agent).inbox(&mailbox).execute().await.unwrap()
+        harness.spawn(agent).inbox(&reservation).execute().await.unwrap()
     };
     let (reply, handle) = tokio::join!(main.request(id, text("a request"), Duration::MAX), spawn);
     assert_eq!(reply.unwrap().text(), "first answer");
     let reply = main.request(id, text("another request"), Duration::MAX).await.unwrap();
     assert_eq!(reply.text(), "second answer");
-    handle.close();
+    handle.close_inbox();
     handle.join().await.unwrap();
 
     let events = journal.events_of(id);

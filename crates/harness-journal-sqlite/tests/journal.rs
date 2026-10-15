@@ -667,13 +667,13 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     let still_running = format!("agent {id} is still running, in this process or another");
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
-    first.endpoint().close(id).unwrap();
+    first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     let resumed = second.resume(id, agent()).execute().await.unwrap();
     let err = first.resume(id, agent()).execute().await.err().unwrap();
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
-    second.endpoint().close(id).unwrap();
+    second.endpoint().close_inbox(id).unwrap();
     resumed.join().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;
@@ -697,7 +697,7 @@ async fn abandoning_an_agent_another_runtime_runs_fails() {
     let elsewhere = format!("agent {id} is running in another runtime");
     assert!(matches!(&err, Error::Journal(e) if e.contains(&elsewhere)), "got: {err:?}");
 
-    first.endpoint().close(id).unwrap();
+    first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     let records: Vec<Record> = reader.load(id).map(Result::unwrap).collect().await;
     let finished = records.iter().filter(|r| matches!(*r.event, Event::AgentFinished(_))).count();
@@ -799,7 +799,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
-    first.endpoint().close(id).unwrap();
+    first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
@@ -807,7 +807,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
 
     let resumed = second.resume(id, agent()).execute().await.unwrap();
-    second.endpoint().close(id).unwrap();
+    second.endpoint().close_inbox(id).unwrap();
     resumed.join().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;
@@ -1069,7 +1069,7 @@ async fn a_resume_that_read_before_removal_fails() {
     let harness = Harness::builder(Arc::new(db.clone())).build();
     let running = harness.spawn(idle_agent()).prompt("hello").execute().await.unwrap();
     let id = running.id();
-    harness.endpoint().close(id).unwrap();
+    harness.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
 
     let gate = Arc::new(Gate::default());

@@ -122,7 +122,7 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
     assert!(dir.join("done.txt").exists());
     assert!(!dir.join("extra.txt").exists(), "the rework reverted the gold-plating");
 
-    em.close();
+    em.close_inbox();
     em.join().await.unwrap();
     harness.shutdown().await;
 
@@ -198,7 +198,7 @@ async fn proposing_a_new_plan_withdraws_the_approval() {
     assert!(!board.approved());
     assert_eq!(workers.calls(), 0, "no engineer was spawned");
 
-    em.close();
+    em.close_inbox();
     em.join().await.unwrap();
     harness.shutdown().await;
     while let Ok(event) = events.recv().await {

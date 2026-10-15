@@ -138,7 +138,7 @@ impl Agent {
 }
 
 /// A spawned agent. Cheap to clone; clones control the same agent. Dropping every handle leaves
-/// the agent running and reachable by its id; stop it with [`close`](Self::close) or
+/// the agent running and reachable by its id; stop it with [`close_inbox`](Self::close_inbox) or
 /// [`cancel`](Self::cancel).
 #[derive(Clone)]
 pub struct AgentHandle {
@@ -234,7 +234,7 @@ impl AgentHandle {
     /// nothing. It returns at once: [`join`](Self::join) waits for the agent to finish, and
     /// [`Harness::shutdown`](crate::Harness::shutdown) before then cancels it.
     /// [`cancel`](Self::cancel) stops the agent at once.
-    pub fn close(&self) {
+    pub fn close_inbox(&self) {
         self.inbox.close();
     }
 
@@ -280,7 +280,7 @@ struct Running {
     id: AgentId,
     inbox: Arc<InboxShared>,
     router: Arc<Router>,
-    /// Reports deliveries still queued, as when the spawn failed after taking its mailbox.
+    /// Reports deliveries still queued, as when the spawn failed after taking its reserved inbox.
     events: Arc<EventBus>,
 }
 
@@ -319,8 +319,8 @@ impl Terminal<Spawn> for SpawnTerminal {
         let tools = Arc::new(ToolSet::new(tools)?);
         // Answers the tool uses a resumed agent's history left unanswered.
         let repair = match &req.inbox {
-            Some(mailbox) if !req.unanswered.is_empty() => {
-                recovered_results(&shared, mailbox.id(), &tools, req.unanswered).await
+            Some(reservation) if !req.unanswered.is_empty() => {
+                recovered_results(&shared, reservation.id(), &tools, req.unanswered).await
             }
             _ => None,
         };
@@ -356,14 +356,14 @@ impl Terminal<Spawn> for SpawnTerminal {
             .checked_add(added_turns)
             .ok_or_else(|| Error::InvalidSpawn("turn counter exhausted".into()))?;
 
-        // Spawn middleware and validation run before the mailbox is taken, so a spawn they reject
-        // leaves the reservation for a retry. Journaling the spawn comes after, and a failure
-        // there consumes it.
-        let mailbox = match req.inbox {
-            Some(mailbox) => mailbox,
-            None => shared.mailbox(),
+        // Spawn middleware and validation run before the reserved inbox is taken, so a spawn they
+        // reject leaves the reservation for a retry. Journaling the spawn comes after, and
+        // a failure there consumes it.
+        let reservation = match req.inbox {
+            Some(reservation) => reservation,
+            None => shared.reserve_inbox(),
         };
-        let (child_id, inbox, router) = mailbox.take()?;
+        let (child_id, inbox, router) = reservation.take()?;
         let scope = req.parent_scope.child();
         let events = shared.events.clone();
         let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };

@@ -478,8 +478,8 @@ pub struct DeliveryDropped {
 #[non_exhaustive]
 pub enum DropReason {
     /// It was still queued when its recipient stopped: the agent finished, its spawn failed after
-    /// taking the [`Mailbox`](crate::Mailbox) reserving the id, or that mailbox was dropped before
-    /// any agent took it.
+    /// taking the [`InboxReservation`](crate::InboxReservation) reserving the id, or that
+    /// reservation was dropped before any agent took it.
     Finished,
     /// It was a request whose sender had stopped waiting, and the recipient's policy discarded
     /// it ([`Delivery::is_withdrawn`](crate::Delivery::is_withdrawn)).

@@ -21,7 +21,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
 use crate::lineage::Lineage;
-use crate::mailbox::Mailbox;
+use crate::mailbox::InboxReservation;
 use crate::provider::Provider;
 use crate::provider::Request;
 use crate::provider::StopReason;
@@ -135,7 +135,7 @@ pub struct SpawnReq {
     /// The usage of the parent the new agent's model calls also count toward.
     pub(crate) parent_usage: Option<Arc<UsageMeter>>,
     pub(crate) live_agents: usize,
-    pub(crate) inbox: Option<Mailbox>,
+    pub(crate) inbox: Option<InboxReservation>,
     pub(crate) parent_scope: CancelScope,
     /// Held until the agent finishes, so the spawn scopes it joined wait for it.
     pub(crate) scopes: Vec<TaskTrackerToken>,

@@ -40,7 +40,7 @@ struct Registered {
 /// What an id is registered for.
 #[derive(Clone)]
 pub(crate) enum Owner {
-    /// A mailbox reserved for an agent not yet spawned.
+    /// An inbox reserved for an agent not yet spawned.
     Reserved,
     /// An [`Endpoint`](crate::Endpoint).
     Endpoint,
@@ -57,7 +57,7 @@ pub(crate) struct Control {
 }
 
 impl Router {
-    /// Route deliveries for `id` to `route`, as a reserved mailbox. Fails with
+    /// Route deliveries for `id` to `route`, as a reserved inbox. Fails with
     /// [`Error::DuplicateAgent`] when `id` is already registered.
     pub(crate) fn register(&self, id: AgentId, route: Route) -> Result<()> {
         match self.routes.write().entry(id) {

@@ -420,7 +420,7 @@ async fn rejected_and_finished_spawns_release_their_slot() {
     assert_eq!(message, "budget exceeded: live limit is 1, spent 2");
 
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    first.close();
+    first.close_inbox();
     harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
     let third = harness.spawn(service()).execute().await;
     assert!(third.is_ok(), "the finished agent's slot must be free: {:?}", third.err());

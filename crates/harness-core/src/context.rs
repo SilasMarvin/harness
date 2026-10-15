@@ -26,8 +26,8 @@ use crate::interrupt::Interrupts;
 use crate::lineage::Lineage;
 use crate::mailbox::Delivery;
 use crate::mailbox::Endpoint;
+use crate::mailbox::InboxReservation;
 use crate::mailbox::InboxShared;
-use crate::mailbox::Mailbox;
 use crate::mailbox::Requester;
 use crate::middleware::Next;
 use crate::middleware::ToolCall;
@@ -353,21 +353,21 @@ impl Cx {
         self.inner.rt.router.live_agents()
     }
 
-    /// Reserve an inbox for an agent this agent will spawn. See [`Mailbox`].
-    pub fn mailbox(&self) -> Mailbox {
-        self.inner.rt.mailbox()
+    /// Reserve an inbox for an agent this agent will spawn. See [`InboxReservation`].
+    pub fn reserve_inbox(&self) -> InboxReservation {
+        self.inner.rt.reserve_inbox()
     }
 
     /// Reserve an inbox under `id` for an agent this agent will spawn. See
-    /// [`Harness::mailbox_at`](crate::Harness::mailbox_at).
-    pub fn mailbox_at(&self, id: AgentId) -> Result<Mailbox> {
-        self.inner.rt.mailbox_at(id)
+    /// [`Harness::reserve_inbox_at`](crate::Harness::reserve_inbox_at).
+    pub fn reserve_inbox_at(&self, id: AgentId) -> Result<InboxReservation> {
+        self.inner.rt.reserve_inbox_at(id)
     }
 
     /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
     /// [`Error::Unreachable`] when nothing at `to` accepts deliveries.
     pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
-        let delivery = Delivery::new(self.agent_id(), content, None, None);
+        let delivery = Delivery::new(self.agent_id(), content, None, false);
         self.inner.rt.router.deliver(to, delivery)
     }
 
@@ -377,7 +377,7 @@ impl Cx {
     /// policy; [`AgentHandle::cancel`](crate::AgentHandle::cancel) stops it at once. Closing an
     /// inbox that is already closed succeeds. Fails with [`Error::Unreachable`] when nothing is
     /// registered at `to`.
-    pub fn close(&self, to: AgentId) -> Result<()> {
+    pub fn close_inbox(&self, to: AgentId) -> Result<()> {
         self.inner.rt.router.close(to)
     }
 
@@ -596,7 +596,7 @@ impl Cx {
     /// [`Lifetime::Agent`](crate::Lifetime::Agent) ends when the test agent is cancelled. The
     /// test agent does not appear in the event log unless a tool emits or records events on its
     /// behalf.
-    /// To exchange messages with agents from outside any agent, use
+    /// To exchange deliveries with agents from outside any agent, use
     /// [`Harness::endpoint`](crate::Harness::endpoint).
     pub fn for_test(harness: &crate::runtime::Harness) -> Self {
         let shared = harness.shared.clone();

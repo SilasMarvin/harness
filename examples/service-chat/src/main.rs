@@ -91,7 +91,7 @@ async fn main() -> Result<()> {
     }
 
     // Closing the inbox ends the service once it has served what is queued.
-    handle.close();
+    handle.close_inbox();
     handle.join().await?;
     harness.shutdown().await;
     Ok(())
@@ -189,7 +189,7 @@ mod tests {
             .request(handle.id(), text_content(line), Duration::from_secs(10))
             .await
             .map(|reply| reply.text());
-        handle.close();
+        handle.close_inbox();
         handle.join().await.unwrap();
         harness.shutdown().await;
         (handle.id(), reply)

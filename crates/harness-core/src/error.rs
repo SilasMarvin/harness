@@ -91,7 +91,7 @@ pub enum Error {
     #[error("no route to agent {0}")]
     Unreachable(AgentId),
 
-    /// An agent with this id is already running, or a mailbox reserves it.
+    /// An agent with this id is already running, or an inbox reservation holds it.
     #[error("agent {0} is already registered")]
     DuplicateAgent(AgentId),
 
@@ -110,7 +110,7 @@ pub enum Error {
     AlreadyFinished(AgentId),
 
     /// Replying to a delivery whose sender did not ask for a reply.
-    #[error("delivery has no reply_to")]
+    #[error("delivery is not a request")]
     NoReplyTo,
 
     /// A request's recipient stopped (finished, failed, or was cancelled) without replying.

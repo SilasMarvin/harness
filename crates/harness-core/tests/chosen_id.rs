@@ -40,31 +40,31 @@ async fn a_new_agent_at_a_journaled_id_is_refused_and_journals_nothing() {
     let harness = Harness::builder(journal.clone()).build();
     let id = chosen();
 
-    let mailbox = harness.mailbox_at(id).unwrap();
-    assert_eq!(mailbox.id(), id);
-    let first = harness.spawn(waiting()).inbox(&mailbox).execute().await.unwrap();
+    let reservation = harness.reserve_inbox_at(id).unwrap();
+    assert_eq!(reservation.id(), id);
+    let first = harness.spawn(waiting()).inbox(&reservation).execute().await.unwrap();
     assert_eq!(first.id(), id);
     assert!(matches!(&*journal.events_of(id)[0], Event::AgentSpawned(s) if !s.resumed));
-    assert!(matches!(harness.mailbox_at(id), Err(Error::DuplicateAgent(a)) if a == id));
-    first.close();
+    assert!(matches!(harness.reserve_inbox_at(id), Err(Error::DuplicateAgent(a)) if a == id));
+    first.close_inbox();
     first.join().await.unwrap();
 
     let records = journal.records().len();
     let mut events = harness.subscribe(NonZeroUsize::new(16).unwrap());
-    let mailbox = harness.mailbox_at(id).unwrap();
-    let err = harness.spawn(waiting()).inbox(&mailbox).prompt("again").execute().await.err();
+    let reservation = harness.reserve_inbox_at(id).unwrap();
+    let err = harness.spawn(waiting()).inbox(&reservation).prompt("again").execute().await.err();
     assert!(matches!(err, Some(Error::AlreadyJournaled(a)) if a == id), "got: {err:?}");
     assert_eq!(journal.records().len(), records, "nothing is appended, no AgentFinished");
     assert!(events.try_recv().unwrap().is_none(), "nothing is emitted");
-    let err = harness.spawn(waiting()).inbox(&mailbox).execute().await.err();
-    assert!(matches!(err, Some(Error::InvalidSpawn(_))), "the refused spawn took the mailbox");
-    drop(mailbox);
+    let err = harness.spawn(waiting()).inbox(&reservation).execute().await.err();
+    assert!(matches!(err, Some(Error::InvalidSpawn(_))), "the refused spawn took the reservation");
+    drop(reservation);
 
     let resumed = harness.resume(id, waiting()).execute().await.unwrap();
-    resumed.close();
+    resumed.close_inbox();
     resumed.join().await.unwrap();
     harness.shutdown().await;
-    assert!(matches!(harness.mailbox_at(chosen()), Err(Error::ShutDown)));
+    assert!(matches!(harness.reserve_inbox_at(chosen()), Err(Error::ShutDown)));
 }
 
 #[tokio::test]
@@ -73,17 +73,17 @@ async fn of_two_runtimes_spawning_at_one_id_exactly_one_succeeds() {
     let harnesses =
         [Harness::builder(journal.clone()).build(), Harness::builder(journal.clone()).build()];
     let id = chosen();
-    let mailboxes = harnesses.each_ref().map(|h| h.mailbox_at(id).unwrap());
+    let reservations = harnesses.each_ref().map(|h| h.reserve_inbox_at(id).unwrap());
     let (a, b) = tokio::join!(
-        harnesses[0].spawn(waiting()).inbox(&mailboxes[0]).execute(),
-        harnesses[1].spawn(waiting()).inbox(&mailboxes[1]).execute(),
+        harnesses[0].spawn(waiting()).inbox(&reservations[0]).execute(),
+        harnesses[1].spawn(waiting()).inbox(&reservations[1]).execute(),
     );
     let (won, lost) = match (a, b) {
         (Ok(handle), Err(e)) | (Err(e), Ok(handle)) => (handle, e),
         (a, b) => panic!("got: {:?}, {:?}", a.map(|h| h.id()), b.map(|h| h.id())),
     };
     assert!(matches!(lost, Error::AlreadyJournaled(a) if a == id), "got: {lost:?}");
-    won.close();
+    won.close_inbox();
     won.join().await.unwrap();
     let spawns =
         journal.events_of(id).iter().filter(|e| matches!(***e, Event::AgentSpawned(_))).count();
@@ -104,11 +104,11 @@ impl Policy for SpawnAt {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let cx = session.cx();
-        let mailbox = cx.mailbox_at(self.0)?;
+        let reservation = cx.reserve_inbox_at(self.0)?;
         let provider = Arc::new(ScriptedProvider::new([Step::text("from the sub-agent")]));
         let agent = Agent::new(provider, Arc::new(Reply));
         let handle =
-            cx.spawn(agent, Lifetime::Agent).inbox(&mailbox).prompt("go").execute().await?;
+            cx.spawn(agent, Lifetime::Agent).inbox(&reservation).prompt("go").execute().await?;
         handle.join().await
     }
 }

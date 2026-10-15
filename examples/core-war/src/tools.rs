@@ -81,15 +81,15 @@ impl Tool for Spawn {
         let (arena, me) = (&self.0, me(&self.0, &cx)?);
         let name = arena.state().name_for(me.team);
         let kind = if input.detached { Kind::Detached } else { Kind::Attached };
-        let mailbox = cx.mailbox();
-        let node = Node::new(mailbox.id(), name.clone(), me.team, kind, Some(me.id));
+        let reservation = cx.reserve_inbox();
+        let node = Node::new(reservation.id(), name.clone(), me.team, kind, Some(me.id));
         arena.state().nodes.push(node);
-        cx.send(mailbox.id(), text_content(input.prompt))?;
+        cx.send(reservation.id(), text_content(input.prompt))?;
         let lifetime = if input.detached { Lifetime::Detached } else { Lifetime::Agent };
-        let spawn = cx.spawn(troop(arena, me.team, &name), lifetime).inbox(&mailbox);
+        let spawn = cx.spawn(troop(arena, me.team, &name), lifetime).inbox(&reservation);
         if let Err(e) = spawn.execute().await {
             let mut state = arena.state();
-            state.nodes.retain(|node| node.id != mailbox.id());
+            state.nodes.retain(|node| node.id != reservation.id());
             state.log(format!("✗ {} spawn failed: {e}", me.name));
             return Err(e.into());
         }

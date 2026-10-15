@@ -874,7 +874,7 @@ impl Session {
     /// answered with [`Error::Discarded`], so its `request` fails at once with
     /// [`Error::ErrorReply`] holding it rather than waiting out its timeout.
     pub fn discard(&self, delivery: Delivery) {
-        let withdrawn = delivery.reply_to().is_some()
+        let withdrawn = delivery.is_request()
             && (delivery.is_withdrawn()
                 || crate::mailbox::reply(
                     &self.cx.inner.rt.router,

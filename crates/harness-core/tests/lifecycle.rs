@@ -301,7 +301,7 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
     drop(cx);
     main.send(id, vec![Box::new(Text { text: "hi".into() })]).unwrap();
     drop(clone);
-    let err = main.close(id).unwrap_err();
+    let err = main.close_inbox(id).unwrap_err();
     assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     harness.shutdown().await;
 }

@@ -45,7 +45,7 @@ async fn every_reference_policy_runs_context_layers_before_sampling() {
             .execute()
             .await
             .unwrap();
-        handle.close();
+        handle.close_inbox();
         handle.join().await.unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(provider.calls(), 1);

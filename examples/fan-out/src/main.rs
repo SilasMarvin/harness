@@ -200,7 +200,7 @@ async fn session(args: Args, repo: PathBuf, trees: Arc<Worktrees>) -> anyhow::Re
         }
         trees.clear();
     }
-    lead.close();
+    lead.close_inbox();
     let _ = lead.join().await;
     harness.shutdown().await;
     let _ = printer.await;

@@ -29,7 +29,7 @@ use crate::journal::Journal;
 use crate::journal::Record;
 use crate::lineage::Lineage;
 use crate::mailbox::Endpoint;
-use crate::mailbox::Mailbox;
+use crate::mailbox::InboxReservation;
 use crate::middleware::ContextUpdate;
 use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
@@ -61,15 +61,15 @@ pub(crate) struct RuntimeShared {
 }
 
 impl RuntimeShared {
-    pub(crate) fn mailbox(&self) -> Mailbox {
-        Mailbox::reserve(self.router.clone(), Some(Arc::downgrade(&self.events)))
+    pub(crate) fn reserve_inbox(&self) -> InboxReservation {
+        InboxReservation::reserve(self.router.clone(), Some(Arc::downgrade(&self.events)))
     }
 
-    pub(crate) fn mailbox_at(&self, id: AgentId) -> Result<Mailbox> {
+    pub(crate) fn reserve_inbox_at(&self, id: AgentId) -> Result<InboxReservation> {
         if self.is_shutting_down() {
             return Err(Error::ShutDown);
         }
-        Mailbox::adopt(self.router.clone(), id, Some(Arc::downgrade(&self.events)))
+        InboxReservation::adopt(self.router.clone(), id, Some(Arc::downgrade(&self.events)))
     }
 
     pub(crate) fn journal(&self) -> Arc<dyn Journal> {
@@ -150,7 +150,7 @@ impl Drop for LiveReservation {
     }
 }
 
-/// The runtime: spawns agents, routes their messages, journals their durable events, and fans
+/// The runtime: spawns agents, routes their deliveries, journals their durable events, and fans
 /// events out to subscriptions. Build one with [`Harness::builder`].
 ///
 /// Its agents live only as long as it does. Dropping it stops them as
@@ -191,13 +191,13 @@ impl Harness {
         crate::spawn::ResumeBuilder::new(self, id, agent)
     }
 
-    /// Close out agent `id`, open in the journal but not running, without running it: journal an
+    /// Abandon agent `id`, open in the journal but not running, without running it: journal an
     /// `AgentFinished` for it whose error says it was abandoned, as for a sub-agent a crash
     /// orphaned that nothing will resume. An agent is open when [`is_open`](crate::is_open) holds
     /// for its records. Subscribers see the `AgentFinished`.
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered in this runtime (the agent
-    /// is running or its mailbox is reserved), with [`Error::NotJournaled`] when the journal
+    /// is running or its inbox is reserved), with [`Error::NotJournaled`] when the journal
     /// holds nothing for `id`, with [`Error::AlreadyFinished`] when the agent is not open, and with
     /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called. With a journal
     /// several runtimes share, it fails with [`Error::Journal`] when the journal refuses to finish
@@ -215,19 +215,20 @@ impl Harness {
         self.shared.router.live_agents()
     }
 
-    /// Reserve an inbox under a fresh id for an agent about to be spawned. See [`Mailbox`].
-    pub fn mailbox(&self) -> Mailbox {
-        self.shared.mailbox()
+    /// Reserve an inbox under a fresh id for an agent about to be spawned. See
+    /// [`InboxReservation`].
+    pub fn reserve_inbox(&self) -> InboxReservation {
+        self.shared.reserve_inbox()
     }
 
     /// Reserve an inbox under `id` for an agent about to be spawned, as
-    /// [`mailbox`](Self::mailbox) does under a fresh id. Spawning into it journals a new agent at
-    /// `id`, which fails with [`Error::AlreadyJournaled`] when the journal already holds records
-    /// of `id`; see [`Journal::append`]. Fails with [`Error::DuplicateAgent`] while `id` is
-    /// registered in this runtime, and with [`Error::ShutDown`] once
+    /// [`reserve_inbox`](Self::reserve_inbox) does under a fresh id. Spawning into it journals a
+    /// new agent at `id`, which fails with [`Error::AlreadyJournaled`] when the journal already
+    /// holds records of `id`; see [`Journal::append`]. Fails with [`Error::DuplicateAgent`]
+    /// while `id` is registered in this runtime, and with [`Error::ShutDown`] once
     /// [`shutdown`](Self::shutdown) has been called.
-    pub fn mailbox_at(&self, id: AgentId) -> Result<Mailbox> {
-        self.shared.mailbox_at(id)
+    pub fn reserve_inbox_at(&self, id: AgentId) -> Result<InboxReservation> {
+        self.shared.reserve_inbox_at(id)
     }
 
     /// Register an [`Endpoint`] under a fresh id, for code outside any agent to receive

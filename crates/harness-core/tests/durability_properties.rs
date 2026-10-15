@@ -632,7 +632,7 @@ async fn run_case(plan: Plan) {
             result = &mut join => break result,
             Some(kind) = from_probe.recv() => match kind {
                 StopKind::Close => {
-                    parent.close(id).unwrap();
+                    parent.close_inbox(id).unwrap();
                     probe.released.notify_one();
                 }
                 StopKind::Shutdown => harness.shutdown().await,

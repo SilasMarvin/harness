@@ -111,7 +111,7 @@ pub async fn run(pairing: Pairing) -> anyhow::Result<Report> {
     let desk = Arc::new(Desk::default());
     let repo = &pairing.repo.canonicalize()?;
 
-    let driver_inbox = harness.mailbox();
+    let driver_inbox = harness.reserve_inbox();
     let reviewer = Service::new(Arc::new(Chat::new(turns(12)))).batch_deliveries();
     let navigator = Agent::new(pairing.navigator, Arc::new(reviewer))
         .name("navigator")
@@ -136,7 +136,7 @@ pub async fn run(pairing: Pairing) -> anyhow::Result<Report> {
     let driver = harness.spawn(driver).prompt(&pairing.task).inbox(&driver_inbox).execute().await?;
     let reply = driver.join().await.map(|message| message.text());
 
-    navigator.close();
+    navigator.close_inbox();
     let _ = navigator.join().await;
     harness.shutdown().await;
     printer.await?;

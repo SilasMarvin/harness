@@ -605,7 +605,7 @@ async fn a_rejected_resume_releases_the_id() {
     let rejected = agent().layer_spawn(Arc::new(Reject));
     let result = harness.resume(id, rejected).execute().await;
     assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
-    let err = harness.endpoint().close(id).unwrap_err();
+    let err = harness.endpoint().close_inbox(id).unwrap_err();
     assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
 
     let resumed = harness.resume(id, agent()).execute().await.unwrap();
@@ -692,7 +692,7 @@ async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
-    first.endpoint().close(id).unwrap();
+    first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
@@ -724,7 +724,7 @@ async fn finished_agents_are_unreachable_by_id() {
             .await
             .unwrap();
         handle.join().await.unwrap();
-        let err = main.close(handle.id()).unwrap_err();
+        let err = main.close_inbox(handle.id()).unwrap_err();
         assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     }
     harness.shutdown().await;
@@ -807,7 +807,7 @@ async fn abandon_closes_out_an_open_agent_without_running_it() {
 
     harness.abandon(id).await.unwrap();
     assert_eq!(open_in(&journal, id).await, (false, false));
-    let abandoned = Some("abandoned: closed out without running after its process stopped".into());
+    let abandoned = Some("abandoned: finished without running after its process stopped".into());
     assert_eq!(finishes(&journal, id), [(abandoned.clone(), None)]);
     let seen = events.recv().await.unwrap();
     assert!(matches!(seen.as_ref(), Event::AgentFinished(f) if f.agent == id), "{seen:?}");

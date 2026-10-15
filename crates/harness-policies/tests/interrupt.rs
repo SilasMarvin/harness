@@ -192,7 +192,7 @@ async fn a_service_resumed_after_an_interrupt_waits_for_a_delivery() {
     let reply = harness.endpoint().request(resumed.id(), text_content("q"), Duration::MAX).await;
     assert_eq!(reply.unwrap().text(), "answer");
     assert_eq!(provider.calls(), 1, "the interrupted input is not served again");
-    resumed.close();
+    resumed.close_inbox();
     harness.shutdown().await;
 }
 
@@ -305,7 +305,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
 
     let reply = main.request(handle.id(), text_content("q2"), Duration::MAX).await.unwrap();
     assert_eq!(reply.text(), "second answer");
-    handle.close();
+    handle.close_inbox();
     assert_eq!(handle.join().await.unwrap().text(), "second answer");
     check_tool_pairing(&handle.snapshot().history).unwrap();
     assert_eq!(
@@ -352,7 +352,7 @@ async fn close_then_interrupt_finishes_a_service_now() {
     let ask = |q: &'static str| main.request(id, text_content(q), Duration::MAX);
     let finish = async {
         hang.0.notified().await;
-        handle.close();
+        handle.close_inbox();
         handle.interrupt(None);
     };
     let (q1, q2, q3, ()) = tokio::join!(ask("q1"), ask("q2"), ask("q3"), finish);
@@ -378,7 +378,7 @@ async fn close_then_interrupt_finishes_collaborative_now() {
     let handle = harness.spawn(collaborative).prompt("work").execute().await.unwrap();
     hang.0.notified().await;
     main.send(handle.id(), text_content("queued")).unwrap();
-    handle.close();
+    handle.close_inbox();
     handle.interrupt(None);
 
     handle.join().await.unwrap();
@@ -388,7 +388,7 @@ async fn close_then_interrupt_finishes_collaborative_now() {
 }
 
 /// Runs `inner`; after its first answer, closes its own inbox and interrupts itself, as a caller's
-/// `close` then `interrupt` landing between two serves would.
+/// `close_inbox` then `interrupt` landing between two serves would.
 struct CloseThenInterruptAfterFirst(Chat, std::sync::atomic::AtomicBool);
 
 #[async_trait]
@@ -401,7 +401,7 @@ impl Policy for CloseThenInterruptAfterFirst {
         let answer = self.0.run(session).await?;
         if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let me = session.cx().agent_id();
-            session.cx().close(me).unwrap();
+            session.cx().close_inbox(me).unwrap();
             session.cx().interrupt(me, None).unwrap();
         }
         Ok(answer)
@@ -416,13 +416,13 @@ async fn close_then_interrupt_between_serves_finishes_a_service_now() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("a1"), Step::text("a2")]));
     let inner = CloseThenInterruptAfterFirst(Chat::new(turns()), Default::default());
     let service = Agent::new(provider.clone(), Arc::new(Service::new(Arc::new(inner))));
-    let mailbox = harness.mailbox();
-    let id = mailbox.id();
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
     let q1 = main.request(id, text_content("q1"), Duration::MAX);
     let q2 = main.request(id, text_content("q2"), Duration::MAX);
     let spawn = async {
         tokio::task::yield_now().await;
-        harness.spawn(service).inbox(&mailbox).execute().await.unwrap()
+        harness.spawn(service).inbox(&reservation).execute().await.unwrap()
     };
     let (q1, q2, handle) = tokio::join!(q1, q2, spawn);
 
@@ -472,7 +472,7 @@ async fn collaborative_survives_an_interrupt_that_stops_build_request() {
     waiting_for_input(&harness, handle.id()).await;
     assert_eq!(provider.calls(), 1, "it waits for a delivery");
 
-    handle.close();
+    handle.close_inbox();
     let last = handle.join().await.unwrap();
     assert_eq!(last.tool_uses()[0].id, "c1");
     harness.shutdown().await;
@@ -548,7 +548,7 @@ async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
     }
     let reply = main.request(handle.id(), text_content("last"), Duration::MAX).await.unwrap();
     assert!(reply.text().starts_with("answer"));
-    handle.close();
+    handle.close_inbox();
     handle.join().await.unwrap();
     check_tool_pairing(&handle.snapshot().history).unwrap();
     harness.shutdown().await;

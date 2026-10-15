@@ -116,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    em.close();
+    em.close_inbox();
     let _ = em.join().await;
     harness.shutdown().await;
     printer.await?;
