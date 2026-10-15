@@ -1,0 +1,18 @@
+[package]
+name = "showcase-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Terminal output and input shared by the showcase harnesses: streamed per-agent text, tool calls, notes, line input, a provider from the environment, and git copies of the showcase fixture."
+
+[dependencies]
+harness-core       = { workspace = true }
+harness-anthropic  = { workspace = true }
+tokio              = { workspace = true, features = ["rt"] }
+anyhow             = { workspace = true }
+tempfile           = { workspace = true }
+
+[dev-dependencies]
+harness-policies   = { workspace = true }

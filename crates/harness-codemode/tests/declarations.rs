@@ -362,7 +362,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
   }): Promise<{
     // The absolute path edited.
     path: string;
-    // A unified diff from the original file to the edited one.
+    // A unified diff from the original file to the edited one, labelled with the `file_path` the call gave.
     diff: string;
   }>;
 };"#;

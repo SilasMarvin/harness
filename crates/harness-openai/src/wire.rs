@@ -189,15 +189,15 @@ pub struct ToolCallFunction {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StreamChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub object: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub created: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub choices: Vec<ChunkChoice>,
     #[serde(default)]
     pub usage: Option<Usage>,
@@ -208,9 +208,9 @@ pub struct StreamChunk {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChunkChoice {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub index: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub delta: StreamDelta,
     #[serde(default)]
     pub finish_reason: Option<String>,
@@ -229,19 +229,28 @@ pub struct StreamDelta {
     /// Reasoning text, sent by compatible servers (not by OpenAI itself).
     #[serde(default)]
     pub reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tool_calls: Vec<ToolCallDelta>,
+}
+
+/// A field that compatible servers may send as `null` in place of its default.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ToolCallDelta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub index: usize,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub function: ToolCallFunctionDelta,
 }
 
@@ -255,11 +264,11 @@ pub struct ToolCallFunctionDelta {
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct Usage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub prompt_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub completion_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub total_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
@@ -268,6 +277,6 @@ pub struct Usage {
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct PromptTokensDetails {
     /// Part of `prompt_tokens` served from the prompt cache.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub cached_tokens: u64,
 }

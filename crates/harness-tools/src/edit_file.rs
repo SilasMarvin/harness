@@ -43,7 +43,8 @@ pub struct EditFileInput {
 pub struct EditFileOutput {
     /// The absolute path edited.
     pub path: String,
-    /// A unified diff from the original file to the edited one.
+    /// A unified diff from the original file to the edited one, labelled with the `file_path` the
+    /// call gave.
     pub diff: String,
 }
 
@@ -90,6 +91,7 @@ impl Tool for EditFileTool {
             return Err(invalid_arguments("edits must contain at least one replacement"));
         }
         let path = self.resolve_path(&file_path)?;
+        let label = file_path.display().to_string();
         let max_bytes = self.options.max_file_bytes;
         filesystem::mutate(cx.cancel_token(), move |cancel| {
             let contents = filesystem::read_text(&path, max_bytes)?;
@@ -100,7 +102,7 @@ impl Tool for EditFileTool {
             let path = path.display().to_string();
             let diff = similar::TextDiff::from_lines(&contents, &updated)
                 .unified_diff()
-                .header(&path, &path)
+                .header(&label, &label)
                 .to_string();
             Ok(EditFileOutput { path, diff })
         })

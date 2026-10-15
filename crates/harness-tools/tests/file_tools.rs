@@ -409,8 +409,8 @@ async fn edit_batch_contract_and_failures_leave_original_untouched() {
         structured(&out),
         json!({
             "path": path_text,
-            "diff": format!(
-                "--- {path_text}\n+++ {path_text}\n@@ -1 +1 @@\n-abc\n\\ No newline at end of file\n+cba\n\\ No newline at end of file\n"
+            "diff": String::from(
+                "--- file\n+++ file\n@@ -1 +1 @@\n-abc\n\\ No newline at end of file\n+cba\n\\ No newline at end of file\n"
             ),
         })
     );
