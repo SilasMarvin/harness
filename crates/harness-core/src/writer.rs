@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 
-use super::RuntimeShared;
-use super::panic_message;
 use crate::content::Message;
 use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentFinished;
 use crate::event::Event;
+use crate::harness::RuntimeShared;
+use crate::harness::panic_message;
 use crate::id::AgentId;
 
 /// The single path for one agent's durable events. Each write holds the agent's lock from the
@@ -51,7 +51,7 @@ impl Writer {
 
     /// Record the agent's `AgentFinished`. Every later write fails with [`Error::Closed`], even if
     /// this one fails.
-    pub(super) async fn finish(
+    pub(crate) async fn finish(
         &self,
         rt: &RuntimeShared,
         agent: AgentId,

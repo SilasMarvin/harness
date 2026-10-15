@@ -1,29 +1,17 @@
-mod agent;
-mod call;
-mod writer;
-
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-pub use agent::Agent;
-pub use agent::AgentHandle;
-use agent::SpawnTerminal;
 use async_trait::async_trait;
-use call::ModelCallTerminal;
-use call::ToolCallTerminal;
-pub(crate) use call::run_tool_chain;
 use tokio_util::task::TaskTracker;
-pub(crate) use writer::Writer;
 
+use crate::agent::Agent;
 use crate::cancel::CancelScope;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::Event;
-use crate::event_bus::EventBus;
-use crate::event_bus::Events;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::journal::Record;
@@ -38,11 +26,16 @@ use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
 use crate::router::Router;
 use crate::spawn::Lifetime;
+use crate::subscription::EventBus;
+use crate::subscription::Events;
+use crate::terminal::ModelCallTerminal;
+use crate::terminal::SpawnTerminal;
+use crate::terminal::ToolCallTerminal;
 
 pub(crate) struct RuntimeShared {
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
-    context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
+    pub(crate) context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
     pub(crate) tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
     pub(crate) spawn_terminal: Arc<dyn Terminal<Spawn>>,
     pub(crate) model_terminal: Arc<dyn Terminal<ModelCall>>,
@@ -118,7 +111,7 @@ pub struct LiveAgent {
     /// Whether its policy is waiting for input: blocked in
     /// [`Session::recv`](crate::Session::recv) or its own
     /// [`Cx::wait_for_delivery`](crate::Cx::wait_for_delivery). An
-    /// [`interrupt`](AgentHandle::interrupt) does nothing then, unless its inbox is closed.
+    /// [`interrupt`](crate::AgentHandle::interrupt) does nothing then, unless its inbox is closed.
     pub idle: bool,
 }
 

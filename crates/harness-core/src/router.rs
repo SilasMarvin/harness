@@ -7,15 +7,15 @@ use parking_lot::RwLock;
 
 use crate::cancel::CancelScope;
 use crate::content::Content;
-use crate::context::AgentInfo;
+use crate::cx::AgentInfo;
 use crate::error::Error;
 use crate::error::Result;
+use crate::harness::LiveAgent;
 use crate::id::AgentId;
 use crate::interrupt::Interrupts;
 use crate::mailbox::Delivery;
 use crate::mailbox::Route;
 use crate::mailbox::unreachable_as_unknown;
-use crate::runtime::LiveAgent;
 
 tokio::task_local! {
     /// The agent whose policy, or one of whose tool calls, runs on this task: its requests made

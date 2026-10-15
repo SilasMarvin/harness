@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
 
-use super::panic_message;
+use crate::agent::AgentHandle;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
@@ -18,12 +18,15 @@ use crate::event::ModelAttemptStarted;
 use crate::event::TextDelta;
 use crate::event::ThinkingDelta;
 use crate::event::ToolInputDelta;
+use crate::harness::panic_message;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
 use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
 use crate::middleware::Outcome;
+use crate::middleware::Spawn;
+use crate::middleware::SpawnReq;
 use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
@@ -36,7 +39,16 @@ use crate::provider::StopReason;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
-pub(super) struct ModelCallTerminal;
+pub(crate) struct SpawnTerminal;
+
+#[async_trait]
+impl Terminal<Spawn> for SpawnTerminal {
+    async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
+        AgentHandle::start(req).await
+    }
+}
+
+pub(crate) struct ModelCallTerminal;
 
 #[async_trait]
 impl Terminal<ModelCall> for ModelCallTerminal {
@@ -128,7 +140,7 @@ pub(crate) async fn run_tool_chain(
     }
 }
 
-pub(super) struct ToolCallTerminal;
+pub(crate) struct ToolCallTerminal;
 
 #[async_trait]
 impl Terminal<ToolCall> for ToolCallTerminal {
@@ -170,7 +182,7 @@ fn truncated_raw(input: &serde_json::Value) -> String {
     }
 }
 
-pub(super) struct ContextUpdateTerminal;
+pub(crate) struct ContextUpdateTerminal;
 #[async_trait]
 impl Terminal<ContextUpdate> for ContextUpdateTerminal {
     async fn run(&self, input: ContextUpdateReq) -> Result<Vec<Arc<Message>>> {

@@ -1,18 +1,15 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use futures::FutureExt;
 use tokio::sync::watch;
 
-use super::call::ContextUpdateTerminal;
-use super::panic_message;
 use crate::cancel::CancelScope;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
-use crate::context::AgentInfo;
-use crate::context::Cx;
+use crate::cx::AgentInfo;
+use crate::cx::Cx;
 use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
@@ -20,7 +17,7 @@ use crate::event::AgentSpawned;
 use crate::event::ContextCheckpoint;
 use crate::event::Event;
 use crate::event::MessageAppended;
-use crate::event_bus::EventBus;
+use crate::harness::panic_message;
 use crate::id::AgentId;
 use crate::interrupt::Interrupts;
 use crate::mailbox::InboxShared;
@@ -29,7 +26,6 @@ use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
 use crate::middleware::Spawn;
 use crate::middleware::SpawnReq;
-use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
 use crate::middleware::compose;
 use crate::policy::Policy;
@@ -45,6 +41,8 @@ use crate::session::Session;
 use crate::spawn::check_unchanged;
 use crate::spawn::recovered_results;
 use crate::spawn::with_instructions;
+use crate::subscription::EventBus;
+use crate::terminal::ContextUpdateTerminal;
 use crate::tool::ToolSet;
 
 /// What to spawn: a provider, a policy, instructions, tools, per-agent middleware, and model
@@ -295,11 +293,9 @@ impl Drop for Running {
     }
 }
 
-pub(super) struct SpawnTerminal;
-
-#[async_trait]
-impl Terminal<Spawn> for SpawnTerminal {
-    async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
+impl AgentHandle {
+    /// Starts the agent `req` describes: journals its spawn, then runs its policy on a task.
+    pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
         let Agent {
             provider,
             name,

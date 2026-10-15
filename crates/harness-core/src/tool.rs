@@ -18,7 +18,7 @@ use crate::content::Json;
 use crate::content::Text;
 use crate::content::ToolUse;
 use crate::content::render_text;
-use crate::context::Cx;
+use crate::cx::Cx;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;

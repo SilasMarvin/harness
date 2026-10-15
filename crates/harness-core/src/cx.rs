@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::Agent;
 use crate::cancel::CancelScope;
 use crate::content::Content;
 use crate::content::text_content;
@@ -20,7 +21,8 @@ use crate::event::Event;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
-use crate::event_bus::EventBus;
+use crate::harness::LiveAgent;
+use crate::harness::RuntimeShared;
 use crate::id::AgentId;
 use crate::interrupt::Interrupts;
 use crate::lineage::Lineage;
@@ -37,16 +39,14 @@ use crate::provider::UsageMeter;
 use crate::router::AGENT_TASK;
 use crate::router::Control;
 use crate::router::Owner;
-use crate::runtime::Agent;
-use crate::runtime::LiveAgent;
-use crate::runtime::RuntimeShared;
-use crate::runtime::Writer;
-use crate::runtime::run_tool_chain;
 use crate::scope::CallScope;
 use crate::scope::SpawnScope;
 use crate::spawn::Lifetime;
+use crate::subscription::EventBus;
+use crate::terminal::run_tool_chain;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
+use crate::writer::Writer;
 
 /// An agent's view of the runtime, shared by its policy, middleware, and tools: its identity,
 /// cancellation, messaging, events, and sub-agent spawning. Cheap to clone.
@@ -598,7 +598,7 @@ impl Cx {
     /// behalf.
     /// To exchange messages with agents from outside any agent, use
     /// [`Harness::endpoint`](crate::Harness::endpoint).
-    pub fn for_test(harness: &crate::runtime::Harness) -> Self {
+    pub fn for_test(harness: &crate::harness::Harness) -> Self {
         let shared = harness.shared.clone();
         let endpoint = Endpoint::new(shared.router.clone());
         let (id, inbox) = (endpoint.id(), endpoint.shared().clone());

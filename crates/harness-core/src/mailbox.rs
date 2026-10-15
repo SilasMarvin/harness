@@ -26,10 +26,10 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
-use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::router::Owner;
 use crate::router::Router;
+use crate::subscription::EventBus;
 
 /// A message for an agent, built by [`Cx::send`](crate::Cx::send),
 /// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), or the same methods on

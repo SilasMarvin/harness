@@ -15,6 +15,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
+use crate::agent::Agent;
+use crate::agent::AgentHandle;
 use crate::cancel::CancelScope;
 use crate::content::Message;
 use crate::content::Role;
@@ -26,6 +28,9 @@ use crate::error::Result;
 use crate::error::ToolError;
 use crate::event::AgentFinished;
 use crate::event::Event;
+use crate::harness::Harness;
+use crate::harness::RuntimeShared;
+use crate::harness::panic_message;
 use crate::id::AgentId;
 use crate::journal::Record;
 use crate::journal::Replay;
@@ -37,15 +42,10 @@ use crate::middleware::LastReply;
 use crate::middleware::SpawnReq;
 use crate::middleware::compose;
 use crate::provider::UsageMeter;
-use crate::runtime::Agent;
-use crate::runtime::AgentHandle;
-use crate::runtime::Harness;
-use crate::runtime::RuntimeShared;
-use crate::runtime::Writer;
-use crate::runtime::panic_message;
 use crate::session::INTERRUPTED;
 use crate::tool::ToolSet;
 use crate::tool::Unanswered;
+use crate::writer::Writer;
 
 /// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
 /// Cancelling the spawning agent cancels a sub-agent of any lifetime but `Detached`.
@@ -70,12 +70,12 @@ enum Spawner<'a> {
     /// A root agent of this runtime.
     Harness(&'a Harness),
     /// A sub-agent of the agent this `Cx` belongs to.
-    Cx(&'a crate::context::Cx, Lifetime),
+    Cx(&'a crate::cx::Cx, Lifetime),
 }
 
 /// Spawn `agent` as a sub-agent of the agent `cx` belongs to, under `lifetime`.
 async fn spawn_from_cx(
-    cx: &crate::context::Cx,
+    cx: &crate::cx::Cx,
     lifetime: Lifetime,
     agent: Agent,
     seed: Vec<Arc<Message>>,
@@ -382,8 +382,8 @@ async fn run_spawn(
 }
 
 /// Builder for a pending spawn. Constructed by
-/// [`Harness::spawn`](crate::runtime::Harness::spawn) or
-/// [`Cx::spawn`](crate::context::Cx::spawn). Optionally build the seed with
+/// [`Harness::spawn`](crate::harness::Harness::spawn) or
+/// [`Cx::spawn`](crate::cx::Cx::spawn). Optionally build the seed with
 /// [`prompt`](Self::prompt) and [`seed`](Self::seed), and set [`inbox`](Self::inbox), then call
 /// [`execute`](Self::execute) to spawn.
 ///
@@ -402,7 +402,7 @@ impl<'a> SpawnBuilder<'a> {
         Self::new(Spawner::Harness(harness), agent)
     }
 
-    pub(crate) fn sub_agent(cx: &'a crate::context::Cx, agent: Agent, lifetime: Lifetime) -> Self {
+    pub(crate) fn sub_agent(cx: &'a crate::cx::Cx, agent: Agent, lifetime: Lifetime) -> Self {
         Self::new(Spawner::Cx(cx, lifetime), agent)
     }
 

@@ -17,7 +17,7 @@ use crate::content::ToolResult;
 use crate::content::ToolUse;
 use crate::content::clone_content;
 use crate::content::text_content;
-use crate::context::Cx;
+use crate::cx::Cx;
 use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
@@ -52,7 +52,7 @@ use crate::provider::StopReason;
 use crate::provider::ToolChoice;
 use crate::provider::Usage;
 use crate::router::AGENT_TASK;
-use crate::runtime::run_tool_chain;
+use crate::terminal::run_tool_chain;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
