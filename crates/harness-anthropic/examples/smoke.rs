@@ -1,10 +1,7 @@
 //! End-to-end smoke test: stream one completion from the Anthropic API and print the streamed and
 //! final text. `cargo run -p harness-anthropic --example smoke`.
 //!
-//! Environment:
-//! - `HARNESS_MODEL` (required): model id
-//! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required), and `ANTHROPIC_BASE_URL`
-//!   (optional)
+//! Needs `HARNESS_MODEL` and an Anthropic credential; `examples/README.md` lists the variables.
 
 use std::sync::Arc;
 

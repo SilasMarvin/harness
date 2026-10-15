@@ -1,10 +1,10 @@
 # harness
 
-A Rust library for building LLM agents. `harness-core` is the runtime: it spawns agents, runs
-their model and tool calls through middleware, journals every message so an agent can be resumed
-after a crash, and routes messages between agents in one process. It holds no opinions. Providers,
-control loops (policies), tools, middleware and journals are traits, and the reference crates
-implement the ones most programs want.
+A Rust library for building LLM agents. Its core crate, `harness-core`, spawns agents, runs their
+model and tool calls through middleware, journals every message of each agent's history so the
+agent can be resumed after a crash, and delivers content between agents in one process. Core holds
+no opinions: providers, control loops (policies), tools, middleware and journals are traits, and
+the reference crates implement the ones most programs want.
 
 ## Quickstart
 
@@ -126,73 +126,48 @@ For an OpenAI-compatible API, depend on `harness-openai` and build the provider 
 `harness_openai::OpenAIBuilder::from_env`, which reads `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
 `cargo run -p harness-openai --example smoke` checks a key and endpoint with one streamed reply.
 
-## Watching agents
-
-`Harness::subscribe` returns an `Events` that receives every event emitted after it, from every
-agent: streamed text, tool calls and results, spawns and finishes. The
-[`agent-cli`](examples/agent-cli/src/printer.rs) example prints them as they stream, and
-[Architecture](docs/architecture.md) says which are durable and what a retry does to streamed text.
+`Harness::subscribe` returns every event emitted after it, from every agent: streamed text, tool
+calls and results, spawns and finishes. The [`agent-cli`](examples/agent-cli) example prints them
+as they stream.
 
 ## Crates
 
 | Crate | What it is |
 |---|---|
-| [`harness-core`](crates/harness-core) | The runtime, the traits, and the guarantees |
-| [`harness-policies`](crates/harness-policies) | Control loops: `Chat`, `StructuredOutput`, `Service`, `Collaborative` |
-| [`harness-middleware`](crates/harness-middleware) | `Budget`, `TurnLimit`, `Retry`, `Summarize`, `LowerBlocks`, `SchemaValidation` |
-| [`harness-tools`](crates/harness-tools) | `read_file`, `write_file`, `edit`, `bash`, and `TaskTool` for sub-agents |
-| [`harness-codemode`](crates/harness-codemode) | `CodeTool`: the model writes JavaScript that calls other tools |
-| [`harness-skills`](crates/harness-skills) | Named skills: descriptions in the system prompt, full instructions loaded on demand |
-| [`harness-anthropic`](crates/harness-anthropic), [`harness-openai`](crates/harness-openai) | Providers for Anthropic- and OpenAI-compatible APIs |
-| [`harness-journal-jsonl`](crates/harness-journal-jsonl), [`harness-journal-sqlite`](crates/harness-journal-sqlite) | Durable journals |
-| [`harness-testing`](crates/harness-testing) | A scripted provider, an in-memory journal, and test helpers |
+| [`harness-core`](crates/harness-core) | A runtime for LLM agents, extended through traits for providers, policies, tools, middleware and journals. |
+| [`harness-policies`](crates/harness-policies) | Reference policies for harness-core: the Chat, StructuredOutput, Service and Collaborative control loops. |
+| [`harness-middleware`](crates/harness-middleware) | Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and SchemaValidation. |
+| [`harness-tools`](crates/harness-tools) | Reference tools for harness-core: reading, writing and editing files, running bash, and delegating to sub-agents. |
+| [`harness-codemode`](crates/harness-codemode) | A tool for harness-core that runs model-written JavaScript over other tools, in QuickJS on WebAssembly. |
+| [`harness-skills`](crates/harness-skills) | Named skills for harness-core agents: descriptions in the system message, full instructions loaded on demand. |
+| [`harness-anthropic`](crates/harness-anthropic) | A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs. |
+| [`harness-openai`](crates/harness-openai) | A harness-core provider for the OpenAI Chat Completions API and compatible APIs. |
+| [`harness-journal-jsonl`](crates/harness-journal-jsonl) | A durable harness-core journal in one JSONL file, held by one process at a time. |
+| [`harness-journal-sqlite`](crates/harness-journal-sqlite) | A durable harness-core journal in SQLite that several processes can share and consumers can follow. |
+| [`harness-testing`](crates/harness-testing) | Test support for code built on harness-core: a scripted provider, an in-memory journal, test tools and subscription helpers. |
 
 ## Examples
 
-In learning order; each reads its provider from the environment, as above. For a first run with no
-API key, `cargo test -p harness-core --doc` runs the crate's example: an agent with a custom policy
-on a scripted provider.
+[`examples/README.md`](examples/README.md) lists every example and showcase harness and the
+environment variables they read. After the quickstart, in order:
 
-- [`typed-tool`](examples/typed-tool): two typed tools, one of them keeping state, under a token
-  budget and a turn limit.
+- [`typed-tool`](examples/typed-tool): a tool that keeps state, and a budget.
 - [`structured-output`](examples/structured-output): a result that is a validated Rust value.
-- [`service-chat`](examples/service-chat): a terminal chat with a long-lived agent, journaled to
-  a file and resumed from it on the next run, with `Summarize` compacting its history and a token
-  `Budget` that counts what earlier runs spent.
-- [`agent-cli`](examples/agent-cli): a coding agent with the file and shell tools and a
-  `TaskTool` sub-agent, printing every event.
-- [`collaborative-review`](examples/collaborative-review): several agents. A parent's `review`
-  tool starts two named peers that discuss the task under `Collaborative`, messaging each other
-  through reserved inboxes, until each calls `finish_review`.
+- [`service-chat`](examples/service-chat): a long-lived agent, journaled and resumed.
+- [`agent-cli`](examples/agent-cli): a coding agent with a sub-agent, printing every event.
+- [`collaborative-review`](examples/collaborative-review): two peer agents sending to each other.
 
-Run one with `cargo run -p <name>`, as in `cargo run -p typed-tool`. service-chat also takes its
-journal's path: `cargo run -p service-chat -- chat.jsonl`.
-
-### Showcase harnesses
-
-Agent architectures built from the library in a few hundred lines each, with a plain terminal
-UI. The coding ones work on [`ledger`](showcase/ledger), a small
-Python project; each README shows a real run.
-
-- [`em`](showcase/em): you plan with an engineering manager. Its read-only scouts explore the
-  code, its engineers build each approved step, and it sends back work the plan did not ask for.
-- [`plan-guard`](showcase/plan-guard): every write a coding agent makes is checked against the
-  plan by a judge model; a refused write needs an amendment you approve.
-- [`navigator`](showcase/navigator): a second agent reviews each edit the driver makes and
-  messages it when one needs changing, reopening the driver if it had already finished.
-- [`fan-out`](showcase/fan-out): a lead agent sends every message to N sub-agents at once and
-  answers from their replies: read-only engineers answering a question, or engineers coding in
-  separate worktrees with the pick of the best two landing.
-- [`core-war`](showcase/core-war): two teams of agents fight over one runtime with spawn, cancel
-  and interrupt.
+The [`showcase`](showcase) harnesses are larger agent architectures, each a few hundred lines with
+a terminal UI.
 
 ## Docs
 
 - [`docs/spec.md`](docs/spec.md): what the library promises, and where a change belongs.
-- [`docs/architecture.md`](docs/architecture.md): how the pieces fit, and what survives a crash.
+- [`docs/architecture.md`](docs/architecture.md): the vocabulary, how the pieces fit, and what a
+  crash loses.
 - [`docs/context-checkpoints.md`](docs/context-checkpoints.md): compaction and rewinds.
 - [`docs/journal-consumers.md`](docs/journal-consumers.md): reading the journal as it grows.
-- [`docs/skills.md`](docs/skills.md): the skills catalog and `read_skill`.
+- Each crate's guide is its crate documentation: `cargo doc --open -p <crate>`.
 
 ## License
 

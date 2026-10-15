@@ -1,9 +1,7 @@
 //! End-to-end smoke test: stream one completion from the OpenAI Chat Completions API and print the
 //! streamed and final text. `cargo run -p harness-openai --example smoke`.
 //!
-//! Environment:
-//! - `HARNESS_MODEL` (required): model id
-//! - `OPENAI_API_KEY` (required) and `OPENAI_BASE_URL` (optional)
+//! Needs `HARNESS_MODEL` and `OPENAI_API_KEY`; `examples/README.md` lists the variables.
 
 use std::sync::Arc;
 

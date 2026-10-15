@@ -5,8 +5,8 @@
 //! Every message is journaled to the JSONL file named on the command line. Run the example again
 //! with the same file, after Ctrl-D or a crash, and it resumes the chat with its history. A line
 //! whose answer was not journaled when the process stopped is not answered on resume; type it
-//! again. Once the history reaches 100,000 tokens,
-//! `Summarize` replaces all but its most recent 20,000 with a summary.
+//! again. Once the history reaches 100,000 tokens, `Summarize` replaces all but its most recent
+//! 20,000 with a summary.
 //!
 //! Every run on one journal draws on one budget of 2,000,000 tokens, summaries included: a run
 //! starts its `Budget` from what the journal says earlier runs spent, and once the budget is spent
@@ -14,11 +14,7 @@
 //!
 //! Usage: `service-chat <journal.jsonl>`
 //!
-//! Environment:
-//! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required): sent as `x-api-key` or as a
-//!   bearer token
-//! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
-//! - `HARNESS_MODEL` (required): model id
+//! Needs `HARNESS_MODEL` and an Anthropic credential; `examples/README.md` lists the variables.
 
 use std::io::Write as _;
 use std::num::NonZeroU32;
