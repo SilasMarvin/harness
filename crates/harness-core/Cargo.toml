@@ -11,7 +11,7 @@ keywords = ["llm", "agent", "ai", "runtime", "async"]
 categories = ["asynchronous", "development-tools"]
 
 [dependencies]
-tokio        = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio        = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util   = { workspace = true }
 futures      = { workspace = true }
 async-trait  = { workspace = true }
