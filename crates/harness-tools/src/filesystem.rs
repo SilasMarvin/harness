@@ -48,20 +48,45 @@ pub(crate) fn working_directory(path: PathBuf) -> Result<PathBuf, BuildError> {
     std::fs::canonicalize(&path).map_err(|source| BuildError::ResolveDirectory { path, source })
 }
 
-/// Windows drive-relative and root-relative paths depend on ambient state rather than the
-/// configured cwd.
-pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> Result<PathBuf, ToolError> {
-    if path.is_absolute() {
-        return Ok(path.to_owned());
+/// The absolute path a file tool acts on for `file_path`: `file_path` itself when absolute, else
+/// `file_path` joined to `cwd`, with `.` and `..` components removed lexically. The filesystem is
+/// not read, so `link/..` resolves to the directory holding `link` whatever `link` points to, and
+/// `..` at the root stays at the root.
+///
+/// Fails when `cwd` is not absolute, and for a Windows path that is neither absolute nor relative
+/// to `cwd`, such as `C:file` or `\file`.
+pub fn resolve_path(cwd: &Path, file_path: &Path) -> Result<PathBuf, ToolError> {
+    use std::path::Component;
+
+    if !cwd.is_absolute() {
+        return Err(invalid_arguments(format!(
+            "working directory {} must be absolute",
+            cwd.display()
+        )));
     }
-    if path.has_root()
-        || path.components().any(|component| matches!(component, std::path::Component::Prefix(_)))
+    let joined = if file_path.is_absolute() {
+        file_path.to_owned()
+    } else if file_path.has_root()
+        || file_path.components().any(|component| matches!(component, Component::Prefix(_)))
     {
+        // Windows drive-relative and root-relative paths depend on ambient state, not on `cwd`.
         return Err(invalid_arguments(
             "file path must be fully absolute or relative to the working directory",
         ));
+    } else {
+        cwd.join(file_path)
+    };
+    let mut resolved = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            component => resolved.push(component),
+        }
     }
-    Ok(cwd.join(path))
+    Ok(resolved)
 }
 
 pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), ToolError> {
@@ -273,6 +298,38 @@ mod tests {
         assert_eq!(resolve_path(&cwd, Path::new("nested/file")).unwrap(), cwd.join("nested/file"));
         let absolute = cwd.join("elsewhere");
         assert_eq!(resolve_path(&cwd, &absolute).unwrap(), absolute);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalises_dot_and_dot_dot_lexically() {
+        let cwd = Path::new("/work/repo");
+        for (path, resolved) in [
+            ("./a/./b", "/work/repo/a/b"),
+            ("a/../b", "/work/repo/b"),
+            ("../other/file", "/work/other/file"),
+            ("../../../../etc/passwd", "/etc/passwd"),
+            ("a/..", "/work/repo"),
+            ("/abs/./x/../y", "/abs/y"),
+            ("/..", "/"),
+        ] {
+            assert_eq!(resolve_path(cwd, Path::new(path)).unwrap(), Path::new(resolved), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_relative_working_directory_is_an_error() {
+        let error = resolve_path(Path::new("work"), Path::new("file")).unwrap_err();
+        assert!(error.to_string().contains("must be absolute"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink("/", cwd.join("link")).unwrap();
+        assert_eq!(resolve_path(&cwd, Path::new("link/../file")).unwrap(), cwd.join("file"));
     }
 
     #[cfg(windows)]

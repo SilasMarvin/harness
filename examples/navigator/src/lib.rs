@@ -52,7 +52,6 @@ use harness_tools::WriteFileTool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use showcase_term as term;
-use similar::TextDiff;
 
 const DRIVER: &str = "You are the driver in a pair-programming session, working in the \
 repository that is your working directory. Make the change the user asks for. Read files with \
@@ -123,20 +122,14 @@ pub async fn run(pairing: Pairing) -> anyhow::Result<Report> {
         .tool(Arc::new(TellDriver { driver: driver_inbox.id(), desk: desk.clone() }));
     let mut navigator = harness.spawn(navigator).execute().await?;
 
-    let write = Arc::new(WriteFileTool::new(repo, FileOptions::default())?);
-    let handoff = Handoff {
-        repo: repo.clone(),
-        write: write.clone(),
-        navigator: navigator.id(),
-        desk: desk.clone(),
-    };
+    let handoff = Handoff { repo: repo.clone(), navigator: navigator.id(), desk: desk.clone() };
     let policy = Driver { navigator: navigator.id(), desk: desk.clone(), turns: turns(40) };
     let driver = Agent::new(pairing.driver, Arc::new(policy))
         .name("driver")
         .instructions(DRIVER)
         .tool(Arc::new(ReadFileTool::new(repo, ReadFileOptions::default())?))
         .tool(Arc::new(EditFileTool::new(repo, FileOptions::default())?))
-        .tool(write)
+        .tool(Arc::new(WriteFileTool::new(repo, FileOptions::default())?))
         .tool(Arc::new(BashTool::new(repo, without_secrets())?))
         .layer_tool(Arc::new(handoff));
     let mut driver =
@@ -221,10 +214,9 @@ impl Policy for Driver {
 }
 
 /// Tool middleware that sends each `edit` and `write_file` that succeeds to the navigator, as the
-/// diff it made to its file: the one `edit` returns, or one made here for `write_file`.
+/// diff the tool returns.
 struct Handoff {
     repo: PathBuf,
-    write: Arc<WriteFileTool>,
     navigator: AgentId,
     desk: Arc<Desk>,
 }
@@ -232,30 +224,16 @@ struct Handoff {
 #[async_trait]
 impl Middleware<ToolCall> for Handoff {
     async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
-        let before = match req.name.as_str() {
-            "edit" => None,
-            "write_file" => {
-                let path = Path::new(req.input["file_path"].as_str().unwrap_or_default());
-                let path = self.write.resolve_path(path);
-                Some(path.ok().and_then(|path| std::fs::read_to_string(path).ok()))
-            }
-            _ => return next.run(req).await,
-        };
+        if !matches!(req.name.as_str(), "edit" | "write_file") {
+            return next.run(req).await;
+        }
         let cx = req.cx.clone();
         let result = next.run(req).await?;
         let ToolValue::Json(output) = &result else { return Ok(result) };
         let path = Path::new(output["path"].as_str().unwrap_or_default());
-        let diff = match before {
-            None => output["diff"].as_str().unwrap_or_default().to_string(),
-            Some(before) => {
-                let after = std::fs::read_to_string(path).unwrap_or_default();
-                let diff = TextDiff::from_lines(before.as_deref().unwrap_or_default(), &after);
-                let name = path.strip_prefix(&self.repo).unwrap_or(path).display().to_string();
-                diff.unified_diff().header(&name, &name).to_string()
-            }
-        };
+        let diff = output["diff"].as_str().unwrap_or_default();
         if !diff.is_empty() {
-            self.hand_off(&cx, path, &diff);
+            self.hand_off(&cx, path, diff);
         }
         Ok(result)
     }

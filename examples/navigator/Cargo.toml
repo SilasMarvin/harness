@@ -18,7 +18,6 @@ anyhow             = { workspace = true }
 async-trait        = { workspace = true }
 serde              = { workspace = true }
 schemars           = { workspace = true }
-similar            = { version = "3.2", default-features = false, features = ["text"] }
 
 [dev-dependencies]
 harness-testing    = { workspace = true }

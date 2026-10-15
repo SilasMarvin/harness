@@ -7,9 +7,8 @@ reviews that too, and its messages reopen the driver.
 
 ## What makes it work
 
-- `Handoff`, a `Middleware<ToolCall>` on the driver: after an `edit` succeeds it forwards the
-  diff `edit` returns, and after a `write_file` it diffs the file against what it held before
-  (`WriteFileTool::resolve_path`, `similar`); `Cx::send` puts the diff in the navigator's inbox.
+- `Handoff`, a `Middleware<ToolCall>` on the driver: after an `edit` or `write_file` succeeds it
+  forwards the diff the tool returns; `Cx::send` puts the diff in the navigator's inbox.
 - The navigator is `Service::new(Chat).batch_deliveries()`: it takes every edit queued while it
   was busy and reviews them in one go. Its `tell_driver` tool is a `Cx::send` to the driver's
   inbox, reserved up front with `Harness::mailbox`.
