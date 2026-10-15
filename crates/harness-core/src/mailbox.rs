@@ -525,7 +525,7 @@ impl Drop for Reservation {
 
 impl std::fmt::Debug for InboxReservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mailbox").field("id", &self.id()).finish()
+        f.debug_struct("InboxReservation").field("id", &self.id()).finish()
     }
 }
 
