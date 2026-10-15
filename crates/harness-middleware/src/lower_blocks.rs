@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use harness_core::Block;
 use harness_core::Content;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::Outcome;
-use harness_core::Request;
 use harness_core::Result;
 use harness_core::ToolResult;
 use harness_core::middleware::Middleware;
@@ -37,7 +37,7 @@ impl LowerBlocks {
     /// Rewrite the blocks of every message in `request`. A message with nothing to rewrite is
     /// kept as the same `Arc`. For middleware that rewrites one request of several, such as a
     /// fallback sending a request to a provider that needs blocks lowered.
-    pub fn apply(&self, request: &mut Request) {
+    pub fn apply(&self, request: &mut ModelRequest) {
         for message in &mut request.messages {
             if let Some(content) = self.content(&message.content) {
                 *message = Arc::new(Message::new(message.role, content));

@@ -103,7 +103,7 @@ impl DynTool for Declared {
         ToolSpec {
             name: "declared".into(),
             description: "Return a fixed result.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -154,7 +154,7 @@ async fn schema_validation_checks_an_image_as_its_json() {
             ToolSpec {
                 name: "screenshot".into(),
                 description: "Return an image.".into(),
-                schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
             }
         }
         fn output_schema(&self) -> Value {
@@ -199,7 +199,7 @@ async fn an_invalid_output_schema_fails_the_call_before_the_tool_runs() {
             ToolSpec {
                 name: "bad_output".into(),
                 description: "A tool whose output schema is invalid.".into(),
-                schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
             }
         }
         fn output_schema(&self) -> Value {
@@ -236,7 +236,7 @@ async fn schema_validation_fails_calls_to_a_tool_with_an_invalid_schema() {
             ToolSpec {
                 name: "bad".into(),
                 description: "A tool whose schema is invalid.".into(),
-                schema: json!({"type": "object", "properties": {"x": {"type": 42}}}),
+                input_schema: json!({"type": "object", "properties": {"x": {"type": 42}}}),
             }
         }
         fn output_schema(&self) -> Value {
@@ -271,7 +271,7 @@ impl DynTool for Shaped {
         ToolSpec {
             name: "shaped".into(),
             description: "Takes a name and integer tags.".into(),
-            schema: json!({
+            input_schema: json!({
                 "type": "object",
                 "required": ["name", "tags"],
                 "properties": {
@@ -317,7 +317,7 @@ impl DynTool for Optional {
         ToolSpec {
             name: "optional".into(),
             description: "Takes a name and optional fields.".into(),
-            schema: json!({
+            input_schema: json!({
                 "type": "object",
                 "required": ["name"],
                 "properties": {
@@ -375,7 +375,7 @@ impl DynTool for Untyped {
         ToolSpec {
             name: "untyped".into(),
             description: "Takes anything its schema allows.".into(),
-            schema: json!({"properties": {}}),
+            input_schema: json!({"properties": {}}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -408,7 +408,7 @@ impl DynTool for Counted {
         ToolSpec {
             name: "counted".into(),
             description: "Return a count.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {

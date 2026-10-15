@@ -157,7 +157,7 @@ async fn tool_error_surfaces_as_is_error_result() {
             ToolSpec {
                 name: "errtool".into(),
                 description: "Always fail.".into(),
-                schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
             }
         }
         fn output_schema(&self) -> serde_json::Value {
@@ -195,7 +195,7 @@ impl DynTool for Strict {
         ToolSpec {
             name: "strict".into(),
             description: "Return the input.".into(),
-            schema: json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}),
+            input_schema: json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {

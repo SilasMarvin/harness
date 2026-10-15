@@ -27,10 +27,10 @@ use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
 use crate::provider::Delta;
+use crate::provider::ModelRequest;
 use crate::provider::Provider;
 use crate::provider::ProviderError;
 use crate::provider::ProviderEvent;
-use crate::provider::Request;
 use crate::provider::StopReason;
 use crate::session::Outcome;
 use crate::tool::ToolSet;
@@ -80,7 +80,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
 
 async fn run_provider_stream(
     provider: Arc<dyn Provider>,
-    request: Request,
+    request: ModelRequest,
     cancel: tokio_util::sync::CancellationToken,
     mut on_delta: impl FnMut(Delta) + Send,
 ) -> Result<(Content, StopReason, crate::provider::Usage)> {

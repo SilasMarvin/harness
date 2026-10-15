@@ -33,12 +33,12 @@ use harness_core::Event;
 use harness_core::Events;
 use harness_core::Journal;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Record;
-use harness_core::Request;
 use harness_core::StopReason;
 use harness_core::Text;
 use harness_core::Tool;
@@ -271,10 +271,10 @@ impl Step {
 pub struct ScriptedProvider {
     key: Option<KeyFn>,
     scripts: Mutex<HashMap<String, VecDeque<Step>>>,
-    requests: Mutex<Vec<Request>>,
+    requests: Mutex<Vec<ModelRequest>>,
 }
 
-type KeyFn = Box<dyn Fn(&Request) -> String + Send + Sync>;
+type KeyFn = Box<dyn Fn(&ModelRequest) -> String + Send + Sync>;
 
 impl ScriptedProvider {
     /// The provider's [`model`](Provider::model).
@@ -312,7 +312,7 @@ impl ScriptedProvider {
     ///
     /// If `scripts` holds a key twice.
     pub fn keyed<K, S>(
-        key: impl Fn(&Request) -> String + Send + Sync + 'static,
+        key: impl Fn(&ModelRequest) -> String + Send + Sync + 'static,
         scripts: impl IntoIterator<Item = (K, S)>,
     ) -> Self
     where
@@ -343,7 +343,7 @@ impl ScriptedProvider {
     }
 
     /// Every request received, in call order.
-    pub fn requests(&self) -> Vec<Request> {
+    pub fn requests(&self) -> Vec<ModelRequest> {
         self.requests.lock().unwrap().clone()
     }
 }
@@ -353,7 +353,7 @@ impl Provider for ScriptedProvider {
         Self::MODEL
     }
 
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
         let key = self.key.as_ref().map_or_else(String::new, |key| key(&request));
         self.requests.lock().unwrap().push(request);
         let error = match self.scripts.lock().unwrap().get_mut(&key).map(VecDeque::pop_front) {
@@ -640,8 +640,8 @@ mod tests {
         Arc::new(Message::tool_results(results))
     }
 
-    fn request(user: &str) -> Request {
-        Request {
+    fn request(user: &str) -> ModelRequest {
+        ModelRequest {
             messages: vec![Arc::new(Message::user(user))],
             tools: Vec::new(),
             params: Default::default(),

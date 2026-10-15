@@ -17,9 +17,9 @@ use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
 use harness_core::ModelParams;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::Policy;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::text_content;
 use harness_policies::Chat;
@@ -47,7 +47,7 @@ fn lead(model: Arc<ScriptedProvider>, fan_out: impl Policy + 'static) -> Agent {
     Agent::new(model, Arc::new(Service::new(Arc::new(fan_out))))
 }
 
-fn last_user(request: &Request) -> String {
+fn last_user(request: &ModelRequest) -> String {
     request.messages.iter().rev().find(|m| m.role == Role::User).unwrap().text()
 }
 

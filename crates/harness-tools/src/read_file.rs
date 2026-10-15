@@ -108,7 +108,7 @@ impl Tool for ReadFileTool {
         &self.description
     }
 
-    fn schema(&self) -> Value {
+    fn input_schema(&self) -> Value {
         let max = self.options.max_lines;
         let limit = json!({"type": "integer", "minimum": 1, "maximum": max, "default": max});
         crate::refine(input_schema_for::<ReadFileInput>(), "limit", limit)

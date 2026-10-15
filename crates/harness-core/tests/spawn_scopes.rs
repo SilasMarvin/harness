@@ -69,7 +69,7 @@ impl DynTool for SpawnTool {
         ToolSpec {
             name: "spawn".into(),
             description: "Spawn a sub-agent.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -199,7 +199,7 @@ impl DynTool for SpawnSlowStop {
         ToolSpec {
             name: "spawn".into(),
             description: "Spawn a sub-agent.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -309,7 +309,7 @@ impl DynTool for SpawnNoticing {
         ToolSpec {
             name: "spawn".into(),
             description: "Spawn a sub-agent.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -392,7 +392,7 @@ impl DynTool for KeepCx {
         ToolSpec {
             name: "keep".into(),
             description: "Keep the call's context.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -483,7 +483,7 @@ impl DynTool for SpawnForAgent {
         ToolSpec {
             name: "helper".into(),
             description: "Start a helper.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -565,7 +565,7 @@ impl DynTool for SpawnNested {
         ToolSpec {
             name: "nested".into(),
             description: "Spawn a sub-agent that spawns another.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -616,7 +616,7 @@ impl DynTool for SpawnInBackground {
         ToolSpec {
             name: "flood".into(),
             description: "Keep spawning after returning.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {

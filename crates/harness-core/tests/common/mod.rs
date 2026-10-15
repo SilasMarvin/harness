@@ -65,7 +65,7 @@ impl harness_core::DynTool for PanicTool {
         harness_core::ToolSpec {
             name: "boom".into(),
             description: "Panic.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {
@@ -90,7 +90,7 @@ impl harness_core::DynTool for SlowTool {
         harness_core::ToolSpec {
             name: "slow".into(),
             description: "Sleep, then return.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {

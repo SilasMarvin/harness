@@ -49,7 +49,7 @@ impl DynTool for Hang {
         ToolSpec {
             name: "hang".into(),
             description: "Run until stopped.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -124,7 +124,7 @@ impl Provider for Hanging {
         self.then.model()
     }
 
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
         let hang = self.hangs.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if hang.is_ok() {
             self.started.notify_one();
@@ -359,7 +359,7 @@ impl DynTool for InterruptSelf {
         ToolSpec {
             name: "interrupt".into(),
             description: "Interrupt this agent.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -512,7 +512,7 @@ impl DynTool for Nest {
         ToolSpec {
             name: "nest".into(),
             description: "Call a tool and a sub-agent.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -570,7 +570,7 @@ impl DynTool for Quit {
         ToolSpec {
             name: "quit".into(),
             description: "Cancel this call.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -592,7 +592,7 @@ impl DynTool for Keep {
         ToolSpec {
             name: "keep".into(),
             description: "Keep the call's token.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -668,7 +668,7 @@ impl DynTool for Outer {
         ToolSpec {
             name: "outer".into(),
             description: "Call nested tools.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -899,7 +899,7 @@ impl DynTool for WaitThenHang {
         ToolSpec {
             name: "wait".into(),
             description: "Wait for a delivery.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {

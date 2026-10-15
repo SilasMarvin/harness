@@ -55,7 +55,7 @@ impl DynTool for Hang {
         ToolSpec {
             name: "hang".into(),
             description: "Run until stopped.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {

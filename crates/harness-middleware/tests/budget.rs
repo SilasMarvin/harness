@@ -294,7 +294,7 @@ impl DynTool for SpawnChild {
         ToolSpec {
             name: "spawn_child".into(),
             description: "Spawn a sub-agent.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {

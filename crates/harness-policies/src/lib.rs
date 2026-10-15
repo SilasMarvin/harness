@@ -41,9 +41,9 @@ use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Limit;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::Outcome;
 use harness_core::Policy;
-use harness_core::Request;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
@@ -131,7 +131,7 @@ pub const CONTINUE_PROMPT: &str =
 pub async fn run_until_end_turn(
     session: &mut Session,
     turns: &Turns,
-    mut shape: impl FnMut(&mut Request),
+    mut shape: impl FnMut(&mut ModelRequest),
 ) -> Result<Arc<Message>> {
     let mut run = TurnLoop::new(turns);
     loop {

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
-use harness_core::Request;
 use harness_core::Role;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -37,7 +37,7 @@ impl Provider for Gate {
         "gate"
     }
 
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
         if self.calls.fetch_add(1, Ordering::SeqCst) < self.from {
             return self.inner.complete(request);
         }

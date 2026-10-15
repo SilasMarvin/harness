@@ -49,7 +49,7 @@ async fn relative_paths_round_trip_utf8_with_exact_editing_and_paging() {
     assert_eq!(std::fs::read_to_string(dir.path().join("nested/file")).unwrap(), "α\r\n二\r\n");
     let page = read.invoke(json!({"file_path":"nested/file", "offset":1}), cx).await.unwrap();
     assert!(page.to_string().contains("     2→二\n"));
-    assert_eq!(read.schema()["properties"]["limit"]["maximum"], 1);
+    assert_eq!(read.input_schema()["properties"]["limit"]["maximum"], 1);
     harness.shutdown().await;
 }
 
@@ -121,7 +121,7 @@ async fn public_schemas_and_parsers_reject_unknown_fields() {
         ),
     ];
     for (tool, input) in tools {
-        assert_eq!(tool.spec().schema["additionalProperties"], false);
+        assert_eq!(tool.spec().input_schema["additionalProperties"], false);
         assert!(
             tool.invoke(input, cx.clone()).await.unwrap_err().to_string().contains("unknown field")
         );
@@ -376,7 +376,7 @@ async fn edit_batch_contract_and_failures_leave_original_untouched() {
     let cx = Cx::for_test(&harness);
     let edit = EditFileTool::new(dir.path(), FileOptions::default()).unwrap();
     assert_eq!(edit.name(), "edit");
-    assert_eq!(edit.schema()["required"], json!(["file_path", "edits"]));
+    assert_eq!(edit.input_schema()["required"], json!(["file_path", "edits"]));
     for batch in [
         json!([]),
         json!([{"old_text":"a", "new_text":"A"}, {"old_text":"missing", "new_text":"B"}]),

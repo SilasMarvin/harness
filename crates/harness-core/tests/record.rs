@@ -59,7 +59,7 @@ impl DynTool for CheckpointTool {
         ToolSpec {
             name: "checkpoint".into(),
             description: "Record checkpoints.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -336,7 +336,7 @@ impl DynTool for ArmThenRecord {
         ToolSpec {
             name: "checkpoint".into(),
             description: "Record a checkpoint.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {

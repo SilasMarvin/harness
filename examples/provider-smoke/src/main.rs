@@ -17,9 +17,9 @@ use harness_anthropic::AnthropicBuilder;
 use harness_core::Delta;
 use harness_core::Message;
 use harness_core::ModelParams;
+use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
-use harness_core::Request;
 use harness_core::Text;
 use harness_openai::OpenAIBuilder;
 
@@ -27,7 +27,7 @@ use harness_openai::OpenAIBuilder;
 async fn main() -> Result<()> {
     let provider = provider_from_env()?;
 
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![Arc::new(Message::user(
             "Reply with exactly one short sentence saying hello.",
         ))],

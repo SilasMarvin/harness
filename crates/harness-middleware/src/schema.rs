@@ -169,10 +169,10 @@ impl Middleware<ToolCall> for SchemaValidation {
             return next.run(req).await;
         };
         let name = req.name.clone();
-        let input = validator(&self.inputs, &name, "input", &spec.schema)?;
+        let input = validator(&self.inputs, &name, "input", &spec.input_schema)?;
         if let Some(errors) = violations(&input, &req.input) {
             let mut present = req.input.clone();
-            drop_optional_nulls(&spec.schema, &spec.schema, &mut present);
+            drop_optional_nulls(&spec.input_schema, &spec.input_schema, &mut present);
             if violations(&input, &present).is_some() {
                 return Err(ToolError::message(format!(
                     "invalid input for tool `{name}`:\n{errors}"

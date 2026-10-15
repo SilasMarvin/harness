@@ -15,8 +15,8 @@ use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::input_schema_for;
 use harness_core::render_text;
@@ -25,18 +25,18 @@ use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::json;
 
-fn first_user(request: &Request) -> String {
+fn first_user(request: &ModelRequest) -> String {
     request.messages.iter().find(|m| m.role == Role::User).map(|m| m.text()).unwrap_or_default()
 }
 
 /// `scout`, `engineer-1`, … from a sub-agent's prompt, which starts "You are <name>".
-fn role(request: &Request) -> String {
+fn role(request: &ModelRequest) -> String {
     let prompt = first_user(request);
     let name = prompt.trim_start_matches("You are ").split([',', '.']).next().unwrap_or_default();
     if name.starts_with("scout") { "scout".into() } else { name.into() }
 }
 
-fn tools(request: &Request) -> BTreeSet<String> {
+fn tools(request: &ModelRequest) -> BTreeSet<String> {
     request.tools.iter().map(|t| t.name.clone()).collect()
 }
 

@@ -238,7 +238,7 @@ mod tests {
     fn task_schema_requires_prompt() {
         let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat::new(turns())));
-        let schema = TaskTool::new("task", "Delegate a task.", agent).schema();
+        let schema = TaskTool::new("task", "Delegate a task.", agent).input_schema();
         let required: Vec<&str> = schema["required"]
             .as_array()
             .expect("required array")

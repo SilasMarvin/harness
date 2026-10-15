@@ -31,7 +31,7 @@ impl DynTool for Program {
         ToolSpec {
             name: "program".into(),
             description: "Call another tool.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -172,7 +172,7 @@ impl DynTool for Relay {
         ToolSpec {
             name: "relay".into(),
             description: "Call echo.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -295,7 +295,7 @@ impl DynTool for SpawnWaiting {
         ToolSpec {
             name: "spawn".into(),
             description: "Spawn a sub-agent.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -353,7 +353,7 @@ impl DynTool for Misbehave {
         ToolSpec {
             name: "misbehave".into(),
             description: "Misbehave.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -380,7 +380,7 @@ impl DynTool for Report {
         ToolSpec {
             name: "report".into(),
             description: "Report on a nested call.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -497,7 +497,7 @@ impl DynTool for SlowDrop {
         ToolSpec {
             name: "slow_drop".into(),
             description: "Wait, and take a while to stop.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -526,7 +526,7 @@ impl DynTool for Background {
         ToolSpec {
             name: "background".into(),
             description: "Call a tool in the background.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {

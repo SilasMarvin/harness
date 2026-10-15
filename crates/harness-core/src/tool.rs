@@ -88,7 +88,7 @@ pub trait Tool: Send + Sync + 'static {
     /// JSON Schema for the input, shown to the model: [`Input`](Self::Input)'s by default.
     /// Override it to add what only this instance knows, such as a configured maximum, without
     /// admitting input that [`Input`](Self::Input) rejects.
-    fn schema(&self) -> Value {
+    fn input_schema(&self) -> Value {
         input_schema_for::<Self::Input>()
     }
     /// Run the tool. A [`ToolError::Failed`] is the error result its caller sees: the model, or
@@ -527,7 +527,7 @@ impl<T: Tool> DynTool for T {
         ToolSpec {
             name: self.name().to_string(),
             description: self.description().to_string(),
-            schema: self.schema(),
+            input_schema: self.input_schema(),
         }
     }
     fn output_schema(&self) -> Value {
@@ -561,7 +561,7 @@ impl ToolSet {
         let mut specs: Vec<ToolSpec> = Vec::with_capacity(tools.len());
         let mut index = HashMap::with_capacity(tools.len());
         for tool in &tools {
-            let ToolSpec { name, description, mut schema } = tool.spec();
+            let ToolSpec { name, description, input_schema: mut schema } = tool.spec();
             if index.insert(name.clone(), specs.len()).is_some() {
                 return Err(Error::InvalidTools(format!("two tools are named `{name}`")));
             }
@@ -578,7 +578,7 @@ impl ToolSet {
                      object (`Empty` for a tool without arguments)"
                 )));
             }
-            specs.push(ToolSpec { name, description, schema });
+            specs.push(ToolSpec { name, description, input_schema: schema });
         }
         Ok(Self { inner: tools, specs, index })
     }

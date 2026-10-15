@@ -26,12 +26,12 @@ use harness_core::Journal;
 use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
 use harness_core::Record;
-use harness_core::Request;
 use harness_core::Result;
 use harness_core::Session;
 use harness_core::ToolResult;
@@ -110,7 +110,7 @@ impl Provider for Hang {
         "hang"
     }
 
-    fn complete(&self, _request: Request) -> BoxStream<'static, ProviderEvent> {
+    fn complete(&self, _request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
         Box::pin(futures::stream::pending())
     }
 }

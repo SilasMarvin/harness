@@ -146,7 +146,7 @@ impl Tool for BashTool {
         &self.description
     }
 
-    fn schema(&self) -> Value {
+    fn input_schema(&self) -> Value {
         let timeout = json!({
             "type": "integer",
             "minimum": 1,

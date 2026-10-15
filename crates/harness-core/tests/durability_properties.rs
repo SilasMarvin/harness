@@ -335,7 +335,7 @@ impl DynTool for PlanTool {
         ToolSpec {
             name: self.kind.name().into(),
             description: "A tool of the generated plan.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {

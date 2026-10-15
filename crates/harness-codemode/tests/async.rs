@@ -221,7 +221,7 @@ impl DynTool for Local {
         ToolSpec {
             name: self.name.into(),
             description: "Harmless fixture; rendezvous requires two concurrent callers.".into(),
-            schema,
+            input_schema: schema,
         }
     }
     fn output_schema(&self) -> Value {
@@ -557,7 +557,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
             ToolSpec {
                 name: "spawn_and_return".into(),
                 description: "Spawn a sub-agent and return without joining it.".into(),
-                schema: json!({"type":"object"}),
+                input_schema: json!({"type":"object"}),
             }
         }
         fn output_schema(&self) -> Value {
@@ -614,7 +614,7 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
             ToolSpec {
                 name: "nap".into(),
                 description: "Sleep briefly.".into(),
-                schema: json!({"type":"object"}),
+                input_schema: json!({"type":"object"}),
             }
         }
         fn output_schema(&self) -> Value {

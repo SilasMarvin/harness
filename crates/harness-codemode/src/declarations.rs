@@ -149,7 +149,7 @@ fn section(tool: &dyn DynTool, aliases: &mut Aliases) -> String {
         let body = aliases.bodies[&name].as_deref().unwrap_or("unknown");
         let _ = writeln!(declaration, "type {name} ={};", spaced(body));
     }
-    let optional = if takes_no_arguments(&spec.schema) { "?" } else { "" };
+    let optional = if takes_no_arguments(&spec.input_schema) { "?" } else { "" };
     let _ = write!(
         declaration,
         "declare const tools: {{\n  {}(args{optional}:{}): Promise<{output}>;\n}};",
@@ -185,7 +185,8 @@ fn takes_no_arguments(schema: &Value) -> bool {
 fn input_type(spec: &ToolSpec, prefix: &str, aliases: &mut Aliases) -> String {
     for tags in [true, false] {
         let before = aliases.clone();
-        let ty = Printer::new(&spec.schema, &spec.name, "input", prefix, aliases, tags).render();
+        let ty =
+            Printer::new(&spec.input_schema, &spec.name, "input", prefix, aliases, tags).render();
         let added = aliases.created[before.created.len()..].iter();
         let size = ty.len()
             + added.map(|name| aliases.bodies[name].as_ref().map_or(0, String::len)).sum::<usize>();
@@ -690,7 +691,7 @@ mod tests {
             ToolSpec {
                 name: self.0.into(),
                 description: "Look up a fixture.\n".into(),
-                schema: self.1.clone(),
+                input_schema: self.1.clone(),
             }
         }
         fn output_schema(&self) -> Value {

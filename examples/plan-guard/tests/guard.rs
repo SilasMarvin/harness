@@ -6,8 +6,8 @@ use std::sync::Mutex as StdMutex;
 use async_trait::async_trait;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
-use harness_core::Request;
 use harness_core::ToolResult;
 use harness_core::render_text;
 use harness_testing::ScriptedProvider;
@@ -49,7 +49,7 @@ async fn finish(agent: harness_core::Agent) {
 }
 
 /// The request's text, tool results included.
-fn text(request: &Request) -> String {
+fn text(request: &ModelRequest) -> String {
     let blocks = request.messages.iter().flat_map(|m| &m.content);
     let results = blocks.filter_map(|b| b.as_any().downcast_ref::<ToolResult>());
     let results = results.map(|r| render_text(&r.content));

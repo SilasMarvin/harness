@@ -119,7 +119,7 @@ impl DynTool for ValueTool {
         ToolSpec {
             name: self.name.into(),
             description: self.instance.into(),
-            schema: json!({"type":"object","required":["value"],"additionalProperties":false,
+            input_schema: json!({"type":"object","required":["value"],"additionalProperties":false,
                 "properties":{"value":{"type":if self.integer {"integer"} else {"string"}},
                     "bad_output":{"type":"boolean"},"deny":{"type":"boolean"},"hold":{"type":"boolean"}}}),
         }
@@ -151,7 +151,7 @@ impl DynTool for Renamed {
         ToolSpec {
             name: self.0.into(),
             description: "renamed fixture".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {

@@ -19,7 +19,7 @@ pub enum StopReason {
     ToolUse,
     /// The reply hit the output token limit.
     MaxTokens,
-    /// The reply hit one of [`ModelParams::stop`].
+    /// The reply hit one of [`ModelParams::stop_sequences`].
     StopSequence,
     /// The model declined to answer.
     Refusal,
@@ -349,7 +349,7 @@ pub struct ModelParams {
     /// Sampling temperature.
     pub temperature: Option<f32>,
     /// Stop sequences.
-    pub stop: Vec<String>,
+    pub stop_sequences: Vec<String>,
     /// Tool choice.
     pub tool_choice: ToolChoice,
     /// Turn the model's thinking (reasoning) off. Each provider sends it as its own request field,
@@ -374,8 +374,8 @@ impl ModelParams {
     }
 
     /// Add the stop sequence `sequence`.
-    pub fn stop(mut self, sequence: impl Into<String>) -> Self {
-        self.stop.push(sequence.into());
+    pub fn stop_sequence(mut self, sequence: impl Into<String>) -> Self {
+        self.stop_sequences.push(sequence.into());
         self
     }
 
@@ -407,12 +407,12 @@ pub struct ToolSpec {
     pub description: String,
     /// JSON Schema for the tool's input. In a [`ToolSet`](crate::ToolSet)'s specs, it has
     /// `"type": "object"` if the tool's own schema had no `type` at its root.
-    pub schema: Value,
+    pub input_schema: Value,
 }
 
 /// Everything a provider needs for one model call.
 #[derive(Clone, Debug)]
-pub struct Request {
+pub struct ModelRequest {
     /// The conversation so far.
     pub messages: Vec<Arc<Message>>,
     /// Tools the model may call. A spec added here, outside a [`ToolSet`](crate::ToolSet), needs
@@ -430,5 +430,5 @@ pub trait Provider: Send + Sync {
 
     /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
     /// yields a [`ProviderEvent::Error`].
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent>;
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent>;
 }

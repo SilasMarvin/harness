@@ -184,7 +184,7 @@ impl Policy for SampleFromNothing {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         assert!(session.history().is_empty());
-        let request = Request {
+        let request = ModelRequest {
             messages: vec![Arc::new(Message::user("not in the history"))],
             ..session.build_request().await?
         };

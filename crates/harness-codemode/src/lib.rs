@@ -146,7 +146,7 @@ impl Tool for CodeTool {
     fn description(&self) -> &str {
         &self.description
     }
-    fn schema(&self) -> Value {
+    fn input_schema(&self) -> Value {
         let limits = self.vm.limits();
         let mut schema = input_schema_for::<CodeInput>();
         let properties = &mut schema["properties"];

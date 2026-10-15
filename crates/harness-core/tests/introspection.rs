@@ -71,7 +71,7 @@ impl DynTool for SpawnEach {
         ToolSpec {
             name: "spawn".into(),
             description: "Spawn sub-agents.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -413,7 +413,7 @@ impl DynTool for SpawnAll {
         ToolSpec {
             name: "spawn".into(),
             description: "Spawn sub-agents.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {

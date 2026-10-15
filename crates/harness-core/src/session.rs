@@ -44,8 +44,8 @@ use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
 use crate::middleware::ToolCallReq;
 use crate::provider::ModelParams;
+use crate::provider::ModelRequest;
 use crate::provider::Provider;
-use crate::provider::Request;
 use crate::provider::StopReason;
 use crate::provider::ToolChoice;
 use crate::provider::Usage;
@@ -339,7 +339,7 @@ impl Session {
     /// unanswered. Stops the middleware and fails with [`Error::Cancelled`] as soon as the agent
     /// is cancelled, and with [`Error::Interrupted`] as soon as it is interrupted, unless the
     /// checkpoint is already being written.
-    pub async fn build_request(&mut self) -> Result<Request> {
+    pub async fn build_request(&mut self) -> Result<ModelRequest> {
         self.check_consistent()?;
         self.check_answered()?;
         self.record_interrupts(Vec::new()).await?;
@@ -370,7 +370,7 @@ impl Session {
                 self.checkpoint_context(replacement).await?;
             }
         }
-        Ok(Request {
+        Ok(ModelRequest {
             messages: self.history.clone(),
             tools: self.tools.specs().to_vec(),
             params: self.params.clone(),
@@ -459,7 +459,7 @@ impl Session {
     /// `max_concurrency` at a time, whatever the stop reason.
     pub async fn step(
         &mut self,
-        request: Request,
+        request: ModelRequest,
         max_concurrency: NonZeroUsize,
     ) -> Result<Outcome> {
         let outcome = self.call(request).await?;
@@ -484,7 +484,7 @@ impl Session {
     ///
     /// Fails with [`Error::UnansweredToolUses`] before calling the model if the history ends with
     /// tool uses that [`dispatch`](Self::dispatch) has not answered.
-    pub async fn call(&mut self, request: Request) -> Result<Outcome> {
+    pub async fn call(&mut self, request: ModelRequest) -> Result<Outcome> {
         self.check_consistent()?;
         self.check_answered()?;
         self.record_interrupts(Vec::new()).await?;
@@ -543,7 +543,7 @@ impl Session {
     ///
     /// Unlike `call`, it does not require every tool use in `request` to be answered: the
     /// request need not be the history.
-    pub async fn sample(&self, request: Request) -> Result<Outcome> {
+    pub async fn sample(&self, request: ModelRequest) -> Result<Outcome> {
         self.check_consistent()?;
         let (cx, call) = self.cx.for_call();
         self.started(call, None);
@@ -586,7 +586,7 @@ impl Session {
     ///
     /// The returned outcome carries the tools `request` lets the model call, whatever the
     /// middleware set.
-    async fn run_model_chain(&self, request: Request, cx: Cx) -> Result<Outcome> {
+    async fn run_model_chain(&self, request: ModelRequest, cx: Cx) -> Result<Outcome> {
         let offered = offered(&request);
         let work = self.cx.inner.interrupts.current();
         let call = work.token.child_token();
@@ -939,7 +939,7 @@ pub(crate) const UNKNOWN_OUTCOME: &str =
     "unknown outcome: the process stopped while this call ran; it may or may not have taken effect";
 
 /// The names of the tools `request` lets the model call.
-fn offered(request: &Request) -> Arc<[String]> {
+fn offered(request: &ModelRequest) -> Arc<[String]> {
     let listed = request.tools.iter().map(|spec| &spec.name);
     match &request.params.tool_choice {
         ToolChoice::None => Arc::new([]),
@@ -950,7 +950,7 @@ fn offered(request: &Request) -> Arc<[String]> {
 
 /// Whether `request` holds every message of `history`, as the same messages and in order, with
 /// anything else around them. An empty history is never held: the request is then all additions.
-fn holds_history(request: &Request, history: &[Arc<Message>]) -> bool {
+fn holds_history(request: &ModelRequest, history: &[Arc<Message>]) -> bool {
     if history.is_empty() {
         return false;
     }

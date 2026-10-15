@@ -3,7 +3,7 @@
 //! Three layers:
 //! - Round-trip the wire types through serde (Request, StreamEvent, ContentBlock).
 //! - Drive the streaming assembler with a canned sequence of SSE events.
-//! - Round-trip the provider-agnostic `Request` → `wire::Request` via `build_wire`.
+//! - Round-trip the provider-agnostic `ModelRequest` → `wire::Request` via `build_wire`.
 
 use std::sync::Arc;
 
@@ -13,10 +13,10 @@ use harness_core::Delta;
 use harness_core::Image;
 use harness_core::Message;
 use harness_core::ModelParams;
+use harness_core::ModelRequest;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::Text;
 use harness_core::Thinking;
@@ -55,8 +55,8 @@ fn model_is_the_builders() {
     assert_eq!(provider().model(), "claude-test");
 }
 
-fn request(messages: Vec<Arc<Message>>) -> Request {
-    Request { messages, tools: Vec::new(), params: ModelParams::default() }
+fn request(messages: Vec<Arc<Message>>) -> ModelRequest {
+    ModelRequest { messages, tools: Vec::new(), params: ModelParams::default() }
 }
 
 /// Build a Stream<Result<Event, _>> for feeding the assembler in tests.
@@ -249,7 +249,7 @@ fn stream_event_round_trip_content_delta() {
 }
 
 // -----------------------------------------------------------------------------
-// build_wire() — harness Request → wire Request conversion
+// build_wire() — harness ModelRequest → wire Request conversion
 // -----------------------------------------------------------------------------
 
 #[test]
@@ -368,12 +368,12 @@ fn thinking_block_with_signature_serializes_signature_top_level() {
 
 #[test]
 fn tool_choice_auto_sends_no_tool_choice() {
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![],
         tools: vec![ToolSpec {
             name: "search".into(),
             description: "Search the web.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }],
         params: ModelParams { tool_choice: ToolChoice::Auto, ..ModelParams::default() },
     };
@@ -384,12 +384,12 @@ fn tool_choice_auto_sends_no_tool_choice() {
 #[test]
 fn tool_choice_required_serializes_as_any() {
     let p = provider();
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![],
         tools: vec![ToolSpec {
             name: "search".into(),
             description: "Search the web.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }],
         params: ModelParams { tool_choice: ToolChoice::Required, ..ModelParams::default() },
     };
@@ -404,7 +404,7 @@ fn tool_choice_required_serializes_as_any() {
 #[test]
 fn tool_choice_named_serializes_as_object() {
     let p = provider();
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![],
         tools: vec![],
         params: ModelParams {
@@ -621,7 +621,7 @@ fn tool_result(id: &str, content: harness_core::Content) -> Arc<Message> {
     Arc::new(Message::tool_results(vec![ToolResult { id: id.into(), content, is_error: false }]))
 }
 
-fn assert_unsupported(req: Request, needle: &str) {
+fn assert_unsupported(req: ModelRequest, needle: &str) {
     let err = provider().build_wire(&req).expect_err("request must be rejected");
     assert_eq!(err.kind, ProviderErrorKind::Unsupported);
     assert!(!err.is_retryable());
@@ -1156,7 +1156,7 @@ fn raw_tool_input_is_sent_wrapped_in_an_object() {
 #[test]
 fn stop_and_extra_params_are_sent() {
     let mut req = request(vec![Arc::new(Message::user("hi"))]);
-    req.params.stop = vec!["END".into()];
+    req.params.stop_sequences = vec!["END".into()];
     req.params.extra.insert("top_k".into(), json!(5));
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["stop_sequences"], json!(["END"]));
@@ -1254,11 +1254,11 @@ fn extra_param_naming_a_provider_field_is_unsupported() {
 #[test]
 fn fields_lists_every_serialized_field() {
     let mut req = request(vec![Arc::new(Message::system("s")), Arc::new(Message::user("hi"))]);
-    req.tools.push(ToolSpec { name: "t".into(), description: "d".into(), schema: json!({}) });
+    req.tools.push(ToolSpec { name: "t".into(), description: "d".into(), input_schema: json!({}) });
     req.params = ModelParams {
         temperature: Some(0.5),
         tool_choice: ToolChoice::Required,
-        stop: vec!["x".into()],
+        stop_sequences: vec!["x".into()],
         ..ModelParams::default()
     };
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();

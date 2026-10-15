@@ -417,7 +417,7 @@ impl Policy for FaultPolicy {
             session.push(Message::user("must not append")).await,
             Err(Error::Journal(_))
         ));
-        let request = Request {
+        let request = ModelRequest {
             messages: session.history().to_vec(),
             tools: Vec::new(),
             params: ModelParams::default(),

@@ -337,7 +337,7 @@ impl harness_core::DynTool for SpawnTool {
         harness_core::ToolSpec {
             name: "spawn".into(),
             description: "Start a helper.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {
@@ -452,7 +452,7 @@ impl harness_core::DynTool for StopsOnCancel {
         harness_core::ToolSpec {
             name: "wait".into(),
             description: "Wait for a cancel.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {

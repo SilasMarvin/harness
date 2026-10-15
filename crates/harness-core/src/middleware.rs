@@ -22,8 +22,8 @@ use crate::error::Result;
 use crate::error::ToolError;
 use crate::lineage::Lineage;
 use crate::mailbox::InboxReservation;
+use crate::provider::ModelRequest;
 use crate::provider::Provider;
-use crate::provider::Request;
 use crate::provider::UsageMeter;
 use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
@@ -188,7 +188,7 @@ impl Operation for ModelCall {
 #[derive(Clone)]
 pub struct ModelCallReq {
     /// What to send.
-    pub request: Request,
+    pub request: ModelRequest,
     /// Where to send it.
     pub provider: Arc<dyn Provider>,
     /// The calling agent's context.

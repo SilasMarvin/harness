@@ -2,7 +2,7 @@
 //!
 //! - Round-trip the wire types through serde (Request, Message, ContentPart, ...).
 //! - Drive the streaming assembler with a canned sequence of SSE chunks.
-//! - Round-trip the provider-agnostic `Request` → `wire::Request` via `build_wire`.
+//! - Round-trip the provider-agnostic `ModelRequest` → `wire::Request` via `build_wire`.
 
 use std::sync::Arc;
 
@@ -12,10 +12,10 @@ use harness_core::Delta;
 use harness_core::Image;
 use harness_core::Message;
 use harness_core::ModelParams;
+use harness_core::ModelRequest;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::Text;
 use harness_core::Thinking;
@@ -58,13 +58,13 @@ fn model_is_the_builders() {
     assert_eq!(provider().model(), "gpt-test");
 }
 
-fn request(messages: Vec<Arc<Message>>) -> Request {
-    Request {
+fn request(messages: Vec<Arc<Message>>) -> ModelRequest {
+    ModelRequest {
         messages,
         tools: vec![ToolSpec {
             name: "echo".into(),
             description: "Echo the input.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }],
         params: ModelParams::default(),
     }
@@ -491,12 +491,12 @@ fn multimodal_tool_result_emits_array_content() {
 
 #[test]
 fn tool_choice_auto_sends_no_tool_choice() {
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![],
         tools: vec![ToolSpec {
             name: "search".into(),
             description: "Search the web.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }],
         params: ModelParams { tool_choice: ToolChoice::Auto, ..ModelParams::default() },
     };
@@ -507,7 +507,7 @@ fn tool_choice_auto_sends_no_tool_choice() {
 #[test]
 fn tool_choice_required_serializes_as_required() {
     let p = provider();
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![],
         tools: vec![],
         params: ModelParams { tool_choice: ToolChoice::Required, ..ModelParams::default() },
@@ -520,7 +520,7 @@ fn tool_choice_required_serializes_as_required() {
 #[test]
 fn tool_choice_named_serializes_as_object() {
     let p = provider();
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![],
         tools: vec![],
         params: ModelParams {
@@ -1161,7 +1161,7 @@ fn raw_tool_arguments_are_sent_back_verbatim() {
 #[test]
 fn stop_and_extra_params_are_sent() {
     let mut req = request(vec![Arc::new(Message::user("hi"))]);
-    req.params.stop = vec!["END".into()];
+    req.params.stop_sequences = vec!["END".into()];
     req.params.extra.insert("seed".into(), json!(7));
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["stop"], json!(["END"]));
@@ -1219,7 +1219,7 @@ fn fields_lists_every_serialized_field() {
     req.params = ModelParams {
         temperature: Some(0.5),
         tool_choice: ToolChoice::Required,
-        stop: vec!["x".into()],
+        stop_sequences: vec!["x".into()],
         ..ModelParams::default()
     };
     let provider =

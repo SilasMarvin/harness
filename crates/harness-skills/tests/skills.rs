@@ -9,9 +9,9 @@ use harness_core::DynTool;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::Policy;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::Text;
@@ -58,20 +58,20 @@ fn catalog(reverse: bool, review_prompt: &str) -> Skills {
     Skills::new(skills).unwrap()
 }
 
-fn wire(request: &Request) -> String {
+fn wire(request: &ModelRequest) -> String {
     let tools: Vec<_> = request
         .tools
         .iter()
         .map(|tool| {
             json!({
-                "name": tool.name, "description": tool.description, "schema": tool.schema
+                "name": tool.name, "description": tool.description, "schema": tool.input_schema
             })
         })
         .collect();
     serde_json::to_string(&json!({"messages": request.messages, "tools": tools})).unwrap()
 }
 
-fn results(request: &Request) -> Vec<&ToolResult> {
+fn results(request: &ModelRequest) -> Vec<&ToolResult> {
     request
         .messages
         .iter()
@@ -80,7 +80,7 @@ fn results(request: &Request) -> Vec<&ToolResult> {
         .collect()
 }
 
-async fn initial_request(skills: &Skills, base: &str) -> Request {
+async fn initial_request(skills: &Skills, base: &str) -> ModelRequest {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
@@ -163,7 +163,7 @@ async fn prompt_and_schema_bytes_are_stable_across_order_and_body_changes() {
     assert_eq!(parsed[0]["name"], "release-notes");
     assert_eq!(parsed[0]["description"], "Write release notes.\nPreserve \"quotes\".");
     assert_eq!(
-        first.tools[0].schema,
+        first.tools[0].input_schema,
         json!({
             "type": "object",
             "properties": {"name": {

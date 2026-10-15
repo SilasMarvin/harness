@@ -730,7 +730,7 @@ impl harness_core::DynTool for Ask {
         harness_core::ToolSpec {
             name: "ask".into(),
             description: "Ask another agent.".into(),
-            schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {

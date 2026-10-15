@@ -13,11 +13,11 @@ use harness_core::Json;
 use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::ModelParams;
+use harness_core::ModelRequest;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::RedactedThinking;
-use harness_core::Request;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
@@ -243,7 +243,7 @@ impl Policy for SummaryPolicy {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let request = Request {
+        let request = ModelRequest {
             messages: vec![self.instructions.clone(), self.source.clone()],
             tools: Vec::new(),
             params: self.params.clone(),

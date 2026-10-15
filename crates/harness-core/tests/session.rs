@@ -99,7 +99,7 @@ async fn tool_uses_added_by_middleware_are_dispatched() {
 }
 
 /// Shapes its request, steps, and returns the result answering the reply's tool use.
-struct ShapedStep(fn(&mut harness_core::Request));
+struct ShapedStep(fn(&mut harness_core::ModelRequest));
 
 #[async_trait]
 impl Policy for ShapedStep {
@@ -181,12 +181,14 @@ async fn the_request_binds_which_tool_uses_run() {
     assert!(refused(answer(&result.unwrap())), "an unlisted tool does not run");
     let (result, _) = run(shaped(|r| r.params.tool_choice = ToolChoice::None)).await;
     assert!(refused(answer(&result.unwrap())), "no tool runs under ToolChoice::None");
-    let named =
-        |r: &mut harness_core::Request| r.params.tool_choice = ToolChoice::Named("noop".into());
+    let named = |r: &mut harness_core::ModelRequest| {
+        r.params.tool_choice = ToolChoice::Named("noop".into())
+    };
     let (result, _) = run(shaped(named)).await;
     assert!(refused(answer(&result.unwrap())), "only the named tool runs");
-    let named =
-        |r: &mut harness_core::Request| r.params.tool_choice = ToolChoice::Named("echo".into());
+    let named = |r: &mut harness_core::ModelRequest| {
+        r.params.tool_choice = ToolChoice::Named("echo".into())
+    };
     let (result, _) = run(shaped(named)).await;
     assert_eq!(answer(&result.unwrap()), ran, "the named tool runs");
 
@@ -209,7 +211,7 @@ impl harness_core::DynTool for Noop {
         harness_core::ToolSpec {
             name: "noop".into(),
             description: "Does nothing.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {
@@ -574,7 +576,7 @@ impl harness_core::DynTool for Hang {
         harness_core::ToolSpec {
             name: "hang".into(),
             description: "Never return.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {

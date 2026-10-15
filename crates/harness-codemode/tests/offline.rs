@@ -76,7 +76,7 @@ impl DynTool for FixtureTool {
         ToolSpec {
             name: self.name.into(),
             description: "Harmless local fixture".into(),
-            schema: if self.name == "echo" {
+            input_schema: if self.name == "echo" {
                 json!({"type":"object","required":["text"],"properties":{"text":{"type":"string"}},"additionalProperties":false})
             } else {
                 json!({"type":"object"})

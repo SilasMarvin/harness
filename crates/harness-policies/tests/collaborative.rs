@@ -34,7 +34,7 @@ impl DynTool for CloseOwnInbox {
         ToolSpec {
             name: "close_own_inbox".into(),
             description: "Close the calling agent's inbox.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -125,7 +125,7 @@ impl DynTool for Gate {
         ToolSpec {
             name: "gate".into(),
             description: "Wait until released.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -198,7 +198,7 @@ impl DynTool for Submit {
         ToolSpec {
             name: "submit".into(),
             description: "Submit the answer.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -240,7 +240,7 @@ impl DynTool for GatedSibling {
         ToolSpec {
             name: "sibling".into(),
             description: "Finish after the terminal result is appended.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {

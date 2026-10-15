@@ -125,7 +125,7 @@ impl DynTool for Raw {
         ToolSpec {
             name: self.0.into(),
             description: "A hand-written schema.".into(),
-            schema: self.1.clone(),
+            input_schema: self.1.clone(),
         }
     }
     fn output_schema(&self) -> Value {

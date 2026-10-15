@@ -59,7 +59,7 @@ impl DynTool for GatedCalls {
         ToolSpec {
             name: "controlled".into(),
             description: "Return a result, with an explicit gate for b.".into(),
-            schema: json!({"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]}),
+            input_schema: json!({"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]}),
         }
     }
 
@@ -371,7 +371,7 @@ impl DynTool for Pending {
         ToolSpec {
             name: "pending".into(),
             description: "Never returns.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -590,7 +590,7 @@ impl DynTool for StoppedByShutdown {
         ToolSpec {
             name: "stopped".into(),
             description: "Fail with ShutDown once cancelled.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -649,7 +649,7 @@ impl DynTool for Gated {
         ToolSpec {
             name: "gated".into(),
             description: "Wait to be released.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
