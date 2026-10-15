@@ -324,7 +324,7 @@ pub(crate) async fn request(
         withdrawn: Some(pending.withdrawn.clone()),
         ..Delivery::new(me, content, Some(correlation), true)
     };
-    route.push(delivery).map_err(|e| unreachable_as_unknown(e, to))?;
+    route.push(delivery).map_err(|e| closed_as_unreachable(e, to))?;
     let cancelled = async {
         match cancel {
             Some(token) => token.cancelled().await,
@@ -354,7 +354,7 @@ pub(crate) fn reply(
     answer: Result<Content, Error>,
 ) -> Result<()> {
     if !to.is_request() {
-        return Err(Error::NoReplyTo);
+        return Err(Error::NotARequest);
     }
     let requester = to.from();
     let (content, error) = match answer {
@@ -419,7 +419,7 @@ impl Route {
 }
 
 /// A sender sees a closed inbox the same as a missing one: nothing at `id` accepts deliveries.
-pub(crate) fn unreachable_as_unknown(e: Error, id: AgentId) -> Error {
+pub(crate) fn closed_as_unreachable(e: Error, id: AgentId) -> Error {
     match e {
         Error::Closed => Error::Unreachable(id),
         other => other,
@@ -625,8 +625,8 @@ impl Endpoint {
         request(me, self.shared(), self.reservation.router(), to, content, timeout).await
     }
 
-    /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
-    /// reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
+    /// Answer `to` with `content`. Fails with [`Error::NotARequest`] if its sender did not ask for
+    /// a reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
     pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
         reply(self.reservation.router(), self.id(), to, Ok(content))
     }
@@ -674,7 +674,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_unspawned_mailbox_unregisters_it() {
+    async fn dropping_an_unspawned_reservation_unregisters_its_inbox() {
         let (router, reservation) = reserve();
         let id = reservation.id();
         drop(reservation);
@@ -778,17 +778,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_to_a_mailbox_dropped_unanswered_fails_with_no_reply() {
+    async fn a_request_to_an_inbox_dropped_unanswered_fails_with_no_reply() {
         let router = Arc::new(Router::default());
         let me = Endpoint::new(router.clone());
         let reservation = InboxReservation::reserve(router, None);
         let to = reservation.id();
         let request = me.request(to, text("q"), Duration::MAX);
-        let drop_mailbox = async move {
+        let drop_inbox = async move {
             tokio::task::yield_now().await;
             drop(reservation);
         };
-        let (result, ()) = tokio::join!(request, drop_mailbox);
+        let (result, ()) = tokio::join!(request, drop_inbox);
         assert!(matches!(result, Err(Error::NoReply(id)) if id == to), "got: {result:?}");
     }
 

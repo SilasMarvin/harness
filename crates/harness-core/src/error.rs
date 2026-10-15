@@ -111,7 +111,7 @@ pub enum Error {
 
     /// Replying to a delivery whose sender did not ask for a reply.
     #[error("delivery is not a request")]
-    NoReplyTo,
+    NotARequest,
 
     /// A request's recipient stopped (finished, failed, or was cancelled) without replying.
     #[error("agent {0} stopped without replying")]

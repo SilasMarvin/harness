@@ -336,7 +336,8 @@ pub enum ToolChoice {
 }
 
 /// Per-agent model settings. `None`, `false` and empty fields, and [`ToolChoice::Auto`], leave the
-/// provider's default. Set fields directly or chain the methods of the same names:
+/// provider's default. Set fields directly or chain the methods named after them
+/// (`stop_sequence` adds one entry to `stop_sequences`):
 ///
 /// ```
 /// use harness_core::ModelParams;

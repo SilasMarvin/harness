@@ -114,9 +114,9 @@ impl Node {
 pub struct Rules {
     pub rounds: u32,
     pub round: Duration,
-    pub max_live: usize,
+    pub max_live_agents: usize,
     pub max_depth: u32,
-    pub max_tokens: u64,
+    pub max_total_tokens: u64,
     /// How long a troop lives before the referee closes its inbox.
     pub ttl: Duration,
     /// How long a Blue cancel takes to fire.
@@ -135,9 +135,9 @@ impl Default for Rules {
         Self {
             rounds: 2,
             round: Duration::from_secs(60),
-            max_live: 12,
+            max_live_agents: 12,
             max_depth: 4,
-            max_tokens: 400_000,
+            max_total_tokens: 400_000,
             ttl: Duration::from_secs(30),
             charge: Duration::from_secs(3),
             fan_out: 3,
@@ -352,9 +352,9 @@ impl State {
 impl Arena {
     pub fn new(rules: Rules, troops: Arc<dyn Provider>) -> Arc<Self> {
         let budget = Budget::new()
-            .max_live_agents(rules.max_live)
+            .max_live_agents(rules.max_live_agents)
             .max_depth(rules.max_depth)
-            .max_total_tokens(rules.max_tokens, 0);
+            .max_total_tokens(rules.max_total_tokens, 0);
         Arc::new(Self { rules, budget: Arc::new(budget), troops, state: Mutex::default() })
     }
 
@@ -372,7 +372,7 @@ impl Arena {
             state.elapsed().as_secs(),
             rules.round.as_secs(),
             state.live().count(),
-            rules.max_live,
+            rules.max_live_agents,
             state.total.red,
             state.total.blue,
         );

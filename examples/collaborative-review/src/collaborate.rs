@@ -98,7 +98,7 @@ impl Tool for ReviewTool {
         let h1 = cx.spawn(a1, Lifetime::Call).prompt(kickoff.clone()).inbox(&m1).execute().await?;
         let h2 = cx.spawn(a2, Lifetime::Call).prompt(kickoff).inbox(&m2).execute().await?;
 
-        // The Collaborative policy exits when the agent dispatches finish_review. Wait for both;
+        // The Collaborative policy finishes when the agent dispatches finish_review. Wait for both;
         // if either fails, this call returns, which cancels the other.
         let (m1_msg, m2_msg) =
             tokio::try_join!(async { h1.join().await.map_err(|e| join_error(name1, e)) }, async {

@@ -219,7 +219,7 @@ pub fn commander(arena: &Arc<Arena>, provider: Arc<dyn Provider>, team: Team) ->
 
 fn briefing(arena: &Arena, team: Team, commander: bool) -> String {
     let r = &arena.rules;
-    let (ttl, charge, live) = (r.ttl.as_secs(), r.charge.as_secs(), r.max_live);
+    let (ttl, charge, live) = (r.ttl.as_secs(), r.charge.as_secs(), r.max_live_agents);
     let rules = format!(
         "This is Core War, a game played on an agent runtime: every agent is a process, and your \
          tools are runtime operations, naming agents as `ps` does. Rules: at most {live} agents \

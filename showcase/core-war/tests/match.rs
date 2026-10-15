@@ -186,7 +186,7 @@ async fn fan_out_and_a_full_arena_block_spawns() {
             vec![call("spawn", json!({"prompt": "d", "detached": true})), Step::text("full")],
         ),
     ]);
-    let rules = Rules { max_live: 4, fan_out: 1, ..Rules::default() };
+    let rules = Rules { max_live_agents: 4, fan_out: 1, ..Rules::default() };
     let referee = Referee::new(rules.clone(), provider.clone(), provider);
     referee.deploy().await.unwrap();
     referee.sitrep(Team::Red, MINUTE).await.unwrap();

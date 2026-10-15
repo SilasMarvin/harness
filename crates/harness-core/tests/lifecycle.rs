@@ -307,7 +307,7 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
+async fn shutdown_reports_in_flight_tool_calls_as_unknown_outcome() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "slow", json!({}))]));
@@ -465,7 +465,7 @@ impl harness_core::DynTool for StopsOnCancel {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
+async fn a_tool_that_stops_itself_on_shutdown_is_journaled_unknown_outcome() {
     for _ in 0..20 {
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();

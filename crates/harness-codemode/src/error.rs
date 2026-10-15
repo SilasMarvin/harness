@@ -2,8 +2,8 @@
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     /// The [`VmLimits`](crate::VmLimits) contradict each other or exceed what the guest supports.
-    #[error("invalid limits: {0}")]
-    Limits(String),
+    #[error("invalid VM limits: {0}")]
+    VmLimits(String),
     /// A tool name is empty or longer than 128 bytes.
     #[error("invalid tool name `{0}`: tool names are 1 to 128 bytes")]
     ToolName(String),

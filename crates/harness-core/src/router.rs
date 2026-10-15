@@ -15,7 +15,7 @@ use crate::id::AgentId;
 use crate::interrupt::Interrupts;
 use crate::mailbox::Delivery;
 use crate::mailbox::Route;
-use crate::mailbox::unreachable_as_unknown;
+use crate::mailbox::closed_as_unreachable;
 
 tokio::task_local! {
     /// The agent whose policy, or one of whose tool calls, runs on this task: its requests made
@@ -98,7 +98,7 @@ impl Router {
     /// Fails with [`Error::Unreachable`] when `to` has no route or its inbox no longer accepts
     /// deliveries, and with [`Error::RequestWithdrawn`] for a reply nobody waits for.
     pub(crate) fn deliver(&self, to: AgentId, delivery: Delivery) -> Result<()> {
-        self.route(to)?.push(delivery).map_err(|e| unreachable_as_unknown(e, to))
+        self.route(to)?.push(delivery).map_err(|e| closed_as_unreachable(e, to))
     }
 
     /// Close the inbox of `to`. Fails with [`Error::Unreachable`] when `to` has no route.

@@ -412,8 +412,8 @@ impl Cx {
             .await
     }
 
-    /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
-    /// reply and [`Error::RequestWithdrawn`] if the sender has stopped waiting.
+    /// Answer `to` with `content`. Fails with [`Error::NotARequest`] if its sender did not ask for
+    /// a reply and [`Error::RequestWithdrawn`] if the sender has stopped waiting.
     pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
         crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, Ok(content))
     }

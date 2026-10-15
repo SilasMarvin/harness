@@ -35,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
     let display = tokio::spawn(show(referee.arena.clone(), tty, color));
 
     for _ in 0..rules.rounds {
-        if referee.arena.budget.tokens_spent() >= rules.max_tokens {
+        if referee.arena.budget.tokens_spent() >= rules.max_total_tokens {
             referee.arena.state().log("token budget spent");
             break;
         }
@@ -101,9 +101,9 @@ fn header(state: &State, rules: &Rules, spent: u64, color: bool) -> String {
         state.elapsed().min(rules.round).as_secs(),
         rules.round.as_secs(),
         state.live().count(),
-        rules.max_live,
+        rules.max_live_agents,
         spent / 1000,
-        rules.max_tokens / 1000,
+        rules.max_total_tokens / 1000,
     );
     let (total, round) = (state.total, state.round_score);
     let red = format!("RED {} ({:+} this round)", total.red, round.red);

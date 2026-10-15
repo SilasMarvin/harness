@@ -603,7 +603,7 @@ impl DynTool for StoppedByShutdown {
 }
 
 #[tokio::test]
-async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first() {
+async fn a_tool_stopped_by_shutdown_reads_unknown_outcome_even_if_it_returned_first() {
     let journal = Arc::new(HeldToolAppend {
         inner: Arc::new(MemoryJournal::new()),
         held: AtomicBool::new(false),

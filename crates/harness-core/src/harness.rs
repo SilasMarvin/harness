@@ -202,7 +202,7 @@ impl Harness {
 
     /// The agents running in this runtime, sorted by id. An agent is listed from when its
     /// `AgentSpawned` is journaled until its `AgentFinished` is. The list is a snapshot: an agent
-    /// may finish, or stop being idle, as soon as it is returned. A
+    /// may finish, or start or stop waiting for input, as soon as it is returned. A
     /// [`Cx::for_test`](crate::Cx::for_test) agent is listed too.
     pub fn live_agents(&self) -> Vec<LiveAgent> {
         self.shared.router.live_agents()

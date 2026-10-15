@@ -444,7 +444,7 @@ async fn replying_to_an_unrequested_delivery_fails() {
     main.send(responder.id(), text("no reply wanted")).unwrap();
 
     let result = responder.join().await;
-    assert!(matches!(result, Err(Error::NoReplyTo)), "got: {result:?}");
+    assert!(matches!(result, Err(Error::NotARequest)), "got: {result:?}");
     assert_eq!(result.unwrap_err().to_string(), "delivery is not a request");
     harness.shutdown().await;
 }
