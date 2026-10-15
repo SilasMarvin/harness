@@ -368,7 +368,10 @@ async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
 
     let mut handle = harness.spawn(agent(DiscardAll)).inbox(&mailbox).execute().await.unwrap();
     let asked = main.request(to, text("question"), Duration::from_secs(30)).await;
-    assert!(matches!(asked, Err(Error::ErrorReply(_))), "answered at once: {asked:?}");
+    assert!(
+        matches!(&asked, Err(Error::ErrorReply(e)) if matches!(**e, Error::Discarded)),
+        "answered at once: {asked:?}"
+    );
     main.close(to).unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;
@@ -635,16 +638,19 @@ async fn an_endpoint_requests_from_agents_and_receives_their_sends() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_error_reply_fails_the_request_with_its_message() {
+async fn an_error_reply_fails_the_request_with_its_error() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let (asker, answerer) = (harness.endpoint(), harness.endpoint());
     let ask = asker.request(answerer.id(), text("q"), Duration::from_secs(3));
     let answer = async {
         let request = answerer.recv().await.unwrap();
-        answerer.reply_error(&request, "cannot answer").unwrap();
+        answerer.reply_error(&request, Error::Policy("cannot answer".into())).unwrap();
     };
     let (result, ()) = tokio::join!(ask, answer);
-    assert!(matches!(result, Err(Error::ErrorReply(m)) if m == "cannot answer"));
+    assert!(
+        matches!(&result, Err(Error::ErrorReply(e)) if matches!(&**e, Error::Policy(m) if m == "cannot answer")),
+        "got: {result:?}"
+    );
     harness.shutdown().await;
 }
 

@@ -316,7 +316,7 @@ async fn model_middleware_error_fails_agent() {
         async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
             if req.cx.turn() >= 1 {
                 return Err(harness_core::Error::BudgetExceeded {
-                    limit: "turns".into(),
+                    limit: harness_core::Limit::Turns,
                     max: 0,
                     spent: 0,
                 });

@@ -6,6 +6,7 @@ use std::time::Duration;
 use harness_core::Agent;
 use harness_core::Error;
 use harness_core::Harness;
+use harness_core::Limit;
 use harness_core::Message;
 use harness_core::NoopJournal;
 use harness_core::Policy;
@@ -302,7 +303,7 @@ async fn max_turns_caps_the_model_calls_of_one_run() {
                 let Err(Error::BudgetExceeded { limit, max, spent }) = result else {
                     panic!("{name}: {result:?}");
                 };
-                assert_eq!((limit.as_ref(), max, spent), ("turns", 2, 2), "{name}");
+                assert_eq!((limit, max, spent), (Limit::TurnsPerRun, 2, 2), "{name}");
             }
             assert_eq!(calls, max as usize, "{name}");
         }

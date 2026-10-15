@@ -35,7 +35,6 @@ use fan_out::code::Worktrees;
 use fan_out::turns;
 use harness_core::Agent;
 use harness_core::Harness;
-use harness_core::Message;
 use harness_core::Middleware;
 use harness_core::ModelCall;
 use harness_core::ModelCallReq;
@@ -183,7 +182,7 @@ async fn session(args: Args, repo: PathBuf, trees: Arc<Worktrees>) -> anyhow::Re
         match reply {
             Err(error) => term::note(format!("the lead failed: {error}")),
             Ok(reply) if args.code => {
-                let ranking = StructuredOutput::<Ranking>::parse(&Message::assistant(reply.text()));
+                let ranking = StructuredOutput::<Ranking>::parse(&reply.text());
                 match ranking {
                     Ok(ranking) if !ranking.top.is_empty() => {
                         show(&trees, &ranking);

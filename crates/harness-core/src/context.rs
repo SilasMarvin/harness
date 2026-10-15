@@ -326,18 +326,17 @@ impl Cx {
     /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
     /// reply and [`Error::RequestWithdrawn`] if the sender has stopped waiting.
     pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
-        crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, false)
+        crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, Ok(content))
     }
 
-    /// Answer `to` with an error: the requester's `request` fails with [`Error::ErrorReply`]
-    /// holding `message`. Fails as [`reply`](Self::reply) does.
+    /// Answer `to` with `error`: the requester's `request` fails with [`Error::ErrorReply`]
+    /// holding it. Fails as [`reply`](Self::reply) does.
     ///
-    /// The requester sees only `message`. Replying with the error of work that
-    /// [`Error::Cancelled`] or [`Error::ShutDown`] stopped gives the requester an `ErrorReply`;
-    /// without the reply it fails with [`Error::NoReply`] once this agent finishes.
-    pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
-        let content = crate::content::text_content(message);
-        crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, true)
+    /// Replying with the error of work that [`Error::Cancelled`] or [`Error::ShutDown`] stopped
+    /// gives the requester an `ErrorReply` holding it; without the reply it fails with
+    /// [`Error::NoReply`] once this agent finishes.
+    pub fn reply_error(&self, to: &Delivery, error: Error) -> Result<()> {
+        crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, Err(error))
     }
 
     /// Wait until this agent's inbox holds a delivery, consuming nothing. Fails with

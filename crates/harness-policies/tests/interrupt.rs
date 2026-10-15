@@ -143,8 +143,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
         handle.interrupt();
     };
     let (reply, ()) = tokio::join!(request, interrupt);
-    let interrupted = Error::Interrupted.to_string();
-    assert!(matches!(reply, Err(Error::ErrorReply(m)) if m == interrupted));
+    assert!(matches!(&reply, Err(Error::ErrorReply(e)) if matches!(**e, Error::Interrupted)));
 
     let reply = main.request(handle.id(), text_content("q2"), Duration::MAX).await.unwrap();
     assert_eq!(reply.text(), "second answer");
@@ -236,7 +235,6 @@ async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
     let provider = Arc::new(ScriptedProvider::new(steps));
     let service = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns())))));
     let mut handle = harness.spawn(service).execute().await.unwrap();
-    let interrupted = Error::Interrupted.to_string();
     for i in 0..60 {
         let request = main.request(handle.id(), text_content("q"), Duration::MAX);
         let interrupt = async {
@@ -245,7 +243,7 @@ async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
         };
         match tokio::join!(request, interrupt).0 {
             Ok(reply) => assert!(reply.text().starts_with("answer"), "{}", reply.text()),
-            Err(Error::ErrorReply(m)) => assert_eq!(m, interrupted),
+            Err(Error::ErrorReply(e)) => assert!(matches!(*e, Error::Interrupted), "{e}"),
             Err(e) => panic!("iteration {i}: {e}"),
         }
     }
