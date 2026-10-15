@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+#MISE description="Check formatting (workspace and code mode guest), clippy and rustdoc, warnings denied"
+set -euo pipefail
+
+REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+cd "${REPO_ROOT}"
+
+echo "==> cargo +${RUSTFMT_TOOLCHAIN} fmt --check" >&2
+cargo "+${RUSTFMT_TOOLCHAIN}" fmt --all --check
+cargo "+${RUSTFMT_TOOLCHAIN}" fmt --manifest-path crates/harness-codemode/guest/Cargo.toml --check
+
+echo "==> cargo clippy --workspace --all-targets -- -D warnings" >&2
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "==> RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps" >&2
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+echo "==> lint passed" >&2

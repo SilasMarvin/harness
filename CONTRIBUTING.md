@@ -3,28 +3,25 @@
 ## Setup
 
 The toolchain and tasks are managed by [mise](https://mise.jdx.dev). `mise install` installs the
-pinned Rust (1.99.0). Formatting uses nightly-only rustfmt options, so it also needs
-`rustup toolchain install nightly-2026-10-12 --component rustfmt`.
+stable Rust that [`rust-toolchain.toml`](rust-toolchain.toml) pins. Formatting uses nightly-only
+rustfmt options, so it also needs the nightly that `RUSTFMT_TOOLCHAIN` in
+[`mise/config.toml`](mise/config.toml) names:
 
 ```sh
-mise test     # cargo test for the workspace, then the doctests
-mise check    # cargo check for the workspace
-mise format   # rustfmt with nightly-2026-10-12, for the workspace and the code mode guest
+mise exec -- bash -c 'rustup toolchain install "$RUSTFMT_TOOLCHAIN" --component rustfmt'
+```
+
+```sh
+mise run format   # rustfmt, for the workspace and the code mode guest
+mise run check    # cargo check for the workspace
+mise run test     # cargo test for the workspace, then the doctests
+mise run lint     # rustfmt --check, clippy and rustdoc, warnings denied
+mise run ci       # lint, test, and the code mode tests that need tsc on the PATH
 ```
 
 ## Gates
 
-CI runs these, and a change passes all of them:
-
-```sh
-cargo +nightly-2026-10-12 fmt --all --check
-cargo +nightly-2026-10-12 fmt --manifest-path crates/harness-codemode/guest/Cargo.toml --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
-cargo test --workspace --doc
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo test -p harness-codemode -- --ignored   # needs tsc on the PATH
-```
+CI runs `mise run ci`, and a change passes it.
 
 Every behaviour change comes with a test that fails without it. Tests run offline: use
 `harness-testing`'s scripted provider or a local mock server, never a real API.

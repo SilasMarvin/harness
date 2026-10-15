@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+#MISE description="Run every gate CI runs: lint, test, and the code mode tests that need tsc"
+set -euo pipefail
+
+REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+cd "${REPO_ROOT}"
+
+mise run lint
+mise run test
+
+echo "==> cargo test -p harness-codemode -- --ignored (needs tsc on the PATH)" >&2
+cargo test -p harness-codemode -- --ignored
+
+echo "==> ci passed" >&2

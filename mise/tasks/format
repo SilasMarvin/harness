@@ -5,11 +5,9 @@ set -euo pipefail
 REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "${REPO_ROOT}"
 
-# rustfmt.toml uses nightly-only options, so format with a pinned nightly even
-# though the project's dev toolchain is stable.
-echo "==> cargo +nightly-2026-10-12 fmt --all" >&2
-cargo +nightly-2026-10-12 fmt --all "$@"
+echo "==> cargo +${RUSTFMT_TOOLCHAIN} fmt --all" >&2
+cargo "+${RUSTFMT_TOOLCHAIN}" fmt --all "$@"
 # The code-mode guest is its own workspace.
-cargo +nightly-2026-10-12 fmt --manifest-path crates/harness-codemode/guest/Cargo.toml "$@"
+cargo "+${RUSTFMT_TOOLCHAIN}" fmt --manifest-path crates/harness-codemode/guest/Cargo.toml "$@"
 
 echo "==> formatted" >&2
