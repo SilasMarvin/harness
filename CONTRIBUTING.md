@@ -24,7 +24,9 @@ mise run ci       # lint, test, and the code mode tests that need tsc on the PAT
 CI runs `mise run ci`; run it before you push. Its code mode tests need `tsc` on the `PATH`.
 
 Every behaviour change comes with a test that fails without it. Tests run offline: use
-`harness-testing`'s scripted provider or a local mock server, never a real API.
+`harness-testing`'s scripted provider or a local mock server, never a real API. Doctests are the
+exception: `harness-testing` is not published, so a doctest that needs a provider defines its own
+or takes one as a parameter.
 
 ## Where a change belongs
 

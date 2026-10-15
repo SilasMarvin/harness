@@ -34,8 +34,8 @@
 //!
 //! An agent with one tool, run to its answer. The policy is the simplest control loop: call the
 //! model, run the tools it asks for, and stop when it asks for none; `harness_policies::Chat` is
-//! the reference version. The provider is `harness_testing`'s scripted one, so this runs offline;
-//! `harness_anthropic` and `harness_openai` provide real ones.
+//! the reference version. `scripted` stands in for a provider, replaying the replies it is given so
+//! this runs offline; `harness_anthropic` and `harness_openai` provide real ones.
 //!
 //! ```
 //! use std::borrow::Cow;
@@ -46,9 +46,32 @@
 //! use harness_core::{
 //!     Agent, Cx, Harness, Message, NoopJournal, Policy, Result, Session, Tool, ToolError,
 //! };
-//! use harness_testing::{ScriptedProvider, Step};
 //! use schemars::JsonSchema;
 //! use serde::Deserialize;
+//! # use futures::stream::BoxStream;
+//! # use harness_core::{Block, ModelRequest, Provider, ProviderEvent, StopReason, Text, ToolUse};
+//! # struct Scripted(std::sync::Mutex<std::collections::VecDeque<ProviderEvent>>);
+//! # impl Provider for Scripted {
+//! #     fn model(&self) -> &str {
+//! #         "scripted"
+//! #     }
+//! #     fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+//! #         let reply = self.0.lock().unwrap().pop_front().expect("a scripted reply");
+//! #         Box::pin(futures::stream::iter([reply]))
+//! #     }
+//! # }
+//! # fn scripted(replies: impl IntoIterator<Item = ProviderEvent>) -> Arc<Scripted> {
+//! #     Arc::new(Scripted(std::sync::Mutex::new(replies.into_iter().collect())))
+//! # }
+//! # fn reply(block: impl Block + 'static, stop: StopReason) -> ProviderEvent {
+//! #     ProviderEvent::Done { content: vec![Box::new(block)], stop, usage: Default::default() }
+//! # }
+//! # fn text(text: &str) -> ProviderEvent {
+//! #     reply(Text { text: text.into() }, StopReason::EndTurn)
+//! # }
+//! # fn tool_use(id: &str, name: &str, input: serde_json::Value) -> ProviderEvent {
+//! #     reply(ToolUse { id: id.into(), name: name.into(), input }, StopReason::ToolUse)
+//! # }
 //!
 //! #[derive(Deserialize, JsonSchema)]
 //! struct Add {
@@ -95,10 +118,10 @@
 //!
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> Result<()> {
-//! let provider = Arc::new(ScriptedProvider::new([
-//!     Step::tool_use("call-1", "add", serde_json::json!({"a": 2, "b": 3})),
-//!     Step::text("2 + 3 = 5"),
-//! ]));
+//! let provider = scripted([
+//!     tool_use("call-1", "add", serde_json::json!({"a": 2, "b": 3})),
+//!     text("2 + 3 = 5"),
+//! ]);
 //! let policy = UntilDone { max_tool_concurrency: NonZeroUsize::new(4).unwrap() };
 //! let agent = Agent::new(provider, Arc::new(policy)).tool(Arc::new(Adder));
 //!

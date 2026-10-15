@@ -4,7 +4,8 @@
 //! [`CodeTool`] runs a JavaScript program the model writes. The tools it was built with are async
 //! functions in that program, so one call can run many tools, concurrently, and combine their
 //! results before any of it reaches the model. Build one [`Vm`] during setup and share it; each
-//! call runs in a fresh instance of it.
+//! call runs in a fresh instance of it. Here `scripted` stands in for a provider, replaying the
+//! replies it is given so the example runs offline:
 //!
 //! ```
 //! use std::num::NonZeroUsize;
@@ -22,12 +23,34 @@
 //! use harness_policies::Chat;
 //! use harness_policies::OnMaxTokens;
 //! use harness_policies::Turns;
-//! use harness_testing::ScriptedProvider;
-//! use harness_testing::Step;
 //! use schemars::JsonSchema;
 //! use serde::Deserialize;
 //! use serde::Serialize;
 //! use serde_json::json;
+//! # use futures::stream::BoxStream;
+//! # use harness_core::{Block, ModelRequest, Provider, ProviderEvent, StopReason, Text, ToolUse};
+//! # struct Scripted(std::sync::Mutex<std::collections::VecDeque<ProviderEvent>>);
+//! # impl Provider for Scripted {
+//! #     fn model(&self) -> &str {
+//! #         "scripted"
+//! #     }
+//! #     fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+//! #         let reply = self.0.lock().unwrap().pop_front().expect("a scripted reply");
+//! #         Box::pin(futures::stream::iter([reply]))
+//! #     }
+//! # }
+//! # fn scripted(replies: impl IntoIterator<Item = ProviderEvent>) -> Arc<Scripted> {
+//! #     Arc::new(Scripted(std::sync::Mutex::new(replies.into_iter().collect())))
+//! # }
+//! # fn reply(block: impl Block + 'static, stop: StopReason) -> ProviderEvent {
+//! #     ProviderEvent::Done { content: vec![Box::new(block)], stop, usage: Default::default() }
+//! # }
+//! # fn text(text: &str) -> ProviderEvent {
+//! #     reply(Text { text: text.into() }, StopReason::EndTurn)
+//! # }
+//! # fn tool_use(id: &str, name: &str, input: serde_json::Value) -> ProviderEvent {
+//! #     reply(ToolUse { id: id.into(), name: name.into(), input }, StopReason::ToolUse)
+//! # }
 //!
 //! #[derive(Deserialize, JsonSchema)]
 //! struct Customer {
@@ -68,10 +91,10 @@
 //! // The model's program counts three customers' orders with three concurrent calls.
 //! let program = "const counts = await Promise.all([1, 2, 3].map(id => tools.list_orders({id})));
 //!                return counts.reduce((sum, orders) => sum + orders.count, 0);";
-//! let provider = Arc::new(ScriptedProvider::new([
-//!     Step::tool_use("call-1", "code", json!({ "source": program })),
-//!     Step::text("They have 6 orders."),
-//! ]));
+//! let provider = scripted([
+//!     tool_use("call-1", "code", json!({ "source": program })),
+//!     text("They have 6 orders."),
+//! ]);
 //! let turns = Turns {
 //!     on_max_tokens: OnMaxTokens::Fail,
 //!     max_turns: None,

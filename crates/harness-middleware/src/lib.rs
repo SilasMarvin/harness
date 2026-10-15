@@ -8,7 +8,8 @@
 //! wherever one instance should serve several chains or agents.
 //!
 //! A runtime-wide layer applies to every agent in the runtime, sub-agents included; an agent's
-//! layer applies to that agent only:
+//! layer applies to that agent only. With `provider` any
+//! [`Provider`](harness_core::Provider):
 //!
 //! ```
 //! use std::num::NonZeroU32;
@@ -18,16 +19,14 @@
 //! use harness_core::Agent;
 //! use harness_core::Harness;
 //! use harness_core::NoopJournal;
+//! use harness_core::Provider;
 //! use harness_middleware::Budget;
 //! use harness_middleware::TurnLimit;
 //! use harness_policies::Chat;
 //! use harness_policies::OnMaxTokens;
 //! use harness_policies::Turns;
-//! use harness_testing::ScriptedProvider;
-//! use harness_testing::Step;
 //!
-//! # #[tokio::main(flavor = "current_thread")]
-//! # async fn main() -> harness_core::Result<()> {
+//! # async fn example(provider: Arc<dyn Provider>) -> harness_core::Result<()> {
 //! // Agents at most 3 deep, and 500,000 tokens in total, none spent yet.
 //! let budget = Arc::new(Budget::new().max_depth(3).max_total_tokens(500_000, 0));
 //! let harness = Harness::builder(Arc::new(NoopJournal))
@@ -40,11 +39,9 @@
 //!     max_turns: NonZeroU32::new(32),
 //!     max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
 //! });
-//! let provider = Arc::new(ScriptedProvider::new([Step::text("Done.")]));
 //! let agent = Agent::new(provider, Arc::new(chat)).layer_model(Arc::new(TurnLimit::new(16)));
 //!
 //! let reply = harness.spawn(agent).prompt("Go.").execute().await?.join().await?;
-//! assert_eq!(reply.text(), "Done.");
 //! harness.shutdown().await;
 //! # Ok(())
 //! # }

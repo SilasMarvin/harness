@@ -7,9 +7,10 @@
 //! catalog; nothing is discovered from the filesystem.
 //!
 //! A catalog is used in two places: [`Skills::instructions`] returns base instructions followed by
-//! the description index, and the catalog itself is the `read_skill` tool. Give an agent both:
+//! the description index, and the catalog itself is the `read_skill` tool. Give an agent both,
+//! with `provider` any [`Provider`](harness_core::Provider):
 //!
-//! ```no_run
+//! ```
 //! use std::num::NonZeroU32;
 //! use std::num::NonZeroUsize;
 //! use std::sync::Arc;
@@ -17,21 +18,20 @@
 //! use harness_core::Agent;
 //! use harness_core::Harness;
 //! use harness_core::NoopJournal;
+//! use harness_core::Provider;
 //! use harness_policies::CONTINUE_PROMPT;
 //! use harness_policies::Chat;
 //! use harness_policies::OnMaxTokens;
 //! use harness_policies::Turns;
 //! use harness_skills::Skill;
 //! use harness_skills::Skills;
-//! use harness_testing::ScriptedProvider;
 //!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn example(provider: Arc<dyn Provider>) -> Result<(), Box<dyn std::error::Error>> {
 //! let skills = Skills::new([Skill {
 //!     name: "review".into(),
 //!     description: "Review Rust changes for correctness.".into(),
 //!     body: "Trace changed behavior through its callers. Report concrete failures.".into(),
 //! }])?;
-//! let provider = Arc::new(ScriptedProvider::new([]));
 //! let turns = Turns {
 //!     on_max_tokens: OnMaxTokens::Continue {
 //!         in_a_row: NonZeroU32::new(3).unwrap(),
@@ -60,15 +60,15 @@
 //! use std::sync::Arc;
 //!
 //! use harness_core::Agent;
+//! use harness_core::Provider;
 //! use harness_policies::Chat;
 //! use harness_policies::OnMaxTokens;
 //! use harness_policies::Turns;
 //! use harness_skills::Skill;
 //! use harness_skills::Skills;
-//! use harness_testing::ScriptedProvider;
 //! use harness_tools::TaskTool;
 //!
-//! # fn main() -> Result<(), harness_skills::BuildError> {
+//! # fn agents(provider: Arc<dyn Provider>) -> Result<(), harness_skills::BuildError> {
 //! let skill = |name: &str, body: &str| Skill {
 //!     name: name.into(),
 //!     description: format!("How to {name}."),
@@ -84,11 +84,11 @@
 //!     }))
 //! };
 //!
-//! let worker = Agent::new(Arc::new(ScriptedProvider::new([])), chat())
+//! let worker = Agent::new(provider.clone(), chat())
 //!     .instructions(worker_skills.instructions("You review changes."))
 //!     .tool(Arc::new(worker_skills));
 //! let review = TaskTool::new("review", "Review a change; pass the full diff.", worker);
-//! let main = Agent::new(Arc::new(ScriptedProvider::new([])), chat())
+//! let main = Agent::new(provider, chat())
 //!     .instructions(main_skills.instructions("You plan and delegate."))
 //!     .tool(Arc::new(main_skills))
 //!     .tool(Arc::new(review));
