@@ -1048,6 +1048,29 @@ async fn assembler_skips_unknown_event_types() {
     assert_eq!(content[0].as_any().downcast_ref::<Text>().expect("text").text, "hi");
 }
 
+#[tokio::test]
+async fn assembler_skips_unknown_delta_types() {
+    let events = vec![
+        sse(MESSAGE_START),
+        sse(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        ),
+        sse(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+        ),
+        sse(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location","cited_text":"x"}}}"#,
+        ),
+        sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"!"}}"#),
+        sse(r#"{"type":"content_block_stop","index":0}"#),
+        sse(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#),
+        sse(r#"{"type":"message_stop"}"#),
+    ];
+    let (content, _, _) = done(assemble(sse_stream(events))).await;
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0].as_any().downcast_ref::<Text>().expect("text").text, "hi!");
+}
+
 #[test]
 fn sse_transport_errors_are_retryable_transport_and_parse_errors_are_stream() {
     use eventsource_stream::EventStreamError;

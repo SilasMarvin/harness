@@ -59,8 +59,6 @@ Approved in direction; each still needs its design written before code.
 - A turn-cap error is told apart from other budget errors only by `limit == "turns"`.
 - `AgentHandle::usage` covers one agent, not its sub-agents; a lead's total needs a model
   middleware that meters every call.
-- The Anthropic stream parser keeps unknown block types but still fails on unknown delta types
-  (such as `citations_delta`).
 - Unverified: moving an agent to the Anthropic provider in the middle of a tool loop with
   thinking enabled, by resuming it on that provider or replacing the provider in model middleware,
   fails with a 400 even through `LowerBlocks`, because the last assistant message must start with
