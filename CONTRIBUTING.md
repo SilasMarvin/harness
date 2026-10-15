@@ -21,7 +21,7 @@ mise run ci       # lint, test, and the code mode tests that need tsc on the PAT
 
 ## Gates
 
-CI runs `mise run ci`, and a change passes it.
+CI runs `mise run ci`; run it before you push. Its code mode tests need `tsc` on the `PATH`.
 
 Every behaviour change comes with a test that fails without it. Tests run offline: use
 `harness-testing`'s scripted provider or a local mock server, never a real API.
@@ -30,18 +30,18 @@ Every behaviour change comes with a test that fails without it. Tests run offlin
 
 [`docs/spec.md`](docs/spec.md) says what each layer holds, which guarantees core enforces, and how
 to decide where a change goes. Read it before a non-trivial change.
+[`docs/decisions.md`](docs/decisions.md) lists changes already considered and not made, with the
+reason for each.
 
 ## Comments
 
-[`docs/code-comments.md`](docs/code-comments.md) sets the rules. A comment exists only to make the
-code easier to understand: it says what the code does and its contract, about the code it is next
-to, as the code is now. No TODOs (open work goes in [`TODO.md`](TODO.md)), no restating the code,
-and no references to plans, history or callsites.
+[`docs/code-comments.md`](docs/code-comments.md) sets the rules for comments and doc comments.
 
 ## The code mode guest
 
-`crates/harness-codemode/guest.wasm` is built from [`guest`](crates/harness-codemode/guest) with
-`mise run build-guest`. The checked-in build comes from x86_64 Linux; other hosts produce
+`crates/harness-codemode/guest.wasm` is built from [`guest`](crates/harness-codemode/guest), a
+workspace of its own. After changing the guest, rebuild it with `mise run build-guest`, which
+fetches the Clang it needs. The checked-in build comes from x86_64 Linux; other hosts produce
 different bytes, so CI's `guest` job rebuilds it and commits the result when it changes.
 
 ## License

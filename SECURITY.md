@@ -15,11 +15,13 @@ job: give an agent only the tools it needs, and gate calls with tool middleware 
 - `harness-tools` is not a sandbox. `bash` runs `bash -c` with the host process's authority and
   environment, minus the names the caller removes, and the file tools read and write any path the
   process can reach. Run them in a container or VM when the model or its input is untrusted.
-- `harness-codemode` runs model-written JavaScript in QuickJS compiled to WebAssembly, in a fresh
-  instance per call. The program has no filesystem, network, timers or process, and `VmLimits`
-  bounds its time, memory, fuel, stack, tool calls and output. The tools it calls act with their
-  own authority, as above. A program that escapes the instance, reaches host memory, or exceeds a
-  `VmLimits` bound is a vulnerability; report it as one.
+- `harness-codemode` runs model-written JavaScript in a fresh WebAssembly instance per call,
+  bounded by `VmLimits`; its crate documentation says what a program can reach. The tools it calls
+  act with their own authority, as above. A program that escapes the instance, reaches host
+  memory, or exceeds a `VmLimits` bound is a vulnerability; report it as one.
 - A provider sends its credential only to the endpoint it is built with, and keeps it out of its
   `Debug` output. A credential that reaches an event, the journal or another endpoint is a
   vulnerability.
+- A journal stores every message of every agent's history in plaintext: prompts, model replies,
+  file contents the tools read and command output. Treat a journal file or database as being as
+  sensitive as the data your tools can read.

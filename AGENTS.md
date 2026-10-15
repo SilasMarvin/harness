@@ -1,26 +1,9 @@
 # Agents
 
-This file is the entry point for AI agents working in this repo.
+Before a non-trivial change, read [`CONTRIBUTING.md`](CONTRIBUTING.md) (setup, tasks, gates),
+[`docs/spec.md`](docs/spec.md) (where a change belongs) and
+[`docs/code-comments.md`](docs/code-comments.md) (what a comment may say). They override ad-hoc
+judgement.
 
-## Toolchain: mise
-
-Toolchain and tasks are managed by [mise](https://mise.jdx.dev). Use it instead of calling `cargo` directly when possible.
-
-```
-mise test    # cargo test for the workspace
-mise check   # cargo check for the workspace
-mise format  # cargo +nightly-2026-10-12 fmt --all  (nightly for unstable rustfmt options)
-```
-
-Note: `mise fmt` is a built-in subcommand (formats `mise.toml`) and shadows
-any user task of the same name, so the rustfmt task is exposed as `mise format`.
-
-Config lives in [`mise/config.toml`](./mise/config.toml); per-crate task overrides live in [`mise/tasks/`](./mise/tasks).
-
-## Docs to read first
-
-- [`docs/spec.md`](./docs/spec.md) — what this project is: layering, extension points, guarantees, non-goals, and how to decide where a change belongs.
-- [`docs/code-comments.md`](./docs/code-comments.md) — comments only exist to make code easier to understand. No TODOs, no restating the code, no referring to plans or callsites.
-
-Read these before making non-trivial changes. They override ad-hoc judgement.
-
+Run `mise run ci` before you finish; it runs every gate CI runs. Format with `mise run format`:
+`mise fmt` is mise's own command and formats mise's config instead.

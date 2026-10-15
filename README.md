@@ -167,6 +167,7 @@ a terminal UI.
   crash loses.
 - [`docs/context-checkpoints.md`](docs/context-checkpoints.md): compaction and rewinds.
 - [`docs/journal-consumers.md`](docs/journal-consumers.md): reading the journal as it grows.
+- [`docs/decisions.md`](docs/decisions.md): changes considered and not made, and why.
 - Each crate's guide is its crate documentation: `cargo doc --open -p <crate>`.
 
 ## License
