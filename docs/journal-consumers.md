@@ -10,7 +10,7 @@
 
 Sequences are opaque: global across agents and increasing, but with no promised starting value, and possibly with gaps.
 
-Each record's `event` is an `Arc<Event>`; match it by variant. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
+Each record's `event` is an `Arc<Event>`; match it by variant. Every model call that returned is journaled as a `ModelCallCompleted` with its usage, so cost can be derived from the journal; `harness_core::usage` sums it. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
 
 ## Progress: `ConsumerCursors`
 

@@ -116,7 +116,8 @@ on a scripted provider.
   budget and a turn limit.
 - [`structured-output`](examples/structured-output): a result that is a validated Rust value.
 - [`service-chat`](examples/service-chat): a terminal chat with a long-lived agent, journaled to
-  a file and resumed from it on the next run, with `Summarize` compacting its history.
+  a file and resumed from it on the next run, with `Summarize` compacting its history and a token
+  `Budget` that counts what earlier runs spent.
 - [`agent-cli`](examples/agent-cli): a coding agent with the file and shell tools and a
   `TaskTool` sub-agent, printing every event.
 - [`collaborative-review`](examples/collaborative-review): several agents. A parent's `review`

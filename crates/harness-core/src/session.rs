@@ -197,9 +197,13 @@ impl Session {
         Ok(())
     }
 
-    /// Journal and append `message`, with `reply` when it is a model reply. An assistant message
-    /// advances the lifetime turn counter.
-    async fn append(&mut self, message: Arc<Message>, reply: Option<LastReply>) -> Result<()> {
+    /// Journal and append `message`, with `reply` and its call's completion, journaled in the same
+    /// append, when it is a model reply. An assistant message advances the lifetime turn counter.
+    async fn append(
+        &mut self,
+        message: Arc<Message>,
+        reply: Option<(LastReply, ModelCallCompleted)>,
+    ) -> Result<()> {
         self.check_consistent()?;
         let next_turn = if message.role == Role::Assistant {
             Some(
@@ -211,15 +215,17 @@ impl Session {
         } else {
             None
         };
+        let (reply, completed) = reply.unzip();
         let agent = self.cx.agent_id();
-        let event = Arc::new(Event::from(MessageAppended {
+        let mut events = vec![Arc::new(Event::from(MessageAppended {
             agent,
             message: message.clone(),
             usage: reply.as_ref().map(|r| r.outcome.usage),
             stop: reply.as_ref().map(|r| r.outcome.stop.clone()),
-        }));
+        }))];
+        events.extend(completed.map(|completed| Arc::new(Event::from(completed))));
         self.appending = true;
-        let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await;
+        let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, events).await;
         recorded?;
         self.appending = false;
         if reply.is_some() {
@@ -375,9 +381,9 @@ impl Session {
     }
 
     /// One model call through the model chain. The reply is appended to the history, journaled
-    /// with the call's usage first, before this returns, and that append advances the turn
-    /// counter. A call that fails, is cancelled, or is interrupted appends nothing and counts no
-    /// turn; an interrupted one fails with [`Error::Interrupted`].
+    /// with the call's usage and its [`ModelCallCompleted`] first, before this returns, and that
+    /// append advances the turn counter. A call that fails, is cancelled, or is interrupted appends
+    /// nothing and counts no turn; an interrupted one fails with [`Error::Interrupted`].
     ///
     /// The tools `request` lets the model call bind the reply: [`dispatch`](Self::dispatch) runs
     /// only those of its tool uses. They are the tools `request` lists, none under
@@ -400,7 +406,10 @@ impl Session {
         let (cx, call) = self.cx.for_call();
         self.started(call, turn);
         let result = match self.run_model_chain(request, cx).await {
-            Ok(outcome) => self.append_reply(&outcome, measured).await.map(|()| outcome),
+            Ok(outcome) => {
+                let completed = self.completed(call, turn, &outcome);
+                self.append_reply(&outcome, measured, completed).await.map(|()| outcome)
+            }
             Err(e) => Err(e),
         };
         self.ended(call, turn, &result);
@@ -408,23 +417,27 @@ impl Session {
     }
 
     /// `measured`: the request that produced `outcome` held the whole history.
-    async fn append_reply(&mut self, outcome: &Outcome, measured: bool) -> Result<()> {
-        let usage = outcome.usage;
+    async fn append_reply(
+        &mut self,
+        outcome: &Outcome,
+        measured: bool,
+        completed: ModelCallCompleted,
+    ) -> Result<()> {
         let reply = LastReply {
             outcome: outcome.clone(),
-            measures_context: measured
-                && usage.total_input().saturating_add(usage.output_tokens) > 0,
+            measures_context: measured && outcome.usage.total() > 0,
         };
-        self.append(outcome.message.clone(), Some(reply)).await?;
+        self.append(outcome.message.clone(), Some((reply, completed))).await?;
         self.publish_snapshot();
         Ok(())
     }
 
     /// One model call through the model chain, as [`call`](Self::call) makes, whose reply is
-    /// returned but not appended: the history, the journal, and the turn counter are unchanged.
-    /// Middleware runs as for any call, so limits still apply and usage is still counted, and
-    /// [`ModelCallCompleted`] reports it. For drawing candidate replies, concurrently if
-    /// wanted, or for a reply that is not part of the history, such as a summary.
+    /// returned but not appended: the history and the turn counter are unchanged. Middleware runs
+    /// as for any call, so limits still apply and usage is still counted, and the call's
+    /// [`ModelCallCompleted`], journaled before this returns, reports it. A failed write is an
+    /// [`Error::Journal`]. For drawing candidate replies, concurrently if wanted, or for a reply
+    /// that is not part of the history, such as a summary.
     ///
     /// Unlike `call`, it does not require every tool use in `request` to be answered: the
     /// request need not be the history.
@@ -432,7 +445,14 @@ impl Session {
         self.check_consistent()?;
         let (cx, call) = self.cx.for_call();
         self.started(call, None);
-        let result = self.run_model_chain(request, cx).await;
+        let result = match self.run_model_chain(request, cx).await {
+            Ok(outcome) => {
+                let completed = Arc::new(Event::from(self.completed(call, None, &outcome)));
+                let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, vec![completed]);
+                recorded.await.map(|()| outcome)
+            }
+            Err(e) => Err(e),
+        };
         self.ended(call, None, &result);
         result
     }
@@ -441,17 +461,21 @@ impl Session {
         self.cx.telemetry(ModelCallStarted { agent: self.cx.agent_id(), call, turn });
     }
 
+    fn completed(&self, call: u64, turn: Option<u32>, outcome: &Outcome) -> ModelCallCompleted {
+        let (stop, usage) = (outcome.stop.clone(), outcome.usage);
+        ModelCallCompleted { agent: self.cx.agent_id(), call, turn, stop, usage }
+    }
+
+    /// Count a call whose [`ModelCallCompleted`] was journaled, or report one that failed.
     fn ended(&self, call: u64, turn: Option<u32>, result: &Result<Outcome>) {
-        let agent = self.cx.agent_id();
         match result {
-            Ok(outcome) => {
-                let (stop, usage) = (outcome.stop.clone(), outcome.usage);
-                self.usage.lock().add(usage);
-                self.cx.telemetry(ModelCallCompleted { agent, call, turn, stop, usage });
-            }
-            Err(e) => {
-                self.cx.telemetry(ModelCallFailed { agent, call, turn, error: e.to_string() })
-            }
+            Ok(outcome) => self.usage.lock().add(outcome.usage),
+            Err(e) => self.cx.telemetry(ModelCallFailed {
+                agent: self.cx.agent_id(),
+                call,
+                turn,
+                error: e.to_string(),
+            }),
         }
     }
 

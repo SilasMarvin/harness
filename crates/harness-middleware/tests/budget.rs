@@ -6,11 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use harness_core::Agent;
+use harness_core::AgentId;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Harness;
+use harness_core::Journal;
 use harness_core::Lifetime;
 use harness_core::Limit;
 use harness_core::NoopJournal;
@@ -163,7 +166,7 @@ async fn tokens_count_cached_input() {
         cache_creation_input_tokens: 50,
     };
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").usage(usage)]));
-    let budget = Arc::new(Budget::new().max_tokens(100));
+    let budget = Arc::new(Budget::new().max_tokens(100, 0));
     let agent = Agent::new(provider, Arc::new(Chat::new(turns()))).layer_model(budget.clone());
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -174,7 +177,7 @@ async fn tokens_count_cached_input() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_call_that_exceeds_keeps_its_reply_and_later_calls_are_rejected() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let budget = Arc::new(Budget::new().max_tokens(100));
+    let budget = Arc::new(Budget::new().max_tokens(100, 0));
     let terminal = Recorder::with_usage(usage(40, 20));
     let call =
         || support::call(&harness, budget.clone(), terminal.clone(), support::request(vec![]));
@@ -196,7 +199,7 @@ async fn the_call_that_exceeds_keeps_its_reply_and_later_calls_are_rejected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_exactly_reaches_the_limit_succeeds_and_exhausts_it() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let budget = Arc::new(Budget::new().max_tokens(60));
+    let budget = Arc::new(Budget::new().max_tokens(60, 0));
     let terminal = Recorder::with_usage(usage(40, 20));
     let call =
         || support::call(&harness, budget.clone(), terminal.clone(), support::request(vec![]));
@@ -209,7 +212,7 @@ async fn a_call_that_exactly_reaches_the_limit_succeeds_and_exhausts_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn token_counts_saturate_instead_of_wrapping() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let budget = Arc::new(Budget::new().max_tokens(u64::MAX));
+    let budget = Arc::new(Budget::new().max_tokens(u64::MAX, 0));
     let huge = Usage { cache_read_input_tokens: u64::MAX - 1, ..usage(1, 1) };
     assert_eq!(huge.total_input(), u64::MAX);
     let terminal = Recorder::with_usage(usage(u64::MAX - 1, 0));
@@ -226,7 +229,7 @@ async fn token_counts_saturate_instead_of_wrapping() {
 async fn concurrent_calls_commit_every_token() {
     const CALLS: u64 = 200;
     let harness = Arc::new(Harness::builder(Arc::new(NoopJournal)).build());
-    let budget = Arc::new(Budget::new().max_tokens(u64::MAX));
+    let budget = Arc::new(Budget::new().max_tokens(u64::MAX, 0));
     let terminal = Recorder::with_usage(usage(3, 4));
     let start = Arc::new(tokio::sync::Barrier::new(CALLS as usize));
 
@@ -247,7 +250,7 @@ async fn concurrent_calls_commit_every_token() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_budget_pools_tokens_across_agents() {
-    let budget = Arc::new(Budget::new().max_tokens(100));
+    let budget = Arc::new(Budget::new().max_tokens(100, 0));
     let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(budget.clone()).build();
     let agent = || {
         let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").usage(usage(30, 30))]));
@@ -421,6 +424,56 @@ async fn rejected_and_finished_spawns_release_their_slot() {
     harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
     let third = harness.spawn(service()).execute().await;
     assert!(third.is_ok(), "the finished agent's slot must be free: {:?}", third.err());
+    harness.shutdown().await;
+}
+
+/// Tokens every agent in `journal` spent.
+async fn spent(journal: &dyn Journal) -> u64 {
+    let mut records = Vec::new();
+    let agents: Vec<AgentId> = journal.agents().try_collect().await.unwrap();
+    for agent in agents {
+        records.extend(journal.load(agent).try_collect::<Vec<_>>().await.unwrap());
+    }
+    harness_core::usage(records).tokens.total()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_rebuilt_from_the_journal_rejects_after_restart() {
+    let journal = Arc::new(MemoryJournal::new());
+    let agent = |provider, budget| {
+        Agent::new(provider, Arc::new(Chat::new(turns())))
+            .tool(Arc::new(EchoTool))
+            .layer_model(budget)
+    };
+
+    let budget = Arc::new(Budget::new().max_tokens(100, 0));
+    let harness = Harness::builder(journal.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c1", "echo", json!({"text": "a"})).usage(usage(30, 10)),
+        Step::text("done").usage(usage(30, 10)),
+    ]));
+    let first = harness.spawn(agent(provider, budget.clone())).prompt("go");
+    let mut first = first.execute().await.unwrap();
+    let id = first.id();
+    first.join().await.unwrap();
+    assert_eq!(budget.tokens_spent(), 80);
+    harness.shutdown().await;
+
+    let spent = spent(journal.as_ref()).await;
+    assert_eq!(spent, 80);
+    let budget = Arc::new(Budget::new().max_tokens(100, spent));
+    let harness = Harness::builder(journal.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c2", "echo", json!({"text": "b"})).usage(usage(30, 10)),
+        Step::text("again").usage(usage(30, 10)),
+    ]));
+    let resumed = harness.resume(id, agent(provider.clone(), budget.clone())).prompt("again");
+    let result = resumed.execute().await.unwrap().join().await;
+    assert!(
+        matches!(&result, Err(Error::BudgetExceeded { limit, max: 100, spent: 120 }) if *limit == Limit::Tokens),
+        "got: {result:?}"
+    );
+    assert_eq!(provider.calls(), 1, "80 spent before the restart admits one more call");
     harness.shutdown().await;
 }
 

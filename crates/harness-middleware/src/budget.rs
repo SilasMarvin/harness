@@ -34,6 +34,40 @@ use harness_core::SpawnReq;
 ///
 /// Each limit is unset (unlimited) until configured. Exceeding one fails with
 /// [`Error::BudgetExceeded`] for [`Limit::Depth`], [`Limit::LiveAgents`] or [`Limit::Tokens`].
+///
+/// # After a restart
+///
+/// Depth and live agents are facts of the running process, but tokens spent before a restart are
+/// not in a new `Budget`'s count. A program restarted on a journal passes them to
+/// [`max_tokens`](Self::max_tokens) as already spent, read from the journal with
+/// [`harness_core::usage`] before anything runs:
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use futures::TryStreamExt;
+/// # use harness_core::Journal;
+/// # use harness_middleware::Budget;
+/// # async fn rebuild(journal: &dyn Journal) -> harness_core::Result<()> {
+/// // Tokens every agent in the journal spent, for a budget that covers the whole runtime.
+/// let mut records = Vec::new();
+/// let mut agents = journal.agents();
+/// while let Some(agent) = agents.try_next().await? {
+///     records.extend(journal.load(agent).try_collect::<Vec<_>>().await?);
+/// }
+/// let spent = harness_core::usage(records).tokens.total();
+/// let budget = Arc::new(Budget::new().max_depth(3).max_tokens(500_000, spent));
+/// # Ok(())
+/// # }
+/// ```
+///
+/// - Which agents' spend counts is the caller's choice. With a journal that several runtimes share,
+///   pass the records of the agents whose [`AgentSpawned`](harness_core::AgentSpawned) lineage
+///   places them in trees this runtime ran.
+/// - Calls billed but still in flight when the process stopped, and failed calls, are not counted,
+///   by the journal or by `Budget`.
+/// - `Budget` counts what reaches its layer of the model chain and the journal what the agent's
+///   session received, so the two differ only when a model middleware outside `Budget` changes
+///   [`Outcome::usage`].
 #[derive(Debug)]
 pub struct Budget {
     max_depth: Option<u32>,
@@ -62,14 +96,18 @@ impl Budget {
         self
     }
 
-    /// Stop admitting model calls once `max` tokens have been spent.
-    pub fn max_tokens(mut self, max: u64) -> Self {
+    /// Stop admitting model calls once `max` tokens have been spent, counting `spent` tokens as
+    /// already spent: 0 for a fresh budget, or, for a program restarted on a journal, what the
+    /// agents that shared this budget spent, as [`harness_core::usage`] reads it.
+    pub fn max_tokens(mut self, max: u64, spent: u64) -> Self {
         self.max_tokens = Some(max);
+        self.tokens = AtomicU64::new(spent);
         self
     }
 
-    /// Tokens spent so far by every model call through this budget, counted whether or not
-    /// [`max_tokens`](Self::max_tokens) is set, saturating at `u64::MAX`.
+    /// Tokens spent: the `spent` given to [`max_tokens`](Self::max_tokens), plus what every model
+    /// call through this budget has spent, counted whether or not `max_tokens` is set, saturating
+    /// at `u64::MAX`.
     pub fn tokens_spent(&self) -> u64 {
         self.tokens.load(Ordering::Acquire)
     }
@@ -100,7 +138,7 @@ impl Middleware<ModelCall> for Budget {
             return Err(Error::BudgetExceeded { limit: Limit::Tokens, max, spent });
         }
         let out = next.run(req).await?;
-        let used = out.usage.total_input().saturating_add(out.usage.output_tokens);
+        let used = out.usage.total();
         self.tokens
             .update(Ordering::AcqRel, Ordering::Acquire, |tokens| tokens.saturating_add(used));
         Ok(out)

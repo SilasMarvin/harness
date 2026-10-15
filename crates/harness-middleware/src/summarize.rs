@@ -171,9 +171,8 @@ fn context_tokens(input: &ContextUpdateReq) -> u64 {
     let messages = &input.messages;
     let measured = input.last_reply.as_ref().filter(|r| r.measures_context).and_then(|r| {
         let at = messages.iter().rposition(|m| Arc::ptr_eq(m, &r.outcome.message))?;
-        let usage = r.outcome.usage;
         let later = estimate_tokens(&messages[at + 1..]);
-        Some(usage.total_input().saturating_add(usage.output_tokens).saturating_add(later))
+        Some(r.outcome.usage.total().saturating_add(later))
     });
     measured.unwrap_or_else(|| estimate_tokens(messages))
 }

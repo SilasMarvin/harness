@@ -522,6 +522,42 @@ async fn a_single_aged_out_original_message_is_summarized() {
     h.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_summarys_tokens_are_in_the_journals_usage() {
+    struct PrepareOnce;
+    #[async_trait]
+    impl Policy for PrepareOnce {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "PrepareOnce".into()
+        }
+
+        async fn run(&self, s: &mut Session) -> Result<Arc<Message>> {
+            s.build_request().await?;
+            Ok(Arc::new(Message::assistant("ready")))
+        }
+    }
+    let used = Usage { input_tokens: 900, output_tokens: 40, ..Usage::default() };
+    let provider = Arc::new(ScriptedProvider::new([Step::text("older request").usage(used)]));
+    let journal = Arc::new(MemoryJournal::new());
+    let h = Harness::builder(journal.clone()).build();
+    let mut handle = h
+        .spawn(
+            Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareOnce))
+                .layer_context(Arc::new(Summarize::new(config(provider.clone(), 0)))),
+        )
+        .seed(vec![
+            Arc::new(Message::user("older request")),
+            Arc::new(Message::user("current request")),
+        ])
+        .execute()
+        .await
+        .unwrap();
+    handle.join().await.unwrap();
+    h.shutdown().await;
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(harness_core::usage(journal.records()), AgentUsage { model_calls: 1, tokens: used });
+}
+
 struct TriggerCheck {
     changed: bool,
 }
