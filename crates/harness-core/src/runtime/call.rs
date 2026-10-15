@@ -174,6 +174,6 @@ pub(super) struct ContextUpdateTerminal;
 #[async_trait]
 impl Terminal<ContextUpdate> for ContextUpdateTerminal {
     async fn run(&self, input: ContextUpdateReq) -> Result<Vec<Arc<Message>>> {
-        Ok(input.messages)
+        Ok(input.history)
     }
 }

@@ -10,7 +10,7 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 | `Agent` | A recipe for an agent: a provider, a policy, tools, per-agent middleware, and model params. Spawning it starts a running agent with an id. |
 | `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for messages, and when it is done. |
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
-| `Cx` | The agent's context: its id, lineage, cancel token, messaging, custom events, and spawning of sub-agents. The policy holds the agent's own (`Session::cx`), and each tool call, model call and context update is handed one of its own. |
+| `Cx` | The agent's view of the runtime: its id, lineage, cancel token, messaging, custom events, and spawning of sub-agents. The policy holds the agent's own (`Session::cx`), and each tool call, model call and context update is handed one of its own. |
 | `Provider` | A model API (Anthropic, OpenAI, or a scripted test provider). |
 | `Tool` | Something the model can call, over Rust types: its input and output schemas are derived from them. A call returns a `ToolValue` (JSON, a content block such as an image, or a list of them), which the model sees as content and a program as JSON; a failed call returns one too, as a `ToolError`. |
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time, such as a remote tool. |

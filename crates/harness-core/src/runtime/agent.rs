@@ -88,10 +88,10 @@ impl Agent {
         self
     }
 
-    /// Give the agent a system prompt. A spawn puts it at the head of the agent's history, as a
-    /// [`Message::system`] journaled with the rest of the seed. A resume whose restored history
-    /// does not start with this message replaces its leading system message with it, or inserts
-    /// it when there is none, and journals the result as a
+    /// Give the agent instructions, a system message. A spawn puts it at the head of the agent's
+    /// history, as a [`Message::system`] journaled with the rest of the seed. A resume whose
+    /// restored history does not start with this message replaces its leading system message
+    /// with it, or inserts it when there is none, and journals the result as a
     /// [`ContextCheckpoint`](crate::event::ContextCheckpoint) before the seed. An agent resumed
     /// without instructions keeps the history's own.
     pub fn instructions(mut self, text: impl Into<String>) -> Self {

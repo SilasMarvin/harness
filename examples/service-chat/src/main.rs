@@ -43,7 +43,7 @@ use harness_journal_jsonl::JsonlJournal;
 use harness_middleware::Budget;
 use harness_middleware::SUMMARY_INSTRUCTIONS;
 use harness_middleware::Summarize;
-use harness_middleware::SummarizeConfig;
+use harness_middleware::SummarizeOptions;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
@@ -121,7 +121,7 @@ fn chat_agent(provider: Arc<dyn Provider>, summarizer: Arc<dyn Provider>) -> Age
         max_turns: None,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
-    let summarize = Summarize::new(SummarizeConfig {
+    let summarize = Summarize::new(SummarizeOptions {
         provider: summarizer,
         trigger_tokens: 100_000,
         keep_recent_tokens: 20_000,

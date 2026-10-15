@@ -672,7 +672,7 @@ impl Policy for ReportRestored {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let report = format!("{} of {}", session.restored(), session.history().len());
+        let report = format!("{} of {}", session.restored_len(), session.history().len());
         Ok(Arc::new(Message::assistant(report)))
     }
 }

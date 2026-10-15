@@ -80,7 +80,7 @@ impl Tool for ReviewTool {
             max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
         };
         let policy: Arc<dyn Policy> =
-            Arc::new(Collaborative::new(turns).exit_on_tool("finish_review"));
+            Arc::new(Collaborative::new(turns).finish_on_tool("finish_review"));
 
         // Each agent needs the other's id as a peer before either is spawned.
         let m1 = cx.reserve_inbox();

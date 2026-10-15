@@ -62,11 +62,11 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
     assert_eq!(finished(resumed).await, "NoInput", "a resume restores only the instructions");
 
     let prompted = harness.spawn(report()).prompt("go").execute().await.unwrap();
-    assert_eq!(prompted.join().await.unwrap().text(), "Pending { restored: false }");
+    assert_eq!(prompted.join().await.unwrap().text(), "Pending { new_input: true }");
     let resumed = harness.resume(prompted.id(), report()).execute().await;
-    assert_eq!(finished(resumed).await, "Pending { restored: true }");
+    assert_eq!(finished(resumed).await, "Pending { new_input: false }");
     let resumed = harness.resume(prompted.id(), report()).prompt("again");
-    assert_eq!(finished(resumed.execute().await).await, "Pending { restored: false }");
+    assert_eq!(finished(resumed.execute().await).await, "Pending { new_input: true }");
 
     let chat = Agent::new(
         Arc::new(ScriptedProvider::new([Step::text("done")])),
@@ -107,7 +107,7 @@ async fn a_history_ending_in_a_cut_off_reply_starts_interrupted() {
     let harness = Harness::builder(journal).build();
     assert_eq!(finished(harness.resume(id, report()).execute().await).await, "Interrupted");
     let resumed = harness.resume(id, report()).prompt("again").execute().await;
-    assert_eq!(finished(resumed).await, "Pending { restored: false }");
+    assert_eq!(finished(resumed).await, "Pending { new_input: true }");
     harness.shutdown().await;
 }
 

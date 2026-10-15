@@ -74,7 +74,7 @@ pub struct Session {
     pub(crate) context_chain: Next<ContextUpdate>,
     pub(crate) model_chain: Next<ModelCall>,
     pub(crate) history: Vec<Arc<Message>>,
-    /// See [`restored`](Self::restored).
+    /// See [`restored_len`](Self::restored_len).
     pub(crate) restored: usize,
     pub(crate) inbox: Inbox,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
@@ -106,7 +106,7 @@ pub struct HistorySnapshot {
 }
 
 impl Session {
-    /// This agent's context.
+    /// This agent's [`Cx`]: its view of the runtime.
     pub fn cx(&self) -> &Cx {
         &self.cx
     }
@@ -121,7 +121,7 @@ impl Session {
     /// with changed [`instructions`](crate::Agent::instructions) applied. The messages after
     /// them, if any, are the seed this spawn brought. 0 for an agent that was
     /// not resumed. Fixed at spawn: a context checkpoint does not change it.
-    pub fn restored(&self) -> usize {
+    pub fn restored_len(&self) -> usize {
         self.restored
     }
 
@@ -347,7 +347,7 @@ impl Session {
         let call = work.token.child_token();
         let (cx, scope) = self.cx.clone().stopped_by(call.clone()).scoped();
         let input = ContextUpdateReq {
-            messages: self.history.clone(),
+            history: self.history.clone(),
             last_reply: self.last_reply.clone(),
             cx,
         };

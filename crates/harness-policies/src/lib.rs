@@ -15,7 +15,7 @@
 //! [`Error::UnexpectedStop`]; `MaxTokens` fails the same way or continues, as
 //! [`Turns::on_max_tokens`] says; a reply with tool uses continues so the model sees their results;
 //! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` finish; and a
-//! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
+//! `ToolUse` stop with no tool uses fails. [`Collaborative::finish_on_tool`] can finish on a
 //! successful terminal tool before interpreting the stop reason. An interrupt
 //! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
 //! [`Collaborative`] back to waiting for a delivery. Each reads the history it is spawned or
@@ -52,7 +52,7 @@ use harness_core::clone_content;
 pub use service::Service;
 pub use service::Serving;
 pub use structured::REJECTED_PROMPT;
-pub use structured::SCHEMA_PROMPT;
+pub use structured::SCHEMA_INSTRUCTIONS;
 pub use structured::StructuredOutput;
 
 /// Calls the model and dispatches tool calls until the model answers, under its [`Turns`].
@@ -237,9 +237,9 @@ pub enum Start {
     /// The model has more to do: the history ends with anything but a finished or failed reply,
     /// and its latest work was not interrupted.
     Pending {
-        /// This spawn added nothing but system messages after the [restored](Session::restored)
-        /// history.
-        restored: bool,
+        /// This spawn added something besides system messages after the
+        /// [restored](Session::restored_len) history.
+        new_input: bool,
     },
     /// The history ends with a model reply that stopped short: its stop reason is `MaxTokens`,
     /// `Refusal`, `Other`, or a `ToolUse` with no tool uses.
@@ -271,8 +271,8 @@ pub fn start(session: &Session) -> Start {
             Err(_) => return Start::Failed(reply.outcome.stop.clone()),
         }
     }
-    let restored = history.iter().skip(session.restored()).all(|m| m.role == Role::System);
-    Start::Pending { restored }
+    let new_input = history.iter().skip(session.restored_len()).any(|m| m.role != Role::System);
+    Start::Pending { new_input }
 }
 
 /// The [`Error::Failed`] for [`Start::NoInput`].

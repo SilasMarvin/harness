@@ -371,10 +371,10 @@ impl Middleware<ContextUpdate> for ReplaceContext {
         mut input: ContextUpdateReq,
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
-        let start = input.messages.iter().rposition(|m| m.role == Role::User).unwrap();
-        let mut out = vec![input.messages[0].clone(), Arc::new(Message::user("summary"))];
-        out.extend_from_slice(&input.messages[start..]);
-        input.messages = out;
+        let start = input.history.iter().rposition(|m| m.role == Role::User).unwrap();
+        let mut out = vec![input.history[0].clone(), Arc::new(Message::user("summary"))];
+        out.extend_from_slice(&input.history[start..]);
+        input.history = out;
         next.run(input).await
     }
 }

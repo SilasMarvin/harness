@@ -1108,7 +1108,7 @@ impl Middleware<ContextUpdate> for SummarizeOnce {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         if !self.0.swap(true, Ordering::SeqCst) {
-            input.messages = vec![Arc::new(Message::user("summary"))];
+            input.history = vec![Arc::new(Message::user("summary"))];
         }
         next.run(input).await
     }

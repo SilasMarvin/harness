@@ -26,7 +26,7 @@ impl Middleware<ContextUpdate> for Layer {
     ) -> Result<Vec<Arc<Message>>> {
         self.log.lock().unwrap().push(format!("{} in", self.name));
         if self.change {
-            input.messages[1] = Arc::new(Message::user("summary"));
+            input.history[1] = Arc::new(Message::user("summary"));
         }
         if self.retry {
             next.clone().run(input.clone()).await?;
@@ -163,7 +163,7 @@ impl Middleware<ContextUpdate> for Invalid {
     ) -> Result<Vec<Arc<Message>>> {
         match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
             0 => return Err(Error::Failed("hook failed".into())),
-            1 => input.messages.clear(),
+            1 => input.history.clear(),
             _ => {}
         }
         next.run(input).await
@@ -210,7 +210,7 @@ impl Middleware<ContextUpdate> for Rewrite {
         mut input: ContextUpdateReq,
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
-        input.messages[self.0] = Arc::new(if self.0 == 0 {
+        input.history[self.0] = Arc::new(if self.0 == 0 {
             Message::system("forged")
         } else {
             Message::user("rewritten latest")

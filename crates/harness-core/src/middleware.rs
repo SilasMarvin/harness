@@ -191,7 +191,7 @@ pub struct ModelCallReq {
     pub request: ModelRequest,
     /// Where to send it.
     pub provider: Arc<dyn Provider>,
-    /// The calling agent's context.
+    /// The calling agent's [`Cx`].
     pub cx: Cx,
 }
 
@@ -218,7 +218,7 @@ pub struct ToolCallReq {
     /// The tools `name` is looked up in: for a call answering the model, the agent's tools that
     /// the reply's request let the model call (see [`Session::call`](crate::Session::call)).
     pub tools: Arc<ToolSet>,
-    /// The calling agent's context.
+    /// The calling agent's [`Cx`].
     pub cx: Cx,
 }
 
@@ -246,10 +246,10 @@ impl Operation for ContextUpdate {
 #[derive(Clone)]
 pub struct ContextUpdateReq {
     /// The agent's history. Returning it unchanged writes no checkpoint.
-    pub messages: Vec<Arc<Message>>,
+    pub history: Vec<Arc<Message>>,
     /// The latest reply in the history, to size it from the provider's own token count; see
     /// [`LastReply::measures_context`].
     pub last_reply: Option<LastReply>,
-    /// The agent's context.
+    /// The agent's [`Cx`].
     pub cx: Cx,
 }

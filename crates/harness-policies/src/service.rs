@@ -114,7 +114,9 @@ impl Policy for Service {
             // A reply that stopped short, or an interrupt, was reported when the inner
             // policy failed. It is not an answer, and asking again would repeat it.
             Start::Failed(_) | Start::Interrupted => None,
-            Start::Pending { restored: true } if !restored_input_is_served(session).await? => None,
+            Start::Pending { new_input: false } if !restored_input_is_served(session).await? => {
+                None
+            }
             Start::Pending { .. } => match self.inner.run(session).await {
                 Ok(answer) => Some(answer),
                 Err(Error::Interrupted) if session.is_inbox_closed() => return Ok(answer(None)),

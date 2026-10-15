@@ -412,7 +412,7 @@ impl Middleware<ContextUpdate> for RefreshInstructions {
         next: Next<ContextUpdate>,
     ) -> harness_core::Result<Vec<Arc<Message>>> {
         let head =
-            input.messages.first().filter(|message| message.role == Role::System).ok_or_else(
+            input.history.first().filter(|message| message.role == Role::System).ok_or_else(
                 || harness_core::Error::Failed("expected system instructions at the head".into()),
             )?;
         if !head.content.iter().all(|block| block.as_any().is::<Text>()) {
@@ -420,16 +420,16 @@ impl Middleware<ContextUpdate> for RefreshInstructions {
         }
         if head.text() != self.text {
             if self.upgrade_notice.is_some()
-                && input.messages.last().is_none_or(|message| message.role != Role::User)
+                && input.history.last().is_none_or(|message| message.role != Role::User)
             {
                 return Err(harness_core::Error::Failed(
                     "expected an incoming user request".into(),
                 ));
             }
-            input.messages[0] = Arc::new(Message::system(&self.text));
+            input.history[0] = Arc::new(Message::system(&self.text));
             if let Some(notice) = &self.upgrade_notice {
-                let at = input.messages.len() - 1;
-                input.messages.insert(at, Arc::new(Message::user(notice)));
+                let at = input.history.len() - 1;
+                input.history.insert(at, Arc::new(Message::user(notice)));
             }
         }
         next.run(input).await

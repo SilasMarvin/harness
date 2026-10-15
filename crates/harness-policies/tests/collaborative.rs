@@ -214,15 +214,17 @@ impl DynTool for Submit {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exit_on_tool_waits_for_a_call_that_succeeds() {
+async fn finish_on_tool_waits_for_a_call_that_succeeds() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_call("c1", "submit", json!({"ok": false})),
         Step::tool_call("c2", "submit", json!({"ok": true})),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let agent =
-        Agent::new(provider.clone(), Arc::new(Collaborative::new(turns()).exit_on_tool("submit")))
-            .tool(Arc::new(Submit));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(Collaborative::new(turns()).finish_on_tool("submit")),
+    )
+    .tool(Arc::new(Submit));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(provider.calls(), 2, "the rejected submit is shown to the model, which retries");
@@ -282,7 +284,7 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
                 max_tool_concurrency: NonZeroUsize::new(2).unwrap(),
                 ..turns()
             })
-            .exit_on_tool("submit"),
+            .finish_on_tool("submit"),
         ),
     )
     .tool(Arc::new(Submit))
