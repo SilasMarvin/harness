@@ -209,7 +209,7 @@ A middleware receives the operation's input and a `Next`. It can rewrite the inp
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | `SpawnReq`: the agent, lineage, live-agent count | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live-agent limits) |
 | Model call | `Session::call` (and so `step`) | `ModelCallReq`: request, provider, `Cx` | Streams the request through the provider, to the provider's model | `Budget` (tokens), `TurnLimit`, `Retry`, `LowerBlocks` |
 | Context | `Session::build_request`, before each model step | `ContextUpdateReq`: the history, `Cx` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
-| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | `ToolCallReq`: tool name, input, the tools it may name, `Cx` | Looks the tool up and calls it | `SchemaValidation` |
+| Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool`; each sends `ToolCallStarted` and `ToolCallCompleted` with the call's origin | `ToolCallReq`: tool name, input, the tools it may name, `Cx` | Looks the tool up and calls it | `SchemaValidation` |
 
 Middleware sits in front of the journal, not behind it:
 

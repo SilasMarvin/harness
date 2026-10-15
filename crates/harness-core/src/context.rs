@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cancel::CancelScope;
 use crate::content::Content;
+use crate::content::text_content;
 use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
@@ -16,6 +17,9 @@ use crate::error::ToolError;
 use crate::event::Custom;
 use crate::event::CustomEvent;
 use crate::event::Event;
+use crate::event::ToolCallCompleted;
+use crate::event::ToolCallOrigin;
+use crate::event::ToolCallStarted;
 use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::interrupt::Interrupts;
@@ -50,6 +54,9 @@ pub struct Cx {
     call: Option<Arc<CallState>>,
     /// The tool use this `Cx` was handed to a tool call for.
     tool_use: Option<Arc<str>>,
+    /// The id of the tool call this `Cx` was handed to: the tool use for a call answering the
+    /// model, the [`ToolCallReq::id`] for an invoked one. `None` outside a tool call.
+    call_id: Option<Arc<str>>,
     /// The scope of the call this `Cx` was handed to, if it has one; otherwise sub-agents join
     /// the agent's own.
     spawn_scope: Option<SpawnScope>,
@@ -126,6 +133,7 @@ impl Cx {
             }),
             call: None,
             tool_use: None,
+            call_id: None,
             spawn_scope: None,
             tool_depth: 0,
             stop: None,
@@ -152,13 +160,26 @@ impl Cx {
     pub(crate) fn for_call(&self) -> (Cx, u64) {
         let id = self.inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let call = Arc::new(CallState { id, attempts: AtomicU32::new(0) });
-        let cx = Cx { call: Some(call), tool_use: None, spawn_scope: None, ..self.clone() };
+        let cx = Cx {
+            call: Some(call),
+            tool_use: None,
+            call_id: None,
+            spawn_scope: None,
+            ..self.clone()
+        };
         (Cx { tool_depth: 0, ..cx }, id)
     }
 
     /// A `Cx` for the tool call answering tool use `id`.
     pub(crate) fn for_tool_use(&self, id: &str) -> Cx {
-        let cx = Cx { call: None, tool_use: Some(id.into()), spawn_scope: None, ..self.clone() };
+        let id: Arc<str> = id.into();
+        let cx = Cx {
+            call: None,
+            tool_use: Some(id.clone()),
+            call_id: Some(id),
+            spawn_scope: None,
+            ..self.clone()
+        };
         Cx { tool_depth: 0, ..cx }
     }
 
@@ -342,7 +363,7 @@ impl Cx {
     /// [`Error::Cancelled`] or [`Error::ShutDown`] stopped gives the requester an `ErrorReply`;
     /// without the reply it fails with [`Error::NoReply`] once this agent finishes.
     pub fn reply_error(&self, to: &Delivery, message: impl Into<String>) -> Result<()> {
-        let content = crate::content::text_content(message);
+        let content = text_content(message);
         crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, content, true)
     }
 
@@ -399,9 +420,13 @@ impl Cx {
     /// Tool middleware sees the call, with a fresh [`id`](ToolCallReq::id) and a `Cx` whose
     /// [`tool_depth`](Self::tool_depth) is one more than this one's if a tool makes it, and 0
     /// otherwise, and which keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not
-    /// part of the history: nothing is appended or journaled for it, and no tool-call events
-    /// are sent. A caller outside a tool, such as a policy, converts a failure to its own
-    /// error: a cancellation into [`Error`] with `From<CancelCause>`, and a failure as it sees fit.
+    /// part of the history: nothing is appended or journaled for it. Subscribers see a
+    /// [`ToolCallStarted`](crate::ToolCallStarted) and a
+    /// [`ToolCallCompleted`](crate::ToolCallCompleted) with origin [`ToolCallOrigin::Invoked`],
+    /// whose `parent` is the id of the tool call this `Cx` was handed to; a call dropped before
+    /// it finishes completes as `cancelled`, and one made after the caller was cancelled sends
+    /// neither. A caller outside a tool, such as a policy, converts a failure to its own error:
+    /// a cancellation into [`Error`] with `From<CancelCause>`, and a failure as it sees fit.
     ///
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
     /// call. Fails with [`CancelCause::Cancelled`](crate::CancelCause::Cancelled) as soon as the
@@ -420,15 +445,35 @@ impl Cx {
         let _caller_open = self.spawn_scope().hold();
         let tool_depth = if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 };
         let stop = self.cancel_token();
-        let cx = Cx { call: None, tool_depth, stop: Some(stop.clone()), ..self.clone() };
-        let (cx, scope) = cx.scoped();
-        let req = ToolCallReq {
-            id: format!("invoke-{}", uuid::Uuid::new_v4()),
-            name: name.to_string(),
-            input,
-            tools,
-            cx,
+        let id = format!("invoke-{}", uuid::Uuid::new_v4());
+        let cx = Cx {
+            call: None,
+            call_id: Some(id.as_str().into()),
+            tool_depth,
+            stop: Some(stop.clone()),
+            ..self.clone()
         };
+        let (cx, scope) = cx.scoped();
+        let origin = ToolCallOrigin::Invoked { parent: self.call_id.as_deref().map(Into::into) };
+        self.telemetry(ToolCallStarted {
+            agent: self.agent_id(),
+            tool_use: id.clone(),
+            name: name.to_string(),
+            input: input.clone(),
+            origin: origin.clone(),
+        });
+        let mut completed = InvokeCompletion {
+            events: self.inner.events.clone(),
+            event: Some(ToolCallCompleted {
+                agent: self.agent_id(),
+                tool_use: id.clone(),
+                name: name.to_string(),
+                content: text_content("cancelled"),
+                is_error: true,
+                origin,
+            }),
+        };
+        let req = ToolCallReq { id, name: name.to_string(), input, tools, cx };
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled.into()),
@@ -436,6 +481,7 @@ impl Cx {
         };
         stop.cancel();
         scope.close().await;
+        completed.finish(&result);
         result
     }
 
@@ -483,6 +529,33 @@ impl Cx {
         shared.router.set_owner(id, Owner::Agent(cx.control()));
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
         cx
+    }
+}
+
+/// Sends an invoked call's [`ToolCallCompleted`] once: from its result, or as `cancelled` if the
+/// call is dropped first.
+struct InvokeCompletion {
+    events: Arc<EventBus>,
+    event: Option<ToolCallCompleted>,
+}
+
+impl InvokeCompletion {
+    fn finish(&mut self, result: &Result<ToolValue, ToolError>) {
+        let Some(mut event) = self.event.take() else { return };
+        (event.content, event.is_error) = match result {
+            Ok(value) => (value.clone().into_content(), false),
+            Err(ToolError::Failed(value)) => (value.clone().into_content(), true),
+            Err(error @ ToolError::Cancelled(_)) => (text_content(error.to_string()), true),
+        };
+        self.events.emit(Arc::new(event.into()));
+    }
+}
+
+impl Drop for InvokeCompletion {
+    fn drop(&mut self) {
+        if let Some(event) = self.event.take() {
+            self.events.emit(Arc::new(event.into()));
+        }
     }
 }
 

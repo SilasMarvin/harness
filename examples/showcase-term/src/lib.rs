@@ -52,6 +52,7 @@ use harness_core::AgentId;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Provider;
+use harness_core::ToolCallOrigin;
 use harness_core::render_text;
 use tokio::task::JoinHandle;
 
@@ -238,6 +239,8 @@ const STREAMS: [Stream; 2] = [Stream::Text, Stream::Thinking];
 struct Screen {
     color: bool,
     names: HashMap<AgentId, String>,
+    /// How deeply each running tool call is nested in the calls that invoked it.
+    calls: HashMap<(AgentId, String), usize>,
     open: Option<(AgentId, Stream)>,
     pending: HashMap<(AgentId, Stream), String>,
 }
@@ -269,12 +272,22 @@ impl Screen {
                 Some(self.paint("31", &format!("✗ model call failed: {}", summary(&e.error))))
             }
             Event::ToolCallStarted(e) => {
-                Some(format!("→ {} {}", e.name, summary(&e.input.to_string())))
+                let depth = match &e.origin {
+                    ToolCallOrigin::Invoked { parent: Some(parent) } => {
+                        self.calls.get(&(agent, parent.clone())).map_or(1, |depth| depth + 1)
+                    }
+                    _ => 0,
+                };
+                self.calls.insert((agent, e.tool_use.clone()), depth);
+                let indent = "  ".repeat(depth);
+                Some(format!("{indent}→ {} {}", e.name, summary(&e.input.to_string())))
             }
             Event::ToolCallCompleted(e) => {
+                let depth = self.calls.remove(&(agent, e.tool_use.clone())).unwrap_or(0);
+                let indent = "  ".repeat(depth);
                 let mark =
                     if e.is_error { self.paint("31", "✗") } else { self.paint("32", "✓") };
-                Some(format!("{mark} {} {}", e.name, summary(&render_text(&e.content))))
+                Some(format!("{indent}{mark} {} {}", e.name, summary(&render_text(&e.content))))
             }
             _ => None,
         };

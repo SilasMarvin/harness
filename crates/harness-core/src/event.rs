@@ -334,36 +334,67 @@ pub struct MessageAppended {
     pub stop: Option<StopReason>,
 }
 
-/// Telemetry: [`Session::dispatch`](crate::Session::dispatch) started running a tool call through
-/// the tool chain. A call waiting for the concurrency limit has not started; one the dispatch
-/// stops before it starts never does, and ends with only a [`ToolCallCompleted`].
+/// Telemetry: a tool call started running through the tool chain, as [`Session::dispatch`]
+/// runs one answering the model and [`Cx::invoke_tool`] runs one a tool, policy or middleware
+/// makes. Every one ends with exactly one [`ToolCallCompleted`]. A dispatched call waiting for the
+/// concurrency limit has not started; one the dispatch stops before it starts never does, and ends
+/// with only a [`ToolCallCompleted`].
+///
+/// [`Session::dispatch`]: crate::Session::dispatch
+/// [`Cx::invoke_tool`]: crate::Cx::invoke_tool
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ToolCallStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The tool use the call answers.
+    /// The call's id: the tool use it answers, or for an invoked call its
+    /// [`ToolCallReq::id`](crate::ToolCallReq::id).
     pub tool_use: String,
     /// The tool name.
     pub name: String,
     /// The tool's arguments.
     pub input: serde_json::Value,
+    /// Where the call came from.
+    pub origin: ToolCallOrigin,
 }
 
-/// Telemetry: a tool call finished, successfully or not, and its result was appended.
+/// Telemetry: a tool call finished, successfully or not. For a call answering the model its
+/// result was appended; an invoked call's result went to its caller.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ToolCallCompleted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The tool use the call answers.
+    /// The call's id, as in its [`ToolCallStarted`].
     pub tool_use: String,
     /// The tool name.
     pub name: String,
-    /// What the tool returned, or the error text when `is_error`: the content of the call's
-    /// tool result.
+    /// What the tool returned, or the error text when `is_error`: for a call answering the
+    /// model, the content of its tool result. An invoked call dropped before it finished reads
+    /// `cancelled`.
     #[serde(deserialize_with = "crate::content::deserialize_content")]
     pub content: Content,
-    /// Whether the tool result is an error.
+    /// Whether the result is an error.
     pub is_error: bool,
+    /// Where the call came from, as in its [`ToolCallStarted`].
+    pub origin: ToolCallOrigin,
+}
+
+/// Where a tool call came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolCallOrigin {
+    /// It answers a tool use in the agent's history:
+    /// [`Session::dispatch`](crate::Session::dispatch) ran it, and its result is appended as a
+    /// tool result.
+    Model,
+    /// [`Cx::invoke_tool`](crate::Cx::invoke_tool) made it. Nothing is appended for it; its result
+    /// went to its caller.
+    Invoked {
+        /// The id of the tool call whose tool made it
+        /// ([`ToolCallReq::id`](crate::ToolCallReq::id)), so calls nest into a tree;
+        /// `None` when it was made outside a tool call, as by a policy or a model-call
+        /// middleware.
+        parent: Option<String>,
+    },
 }
 
 /// Telemetry: a model call succeeded. For a [`Session::call`](crate::Session::call) its reply has

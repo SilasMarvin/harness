@@ -30,6 +30,7 @@ use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
 use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
+use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
 use crate::interrupt::Work;
 use crate::journal::Record;
@@ -579,6 +580,7 @@ impl Session {
                     tool_use: call.id.clone(),
                     name: call.name.clone(),
                     input: call.input.clone(),
+                    origin: ToolCallOrigin::Model,
                 });
                 let chain = self.cx.inner.tool_chain.clone();
                 let call_stop = stop.child_token();
@@ -690,6 +692,7 @@ impl Session {
             name: call.name.clone(),
             content: clone_content(&content),
             is_error,
+            origin: ToolCallOrigin::Model,
         };
         let result = ToolResult { id: call.id.clone(), content, is_error };
         self.push(Message::tool_results(vec![result])).await?;

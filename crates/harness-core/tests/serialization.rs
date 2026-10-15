@@ -20,6 +20,7 @@ use harness_core::Text;
 use harness_core::TextDelta;
 use harness_core::Thinking;
 use harness_core::ToolCallCompleted;
+use harness_core::ToolCallOrigin;
 use harness_core::ToolCallStarted;
 use harness_core::ToolInputDelta;
 use harness_core::ToolResult;
@@ -126,6 +127,7 @@ fn events_round_trip_with_stable_tags() {
                 tool_use: "c1".into(),
                 name: "echo".into(),
                 input: serde_json::json!({"x": 1}),
+                origin: ToolCallOrigin::Model,
             }),
         ),
         (
@@ -137,6 +139,7 @@ fn events_round_trip_with_stable_tags() {
                 name: "echo".into(),
                 content: vec![Box::new(harness_core::Text { text: "ok".into() })],
                 is_error: false,
+                origin: ToolCallOrigin::Invoked { parent: Some("c0".into()) },
             }),
         ),
         (

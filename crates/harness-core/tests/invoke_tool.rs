@@ -114,13 +114,102 @@ async fn a_nested_call_runs_through_the_tool_chain_and_stays_out_of_the_history(
         .unwrap();
     assert_eq!((result.id.as_str(), render_text(&result.content)), ("c1", "echoed: nested".into()));
     assert_eq!(requests[1].messages.len(), 3, "user, tool use, one tool result");
-    let mut completed = Vec::new();
+    let invoked = ToolCallOrigin::Invoked { parent: Some("c1".into()) };
+    let expected = [
+        ("started", "c1".to_string(), ToolCallOrigin::Model),
+        ("started", calls[1].id.clone(), invoked.clone()),
+        ("completed", calls[1].id.clone(), invoked),
+        ("completed", "c1".to_string(), ToolCallOrigin::Model),
+    ];
+    assert_eq!(tool_calls(&mut events).await, expected);
+}
+
+/// The tool-call events a subscription receives until it ends, as (kind, id, origin).
+async fn tool_calls(events: &mut Events) -> Vec<(&'static str, String, ToolCallOrigin)> {
+    let mut seen = Vec::new();
     while let Ok(event) = events.recv().await {
-        if let Event::ToolCallCompleted(done) = event.as_ref() {
-            completed.push(done.tool_use.clone());
+        match event.as_ref() {
+            Event::ToolCallStarted(e) => {
+                seen.push(("started", e.tool_use.clone(), e.origin.clone()))
+            }
+            Event::ToolCallCompleted(e) => {
+                seen.push(("completed", e.tool_use.clone(), e.origin.clone()))
+            }
+            _ => {}
         }
     }
-    assert_eq!(completed, ["c1"], "only the model's call is reported");
+    seen
+}
+
+/// The invoked calls' `ToolCallCompleted` events a subscription receives until it ends.
+async fn invoked_completions(events: &mut Events) -> Vec<ToolCallCompleted> {
+    let mut seen = Vec::new();
+    while let Ok(event) = events.recv().await {
+        if let Event::ToolCallCompleted(e) = event.as_ref()
+            && e.origin != ToolCallOrigin::Model
+        {
+            seen.push(ToolCallCompleted {
+                agent: e.agent,
+                tool_use: e.tool_use.clone(),
+                name: e.name.clone(),
+                content: clone_content(&e.content),
+                is_error: e.is_error,
+                origin: e.origin.clone(),
+            });
+        }
+    }
+    seen
+}
+
+/// Calls `echo` from its own set with its input.
+struct Relay(Arc<ToolSet>);
+
+#[async_trait]
+impl DynTool for Relay {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "relay".into(),
+            description: "Call echo.".into(),
+            schema: json!({"type":"object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        cx.invoke_tool(self.0.clone(), "echo", input).await
+    }
+}
+
+#[tokio::test]
+async fn a_call_two_levels_down_names_the_call_that_made_it() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let calls = Arc::new(Calls::default());
+    let echo = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]).unwrap());
+    let relay = Arc::new(ToolSet::new(vec![Arc::new(Relay(echo))]).unwrap());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_calls(vec![("c1", "program", json!({"tool": "relay", "input": {"text": "x"}}))]),
+        Step::text("done"),
+    ]));
+    let agent = Agent::new(provider, Arc::new(ToolLoop))
+        .tool(Arc::new(Program(relay)))
+        .layer_tool(calls.clone());
+    harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
+    harness.shutdown().await;
+
+    let calls = calls.0.lock().unwrap().clone();
+    let (relay, echo) = (calls[1].id.clone(), calls[2].id.clone());
+    let under = |parent: &str| ToolCallOrigin::Invoked { parent: Some(parent.into()) };
+    let expected = [
+        ("started", "c1".to_string(), ToolCallOrigin::Model),
+        ("started", relay.clone(), under("c1")),
+        ("started", echo.clone(), under(&relay)),
+        ("completed", echo, under(&relay)),
+        ("completed", relay, under("c1")),
+        ("completed", "c1".to_string(), ToolCallOrigin::Model),
+    ];
+    assert_eq!(tool_calls(&mut events).await, expected);
 }
 
 /// Calls the agent's own `echo` tool, outside any model turn, and returns its result.
@@ -316,8 +405,16 @@ async fn a_nested_panic_or_error_reaches_the_calling_tool_and_not_the_history() 
         Step::text("done"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop)).tool(Arc::new(Report(tools)));
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
     harness.shutdown().await;
+    let failed: Vec<_> = invoked_completions(&mut events)
+        .await
+        .into_iter()
+        .map(|e| (e.is_error, render_text(&e.content)))
+        .collect();
+    assert!(failed.contains(&(true, "nested failure".into())), "{failed:?}");
+    assert!(failed.contains(&(true, "tool panicked: nested panic".into())), "{failed:?}");
 
     let mut results: Vec<(String, String)> = provider.requests()[1]
         .messages
@@ -344,12 +441,41 @@ async fn cancelling_the_agent_ends_a_nested_call() {
     let provider =
         Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "report", json!({}))])]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(Report(tools)));
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified()).await.unwrap();
     handle.cancel();
     let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle.join()).await;
     assert!(matches!(result.unwrap(), Err(Error::Cancelled)));
     harness.shutdown().await;
+    let completed = invoked_completions(&mut events).await;
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].is_error);
+    assert_eq!(render_text(&completed[0].content), "cancelled");
+}
+
+#[tokio::test]
+async fn a_dropped_call_completes_as_cancelled_and_one_never_started_sends_nothing() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let tools = Arc::new(ToolSet::new(vec![Arc::new(Misbehave(entered.clone()))]).unwrap());
+    let cx = Cx::for_test(&harness);
+    let call = cx.invoke_tool(tools.clone(), "misbehave", json!({}));
+    tokio::select! {
+        _ = call => panic!("the call never returns"),
+        _ = entered.notified() => {}
+    }
+    cx.cancel(cx.agent_id()).unwrap();
+    assert!(cx.invoke_tool(tools, "misbehave", json!({})).await.is_err());
+    drop(cx);
+    harness.shutdown().await;
+
+    let seen = tool_calls(&mut events).await;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].0, "started");
+    assert_eq!((seen[1].0, &seen[1].1), ("completed", &seen[0].1));
+    assert_eq!(seen[1].2, ToolCallOrigin::Invoked { parent: None });
 }
 
 /// Never returns, and takes a while to drop.
@@ -472,4 +598,21 @@ async fn a_policy_can_call_a_tool_through_the_tool_chain() {
     assert_eq!(answer.text(), "echoed: policy");
     let calls = calls.0.lock().unwrap().clone();
     assert_eq!((calls[0].depth, calls[0].tool_use.clone()), (0, None), "made by no tool");
+}
+
+#[tokio::test]
+async fn a_policys_call_has_no_parent() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let tools = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]).unwrap());
+    let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PolicyCalls(tools)));
+    harness.spawn(agent).execute().await.unwrap().join().await.unwrap();
+    harness.shutdown().await;
+    let completed = invoked_completions(&mut events).await;
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].origin, ToolCallOrigin::Invoked { parent: None });
+    assert_eq!(
+        (completed[0].is_error, render_text(&completed[0].content)),
+        (false, "echoed: policy".into())
+    );
 }
