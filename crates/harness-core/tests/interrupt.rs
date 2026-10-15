@@ -975,7 +975,8 @@ async fn a_policy_waiting_for_a_delivery_starts_new_work() {
 
 /// Waits until agent `id` waits for input.
 async fn waiting_for_input(harness: &Harness, id: AgentId) {
-    let waiting = || harness.live_agents().iter().any(|agent| agent.id == id && agent.idle);
+    let waiting =
+        || harness.live_agents().iter().any(|agent| agent.id == id && agent.waiting_for_input);
     tokio::time::timeout(Duration::from_secs(5), async {
         while !waiting() {
             tokio::task::yield_now().await;
@@ -1189,7 +1190,7 @@ impl Policy for StopOnInterrupt {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let result = run_to_answer(session, NonZeroUsize::new(16).unwrap()).await;
-        self.interrupted.store(session.interrupted(), Ordering::SeqCst);
+        self.interrupted.store(session.is_interrupted(), Ordering::SeqCst);
         result
     }
 }
@@ -1379,10 +1380,10 @@ impl Policy for SampleThen {
         assert!(matches!(session.sample(request).await, Err(Error::Interrupted)));
         let records: Vec<Record> = session.records().map(|r| r.unwrap()).collect().await;
         assert!(!records.iter().any(|r| matches!(*r.event, Event::Interrupted(_))));
-        assert!(!session.interrupted(), "a sample's interrupt is not journaled yet");
+        assert!(!session.is_interrupted(), "a sample's interrupt is not journaled yet");
         if let Some(next) = self.next {
             session.push(Message::user(next)).await?;
-            assert!(!session.interrupted(), "the push came after the interrupt");
+            assert!(!session.is_interrupted(), "the push came after the interrupt");
         }
         Ok(Arc::new(Message::assistant("done")))
     }
@@ -1480,7 +1481,7 @@ impl Policy for Probe {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        self.interrupted.store(session.interrupted(), Ordering::SeqCst);
+        self.interrupted.store(session.is_interrupted(), Ordering::SeqCst);
         Ok(Arc::new(Message::assistant("probed")))
     }
 }

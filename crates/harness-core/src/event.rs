@@ -22,7 +22,7 @@ use crate::spawn::Lifetime;
 macro_rules! events {
     ($($variant:ident = $tag:literal,)*) => {
         /// Something that happened in the runtime, serialized as a JSON object of its payload's
-        /// fields and its [`tag`](Self::tag) under `event`. A [durable](Self::durable) event is
+        /// fields and its [`tag`](Self::tag) under `event`. A [durable](Self::is_durable) event is
         /// journaled before the agent proceeds; every other event is telemetry, sent to
         /// subscribers best-effort and never journaled. An extension's events travel as
         /// [`Custom`].
@@ -118,7 +118,7 @@ impl Event {
     }
 
     /// Whether the runtime journals this event.
-    pub fn durable(&self) -> bool {
+    pub fn is_durable(&self) -> bool {
         match self {
             Event::AgentSpawned(_)
             | Event::ContextCheckpoint(_)
@@ -215,7 +215,7 @@ pub struct ContextCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<Usage>,
     /// Whether the agent's latest work had ended in an interrupt with nothing appended since
-    /// ([`Session::interrupted`](crate::Session::interrupted)).
+    /// ([`Session::is_interrupted`](crate::Session::is_interrupted)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
 }
@@ -352,7 +352,7 @@ pub struct MessageAppended {
 /// ([`Error::Interrupted`](crate::Error::Interrupted)). It is journaled together with what the
 /// interrupt left in the history, in one append and after it: the `cancelled` results of the tool
 /// calls it stopped, the reply it cut off, and its note. A resumed agent with nothing appended
-/// after it reads as interrupted ([`Session::interrupted`](crate::Session::interrupted)).
+/// after it reads as interrupted ([`Session::is_interrupted`](crate::Session::is_interrupted)).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Interrupted {
     /// The agent the event belongs to.

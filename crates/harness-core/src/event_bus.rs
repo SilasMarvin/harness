@@ -156,7 +156,7 @@ impl Queue {
         let mut state = self.state.lock();
         let arrival = state.next;
         state.next += 1;
-        match ev.durable() {
+        match ev.is_durable() {
             true => state.durable.push_back((arrival, ev)),
             false => state.telemetry.push_back((arrival, ev)),
         }

@@ -128,7 +128,7 @@ async fn live_agents_lists_each_agent_with_its_parent_name_and_lifetime() {
         let listed = entry(*id);
         assert_eq!(listed.name, Some(format!("{lifetime:?}")));
         assert_eq!((listed.lineage.parent(), listed.lifetime), (Some(root.id()), *lifetime));
-        assert!(!listed.idle);
+        assert!(!listed.waiting_for_input);
     }
     assert_eq!(Cx::for_test(&harness).live_agents().len(), 5, "a test agent is listed too");
 
@@ -232,7 +232,7 @@ impl Policy for Inbox {
 }
 
 async fn idle_becomes(harness: &Harness, id: AgentId, idle: bool) {
-    let listed = || harness.live_agents().iter().any(|a| a.id == id && a.idle == idle);
+    let listed = || harness.live_agents().iter().any(|a| a.id == id && a.waiting_for_input == idle);
     tokio::time::timeout(Duration::from_secs(2), async {
         while !listed() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -265,13 +265,13 @@ async fn an_agent_is_idle_only_while_it_waits_for_input() {
     .await
     .unwrap();
     let listed = harness.live_agents();
-    assert!(!listed[0].idle, "not idle during a model call");
+    assert!(!listed[0].waiting_for_input, "not idle during a model call");
     gate.send(()).unwrap();
     idle_becomes(&harness, id, true).await;
 
     wake.notify_one();
     woke.notified().await;
-    assert!(!harness.live_agents()[0].idle, "a dropped wait is no longer idle");
+    assert!(!harness.live_agents()[0].waiting_for_input, "a dropped wait is no longer idle");
     release.notify_one();
     handle.join().await.unwrap();
     harness.shutdown().await;

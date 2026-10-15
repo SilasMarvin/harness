@@ -193,7 +193,7 @@ impl AgentHandle {
     /// next session call that appends, or when the agent finishes, either way only once every
     /// tool use in its history is answered: an agent that finishes with tool uses unanswered
     /// never journals it. A resumed agent reads it with
-    /// [`Session::interrupted`]. Once the work is interrupted, a further interrupt does
+    /// [`Session::is_interrupted`]. Once the work is interrupted, a further interrupt does
     /// nothing, so the first note stays.
     ///
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call

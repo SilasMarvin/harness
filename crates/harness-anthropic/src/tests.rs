@@ -566,7 +566,7 @@ async fn assembler_maps_in_stream_overloaded_error_to_retryable_overloaded() {
         vec![sse(r#"{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"#)];
     let err = stream_error(assemble(sse_stream(events))).await;
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
-    assert!(err.retryable());
+    assert!(err.is_retryable());
     assert_eq!(err.status, None);
     assert!(err.message.contains("overloaded"), "{err}");
 }
@@ -577,7 +577,7 @@ async fn assembler_maps_other_in_stream_errors_to_stream() {
         vec![sse(r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#)];
     let err = stream_error(assemble(sse_stream(events))).await;
     assert_eq!(err.kind, ProviderErrorKind::Stream);
-    assert!(!err.retryable());
+    assert!(!err.is_retryable());
 }
 
 #[tokio::test]
@@ -624,7 +624,7 @@ fn tool_result(id: &str, content: harness_core::Content) -> Arc<Message> {
 fn assert_unsupported(req: Request, needle: &str) {
     let err = provider().build_wire(&req).expect_err("request must be rejected");
     assert_eq!(err.kind, ProviderErrorKind::Unsupported);
-    assert!(!err.retryable());
+    assert!(!err.is_retryable());
     assert!(err.message.contains(needle), "message `{}` must mention `{needle}`", err.message);
 }
 
@@ -743,7 +743,7 @@ fn http_errors_are_classified_by_status() {
         (503, ProviderErrorKind::Server, true),
     ] {
         let err = http_error(status, r#"{"type":"error","error":{"type":"x","message":"m"}}"#);
-        assert_eq!((err.kind, err.retryable(), err.status), (kind, retryable, Some(status)));
+        assert_eq!((err.kind, err.is_retryable(), err.status), (kind, retryable, Some(status)));
         assert!(err.message.contains(&status.to_string()), "{err}");
         assert!(err.message.contains(r#""message":"m""#), "body missing from: {err}");
     }
@@ -754,7 +754,7 @@ fn overloaded_error_body_is_overloaded_whatever_the_status() {
     let body = r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#;
     let err = crate::http_error(500, body);
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
-    assert!(err.retryable());
+    assert!(err.is_retryable());
 }
 
 #[test]
@@ -997,7 +997,7 @@ async fn http_error_includes_status_and_response_body_but_not_request() {
     server.await.unwrap();
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
     assert_eq!(err.status, Some(529));
-    assert!(err.retryable());
+    assert!(err.is_retryable());
     assert!(err.message.contains("busy"), "{err}");
     assert!(!err.message.contains(secret), "request body leaked into: {err}");
 }
@@ -1077,11 +1077,11 @@ fn sse_transport_errors_are_retryable_transport_and_parse_errors_are_stream() {
     use eventsource_stream::EventStreamError;
 
     let err = crate::sse_error(EventStreamError::Transport("connection reset"));
-    assert_eq!((err.kind, err.retryable()), (ProviderErrorKind::Transport, true));
+    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Transport, true));
 
     let utf8 = String::from_utf8(vec![0xff]).unwrap_err();
     let err = crate::sse_error(EventStreamError::<&str>::Utf8(utf8));
-    assert_eq!((err.kind, err.retryable()), (ProviderErrorKind::Stream, false));
+    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Stream, false));
 }
 
 #[tokio::test]

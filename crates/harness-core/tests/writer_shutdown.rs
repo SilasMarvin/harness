@@ -91,7 +91,7 @@ async fn assert_observed_matches_journal(journal: &GatedJournal, events: Events)
         .collect::<Vec<_>>()
         .await
         .iter()
-        .filter(|event| event.durable())
+        .filter(|event| event.is_durable())
         .map(|event| serde_json::to_value(&**event).unwrap())
         .collect::<Vec<Value>>();
     let committed = journal

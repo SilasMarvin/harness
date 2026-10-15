@@ -182,7 +182,7 @@ impl Journal for JsonlJournal {
                     ))
                 };
                 let agent = event.agent().ok_or_else(|| refuse("belongs to no agent"))?;
-                if !event.durable() {
+                if !event.is_durable() {
                     return Err(refuse("is not durable"));
                 }
                 Ok((agent, event.clone()))

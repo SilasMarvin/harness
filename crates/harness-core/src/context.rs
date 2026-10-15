@@ -135,14 +135,14 @@ impl AgentInfo {
         Self { id, name, lineage, lifetime }
     }
 
-    /// The agent as listed, `idle` saying whether it waits for input.
-    pub(crate) fn live(&self, idle: bool) -> LiveAgent {
+    /// The agent as listed, `waiting_for_input` saying whether it waits for input.
+    pub(crate) fn live(&self, waiting_for_input: bool) -> LiveAgent {
         LiveAgent {
             id: self.id,
             name: self.name.clone(),
             lineage: self.lineage.clone(),
             lifetime: self.lifetime,
-            idle,
+            waiting_for_input,
         }
     }
 }

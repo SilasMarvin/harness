@@ -166,7 +166,7 @@ impl ProviderError {
     /// [`RateLimited`](ProviderErrorKind::RateLimited),
     /// [`Overloaded`](ProviderErrorKind::Overloaded), [`Server`](ProviderErrorKind::Server) or
     /// [`Transport`](ProviderErrorKind::Transport).
-    pub fn retryable(&self) -> bool {
+    pub fn is_retryable(&self) -> bool {
         matches!(
             self.kind,
             ProviderErrorKind::RateLimited
@@ -215,7 +215,7 @@ impl ProviderError {
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self.kind)?;
-        if self.retryable() {
+        if self.is_retryable() {
             f.write_str(" (retryable)")?;
         }
         write!(f, ": {}", self.message)

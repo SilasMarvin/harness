@@ -12,7 +12,7 @@ use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Result;
 
-/// Retries a model call that fails with a [retryable](harness_core::ProviderError::retryable)
+/// Retries a model call that fails with a [retryable](harness_core::ProviderError::is_retryable)
 /// provider error, up to `max_attempts` attempts in all, waiting between attempts with exponential
 /// backoff: `initial_backoff`, then twice that, and so on, never more than `max_backoff`. Any other
 /// error, and the last attempt's error, is returned as is. A cancel during the wait fails the call
@@ -51,7 +51,9 @@ impl Middleware<ModelCall> for Retry {
         let mut attempt = 1;
         loop {
             match next.clone().run(req.clone()).await {
-                Err(Error::Provider(e)) if e.retryable() && attempt < self.max_attempts.get() => {
+                Err(Error::Provider(e))
+                    if e.is_retryable() && attempt < self.max_attempts.get() =>
+                {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(Error::Cancelled),

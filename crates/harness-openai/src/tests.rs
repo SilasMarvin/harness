@@ -783,7 +783,7 @@ fn message(role: Role, content: harness_core::Content) -> Arc<Message> {
 fn assert_unsupported(messages: Vec<Arc<Message>>, needle: &str) {
     let err = provider().build_wire(&request(messages)).expect_err("request must be rejected");
     assert_eq!(err.kind, ProviderErrorKind::Unsupported);
-    assert!(!err.retryable());
+    assert!(!err.is_retryable());
     assert!(err.message.contains(needle), "message `{}` must mention `{needle}`", err.message);
 }
 
@@ -910,7 +910,7 @@ async fn http_error_includes_status_and_response_body() {
     server.await.unwrap();
     assert_eq!(err.kind, ProviderErrorKind::RateLimited);
     assert_eq!(err.status, Some(429));
-    assert!(err.retryable());
+    assert!(err.is_retryable());
     assert!(err.message.contains("slow down"), "{err}");
     assert!(!err.message.contains("\"messages\""), "request body leaked into: {err}");
 }
@@ -1060,11 +1060,11 @@ fn sse_transport_errors_are_retryable_transport_and_parse_errors_are_stream() {
     use eventsource_stream::EventStreamError;
 
     let err = crate::sse_error(EventStreamError::Transport("connection reset"));
-    assert_eq!((err.kind, err.retryable()), (ProviderErrorKind::Transport, true));
+    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Transport, true));
 
     let utf8 = String::from_utf8(vec![0xff]).unwrap_err();
     let err = crate::sse_error(EventStreamError::<&str>::Utf8(utf8));
-    assert_eq!((err.kind, err.retryable()), (ProviderErrorKind::Stream, false));
+    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Stream, false));
 }
 
 #[tokio::test]

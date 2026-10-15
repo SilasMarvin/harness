@@ -278,7 +278,7 @@ async fn emit_sends_the_agents_custom_event_as_telemetry() {
     let Event::Custom(custom) = received.as_ref() else { panic!("{:?}", received) };
     assert_eq!((custom.agent, custom.durable), (cx.agent_id(), false));
     assert_eq!(custom.parse::<Progress>().unwrap().unwrap(), Progress { done: 3 });
-    assert!(!received.durable());
+    assert!(!received.is_durable());
     harness.shutdown().await;
 }
 

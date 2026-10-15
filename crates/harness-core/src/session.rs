@@ -85,7 +85,7 @@ pub struct Session {
     /// An append is being journaled. Still set when a session method is called, it means an
     /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
-    /// See [`interrupted`](Self::interrupted).
+    /// See [`is_interrupted`](Self::is_interrupted).
     pub(crate) interrupted: bool,
 }
 
@@ -144,7 +144,7 @@ impl Session {
     /// nothing has been appended to the history since. It becomes true when the interrupt is
     /// journaled and false at the next append. A resumed agent reads it from its journal, and a
     /// resume that brings a seed clears it.
-    pub fn interrupted(&self) -> bool {
+    pub fn is_interrupted(&self) -> bool {
         self.interrupted
     }
 
@@ -864,7 +864,7 @@ impl Session {
 
     /// Whether the agent's inbox is closed: it takes no more deliveries, though those queued
     /// before the close are still received.
-    pub fn inbox_closed(&self) -> bool {
+    pub fn is_inbox_closed(&self) -> bool {
         self.inbox.is_closed()
     }
 

@@ -449,7 +449,7 @@ impl Journal for MemoryJournal {
             if event.agent().is_none() {
                 return Err(refuse("belongs to no agent"));
             }
-            if !event.durable() {
+            if !event.is_durable() {
                 return Err(refuse("is not durable"));
             }
         }

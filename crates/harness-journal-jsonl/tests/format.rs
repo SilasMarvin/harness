@@ -23,7 +23,7 @@ fn every_record_saves_back_byte_for_byte() {
     for line in FIXTURE.lines() {
         let record: Record = serde_json::from_str(line).unwrap();
         assert_eq!(serde_json::to_string(&record).unwrap(), line);
-        assert!(record.event.durable(), "{line}");
+        assert!(record.event.is_durable(), "{line}");
         assert_eq!(matches!(*record.event, Event::Unknown(_)), record.event.tag() == "plugin_note");
         tags.push(record.event.tag().to_string());
     }

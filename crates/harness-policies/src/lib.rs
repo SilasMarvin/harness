@@ -245,7 +245,7 @@ pub enum Start {
     /// `Refusal`, `Other`, or a `ToolUse` with no tool uses.
     Failed(StopReason),
     /// The history's latest work ended in an interrupt and nothing was added since
-    /// ([`Session::interrupted`]), or it ends with a reply an interrupt cut off.
+    /// ([`Session::is_interrupted`]), or it ends with a reply an interrupt cut off.
     Interrupted,
 }
 
@@ -256,7 +256,7 @@ pub fn start(session: &Session) -> Start {
     if history.iter().all(|m| m.role == Role::System) {
         return Start::NoInput;
     }
-    if session.interrupted() {
+    if session.is_interrupted() {
         return Start::Interrupted;
     }
     if let (Some(last), Some(reply)) = (history.last(), session.last_reply())

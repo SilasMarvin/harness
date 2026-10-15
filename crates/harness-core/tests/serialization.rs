@@ -172,7 +172,7 @@ fn an_interrupted_event_round_trips() {
     assert_eq!(value, json!({"event": "interrupted", "agent": agent, "note": true}));
     let Event::Interrupted(back) = serde_json::from_value(value).unwrap() else { panic!() };
     assert_eq!((back.agent, back.note), (agent, true));
-    assert!(event.durable());
+    assert!(event.is_durable());
 }
 
 #[test]

@@ -117,7 +117,7 @@ impl Policy for Service {
             Start::Pending { restored: true } if !restored_input_is_served(session).await? => None,
             Start::Pending { .. } => match self.inner.run(session).await {
                 Ok(answer) => Some(answer),
-                Err(Error::Interrupted) if session.inbox_closed() => return Ok(answer(None)),
+                Err(Error::Interrupted) if session.is_inbox_closed() => return Ok(answer(None)),
                 Err(e) if can_serve_past(&e) => None,
                 Err(e) => return Err(e),
             },
@@ -160,7 +160,7 @@ impl Policy for Service {
                     Err(e) => cx.reply_error(delivery, e.clone()),
                 };
             }
-            if matches!(result, Err(Error::Interrupted)) && session.inbox_closed() {
+            if matches!(result, Err(Error::Interrupted)) && session.is_inbox_closed() {
                 break;
             }
         }

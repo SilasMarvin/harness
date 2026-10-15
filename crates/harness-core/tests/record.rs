@@ -96,7 +96,11 @@ fn describe(ev: &Event) -> String {
 
 /// `agent`'s durable events among `events`, described.
 fn durable_of(events: &[Arc<Event>], agent: AgentId) -> Vec<String> {
-    events.iter().filter(|e| e.durable() && e.agent() == Some(agent)).map(|e| describe(e)).collect()
+    events
+        .iter()
+        .filter(|e| e.is_durable() && e.agent() == Some(agent))
+        .map(|e| describe(e))
+        .collect()
 }
 
 fn journaled(journal: &MemoryJournal, agent: AgentId) -> Vec<String> {
@@ -174,7 +178,7 @@ async fn records_are_durable_and_read_back_by_kind() {
 
     let records = journal.records();
     assert_eq!(records.len(), 2, "emitted events are not journaled");
-    assert!(records[0].event.durable());
+    assert!(records[0].event.is_durable());
     assert_eq!(records[0].event.agent(), Some(cx.agent_id()));
     assert_eq!(records[0].custom::<Phase>().unwrap().unwrap(), Phase { step: 2 });
     assert!(records[0].custom::<Checkpoint>().is_none(), "another kind");

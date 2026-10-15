@@ -119,7 +119,7 @@ pub struct LiveAgent {
     /// [`Session::recv`](crate::Session::recv) or its own
     /// [`Cx::wait_for_delivery`](crate::Cx::wait_for_delivery). An
     /// [`interrupt`](AgentHandle::interrupt) does nothing then, unless its inbox is closed.
-    pub idle: bool,
+    pub waiting_for_input: bool,
 }
 
 /// The journal of a runtime that has shut down: it refuses everything.

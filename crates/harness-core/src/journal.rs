@@ -61,7 +61,7 @@ impl Record {
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. Takes
-    /// durable events only (see [`Event::durable`]); an implementation may fail with
+    /// durable events only (see [`Event::is_durable`]); an implementation may fail with
     /// [`Error::Journal`] for any other. A failed append may have persisted a prefix of `events`.
     /// Once it returns `Ok`, `load` and `load_resume` include the events.
     ///

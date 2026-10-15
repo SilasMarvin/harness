@@ -547,7 +547,7 @@ impl Journal for SqliteJournal {
             .map(|event| {
                 let agent =
                     event.agent().ok_or_else(|| error("journal event must belong to an agent"))?;
-                if !event.durable() {
+                if !event.is_durable() {
                     return Err(error("journal event must be durable"));
                 }
                 match &**event {

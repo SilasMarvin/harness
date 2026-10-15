@@ -128,7 +128,7 @@ impl Policy for Collaborative {
                 Err(e) => Err(e),
             };
             let outcome = match stepped {
-                Err(Error::Interrupted) if session.inbox_closed() => break,
+                Err(Error::Interrupted) if session.is_inbox_closed() => break,
                 Err(Error::Interrupted) => {
                     waiting = true;
                     continue;

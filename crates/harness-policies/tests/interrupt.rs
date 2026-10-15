@@ -124,7 +124,8 @@ async fn journaled_interrupt(events: &mut Events) {
 
 /// Waits until agent `id` waits for input.
 async fn waiting_for_input(harness: &Harness, id: AgentId) {
-    let waiting = || harness.live_agents().iter().any(|agent| agent.id == id && agent.idle);
+    let waiting =
+        || harness.live_agents().iter().any(|agent| agent.id == id && agent.waiting_for_input);
     tokio::time::timeout(Duration::from_secs(5), async {
         while !waiting() {
             tokio::task::yield_now().await;
