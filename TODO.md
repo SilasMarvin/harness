@@ -9,13 +9,6 @@
 
 Approved in direction; each still needs its design written before code.
 
-- **Interrupt semantics.** Journal interrupts so a resume does not run an interrupted input again;
-  an interrupt may carry a message; a reply cut off by an interrupt is kept, marked interrupted;
-  `Chat` and `StructuredOutput` treat `Interrupted` as the end of a turn rather than a failure;
-  "finish now" for an inbox-driven agent is close plus interrupt; a resume resolves an
-  interrupted `TaskTool` call from its journaled child. A resumed `Service` re-serves a restored
-  message with no requester, so a client that also retries is answered twice: the journal does
-  not record whether a restored message was a request.
 - **A typed `ErrorReply`**, so a requester can tell a budget error from a cancel.
 - **Restart-surviving `Budget`**: on resume, rebuild what was spent from journaled
   `ModelCallCompleted` events.

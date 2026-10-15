@@ -4,14 +4,20 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use harness_core::Content;
+use harness_core::CustomEvent;
 use harness_core::Delivery;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
+use harness_core::Role;
 use harness_core::Session;
 use harness_core::clone_content;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::DeliveryContent;
 use crate::Start;
@@ -34,7 +40,9 @@ use crate::start;
 /// Input the model has yet to answer when the service starts ([`Start::Pending`]), such as a
 /// prompt, is served before any delivery, as a delivery is. A history with no input, ending in an
 /// answer or a failed reply, or whose latest work was interrupted ([`Start::Interrupted`]), is not
-/// served.
+/// served. Nor is restored input that only requests brought, as the [`Serving`] it recorded
+/// says: their requesters were in the stopped process, so an answer would reach nobody, and a
+/// requester that retries would be answered twice. Restored sends and prompts are served.
 ///
 /// Input whose serving fails does not end the service, and neither does an interrupt
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
@@ -51,6 +59,19 @@ pub struct Service {
     inner: Arc<dyn Policy>,
     delivery_content: DeliveryContent,
     batch_deliveries: bool,
+}
+
+/// Durable custom event a [`Service`] records before it appends the deliveries of one serve:
+/// whether every one of them was a request. A resumed service reads it to skip restored input
+/// whose requesters are gone.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Serving {
+    /// Every delivery of the serve was a request.
+    pub requests_only: bool,
+}
+
+impl CustomEvent for Serving {
+    const KIND: &'static str = "harness_policies.service.serving";
 }
 
 impl Service {
@@ -92,6 +113,7 @@ impl Policy for Service {
             // A reply that stopped short, or an interrupt, was reported when its turn failed. It
             // is not an answer, and asking again would repeat the turn.
             Start::Failed(_) | Start::Interrupted => None,
+            Start::Pending { restored: true } if !restored_input_is_served(session).await? => None,
             Start::Pending { .. } => match self.inner.run(session).await {
                 Ok(answer) => Some(answer),
                 Err(Error::Interrupted) if session.inbox_closed() => return Ok(answer(None)),
@@ -110,17 +132,18 @@ impl Policy for Service {
                     received.push(delivery);
                 }
             }
-            let mut served = Vec::new();
-            for delivery in received {
-                if delivery.is_withdrawn() {
-                    session.discard(delivery);
-                } else {
-                    session.push(self.delivery_content.message(&delivery)).await?;
-                    served.push(delivery);
-                }
+            let (withdrawn, served): (Vec<_>, Vec<_>) =
+                received.into_iter().partition(Delivery::is_withdrawn);
+            for delivery in withdrawn {
+                session.discard(delivery);
             }
             if served.is_empty() {
                 continue;
+            }
+            let requests_only = served.iter().all(|d| d.reply_to().is_some());
+            session.cx().record(&Serving { requests_only }).await?;
+            for delivery in &served {
+                session.push(self.delivery_content.message(delivery)).await?;
             }
             let result = self.inner.run(session).await;
             match &result {
@@ -142,6 +165,33 @@ impl Policy for Service {
         }
         Ok(answer(last_answer))
     }
+}
+
+/// Whether to serve the restored input a resumed service starts with: unless the latest input
+/// came from a serve of requests only. Input after an `AgentSpawned` and before any [`Serving`] or
+/// assistant message is a seed.
+async fn restored_input_is_served(session: &Session) -> Result<bool> {
+    let mut records = session.records();
+    let mut requests_only = false;
+    let mut seeding = false;
+    while let Some(record) = records.next().await {
+        let record = record?;
+        match &*record.event {
+            Event::AgentSpawned(_) => seeding = true,
+            Event::MessageAppended(appended) => match appended.message.role {
+                Role::User if seeding => requests_only = false,
+                Role::Assistant => seeding = false,
+                _ => {}
+            },
+            _ => {
+                if let Some(serving) = record.custom::<Serving>() {
+                    requests_only = serving?.requests_only;
+                    seeding = false;
+                }
+            }
+        }
+    }
+    Ok(!requests_only)
 }
 
 /// The service's result: its last answer, or an empty one.

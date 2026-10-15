@@ -4,8 +4,8 @@
 //!
 //! Every message is journaled to the JSONL file named on the command line. Run the example again
 //! with the same file, after Ctrl-D or a crash, and it resumes the chat with its history. A line
-//! whose answer was not journaled when the process stopped is answered on resume, but its
-//! requester is gone, so the answer is not printed. Once the history reaches 100,000 tokens,
+//! whose answer was not journaled when the process stopped is not answered on resume; type it
+//! again. Once the history reaches 100,000 tokens,
 //! `Summarize` replaces all but its most recent 20,000 with a summary.
 //!
 //! Usage: `service-chat <journal.jsonl>`

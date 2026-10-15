@@ -6,6 +6,7 @@ use std::time::Duration;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::DropReason;
+use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::NoopJournal;
@@ -17,9 +18,11 @@ use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
 use harness_policies::Service;
+use harness_policies::Serving;
 use harness_policies::StructuredOutput;
 use harness_policies::Turns;
 use harness_testing::EchoTool;
+use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::json;
@@ -524,5 +527,133 @@ async fn a_service_answers_each_delivery_with_its_inner_policy() {
     let second = main.request(service.id(), text("and now?"), Duration::from_secs(3)).await;
     assert_eq!(second.unwrap().text(), "4");
     assert_eq!(provider.calls(), 3);
+    harness.shutdown().await;
+}
+
+fn service(provider: &Arc<ScriptedProvider>) -> Agent {
+    Agent::new(provider.clone(), Arc::new(Service::new(Arc::new(Chat::new(turns())))))
+}
+
+/// A provider whose first call never finishes.
+fn stalls() -> Arc<ScriptedProvider> {
+    Arc::new(ScriptedProvider::new([Step::text("never").stall_after(0)]))
+}
+
+/// Waits until `events` has seen a model call start.
+async fn model_call_started(events: &mut harness_core::Events) {
+    while !matches!(&*events.recv().await.unwrap(), Event::ModelCallStarted(_)) {}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_service_does_not_serve_a_restored_request() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let id = harness.spawn(service(&stalls())).execute().await.unwrap().id();
+    let main = harness.endpoint();
+    let stop = async {
+        model_call_started(&mut events).await;
+        harness.shutdown().await;
+    };
+    let (reply, ()) = tokio::join!(main.request(id, text("q"), Duration::MAX), stop);
+    assert!(matches!(reply, Err(Error::NoReply(_))), "{reply:?}");
+
+    let harness = Harness::builder(journal).build();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
+    let resumed = harness.resume(id, service(&provider)).execute().await.unwrap();
+    let retry = harness.endpoint().request(id, text("q"), Duration::MAX).await.unwrap();
+    assert_eq!(retry.text(), "answer");
+    assert_eq!(provider.calls(), 1, "the restored request was not served");
+    resumed.close();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_service_skips_a_restored_request_that_had_failed() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let main = harness.endpoint();
+    let provider = Arc::new(ScriptedProvider::new([rate_limited()]));
+    let mut first = harness.spawn(service(&provider)).execute().await.unwrap();
+    let reply = main.request(first.id(), text("q"), Duration::MAX).await;
+    assert!(matches!(reply, Err(Error::ErrorReply(_))), "{reply:?}");
+    first.close();
+    first.join().await.unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
+    let resumed = harness.resume(first.id(), service(&provider)).execute().await.unwrap();
+    let reply = main.request(resumed.id(), text("q2"), Duration::MAX).await.unwrap();
+    assert_eq!(reply.text(), "answer");
+    assert_eq!(provider.calls(), 1);
+    let texts: Vec<String> = provider.requests()[0].messages.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, ["q", "q2"], "the skipped request stays in the history");
+    resumed.close();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_service_serves_a_restored_seed() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let id = harness.spawn(service(&stalls())).prompt("first").execute().await.unwrap().id();
+    model_call_started(&mut events).await;
+    harness.shutdown().await;
+
+    let harness = Harness::builder(journal).build();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("seed answer")]));
+    let mut resumed = harness.resume(id, service(&provider)).execute().await.unwrap();
+    resumed.close();
+    assert_eq!(resumed.join().await.unwrap().text(), "seed answer");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_records_serving_before_each_serve() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let main = harness.endpoint();
+    let provider =
+        Arc::new(ScriptedProvider::new([Step::text("first answer"), Step::text("second answer")]));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(Service::new(Arc::new(Chat::new(turns()))).batch_deliveries()),
+    );
+    let mailbox = harness.mailbox();
+    let id = mailbox.id();
+    main.send(id, text("a send")).unwrap();
+    let spawn = async {
+        tokio::task::yield_now().await;
+        harness.spawn(agent).inbox(&mailbox).execute().await.unwrap()
+    };
+    let (reply, mut handle) =
+        tokio::join!(main.request(id, text("a request"), Duration::MAX), spawn);
+    assert_eq!(reply.unwrap().text(), "first answer");
+    let reply = main.request(id, text("another request"), Duration::MAX).await.unwrap();
+    assert_eq!(reply.text(), "second answer");
+    handle.close();
+    handle.join().await.unwrap();
+
+    let events = journal.events_of(id);
+    let order: Vec<String> = events
+        .iter()
+        .filter_map(|e| match &**e {
+            Event::Custom(custom) => {
+                let serving = custom.parse::<Serving>().unwrap().unwrap();
+                Some(format!("serving, requests only: {}", serving.requests_only))
+            }
+            Event::MessageAppended(m) if m.message.role == Role::User => Some(m.message.text()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "serving, requests only: false",
+            "a send",
+            "a request",
+            "serving, requests only: true",
+            "another request",
+        ]
+    );
     harness.shutdown().await;
 }

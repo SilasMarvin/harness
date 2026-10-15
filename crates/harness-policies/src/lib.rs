@@ -49,6 +49,7 @@ use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::clone_content;
 pub use service::Service;
+pub use service::Serving;
 pub use structured::REJECTED_PROMPT;
 pub use structured::SCHEMA_PROMPT;
 pub use structured::StructuredOutput;
