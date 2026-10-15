@@ -54,10 +54,10 @@ impl Record {
 /// Core never removes records. A backend may offer removal, as `harness-journal-sqlite` does,
 /// provided that: sequence numbers are never reused and [`JournalRead::head`] never regresses;
 /// an agent is removed whole only once it is finished and not running; and otherwise it removes
-/// only `MessageAppended` and `ContextCheckpoint` records that precede the agent's newest
-/// `ContextCheckpoint`, so `load_resume`, [`history`] and [`is_open`] give the same result before
-/// and after. A stream running during a removal may or may not yield a removed record, and yields
-/// every other record as it would have.
+/// only `MessageAppended`, `Interrupted` and `ContextCheckpoint` records that precede the agent's
+/// newest `ContextCheckpoint`, so `load_resume`, [`history`] and [`is_open`] give the same result
+/// before and after. A stream running during a removal may or may not yield a removed record, and
+/// yields every other record as it would have.
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. Takes
