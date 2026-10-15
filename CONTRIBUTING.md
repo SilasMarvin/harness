@@ -18,7 +18,7 @@ CI runs these, and a change passes all of them:
 
 ```sh
 cargo +nightly-2026-10-12 fmt --all --check
-cargo +nightly-2026-10-12 fmt --manifest-path guests/codemode/Cargo.toml --check
+cargo +nightly-2026-10-12 fmt --manifest-path crates/harness-codemode/guest/Cargo.toml --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 cargo test --workspace --doc
@@ -43,7 +43,7 @@ and no references to plans, history or callsites.
 
 ## The code mode guest
 
-`crates/harness-codemode/guest.wasm` is built from [`guests/codemode`](guests/codemode) with
+`crates/harness-codemode/guest.wasm` is built from [`guest`](crates/harness-codemode/guest) with
 `mise run build-guest`. The checked-in build comes from x86_64 Linux; other hosts produce
 different bytes, so CI's `guest` job rebuilds it and commits the result when it changes.
 

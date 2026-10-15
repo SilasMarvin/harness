@@ -31,7 +31,7 @@ jobs:
       - name: Format
         run: |
           cargo +nightly-2026-10-12 fmt --all --check
-          cd guests/codemode && cargo +nightly-2026-10-12 fmt --check
+          cd crates/harness-codemode/guest && cargo +nightly-2026-10-12 fmt --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test

@@ -10,6 +10,6 @@ cd "${REPO_ROOT}"
 echo "==> cargo +nightly-2026-10-12 fmt --all" >&2
 cargo +nightly-2026-10-12 fmt --all "$@"
 # The code-mode guest is its own workspace.
-cargo +nightly-2026-10-12 fmt --manifest-path guests/codemode/Cargo.toml "$@"
+cargo +nightly-2026-10-12 fmt --manifest-path crates/harness-codemode/guest/Cargo.toml "$@"
 
 echo "==> formatted" >&2

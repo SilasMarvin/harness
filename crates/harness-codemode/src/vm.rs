@@ -37,7 +37,7 @@ use crate::bounded::truncated;
 use crate::declarations::tool_expression;
 use crate::output::Output;
 
-/// The QuickJS guest `mise run build-guest` builds from `guests/codemode`.
+/// The QuickJS guest `mise run build-guest` builds from `guest/`.
 const GUEST: &[u8] = include_bytes!("../guest.wasm");
 
 struct HostState {
@@ -98,7 +98,7 @@ impl Vm {
         Self::from_guest(GUEST, limits)
     }
 
-    /// Compile a guest built from `guests/codemode`, checking that it has the imports, exports
+    /// Compile a guest built from this crate's `guest/`, checking that it has the imports, exports
     /// and memory the host expects. Runs none of its code.
     pub fn from_guest(bytes: &[u8], limits: Limits) -> Result<Self, BuildError> {
         limits.validate()?;
