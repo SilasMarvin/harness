@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use super::call::ContextUpdateTerminal;
 use super::panic_message;
 use crate::cancel::CancelScope;
+use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
 use crate::context::Cx;
@@ -163,27 +164,35 @@ impl AgentHandle {
         self.scope.cancel();
     }
 
-    /// Interrupt the agent's work in progress without ending the agent. What the agent does then
-    /// is up to its policy.
+    /// Interrupt the agent's work in progress without ending the agent, with `note`, a message
+    /// for the agent's history. What the agent does then is up to its policy.
     ///
     /// The work it interrupts is the agent's work since it last waited for input, which may span
     /// several model replies ([`Cx::turn`] counts those). A new unit of work starts when the agent
     /// starts, when its policy's [`Session::recv`] or [`Cx::wait_for_delivery`] returns, and when
     /// a session call fails with [`Error::Interrupted`]. Interrupting cancels the model call,
     /// context update, and tool calls the session is running for the work, as a cancel would:
-    /// tool uses without a result are answered with `cancelled` results, and a model call appends
-    /// nothing. The session call that was running then fails with [`Error::Interrupted`]; if
-    /// none was, the next [`Session::call`], [`sample`](Session::sample),
-    /// [`dispatch`](Session::dispatch), or [`build_request`](Session::build_request) does, after
-    /// answering any tool uses left unanswered. Journal writes already started complete.
+    /// tool uses without a result are answered with `cancelled` results, and a model call keeps
+    /// the text it had streamed as a reply stopped [`StopReason::Interrupted`](crate::StopReason),
+    /// appending nothing if it had streamed none. The session call that was running then fails
+    /// with [`Error::Interrupted`]; if none was, the next [`Session::call`],
+    /// [`sample`](Session::sample), [`dispatch`](Session::dispatch), or
+    /// [`build_request`](Session::build_request) does, after answering any tool uses left
+    /// unanswered. Journal writes already started complete.
+    ///
+    /// The session call that fails with [`Error::Interrupted`] journals the interrupt as an
+    /// [`Interrupted`](crate::Interrupted) event, after what the interrupt left and `note`, a user
+    /// message, if it has one and is not empty. A [`sample`](Session::sample) cannot append, so
+    /// the interrupt it reports is journaled by the agent's next session call that appends, or
+    /// when the agent finishes. A resumed agent reads it with [`Session::interrupted`]. Once the
+    /// work is interrupted, a further interrupt does nothing, so the first note stays.
     ///
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
     /// waits for them; ones that belong to the agent or are detached keep running. Does nothing
-    /// while the agent waits for input or once it has finished. Nothing is journaled for an
-    /// interrupt, so resuming the agent can run the interrupted input again, its history showing
-    /// the `cancelled` results.
-    pub fn interrupt(&self) {
-        self.interrupts.interrupt();
+    /// while the agent waits for input or once it has finished, and its note is dropped then, as
+    /// it is for an interrupt no session call reports.
+    pub fn interrupt(&self, note: Option<Content>) {
+        self.interrupts.interrupt(note);
     }
 
     /// The agent's latest history.
@@ -290,6 +299,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             }
         };
         let mut last_reply = req.last_reply;
+        let interrupted = req.resumed_interrupted && req.seed.is_empty();
         if let Some(history) = &reinstructed {
             last_reply
                 .take_if(|r| !history.last().is_some_and(|m| Arc::ptr_eq(m, &r.outcome.message)));
@@ -353,6 +363,7 @@ impl Terminal<Spawn> for SpawnTerminal {
                 turn: restored_turn,
                 last_stop: reply.map(|o| o.stop.clone()),
                 last_usage: reply.map(|o| o.usage),
+                interrupted,
             }))
         });
         let appended_events: Vec<Arc<Event>> = req
@@ -414,6 +425,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             snapshot_tx: snap_tx,
             last_reply,
             appending: false,
+            interrupted,
             usage: usage.clone(),
         };
 
@@ -426,6 +438,8 @@ impl Terminal<Spawn> for SpawnTerminal {
                     .unwrap_or_else(|panic| {
                         Err(Error::Join(format!("policy panicked: {}", panic_message(&panic))))
                     });
+                // A failed write fails the agent's finish.
+                let _ = session.record_interrupts(Vec::new()).await;
                 drop(session);
                 running.inbox.close();
                 // Reported now so the events precede the agent's `AgentFinished`.

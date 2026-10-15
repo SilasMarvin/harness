@@ -24,9 +24,9 @@ use crate::start;
 /// Inbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
 /// waiting (each delivery becomes a user message, [`delivery_content`](Self::delivery_content)),
 /// calls the model with the request as built, and dispatches the resulting tool calls. With no
-/// input ([`Start::NoInput`]), it first waits for a delivery. A history that already ends with a
-/// finished answer is returned without calling the model, and one ending in a failed reply fails
-/// as that turn did.
+/// input ([`Start::NoInput`]), or resumed after an interrupt ([`Start::Interrupted`]), it first
+/// waits for a delivery. A history that already ends with a finished answer is returned without
+/// calling the model, and one ending in a failed reply fails as that turn did.
 ///
 /// The policy ends when a reply ends the turn without a tool use, or, if
 /// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded. It leaves
@@ -86,7 +86,7 @@ impl Policy for Collaborative {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let mut waiting = match start(session) {
-            Start::NoInput => true,
+            Start::NoInput | Start::Interrupted => true,
             Start::Answered(answer) => return Ok(answer),
             Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
             Start::Pending { .. } => false,

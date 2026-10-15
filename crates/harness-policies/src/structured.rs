@@ -115,7 +115,7 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
             Start::NoInput => return Err(needs_prompt(session, "StructuredOutput")),
             Start::Answered(answer) => Some(answer),
             Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
-            Start::Pending { .. } => None,
+            Start::Pending { .. } | Start::Interrupted => None,
         };
         let mut attempts = 0;
         loop {

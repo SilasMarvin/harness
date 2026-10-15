@@ -122,6 +122,8 @@ pub struct SpawnReq {
     pub(crate) resumed_turn: Option<u32>,
     /// For a resumed agent, the sequence of the last journal record its history was read from.
     pub(crate) resumed_through: Option<u64>,
+    /// For a resumed agent, whether its journal ends in an interrupt with nothing appended after.
+    pub(crate) resumed_interrupted: bool,
     pub(crate) last_reply: Option<LastReply>,
     pub(crate) lineage: Lineage,
     pub(crate) tool_use: Option<String>,

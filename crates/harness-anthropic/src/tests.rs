@@ -818,6 +818,7 @@ async fn assembler_maps_every_stop_reason() {
         ("stop_sequence", StopReason::StopSequence),
         ("refusal", StopReason::Refusal),
         ("pause_turn", StopReason::Pause),
+        ("interrupted", StopReason::Other("interrupted".into())),
         (
             "model_context_window_exceeded",
             StopReason::Other("model_context_window_exceeded".into()),

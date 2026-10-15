@@ -97,7 +97,7 @@ impl Referee {
         };
         for id in expired {
             let _ = self.endpoint.close(id);
-            let _ = self.endpoint.interrupt(id);
+            let _ = self.endpoint.interrupt(id, None);
         }
     }
 

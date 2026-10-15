@@ -141,8 +141,13 @@ where
 
 fn stop_reason_of(s: String) -> StopReason {
     match s.as_str() {
+        "end_turn" => StopReason::EndTurn,
+        "tool_use" => StopReason::ToolUse,
+        "max_tokens" => StopReason::MaxTokens,
+        "stop_sequence" => StopReason::StopSequence,
+        "refusal" => StopReason::Refusal,
         "pause_turn" => StopReason::Pause,
-        _ => StopReason::from(s),
+        _ => StopReason::Other(s),
     }
 }
 

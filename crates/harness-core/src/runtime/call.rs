@@ -47,9 +47,15 @@ impl Terminal<ModelCall> for ModelCallTerminal {
         let model = provider.model().to_string();
         cx.telemetry(ModelAttemptStarted { agent, call, attempt, model });
         let events = cx.inner.events.clone();
+        let state = cx.call_state().cloned();
         let on_delta = move |delta: Delta| {
             let event = match delta {
-                Delta::Text(text) => Event::from(TextDelta { agent, call, text }),
+                Delta::Text(text) => {
+                    if let Some(state) = &state {
+                        state.streamed(attempt, &text);
+                    }
+                    Event::from(TextDelta { agent, call, text })
+                }
                 Delta::Thinking(text) => Event::from(ThinkingDelta { agent, call, text }),
                 Delta::ToolInput { tool_use, name, json } => {
                     Event::from(ToolInputDelta { agent, call, tool_use, name, json })

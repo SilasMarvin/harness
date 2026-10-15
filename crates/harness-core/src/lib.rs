@@ -4,11 +4,11 @@
 //! [`Tool`]s, and per-agent [`Middleware`]) and hands the policy a [`Session`], through which it
 //! calls the model, dispatches tool calls, and reads its inbox. [`Middleware`] wraps four
 //! operations: spawning an agent, updating its context before a model call, calling the model, and
-//! calling a tool. The [`Journal`] durably records each agent's spawn, messages, and finish so it
-//! can be resumed; agents exchange [`Delivery`]s by id through their inboxes. A subscription
-//! ([`Harness::subscribe`]) receives every [`Event`] emitted after it subscribed, unless it falls
-//! behind, when it misses events and is told how many; it never blocks an agent. Core holds no
-//! opinions: reference implementations live in other crates.
+//! calling a tool. The [`Journal`] durably records each agent's spawn, messages, interrupts, and
+//! finish so it can be resumed; agents exchange [`Delivery`]s by id through their inboxes. A
+//! subscription ([`Harness::subscribe`]) receives every [`Event`] emitted after it subscribed,
+//! unless it falls behind, when it misses events and is told how many; it never blocks an agent.
+//! Core holds no opinions: reference implementations live in other crates.
 //!
 //! See `docs/spec.md` in the repository for the layering, extension points, and guarantees, and
 //! `docs/architecture.md` for how the pieces fit.
@@ -148,6 +148,7 @@ pub use event::CustomEvent;
 pub use event::DeliveryDropped;
 pub use event::DropReason;
 pub use event::Event;
+pub use event::Interrupted;
 pub use event::Lagged;
 pub use event::MessageAppended;
 pub use event::ModelAttemptFailed;

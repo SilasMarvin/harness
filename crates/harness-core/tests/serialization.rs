@@ -7,6 +7,7 @@ use harness_core::AgentFinished;
 use harness_core::AgentSpawned;
 use harness_core::CancelCause;
 use harness_core::Event;
+use harness_core::Interrupted;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::MessageAppended;
@@ -159,6 +160,34 @@ fn events_round_trip_with_stable_tags() {
 }
 
 #[test]
+fn an_interrupted_event_round_trips() {
+    let agent = harness_core::AgentId::new();
+    let event = Event::from(Interrupted { agent, note: true });
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value, json!({"event": "interrupted", "agent": agent, "note": true}));
+    let Event::Interrupted(back) = serde_json::from_value(value).unwrap() else { panic!() };
+    assert_eq!((back.agent, back.note), (agent, true));
+    assert!(event.durable());
+}
+
+#[test]
+fn a_checkpoint_journaled_before_interrupts_loads_as_not_interrupted() {
+    let agent = harness_core::AgentId::new();
+    let checkpoint = json!({
+        "event": "context_checkpoint", "agent": agent, "version": 1, "lineage": Lineage::root(),
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        "turn": 0, "last_stop": null,
+    });
+    let Event::ContextCheckpoint(loaded) = serde_json::from_value(checkpoint.clone()).unwrap()
+    else {
+        panic!()
+    };
+    assert!(!loaded.interrupted);
+    let saved = serde_json::to_value(Event::from(loaded)).unwrap();
+    assert_eq!(saved, checkpoint, "a checkpoint that is not interrupted is written as before");
+}
+
+#[test]
 fn an_event_without_a_tag_names_the_missing_tag() {
     let err = serde_json::from_str::<Event>(r#"{"agent": null}"#).unwrap_err();
     assert!(err.to_string().contains("event has no `event` tag"), "{err}");
@@ -223,6 +252,7 @@ fn stop_reasons_round_trip() {
         (StopReason::MaxTokens, json!("max_tokens")),
         (StopReason::StopSequence, json!("stop_sequence")),
         (StopReason::Refusal, json!("refusal")),
+        (StopReason::Interrupted, json!("interrupted")),
         (StopReason::Other("weird".into()), json!("weird")),
     ] {
         assert_eq!(serde_json::to_value(&stop).unwrap(), v);

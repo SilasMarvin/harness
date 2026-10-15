@@ -79,6 +79,7 @@ events! {
     TextDelta = "text_delta",
     ToolInputDelta = "tool_input_delta",
     MessageAppended = "message_appended",
+    Interrupted = "interrupted",
     ToolCallStarted = "tool_call_started",
     ToolCallCompleted = "tool_call_completed",
     ModelCallCompleted = "model_call_completed",
@@ -103,6 +104,7 @@ impl Event {
             | Event::TextDelta(TextDelta { agent, .. })
             | Event::ToolInputDelta(ToolInputDelta { agent, .. })
             | Event::MessageAppended(MessageAppended { agent, .. })
+            | Event::Interrupted(Interrupted { agent, .. })
             | Event::ToolCallStarted(ToolCallStarted { agent, .. })
             | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
             | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
@@ -121,6 +123,7 @@ impl Event {
             | Event::ContextCheckpoint(_)
             | Event::AgentFinished(_)
             | Event::MessageAppended(_)
+            | Event::Interrupted(_)
             | Event::Unknown(_) => true,
             Event::Custom(custom) => custom.durable,
             Event::ModelCallStarted(_)
@@ -204,6 +207,10 @@ pub struct ContextCheckpoint {
     /// The usage of the call that produced that reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<Usage>,
+    /// Whether the agent's latest work had ended in an interrupt with nothing appended since
+    /// ([`Session::interrupted`](crate::Session::interrupted)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
 }
 
 impl ContextCheckpoint {
@@ -334,6 +341,19 @@ pub struct MessageAppended {
     pub stop: Option<StopReason>,
 }
 
+/// Durable: a session call reported an interrupt of the agent's work
+/// ([`Error::Interrupted`](crate::Error::Interrupted)). It is journaled together with what the
+/// interrupt left in the history, in one append and after it: the `cancelled` results of the tool
+/// calls it stopped, the reply it cut off, and its note. A resumed agent with nothing appended
+/// after it reads as interrupted ([`Session::interrupted`](crate::Session::interrupted)).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Interrupted {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// Whether the message appended just before this event is the interrupt's note.
+    pub note: bool,
+}
+
 /// Telemetry: [`Session::dispatch`](crate::Session::dispatch) started running a tool call through
 /// the tool chain. A call waiting for the concurrency limit has not started; one the dispatch
 /// stops before it starts never does, and ends with only a [`ToolCallCompleted`].
@@ -383,7 +403,8 @@ pub struct ModelCallCompleted {
     pub usage: Usage,
 }
 
-/// Telemetry: a model call failed or was cancelled, and appended nothing.
+/// Telemetry: a model call failed or was cancelled, and appended nothing, except an interrupted
+/// [`Session::call`](crate::Session::call)'s cut-off reply.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModelCallFailed {
     /// The agent the event belongs to.

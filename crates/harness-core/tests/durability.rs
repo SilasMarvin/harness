@@ -836,6 +836,7 @@ async fn abandon_closes_out_an_agent_that_stopped_after_a_checkpoint() {
         turn: 0,
         last_stop: None,
         last_usage: None,
+        interrupted: false,
     };
     journal.append(&[Arc::new(checkpoint.into())]).await.unwrap();
     // The resume read starts at the checkpoint, after the `AgentSpawned`.

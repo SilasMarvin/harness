@@ -10,7 +10,7 @@
 
 Sequences are opaque: global across agents and increasing, but with no promised starting value, and possibly with gaps.
 
-Each record's `event` is an `Arc<Event>`; match it by variant. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
+Each record's `event` is an `Arc<Event>`; match it by variant. An `Interrupted` event marks where an interrupt stopped an agent's work; when its `note` is true, the user message appended just before it is the interrupt's note. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
 
 ## Progress: `ConsumerCursors`
 

@@ -526,6 +526,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
                 turn: if kind == "turn" { 0 } else { 3 },
                 last_stop: Some(StopReason::EndTurn),
                 last_usage: None,
+                interrupted: false,
             }))])
             .await
             .unwrap();
@@ -623,6 +624,7 @@ fn checkpoint_serialization_requires_all_runtime_metadata() {
         turn: 0,
         last_stop: None,
         last_usage: None,
+        interrupted: false,
     }));
     let value = serde_json::to_value(Record { seq: 1, ts_millis: 1, event: checkpoint }).unwrap();
     assert!(serde_json::from_value::<Record>(value.clone()).is_ok());

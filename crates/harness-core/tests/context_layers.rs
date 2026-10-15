@@ -299,7 +299,7 @@ async fn a_cancel_or_an_interrupt_ends_a_context_layer_that_ignores_it() {
             handle.cancel();
             Error::Cancelled
         } else {
-            handle.interrupt();
+            handle.interrupt(None);
             Error::Interrupted
         };
         assert_eq!(handle.join().await.unwrap().text(), expected.to_string());

@@ -600,6 +600,7 @@ async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsuppor
             turn: 0,
             last_stop: None,
             last_usage: None,
+            interrupted: false,
         }))
     };
     db.append(&[checkpoint(1), event(agent)]).await.unwrap();

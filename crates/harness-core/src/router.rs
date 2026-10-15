@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 
 use crate::cancel::CancelScope;
+use crate::content::Content;
 use crate::error::Error;
 use crate::error::Result;
 use crate::id::AgentId;
@@ -131,10 +132,10 @@ impl Router {
         Ok(())
     }
 
-    /// Interrupt the work agent `to` has in progress. Fails with [`Error::UnknownAgent`] when no
-    /// agent is running at `to`.
-    pub(crate) fn interrupt(&self, to: AgentId) -> Result<()> {
-        self.control(to)?.interrupts.interrupt();
+    /// Interrupt the work agent `to` has in progress, with `note`. Fails with
+    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    pub(crate) fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
+        self.control(to)?.interrupts.interrupt(note);
         Ok(())
     }
 }

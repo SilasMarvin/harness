@@ -5,13 +5,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentHandle;
+use harness_core::AgentId;
+use harness_core::AgentSpawned;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Journal;
+use harness_core::Lineage;
 use harness_core::Message;
+use harness_core::MessageAppended;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
+use harness_core::StopReason;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
 use harness_policies::StructuredOutput;
@@ -69,6 +76,37 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
     answered.join().await.unwrap();
     let resumed = harness.resume(answered.id(), report()).execute().await;
     assert!(finished(resumed).await.starts_with("Answered("));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_ending_in_a_cut_off_reply_starts_interrupted() {
+    let journal = Arc::new(MemoryJournal::new());
+    let id = AgentId::new();
+    let appended = |message: Message, stop: Option<StopReason>| {
+        let message = Arc::new(message);
+        Arc::new(Event::from(MessageAppended { agent: id, message, usage: None, stop }))
+    };
+    let spawned = AgentSpawned {
+        agent: id,
+        lineage: Lineage::root(),
+        policy: "Chat".into(),
+        name: None,
+        resumed: false,
+        tool_use: None,
+    };
+    journal
+        .append(&[
+            Arc::new(spawned.into()),
+            appended(Message::user("go"), None),
+            appended(Message::assistant("par"), Some(StopReason::Interrupted)),
+        ])
+        .await
+        .unwrap();
+    let harness = Harness::builder(journal).build();
+    assert_eq!(finished(harness.resume(id, report()).execute().await).await, "Interrupted");
+    let resumed = harness.resume(id, report()).prompt("again").execute().await;
+    assert_eq!(finished(resumed).await, "Pending { restored: false }");
     harness.shutdown().await;
 }
 

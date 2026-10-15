@@ -579,10 +579,10 @@ impl Endpoint {
     }
 
     /// Interrupt the work agent `to` has in progress, without ending the agent, as
-    /// [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does. Fails with
+    /// [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`. Fails with
     /// [`Error::UnknownAgent`] when no agent is running at `to`.
-    pub fn interrupt(&self, to: AgentId) -> Result<()> {
-        self.mailbox.router().interrupt(to)
+    pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
+        self.mailbox.router().interrupt(to, note)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with

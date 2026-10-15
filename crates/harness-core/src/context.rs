@@ -60,10 +60,28 @@ pub struct Cx {
     stop: Option<CancellationToken>,
 }
 
-/// One model call: its id within the agent, and the attempts the model terminal has made at it.
+/// One model call: its id within the agent, the attempts the model terminal has made at it, and
+/// the text its latest attempt has streamed.
 pub(crate) struct CallState {
     id: u64,
     attempts: AtomicU32,
+    /// The latest attempt started, and the text it has streamed so far.
+    streamed: parking_lot::Mutex<(u32, String)>,
+}
+
+impl CallState {
+    /// Add `text`, streamed by `attempt`, unless a later attempt has started.
+    pub(crate) fn streamed(&self, attempt: u32, text: &str) {
+        let mut streamed = self.streamed.lock();
+        if streamed.0 == attempt {
+            streamed.1.push_str(text);
+        }
+    }
+
+    /// The text the latest attempt streamed.
+    pub(crate) fn take_streamed(&self) -> String {
+        std::mem::take(&mut self.streamed.lock().1)
+    }
 }
 
 pub(crate) struct CxInner {
@@ -151,7 +169,8 @@ impl Cx {
     /// A `Cx` for a new model call, with the call's id.
     pub(crate) fn for_call(&self) -> (Cx, u64) {
         let id = self.inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        let call = Arc::new(CallState { id, attempts: AtomicU32::new(0) });
+        let streamed = parking_lot::Mutex::new((0, String::new()));
+        let call = Arc::new(CallState { id, attempts: AtomicU32::new(0), streamed });
         let cx = Cx { call: Some(call), tool_use: None, spawn_scope: None, ..self.clone() };
         (Cx { tool_depth: 0, ..cx }, id)
     }
@@ -176,12 +195,19 @@ impl Cx {
     }
 
     /// The id of the model call this `Cx` belongs to, as reported by its events, and its next
-    /// attempt number, counting this one. `(0, 1)` outside a model call.
+    /// attempt number, counting this one, which becomes the call's latest attempt. `(0, 1)`
+    /// outside a model call.
     pub(crate) fn next_attempt(&self) -> (u64, u32) {
-        match &self.call {
-            Some(call) => (call.id, call.attempts.fetch_add(1, Ordering::SeqCst) + 1),
-            None => (0, 1),
-        }
+        let Some(call) = &self.call else { return (0, 1) };
+        let mut streamed = call.streamed.lock();
+        let attempt = call.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        *streamed = (attempt, String::new());
+        (call.id, attempt)
+    }
+
+    /// The model call this `Cx` was handed to middleware for.
+    pub(crate) fn call_state(&self) -> Option<&Arc<CallState>> {
+        self.call.as_ref()
     }
 
     /// The id of the tool use this `Cx` was handed to a tool for; `None` outside a tool call. A
@@ -247,10 +273,10 @@ impl Cx {
     }
 
     /// Interrupt the work agent `to`, which may be this agent, has in progress, without ending
-    /// the agent, as [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does. Fails with
-    /// [`Error::UnknownAgent`] when no agent is running at `to`.
-    pub fn interrupt(&self, to: AgentId) -> Result<()> {
-        self.inner.rt.router.interrupt(to)
+    /// the agent, as [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`.
+    /// Fails with [`Error::UnknownAgent`] when no agent is running at `to`.
+    pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
+        self.inner.rt.router.interrupt(to, note)
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is

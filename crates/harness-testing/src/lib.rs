@@ -84,6 +84,8 @@ struct Reply {
     tool_uses: Vec<ToolUse>,
     usage: Usage,
     stop: Option<StopReason>,
+    /// Stream this many characters of the text, then never finish.
+    stall_after: Option<usize>,
 }
 
 impl Step {
@@ -143,6 +145,17 @@ impl Step {
         self
     }
 
+    /// Stream the first `chars` characters of this reply's text, one delta per character, then
+    /// never finish: the call runs until it is stopped.
+    ///
+    /// # Panics
+    ///
+    /// On an error step.
+    pub fn stall_after(mut self, chars: usize) -> Self {
+        self.reply_mut("stall_after").stall_after = Some(chars);
+        self
+    }
+
     /// Hold this step until `ready` completes: the call's stream yields nothing before then. The
     /// call's request is recorded when the call is made.
     pub fn after(mut self, ready: impl Future<Output = ()> + Send + 'static) -> Self {
@@ -179,6 +192,7 @@ impl Step {
                 tool_uses,
                 usage: Usage::default(),
                 stop: None,
+                stall_after: None,
             }),
             gate: None,
         }
@@ -192,18 +206,33 @@ impl Step {
     }
 
     fn into_stream(self) -> BoxStream<'static, ProviderEvent> {
-        let events = futures::stream::iter(Self::events(self.kind));
+        let events = match Self::stalled(&self.kind) {
+            Some(streamed) => {
+                futures::stream::iter(streamed).chain(futures::stream::pending()).boxed()
+            }
+            None => futures::stream::iter(Self::events(self.kind)).boxed(),
+        };
         match self.gate {
             None => events.boxed(),
             Some(Gate(ready)) => ready.map(|()| events).flatten_stream().boxed(),
         }
     }
 
-    fn events(kind: StepKind) -> Vec<ProviderEvent> {
-        let Reply { text, streamed, input_piece, tool_uses, usage, stop } = match kind {
-            StepKind::Error(error) => return vec![ProviderEvent::Error(error)],
-            StepKind::Reply(reply) => reply,
+    /// The deltas a reply that stalls streams.
+    fn stalled(kind: &StepKind) -> Option<Vec<ProviderEvent>> {
+        let StepKind::Reply(Reply { text, stall_after: Some(chars), .. }) = kind else {
+            return None;
         };
+        let text = text.as_deref().unwrap_or_default().chars().take(*chars);
+        Some(text.map(|c| ProviderEvent::Delta(Delta::Text(c.into()))).collect())
+    }
+
+    fn events(kind: StepKind) -> Vec<ProviderEvent> {
+        let Reply { text, streamed, input_piece, tool_uses, usage, stop, stall_after: _ } =
+            match kind {
+                StepKind::Error(error) => return vec![ProviderEvent::Error(error)],
+                StepKind::Reply(reply) => reply,
+            };
         let mut events = Vec::new();
         let mut content: Content = Vec::new();
         if let Some(text) = text.filter(|t| !t.is_empty()) {
@@ -653,6 +682,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_step_streams_its_first_characters_and_never_finishes() {
+        let provider = ScriptedProvider::new([Step::text("hello world").stall_after(5)]);
+        let mut stream = provider.complete(request("a"));
+        let mut text = String::new();
+        for _ in 0..5 {
+            match stream.next().now_or_never() {
+                Some(Some(ProviderEvent::Delta(Delta::Text(t)))) => text.push_str(&t),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(text, "hello");
+        assert!(stream.next().now_or_never().is_none());
+    }
+
+    #[test]
     fn a_tool_input_streams_in_pieces_that_concatenate_to_its_json() {
         let input = serde_json::json!({"path": "a/b"});
         let step = Step::tool_call("t1", "read", input.clone()).streamed(NonZeroUsize::new(4));
@@ -675,7 +719,8 @@ mod tests {
 
     #[test]
     fn a_reply_setter_on_an_error_step_panics() {
-        let setters: [fn(Step) -> Step; 4] = [
+        let setters: [fn(Step) -> Step; 5] = [
+            |step| step.stall_after(1),
             |step| step.with_text("x"),
             |step| step.streamed(None),
             |step| step.usage(Usage::default()),

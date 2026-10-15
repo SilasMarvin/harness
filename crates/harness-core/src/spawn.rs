@@ -156,10 +156,10 @@ fn first_lineage(records: &[Record]) -> Lineage {
 
 /// The history, latest reply, turn count and repair to resume from.
 fn resume_context(records: &[Record], agent: AgentId) -> Result<Resume> {
-    let Replay { history, last_reply, turn } = replay(records, Some(agent))?;
+    let Replay { history, last_reply, turn, interrupted } = replay(records, Some(agent))?;
     let repair = interrupted_results(agent, &history)?.map(Arc::new);
     let through = records.iter().map(|r| r.seq).max().unwrap_or(0);
-    Ok(Resume { history, repair, last_reply, turn, through })
+    Ok(Resume { history, repair, last_reply, turn, interrupted, through })
 }
 
 /// Fails if `agent`'s journal holds anything after record `through`, the last one a resume read,
@@ -239,12 +239,13 @@ fn interrupted_results(agent: AgentId, history: &[Arc<Message>]) -> Result<Optio
 }
 
 /// A resumed agent's journaled history, the message answering tool uses it left unanswered, its
-/// latest reply, and its turn count.
+/// latest reply, its turn count, and whether its latest work ended in an interrupt.
 struct Resume {
     history: Vec<Arc<Message>>,
     repair: Option<Arc<Message>>,
     last_reply: Option<LastReply>,
     turn: u32,
+    interrupted: bool,
     /// The sequence of the last record read.
     through: u64,
 }
@@ -283,12 +284,13 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, repair, last_reply, resumed_turn, resumed_through) = match resume {
-        Some(Resume { history, repair, last_reply, turn, through }) => {
-            (Some(history), repair, last_reply, Some(turn), Some(through))
-        }
-        None => (None, None, None, None, None),
-    };
+    let (resumed, repair, last_reply, resumed_turn, resumed_through, resumed_interrupted) =
+        match resume {
+            Some(Resume { history, repair, last_reply, turn, interrupted, through }) => {
+                (Some(history), repair, last_reply, Some(turn), Some(through), interrupted)
+            }
+            None => (None, None, None, None, None, false),
+        };
     let req = SpawnReq {
         agent,
         seed,
@@ -297,6 +299,7 @@ async fn run_spawn(
         last_reply,
         resumed_turn,
         resumed_through,
+        resumed_interrupted,
         lineage: parent.lineage,
         tool_use: parent.tool_use,
         live_agents,

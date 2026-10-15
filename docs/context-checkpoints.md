@@ -17,7 +17,7 @@ What to keep is the caller's decision. Core does not require keeping system mess
 
 A checkpoint is a self-contained snapshot: it holds every message it keeps, so a resume needs nothing before it, and records before it are never read again. The cost is that each checkpoint writes the whole kept history again, images included. Layers should therefore change the history rarely, in steps, rather than a little on every request.
 
-The turn counter, `Cx::turn`, counts assistant messages over the agent's life. A checkpoint does not reset it, and a resume restores it from the checkpoint.
+The turn counter, `Cx::turn`, counts assistant messages over the agent's life. A checkpoint does not reset it, and a resume restores it from the checkpoint. A checkpoint also keeps whether the agent's latest work ended in an interrupt (`Session::interrupted`).
 
 A checkpoint is written before it is adopted. If the write fails, or its future is dropped mid-write, the session refuses further journaling and sampling: the checkpoint may or may not have committed, so only the journal knows the true history. Resume the agent to continue.
 

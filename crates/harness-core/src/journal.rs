@@ -41,8 +41,8 @@ impl Record {
     }
 }
 
-/// Durable storage for agents' durable events: spawn, message, and finish events, and custom events
-/// recorded with [`Cx::record`](crate::Cx::record).
+/// Durable storage for agents' durable events: spawn, message, interrupt, and finish events, and
+/// custom events recorded with [`Cx::record`](crate::Cx::record).
 ///
 /// The runtime appends each durable event when it happens and waits for `append` to return before
 /// the agent takes its next step, so an implementation must not return until the events are
@@ -184,12 +184,13 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
     })
 }
 
-/// An agent's model context rebuilt from its records: its history, latest reply and lifetime turn
-/// count.
+/// An agent's model context rebuilt from its records: its history, latest reply, lifetime turn
+/// count, and whether its latest work ended in an interrupt with nothing appended since.
 pub(crate) struct Replay {
     pub(crate) history: Vec<Arc<Message>>,
     pub(crate) last_reply: Option<LastReply>,
     pub(crate) turn: u32,
+    pub(crate) interrupted: bool,
 }
 
 /// Rebuild the model context of `agent`, or of the agent the first message or checkpoint belongs
@@ -201,11 +202,18 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
     let mut history = Vec::new();
     let mut last_reply = None;
     let mut turn = 0_u32;
+    let mut interrupted = false;
     for record in records {
-        if let Event::MessageAppended(appended) = &*record.event {
+        if let Event::Interrupted(interrupt) = &*record.event {
+            if !owned_by(interrupt.agent) {
+                return Err(Error::Journal("foreign interrupt in agent journal".into()));
+            }
+            interrupted = true;
+        } else if let Event::MessageAppended(appended) = &*record.event {
             if !owned_by(appended.agent) {
                 return Err(Error::Journal("foreign message in agent journal".into()));
             }
+            interrupted = false;
             if appended.message.role == Role::Assistant {
                 turn = turn
                     .checked_add(1)
@@ -243,9 +251,10 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
                 restored_reply(message, stop, checkpoint.last_usage.unwrap_or_default())
             });
             history = checkpoint.messages.clone();
+            interrupted = checkpoint.interrupted;
         }
     }
-    Ok(Replay { history, last_reply, turn })
+    Ok(Replay { history, last_reply, turn, interrupted })
 }
 
 fn restored_reply(message: Arc<Message>, stop: StopReason, usage: Usage) -> LastReply {

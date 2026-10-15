@@ -153,7 +153,7 @@ impl Tool for Interrupt {
     async fn call(&self, input: Target, cx: Cx) -> Result<String, ToolError> {
         let (arena, me) = (&self.0, me(&self.0, &cx)?);
         let target = target(arena, &input.target)?;
-        cx.interrupt(target.id)?;
+        cx.interrupt(target.id, None)?;
         arena.state().log(format!("✋ {} interrupted {}", me.name, target.name));
         Ok(format!("interrupted {}", target.name))
     }

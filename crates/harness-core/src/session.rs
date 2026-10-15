@@ -25,6 +25,7 @@ use crate::error::ToolError;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
 use crate::event::Event;
+use crate::event::Interrupted;
 use crate::event::MessageAppended;
 use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
@@ -47,7 +48,9 @@ use crate::provider::AgentUsage;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::provider::Request;
+use crate::provider::StopReason;
 use crate::provider::ToolChoice;
+use crate::provider::Usage;
 use crate::router::AGENT_TASK;
 use crate::runtime::run_tool_chain;
 use crate::tool::ToolSet;
@@ -82,8 +85,19 @@ pub struct Session {
     /// An append is being journaled. Still set when a session method is called, it means an
     /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
+    /// See [`interrupted`](Self::interrupted).
+    pub(crate) interrupted: bool,
     /// What this run's model calls have used, shared with the agent's handle.
     pub(crate) usage: Arc<parking_lot::Mutex<AgentUsage>>,
+}
+
+/// A message an interrupt left in the history: a `cancelled` tool result, or a cut-off reply.
+pub(crate) struct Left {
+    message: Arc<Message>,
+    /// The stop reason of a cut-off reply.
+    stop: Option<StopReason>,
+    /// The tool call a tool result completes.
+    completed: Option<ToolCallCompleted>,
 }
 
 /// A copy of an agent's history, published by its session after every append.
@@ -128,6 +142,14 @@ impl Session {
         &self.tools
     }
 
+    /// Whether the agent's latest work ended in an interrupt that a session call reported, and
+    /// nothing has been appended to the history since. It becomes true when the interrupt is
+    /// journaled and false at the next append. A resumed agent reads it from its journal, and a
+    /// resume that brings a seed clears it.
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
+    }
+
     /// Append `message` to the history. Returns once the message is journaled; a failed write is an
     /// [`Error::Journal`] and leaves the history unchanged.
     ///
@@ -138,6 +160,7 @@ impl Session {
         if message.role != Role::Tool {
             self.check_answered()?;
         }
+        self.record_interrupts(Vec::new()).await?;
         self.append(message, None).await?;
         self.publish_snapshot();
         Ok(())
@@ -159,6 +182,7 @@ impl Session {
     pub async fn checkpoint_context(&mut self, replacement: Vec<Arc<Message>>) -> Result<()> {
         self.check_consistent()?;
         self.check_answered()?;
+        self.record_interrupts(Vec::new()).await?;
         let ends_with_reply = self.ends_with_reply();
         // The reply the history ends with, which must stay a reply at the end.
         let final_reply = self.last_reply.as_ref().filter(|_| ends_with_reply).map(|r| &r.outcome);
@@ -179,6 +203,7 @@ impl Session {
             turn: self.cx.turn(),
             last_usage: final_reply.map(|o| o.usage),
             last_stop,
+            interrupted: self.interrupted,
         };
         self.appending = true;
         self.cx.inner.writer.record(&self.cx.inner.rt, vec![Arc::new(event.into())]).await?;
@@ -222,6 +247,7 @@ impl Session {
         let recorded = self.cx.inner.writer.record(&self.cx.inner.rt, vec![event]).await;
         recorded?;
         self.appending = false;
+        self.interrupted = false;
         if reply.is_some() {
             self.last_reply = reply;
         }
@@ -229,6 +255,67 @@ impl Session {
             self.cx.inner.turn.store(turn, std::sync::atomic::Ordering::SeqCst);
         }
         self.history.push(message);
+        Ok(())
+    }
+
+    /// Journal the interrupts reported and not yet journaled, after `left`, in one append: for
+    /// each, its note as a user message if it has one, then an [`Interrupted`] event. Without
+    /// `left`, the interrupts wait while tool uses are unanswered, so a note never comes between
+    /// a tool use and its results.
+    pub(crate) async fn record_interrupts(&mut self, left: Vec<Left>) -> Result<()> {
+        let interrupts = self.cx.inner.interrupts.clone();
+        if left.is_empty() && (!interrupts.has_reported() || self.check_answered().is_err()) {
+            return Ok(());
+        }
+        self.check_consistent()?;
+        let agent = self.cx.agent_id();
+        let mut turn = self.cx.turn();
+        let mut appended = Vec::new();
+        let mut events: Vec<Arc<Event>> = Vec::new();
+        let mut reply = None;
+        let mut completed = Vec::new();
+        for left in left {
+            if left.message.role == Role::Assistant {
+                turn = turn
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?;
+            }
+            if let Some(stop) = &left.stop {
+                let outcome = Outcome::new(left.message.clone(), stop.clone(), Usage::default());
+                reply = Some(LastReply { outcome, measures_context: false });
+            }
+            let message = left.message.clone();
+            events.push(Arc::new(
+                MessageAppended { agent, message, usage: None, stop: left.stop }.into(),
+            ));
+            appended.push(left.message);
+            completed.extend(left.completed);
+        }
+        let reported = interrupts.take_reported();
+        let interrupted = !reported.is_empty();
+        for note in reported {
+            if let Some(note) = &note {
+                let message = Arc::new(Message::new(Role::User, clone_content(note)));
+                let event =
+                    MessageAppended { agent, message: message.clone(), usage: None, stop: None };
+                events.push(Arc::new(event.into()));
+                appended.push(message);
+            }
+            events.push(Arc::new(Interrupted { agent, note: note.is_some() }.into()));
+        }
+        self.appending = true;
+        self.cx.inner.writer.record(&self.cx.inner.rt, events).await?;
+        self.appending = false;
+        self.history.extend(appended);
+        self.cx.inner.turn.store(turn, std::sync::atomic::Ordering::SeqCst);
+        if reply.is_some() {
+            self.last_reply = reply;
+        }
+        self.interrupted = interrupted;
+        self.publish_snapshot();
+        for completed in completed {
+            self.cx.telemetry(completed);
+        }
         Ok(())
     }
 
@@ -253,6 +340,7 @@ impl Session {
     pub async fn build_request(&mut self) -> Result<Request> {
         self.check_consistent()?;
         self.check_answered()?;
+        self.record_interrupts(Vec::new()).await?;
         let work = self.cx.inner.interrupts.current();
         let call = work.token.child_token();
         let (cx, scope) = self.cx.clone().stopped_by(call.clone()).scoped();
@@ -265,6 +353,9 @@ impl Session {
         let replacement = self.until_stopped(&work, &call, context).await;
         scope.close().await;
         self.report(&work, &replacement);
+        if let Err(Error::Interrupted) = replacement {
+            self.record_interrupts(Vec::new()).await?;
+        }
         let replacement = replacement?;
         if replacement.len() != self.history.len()
             || !replacement.iter().zip(&self.history).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -376,8 +467,11 @@ impl Session {
 
     /// One model call through the model chain. The reply is appended to the history, journaled
     /// with the call's usage first, before this returns, and that append advances the turn
-    /// counter. A call that fails, is cancelled, or is interrupted appends nothing and counts no
-    /// turn; an interrupted one fails with [`Error::Interrupted`].
+    /// counter. A call that fails or is cancelled appends nothing and counts no turn. An
+    /// interrupted call fails with [`Error::Interrupted`] after appending the text it had
+    /// streamed, if any, as a reply stopped [`StopReason::Interrupted`], which counts a turn. That
+    /// reply is built from the latest attempt's text deltas, without the model middleware, and is
+    /// journaled without usage.
     ///
     /// The tools `request` lets the model call bind the reply: [`dispatch`](Self::dispatch) runs
     /// only those of its tool uses. They are the tools `request` lists, none under
@@ -390,6 +484,7 @@ impl Session {
     pub async fn call(&mut self, request: Request) -> Result<Outcome> {
         self.check_consistent()?;
         self.check_answered()?;
+        self.record_interrupts(Vec::new()).await?;
         let turn = Some(
             self.cx
                 .turn()
@@ -398,12 +493,22 @@ impl Session {
         );
         let measured = holds_history(&request, &self.history);
         let (cx, call) = self.cx.for_call();
+        let state = cx.call_state().cloned();
         self.started(call, turn);
         let result = match self.run_model_chain(request, cx).await {
             Ok(outcome) => self.append_reply(&outcome, measured).await.map(|()| outcome),
             Err(e) => Err(e),
         };
         self.ended(call, turn, &result);
+        if let Err(Error::Interrupted) = result {
+            let text = state.map(|state| state.take_streamed()).unwrap_or_default();
+            let cut_off = (!text.is_empty()).then(|| Left {
+                message: Arc::new(Message { role: Role::Assistant, content: text_content(text) }),
+                stop: Some(StopReason::Interrupted),
+                completed: None,
+            });
+            self.record_interrupts(cut_off.into_iter().collect()).await?;
+        }
         result
     }
 
@@ -506,7 +611,8 @@ impl Session {
         }
     }
 
-    /// Start the agent's next unit of work if `work` was interrupted and `result` reports it.
+    /// Start the agent's next unit of work if `work` was interrupted and `result` reports it,
+    /// reporting the interrupt.
     fn report<T>(&self, work: &Work, result: &Result<T>) {
         if matches!(result, Err(Error::Interrupted)) && work.token.is_cancelled() {
             self.cx.inner.interrupts.end(work);
@@ -552,6 +658,7 @@ impl Session {
     /// then their sub-agents are only cancelled; the agent waits for them when it finishes.
     pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {
         self.check_consistent()?;
+        self.record_interrupts(Vec::new()).await?;
         let calls = self.unanswered_tool_uses();
         if calls.is_empty() {
             return Ok(());
@@ -629,21 +736,25 @@ impl Session {
         if let Some(e) = failure {
             return Err(e);
         }
+        let unanswered = calls.iter().zip(answered).filter(|(_, answered)| !answered);
+        let unanswered: Vec<&ToolUse> = unanswered.map(|(call, _)| call).collect();
+        if work.token.is_cancelled() && !self.cx.inner.scope.is_cancelled() {
+            self.cx.inner.interrupts.end(&work);
+            let cancelled =
+                |call: &&ToolUse| self.tool_result(call, text_content("cancelled"), true);
+            let left = unanswered.iter().map(cancelled).collect();
+            self.record_interrupts(left).await?;
+            return Err(Error::Interrupted);
+        }
         // A shutdown is not a decision about this call; a resumed agent reads `INTERRUPTED`, as
         // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
             Some(CancelCause::ShutDown) => INTERRUPTED,
             _ => "cancelled",
         };
-        for (call, answered) in calls.iter().zip(answered) {
-            if !answered {
-                let content: Content = vec![Box::new(Text { text: stopped.into() })];
-                self.append_tool_result(call, content, true).await?;
-            }
-        }
-        if work.token.is_cancelled() && !self.cx.inner.scope.is_cancelled() {
-            self.cx.inner.interrupts.end(&work);
-            return Err(Error::Interrupted);
+        for call in unanswered {
+            let content: Content = vec![Box::new(Text { text: stopped.into() })];
+            self.append_tool_result(call, content, true).await?;
         }
         Err(Error::Cancelled)
     }
@@ -684,6 +795,14 @@ impl Session {
         content: Content,
         is_error: bool,
     ) -> Result<()> {
+        let Left { message, completed, .. } = self.tool_result(call, content, is_error);
+        self.push(message).await?;
+        self.cx.telemetry(completed.expect("a tool result completes its call"));
+        Ok(())
+    }
+
+    /// A tool message holding `content` as the result of `call`.
+    fn tool_result(&self, call: &ToolUse, content: Content, is_error: bool) -> Left {
         let completed = ToolCallCompleted {
             agent: self.cx.agent_id(),
             tool_use: call.id.clone(),
@@ -692,9 +811,8 @@ impl Session {
             is_error,
         };
         let result = ToolResult { id: call.id.clone(), content, is_error };
-        self.push(Message::tool_results(vec![result])).await?;
-        self.cx.telemetry(completed);
-        Ok(())
+        let message = Arc::new(Message::tool_results(vec![result]));
+        Left { message, stop: None, completed: Some(completed) }
     }
 
     /// The next delivery to this agent's inbox, waiting for one. Fails with [`Error::Closed`]

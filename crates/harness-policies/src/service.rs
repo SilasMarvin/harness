@@ -32,8 +32,9 @@ use crate::start;
 /// is skipped with [`Session::discard`].
 ///
 /// Input the model has yet to answer when the service starts ([`Start::Pending`]), such as a
-/// prompt, is served before any delivery, as a delivery is. A history with no input, or ending in
-/// an answer or a failed reply, is not served.
+/// prompt, is served before any delivery, as a delivery is. A history with no input, ending in an
+/// answer or a failed reply, or whose latest work was interrupted ([`Start::Interrupted`]), is not
+/// served.
 ///
 /// Input whose serving fails does not end the service, and neither does an interrupt
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
@@ -85,9 +86,9 @@ impl Policy for Service {
         let mut last_answer = match start(session) {
             Start::NoInput => None,
             Start::Answered(answer) => Some(answer),
-            // A reply that stopped short was reported when its turn failed. It is not an answer,
-            // and asking again would repeat the turn.
-            Start::Failed(_) => None,
+            // A reply that stopped short, or an interrupt, was reported when its turn failed. It
+            // is not an answer, and asking again would repeat the turn.
+            Start::Failed(_) | Start::Interrupted => None,
             Start::Pending { .. } => match self.inner.run(session).await {
                 Ok(answer) => Some(answer),
                 Err(e) if can_serve_past(&e) => None,

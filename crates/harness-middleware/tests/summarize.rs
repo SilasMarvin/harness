@@ -479,7 +479,7 @@ async fn an_interrupt_cancels_the_summary_and_keeps_the_history() {
         .await
         .unwrap();
     started.notified().await;
-    handle.interrupt();
+    handle.interrupt(None);
     assert_eq!(handle.join().await.unwrap().text(), Error::Interrupted.to_string());
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     let kept = serde_json::to_value(&handle.snapshot().history).unwrap();

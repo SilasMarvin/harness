@@ -81,7 +81,9 @@ impl Policy for Chat {
             Start::NoInput => Err(needs_prompt(session, "Chat")),
             Start::Answered(answer) => Ok(answer),
             Start::Failed(stop) => Err(Error::UnexpectedStop(stop)),
-            Start::Pending { .. } => run_until_end_turn(session, &self.turns, |_| {}).await,
+            Start::Pending { .. } | Start::Interrupted => {
+                run_until_end_turn(session, &self.turns, |_| {}).await
+            }
         }
     }
 }
@@ -158,7 +160,8 @@ impl<'a> TurnLoop<'a> {
     /// uses, whatever the stop reason. `EndTurn` and `StopSequence` finish. A reply with tool uses
     /// continues, so the model sees their results, and so does `Pause`. `MaxTokens` does what
     /// [`Turns::on_max_tokens`] says. `Refusal`, `Other`, and a `ToolUse` stop with no tool uses
-    /// fail with [`Error::UnexpectedStop`]. A step that would continue once the run has made
+    /// fail with [`Error::UnexpectedStop`], and `Interrupted` with [`Error::Interrupted`]. A step
+    /// that would continue once the run has made
     /// [`Turns::max_turns`] model calls fails with [`Error::BudgetExceeded`] naming `turns`.
     pub async fn next_action(
         &mut self,
@@ -209,6 +212,7 @@ pub enum Action {
 /// How a reply with stop reason `stop` reads, `MaxTokens` aside.
 fn action(stop: &StopReason, used_tools: bool) -> Result<Action> {
     match stop {
+        StopReason::Interrupted => Err(Error::Interrupted),
         StopReason::MaxTokens | StopReason::Refusal | StopReason::Other(_) => {
             Err(Error::UnexpectedStop(stop.clone()))
         }
@@ -227,7 +231,8 @@ pub enum Start {
     /// The history ends with a model reply that finished: its stop reason is `EndTurn` or
     /// `StopSequence`, and it has no tool uses.
     Answered(Arc<Message>),
-    /// The model has more to do: the history ends with anything but a finished or failed reply.
+    /// The model has more to do: the history ends with anything but a finished or failed reply,
+    /// and its latest work was not interrupted.
     Pending {
         /// This spawn added nothing but system messages after the [restored](Session::restored)
         /// history.
@@ -236,6 +241,9 @@ pub enum Start {
     /// The history ends with a model reply that stopped short: its stop reason is `MaxTokens`,
     /// `Refusal`, `Other`, or a `ToolUse` with no tool uses.
     Failed(StopReason),
+    /// The history's latest work ended in an interrupt and nothing was added since
+    /// ([`Session::interrupted`]), or it ends with a reply an interrupt cut off.
+    Interrupted,
 }
 
 /// Classify the history `session` holds, as a policy does when it starts: whether it has input,
@@ -245,9 +253,15 @@ pub fn start(session: &Session) -> Start {
     if history.iter().all(|m| m.role == Role::System) {
         return Start::NoInput;
     }
+    if session.interrupted() {
+        return Start::Interrupted;
+    }
     if let (Some(last), Some(reply)) = (history.last(), session.last_reply())
         && Arc::ptr_eq(last, &reply.outcome.message)
     {
+        if reply.outcome.stop == StopReason::Interrupted {
+            return Start::Interrupted;
+        }
         match action(&reply.outcome.stop, !last.tool_uses().is_empty()) {
             Ok(Action::Finish) => return Start::Answered(last.clone()),
             Ok(Action::Continue) => {}

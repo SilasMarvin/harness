@@ -25,6 +25,9 @@ pub enum StopReason {
     /// The provider paused a long-running turn; calling the model again with the paused message
     /// in history resumes it.
     Pause,
+    /// An interrupt stopped the model while it streamed this reply. The reply holds the text
+    /// streamed until then. Providers never report it.
+    Interrupted,
     /// A stop reason this crate has no variant for, verbatim from the provider.
     Other(String),
 }
@@ -39,6 +42,7 @@ impl StopReason {
             StopReason::StopSequence => "stop_sequence",
             StopReason::Refusal => "refusal",
             StopReason::Pause => "pause",
+            StopReason::Interrupted => "interrupted",
             StopReason::Other(s) => s,
         }
     }
@@ -68,6 +72,7 @@ impl From<String> for StopReason {
             "stop_sequence" => StopReason::StopSequence,
             "refusal" => StopReason::Refusal,
             "pause" => StopReason::Pause,
+            "interrupted" => StopReason::Interrupted,
             _ => StopReason::Other(s),
         }
     }

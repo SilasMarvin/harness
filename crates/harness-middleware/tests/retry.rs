@@ -83,7 +83,7 @@ async fn an_interrupt_during_the_backoff_ends_the_call_without_retrying() {
         Agent::new(provider.clone(), Arc::new(Chat::new(turns()))).layer_model(Arc::new(slow));
     let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptFailed(_)) {}
-    handle.interrupt();
+    handle.interrupt(None);
 
     let result = tokio::time::timeout(Duration::from_secs(5), handle.join()).await.unwrap();
     assert!(matches!(result, Err(harness_core::Error::Interrupted)), "got: {result:?}");
