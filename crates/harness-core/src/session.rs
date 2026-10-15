@@ -837,6 +837,12 @@ impl Session {
         self.inbox.try_recv()
     }
 
+    /// Whether the agent's inbox is closed: it takes no more deliveries, though those queued
+    /// before the close are still received.
+    pub fn inbox_closed(&self) -> bool {
+        self.inbox.is_closed()
+    }
+
     /// Drop `delivery` without handling it, and say so. Subscribers see a [`DeliveryDropped`],
     /// reason [`Withdrawn`](DropReason::Withdrawn) for a request whose sender has stopped waiting
     /// and [`Discarded`](DropReason::Discarded) otherwise. A request whose sender still waits is

@@ -37,7 +37,9 @@ use crate::start;
 /// run, but the model does not see their results. Cancel the agent to stop it at once. An
 /// interrupt ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)) does not end it:
 /// it waits for the next delivery, then goes on with everything the model has not had a turn on.
-/// Its result is the latest assistant message.
+/// An interrupt that lands while its inbox is closed ends it, without the deliveries still
+/// queued: close the inbox, then interrupt, to finish it now. Its result is the latest assistant
+/// message.
 ///
 /// It answers no requests: a delivery sent with [`Cx::request`](harness_core::Cx::request) is
 /// folded in as any other, and its requester waits until its timeout or until the agent finishes.
@@ -121,8 +123,12 @@ impl Policy for Collaborative {
                 continue;
             }
 
-            let request = session.build_request().await?;
-            let outcome = match session.step(request, self.turns.max_tool_concurrency).await {
+            let stepped = match session.build_request().await {
+                Ok(request) => session.step(request, self.turns.max_tool_concurrency).await,
+                Err(e) => Err(e),
+            };
+            let outcome = match stepped {
+                Err(Error::Interrupted) if session.inbox_closed() => break,
                 Err(Error::Interrupted) => {
                     waiting = true;
                     continue;

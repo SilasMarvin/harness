@@ -8,12 +8,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentHandle;
+use harness_core::ContextUpdate;
+use harness_core::ContextUpdateReq;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
+use harness_core::Message;
+use harness_core::Middleware;
+use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Role;
@@ -319,6 +324,93 @@ async fn collaborative_waits_for_a_delivery_after_an_interrupt() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1].messages.last().unwrap().text(), "more");
     check_tool_pairing(&requests[1].messages).unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_then_interrupt_finishes_a_service_now() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let main = harness.endpoint();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([hang_step(), Step::text("unused")]));
+    let service = agent(&provider, Service::new(Arc::new(Chat::new(turns()))), &hang);
+    let mut handle = harness.spawn(service).execute().await.unwrap();
+    let id = handle.id();
+    let ask = |q: &'static str| main.request(id, text_content(q), Duration::MAX);
+    let finish = async {
+        hang.0.notified().await;
+        handle.close();
+        handle.interrupt(None);
+    };
+    let (q1, q2, q3, ()) = tokio::join!(ask("q1"), ask("q2"), ask("q3"), finish);
+
+    let interrupted = Error::Interrupted.to_string();
+    assert!(matches!(q1, Err(Error::ErrorReply(m)) if m == interrupted));
+    assert!(matches!(q2, Err(Error::NoReply(_))), "{q2:?}");
+    assert!(matches!(q3, Err(Error::NoReply(_))), "{q3:?}");
+    assert_eq!(handle.join().await.unwrap().text(), "");
+    assert_eq!(provider.calls(), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_then_interrupt_finishes_collaborative_now() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let main = harness.endpoint();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([hang_step(), Step::text("unused")]));
+    let collaborative = agent(&provider, Collaborative::new(turns()), &hang);
+    let mut handle = harness.spawn(collaborative).prompt("work").execute().await.unwrap();
+    hang.0.notified().await;
+    main.send(handle.id(), text_content("queued")).unwrap();
+    handle.close();
+    handle.interrupt(None);
+
+    handle.join().await.unwrap();
+    assert_eq!(provider.calls(), 1, "the queued delivery is not taken");
+    assert_eq!(result_of(&handle, "h1"), "cancelled");
+    harness.shutdown().await;
+}
+
+/// Interrupts its own agent on its `n`th run, then waits until its call is stopped.
+struct InterruptOn(u32, std::sync::atomic::AtomicU32);
+
+#[async_trait]
+impl Middleware<ContextUpdate> for InterruptOn {
+    async fn handle(
+        &self,
+        req: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> harness_core::Result<Vec<Arc<Message>>> {
+        if self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.0 {
+            req.cx.interrupt(req.cx.agent_id(), None).unwrap();
+            req.cx.cancel_token().cancelled().await;
+            return Err(Error::Cancelled);
+        }
+        next.run(req).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collaborative_survives_an_interrupt_that_stops_build_request() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c1", "echo", json!({"text": "a"})),
+        Step::text("unused"),
+    ]));
+    let interrupt = InterruptOn(2, std::sync::atomic::AtomicU32::new(0));
+    let collaborative = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
+        .tool(Arc::new(EchoTool))
+        .layer_context(Arc::new(interrupt));
+    let mut handle = harness.spawn(collaborative).prompt("go").execute().await.unwrap();
+    journaled_interrupt(&mut events).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(provider.calls(), 1, "it waits for a delivery");
+
+    handle.close();
+    let last = handle.join().await.unwrap();
+    assert_eq!(last.tool_uses()[0].id, "c1");
     harness.shutdown().await;
 }
 

@@ -39,11 +39,14 @@ use crate::start;
 /// Input whose serving fails does not end the service, and neither does an interrupt
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
 /// on: a request it was serving is answered with an error reply, and the service waits for the
-/// next delivery. The errors it serves past are [`Error::Provider`], [`Error::UnexpectedStop`],
-/// [`Error::BudgetExceeded`], [`Error::Policy`], [`Error::UnansweredToolUses`] and
-/// [`Error::Interrupted`]. It ends once its inbox is closed and drained, or on any other error,
-/// such as cancellation, shutdown, or a journal failure. Its result is the last answer it gave.
-/// Cancelled while idle, it fails with [`Error::Cancelled`].
+/// next delivery. An interrupt that lands while its inbox is closed ends it after that reply,
+/// without serving what is still queued: close the inbox, then interrupt, to finish it now. The
+/// deliveries still queued are dropped as at any finish, and their requesters fail with
+/// [`Error::NoReply`]. The errors it serves past are [`Error::Provider`],
+/// [`Error::UnexpectedStop`], [`Error::BudgetExceeded`], [`Error::Policy`],
+/// [`Error::UnansweredToolUses`] and [`Error::Interrupted`]. It ends once its inbox is closed and
+/// drained, or on any other error, such as cancellation, shutdown, or a journal failure. Its result
+/// is the last answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
 pub struct Service {
     inner: Arc<dyn Policy>,
     delivery_content: DeliveryContent,
@@ -91,6 +94,7 @@ impl Policy for Service {
             Start::Failed(_) | Start::Interrupted => None,
             Start::Pending { .. } => match self.inner.run(session).await {
                 Ok(answer) => Some(answer),
+                Err(Error::Interrupted) if session.inbox_closed() => return Ok(answer(None)),
                 Err(e) if can_serve_past(&e) => None,
                 Err(e) => return Err(e),
             },
@@ -132,9 +136,17 @@ impl Policy for Service {
                     Err(e) => cx.reply_error(delivery, e.to_string()),
                 };
             }
+            if matches!(result, Err(Error::Interrupted)) && session.inbox_closed() {
+                break;
+            }
         }
-        Ok(last_answer.unwrap_or_else(|| Arc::new(Message::assistant(""))))
+        Ok(answer(last_answer))
     }
+}
+
+/// The service's result: its last answer, or an empty one.
+fn answer(last: Option<Arc<Message>>) -> Arc<Message> {
+    last.unwrap_or_else(|| Arc::new(Message::assistant("")))
 }
 
 impl std::fmt::Debug for Service {

@@ -219,6 +219,10 @@ impl InboxShared {
         }
     }
 
+    fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
     fn try_recv(&self) -> Result<Option<Delivery>> {
         let mut state = self.state.lock();
         match state.queue.pop_front() {
@@ -382,6 +386,11 @@ impl Inbox {
     /// once the inbox is closed and drained.
     pub(crate) fn try_recv(&self) -> Result<Option<Delivery>> {
         self.shared.try_recv()
+    }
+
+    /// Whether the inbox is closed: it queues no more deliveries.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shared.is_closed()
     }
 }
 
@@ -677,6 +686,16 @@ mod tests {
         assert!(matches!(inbox.recv().await, Err(Error::Closed)));
         assert!(matches!(inbox.try_recv(), Err(Error::Closed)));
         assert!(matches!(inbox.shared.wait_for_delivery().await, Err(Error::Closed)));
+    }
+
+    #[test]
+    fn an_inbox_reads_as_closed_once_closed_with_deliveries_still_queued() {
+        let inbox = Inbox::new();
+        inbox.shared.push(delivery("queued")).unwrap();
+        assert!(!inbox.is_closed());
+        inbox.shared.close();
+        assert!(inbox.is_closed());
+        assert_eq!(inbox.try_recv().unwrap().unwrap().text(), "queued");
     }
 
     #[tokio::test]

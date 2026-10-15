@@ -86,8 +86,7 @@ impl Referee {
         Ok(reply.text())
     }
 
-    /// Make troops past their lifetime finish: their inbox closes, and each call interrupts what
-    /// they are doing, so they end once their queued deliveries are drained.
+    /// Make troops past their lifetime finish: close, then interrupt, so each troop ends now.
     pub fn retire(&self) {
         let ttl = self.arena.rules.ttl;
         let expired: Vec<AgentId> = {
