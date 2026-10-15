@@ -29,7 +29,7 @@ use harness_policies::Chat;
 use harness_policies::StructuredOutput;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
-use harness_tools::EditFileTool;
+use harness_tools::EditTool;
 use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
@@ -106,7 +106,7 @@ pub fn subagent(
             .params(seat.params.clone())
             .tool(Arc::new(ReadFileTool::new(&dir, ReadFileOptions::default()).map_err(tool)?))
             .tool(Arc::new(WriteFileTool::new(&dir, FileOptions::default()).map_err(tool)?))
-            .tool(Arc::new(EditFileTool::new(&dir, FileOptions::default()).map_err(tool)?))
+            .tool(Arc::new(EditTool::new(&dir, FileOptions::default()).map_err(tool)?))
             .tool(Arc::new(BashTool::new(&dir, without_secrets()).map_err(tool)?))
             .layer_tool(Arc::new(Confine(dir)))
             .layer_model(Arc::new(TurnLimit::new(MAX_TURNS).warn_within(5, |left| {

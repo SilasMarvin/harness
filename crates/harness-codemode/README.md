@@ -5,7 +5,7 @@ are async functions in that program, so one call can run many tools, concurrentl
 their results before any of it reaches the model.
 
 ```rust,ignore
-let vm = Arc::new(Vm::new(Limits::default())?); // compile once, during setup
+let vm = Arc::new(Vm::new(VmLimits::default())?); // compile once, during setup
 let code = Arc::new(CodeTool::builder(vm).tool(lookup_customer).tool(list_orders).build()?);
 let agent = Agent::new(provider, policy).tool(code);
 ```
@@ -71,7 +71,7 @@ says whether the program completed and how long it ran, then shows the items in 
 when there are several, and the `console` lines in one block after them. A returned object's
 getters and `toJSON` run once. A program that throws or runs out of time keeps its output: the
 call fails with that output, images included, ending with the error's type, message and stack,
-cut to `Limits::diagnostic_bytes`.
+cut to `VmLimits::max_diagnostic_bytes`.
 
 A program that calls `text("2 orders")` and `console.log("checked", 2)`, then returns
 `{total: 42}`, gives this result, as one text block:
@@ -98,15 +98,15 @@ program then fails.
 
 ## Bounds
 
-Each call runs in a fresh WebAssembly instance, so runs share nothing. `Limits` bounds its time,
+Each call runs in a fresh WebAssembly instance, so runs share nothing. `VmLimits` bounds its time,
 memory, fuel, stack, tool calls and output; the model can only ask for a shorter timeout. The
 description tells the model the timeout and how many calls a run makes and runs at once, and each
-refusal names the limit it hit. A call beyond `max_pending`, or one whose arguments would take the
-calls in flight past `pending_bytes`, waits and starts, in the order the calls were made, as
-earlier ones finish; a call beyond `max_calls`, or whose arguments alone exceed `pending_bytes`,
-is refused. So `Promise.all` over more calls than `max_pending` runs them all, but over more than
+refusal names the limit it hit. A call beyond `max_in_flight`, or one whose arguments would take the
+calls in flight past `max_in_flight_bytes`, waits and starts, in the order the calls were made, as
+earlier ones finish; a call beyond `max_calls`, or whose arguments alone exceed `max_in_flight_bytes`,
+is refused. So `Promise.all` over more calls than `max_in_flight` runs them all, but over more than
 `max_calls` fails at the first call past it, when the calls before it may already have started.
-Waiting calls keep their arguments in the guest's memory, so `pending_bytes` still bounds the
+Waiting calls keep their arguments in the guest's memory, so `max_in_flight_bytes` still bounds the
 arguments the host holds; many large waiting arguments can exhaust the guest's memory and fail the
 run. The program has no filesystem, network, timers or process, but the tools it calls act with
 their own authority: this is not an OS sandbox.

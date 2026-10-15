@@ -6,7 +6,7 @@
 //! - [`MemoryJournal`]: an in-memory journal that can be told to fail.
 //! - [`check_tool_pairing`]: checks that a history is valid provider input with respect to tools.
 //! - [`transcript`]: every message journaled for an agent, ignoring context checkpoints.
-//! - [`drain_bus`]: collects a subscription's events until a number of agents have finished.
+//! - [`drain_events`]: collects a subscription's events until a number of agents have finished.
 //! - [`serve_once`]: a one-request HTTP server that captures the request, for exercising providers.
 
 use std::collections::HashMap;
@@ -52,7 +52,7 @@ use serde_json::Value;
 
 /// One scripted model response.
 ///
-/// A reply with tool calls stops with [`StopReason::ToolUse`]; any other reply stops with
+/// A reply with tool uses stops with [`StopReason::ToolUse`]; any other reply stops with
 /// [`StopReason::EndTurn`]. [`Step::stop`] overrides either.
 #[derive(Clone, Debug)]
 pub struct Step {
@@ -93,17 +93,17 @@ impl Step {
         Self::reply(Some(text.into()), Vec::new())
     }
 
-    pub fn tool_call(id: impl Into<String>, name: impl Into<String>, input: Value) -> Self {
+    pub fn tool_use(id: impl Into<String>, name: impl Into<String>, input: Value) -> Self {
         Self::reply(None, vec![ToolUse { id: id.into(), name: name.into(), input }])
     }
 
-    pub fn tool_calls<I, S, N>(calls: I) -> Self
+    pub fn tool_uses<I, S, N>(uses: I) -> Self
     where
         I: IntoIterator<Item = (S, N, Value)>,
         S: Into<String>,
         N: Into<String>,
     {
-        let tool_uses = calls
+        let tool_uses = uses
             .into_iter()
             .map(|(id, name, input)| ToolUse { id: id.into(), name: name.into(), input })
             .collect();
@@ -121,13 +121,13 @@ impl Step {
         Self { kind: StepKind::Error(error), gate: None }
     }
 
-    /// Put a text block before this reply's tool calls.
+    /// Put a text block before this reply's tool uses.
     ///
     /// # Panics
     ///
     /// On an error step.
-    pub fn with_text(mut self, text: impl Into<String>) -> Self {
-        self.reply_mut("with_text").text = Some(text.into());
+    pub fn text_before(mut self, text: impl Into<String>) -> Self {
+        self.reply_mut("text_before").text = Some(text.into());
         self
     }
 
@@ -553,7 +553,11 @@ pub fn transcript(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>
 
 /// Collect events from `events` until `finished` `AgentFinished` events have been seen or the
 /// subscription ends. Lag markers are collected like any other event. Panics after `timeout`.
-pub async fn drain_bus(mut events: Events, finished: usize, timeout: Duration) -> Vec<Arc<Event>> {
+pub async fn drain_events(
+    mut events: Events,
+    finished: usize,
+    timeout: Duration,
+) -> Vec<Arc<Event>> {
     let drain = async {
         let mut out = Vec::new();
         let mut seen = 0;
@@ -567,7 +571,7 @@ pub async fn drain_bus(mut events: Events, finished: usize, timeout: Duration) -
         out
     };
     tokio::time::timeout(timeout, drain).await.unwrap_or_else(|_| {
-        panic!("drain_bus: timed out after {timeout:?} waiting for {finished} AgentFinished")
+        panic!("drain_events: timed out after {timeout:?} waiting for {finished} AgentFinished")
     })
 }
 
@@ -708,7 +712,7 @@ mod tests {
     #[test]
     fn a_tool_input_streams_in_pieces_that_concatenate_to_its_json() {
         let input = serde_json::json!({"path": "a/b"});
-        let step = Step::tool_call("t1", "read", input.clone()).streamed(NonZeroUsize::new(4));
+        let step = Step::tool_use("t1", "read", input.clone()).streamed(NonZeroUsize::new(4));
         let provider = ScriptedProvider::new([step]);
         let events =
             futures::executor::block_on(provider.complete(request("a")).collect::<Vec<_>>());
@@ -730,7 +734,7 @@ mod tests {
     fn a_reply_setter_on_an_error_step_panics() {
         let setters: [fn(Step) -> Step; 5] = [
             |step| step.stall_after(1),
-            |step| step.with_text("x"),
+            |step| step.text_before("x"),
             |step| step.streamed(None),
             |step| step.usage(Usage::default()),
             |step| step.stop(StopReason::EndTurn),

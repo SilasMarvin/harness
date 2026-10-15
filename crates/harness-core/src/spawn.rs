@@ -45,7 +45,7 @@ use crate::runtime::panic_message;
 use crate::session::LastReply;
 use crate::session::UNKNOWN_OUTCOME;
 use crate::tool::ToolSet;
-use crate::tool::Unanswered;
+use crate::tool::UnansweredCall;
 
 /// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
 /// Cancelling the spawning agent cancels a sub-agent of any lifetime but `Detached`.
@@ -276,7 +276,7 @@ pub(crate) async fn recovered_results(
         let id = tool_use.id.clone();
         let recovered = match tools.get(&tool_use.name) {
             Some(tool) => {
-                let call = Unanswered { agent, tool_use, journal: runtime.journal() };
+                let call = UnansweredCall { agent, tool_use, journal: runtime.journal() };
                 AssertUnwindSafe(async move { tool.recover(call).await }).catch_unwind().await
             }
             None => Ok(None),

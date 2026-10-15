@@ -80,7 +80,7 @@
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> Result<()> {
 //! let provider = Arc::new(ScriptedProvider::new([
-//!     Step::tool_call("call-1", "add", serde_json::json!({"a": 2, "b": 3})),
+//!     Step::tool_use("call-1", "add", serde_json::json!({"a": 2, "b": 3})),
 //!     Step::text("2 + 3 = 5"),
 //! ]));
 //! let policy = UntilDone { max_tool_concurrency: NonZeroUsize::new(4).unwrap() };
@@ -190,5 +190,5 @@ pub use tool::Tool;
 pub use tool::ToolOutput;
 pub use tool::ToolSet;
 pub use tool::ToolValue;
-pub use tool::Unanswered;
+pub use tool::UnansweredCall;
 pub use tool::input_schema_for;

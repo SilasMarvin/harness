@@ -28,7 +28,7 @@ fn description(options: &FileOptions) -> String {
 /// What `edit` takes.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct EditFileInput {
+pub struct EditInput {
     /// File path, absolute or relative to the configured working directory. `.` and `..` are
     /// resolved by name, without following symlinks; no ~ or environment-variable expansion.
     pub file_path: PathBuf,
@@ -41,7 +41,7 @@ pub struct EditFileInput {
 
 /// What `edit` returns.
 #[derive(Serialize, JsonSchema)]
-pub struct EditFileOutput {
+pub struct EditOutput {
     /// The absolute path edited.
     pub path: String,
     /// A unified diff from the original file to the edited one, labelled with the `file_path` the
@@ -53,13 +53,13 @@ pub struct EditFileOutput {
 /// Matching normalizes line endings and falls back to Unicode/whitespace normalization.
 /// File replacement follows the same contract as [`crate::WriteFileTool`]: replacing a file keeps
 /// its Unix owner, group and mode, but not its ACLs, extended attributes or security labels.
-pub struct EditFileTool {
+pub struct EditTool {
     cwd: PathBuf,
     options: FileOptions,
     description: String,
 }
 
-impl EditFileTool {
+impl EditTool {
     /// Creates an editor with an absolute working directory and `options`. A call acts on the
     /// path [`resolve_path`] gives for its `file_path` against the canonical form of `cwd`.
     pub fn new(cwd: impl Into<PathBuf>, options: FileOptions) -> Result<Self, BuildError> {
@@ -69,9 +69,9 @@ impl EditFileTool {
     }
 }
 
-impl Tool for EditFileTool {
-    type Input = EditFileInput;
-    type Output = EditFileOutput;
+impl Tool for EditTool {
+    type Input = EditInput;
+    type Output = EditOutput;
 
     fn name(&self) -> &str {
         "edit"
@@ -81,8 +81,8 @@ impl Tool for EditFileTool {
         &self.description
     }
 
-    async fn call(&self, input: EditFileInput, cx: Cx) -> Result<EditFileOutput, ToolError> {
-        let EditFileInput { file_path, edits } = input;
+    async fn call(&self, input: EditInput, cx: Cx) -> Result<EditOutput, ToolError> {
+        let EditInput { file_path, edits } = input;
         if edits.is_empty() {
             return Err(invalid_arguments("edits must contain at least one replacement"));
         }
@@ -97,7 +97,7 @@ impl Tool for EditFileTool {
             filesystem::atomic_write(&path, updated.as_bytes(), &cancel)?;
             let path = path.display().to_string();
             let diff = unified_diff(&label, &contents, &updated);
-            Ok(EditFileOutput { path, diff })
+            Ok(EditOutput { path, diff })
         })
         .await
     }

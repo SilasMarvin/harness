@@ -30,7 +30,7 @@ fn provider(scripts: Vec<(&str, Vec<Step>)>) -> Arc<ScriptedProvider> {
 }
 
 fn call(name: &str, input: serde_json::Value) -> Step {
-    Step::tool_call(format!("{name}-{}", input), name, input)
+    Step::tool_use(format!("{name}-{}", input), name, input)
 }
 
 fn death(arena: &Arena, name: &str) -> Option<Death> {
@@ -230,7 +230,7 @@ async fn spawns_in_one_reply_respect_the_fan_out() {
     for _ in 0..20 {
         let spawn = |i: u32| (format!("s{i}"), "spawn", json!({"prompt": "go", "detached": false}));
         let provider = provider(vec![
-            ("red-cmd", vec![Step::tool_calls((0..3).map(spawn)), Step::text("spawned")]),
+            ("red-cmd", vec![Step::tool_uses((0..3).map(spawn)), Step::text("spawned")]),
             ("red-1", vec![Step::text("here")]),
             ("red-2", vec![Step::text("here")]),
             ("red-3", vec![Step::text("here")]),

@@ -63,7 +63,7 @@ async fn run(agent: Agent) -> (Result<Arc<Message>>, Vec<Arc<Message>>) {
 async fn step_dispatches_tool_uses_whatever_the_stop_reason() {
     for stop in [StopReason::EndTurn, StopReason::MaxTokens, StopReason::Other("x".into())] {
         let provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(stop.clone()),
+            Step::tool_use("c1", "echo", json!({"text": "hi"})).stop(stop.clone()),
         ]));
         let agent = Agent::new(provider, Arc::new(StepOnce)).tool(Arc::new(EchoTool));
         let (result, history) = run(agent).await;
@@ -163,7 +163,7 @@ fn answer(message: &Message) -> (String, bool) {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_request_binds_which_tool_uses_run() {
     use harness_core::ToolChoice;
-    let echo = || Step::tool_call("c1", "echo", json!({"text": "x"}));
+    let echo = || Step::tool_use("c1", "echo", json!({"text": "x"}));
     let tools = |agent: Agent| agent.tool(Arc::new(EchoTool)).tool(Arc::new(Noop));
     let shaped = |shape| {
         tools(Agent::new(
@@ -247,7 +247,7 @@ async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
     }
 
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", json!({"text": "hi"})),
+        Step::tool_use("c1", "echo", json!({"text": "hi"})),
         Step::text("never"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(CallTwice)).tool(Arc::new(EchoTool));
@@ -315,7 +315,7 @@ async fn a_failed_call_counts_no_turn_and_reports_the_turn_it_attempted() {
     let agent = Agent::new(provider, Arc::new(CallUntilOk));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "0,1");
-    let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, std::time::Duration::from_secs(3)).await;
     let started: Vec<u32> = events
         .iter()
         .filter_map(|e| match e.as_ref() {
@@ -332,7 +332,7 @@ async fn a_failed_call_counts_no_turn_and_reports_the_turn_it_attempted() {
 async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
     let usage = harness_core::Usage { input_tokens: 7, output_tokens: 3, ..Default::default() };
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", json!({"text": "hi"})).usage(usage),
+        Step::tool_use("c1", "echo", json!({"text": "hi"})).usage(usage),
         Step::text("done"),
     ]));
     let journal = Arc::new(MemoryJournal::new());
@@ -341,7 +341,7 @@ async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
     let agent = Agent::new(provider, Arc::new(StepOnce)).tool(Arc::new(EchoTool));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
-    let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, std::time::Duration::from_secs(3)).await;
 
     let appended: Vec<Option<harness_core::Usage>> = journal
         .events_of(handle.id())
@@ -405,7 +405,7 @@ async fn sample_calls_the_model_without_appending() {
     let agent = Agent::new(provider, Arc::new(SampleTwice));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "b");
-    let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, std::time::Duration::from_secs(3)).await;
     let samples: Vec<harness_core::Usage> = events
         .iter()
         .filter_map(|e| match e.as_ref() {
@@ -466,7 +466,7 @@ async fn concurrent_samples_number_their_attempts_separately_and_append_nothing(
     let agent = Agent::new(provider, Arc::new(TwoSamples)).layer_model(Arc::new(FailFirstAttempt));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
-    let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, std::time::Duration::from_secs(3)).await;
 
     let mut attempts: Vec<(u64, u32)> = events
         .iter()
@@ -642,7 +642,7 @@ impl Policy for AnswerThreeWays {
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_results_answer_a_reply_in_tool_use_order_however_each_was_added() {
     let uses = || {
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("e", "echo", json!({"text": "hi"})),
             ("p", "echo", json!({"text": "unused"})),
             ("h", "hang", json!({})),
@@ -700,7 +700,7 @@ async fn restored_counts_the_journaled_history_and_its_repair_but_not_new_input(
     let fresh = harness.spawn(report().instructions("be brief")).prompt("go").execute().await;
     assert_eq!(fresh.unwrap().join().await.unwrap().text(), "0 of 2");
 
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "echo", json!({}))]));
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "echo", json!({}))]));
     let agent = Agent::new(provider, Arc::new(CallOnce)).instructions("be brief");
     let first = harness.spawn(agent).prompt("go").execute().await.unwrap();
     first.join().await.unwrap();

@@ -60,7 +60,7 @@ async fn turn_limit_is_inclusive() {
 #[tokio::test(flavor = "multi_thread")]
 async fn turn_limit_rejects_the_call_after_the_limit_before_it_runs() {
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "ghost", json!({})),
+        Step::tool_use("c1", "ghost", json!({})),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
@@ -76,7 +76,7 @@ async fn turn_limit_rejects_the_call_after_the_limit_before_it_runs() {
 async fn a_per_run_cap_and_a_lifetime_cap_report_different_limits() {
     let steps = || {
         Arc::new(ScriptedProvider::new([
-            Step::tool_call("c1", "echo", json!({"text": "hi"})),
+            Step::tool_use("c1", "echo", json!({"text": "hi"})),
             Step::text("done"),
         ]))
     };
@@ -134,8 +134,8 @@ async fn turn_limit_counts_each_agent_separately() {
 #[tokio::test(flavor = "multi_thread")]
 async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "echo", json!({"text": "a"})),
-        Step::tool_call("c2", "echo", json!({"text": "b"})),
+        Step::tool_use("c1", "echo", json!({"text": "a"})),
+        Step::tool_use("c2", "echo", json!({"text": "b"})),
         Step::text("done"),
     ]));
     let limit = TurnLimit::new(3).warn_within(2, |left| format!("{left} turns left"));
@@ -317,7 +317,7 @@ async fn max_depth_rejects_a_sub_agent_below_the_limit() {
             .layer_spawn(Arc::new(Budget::new().max_depth(max_depth)))
             .build();
         let provider = Arc::new(ScriptedProvider::new([
-            Step::tool_call("c1", "spawn_child", json!({})),
+            Step::tool_use("c1", "spawn_child", json!({})),
             Step::text("done"),
         ]));
         let agent =
@@ -421,7 +421,7 @@ async fn rejected_and_finished_spawns_release_their_slot() {
 
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     first.close_inbox();
-    harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
     let third = harness.spawn(service()).execute().await;
     assert!(third.is_ok(), "the finished agent's slot must be free: {:?}", third.err());
     harness.shutdown().await;
@@ -449,7 +449,7 @@ async fn a_budget_rebuilt_from_the_journal_rejects_after_restart() {
     let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "echo", json!({"text": "a"})).usage(usage(30, 10)),
+        Step::tool_use("c1", "echo", json!({"text": "a"})).usage(usage(30, 10)),
         Step::text("done").usage(usage(30, 10)),
     ]));
     let first = harness.spawn(agent(provider, budget.clone())).prompt("go");
@@ -464,7 +464,7 @@ async fn a_budget_rebuilt_from_the_journal_rejects_after_restart() {
     let budget = Arc::new(Budget::new().max_total_tokens(100, spent));
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c2", "echo", json!({"text": "b"})).usage(usage(30, 10)),
+        Step::tool_use("c2", "echo", json!({"text": "b"})).usage(usage(30, 10)),
         Step::text("again").usage(usage(30, 10)),
     ]));
     let resumed = harness.resume(id, agent(provider.clone(), budget.clone())).prompt("again");

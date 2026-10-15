@@ -273,7 +273,7 @@ impl Screen {
             }
             Event::ToolCallStarted(e) => {
                 let depth = match &e.origin {
-                    ToolCallOrigin::Invoked { parent: Some(parent) } => {
+                    ToolCallOrigin::Invoked { parent_call: Some(parent) } => {
                         self.calls.get(&(agent, parent.clone())).map_or(1, |depth| depth + 1)
                     }
                     _ => 0,

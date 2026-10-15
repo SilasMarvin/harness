@@ -33,7 +33,7 @@ use harness_core::render_text;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
-use harness_testing::drain_bus;
+use harness_testing::drain_events;
 use serde_json::json;
 
 /// Runs until cancelled.
@@ -126,7 +126,7 @@ async fn sub_agents_are_cancelled_when_their_parent_finishes() {
     let parent = harness.spawn(parent).execute().await.unwrap();
     let child = parent.join().await.unwrap().text().parse().unwrap();
 
-    drain_bus(rx, 2, Duration::from_secs(3)).await;
+    drain_events(rx, 2, Duration::from_secs(3)).await;
     let events = journal.events_of(child);
     let finished = events.iter().find_map(|e| match e.as_ref() {
         Event::AgentFinished(e) => Some(e),
@@ -310,7 +310,7 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
 async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "slow", json!({}))]));
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "slow", json!({}))]));
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(60) }));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -356,7 +356,7 @@ async fn a_detached_sub_agent_outlives_its_parent_and_names_the_tool_use_that_sp
     let harness = Harness::builder(journal.clone()).build();
     for detached in [false, true] {
         let provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("toolu_7", "spawn", json!({})),
+            Step::tool_use("toolu_7", "spawn", json!({})),
             Step::text("done"),
         ]));
         let parent =
@@ -470,7 +470,7 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let provider =
-            Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "wait", json!({}))]));
+            Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "wait", json!({}))]));
         let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(StopsOnCancel));
         let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let id = handle.id();

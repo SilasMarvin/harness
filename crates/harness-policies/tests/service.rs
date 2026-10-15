@@ -50,7 +50,7 @@ async fn a_service_ends_when_its_inbox_is_closed() {
     let agent = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns())))));
     let handle = harness.spawn(agent).execute().await.unwrap();
     handle.close_inbox();
-    let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
     let saw_finished = events.iter().any(|e| matches!(e.as_ref(), Event::AgentFinished(_)));
     assert!(saw_finished, "Service agent should emit AgentFinished when its inbox closes");
 }
@@ -71,7 +71,7 @@ async fn service_two_agents_exchange_messages() {
     main.send(a_id, text("hi a")).unwrap();
     a_handle.close_inbox();
     b_handle.close_inbox();
-    let events = harness_testing::drain_bus(rx, 2, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 2, Duration::from_secs(3)).await;
     let mut a_finished = false;
     let mut b_finished = false;
     for ev in &events {
@@ -94,7 +94,7 @@ async fn service_calls_model_again_after_tool_dispatch() {
     // A delivery whose first model response is a tool call must be followed by
     // another model call that sees the tool result, before the closed inbox ends the service.
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", json!({"text": "ping"})),
+        Step::tool_use("c1", "echo", json!({"text": "ping"})),
         Step::text("done"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -163,7 +163,7 @@ async fn a_service_answers_requests_and_keeps_serving_after_a_failed_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn max_turns_fails_only_that_delivery() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", json!({"text": "a"})),
+        Step::tool_use("c1", "echo", json!({"text": "a"})),
         Step::text("fine"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -273,7 +273,7 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_serves_past_it_if_that
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_serves_past_a_prompt_whose_turn_fails() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", json!({"text": "a"})),
+        Step::tool_use("c1", "echo", json!({"text": "a"})),
         Step::text("answered"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

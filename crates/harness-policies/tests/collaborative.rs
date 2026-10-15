@@ -69,8 +69,8 @@ async fn a_closed_inbox_with_no_input_ends_without_calling_the_model() {
 #[tokio::test]
 async fn closed_while_working_with_nothing_queued_it_ends_at_the_next_drain() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "close_own_inbox", json!({})),
-        Step::tool_call("c2", "close_own_inbox", json!({})),
+        Step::tool_use("c1", "close_own_inbox", json!({})),
+        Step::tool_use("c2", "close_own_inbox", json!({})),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let reservation = harness.reserve_inbox();
@@ -91,7 +91,7 @@ async fn closed_while_working_with_nothing_queued_it_ends_at_the_next_drain() {
 #[tokio::test]
 async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "close_own_inbox", json!({})),
+        Step::tool_use("c1", "close_own_inbox", json!({})),
         Step::text("done"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -141,8 +141,8 @@ impl DynTool for Gate {
 #[tokio::test(flavor = "multi_thread")]
 async fn closed_while_working_it_answers_what_was_queued_then_ends() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "gate", json!({})),
-        Step::tool_call("c2", "close_own_inbox", json!({})),
+        Step::tool_use("c1", "gate", json!({})),
+        Step::tool_use("c2", "close_own_inbox", json!({})),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
@@ -170,7 +170,7 @@ async fn closed_while_working_it_answers_what_was_queued_then_ends() {
 #[tokio::test]
 async fn closed_while_waiting_it_answers_what_was_queued_then_ends() {
     let provider =
-        Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "close_own_inbox", json!({}))]));
+        Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "close_own_inbox", json!({}))]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let reservation = harness.reserve_inbox();
@@ -216,8 +216,8 @@ impl DynTool for Submit {
 #[tokio::test(flavor = "multi_thread")]
 async fn finish_on_tool_waits_for_a_call_that_succeeds() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "submit", json!({"ok": false})),
-        Step::tool_call("c2", "submit", json!({"ok": true})),
+        Step::tool_use("c1", "submit", json!({"ok": false})),
+        Step::tool_use("c2", "submit", json!({"ok": true})),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(
@@ -264,7 +264,7 @@ impl Drop for ReleaseSibling {
 }
 
 async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
-    let mut script = vec![Step::tool_calls(vec![
+    let mut script = vec![Step::tool_uses(vec![
         ("terminal", "submit", json!({"ok":terminal_ok})),
         ("sibling", "sibling", json!({})),
     ])];

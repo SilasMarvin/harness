@@ -289,7 +289,7 @@ async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_o
     let h = harness
         .spawn(
             Agent::new(
-                Arc::new(ScriptedProvider::new(vec![Step::tool_call(
+                Arc::new(ScriptedProvider::new(vec![Step::tool_use(
                     "pending",
                     "tool",
                     serde_json::json!({}),

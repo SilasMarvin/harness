@@ -32,7 +32,7 @@ use wasmtime::StoreLimitsBuilder;
 use wasmtime::ValType;
 
 use crate::BuildError;
-use crate::Limits;
+use crate::VmLimits;
 use crate::bounded::truncated;
 use crate::declarations::tool_expression;
 use crate::output::Output;
@@ -46,7 +46,7 @@ struct HostState {
     allowed: Vec<String>,
     limits: StoreLimits,
     calls: u32,
-    config: Limits,
+    config: VmLimits,
     /// The calls whose results the program has not received, owned by [`Vm::run`], which stops
     /// them when the run ends. Only one host call runs at a time, so the lock is never
     /// contended.
@@ -65,9 +65,9 @@ type Calls = Arc<tokio::sync::Mutex<PendingCalls>>;
 struct PendingCalls {
     /// Each as its own task, so it makes progress while the program computes.
     running: JoinSet<Completion>,
-    /// Those that would take the calls running past [`Limits::max_pending`] or
-    /// [`Limits::pending_bytes`], or were made while another waits, in the order the program
-    /// made them.
+    /// Those that would take the calls running past [`VmLimits::max_in_flight`] or
+    /// [`VmLimits::max_in_flight_bytes`], or were made while another waits, in the order the
+    /// program made them.
     waiting: VecDeque<Waiting>,
 }
 
@@ -84,30 +84,30 @@ struct Completion {
     result: Result<ToolValue, ToolError>,
 }
 
-/// The compiled QuickJS guest and its [`Limits`], shared by every run. Each run gets a fresh
+/// The compiled QuickJS guest and its [`VmLimits`], shared by every run. Each run gets a fresh
 /// instance, so runs share no state.
 pub struct Vm {
     instance: InstancePre<HostState>,
-    limits: Limits,
+    limits: VmLimits,
 }
 
 impl Vm {
     /// Compile the embedded guest with `limits`. Compiling takes a moment, so do it once, during
     /// setup, and share the result.
-    pub fn new(limits: Limits) -> Result<Self, BuildError> {
+    pub fn new(limits: VmLimits) -> Result<Self, BuildError> {
         Self::from_guest(GUEST, limits)
     }
 
     /// Compile a guest built from `guests/codemode`, checking that it has the imports, exports
     /// and memory the host expects. Runs none of its code.
-    pub fn from_guest(bytes: &[u8], limits: Limits) -> Result<Self, BuildError> {
+    pub fn from_guest(bytes: &[u8], limits: VmLimits) -> Result<Self, BuildError> {
         limits.validate()?;
         let instance = compile(bytes, &limits).map_err(|e| BuildError::Guest(format!("{e:#}")))?;
         Ok(Self { instance, limits })
     }
 
     /// The bounds on every run.
-    pub fn limits(&self) -> &Limits {
+    pub fn limits(&self) -> &VmLimits {
         &self.limits
     }
 
@@ -164,8 +164,8 @@ impl Vm {
             }
             output.notice(&notice);
         }
-        let error =
-            failure.map(|error| truncated(format_args!("{error}"), self.limits.diagnostic_bytes));
+        let error = failure
+            .map(|error| truncated(format_args!("{error}"), self.limits.max_diagnostic_bytes));
         let items = output.render(started.elapsed(), error.as_deref());
         match error {
             None => Ok(items),
@@ -184,19 +184,19 @@ impl Vm {
     ) -> anyhow::Result<()> {
         let limits = &self.limits;
         ensure!(
-            code.len() <= limits.source_bytes,
+            code.len() <= limits.max_source_bytes,
             "the program exceeds the source limit of {} bytes",
-            limits.source_bytes
+            limits.max_source_bytes
         );
         let expressions: Vec<[String; 2]> =
             names.iter().map(|name| [name.clone(), tool_expression(name)]).collect();
         // The limits the guest names when it refuses a call or output.
-        let named = json!({"max_calls":limits.max_calls,"pending_bytes":limits.pending_bytes,
-            "output_bytes":limits.output_bytes,"max_images":limits.max_images,
-            "image_decoded_bytes":limits.image_decoded_bytes,"max_blocks":limits.max_blocks});
+        let named = json!({"max_calls":limits.max_calls,"pending_bytes":limits.max_in_flight_bytes,
+            "output_bytes":limits.max_output_bytes,"max_images":limits.max_images,
+            "image_decoded_bytes":limits.max_image_decoded_bytes,"max_blocks":limits.max_blocks});
         let payload = json!({"source":code,"tools":expressions,"limits":named,
-            "bridge_bytes":limits.bridge_bytes,"diagnostic_bytes":limits.diagnostic_bytes,
-            "qjs_stack":limits.qjs_stack,"max_jobs":limits.max_jobs})
+            "bridge_bytes":limits.max_bridge_bytes,"diagnostic_bytes":limits.max_diagnostic_bytes,
+            "qjs_stack":limits.max_qjs_stack,"max_jobs":limits.max_jobs})
         .to_string();
         ensure!(payload.len() <= i32::MAX as usize, "guest payload exceeds ABI bound");
         let mut store = Store::new(
@@ -206,7 +206,7 @@ impl Vm {
                 tools: tools.clone(),
                 allowed: names.to_vec(),
                 limits: StoreLimitsBuilder::new()
-                    .memory_size(limits.wasm_memory)
+                    .memory_size(limits.max_wasm_memory)
                     .instances(1)
                     .memories(1)
                     .tables(1)
@@ -220,7 +220,7 @@ impl Vm {
             },
         );
         store.limiter(|state| &mut state.limits);
-        store.set_fuel(limits.fuel)?;
+        store.set_fuel(limits.max_fuel)?;
         store.fuel_async_yield_interval(Some(limits.fuel_yield))?;
         let instance = self.instance.instantiate_async(&mut store).await?;
         let mem = instance.get_memory(&mut store, "memory").ok_or_else(|| anyhow!("no memory"))?;
@@ -229,7 +229,7 @@ impl Vm {
         let run = instance.get_typed_func::<(i32, i32, i32), i64>(&mut store, "run_v3")?;
         let ptr = allocate.call_async(&mut store, payload.len() as i32).await?;
         mem.write(&mut store, ptr as usize, payload.as_bytes())?;
-        let args = (ptr, payload.len() as i32, limits.qjs_memory as i32);
+        let args = (ptr, payload.len() as i32, limits.max_qjs_memory as i32);
         let packed = run.call_async(&mut store, args).await.map_err(|error| match error
             .downcast_ref::<wasmtime::Trap>(
         ) {
@@ -255,10 +255,10 @@ impl Vm {
 }
 
 /// Compile and link `bytes`, checking the exports the host calls.
-fn compile(bytes: &[u8], limits: &Limits) -> anyhow::Result<InstancePre<HostState>> {
+fn compile(bytes: &[u8], limits: &VmLimits) -> anyhow::Result<InstancePre<HostState>> {
     let mut config = Config::new();
     // A trap's cause is what the model needs; its backtrace would run to hundreds of frames.
-    config.consume_fuel(true).max_wasm_stack(limits.wasm_stack).wasm_backtrace(false);
+    config.consume_fuel(true).max_wasm_stack(limits.max_wasm_stack).wasm_backtrace(false);
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, bytes)?;
     let mut linker = Linker::new(&engine);

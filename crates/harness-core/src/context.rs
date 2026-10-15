@@ -536,7 +536,8 @@ impl Cx {
             ..self.clone()
         };
         let (cx, scope) = cx.scoped();
-        let origin = ToolCallOrigin::Invoked { parent: self.call_id.as_deref().map(Into::into) };
+        let origin =
+            ToolCallOrigin::Invoked { parent_call: self.call_id.as_deref().map(Into::into) };
         self.telemetry(ToolCallStarted {
             agent: self.agent_id(),
             tool_use: id.clone(),

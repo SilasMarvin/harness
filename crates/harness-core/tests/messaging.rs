@@ -523,7 +523,7 @@ async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
     drop(dropped);
     main.send(dropped_id, text("hi")).unwrap();
     main.close_inbox(dropped_id).unwrap();
-    harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
 
     let closed = harness.spawn(agent(Recorder)).execute().await.unwrap();
     closed.close_inbox();
@@ -807,7 +807,7 @@ impl Policy for Turn {
 /// A scripted turn that asks `to`, on a task of its own if `own_task`, then answers `answer`.
 fn asking(to: AgentId, answer: &str, own_task: bool) -> Arc<ScriptedProvider> {
     let input = serde_json::json!({"to": to, "own_task": own_task});
-    let ask = harness_testing::Step::tool_call("ask-1", "ask", input);
+    let ask = harness_testing::Step::tool_use("ask-1", "ask", input);
     Arc::new(ScriptedProvider::new([ask, harness_testing::Step::text(answer)]))
 }
 

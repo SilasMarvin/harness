@@ -1,7 +1,7 @@
 # Skills
 
-`harness-skills` is an in-memory catalog of `Skill { name, description, prompt }`. The agent's
-system prompt lists each skill's name and description, and the model loads a skill's full prompt
+`harness-skills` is an in-memory catalog of `Skill { name, description, body }`. The agent's
+system prompt lists each skill's name and description, and the model loads a skill's body
 when it needs it by calling `read_skill({"name": "review"})`. The catalog is supplied by the
 application; nothing is discovered from the filesystem.
 
@@ -19,15 +19,15 @@ let main = main.tool(Arc::new(TaskTool::new("review", "Review a change; pass the
 ```
 
 `Skills` is cheap to clone, and the tool reads the catalog it was cloned from. Agents in one
-runtime can have different catalogs, including different prompts under the same name; the main
+runtime can have different catalogs, including different bodies under the same name; the main
 agent above knows the worker only by the `TaskTool`'s name and description. The
 [crate docs](../crates/harness-skills/src/lib.rs) have a complete agent.
 
 `Skills::new` fails on an empty catalog and on blank or duplicate names, and an agent holding two
 tools named `read_skill` fails to spawn with `Error::InvalidTools`. `read_skill` takes exactly one
-string `name`; an unknown name or invalid arguments fail the call, and a known name returns the full
-prompt unchanged. The index lists skills in name order and holds no prompt bodies, so reordering
-the catalog or changing only a prompt leaves the system prompt and tool schema byte-for-byte the
+string `name`; an unknown name or invalid arguments fail the call, and a known name returns the
+body unchanged. The index lists skills in name order and holds no skill bodies, so reordering
+the catalog or changing only a body leaves the system prompt and tool schema byte-for-byte the
 same.
 
 On resume, add the catalog's tool again and pass `skills.instructions(base)` to

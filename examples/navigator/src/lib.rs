@@ -44,7 +44,7 @@ use harness_policies::TurnLoop;
 use harness_policies::Turns;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
-use harness_tools::EditFileTool;
+use harness_tools::EditTool;
 use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
@@ -129,7 +129,7 @@ pub async fn run(pairing: Pairing) -> anyhow::Result<Report> {
         .name("driver")
         .instructions(DRIVER)
         .tool(Arc::new(ReadFileTool::new(repo, ReadFileOptions::default())?))
-        .tool(Arc::new(EditFileTool::new(repo, FileOptions::default())?))
+        .tool(Arc::new(EditTool::new(repo, FileOptions::default())?))
         .tool(Arc::new(WriteFileTool::new(repo, FileOptions::default())?))
         .tool(Arc::new(BashTool::new(repo, without_secrets())?))
         .layer_tool(Arc::new(handoff));

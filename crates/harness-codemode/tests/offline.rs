@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use common::shown;
 use harness_codemode::CodeTool;
-use harness_codemode::Limits;
 use harness_codemode::Vm;
+use harness_codemode::VmLimits;
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::DynTool;
@@ -202,14 +202,14 @@ impl Policy for RunOnce {
             .ok_or_else(|| Error::Failed("missing results".into()))?)
     }
 }
-fn fixture_limits() -> Limits {
-    Limits {
-        fuel: 500_000_000,
-        qjs_memory: 8 * 1024 * 1024,
-        wasm_memory: 32 * 1024 * 1024,
-        bridge_bytes: 64 * 1024,
-        output_bytes: 16 * 1024,
-        image_decoded_bytes: 12 * 1024,
+fn fixture_limits() -> VmLimits {
+    VmLimits {
+        max_fuel: 500_000_000,
+        max_qjs_memory: 8 * 1024 * 1024,
+        max_wasm_memory: 32 * 1024 * 1024,
+        max_bridge_bytes: 64 * 1024,
+        max_output_bytes: 16 * 1024,
+        max_image_decoded_bytes: 12 * 1024,
         ..Default::default()
     }
 }
@@ -330,7 +330,7 @@ fn setup(
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Gate))
         .build();
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call("code-1", "code", input)]));
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use("code-1", "code", input)]));
     let mut native: Vec<Arc<dyn DynTool>> = vec![Arc::new(
         harness_tools::BashTool::new(std::env::temp_dir(), harness_tools::BashOptions::default())
             .unwrap(),
@@ -595,7 +595,7 @@ async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> 
 #[tokio::test]
 async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
     let trace = Arc::new(Trace::default());
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use(
         "direct",
         "echo",
         json!({"text":"should not execute"}),
@@ -617,7 +617,7 @@ async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_defaults_support_bounded_screenshot_media() -> Result<()> {
-    let vm = Arc::new(Vm::new(Limits::default())?);
+    let vm = Arc::new(Vm::new(VmLimits::default())?);
     for (name, bytes, error) in [
         ("media_default_at_limit", 2 * 1024 * 1024, false),
         ("media_default_over_limit", 2 * 1024 * 1024 + 1, true),
@@ -750,7 +750,7 @@ async fn unawaited_promises_are_rejected_in_output_and_native_arguments() -> Res
 
 /// A code tool with no tools whose output is capped at `cap` bytes.
 fn capped(cap: usize) -> Result<CodeTool> {
-    let vm = Vm::new(Limits { output_bytes: cap, ..fixture_limits() })?;
+    let vm = Vm::new(VmLimits { max_output_bytes: cap, ..fixture_limits() })?;
     Ok(common::code_tool(Arc::new(vm), vec![]).build()?)
 }
 
@@ -823,10 +823,10 @@ async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
     // QuickJS's own limit raises an error the program could catch; past the WebAssembly stack
     // limit, the run traps.
     for (qjs_stack, expected) in [
-        (Limits::default().qjs_stack, "Maximum call stack size exceeded"),
-        (Limits::MAX_QJS_STACK, "call stack exhausted"),
+        (VmLimits::default().max_qjs_stack, "Maximum call stack size exceeded"),
+        (VmLimits::MAX_QJS_STACK, "call stack exhausted"),
     ] {
-        let limits = Limits { qjs_stack, ..fixture_limits() };
+        let limits = VmLimits { max_qjs_stack: qjs_stack, ..fixture_limits() };
         let code = common::code_tool(Arc::new(Vm::new(limits)?), vec![]).build()?;
         let source = "function f(n){return n===0?0:1+f(n-1);} return f(1e7);";
         let error =
@@ -893,7 +893,7 @@ async fn runs_sharing_a_vm_do_not_share_state() -> Result<()> {
 
 #[tokio::test]
 async fn the_item_limit_is_named_when_reached() -> Result<()> {
-    let vm = Vm::new(Limits { max_blocks: 4, max_images: 4, ..fixture_limits() })?;
+    let vm = Vm::new(VmLimits { max_blocks: 4, max_images: 4, ..fixture_limits() })?;
     let code = common::code_tool(Arc::new(vm), vec![]).build()?;
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let source = "try { for (let i = 0; i < 10; i++) console.log(i); } catch (e) { exit(); }";

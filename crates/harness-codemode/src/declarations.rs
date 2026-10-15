@@ -13,7 +13,7 @@ use harness_core::ToolOutput;
 use harness_core::ToolSpec;
 use serde_json::Value;
 
-use crate::Limits;
+use crate::VmLimits;
 
 /// Deeper schemas are declared `unknown`, so a pathological schema cannot blow up the
 /// description.
@@ -112,15 +112,15 @@ type NativeImage = { type: \"image\"; media_type: string; data: string };
 
 /// What a code tool over `tools`, running within `limits`, tells the model: how scripts run,
 /// their limits and globals, and a section for each tool.
-pub(crate) fn description(tools: &[Arc<dyn DynTool>], limits: &Limits) -> String {
+pub(crate) fn description(tools: &[Arc<dyn DynTool>], limits: &VmLimits) -> String {
     let mut aliases = Aliases::default();
     let limits = format!(
         "- A script makes at most {} tool calls and runs for at most {} seconds, or `timeout_ms` \
          if less. At most {} calls run at once; calls beyond that wait to start until one \
          finishes.",
         limits.max_calls,
-        limits.timeout.as_secs_f64(),
-        limits.max_pending
+        limits.max_timeout.as_secs_f64(),
+        limits.max_in_flight
     );
     let mut description = format!("{INTRO}\n{limits}\n\n{GLOBALS}");
     if !tools.is_empty() {
@@ -680,7 +680,7 @@ mod tests {
     use serde_json::json;
 
     use super::description;
-    use crate::Limits;
+    use crate::VmLimits;
 
     /// A tool with the given name, input schema, and output schema, a string's by default.
     struct Schemas(&'static str, Value, Option<Value>);
@@ -703,7 +703,7 @@ mod tests {
     }
 
     fn declare(name: &'static str, input: Value, output: Option<Value>) -> String {
-        description(&[Arc::new(Schemas(name, input, output))], &Limits::default())
+        description(&[Arc::new(Schemas(name, input, output))], &VmLimits::default())
     }
 
     fn declare_all(tools: Vec<(&'static str, Value, Option<Value>)>) -> String {
@@ -711,7 +711,7 @@ mod tests {
             .into_iter()
             .map(|(name, input, output)| Arc::new(Schemas(name, input, output)) as Arc<dyn DynTool>)
             .collect();
-        description(&tools, &Limits::default())
+        description(&tools, &VmLimits::default())
     }
 
     /// An object schema with one required property `p` of `property`, and `definitions`.
@@ -754,7 +754,7 @@ declare const tools: {
         assert!(actual.ends_with(expected), "{actual}");
         assert!(actual.starts_with("Run JavaScript that calls other tools."), "{actual}");
         assert!(actual.contains("\n\nGlobals:\n- `text(value)`"), "{actual}");
-        assert!(!description(&[], &Limits::default()).contains("Nested tools"));
+        assert!(!description(&[], &VmLimits::default()).contains("Nested tools"));
     }
 
     #[test]
@@ -769,10 +769,10 @@ declare const tools: {
 
     #[test]
     fn the_description_states_the_limits_of_a_run() {
-        let limits = Limits {
+        let limits = VmLimits {
             max_calls: 40,
-            max_pending: 5,
-            timeout: std::time::Duration::from_millis(90_500),
+            max_in_flight: 5,
+            max_timeout: std::time::Duration::from_millis(90_500),
             ..Default::default()
         };
         let actual = description(&[], &limits);

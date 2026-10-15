@@ -76,7 +76,7 @@ fn agent(
 }
 
 fn hang_step() -> Step {
-    Step::tool_call("h1", "hang", json!({}))
+    Step::tool_use("h1", "hang", json!({}))
 }
 
 /// The text of the result answering tool use `id` in `handle`'s history.
@@ -288,7 +288,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
         hang_step(),
-        Step::tool_call("h2", "hang", json!({})),
+        Step::tool_use("h2", "hang", json!({})),
         Step::text("second answer"),
     ]));
     let service = agent(&provider, Service::new(Arc::new(Chat::new(turns()))), &hang);
@@ -461,7 +461,7 @@ async fn collaborative_survives_an_interrupt_that_stops_build_request() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "echo", json!({"text": "a"})),
+        Step::tool_use("c1", "echo", json!({"text": "a"})),
         Step::text("unused"),
     ]));
     let interrupt = InterruptOn(2, std::sync::atomic::AtomicU32::new(0));
@@ -493,7 +493,7 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let provider = Arc::new(ScriptedProvider::new([
-            Step::tool_call("c1", "echo", json!({"text": "a"})),
+            Step::tool_use("c1", "echo", json!({"text": "a"})),
             Step::text("done"),
         ]));
         let chat = Agent::new(provider, Arc::new(Chat::new(turns()))).tool(Arc::new(EchoTool));

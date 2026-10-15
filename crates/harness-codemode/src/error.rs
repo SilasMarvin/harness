@@ -1,7 +1,7 @@
 /// Why a [`Vm`](crate::Vm) or [`CodeTool`](crate::CodeTool) could not be built.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    /// The [`Limits`](crate::Limits) contradict each other or exceed what the guest supports.
+    /// The [`VmLimits`](crate::VmLimits) contradict each other or exceed what the guest supports.
     #[error("invalid limits: {0}")]
     Limits(String),
     /// A tool name is empty or longer than 128 bytes.

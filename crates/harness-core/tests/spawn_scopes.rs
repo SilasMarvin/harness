@@ -111,7 +111,7 @@ async fn a_calls_sub_agents_are_cancelled_and_waited_for_before_its_result_is_ap
     let harness = Harness::builder(journal.clone()).build();
     let tool = Arc::new(SpawnTool::new(false, false));
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "spawn", json!({}))]),
+        Step::tool_uses(vec![("c1", "spawn", json!({}))]),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
@@ -136,7 +136,7 @@ async fn a_detached_sub_agent_outlives_the_call_and_its_parent() {
     let harness = Harness::builder(journal.clone()).build();
     let tool = Arc::new(SpawnTool::new(true, false));
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "spawn", json!({}))]),
+        Step::tool_uses(vec![("c1", "spawn", json!({}))]),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
@@ -156,7 +156,7 @@ async fn a_stopped_calls_sub_agents_finish_before_its_cancelled_result() {
     let harness = Harness::builder(journal.clone()).build();
     let tool = Arc::new(SpawnTool::new(false, true));
     let provider =
-        Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
+        Arc::new(ScriptedProvider::new([Step::tool_uses(vec![("c1", "spawn", json!({}))])]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), tool.started.notified()).await.unwrap();
@@ -219,7 +219,7 @@ async fn a_call_that_returned_keeps_its_result_when_cancelled_while_its_sub_agen
     let harness = Harness::builder(journal.clone()).build();
     let stopping = Arc::new(Notify::new());
     let provider =
-        Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
+        Arc::new(ScriptedProvider::new([Step::tool_uses(vec![("c1", "spawn", json!({}))])]));
     let agent =
         Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnSlowStop(stopping.clone())));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -286,7 +286,7 @@ async fn dropping_dispatch_cancels_its_calls_sub_agents_and_the_agent_finishes_a
     let spawn_noticing =
         Arc::new(SpawnNoticing { cancelled: cancelled.clone(), inner: tool.clone() });
     let provider =
-        Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
+        Arc::new(ScriptedProvider::new([Step::tool_uses(vec![("c1", "spawn", json!({}))])]));
     let agent = Agent::new(provider, Arc::new(RaceDispatch { cancelled })).tool(spawn_noticing);
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "raced");
@@ -409,7 +409,7 @@ async fn spawning_through_a_finished_calls_context_fails() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let kept = Arc::new(Mutex::new(None));
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "keep", json!({}))]),
+        Step::tool_uses(vec![("c1", "keep", json!({}))]),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(KeepCx(kept.clone())));
@@ -502,7 +502,7 @@ async fn a_sub_agent_that_outlives_its_call_ends_with_the_agent() {
     let harness = Harness::builder(journal.clone()).build();
     let spawned = Arc::new(Mutex::new(None));
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "helper", json!({}))]),
+        Step::tool_uses(vec![("c1", "helper", json!({}))]),
         Step::text("done"),
     ]));
     let agent =
@@ -523,7 +523,7 @@ async fn shutdown_during_a_call_stops_its_sub_agents_as_shut_down() {
     let harness = Harness::builder(journal.clone()).build();
     let tool = Arc::new(SpawnTool::new(false, true));
     let provider =
-        Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "spawn", json!({}))])]));
+        Arc::new(ScriptedProvider::new([Step::tool_uses(vec![("c1", "spawn", json!({}))])]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(tool.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), tool.started.notified()).await.unwrap();
@@ -543,7 +543,7 @@ async fn a_spawn_into_a_call_that_ended_before_shutdown_reads_cancelled() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let kept = Arc::new(Mutex::new(None));
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "keep", json!({}))]),
+        Step::tool_uses(vec![("c1", "keep", json!({}))]),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(KeepCx(kept.clone())));
@@ -574,7 +574,7 @@ impl DynTool for SpawnNested {
     async fn invoke(&self, _input: Value, cx: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let inner = Arc::new(SpawnTool::new(false, false));
         let provider = Arc::new(ScriptedProvider::new([
-            Step::tool_calls(vec![("g1", "spawn", json!({}))]),
+            Step::tool_uses(vec![("g1", "spawn", json!({}))]),
             Step::text("child done"),
         ]));
         let child = Agent::new(provider, Arc::new(ToolLoop)).tool(inner.clone());
@@ -592,7 +592,7 @@ async fn a_call_waits_for_sub_agents_at_every_depth() {
     let harness = Harness::builder(journal.clone()).build();
     let ids = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "nested", json!({}))]),
+        Step::tool_uses(vec![("c1", "nested", json!({}))]),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(SpawnNested(ids.clone())));
@@ -645,7 +645,7 @@ async fn every_sub_agent_admitted_before_a_call_closes_finishes_before_its_resul
         let harness = Harness::builder(journal.clone()).build();
         let ids = Arc::new(Mutex::new(Vec::new()));
         let provider = Arc::new(ScriptedProvider::new([
-            Step::tool_calls(vec![("c1", "flood", json!({}))]),
+            Step::tool_uses(vec![("c1", "flood", json!({}))]),
             Step::text("done"),
         ]));
         let agent =

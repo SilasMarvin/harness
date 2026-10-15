@@ -42,7 +42,7 @@ async fn chat_emits_expected_event_sequence() {
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
-    let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
     let kinds: Vec<&str> = events.iter().map(|e| e.tag()).collect();
     let _ = handle.join().await.unwrap();
 
@@ -60,7 +60,7 @@ async fn chat_emits_expected_event_sequence() {
 #[tokio::test]
 async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).streamed(None),
+        Step::tool_use("c1", "echo", serde_json::json!({"text": "hi"})).streamed(None),
         Step::text("done"),
     ]));
     let journal = Arc::new(harness_testing::MemoryJournal::new());
@@ -68,7 +68,7 @@ async fn streamed_tool_input_is_telemetry_shaped_like_a_text_delta() {
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(harness_testing::EchoTool));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-    let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
     handle.join().await.unwrap();
 
     let deltas: Vec<_> = events
@@ -91,7 +91,7 @@ async fn each_attempt_reports_the_providers_model() {
     let agent = Agent::new(provider, Arc::new(ToolLoop));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
-    let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
 
     let attempted: Vec<&str> = events
         .iter()
@@ -113,7 +113,7 @@ async fn the_handle_sums_the_agents_model_calls() {
         cache_creation_input_tokens: 0,
     };
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", serde_json::json!({"text": "hi"})).usage(usage(10, 2, 0)),
+        Step::tool_use("c1", "echo", serde_json::json!({"text": "hi"})).usage(usage(10, 2, 0)),
         Step::text("done").usage(usage(5, 1, 7)),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

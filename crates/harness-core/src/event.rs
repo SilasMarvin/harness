@@ -275,7 +275,8 @@ pub enum ToolCallOrigin {
         /// ([`ToolCallReq::id`](crate::middleware::ToolCallReq::id)), so calls nest into a tree;
         /// `None` when it was made outside a tool call, as by a policy or a model-call
         /// middleware.
-        parent: Option<String>,
+        #[serde(rename = "parent")]
+        parent_call: Option<String>,
     },
 }
 

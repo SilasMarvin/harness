@@ -132,7 +132,7 @@ async fn sampling_is_pure_and_hooks_require_completed_tool_cycle() {
     let journal = Arc::new(MemoryJournal::new());
     let h = Harness::builder(journal.clone()).build();
     let uses = || {
-        Step::tool_calls([
+        Step::tool_uses([
             ("a", "missing", serde_json::json!({})),
             ("b", "missing", serde_json::json!({})),
         ])

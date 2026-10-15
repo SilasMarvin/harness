@@ -30,7 +30,7 @@ use harness_policies::Service;
 use harness_policies::Turns;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
-use harness_tools::EditFileTool;
+use harness_tools::EditTool;
 use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
@@ -118,7 +118,7 @@ impl Team {
             .name(name)
             .instructions(PONYTAIL)
             .tool(Arc::new(ReadFileTool::new(&self.dir, ReadFileOptions::default())?))
-            .tool(Arc::new(EditFileTool::new(&self.dir, FileOptions::default())?))
+            .tool(Arc::new(EditTool::new(&self.dir, FileOptions::default())?))
             .tool(Arc::new(WriteFileTool::new(&self.dir, FileOptions::default())?))
             .tool(Arc::new(BashTool::new(&self.dir, BashOptions::default())?)))
     }

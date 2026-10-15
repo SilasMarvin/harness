@@ -105,7 +105,7 @@ pub trait Tool: Send + Sync + 'static {
     /// The default returns `None`.
     fn recover(
         &self,
-        call: Unanswered,
+        call: UnansweredCall,
     ) -> impl Future<Output = Option<Result<Self::Output, ToolError>>> + Send {
         drop(call);
         std::future::ready(None)
@@ -114,13 +114,13 @@ pub trait Tool: Send + Sync + 'static {
 
 /// A call that a resumed agent's journal left unanswered, as when the process stopped while it
 /// ran, passed to [`Tool::recover`].
-pub struct Unanswered {
+pub struct UnansweredCall {
     pub(crate) agent: AgentId,
     pub(crate) tool_use: ToolUse,
     pub(crate) journal: Arc<dyn Journal>,
 }
 
-impl Unanswered {
+impl UnansweredCall {
     /// The resumed agent.
     pub fn agent(&self) -> AgentId {
         self.agent
@@ -515,7 +515,7 @@ pub trait DynTool: Send + Sync {
     /// a tool that called it with [`Cx::invoke_tool`].
     async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError>;
     /// See [`Tool::recover`]. The default returns `None`.
-    async fn recover(&self, call: Unanswered) -> Option<Result<ToolValue, ToolError>> {
+    async fn recover(&self, call: UnansweredCall) -> Option<Result<ToolValue, ToolError>> {
         drop(call);
         None
     }
@@ -538,7 +538,7 @@ impl<T: Tool> DynTool for T {
             .map_err(|e| ToolError::message(format!("invalid arguments: {e}")))?;
         self.call(input, cx).await?.into_value()
     }
-    async fn recover(&self, call: Unanswered) -> Option<Result<ToolValue, ToolError>> {
+    async fn recover(&self, call: UnansweredCall) -> Option<Result<ToolValue, ToolError>> {
         Tool::recover(self, call).await.map(|r| r.and_then(ToolOutput::into_value))
     }
 }

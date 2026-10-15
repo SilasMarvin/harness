@@ -35,8 +35,8 @@ use harness_policies::StructuredOutput;
 use harness_policies::Turns;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
-use harness_tools::EditFileInput;
-use harness_tools::EditFileTool;
+use harness_tools::EditInput;
+use harness_tools::EditTool;
 use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
@@ -262,7 +262,7 @@ impl Guard {
                 Some((command.into(), format!("tool: bash\ncommand: {command}")))
             }
             "edit" => {
-                let EditFileInput { file_path, edits } = serde_json::from_value(input).ok()?;
+                let EditInput { file_path, edits } = serde_json::from_value(input).ok()?;
                 let current = std::fs::read_to_string(resolve_path(&self.root, &file_path).ok()?);
                 let current = current.ok()?;
                 let edited = apply_edits(&current, &edits, FileOptions::default().max_file_bytes);
@@ -385,7 +385,7 @@ pub fn coder(
         .instructions(CODER_INSTRUCTIONS)
         .tool(Arc::new(ReadFileTool::new(root, ReadFileOptions::default())?))
         .tool(Arc::new(WriteFileTool::new(root, FileOptions::default())?))
-        .tool(Arc::new(EditFileTool::new(root, FileOptions::default())?))
+        .tool(Arc::new(EditTool::new(root, FileOptions::default())?))
         .tool(Arc::new(BashTool::new(root, BashOptions::default())?))
         .tool(Arc::new(AmendPlan { plan, reviewer }))
         .layer_tool(Arc::new(guard)))

@@ -17,7 +17,7 @@ use harness_policies::OnMaxTokens;
 use harness_policies::Turns;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
-use harness_testing::drain_bus;
+use harness_testing::drain_events;
 
 fn retry() -> Arc<Retry> {
     Arc::new(Retry::new(
@@ -39,7 +39,7 @@ async fn a_transient_failure_is_retried_and_each_attempt_reported() {
     assert_eq!(handle.join().await.unwrap().text(), "ok");
     assert_eq!(provider.calls(), 2);
 
-    let events = drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = drain_events(rx, 1, Duration::from_secs(3)).await;
     let attempts: Vec<(u64, u32)> = events
         .iter()
         .filter_map(|e| match e.as_ref() {

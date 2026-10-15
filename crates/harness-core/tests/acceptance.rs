@@ -48,7 +48,7 @@ use serde_json::json;
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_round_trip() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("call_1", "echo", json!({"text": "ping"})),
+        Step::tool_use("call_1", "echo", json!({"text": "ping"})),
         Step::text("done"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -68,7 +68,7 @@ async fn tool_round_trip() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_result() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_calls(vec![("c1", "echo", json!({"text": "hi"})), ("c2", "ghost", json!({}))]),
+        Step::tool_uses(vec![("c1", "echo", json!({"text": "hi"})), ("c2", "ghost", json!({}))]),
         Step::text("done"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -85,7 +85,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
         vec!["done"]
     );
 
-    let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
     let mut tool_appends = 0;
     let mut appended_blocks: Vec<(String, bool)> = Vec::new();
     for ev in &events {
@@ -126,7 +126,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_panic_isolated() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("call_1", "boom", json!({})),
+        Step::tool_use("call_1", "boom", json!({})),
         Step::text("survived"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -169,7 +169,7 @@ async fn tool_error_surfaces_as_is_error_result() {
     }
 
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "errtool", json!({})),
+        Step::tool_use("c1", "errtool", json!({})),
         Step::text("recovered"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -209,7 +209,7 @@ impl DynTool for Strict {
 #[tokio::test(flavor = "multi_thread")]
 async fn core_does_not_validate_tool_input() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "strict", json!({})),
+        Step::tool_use("c1", "strict", json!({})),
         Step::text("done"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -229,7 +229,7 @@ async fn tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments() {
         (json!([1, 2]), "[1,2]".to_string()),
     ] {
         let provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("c1", "echo", raw.clone()),
+            Step::tool_use("c1", "echo", raw.clone()),
             Step::text("done"),
         ]));
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -248,7 +248,7 @@ async fn tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments() {
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_tool_calls_run_concurrently() {
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_calls(vec![("a", "slow", json!({})), ("b", "slow", json!({}))]),
+        Step::tool_uses(vec![("a", "slow", json!({})), ("b", "slow", json!({}))]),
         Step::text("done"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -281,7 +281,7 @@ async fn message_appended_fold_reconstructs_history() {
     let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let _ = handle.join().await.unwrap();
 
-    let events = harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
     let records: Vec<Record> = events
         .into_iter()
         .enumerate()
@@ -326,7 +326,7 @@ async fn model_middleware_error_fails_agent() {
     }
 
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", json!({"text": "a"})),
+        Step::tool_use("c1", "echo", json!({"text": "a"})),
         Step::text("b"),
     ]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -445,7 +445,7 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
     }
 
     let provider = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("c1", "say", json!({"text": "hi"})),
             ("c2", "clock", json!({})),
             ("c3", "ghost", json!({})),
@@ -529,7 +529,7 @@ fn unknown_event_fallback() {
 async fn cancel_mid_tool() {
     // Cancelling mid-dispatch must yield Err(Cancelled) and abort the
     // in-flight tool task within a small deadline.
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "slow", json!({}))]));
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "slow", json!({}))]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(5) }));
@@ -553,7 +553,7 @@ async fn harness_resume_replays_journal_into_history() {
     // A journal-recorded run, projected through `MessageAppended`, yields the starting history of
     // the agent resumed from it.
     let provider1 = Arc::new(ScriptedProvider::new(vec![
-        Step::tool_call("c1", "echo", json!({"text": "ping"})),
+        Step::tool_use("c1", "echo", json!({"text": "ping"})),
         Step::text("done-1"),
     ]));
     let journal = Arc::new(MemoryJournal::new());

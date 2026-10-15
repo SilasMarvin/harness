@@ -247,10 +247,10 @@ mod tests {
         // whichever agent calls complete() first gets the first
         // step. The synthesis joins both summaries.
         let combined = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("t", "finish_review", json!({ "summary": "summary 1" }))
-                .with_text("summary 1"),
-            Step::tool_call("t", "finish_review", json!({ "summary": "summary 2" }))
-                .with_text("summary 2"),
+            Step::tool_use("t", "finish_review", json!({ "summary": "summary 1" }))
+                .text_before("summary 1"),
+            Step::tool_use("t", "finish_review", json!({ "summary": "summary 2" }))
+                .text_before("summary 2"),
         ]));
         let tool = ReviewTool::new(combined, DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder(Arc::new(NoopJournal)).build();

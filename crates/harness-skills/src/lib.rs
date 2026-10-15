@@ -20,7 +20,7 @@
 //! let skills = Skills::new([Skill {
 //!     name: "review".into(),
 //!     description: "Review Rust changes for correctness.".into(),
-//!     prompt: "Trace changed behavior through its callers. Report concrete failures.".into(),
+//!     body: "Trace changed behavior through its callers. Report concrete failures.".into(),
 //! }])?;
 //! let provider = Arc::new(ScriptedProvider::new([]));
 //! let turns = Turns {
@@ -65,14 +65,14 @@ pub struct Skill {
     /// What the skill does and when to use it, included in the system prompt.
     pub description: String,
     /// Full instructions, returned only when the model calls `read_skill` for this name.
-    pub prompt: String,
+    pub body: String,
 }
 
 /// An immutable, cheaply cloneable catalog of skills, and the `read_skill` tool that loads them.
 ///
 /// Give an agent both halves: [`instructions`](Self::instructions) puts the descriptions in its
 /// system prompt, and the catalog itself, added with
-/// [`Agent::tool`](harness_core::Agent::tool), returns a skill's full prompt when the model calls
+/// [`Agent::tool`](harness_core::Agent::tool), returns a skill's body when the model calls
 /// `read_skill` with its exact, case-sensitive name. An unknown name or invalid arguments fail the
 /// call. An agent that already has a tool named `read_skill` fails to spawn.
 #[derive(Clone, Debug)]
@@ -135,7 +135,7 @@ impl Skills {
         Ok(Self { catalog: Arc::new(Catalog { by_name, descriptions }) })
     }
 
-    /// Compose `base` instructions and this catalog's descriptions, excluding full prompt bodies.
+    /// Compose `base` instructions and this catalog's descriptions, excluding skill bodies.
     ///
     /// This does not update an agent: pass the text to
     /// [`Agent::instructions`](harness_core::Agent::instructions), which journals it at spawn, or
@@ -172,7 +172,7 @@ impl Tool for Skills {
 
     async fn call(&self, input: ReadSkillInput, _cx: Cx) -> Result<String, ToolError> {
         match self.catalog.by_name.get(&input.name) {
-            Some(skill) => Ok(skill.prompt.clone()),
+            Some(skill) => Ok(skill.body.clone()),
             None => Err(ToolError::message(format!("unknown skill: {}", input.name))),
         }
     }

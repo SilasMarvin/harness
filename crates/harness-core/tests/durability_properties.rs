@@ -183,7 +183,7 @@ fn script(steps: &[StepPlan], first: usize) -> Vec<Step> {
                 StepPlan::Final => Step::text(format!("final {s}")),
                 StepPlan::ProviderError => Step::error("scripted failure"),
                 StepPlan::Tools(kinds) => {
-                    Step::tool_calls(kinds.iter().enumerate().map(|(c, k)| {
+                    Step::tool_uses(kinds.iter().enumerate().map(|(c, k)| {
                         let id = call_id(s, c);
                         (id.clone(), k.name(), json!({ "tag": id }))
                     }))

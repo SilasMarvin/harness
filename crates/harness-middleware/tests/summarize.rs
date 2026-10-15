@@ -175,7 +175,7 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
         Step::text(""),
         Step::text("too long".repeat(100)),
         Step::text("partial").stop(StopReason::MaxTokens),
-        Step::tool_call("x", "must never execute", serde_json::json!({})),
+        Step::tool_use("x", "must never execute", serde_json::json!({})),
     ] {
         let journal = Arc::new(MemoryJournal::new());
         let h = Harness::builder(journal.clone()).build();
@@ -736,7 +736,7 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
         (0..20).map(|i| Step::text(format!("request: do it; {i} tool calls so far"))),
     ));
     let mut steps: Vec<Step> = (0..20)
-        .map(|i| Step::tool_call(format!("t{i}"), "echo", serde_json::json!({"text": "x"})))
+        .map(|i| Step::tool_use(format!("t{i}"), "echo", serde_json::json!({"text": "x"})))
         .collect();
     steps.push(Step::text("done"));
     let provider = Arc::new(ScriptedProvider::new(steps));

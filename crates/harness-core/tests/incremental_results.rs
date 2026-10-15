@@ -98,7 +98,7 @@ async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued()
     let b_entered = Arc::new(Notify::new());
     let b_release = Arc::new(Notify::new());
     let c_entered = Arc::new(AtomicBool::new(false));
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_uses(vec![
         ("a", "controlled", json!({"id":"a"})),
         ("b", "controlled", json!({"id":"b"})),
         ("c", "controlled", json!({"id":"c"})),
@@ -232,7 +232,7 @@ async fn result_waits_for_outer_middleware_and_persists_its_output() {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("a", "echo", json!({"text":"native output"})),
+        Step::tool_use("a", "echo", json!({"text":"native output"})),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
@@ -261,7 +261,7 @@ async fn reversed_completions_are_appended_once_in_observed_completion_order() {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("a", "controlled", json!({"id":"b"})),
             ("b", "controlled", json!({"id":"a"})),
         ]),
@@ -322,7 +322,7 @@ async fn a_tools_journal_or_shutdown_error_is_its_result_while_the_agents_journa
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let provider = Arc::new(ScriptedProvider::new([
-            Step::tool_calls(vec![("a", "unused", json!({}))]),
+            Step::tool_uses(vec![("a", "unused", json!({}))]),
             Step::text("continued"),
         ]));
         let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
@@ -391,7 +391,7 @@ async fn a_failed_result_append_aborts_the_other_calls_and_fails_the_agent() {
     });
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("a", "echo", json!({"text":"a"})), ("b", "pending", json!({}))]),
+        Step::tool_uses(vec![("a", "echo", json!({"text":"a"})), ("b", "pending", json!({}))]),
         Step::text("must not continue"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
@@ -453,7 +453,7 @@ impl Drop for ReleaseAppend {
 
 fn two_echoes() -> Arc<ScriptedProvider> {
     Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("a", "echo", json!({"text":"a"})),
             ("b", "echo", json!({"text":"b"})),
         ]),
@@ -468,7 +468,7 @@ async fn a_tool_call_is_reported_started_when_its_chain_starts() {
     let agent =
         Agent::new(two_echoes(), Arc::new(ToolLoopAt(NonZeroUsize::MIN))).tool(Arc::new(EchoTool));
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
-    let events = harness_testing::drain_bus(events, 1, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(events, 1, Duration::from_secs(3)).await;
     let calls: Vec<(&str, &str)> = events
         .iter()
         .filter_map(|e| match e.as_ref() {
@@ -613,7 +613,7 @@ async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first(
     });
     let _release = ReleaseAppend(journal.clone());
     let harness = Harness::builder(journal.clone()).build();
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_uses(vec![
         ("a", "echo", json!({"text":"a"})),
         ("b", "stopped", json!({})),
     ])]));
@@ -673,7 +673,7 @@ async fn no_more_calls_run_at_once_than_the_concurrency_limit() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let gated = Arc::new(Gated::default());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("c1", "gated", json!({"label":"one"})),
             ("c2", "gated", json!({"label":"two"})),
             ("c3", "gated", json!({"label":"three"})),
@@ -728,7 +728,7 @@ async fn a_dispatch_dropped_between_results_leaves_them_and_runs_only_the_rest_a
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let gated = Arc::new(Gated::default());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("c1", "gated", json!({"label":"fast"})),
             ("c2", "gated", json!({"label":"slow"})),
         ]),

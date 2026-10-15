@@ -30,14 +30,19 @@ fn description(options: &BashOptions) -> String {
     format!(
         "Execute a bash command in the configured working directory. Calls are independent and stdin is closed. Returns an object with stdout and stderr as separate fields, the exit status, whether the command timed out, and whether each stream was truncated. Each stream is truncated to its first {}. Excess output is discarded; full output is not saved. Optionally provide timeout_ms in milliseconds, at most {}; the default is {}.",
         crate::byte_size(options.max_output_bytes as u64),
-        options.max_timeout_ms,
-        options.default_timeout_ms,
+        millis(options.max_timeout),
+        millis(options.default_timeout),
     )
 }
 
+/// `duration` in whole milliseconds, as the model sees timeouts.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 const MAX_STREAM_BYTES: usize = 32 * 1024;
-const DEFAULT_TIMEOUT_MS: u64 = 120_000;
-const MAX_TIMEOUT_MS: u64 = 600_000;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_TIMEOUT: Duration = Duration::from_secs(600);
 const STREAM_TRUNCATED_SUFFIX: &str = "\n… [output truncated]\n";
 
 /// What `bash` takes.
@@ -83,10 +88,11 @@ pub struct BashTool {
 pub struct BashOptions {
     /// Captured bytes per stream, excluding the truncation notice. Defaults to 32 KiB.
     pub max_output_bytes: usize,
-    /// Default timeout in milliseconds. Defaults to 120000.
-    pub default_timeout_ms: u64,
-    /// Largest accepted timeout in milliseconds. Defaults to 600000.
-    pub max_timeout_ms: u64,
+    /// Timeout of a call that sets none, at least a millisecond. Defaults to 120 seconds.
+    pub default_timeout: Duration,
+    /// Largest timeout a call may set. Defaults to 600 seconds. The model sees both in whole
+    /// milliseconds.
+    pub max_timeout: Duration,
     /// Complete environment. None snapshots the host environment at construction.
     pub environment: Option<BTreeMap<OsString, OsString>>,
     /// Names removed from the selected environment.
@@ -97,8 +103,8 @@ impl Default for BashOptions {
     fn default() -> Self {
         Self {
             max_output_bytes: MAX_STREAM_BYTES,
-            default_timeout_ms: DEFAULT_TIMEOUT_MS,
-            max_timeout_ms: MAX_TIMEOUT_MS,
+            default_timeout: DEFAULT_TIMEOUT,
+            max_timeout: MAX_TIMEOUT,
             environment: None,
             remove_env: Vec::new(),
         }
@@ -109,11 +115,9 @@ impl BashTool {
     /// Creates an unconfined shell tool with an absolute working directory and `options`.
     pub fn new(cwd: impl Into<PathBuf>, options: BashOptions) -> Result<Self, BuildError> {
         if options.max_output_bytes == 0
-            || options.default_timeout_ms == 0
-            || options.default_timeout_ms > options.max_timeout_ms
-            || std::time::Instant::now()
-                .checked_add(Duration::from_millis(options.max_timeout_ms))
-                .is_none()
+            || millis(options.default_timeout) == 0
+            || options.default_timeout > options.max_timeout
+            || std::time::Instant::now().checked_add(options.max_timeout).is_none()
         {
             return Err(BuildError::InvalidOptions(
                 "output limit and timeouts must be positive; default timeout must not exceed a representable maximum".into(),
@@ -150,23 +154,22 @@ impl Tool for BashTool {
         let timeout = json!({
             "type": "integer",
             "minimum": 1,
-            "maximum": self.options.max_timeout_ms,
-            "default": self.options.default_timeout_ms,
+            "maximum": millis(self.options.max_timeout),
+            "default": millis(self.options.default_timeout),
         });
         crate::refine(input_schema_for::<BashInput>(), "timeout_ms", timeout)
     }
 
     async fn call(&self, input: BashInput, cx: Cx) -> Result<BashOutput, ToolError> {
         let BashInput { command, timeout_ms } = input;
-        let timeout_ms = timeout_ms.unwrap_or(self.options.default_timeout_ms);
-        if timeout_ms == 0 || timeout_ms > self.options.max_timeout_ms {
+        let timeout = timeout_ms.map_or(self.options.default_timeout, Duration::from_millis);
+        if timeout.is_zero() || timeout > self.options.max_timeout {
             return Err(invalid_arguments(format!(
                 "timeout_ms must be in 1..={}",
-                self.options.max_timeout_ms
+                millis(self.options.max_timeout)
             )));
         }
-        run_bash_with_options(&command, Duration::from_millis(timeout_ms), cx.cancel_token(), self)
-            .await
+        run_bash_with_options(&command, timeout, cx.cancel_token(), self).await
     }
 }
 
@@ -405,13 +408,14 @@ mod tests {
     ) -> Result<BashOutput, ToolError> {
         let BashInput { command, timeout_ms } =
             serde_json::from_value(args).map_err(invalid_arguments)?;
-        let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        let timeout = timeout_ms.map_or(DEFAULT_TIMEOUT, Duration::from_millis);
+        if timeout.is_zero() || timeout > MAX_TIMEOUT {
             return Err(invalid_arguments(format!(
-                "timeout_ms must be in 1..={MAX_TIMEOUT_MS}, got {timeout_ms}"
+                "timeout_ms must be in 1..={}, got {timeout:?}",
+                millis(MAX_TIMEOUT)
             )));
         }
-        run_bash(&command, Duration::from_millis(timeout_ms), cancel).await
+        run_bash(&command, timeout, cancel).await
     }
 
     async fn call(args: Value) -> Result<BashOutput, ToolError> {
@@ -591,7 +595,7 @@ mod tests {
     async fn timeout_above_cap_invalid_arguments() {
         let err = call(json!({
             "command": "echo hi",
-            "timeout_ms": MAX_TIMEOUT_MS + 1,
+            "timeout_ms": millis(MAX_TIMEOUT) + 1,
         }))
         .await
         .expect_err("timeout above cap");

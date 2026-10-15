@@ -110,7 +110,7 @@ async fn live_agents_lists_each_agent_with_its_parent_name_and_lifetime() {
     let ids = Arc::new(Mutex::new(Vec::new()));
     let tool = SpawnEach { spawned: spawned.clone(), release: release.clone(), ids: ids.clone() };
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "spawn", json!({})),
+        Step::tool_use("c1", "spawn", json!({})),
         Step::text("done"),
     ]));
     let root = Agent::new(provider, Arc::new(ToolLoop)).name("root").tool(Arc::new(tool));
@@ -441,7 +441,7 @@ async fn usage_with_descendants_counts_every_sub_agent_of_this_run() {
     let ids = Arc::new(Mutex::new(Vec::new()));
     let tool = SpawnAll(Mutex::new(vec![replying("a", 20), b]), ids.clone());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "spawn", json!({})).usage(tokens(10)),
+        Step::tool_use("c1", "spawn", json!({})).usage(tokens(10)),
         Step::text("done").usage(tokens(5)),
     ]));
     let lead = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(tool));

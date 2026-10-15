@@ -142,7 +142,7 @@ fn events_round_trip_with_stable_tags() {
                 name: "echo".into(),
                 content: vec![Box::new(harness_core::Text { text: "ok".into() })],
                 is_error: false,
-                origin: ToolCallOrigin::Invoked { parent: Some("c0".into()) },
+                origin: ToolCallOrigin::Invoked { parent_call: Some("c0".into()) },
             }),
         ),
         (
@@ -382,4 +382,12 @@ fn a_journaled_agent_finished_with_a_cancel_cause_loads_and_saves_unchanged() {
         assert_eq!(finished.cancel_cause, Some(cause));
         assert_eq!(serde_json::to_string(&record).unwrap(), line);
     }
+}
+
+#[test]
+fn an_invoked_origin_serializes_its_parent_call_as_parent() {
+    let origin = ToolCallOrigin::Invoked { parent_call: Some("c0".into()) };
+    let value = serde_json::to_value(&origin).unwrap();
+    assert_eq!(value, json!({"kind": "invoked", "parent": "c0"}));
+    assert_eq!(serde_json::from_value::<ToolCallOrigin>(value).unwrap(), origin);
 }

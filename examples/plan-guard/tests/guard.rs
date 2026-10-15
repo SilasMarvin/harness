@@ -75,17 +75,17 @@ async fn run(root: &Path, decision: Decision, judge: Vec<Step>) -> Run {
         .unwrap();
     let helper = json!({"file_path": "tests/helpers.py", "content": "def make_book(): ...\n"});
     let coder = Arc::new(ScriptedProvider::new([
-        Step::tool_call(
+        Step::tool_use(
             "c1",
             "edit",
             json!({"file_path": "ledger/book.py",
                    "edits": [{"old_text": "start < e.day", "new_text": "start <= e.day"}]}),
         ),
-        Step::tool_call("c2", "write_file", helper.clone()),
-        Step::tool_call("c3", "amend_plan", json!({"change": HELPER, "why": "less setup"})),
-        Step::tool_call("c4", "write_file", helper),
-        Step::tool_call("c5", "bash", json!({"command": "ls ledger | head -3"})),
-        Step::tool_call("c6", "bash", json!({"command": "echo hi > notes.txt"})),
+        Step::tool_use("c2", "write_file", helper.clone()),
+        Step::tool_use("c3", "amend_plan", json!({"change": HELPER, "why": "less setup"})),
+        Step::tool_use("c4", "write_file", helper),
+        Step::tool_use("c5", "bash", json!({"command": "ls ledger | head -3"})),
+        Step::tool_use("c6", "bash", json!({"command": "echo hi > notes.txt"})),
         Step::text("done"),
     ]));
     let judge = Arc::new(ScriptedProvider::new(judge));
@@ -207,7 +207,7 @@ async fn one_unplanned_change_refuses_the_whole_write() {
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let judge = verdict(&[FIX, ("rewrites the docstring", None)], "fixes the bound");
     let coder = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "write_file", json!({"file_path": "x.txt", "content": "x"})),
+        Step::tool_use("c1", "write_file", json!({"file_path": "x.txt", "content": "x"})),
         Step::text("done"),
     ]));
     let plan = Arc::new(Mutex::new(Plan::new(["Fix the bound."])));
@@ -237,7 +237,7 @@ async fn a_write_waits_for_a_pending_amendment() {
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let helper = json!({"file_path": "tests/helpers.py", "content": "def make_book(): ...\n"});
     let coder = Arc::new(ScriptedProvider::new([
-        Step::tool_calls([
+        Step::tool_uses([
             ("a1", "amend_plan", json!({"change": HELPER, "why": "less setup"})),
             ("w1", "write_file", helper),
         ]),
@@ -259,7 +259,7 @@ async fn a_failed_judge_refuses_the_write() {
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let judge = vec![Step::text("not json"), Step::text("still not"), Step::text("nope")];
     let coder = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "write_file", json!({"file_path": "x.txt", "content": "x"})),
+        Step::tool_use("c1", "write_file", json!({"file_path": "x.txt", "content": "x"})),
         Step::text("done"),
     ]));
     let plan = Arc::new(Mutex::new(Plan::new(["Write x.txt."])));
@@ -279,7 +279,7 @@ async fn an_edit_that_does_not_apply_fails_without_a_judge() {
     std::fs::write(root.join("a.txt"), "one\n").unwrap();
     let edit = json!({"file_path": "a.txt", "edits": [{"old_text": "two", "new_text": "2"}]});
     let coder =
-        Arc::new(ScriptedProvider::new([Step::tool_call("c1", "edit", edit), Step::text("done")]));
+        Arc::new(ScriptedProvider::new([Step::tool_use("c1", "edit", edit), Step::text("done")]));
     let judge = Arc::new(ScriptedProvider::new([]));
     let plan = Arc::new(Mutex::new(Plan::new(["Edit a.txt."])));
     let reviewer = Arc::new(Scripted { decisions: Default::default(), seen: Default::default() });

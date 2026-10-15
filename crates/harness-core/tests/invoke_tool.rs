@@ -77,7 +77,7 @@ impl Middleware<ToolCall> for Calls {
 
 fn program(calls: &Arc<Calls>, input: Value) -> (Agent, Arc<ScriptedProvider>) {
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "program", input)]),
+        Step::tool_uses(vec![("c1", "program", input)]),
         Step::text("done"),
     ]));
     let tools = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]).unwrap());
@@ -116,7 +116,7 @@ async fn a_nested_call_runs_through_the_tool_chain_and_stays_out_of_the_history(
         .unwrap();
     assert_eq!((result.id.as_str(), render_text(&result.content)), ("c1", "echoed: nested".into()));
     assert_eq!(requests[1].messages.len(), 3, "user, tool use, one tool result");
-    let invoked = ToolCallOrigin::Invoked { parent: Some("c1".into()) };
+    let invoked = ToolCallOrigin::Invoked { parent_call: Some("c1".into()) };
     let expected = [
         ("started", "c1".to_string(), ToolCallOrigin::Model),
         ("started", calls[1].id.clone(), invoked.clone()),
@@ -191,7 +191,7 @@ async fn a_call_two_levels_down_names_the_call_that_made_it() {
     let echo = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]).unwrap());
     let relay = Arc::new(ToolSet::new(vec![Arc::new(Relay(echo))]).unwrap());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "program", json!({"tool": "relay", "input": {"text": "x"}}))]),
+        Step::tool_uses(vec![("c1", "program", json!({"tool": "relay", "input": {"text": "x"}}))]),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop))
@@ -202,7 +202,7 @@ async fn a_call_two_levels_down_names_the_call_that_made_it() {
 
     let calls = calls.0.lock().unwrap().clone();
     let (relay, echo) = (calls[1].id.clone(), calls[2].id.clone());
-    let under = |parent: &str| ToolCallOrigin::Invoked { parent: Some(parent.into()) };
+    let under = |parent: &str| ToolCallOrigin::Invoked { parent_call: Some(parent.into()) };
     let expected = [
         ("started", "c1".to_string(), ToolCallOrigin::Model),
         ("started", relay.clone(), under("c1")),
@@ -317,7 +317,7 @@ async fn a_nested_calls_sub_agents_record_the_model_tool_use_and_end_with_the_ca
     let spawned = Arc::new(Mutex::new(None));
     let tools = Arc::new(ToolSet::new(vec![Arc::new(SpawnWaiting(spawned.clone()))]).unwrap());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "program", json!({"tool": "spawn", "input": {}}))]),
+        Step::tool_uses(vec![("c1", "program", json!({"tool": "spawn", "input": {}}))]),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(Program(tools)));
@@ -400,7 +400,7 @@ async fn a_nested_panic_or_error_reaches_the_calling_tool_and_not_the_history() 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let tools = Arc::new(ToolSet::new(vec![Arc::new(Misbehave(Default::default()))]).unwrap());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("c1", "report", json!({"how": "panic"})),
             ("c2", "report", json!({"how": "fail"})),
         ]),
@@ -441,7 +441,7 @@ async fn cancelling_the_agent_ends_a_nested_call() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let tools = Arc::new(ToolSet::new(vec![Arc::new(Misbehave(entered.clone()))]).unwrap());
     let provider =
-        Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "report", json!({}))])]));
+        Arc::new(ScriptedProvider::new([Step::tool_uses(vec![("c1", "report", json!({}))])]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(Report(tools)));
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -477,7 +477,7 @@ async fn a_dropped_call_completes_as_cancelled_and_one_never_started_sends_nothi
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert_eq!(seen[0].0, "started");
     assert_eq!((seen[1].0, &seen[1].1), ("completed", &seen[0].1));
-    assert_eq!(seen[1].2, ToolCallOrigin::Invoked { parent: None });
+    assert_eq!(seen[1].2, ToolCallOrigin::Invoked { parent_call: None });
 }
 
 /// Never returns, and takes a while to drop.
@@ -555,7 +555,7 @@ async fn a_nested_call_left_running_ends_with_its_caller_before_the_result() {
     let ended = Arc::new(Mutex::new(None));
     let tool = Background { tools, entered, journal: journal.clone(), ended: ended.clone() };
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("c1", "background", json!({}))]),
+        Step::tool_uses(vec![("c1", "background", json!({}))]),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(tool));
@@ -612,7 +612,7 @@ async fn a_policys_call_has_no_parent() {
     harness.shutdown().await;
     let completed = invoked_completions(&mut events).await;
     assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0].origin, ToolCallOrigin::Invoked { parent: None });
+    assert_eq!(completed[0].origin, ToolCallOrigin::Invoked { parent_call: None });
     assert_eq!(
         (completed[0].is_error, render_text(&completed[0].content)),
         (false, "echoed: policy".into())

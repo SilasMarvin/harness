@@ -13,7 +13,7 @@ use harness_core::Record;
 use harness_core::Role;
 use harness_core::Tool;
 use harness_core::ToolError;
-use harness_core::Unanswered;
+use harness_core::UnansweredCall;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -109,7 +109,7 @@ impl Tool for TaskTool {
         output(handle.id(), &message)
     }
 
-    async fn recover(&self, call: Unanswered) -> Option<Result<TaskOutput, ToolError>> {
+    async fn recover(&self, call: UnansweredCall) -> Option<Result<TaskOutput, ToolError>> {
         let spawned: Vec<AgentId> = match call.sub_agents().try_collect().await {
             Ok(spawned) => spawned,
             Err(e) => {
@@ -303,7 +303,7 @@ mod tests {
         // The parent provider yields a `task` tool call on the first
         // model call, then a plain text reply on the second.
         let parent_provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("test-call-id", "task", json!({ "prompt": "do the thing" })),
+            Step::tool_use("test-call-id", "task", json!({ "prompt": "do the thing" })),
             Step::text("parent done"),
         ]));
 
@@ -365,7 +365,7 @@ mod tests {
         let task = Arc::new(TaskTool::new("task", "Delegate a task.", sub));
 
         let parent_provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("test-call-id", "task", json!({ "prompt": "do it" })),
+            Step::tool_use("test-call-id", "task", json!({ "prompt": "do it" })),
             Step::text("parent done"),
         ]));
 
@@ -429,7 +429,7 @@ mod tests {
                 (
                     "go",
                     vec![
-                        Step::tool_calls([
+                        Step::tool_uses([
                             ("t1", "task", json!({ "prompt": "a" })),
                             ("t2", "task", json!({ "prompt": "b" })),
                         ]),
@@ -492,8 +492,8 @@ mod tests {
         assert_eq!(value["last_reply"], serde_json::Value::Null);
 
         let provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("c1", "echo", json!({"text": "a"})).with_text("halfway there"),
-            Step::tool_call("c2", "echo", json!({"text": "b"})),
+            Step::tool_use("c1", "echo", json!({"text": "a"})).text_before("halfway there"),
+            Step::tool_use("c2", "echo", json!({"text": "b"})),
             Step::error("upstream 503"),
         ]));
         let agent = Agent::new(provider, Arc::new(Chat::new(turns())))

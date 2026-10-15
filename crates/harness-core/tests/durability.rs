@@ -121,7 +121,7 @@ fn tool_agent(provider: Arc<ScriptedProvider>) -> Agent {
 
 fn two_echo_calls() -> Vec<Step> {
     vec![
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("a", "echo", json!({"text": "1"})),
             ("b", "echo", json!({"text": "2"})),
         ]),
@@ -336,7 +336,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let mut rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_uses(vec![
         ("fast", "echo", json!({"text": "x"})),
         ("stuck", "slow", json!({})),
     ])]));
@@ -388,7 +388,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
 async fn cancel_before_a_call_starts_still_answers_it() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_uses(vec![
         ("stuck", "slow", json!({})),
         ("queued", "echo", json!({"text": "never"})),
     ])]));
@@ -1108,7 +1108,7 @@ async fn resume_continues_the_turn_counter() {
 
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let steps = vec![Step::tool_call("c1", "echo", json!({"text": "hi"})), Step::text("one")];
+    let steps = vec![Step::tool_use("c1", "echo", json!({"text": "hi"})), Step::text("one")];
     let first = harness.spawn(tool_agent(Arc::new(ScriptedProvider::new(steps))));
     let first = first.prompt("go").execute().await.unwrap();
     let id = first.id();
@@ -1275,7 +1275,7 @@ impl harness_core::Tool for Recorded {
     }
     async fn recover(
         &self,
-        call: harness_core::Unanswered,
+        call: harness_core::UnansweredCall,
     ) -> Option<Result<String, harness_core::ToolError>> {
         let records: Vec<Record> = call.journal().load(call.agent()).try_collect().await.ok()?;
         let done = records.iter().filter_map(|r| r.custom::<Done>()?.ok());
@@ -1305,7 +1305,7 @@ impl harness_core::Tool for Boom {
     }
     async fn recover(
         &self,
-        _call: harness_core::Unanswered,
+        _call: harness_core::UnansweredCall,
     ) -> Option<Result<String, harness_core::ToolError>> {
         panic!("boom")
     }

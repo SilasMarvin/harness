@@ -16,7 +16,7 @@ reviews that too, and its messages reopen the driver.
   into the history as user messages. When the model answers, it sends the answer to the
   navigator with `Cx::request`, which returns once the navigator has reviewed it and every edit
   queued before it; a message that arrived meanwhile reopens it.
-- `harness-tools` (`ReadFileTool`, `EditFileTool`, `WriteFileTool`, `BashTool`) scoped to the
+- `harness-tools` (`ReadFileTool`, `EditTool`, `WriteFileTool`, `BashTool`) scoped to the
   repository, with credentials stripped from bash's environment; `showcase-term` prints both
   agents, and `AgentHandle::usage` gives each one's model calls and tokens at the end.
 

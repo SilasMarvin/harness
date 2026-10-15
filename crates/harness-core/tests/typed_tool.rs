@@ -260,7 +260,7 @@ impl Tool for Shows {
 async fn a_failed_call_shows_the_model_its_content() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(harness_testing::ScriptedProvider::new([
-        harness_testing::Step::tool_call("c1", "shows", json!({})),
+        harness_testing::Step::tool_use("c1", "shows", json!({})),
         harness_testing::Step::text("done"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(common::ToolLoop)).tool(Arc::new(Shows));
