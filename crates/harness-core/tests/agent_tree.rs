@@ -16,6 +16,7 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Lifetime;
+use harness_core::Limit;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::Middleware;
@@ -121,7 +122,7 @@ impl Middleware<Spawn> for MaxDepth {
         let depth = req.lineage().depth();
         self.seen.lock().unwrap().push((req.lineage().parent(), depth));
         if depth > self.max {
-            return Err(Error::BudgetExceeded { limit: "depth".into(), max: 0, spent: 0 });
+            return Err(Error::BudgetExceeded { limit: Limit::Depth, max: 0, spent: 0 });
         }
         next.run(req).await
     }
@@ -170,10 +171,7 @@ async fn spawn_middleware_sees_each_sub_agents_depth_and_can_reject_it() {
     let policy = Nest { seen: seen.clone(), levels: 4 };
     let mut handle = harness.spawn(agent(policy)).prompt("").execute().await.unwrap();
     let err = handle.join().await.unwrap_err();
-    assert!(
-        matches!(&err, Error::BudgetExceeded { limit, .. } if limit == "depth"),
-        "got: {err:?}"
-    );
+    assert!(matches!(&err, Error::BudgetExceeded { limit: Limit::Depth, .. }), "got: {err:?}");
 
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 3, "the depth-4 agent is rejected: {seen:?}");
