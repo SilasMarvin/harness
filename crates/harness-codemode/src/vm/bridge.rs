@@ -80,7 +80,7 @@ pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
                     ensure!(
                         out_ptr >= 0
                             && out_cap > 0
-                            && out_cap as usize == caller.data().config.bridge_bytes,
+                            && out_cap as usize == caller.data().config.max_bridge_bytes,
                         "invalid completion buffer"
                     );
                     let mut pending = caller.data().pending.clone().lock_owned().await;
@@ -104,10 +104,10 @@ pub(super) fn install(linker: &mut Linker<HostState>) -> Result<()> {
 
 /// Make the call to the tool named at `name` with the arguments at `input`, both `(pointer,
 /// length)` in guest memory, and return its id. A call that would take the calls running past
-/// [`Limits::max_pending`](crate::Limits::max_pending) or
-/// [`Limits::pending_bytes`](crate::Limits::pending_bytes), or that follows a call still waiting,
-/// waits instead: it returns 0, and the guest keeps its arguments until [`resume`] starts it. A
-/// call the program may not make is refused with a negative code.
+/// [`VmLimits::max_in_flight`](crate::VmLimits::max_in_flight) or
+/// [`VmLimits::max_in_flight_bytes`](crate::VmLimits::max_in_flight_bytes), or that follows a call
+/// still waiting, waits instead: it returns 0, and the guest keeps its arguments until [`resume`]
+/// starts it. A call the program may not make is refused with a negative code.
 fn start(caller: &mut Caller<'_, HostState>, name: (i32, i32), input: (i32, i32)) -> Result<i32> {
     let ((name_ptr, name_len), (input_ptr, input_len)) = (name, input);
     ensure!(
@@ -127,7 +127,7 @@ fn start(caller: &mut Caller<'_, HostState>, name: (i32, i32), input: (i32, i32)
         return Ok(-3);
     }
     let argument_bytes = input_len + name_len;
-    if argument_bytes > state.config.pending_bytes {
+    if argument_bytes > state.config.max_in_flight_bytes {
         return Ok(-4);
     }
     let pending = state.pending.clone();
@@ -175,8 +175,8 @@ fn resume(caller: &mut Caller<'_, HostState>, (input_ptr, input_len): (i32, i32)
 
 /// Whether a call with `argument_bytes` of arguments may start beside the calls running.
 fn fits(state: &HostState, pending: &PendingCalls, argument_bytes: usize) -> bool {
-    pending.running.len() < state.config.max_pending
-        && argument_bytes <= state.config.pending_bytes - state.argument_bytes
+    pending.running.len() < state.config.max_in_flight
+        && argument_bytes <= state.config.max_in_flight_bytes - state.argument_bytes
 }
 
 /// Run `call` with `input` as its own task.
@@ -206,7 +206,7 @@ fn emit(caller: &mut Caller<'_, HostState>, kind: i32, ptr: i32, len: i32) -> Re
         return Ok(0);
     }
     // JSON escaping only lengthens a value, so a payload longer than the limit cannot fit.
-    if len as usize > caller.data().config.output_bytes {
+    if len as usize > caller.data().config.max_output_bytes {
         return Ok(-1);
     }
     let Ok(value) = serde_json::from_str::<Value>(&read(caller, ptr, len as usize)?) else {
@@ -239,7 +239,8 @@ fn emit(caller: &mut Caller<'_, HostState>, kind: i32, ptr: i32, len: i32) -> Re
 }
 
 fn host_error(caller: &Caller<'_, HostState>, error: anyhow::Error) -> wasmtime::Error {
-    let diagnostic = truncated(format_args!("{error:#}"), caller.data().config.diagnostic_bytes);
+    let diagnostic =
+        truncated(format_args!("{error:#}"), caller.data().config.max_diagnostic_bytes);
     wasmtime::Error::msg(diagnostic)
 }
 
@@ -248,7 +249,7 @@ fn host_error(caller: &Caller<'_, HostState>, error: anyhow::Error) -> wasmtime:
 fn deliver(state: &mut HostState, completion: Completion) -> Result<Vec<u8>> {
     let Completion { id, argument_bytes, result } = completion;
     state.argument_bytes -= argument_bytes;
-    let (cap, diagnostics) = (state.config.bridge_bytes, state.config.diagnostic_bytes);
+    let (cap, diagnostics) = (state.config.max_bridge_bytes, state.config.max_diagnostic_bytes);
     encode(id, result, cap, diagnostics).or_else(|error| {
         let message = truncated(format_args!("{error:#}"), diagnostics);
         encode(id, Err(ToolError::message(message)), cap, diagnostics)

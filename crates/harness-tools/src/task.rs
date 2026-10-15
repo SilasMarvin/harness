@@ -13,7 +13,7 @@ use harness_core::Record;
 use harness_core::Role;
 use harness_core::Tool;
 use harness_core::ToolError;
-use harness_core::Unanswered;
+use harness_core::UnansweredCall;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -54,8 +54,8 @@ pub struct TaskOutput {
 /// A call a resumed parent's journal left unanswered is answered from the journal of the last
 /// sub-agent it spawned, as the call would have been: its reply once it has finished, or
 /// `sub_agent_failed` if it failed. While that sub-agent is still open, or was cancelled or shut
-/// down, the call reads `interrupted`; resume the sub-agent first, let it finish, then resume the
-/// parent.
+/// down, the call reads `unknown outcome`; resume the sub-agent first, let it finish, then resume
+/// the parent.
 pub struct TaskTool {
     name: String,
     description: String,
@@ -109,7 +109,7 @@ impl Tool for TaskTool {
         output(handle.id(), &message)
     }
 
-    async fn recover(&self, call: Unanswered) -> Option<Result<TaskOutput, ToolError>> {
+    async fn recover(&self, call: UnansweredCall) -> Option<Result<TaskOutput, ToolError>> {
         let spawned: Vec<AgentId> = match call.sub_agents().try_collect().await {
             Ok(spawned) => spawned,
             Err(e) => {
@@ -195,19 +195,19 @@ mod tests {
     use harness_core::Harness;
     use harness_core::Json;
     use harness_core::Message;
-    use harness_core::Middleware;
-    use harness_core::ModelCall;
-    use harness_core::ModelCallReq;
-    use harness_core::Next;
     use harness_core::NoopJournal;
     use harness_core::Outcome;
     use harness_core::Policy;
     use harness_core::Session;
-    use harness_core::Spawn;
-    use harness_core::SpawnReq;
     use harness_core::Text;
     use harness_core::Thinking;
     use harness_core::ToolValue;
+    use harness_core::middleware::Middleware;
+    use harness_core::middleware::ModelCall;
+    use harness_core::middleware::ModelCallReq;
+    use harness_core::middleware::Next;
+    use harness_core::middleware::Spawn;
+    use harness_core::middleware::SpawnReq;
     use harness_policies::Chat;
     use harness_policies::OnMaxTokens;
     use harness_policies::Turns;
@@ -238,7 +238,7 @@ mod tests {
     fn task_schema_requires_prompt() {
         let provider = Arc::new(ScriptedProvider::new([]));
         let agent = Agent::new(provider, Arc::new(Chat::new(turns())));
-        let schema = TaskTool::new("task", "Delegate a task.", agent).schema();
+        let schema = TaskTool::new("task", "Delegate a task.", agent).input_schema();
         let required: Vec<&str> = schema["required"]
             .as_array()
             .expect("required array")
@@ -303,7 +303,7 @@ mod tests {
         // The parent provider yields a `task` tool call on the first
         // model call, then a plain text reply on the second.
         let parent_provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("test-call-id", "task", json!({ "prompt": "do the thing" })),
+            Step::tool_use("test-call-id", "task", json!({ "prompt": "do the thing" })),
             Step::text("parent done"),
         ]));
 
@@ -365,7 +365,7 @@ mod tests {
         let task = Arc::new(TaskTool::new("task", "Delegate a task.", sub));
 
         let parent_provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("test-call-id", "task", json!({ "prompt": "do it" })),
+            Step::tool_use("test-call-id", "task", json!({ "prompt": "do it" })),
             Step::text("parent done"),
         ]));
 
@@ -429,7 +429,7 @@ mod tests {
                 (
                     "go",
                     vec![
-                        Step::tool_calls([
+                        Step::tool_uses([
                             ("t1", "task", json!({ "prompt": "a" })),
                             ("t2", "task", json!({ "prompt": "b" })),
                         ]),
@@ -492,8 +492,8 @@ mod tests {
         assert_eq!(value["last_reply"], serde_json::Value::Null);
 
         let provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("c1", "echo", json!({"text": "a"})).with_text("halfway there"),
-            Step::tool_call("c2", "echo", json!({"text": "b"})),
+            Step::tool_use("c1", "echo", json!({"text": "a"})).text_before("halfway there"),
+            Step::tool_use("c2", "echo", json!({"text": "b"})),
             Step::error("upstream 503"),
         ]));
         let agent = Agent::new(provider, Arc::new(Chat::new(turns())))
@@ -625,14 +625,14 @@ mod tests {
     }
 
     mod recover {
-        use harness_core::AgentFinished;
-        use harness_core::AgentSpawned;
         use harness_core::Event;
         use harness_core::Journal;
         use harness_core::Lineage;
-        use harness_core::MessageAppended;
         use harness_core::ToolResult;
         use harness_core::ToolUse;
+        use harness_core::event::AgentFinished;
+        use harness_core::event::AgentSpawned;
+        use harness_core::event::MessageAppended;
         use harness_core::render_text;
         use harness_testing::MemoryJournal;
         use serde_json::Value;
@@ -745,7 +745,7 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_resumed_parent_answers_interrupted_while_the_child_is_open() {
+        async fn a_resumed_parent_answers_unknown_outcome_while_the_child_is_open() {
             let journal = Arc::new(MemoryJournal::new());
             let parent = parent(&journal).await;
             let lineage = Lineage::root().child(parent);
@@ -753,7 +753,7 @@ mod tests {
 
             let (text, is_error) = resumed_result(journal, parent).await;
             assert!(is_error);
-            assert!(text.starts_with("interrupted:"), "{text}");
+            assert!(text.starts_with("unknown outcome:"), "{text}");
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -767,7 +767,7 @@ mod tests {
 
             let (text, is_error) = resumed_result(journal, parent).await;
             assert!(is_error);
-            assert!(text.starts_with("interrupted:"), "{text}");
+            assert!(text.starts_with("unknown outcome:"), "{text}");
         }
     }
 }

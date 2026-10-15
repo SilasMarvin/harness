@@ -10,14 +10,14 @@ use crate::Error;
 use crate::content::Message;
 use crate::content::Role;
 use crate::event::CustomEvent;
-use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::id::AgentId;
-use crate::middleware::LastReply;
-use crate::middleware::Outcome;
 use crate::provider::AgentUsage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
+use crate::session::LastReply;
+use crate::session::Outcome;
+use crate::subscription::Event;
 
 /// One journaled event. The journal assigns `seq` and `ts_millis` when it appends the event.
 ///
@@ -35,7 +35,7 @@ pub struct Record {
 
 impl Record {
     /// The custom event this record holds, as `E`; `None` for any other event, custom events of
-    /// another kind included. See [`Custom::parse`](crate::Custom::parse).
+    /// another kind included. See [`Custom::parse`](crate::event::Custom::parse).
     pub fn custom<E: CustomEvent>(&self) -> Option<serde_json::Result<E>> {
         match &*self.event {
             Event::Custom(custom) => custom.parse(),
@@ -54,19 +54,19 @@ impl Record {
 /// Core never removes records. A backend may offer removal, as `harness-journal-sqlite` does,
 /// provided that: sequence numbers are never reused and [`JournalRead::head`] never regresses;
 /// an agent is removed whole only once it is finished and not running; and otherwise it removes
-/// only `MessageAppended`, `Interrupted` and `ContextCheckpoint` records that precede the agent's
-/// newest `ContextCheckpoint`, so `load_resume`, [`history`] and [`is_open`] give the same result
-/// before and after. A stream running during a removal may or may not yield a removed record, and
-/// yields every other record as it would have.
+/// only `MessageAppended`, `AgentInterrupted` and `ContextCheckpoint` records that precede the
+/// agent's newest `ContextCheckpoint`, so `load_resume`, [`history`] and [`is_open`] give the same
+/// result before and after. A stream running during a removal may or may not yield a removed
+/// record, and yields every other record as it would have.
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. Takes
-    /// durable events only (see [`Event::durable`]); an implementation may fail with
+    /// durable events only (see [`Event::is_durable`]); an implementation may fail with
     /// [`Error::Journal`] for any other. A failed append may have persisted a prefix of `events`.
     /// Once it returns `Ok`, `load` and `load_resume` include the events.
     ///
-    /// An [`AgentSpawned`](crate::AgentSpawned) with `resumed: false` starts a new agent. When
-    /// the journal already holds any record of that agent, the append fails with
+    /// An [`AgentSpawned`](crate::event::AgentSpawned) with `resumed: false` starts a new agent.
+    /// When the journal already holds any record of that agent, the append fails with
     /// [`Error::AlreadyJournaled`] and appends nothing. The check and the append are one step
     /// with respect to every other append to the journal: of two appends starting the same
     /// agent, at most one succeeds. A journal several processes share must make that hold across
@@ -179,11 +179,12 @@ pub trait ConsumerCursors: Send + Sync {
 }
 
 /// An agent's history rebuilt from its records as resuming it rebuilds it: the messages of its
-/// `MessageAppended` events, in order, where each [`ContextCheckpoint`](crate::ContextCheckpoint)
-/// replaces the messages before it with its own. Pass one agent's records, as [`Journal::load`] or
-/// [`Journal::load_resume`] return them; every other event is ignored. A resume then answers
-/// any tool uses the history ends with, with the results their tools recover
-/// ([`Tool::recover`](crate::Tool::recover)) or `interrupted`, which this does not add.
+/// `MessageAppended` events, in order, where each
+/// [`ContextCheckpoint`](crate::event::ContextCheckpoint) replaces the messages before it with its
+/// own. Pass one agent's records, as [`Journal::load`] or [`Journal::load_resume`] return them;
+/// every other event is ignored. A resume then answers any tool uses the history ends with, with
+/// the results their tools recover ([`Tool::recover`](crate::Tool::recover)) or `unknown outcome`,
+/// which this does not add.
 ///
 /// Fails with [`Error::Journal`] for messages or checkpoints of more than one agent, or a
 /// checkpoint a resume would refuse.
@@ -204,9 +205,9 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
 }
 
 /// What the model calls recorded in `records` used: each journaled
-/// [`ModelCallCompleted`](crate::ModelCallCompleted), and for a reply journaled without one
+/// [`ModelCallCompleted`](crate::event::ModelCallCompleted), and for a reply journaled without one
 /// (written before model calls were journaled, or by an append that persisted only the message)
-/// the usage on its [`MessageAppended`](crate::MessageAppended). Pass records from
+/// the usage on its [`MessageAppended`](crate::event::MessageAppended). Pass records from
 /// [`Journal::load`] or [`JournalRead::scan`], of one agent or many, each agent's in sequence
 /// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
 pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
@@ -253,7 +254,7 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
     let mut turn = 0_u32;
     let mut interrupted = false;
     for record in records {
-        if let Event::Interrupted(interrupt) = &*record.event {
+        if let Event::AgentInterrupted(interrupt) = &*record.event {
             if !owned_by(interrupt.agent) {
                 return Err(Error::Journal("foreign interrupt in agent journal".into()));
             }
@@ -413,7 +414,7 @@ mod tests {
 
     fn completed(agent: AgentId, turn: Option<u32>, usage: Usage) -> Record {
         let stop = StopReason::EndTurn;
-        record(crate::ModelCallCompleted { agent, call: 1, turn, stop, usage })
+        record(crate::event::ModelCallCompleted { agent, call: 1, turn, stop, usage })
     }
 
     fn prompt(agent: AgentId) -> Record {
@@ -469,9 +470,9 @@ mod tests {
     #[test]
     fn a_context_checkpoint_does_not_drop_earlier_usage() {
         let agent = AgentId::new();
-        let checkpoint = crate::ContextCheckpoint {
+        let checkpoint = crate::event::ContextCheckpoint {
             agent,
-            version: crate::ContextCheckpoint::VERSION,
+            version: crate::event::ContextCheckpoint::VERSION,
             lineage: crate::Lineage::root(),
             messages: vec![Arc::new(Message::user("summary"))],
             turn: 1,

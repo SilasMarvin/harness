@@ -6,12 +6,12 @@ use async_trait::async_trait;
 use harness_core::Error;
 use harness_core::Limit;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::ModelCall;
-use harness_core::ModelCallReq;
-use harness_core::Next;
 use harness_core::Outcome;
 use harness_core::Result;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
 
 /// Caps each agent at `max` completed turns over its whole life, resumes included. The count is
 /// the calling agent's own turn counter ([`Cx::turn`](harness_core::Cx::turn)), so one instance can
@@ -30,7 +30,7 @@ impl TurnLimit {
     /// Allow each agent at most `max` completed turns.
     /// [`Session::sample`](harness_core::Session::sample) calls complete no turn, so they are
     /// not capped; bound them with
-    /// [`Budget::max_tokens`](crate::Budget::max_tokens).
+    /// [`Budget::max_total_tokens`](crate::Budget::max_total_tokens).
     pub fn new(max: u32) -> Self {
         Self { max, warning: None }
     }

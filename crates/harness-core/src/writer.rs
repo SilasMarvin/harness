@@ -8,10 +8,10 @@ use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentFinished;
-use crate::event::Event;
 use crate::harness::RuntimeShared;
 use crate::harness::panic_message;
 use crate::id::AgentId;
+use crate::subscription::Event;
 
 /// The single path for one agent's durable events. Each write holds the agent's lock from the
 /// journal append through the hand-off to subscribers, so the journal and every subscription see

@@ -15,7 +15,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentSpawned;
 use crate::event::ContextCheckpoint;
-use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::harness::panic_message;
 use crate::id::AgentId;
@@ -41,6 +40,7 @@ use crate::session::Session;
 use crate::spawn::check_unchanged;
 use crate::spawn::recovered_results;
 use crate::spawn::with_instructions;
+use crate::subscription::Event;
 use crate::subscription::EventBus;
 use crate::terminal::ContextUpdateTerminal;
 use crate::tool::ToolSet;
@@ -86,12 +86,12 @@ impl Agent {
         self
     }
 
-    /// Give the agent a system prompt. A spawn puts it at the head of the agent's history, as a
-    /// [`Message::system`] journaled with the rest of the seed. A resume whose restored history
-    /// does not start with this message replaces its leading system message with it, or inserts
-    /// it when there is none, and journals the result as a
-    /// [`ContextCheckpoint`](crate::ContextCheckpoint) before the seed. An agent resumed without
-    /// instructions keeps the history's own.
+    /// Give the agent instructions, a system message. A spawn puts it at the head of the agent's
+    /// history, as a [`Message::system`] journaled with the rest of the seed. A resume whose
+    /// restored history does not start with this message replaces its leading system message
+    /// with it, or inserts it when there is none, and journals the result as a
+    /// [`ContextCheckpoint`](crate::event::ContextCheckpoint) before the seed. An agent resumed
+    /// without instructions keeps the history's own.
     pub fn instructions(mut self, text: impl Into<String>) -> Self {
         self.instructions = Some(text.into());
         self
@@ -136,7 +136,7 @@ impl Agent {
 }
 
 /// A spawned agent. Cheap to clone; clones control the same agent. Dropping every handle leaves
-/// the agent running and reachable by its id; stop it with [`close`](Self::close) or
+/// the agent running and reachable by its id; stop it with [`close_inbox`](Self::close_inbox) or
 /// [`cancel`](Self::cancel).
 #[derive(Clone)]
 pub struct AgentHandle {
@@ -185,14 +185,14 @@ impl AgentHandle {
     /// started complete.
     ///
     /// The session call that fails with [`Error::Interrupted`] journals the interrupt as an
-    /// [`Interrupted`](crate::Interrupted) event, after what the interrupt left and `note`, a user
-    /// message, if it has one and is not empty. A [`sample`](Session::sample) cannot append, and a
-    /// wait for input journals nothing, so the interrupt they report is journaled by the agent's
-    /// next session call that appends, or when the agent finishes, either way only once every
-    /// tool use in its history is answered: an agent that finishes with tool uses unanswered
-    /// never journals it. A resumed agent reads it with
-    /// [`Session::interrupted`]. Once the work is interrupted, a further interrupt does
-    /// nothing, so the first note stays.
+    /// [`AgentInterrupted`](crate::event::AgentInterrupted) event, after what the interrupt left
+    /// and `note`, a user message, if it has one and is not empty. A
+    /// [`sample`](Session::sample) cannot append, and a wait for input journals nothing, so the
+    /// interrupt they report is journaled by the agent's next session call that appends, or
+    /// when the agent finishes, either way only once every tool use in its history is answered:
+    /// an agent that finishes with tool uses unanswered never journals it. A resumed agent
+    /// reads it with [`Session::is_interrupted`]. Once the work is interrupted, a further
+    /// interrupt does nothing, so the first note stays.
     ///
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
     /// waits for them; ones that belong to the agent or are detached keep running. Does nothing
@@ -227,19 +227,19 @@ impl AgentHandle {
 
     /// Close the agent's inbox, so it takes no more input: the agent still receives the
     /// deliveries already queued, then [`Session::recv`] fails with [`Error::Closed`]; what the
-    /// agent does then is up to its policy. Further sends fail with [`Error::UnknownAgent`];
+    /// agent does then is up to its policy. Further sends fail with [`Error::Unreachable`];
     /// replies to the agent's in-flight [`Cx::request`]s still arrive. Closing it again does
     /// nothing. It returns at once: [`join`](Self::join) waits for the agent to finish, and
     /// [`Harness::shutdown`](crate::Harness::shutdown) before then cancels it.
     /// [`cancel`](Self::cancel) stops the agent at once.
-    pub fn close(&self) {
+    pub fn close_inbox(&self) {
         self.inbox.close();
     }
 
     /// Wait for the agent to finish and return its policy's result. Every call, on this handle
     /// or a clone, returns the same result once the agent has finished. Fails with
-    /// [`Error::Join`] if the agent's task ended without a result, as when the Tokio runtime
-    /// running it shut down.
+    /// [`Error::AgentTaskFailed`] if the agent's task ended without a result, as when the Tokio
+    /// runtime running it shut down.
     ///
     /// Cancel-safe: if this future is dropped, as when a timeout around it expires, the handle
     /// still works, so the caller can [`cancel`](Self::cancel) the agent or join again. Another
@@ -266,20 +266,19 @@ impl AgentHandle {
     pub async fn join(&self) -> Result<Arc<Message>> {
         let mut finished = self.finished.clone();
         let result = finished.wait_for(Option::is_some).await.map(|result| result.clone());
-        result
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| Err(Error::Join("the agent's task ended without a result".into())))
+        result.ok().flatten().unwrap_or_else(|| {
+            Err(Error::AgentTaskFailed("the agent's task ended without a result".into()))
+        })
     }
 }
 
 /// Takes a running agent out of the router when dropped: removes its route, then closes its
-/// inbox, so a send after the agent finishes consistently fails with [`Error::UnknownAgent`].
+/// inbox, so a send after the agent finishes consistently fails with [`Error::Unreachable`].
 struct Running {
     id: AgentId,
     inbox: Arc<InboxShared>,
     router: Arc<Router>,
-    /// Reports deliveries still queued, as when the spawn failed after taking its mailbox.
+    /// Reports deliveries still queued, as when the spawn failed after taking its reserved inbox.
     events: Arc<EventBus>,
 }
 
@@ -316,8 +315,8 @@ impl AgentHandle {
         let tools = Arc::new(ToolSet::new(tools)?);
         // Answers the tool uses a resumed agent's history left unanswered.
         let repair = match &req.inbox {
-            Some(mailbox) if !req.unanswered.is_empty() => {
-                recovered_results(&shared, mailbox.id(), &tools, req.unanswered).await
+            Some(reservation) if !req.unanswered.is_empty() => {
+                recovered_results(&shared, reservation.id(), &tools, req.unanswered).await
             }
             _ => None,
         };
@@ -353,14 +352,14 @@ impl AgentHandle {
             .checked_add(added_turns)
             .ok_or_else(|| Error::InvalidSpawn("turn counter exhausted".into()))?;
 
-        // Spawn middleware and validation run before the mailbox is taken, so a spawn they reject
-        // leaves the reservation for a retry. Journaling the spawn comes after, and a failure
-        // there consumes it.
-        let mailbox = match req.inbox {
-            Some(mailbox) => mailbox,
-            None => shared.mailbox(),
+        // Spawn middleware and validation run before the reserved inbox is taken, so a spawn they
+        // reject leaves the reservation for a retry. Journaling the spawn comes after, and
+        // a failure there consumes it.
+        let reservation = match req.inbox {
+            Some(reservation) => reservation,
+            None => shared.reserve_inbox(),
         };
-        let (child_id, inbox, router) = mailbox.take()?;
+        let (child_id, inbox, router) = reservation.take()?;
         let scope = req.parent_scope.child();
         let events = shared.events.clone();
         let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };
@@ -479,7 +478,10 @@ impl AgentHandle {
                     .catch_unwind()
                     .await
                     .unwrap_or_else(|panic| {
-                        Err(Error::Join(format!("policy panicked: {}", panic_message(&panic))))
+                        Err(Error::AgentTaskFailed(format!(
+                            "policy panicked: {}",
+                            panic_message(&panic)
+                        )))
                     });
                 // Journals what is reported and not journaled, unless tool uses are unanswered. A
                 // failed write fails the agent's finish.

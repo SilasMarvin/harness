@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
+use common::UNKNOWN_OUTCOME;
 use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::CancelCause;
@@ -33,7 +33,7 @@ use harness_core::render_text;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
-use harness_testing::drain_bus;
+use harness_testing::drain_events;
 use serde_json::json;
 
 /// Runs until cancelled.
@@ -126,7 +126,7 @@ async fn sub_agents_are_cancelled_when_their_parent_finishes() {
     let parent = harness.spawn(parent).execute().await.unwrap();
     let child = parent.join().await.unwrap().text().parse().unwrap();
 
-    drain_bus(rx, 2, Duration::from_secs(3)).await;
+    drain_events(rx, 2, Duration::from_secs(3)).await;
     let events = journal.events_of(child);
     let finished = events.iter().find_map(|e| match e.as_ref() {
         Event::AgentFinished(e) => Some(e),
@@ -301,8 +301,8 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
     drop(cx);
     main.send(id, vec![Box::new(Text { text: "hi".into() })]).unwrap();
     drop(clone);
-    let err = main.close(id).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+    let err = main.close_inbox(id).unwrap_err();
+    assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -310,7 +310,7 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
 async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "slow", json!({}))]));
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "slow", json!({}))]));
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(60) }));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -323,7 +323,7 @@ async fn shutdown_reports_in_flight_tool_calls_as_interrupted() {
     );
     let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>().cloned();
     let result = result.expect("the dispatch's tool message is journaled");
-    assert_eq!((render_text(&result.content).as_str(), result.is_error), (INTERRUPTED, true));
+    assert_eq!((render_text(&result.content).as_str(), result.is_error), (UNKNOWN_OUTCOME, true));
 }
 
 /// A tool that spawns an [`UntilCancelled`] sub-agent, detached if `detached`, and returns its id.
@@ -337,7 +337,7 @@ impl harness_core::DynTool for SpawnTool {
         harness_core::ToolSpec {
             name: "spawn".into(),
             description: "Start a helper.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {
@@ -356,7 +356,7 @@ async fn a_detached_sub_agent_outlives_its_parent_and_names_the_tool_use_that_sp
     let harness = Harness::builder(journal.clone()).build();
     for detached in [false, true] {
         let provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("toolu_7", "spawn", json!({})),
+            Step::tool_use("toolu_7", "spawn", json!({})),
             Step::text("done"),
         ]));
         let parent =
@@ -452,7 +452,7 @@ impl harness_core::DynTool for StopsOnCancel {
         harness_core::ToolSpec {
             name: "wait".into(),
             description: "Wait for a cancel.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {
@@ -470,7 +470,7 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let provider =
-            Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "wait", json!({}))]));
+            Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "wait", json!({}))]));
         let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(StopsOnCancel));
         let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let id = handle.id();
@@ -480,6 +480,6 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_interrupted() {
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
         let history = harness_testing::transcript(records);
         let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
-        assert_eq!(render_text(&result.unwrap().content), INTERRUPTED);
+        assert_eq!(render_text(&result.unwrap().content), UNKNOWN_OUTCOME);
     }
 }

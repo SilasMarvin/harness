@@ -15,21 +15,21 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Error;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
-use harness_core::ToolCall;
-use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolValue;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::ToolCall;
+use harness_core::middleware::ToolCallReq;
 use harness_middleware::TurnLimit;
 use harness_policies::Chat;
 use harness_policies::StructuredOutput;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
-use harness_tools::EditFileTool;
+use harness_tools::EditTool;
 use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
@@ -79,7 +79,7 @@ pub fn subagent(
 ) -> impl Fn(usize) -> Result<Agent> + Send + Sync {
     move |i| {
         let (seat, (style, how)) = (&seats[i % seats.len()], STYLES[i % STYLES.len()]);
-        let (dir, base) = trees.add(i).map_err(|e| Error::Policy(format!("{e:#}")))?;
+        let (dir, base) = trees.add(i).map_err(|e| Error::Failed(format!("{e:#}")))?;
         let instructions = format!(
             "You are eng-{}, one of {} engineers doing the same request independently, each in a \
              git worktree of its own. Yours is {}; work only inside it. You have read_file, \
@@ -99,14 +99,14 @@ pub fn subagent(
             test: test.clone(),
             label: format!("{style:<10} {model}{temperature}"),
         };
-        let tool = |e: harness_tools::BuildError| Error::Policy(e.to_string());
+        let tool = |e: harness_tools::BuildError| Error::Failed(e.to_string());
         Ok(Agent::new(seat.provider.clone(), Arc::new(tested))
             .name(format!("eng-{}", i + 1))
             .instructions(instructions)
             .params(seat.params.clone())
             .tool(Arc::new(ReadFileTool::new(&dir, ReadFileOptions::default()).map_err(tool)?))
             .tool(Arc::new(WriteFileTool::new(&dir, FileOptions::default()).map_err(tool)?))
-            .tool(Arc::new(EditFileTool::new(&dir, FileOptions::default()).map_err(tool)?))
+            .tool(Arc::new(EditTool::new(&dir, FileOptions::default()).map_err(tool)?))
             .tool(Arc::new(BashTool::new(&dir, without_secrets()).map_err(tool)?))
             .layer_tool(Arc::new(Confine(dir)))
             .layer_model(Arc::new(TurnLimit::new(MAX_TURNS).warn_within(5, |left| {
@@ -175,7 +175,7 @@ impl Policy for Tested {
         };
         let name = session.cx().agent_name().unwrap_or("eng").to_string();
         let report = self.report(&name, &summary).await;
-        Ok(Arc::new(Message::assistant(report.map_err(|e| Error::Policy(format!("{e:#}")))?)))
+        Ok(Arc::new(Message::assistant(report.map_err(|e| Error::Failed(format!("{e:#}")))?)))
     }
 }
 

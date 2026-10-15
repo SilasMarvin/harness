@@ -19,8 +19,8 @@ pub enum Error {
 
     /// The agent was interrupted ([`AgentHandle::interrupt`](crate::AgentHandle::interrupt)):
     /// the session call that failed with it ended without finishing its work, and the session
-    /// journals the interrupt ([`Interrupted`](crate::Interrupted)). What the agent does next is
-    /// up to its policy.
+    /// journals the interrupt ([`AgentInterrupted`](crate::event::AgentInterrupted)). What the
+    /// agent does next is up to its policy.
     #[error("interrupted by request")]
     Interrupted,
 
@@ -44,10 +44,10 @@ pub enum Error {
     #[error("unexpected stop reason: {0}")]
     UnexpectedStop(StopReason),
 
-    /// For policies, and for code answering a request: it cannot continue or answer. The message
-    /// says why.
-    #[error("policy error: {0}")]
-    Policy(String),
+    /// The operation cannot continue or answer: raised by core, middleware, policies, and code
+    /// answering a request. The message says why.
+    #[error("{0}")]
+    Failed(String),
 
     /// A spawn request that cannot be carried out as configured.
     #[error("invalid spawn: {0}")]
@@ -78,7 +78,7 @@ pub enum Error {
 
     /// The agent's task panicked or could not be joined.
     #[error("agent task failed: {0}")]
-    Join(String),
+    AgentTaskFailed(String),
 
     /// This agent's or endpoint's own inbox is closed: it accepts no more deliveries, or it is
     /// closed and drained. Also returned for anything this agent tries after it has finished,
@@ -87,12 +87,11 @@ pub enum Error {
     Closed,
 
     /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting deliveries: it never
-    /// existed, has finished, or its inbox is closed. Resuming or abandoning an id the journal
-    /// holds nothing for fails with it too.
+    /// existed, has finished, or its inbox is closed.
     #[error("no route to agent {0}")]
-    UnknownAgent(AgentId),
+    Unreachable(AgentId),
 
-    /// An agent with this id is already running, or a mailbox reserves it.
+    /// An agent with this id is already running, or an inbox reservation holds it.
     #[error("agent {0} is already registered")]
     DuplicateAgent(AgentId),
 
@@ -102,12 +101,16 @@ pub enum Error {
     #[error("the journal already holds agent {0}")]
     AlreadyJournaled(AgentId),
 
+    /// The journal holds nothing for this id, so it cannot be resumed, abandoned, or removed.
+    #[error("the journal holds nothing for agent {0}")]
+    NotJournaled(AgentId),
+
     /// The agent's last `AgentSpawned` in the journal has an `AgentFinished` after it.
     #[error("agent {0} has already finished")]
     AlreadyFinished(AgentId),
 
     /// Replying to a delivery whose sender did not ask for a reply.
-    #[error("delivery has no reply_to")]
+    #[error("delivery is not a request")]
     NoReplyTo,
 
     /// A request's recipient stopped (finished, failed, or was cancelled) without replying.
@@ -164,16 +167,16 @@ pub enum Limit {
     /// agent would have.
     Depth,
     /// Agents live in the runtime at once
-    /// ([`SpawnReq::live_agents`](crate::SpawnReq::live_agents)): `spent` is the count the
-    /// spawn would make.
+    /// ([`SpawnReq::live_agent_count`](crate::middleware::SpawnReq::live_agent_count)): `spent` is
+    /// the count the spawn would make.
     LiveAgents,
     /// Model tokens: every input token, cached or not, plus output.
     Tokens,
     /// Completed turns over an agent's life ([`Cx::turn`](crate::Cx::turn)). Further input does
     /// not reset it.
     Turns,
-    /// Model calls in one run of a policy's turn loop. The next run starts a fresh count.
-    TurnsPerRun,
+    /// Model calls in one pass of a policy's turn loop. The next pass starts a fresh count.
+    TurnsPerLoop,
     /// A limit that other middleware or a policy enforces, by name.
     Other(Cow<'static, str>),
 }
@@ -182,10 +185,10 @@ impl std::fmt::Display for Limit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Limit::Depth => "depth",
-            Limit::LiveAgents => "live",
+            Limit::LiveAgents => "live agents",
             Limit::Tokens => "tokens",
             Limit::Turns => "turns",
-            Limit::TurnsPerRun => "turns per run",
+            Limit::TurnsPerLoop => "turns per loop",
             Limit::Other(name) => name,
         })
     }
@@ -296,11 +299,19 @@ mod tests {
     fn limits_display_as_journaled_finish_errors_name_them() {
         let shown = |limit: Limit| Error::BudgetExceeded { limit, max: 2, spent: 3 }.to_string();
         assert_eq!(shown(Limit::Depth), "budget exceeded: depth limit is 2, spent 3");
-        assert_eq!(shown(Limit::LiveAgents), "budget exceeded: live limit is 2, spent 3");
+        assert_eq!(shown(Limit::LiveAgents), "budget exceeded: live agents limit is 2, spent 3");
         assert_eq!(shown(Limit::Tokens), "budget exceeded: tokens limit is 2, spent 3");
         assert_eq!(shown(Limit::Turns), "budget exceeded: turns limit is 2, spent 3");
-        assert_eq!(shown(Limit::TurnsPerRun), "budget exceeded: turns per run limit is 2, spent 3");
+        assert_eq!(
+            shown(Limit::TurnsPerLoop),
+            "budget exceeded: turns per loop limit is 2, spent 3"
+        );
         assert_eq!(shown(Limit::Other("cost".into())), "budget exceeded: cost limit is 2, spent 3");
+    }
+
+    #[test]
+    fn a_failure_displays_as_its_message() {
+        assert_eq!(Error::Failed("summary is empty".into()).to_string(), "summary is empty");
     }
 
     #[test]

@@ -12,7 +12,6 @@ use crate::content::Role;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
-use crate::event::Event;
 use crate::event::ModelAttemptFailed;
 use crate::event::ModelAttemptStarted;
 use crate::event::TextDelta;
@@ -24,18 +23,19 @@ use crate::middleware::ContextUpdateReq;
 use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
-use crate::middleware::Outcome;
 use crate::middleware::Spawn;
 use crate::middleware::SpawnReq;
 use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
 use crate::provider::Delta;
+use crate::provider::ModelRequest;
 use crate::provider::Provider;
 use crate::provider::ProviderError;
 use crate::provider::ProviderEvent;
-use crate::provider::Request;
 use crate::provider::StopReason;
+use crate::session::Outcome;
+use crate::subscription::Event;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
@@ -92,7 +92,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
 
 async fn run_provider_stream(
     provider: Arc<dyn Provider>,
-    request: Request,
+    request: ModelRequest,
     cancel: tokio_util::sync::CancellationToken,
     mut on_delta: impl FnMut(Delta) + Send,
 ) -> Result<(Content, StopReason, crate::provider::Usage)> {
@@ -186,6 +186,6 @@ pub(crate) struct ContextUpdateTerminal;
 #[async_trait]
 impl Terminal<ContextUpdate> for ContextUpdateTerminal {
     async fn run(&self, input: ContextUpdateReq) -> Result<Vec<Arc<Message>>> {
-        Ok(input.messages)
+        Ok(input.history)
     }
 }

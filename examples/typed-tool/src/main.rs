@@ -122,7 +122,7 @@ async fn main() -> Result<()> {
     let agent = Agent::new(provider, Arc::new(Chat::new(turns)))
         .tool(Arc::new(FileSize))
         .tool(notepad.clone())
-        .layer_model(Arc::new(Budget::new().max_tokens(100_000, 0)))
+        .layer_model(Arc::new(Budget::new().max_total_tokens(100_000, 0)))
         .layer_model(Arc::new(TurnLimit::new(8)));
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

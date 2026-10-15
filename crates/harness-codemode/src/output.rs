@@ -7,7 +7,7 @@ use harness_core::Part;
 use harness_core::Text;
 use serde_json::Value;
 
-use crate::Limits;
+use crate::VmLimits;
 
 /// What a run has output so far: the items its program added with `text`, `image` and `return`,
 /// its `console` lines, and the host's notices, which the limits leave out.
@@ -30,12 +30,12 @@ pub(crate) enum Refused {
 }
 
 impl Output {
-    pub(crate) fn new(limits: &Limits) -> Self {
+    pub(crate) fn new(limits: &VmLimits) -> Self {
         Self {
             items: Vec::new(),
             console: Vec::new(),
             notices: Vec::new(),
-            budget: OutputBudget::new(limits.output_bytes, limits),
+            budget: OutputBudget::new(limits.max_output_bytes, limits),
         }
     }
 
@@ -142,7 +142,7 @@ struct OutputBudget {
     max_images: usize,
 }
 impl OutputBudget {
-    fn new(cap: usize, limits: &Limits) -> Self {
+    fn new(cap: usize, limits: &VmLimits) -> Self {
         Self {
             bytes: 2,
             blocks: 0,
@@ -191,7 +191,7 @@ pub(crate) enum ImageError {
 /// `mimeType`, a base64 `data:` URL, or `{image_url}` holding one. Line breaks in the base64 are
 /// dropped, and the media type is the one the data's signature shows, whatever was declared, as
 /// providers reject a mismatch.
-pub(crate) fn validated_image(value: &Value, limits: &Limits) -> Result<Image, ImageError> {
+pub(crate) fn validated_image(value: &Value, limits: &VmLimits) -> Result<Image, ImageError> {
     let data = match value {
         Value::String(url) => data_url(url)?,
         Value::Object(fields) => match (fields.get("image_url"), fields.get("type")) {
@@ -215,7 +215,7 @@ pub(crate) fn validated_image(value: &Value, limits: &Limits) -> Result<Image, I
     }
     let bytes =
         base64::engine::general_purpose::STANDARD.decode(&data).map_err(|_| ImageError::Invalid)?;
-    if bytes.len() > limits.image_decoded_bytes {
+    if bytes.len() > limits.max_image_decoded_bytes {
         return Err(ImageError::TooLarge);
     }
     Image::from_bytes(&bytes).map_err(|_| ImageError::Invalid)
@@ -250,7 +250,7 @@ mod tests {
     use super::OutputBudget;
     use super::Refused;
     use super::validated_image;
-    use crate::Limits;
+    use crate::VmLimits;
 
     fn png() -> String {
         base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nrest")
@@ -269,13 +269,13 @@ mod tests {
 
     #[test]
     fn empty_content_still_counts_array_delimiters() {
-        assert!(OutputBudget::new(1, &Limits::default()).finish().is_err());
-        OutputBudget::new(2, &Limits::default()).finish().unwrap();
+        assert!(OutputBudget::new(1, &VmLimits::default()).finish().is_err());
+        OutputBudget::new(2, &VmLimits::default()).finish().unwrap();
     }
 
     #[test]
     fn items_and_console_lines_share_the_item_limit() {
-        let mut output = Output::new(&Limits::default());
+        let mut output = Output::new(&VmLimits::default());
         for _ in 0..512 {
             output.add_text(String::new()).unwrap();
             output.log(String::new()).unwrap();
@@ -288,9 +288,9 @@ mod tests {
     fn serialized_byte_bound_is_exact_and_checked_before_adding() {
         let block = Text { text: "\n文".into() };
         let cap = serde_json::to_vec(&vec![&block as &dyn Block]).unwrap().len();
-        let limits = Limits { output_bytes: cap, ..Default::default() };
+        let limits = VmLimits { max_output_bytes: cap, ..Default::default() };
         Output::new(&limits).add_text("\n文".into()).unwrap();
-        let limits = Limits { output_bytes: cap - 1, ..Default::default() };
+        let limits = VmLimits { max_output_bytes: cap - 1, ..Default::default() };
         let mut output = Output::new(&limits);
         assert!(matches!(output.add_text("\n文".into()), Err(Refused::Bytes)));
         assert!(output.items.is_empty());
@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn the_result_has_a_header_numbered_text_items_and_console_lines_last() {
-        let mut output = Output::new(&Limits::default());
+        let mut output = Output::new(&VmLimits::default());
         output.log("first log".into()).unwrap();
         output.add_text("one".into()).unwrap();
         output.add_image(Image { media_type: "image/png".into(), data: png() }).unwrap();
@@ -319,20 +319,20 @@ mod tests {
 
     #[test]
     fn a_failed_script_keeps_its_output_and_ends_with_the_error() {
-        let mut output = Output::new(&Limits::default());
+        let mut output = Output::new(&VmLimits::default());
         output.add_text("partial".into()).unwrap();
         let content = output.render(Duration::ZERO, Some("Error: boom"));
         assert_eq!(
             shown(&content),
             ["Script failed\nWall time 0.0 seconds\nOutput:\npartial\nScript error:\nError: boom"]
         );
-        let content = Output::new(&Limits::default()).render(Duration::ZERO, None);
+        let content = Output::new(&VmLimits::default()).render(Duration::ZERO, None);
         assert_eq!(shown(&content), ["Script completed\nWall time 0.0 seconds\nOutput:"]);
     }
 
     #[test]
     fn an_image_follows_the_header_with_no_blank_line() {
-        let mut output = Output::new(&Limits::default());
+        let mut output = Output::new(&VmLimits::default());
         output.add_image(Image { media_type: "image/png".into(), data: png() }).unwrap();
         let content = output.render(Duration::ZERO, None);
         assert_eq!(
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn images_are_taken_in_each_shape_with_the_media_type_their_data_shows() {
-        let limits = Limits::default();
+        let limits = VmLimits::default();
         let data = png();
         let wrapped = format!("{}\n{}", &data[..8], &data[8..]);
         for value in [
@@ -373,7 +373,7 @@ mod tests {
                 "{value}"
             );
         }
-        let small = Limits { image_decoded_bytes: 4, ..Default::default() };
+        let small = VmLimits { max_image_decoded_bytes: 4, ..Default::default() };
         assert!(matches!(
             validated_image(&json!(format!("data:;base64,{data}")), &small),
             Err(ImageError::TooLarge)

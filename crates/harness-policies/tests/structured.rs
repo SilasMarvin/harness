@@ -61,7 +61,7 @@ async fn too_many_rejected_replies_fail_the_agent() {
     let agent = Agent::new(provider.clone(), Arc::new(positive(2)));
     let handle = harness.spawn(agent).prompt("count").execute().await.unwrap();
     let result = handle.join().await;
-    assert!(matches!(&result, Err(Error::Policy(m)) if m.contains("2 attempts")), "{result:?}");
+    assert!(matches!(&result, Err(Error::Failed(m)) if m.contains("2 attempts")), "{result:?}");
     assert_eq!(provider.calls(), 2);
     harness.shutdown().await;
 }
@@ -82,7 +82,7 @@ async fn a_resumed_structured_output_checks_its_journaled_reply_before_asking_ag
     assert_eq!(provider.calls(), 1, "the journaled reply counted as the first attempt");
     let empty = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(positive(3)));
     let empty = harness.spawn(empty).execute().await.unwrap();
-    assert!(matches!(empty.join().await, Err(Error::Policy(_))));
+    assert!(matches!(empty.join().await, Err(Error::Failed(_))));
     harness.shutdown().await;
 }
 

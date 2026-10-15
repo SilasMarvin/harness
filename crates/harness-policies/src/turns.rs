@@ -5,8 +5,8 @@ use std::sync::Arc;
 use harness_core::Error;
 use harness_core::Limit;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::Outcome;
-use harness_core::Request;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
@@ -17,8 +17,8 @@ use harness_core::StopReason;
 pub struct Turns {
     /// What a reply cut off at the output token limit does.
     pub on_max_tokens: OnMaxTokens,
-    /// The most model calls one run of the loop makes. A reply that would need one more fails the
-    /// run with [`Error::BudgetExceeded`] for [`Limit::TurnsPerRun`]. `None` sets no cap.
+    /// The most model calls one pass of the loop makes. A reply that would need one more fails the
+    /// pass with [`Error::BudgetExceeded`] for [`Limit::TurnsPerLoop`]. `None` sets no cap.
     pub max_turns: Option<NonZeroU32>,
     /// The most tool calls run at a time for one reply.
     pub max_tool_concurrency: NonZeroUsize,
@@ -45,28 +45,28 @@ pub enum OnMaxTokens {
 pub const CONTINUE_PROMPT: &str =
     "Your reply was cut off at the output token limit. Continue from where it stopped.";
 
-/// Step the session until the model ends its turn, reading each outcome with a [`TurnLoop`] under
+/// Step the session until the model answers, reading each outcome with a [`TurnLoop`] under
 /// `turns`, and return the final reply. Each request is passed to `shape` before it is sent, as to
 /// add a message or narrow its tools; only the request changes, not the history. Pass `|_| {}` to
 /// send requests as built.
 pub async fn run_until_end_turn(
     session: &mut Session,
     turns: &Turns,
-    mut shape: impl FnMut(&mut Request),
+    mut shape: impl FnMut(&mut ModelRequest),
 ) -> Result<Arc<Message>> {
-    let mut run = TurnLoop::new(turns);
+    let mut pass = TurnLoop::new(turns);
     loop {
         let mut request = session.build_request().await?;
         shape(&mut request);
         let outcome = session.step(request, turns.max_tool_concurrency).await?;
-        if let Action::Finish = run.next_action(session, &outcome).await? {
+        if let Action::Finish = pass.next_action(session, &outcome).await? {
             return Ok(outcome.message);
         }
     }
 }
 
-/// One run of a turn loop under [`Turns`]: reads each step's outcome and says whether the run goes
-/// on.
+/// One pass of a turn loop under [`Turns`]: reads each step's outcome and says whether the pass
+/// goes on.
 #[derive(Clone, Copy, Debug)]
 pub struct TurnLoop<'a> {
     turns: &'a Turns,
@@ -75,18 +75,18 @@ pub struct TurnLoop<'a> {
 }
 
 impl<'a> TurnLoop<'a> {
-    /// A run that has taken no steps.
+    /// A pass that has taken no steps.
     pub fn new(turns: &'a Turns) -> Self {
         Self { turns, taken: 0, cut_off_in_a_row: 0 }
     }
 
-    /// Read `outcome`, this run's latest step; [`Session::step`] has already answered its tool
+    /// Read `outcome`, this pass's latest step; [`Session::step`] has already answered its tool
     /// uses, whatever the stop reason. `EndTurn` and `StopSequence` finish. A reply with tool uses
     /// continues, so the model sees their results, and so does `Pause`. `MaxTokens` does what
     /// [`Turns::on_max_tokens`] says. `Refusal`, `Other`, and a `ToolUse` stop with no tool uses
     /// fail with [`Error::UnexpectedStop`], and `Interrupted` with [`Error::Interrupted`]. A step
-    /// that would continue once the run has made [`Turns::max_turns`] model calls fails with
-    /// [`Error::BudgetExceeded`] for [`Limit::TurnsPerRun`].
+    /// that would continue once the pass has made [`Turns::max_turns`] model calls fails with
+    /// [`Error::BudgetExceeded`] for [`Limit::TurnsPerLoop`].
     pub async fn next_action(
         &mut self,
         session: &mut Session,
@@ -115,7 +115,7 @@ impl<'a> TurnLoop<'a> {
             && self.taken >= max.get()
         {
             let (max, spent) = (u64::from(max.get()), u64::from(self.taken));
-            return Err(Error::BudgetExceeded { limit: Limit::TurnsPerRun, max, spent });
+            return Err(Error::BudgetExceeded { limit: Limit::TurnsPerLoop, max, spent });
         }
         if let Some(prompt) = prompt {
             session.push(Message::user(prompt.as_str())).await?;
@@ -127,7 +127,7 @@ impl<'a> TurnLoop<'a> {
 /// What a policy should do after a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// The model ended its turn.
+    /// The model answered.
     Finish,
     /// Call the model again: it used tools, paused, or was cut off.
     Continue,
@@ -158,15 +158,15 @@ pub enum Start {
     /// The model has more to do: the history ends with anything but a finished or failed reply,
     /// and its latest work was not interrupted.
     Pending {
-        /// This spawn added nothing but system messages after the [restored](Session::restored)
-        /// history.
-        restored: bool,
+        /// This spawn added something besides system messages after the
+        /// [restored](Session::restored_len) history.
+        new_input: bool,
     },
     /// The history ends with a model reply that stopped short: its stop reason is `MaxTokens`,
     /// `Refusal`, `Other`, or a `ToolUse` with no tool uses.
     Failed(StopReason),
     /// The history's latest work ended in an interrupt and nothing was added since
-    /// ([`Session::interrupted`]), or it ends with a reply an interrupt cut off.
+    /// ([`Session::is_interrupted`]), or it ends with a reply an interrupt cut off.
     Interrupted,
 }
 
@@ -177,7 +177,7 @@ pub fn start(session: &Session) -> Start {
     if history.iter().all(|m| m.role == Role::System) {
         return Start::NoInput;
     }
-    if session.interrupted() {
+    if session.is_interrupted() {
         return Start::Interrupted;
     }
     if let (Some(last), Some(reply)) = (history.last(), session.last_reply())
@@ -192,16 +192,16 @@ pub fn start(session: &Session) -> Start {
             Err(_) => return Start::Failed(reply.outcome.stop.clone()),
         }
     }
-    let restored = history.iter().skip(session.restored()).all(|m| m.role == Role::System);
-    Start::Pending { restored }
+    let new_input = history.iter().skip(session.restored_len()).any(|m| m.role != Role::System);
+    Start::Pending { new_input }
 }
 
-/// The [`Error::Policy`] for [`Start::NoInput`].
+/// The [`Error::Failed`] for [`Start::NoInput`].
 pub(crate) fn needs_prompt(session: &Session, policy: &str) -> Error {
     let why = if session.history().is_empty() {
         "the history is empty"
     } else {
         "the history holds only instructions"
     };
-    Error::Policy(format!("{policy} needs a prompt; {why}"))
+    Error::Failed(format!("{policy} needs a prompt; {why}"))
 }

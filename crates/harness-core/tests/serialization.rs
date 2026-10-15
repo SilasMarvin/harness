@@ -3,30 +3,30 @@
 
 use std::sync::Arc;
 
-use harness_core::AgentFinished;
-use harness_core::AgentSpawned;
 use harness_core::CancelCause;
 use harness_core::Event;
-use harness_core::Interrupted;
 use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::MessageAppended;
-use harness_core::ModelCallCompleted;
-use harness_core::ModelCallStarted;
 use harness_core::Record;
 use harness_core::RedactedThinking;
 use harness_core::Role;
 use harness_core::StopReason;
 use harness_core::Text;
-use harness_core::TextDelta;
 use harness_core::Thinking;
-use harness_core::ToolCallCompleted;
-use harness_core::ToolCallOrigin;
-use harness_core::ToolCallStarted;
-use harness_core::ToolInputDelta;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
+use harness_core::event::AgentFinished;
+use harness_core::event::AgentInterrupted;
+use harness_core::event::AgentSpawned;
+use harness_core::event::MessageAppended;
+use harness_core::event::ModelCallCompleted;
+use harness_core::event::ModelCallStarted;
+use harness_core::event::TextDelta;
+use harness_core::event::ToolCallCompleted;
+use harness_core::event::ToolCallOrigin;
+use harness_core::event::ToolCallStarted;
+use harness_core::event::ToolInputDelta;
 use serde_json::json;
 
 #[test]
@@ -142,7 +142,7 @@ fn events_round_trip_with_stable_tags() {
                 name: "echo".into(),
                 content: vec![Box::new(harness_core::Text { text: "ok".into() })],
                 is_error: false,
-                origin: ToolCallOrigin::Invoked { parent: Some("c0".into()) },
+                origin: ToolCallOrigin::Invoked { parent_call: Some("c0".into()) },
             }),
         ),
         (
@@ -167,12 +167,12 @@ fn events_round_trip_with_stable_tags() {
 #[test]
 fn an_interrupted_event_round_trips() {
     let agent = harness_core::AgentId::new();
-    let event = Event::from(Interrupted { agent, note: true });
+    let event = Event::from(AgentInterrupted { agent, note: true });
     let value = serde_json::to_value(&event).unwrap();
     assert_eq!(value, json!({"event": "interrupted", "agent": agent, "note": true}));
-    let Event::Interrupted(back) = serde_json::from_value(value).unwrap() else { panic!() };
+    let Event::AgentInterrupted(back) = serde_json::from_value(value).unwrap() else { panic!() };
     assert_eq!((back.agent, back.note), (agent, true));
-    assert!(event.durable());
+    assert!(event.is_durable());
 }
 
 #[test]
@@ -382,4 +382,12 @@ fn a_journaled_agent_finished_with_a_cancel_cause_loads_and_saves_unchanged() {
         assert_eq!(finished.cancel_cause, Some(cause));
         assert_eq!(serde_json::to_string(&record).unwrap(), line);
     }
+}
+
+#[test]
+fn an_invoked_origin_serializes_its_parent_call_as_parent() {
+    let origin = ToolCallOrigin::Invoked { parent_call: Some("c0".into()) };
+    let value = serde_json::to_value(&origin).unwrap();
+    assert_eq!(value, json!({"kind": "invoked", "parent": "c0"}));
+    assert_eq!(serde_json::from_value::<ToolCallOrigin>(value).unwrap(), origin);
 }

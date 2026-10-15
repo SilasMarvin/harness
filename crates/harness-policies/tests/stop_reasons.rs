@@ -67,7 +67,7 @@ async fn stop_sequence_finishes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_use_dispatches_and_continues() {
     for (name, policy) in policies() {
-        let steps = vec![Step::tool_call("c1", "echo", json!({"text": "hi"})), Step::text("done")];
+        let steps = vec![Step::tool_use("c1", "echo", json!({"text": "hi"})), Step::text("done")];
         let (result, calls) = run(policy, steps).await;
         assert_eq!(result.expect(name).text(), "done", "{name}");
         assert_eq!(calls, 2, "{name}");
@@ -136,8 +136,8 @@ async fn the_bound_counts_cut_off_replies_in_a_row() {
     for (name, policy) in bounded(1) {
         let steps = vec![
             cut_off("a"),
-            Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(StopReason::MaxTokens),
-            Step::tool_call("c2", "echo", json!({"text": "hi"})),
+            Step::tool_use("c1", "echo", json!({"text": "hi"})).stop(StopReason::MaxTokens),
+            Step::tool_use("c2", "echo", json!({"text": "hi"})),
             cut_off("b"),
             Step::text("done"),
         ];
@@ -153,8 +153,8 @@ async fn the_bound_counts_cut_off_replies_in_a_row() {
     for (name, policy) in bounded(1) {
         let steps = vec![
             cut_off("a"),
-            Step::tool_call("c1", "echo", json!({"text": "hi"})),
-            Step::tool_call("c2", "echo", json!({"text": "hi"})).stop(StopReason::MaxTokens),
+            Step::tool_use("c1", "echo", json!({"text": "hi"})),
+            Step::tool_use("c2", "echo", json!({"text": "hi"})).stop(StopReason::MaxTokens),
             Step::text("done"),
         ];
         let provider = Arc::new(ScriptedProvider::new(steps));
@@ -188,7 +188,7 @@ async fn refusal_and_other_fail() {
 async fn tool_uses_under_end_turn_are_answered_and_continue() {
     for (name, policy) in policies() {
         let steps = vec![
-            Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(StopReason::EndTurn),
+            Step::tool_use("c1", "echo", json!({"text": "hi"})).stop(StopReason::EndTurn),
             Step::text("done"),
         ];
         let (result, calls) = run(policy, steps).await;
@@ -201,7 +201,7 @@ async fn tool_uses_under_end_turn_are_answered_and_continue() {
 async fn tool_uses_under_a_failing_stop_are_answered_before_failing() {
     for (name, policy) in policies() {
         let provider = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("c1", "echo", json!({"text": "hi"})).stop(StopReason::Refusal),
+            Step::tool_use("c1", "echo", json!({"text": "hi"})).stop(StopReason::Refusal),
         ]));
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
@@ -244,7 +244,7 @@ async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_agai
     let empty =
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Chat::new(turns())));
     let empty = harness.spawn(empty).execute().await.unwrap();
-    assert!(matches!(empty.join().await, Err(Error::Policy(_))));
+    assert!(matches!(empty.join().await, Err(Error::Failed(_))));
     harness.shutdown().await;
 }
 
@@ -287,7 +287,7 @@ fn continuing(max: u32) -> Turns {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn max_turns_caps_the_model_calls_of_one_run() {
-    let tool_call = |id: &str| Step::tool_call(id, "echo", json!({"text": "hi"}));
+    let tool_call = |id: &str| Step::tool_use(id, "echo", json!({"text": "hi"}));
     for max in [2, 3] {
         let turns = Turns { max_turns: NonZeroU32::new(max), ..continuing(1) };
         let policies: [(&str, Arc<dyn Policy>); 2] = [
@@ -303,7 +303,7 @@ async fn max_turns_caps_the_model_calls_of_one_run() {
                 let Err(Error::BudgetExceeded { limit, max, spent }) = result else {
                     panic!("{name}: {result:?}");
                 };
-                assert_eq!((limit, max, spent), (Limit::TurnsPerRun, 2, 2), "{name}");
+                assert_eq!((limit, max, spent), (Limit::TurnsPerLoop, 2, 2), "{name}");
             }
             assert_eq!(calls, max as usize, "{name}");
         }

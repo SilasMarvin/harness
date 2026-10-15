@@ -23,7 +23,7 @@ use crate::start;
 
 /// The system message [`StructuredOutput::new`] adds to every request, with `{schema}` replaced by
 /// `T`'s JSON Schema.
-pub const SCHEMA_PROMPT: &str =
+pub const SCHEMA_INSTRUCTIONS: &str =
     "Your final reply must be only a JSON value that matches this JSON Schema: {schema}";
 
 /// The user message that answers a rejected reply, with `{reason}` replaced by why it was rejected.
@@ -32,17 +32,17 @@ pub const REJECTED_PROMPT: &str =
 
 type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send + Sync;
 
-/// Runs like [`Chat`](crate::Chat), tools included, until the model ends its turn, then requires
+/// Runs like [`Chat`](crate::Chat), tools included, until the model answers, then requires
 /// the reply's text to be a JSON value of type `T` that passes the optional
 /// [`check`](Self::check). A reply wrapped in a single Markdown code fence is accepted. A reply
 /// that fails is kept in history and answered with a user message, [`REJECTED_PROMPT`] with the
 /// reason in it, and the agent continues. After `max_attempts` failed replies the agent fails with
-/// [`Error::Policy`]. An interrupt fails it with [`Error::Interrupted`], and so does resuming it
+/// [`Error::Failed`]. An interrupt fails it with [`Error::Interrupted`], and so does resuming it
 /// with no new input after one.
 ///
 /// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message,
-/// [`SCHEMA_PROMPT`] with the schema in it, added to every request; the history does not keep it.
-/// Built with [`described_by_prompt`](Self::described_by_prompt), for a `T` with no schema, it
+/// [`SCHEMA_INSTRUCTIONS`] with the schema in it, added to every request; the history does not keep
+/// it. Built with [`described_by_prompt`](Self::described_by_prompt), for a `T` with no schema, it
 /// tells the model nothing: describe the shape `T` must have in the agent's instructions or prompt.
 ///
 /// The agent's result is the accepted reply; read the value from it with
@@ -62,7 +62,7 @@ impl<T: DeserializeOwned + JsonSchema> StructuredOutput<T> {
     /// `turns`.
     pub fn new(turns: Turns, max_attempts: NonZeroU32) -> Self {
         let schema = input_schema_for::<T>().to_string();
-        let note = SCHEMA_PROMPT.replace("{schema}", &schema);
+        let note = SCHEMA_INSTRUCTIONS.replace("{schema}", &schema);
         Self::with_schema(Some(Arc::new(Message::system(note))), turns, max_attempts)
     }
 }
@@ -139,7 +139,7 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
             };
             let problem = problem.trim_end_matches('.');
             if attempts >= self.max_attempts.get() {
-                return Err(Error::Policy(format!(
+                return Err(Error::Failed(format!(
                     "no acceptable reply in {attempts} attempts; the last was rejected: {problem}"
                 )));
             }

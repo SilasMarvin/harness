@@ -14,12 +14,12 @@ use crate::needs_prompt;
 use crate::run_until_end_turn;
 use crate::start;
 
-/// Calls the model and dispatches tool calls until the model ends its turn, under its [`Turns`].
+/// Calls the model and dispatches tool calls until the model answers, under its [`Turns`].
 ///
 /// A history that already ends with a finished answer, as when a finished agent is resumed with no
 /// new input, is returned without calling the model, and one ending in a reply that stopped short
-/// fails as that turn did; see [`start`]. A history with no input, empty or holding only
-/// instructions, fails with [`Error::Policy`]. An interrupt fails it with
+/// fails as that reply did; see [`start`]. A history with no input, empty or holding only
+/// instructions, fails with [`Error::Failed`]. An interrupt fails it with
 /// [`Error::Interrupted`], and so does resuming it with no new input after one.
 #[derive(Clone, Debug)]
 pub struct Chat {

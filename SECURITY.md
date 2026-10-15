@@ -16,10 +16,10 @@ job: give an agent only the tools it needs, and gate calls with tool middleware 
   environment, minus the names the caller removes, and the file tools read and write any path the
   process can reach. Run them in a container or VM when the model or its input is untrusted.
 - `harness-codemode` runs model-written JavaScript in QuickJS compiled to WebAssembly, in a fresh
-  instance per call. The program has no filesystem, network, timers or process, and `Limits`
+  instance per call. The program has no filesystem, network, timers or process, and `VmLimits`
   bounds its time, memory, fuel, stack, tool calls and output. The tools it calls act with their
   own authority, as above. A program that escapes the instance, reaches host memory, or exceeds a
-  `Limits` bound is a vulnerability; report it as one.
+  `VmLimits` bound is a vulnerability; report it as one.
 - A provider sends its credential only to the endpoint it is built with, and keeps it out of its
   `Debug` output. A credential that reaches an event, the journal or another endpoint is a
   vulnerability.

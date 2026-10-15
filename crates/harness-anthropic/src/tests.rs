@@ -3,7 +3,7 @@
 //! Three layers:
 //! - Round-trip the wire types through serde (Request, StreamEvent, ContentBlock).
 //! - Drive the streaming assembler with a canned sequence of SSE events.
-//! - Round-trip the provider-agnostic `Request` → `wire::Request` via `build_wire`.
+//! - Round-trip the provider-agnostic `ModelRequest` → `wire::Request` via `build_wire`.
 
 use std::sync::Arc;
 
@@ -13,10 +13,10 @@ use harness_core::Delta;
 use harness_core::Image;
 use harness_core::Message;
 use harness_core::ModelParams;
+use harness_core::ModelRequest;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::Text;
 use harness_core::Thinking;
@@ -55,8 +55,8 @@ fn model_is_the_builders() {
     assert_eq!(provider().model(), "claude-test");
 }
 
-fn request(messages: Vec<Arc<Message>>) -> Request {
-    Request { messages, tools: Vec::new(), params: ModelParams::default() }
+fn request(messages: Vec<Arc<Message>>) -> ModelRequest {
+    ModelRequest { messages, tools: Vec::new(), params: ModelParams::default() }
 }
 
 /// Build a Stream<Result<Event, _>> for feeding the assembler in tests.
@@ -249,7 +249,7 @@ fn stream_event_round_trip_content_delta() {
 }
 
 // -----------------------------------------------------------------------------
-// build_wire() — harness Request → wire Request conversion
+// build_wire() — harness ModelRequest → wire Request conversion
 // -----------------------------------------------------------------------------
 
 #[test]
@@ -368,12 +368,12 @@ fn thinking_block_with_signature_serializes_signature_top_level() {
 
 #[test]
 fn tool_choice_auto_sends_no_tool_choice() {
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![],
         tools: vec![ToolSpec {
             name: "search".into(),
             description: "Search the web.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }],
         params: ModelParams { tool_choice: ToolChoice::Auto, ..ModelParams::default() },
     };
@@ -384,12 +384,12 @@ fn tool_choice_auto_sends_no_tool_choice() {
 #[test]
 fn tool_choice_required_serializes_as_any() {
     let p = provider();
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![],
         tools: vec![ToolSpec {
             name: "search".into(),
             description: "Search the web.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }],
         params: ModelParams { tool_choice: ToolChoice::Required, ..ModelParams::default() },
     };
@@ -404,7 +404,7 @@ fn tool_choice_required_serializes_as_any() {
 #[test]
 fn tool_choice_named_serializes_as_object() {
     let p = provider();
-    let req = Request {
+    let req = ModelRequest {
         messages: vec![],
         tools: vec![],
         params: ModelParams {
@@ -566,7 +566,7 @@ async fn assembler_maps_in_stream_overloaded_error_to_retryable_overloaded() {
         vec![sse(r#"{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"#)];
     let err = stream_error(assemble(sse_stream(events))).await;
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
-    assert!(err.retryable());
+    assert!(err.is_retryable());
     assert_eq!(err.status, None);
     assert!(err.message.contains("overloaded"), "{err}");
 }
@@ -577,7 +577,7 @@ async fn assembler_maps_other_in_stream_errors_to_stream() {
         vec![sse(r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#)];
     let err = stream_error(assemble(sse_stream(events))).await;
     assert_eq!(err.kind, ProviderErrorKind::Stream);
-    assert!(!err.retryable());
+    assert!(!err.is_retryable());
 }
 
 #[tokio::test]
@@ -621,10 +621,10 @@ fn tool_result(id: &str, content: harness_core::Content) -> Arc<Message> {
     Arc::new(Message::tool_results(vec![ToolResult { id: id.into(), content, is_error: false }]))
 }
 
-fn assert_unsupported(req: Request, needle: &str) {
+fn assert_unsupported(req: ModelRequest, needle: &str) {
     let err = provider().build_wire(&req).expect_err("request must be rejected");
     assert_eq!(err.kind, ProviderErrorKind::Unsupported);
-    assert!(!err.retryable());
+    assert!(!err.is_retryable());
     assert!(err.message.contains(needle), "message `{}` must mention `{needle}`", err.message);
 }
 
@@ -743,7 +743,7 @@ fn http_errors_are_classified_by_status() {
         (503, ProviderErrorKind::Server, true),
     ] {
         let err = http_error(status, r#"{"type":"error","error":{"type":"x","message":"m"}}"#);
-        assert_eq!((err.kind, err.retryable(), err.status), (kind, retryable, Some(status)));
+        assert_eq!((err.kind, err.is_retryable(), err.status), (kind, retryable, Some(status)));
         assert!(err.message.contains(&status.to_string()), "{err}");
         assert!(err.message.contains(r#""message":"m""#), "body missing from: {err}");
     }
@@ -754,7 +754,7 @@ fn overloaded_error_body_is_overloaded_whatever_the_status() {
     let body = r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#;
     let err = crate::http_error(500, body);
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
-    assert!(err.retryable());
+    assert!(err.is_retryable());
 }
 
 #[test]
@@ -997,7 +997,7 @@ async fn http_error_includes_status_and_response_body_but_not_request() {
     server.await.unwrap();
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
     assert_eq!(err.status, Some(529));
-    assert!(err.retryable());
+    assert!(err.is_retryable());
     assert!(err.message.contains("busy"), "{err}");
     assert!(!err.message.contains(secret), "request body leaked into: {err}");
 }
@@ -1077,11 +1077,11 @@ fn sse_transport_errors_are_retryable_transport_and_parse_errors_are_stream() {
     use eventsource_stream::EventStreamError;
 
     let err = crate::sse_error(EventStreamError::Transport("connection reset"));
-    assert_eq!((err.kind, err.retryable()), (ProviderErrorKind::Transport, true));
+    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Transport, true));
 
     let utf8 = String::from_utf8(vec![0xff]).unwrap_err();
     let err = crate::sse_error(EventStreamError::<&str>::Utf8(utf8));
-    assert_eq!((err.kind, err.retryable()), (ProviderErrorKind::Stream, false));
+    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Stream, false));
 }
 
 #[tokio::test]
@@ -1156,7 +1156,7 @@ fn raw_tool_input_is_sent_wrapped_in_an_object() {
 #[test]
 fn stop_and_extra_params_are_sent() {
     let mut req = request(vec![Arc::new(Message::user("hi"))]);
-    req.params.stop = vec!["END".into()];
+    req.params.stop_sequences = vec!["END".into()];
     req.params.extra.insert("top_k".into(), json!(5));
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["stop_sequences"], json!(["END"]));
@@ -1254,11 +1254,11 @@ fn extra_param_naming_a_provider_field_is_unsupported() {
 #[test]
 fn fields_lists_every_serialized_field() {
     let mut req = request(vec![Arc::new(Message::system("s")), Arc::new(Message::user("hi"))]);
-    req.tools.push(ToolSpec { name: "t".into(), description: "d".into(), schema: json!({}) });
+    req.tools.push(ToolSpec { name: "t".into(), description: "d".into(), input_schema: json!({}) });
     req.params = ModelParams {
         temperature: Some(0.5),
         tool_choice: ToolChoice::Required,
-        stop: vec!["x".into()],
+        stop_sequences: vec!["x".into()],
         ..ModelParams::default()
     };
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();

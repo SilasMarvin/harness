@@ -12,6 +12,7 @@ use common::ToolLoop;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use harness_core::middleware::*;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -70,7 +71,7 @@ impl DynTool for SpawnEach {
         ToolSpec {
             name: "spawn".into(),
             description: "Spawn sub-agents.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -109,7 +110,7 @@ async fn live_agents_lists_each_agent_with_its_parent_name_and_lifetime() {
     let ids = Arc::new(Mutex::new(Vec::new()));
     let tool = SpawnEach { spawned: spawned.clone(), release: release.clone(), ids: ids.clone() };
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "spawn", json!({})),
+        Step::tool_use("c1", "spawn", json!({})),
         Step::text("done"),
     ]));
     let root = Agent::new(provider, Arc::new(ToolLoop)).name("root").tool(Arc::new(tool));
@@ -128,7 +129,7 @@ async fn live_agents_lists_each_agent_with_its_parent_name_and_lifetime() {
         let listed = entry(*id);
         assert_eq!(listed.name, Some(format!("{lifetime:?}")));
         assert_eq!((listed.lineage.parent(), listed.lifetime), (Some(root.id()), *lifetime));
-        assert!(!listed.idle);
+        assert!(!listed.waiting_for_input);
     }
     assert_eq!(Cx::for_test(&harness).live_agents().len(), 5, "a test agent is listed too");
 
@@ -222,7 +223,7 @@ impl Policy for Inbox {
         session.call(request).await?;
         let cx = session.cx().clone();
         tokio::select! {
-            _ = cx.wait_for_delivery() => return Err(Error::Policy("unexpected delivery".into())),
+            _ = cx.wait_for_delivery() => return Err(Error::Failed("unexpected delivery".into())),
             _ = self.wake.notified() => {}
         }
         self.woke.notify_one();
@@ -232,7 +233,7 @@ impl Policy for Inbox {
 }
 
 async fn idle_becomes(harness: &Harness, id: AgentId, idle: bool) {
-    let listed = || harness.live_agents().iter().any(|a| a.id == id && a.idle == idle);
+    let listed = || harness.live_agents().iter().any(|a| a.id == id && a.waiting_for_input == idle);
     tokio::time::timeout(Duration::from_secs(2), async {
         while !listed() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -265,13 +266,13 @@ async fn an_agent_is_idle_only_while_it_waits_for_input() {
     .await
     .unwrap();
     let listed = harness.live_agents();
-    assert!(!listed[0].idle, "not idle during a model call");
+    assert!(!listed[0].waiting_for_input, "not idle during a model call");
     gate.send(()).unwrap();
     idle_becomes(&harness, id, true).await;
 
     wake.notify_one();
     woke.notified().await;
-    assert!(!harness.live_agents()[0].idle, "a dropped wait is no longer idle");
+    assert!(!harness.live_agents()[0].waiting_for_input, "a dropped wait is no longer idle");
     release.notify_one();
     handle.join().await.unwrap();
     harness.shutdown().await;
@@ -412,7 +413,7 @@ impl DynTool for SpawnAll {
         ToolSpec {
             name: "spawn".into(),
             description: "Spawn sub-agents.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -440,7 +441,7 @@ async fn usage_with_descendants_counts_every_sub_agent_of_this_run() {
     let ids = Arc::new(Mutex::new(Vec::new()));
     let tool = SpawnAll(Mutex::new(vec![replying("a", 20), b]), ids.clone());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "spawn", json!({})).usage(tokens(10)),
+        Step::tool_use("c1", "spawn", json!({})).usage(tokens(10)),
         Step::text("done").usage(tokens(5)),
     ]));
     let lead = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(tool));

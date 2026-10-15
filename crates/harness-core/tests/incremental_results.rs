@@ -7,13 +7,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::INTERRUPTED;
 use common::ToolLoop;
 use common::ToolLoopAt;
+use common::UNKNOWN_OUTCOME;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -22,20 +21,21 @@ use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::MessageAppended;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
-use harness_core::ToolCall;
-use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
 use harness_core::ToolValue;
+use harness_core::event::AgentSpawned;
+use harness_core::event::MessageAppended;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::ToolCall;
+use harness_core::middleware::ToolCallReq;
 use harness_core::render_text;
 use harness_core::text_content;
 use harness_testing::EchoTool;
@@ -59,7 +59,7 @@ impl DynTool for GatedCalls {
         ToolSpec {
             name: "controlled".into(),
             description: "Return a result, with an explicit gate for b.".into(),
-            schema: json!({"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]}),
+            input_schema: json!({"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]}),
         }
     }
 
@@ -98,7 +98,7 @@ async fn fast_result_is_durable_while_next_call_is_gated_and_another_is_queued()
     let b_entered = Arc::new(Notify::new());
     let b_release = Arc::new(Notify::new());
     let c_entered = Arc::new(AtomicBool::new(false));
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_uses(vec![
         ("a", "controlled", json!({"id":"a"})),
         ("b", "controlled", json!({"id":"b"})),
         ("c", "controlled", json!({"id":"c"})),
@@ -201,8 +201,8 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
         results(&requests[0].messages),
         [
             ("b".into(), "b survived".into(), false),
-            ("a".into(), INTERRUPTED.into(), true),
-            ("c".into(), INTERRUPTED.into(), true),
+            ("a".into(), UNKNOWN_OUTCOME.into(), true),
+            ("c".into(), UNKNOWN_OUTCOME.into(), true),
         ]
     );
     let history = harness_testing::transcript(journal.records());
@@ -232,7 +232,7 @@ async fn result_waits_for_outer_middleware_and_persists_its_output() {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("a", "echo", json!({"text":"native output"})),
+        Step::tool_use("a", "echo", json!({"text":"native output"})),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
@@ -261,7 +261,7 @@ async fn reversed_completions_are_appended_once_in_observed_completion_order() {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("a", "controlled", json!({"id":"b"})),
             ("b", "controlled", json!({"id":"a"})),
         ]),
@@ -322,7 +322,7 @@ async fn a_tools_journal_or_shutdown_error_is_its_result_while_the_agents_journa
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let provider = Arc::new(ScriptedProvider::new([
-            Step::tool_calls(vec![("a", "unused", json!({}))]),
+            Step::tool_uses(vec![("a", "unused", json!({}))]),
             Step::text("continued"),
         ]));
         let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
@@ -371,7 +371,7 @@ impl DynTool for Pending {
         ToolSpec {
             name: "pending".into(),
             description: "Never returns.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -391,7 +391,7 @@ async fn a_failed_result_append_aborts_the_other_calls_and_fails_the_agent() {
     });
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![("a", "echo", json!({"text":"a"})), ("b", "pending", json!({}))]),
+        Step::tool_uses(vec![("a", "echo", json!({"text":"a"})), ("b", "pending", json!({}))]),
         Step::text("must not continue"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
@@ -453,7 +453,7 @@ impl Drop for ReleaseAppend {
 
 fn two_echoes() -> Arc<ScriptedProvider> {
     Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("a", "echo", json!({"text":"a"})),
             ("b", "echo", json!({"text":"b"})),
         ]),
@@ -468,7 +468,7 @@ async fn a_tool_call_is_reported_started_when_its_chain_starts() {
     let agent =
         Agent::new(two_echoes(), Arc::new(ToolLoopAt(NonZeroUsize::MIN))).tool(Arc::new(EchoTool));
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
-    let events = harness_testing::drain_bus(events, 1, Duration::from_secs(3)).await;
+    let events = harness_testing::drain_events(events, 1, Duration::from_secs(3)).await;
     let calls: Vec<(&str, &str)> = events
         .iter()
         .filter_map(|e| match e.as_ref() {
@@ -521,7 +521,7 @@ async fn held_result_append_survives_stop(shutdown: bool) {
         results(&history),
         [
             ("a".into(), "echoed: a".into(), false),
-            ("b".into(), if shutdown { INTERRUPTED.into() } else { "cancelled".into() }, true)
+            ("b".into(), if shutdown { UNKNOWN_OUTCOME.into() } else { "cancelled".into() }, true)
         ]
     );
     assert_eq!(provider.calls(), 1);
@@ -577,7 +577,7 @@ async fn uncertain_committed_result_is_preserved_by_resume_without_retry() {
     assert_eq!(before, [("a".into(), "echoed: a".into(), false)]);
     assert_eq!(
         results(&provider.requests()[0].messages),
-        [("a".into(), "echoed: a".into(), false), ("b".into(), INTERRUPTED.into(), true)]
+        [("a".into(), "echoed: a".into(), false), ("b".into(), UNKNOWN_OUTCOME.into(), true)]
     );
 }
 
@@ -590,7 +590,7 @@ impl DynTool for StoppedByShutdown {
         ToolSpec {
             name: "stopped".into(),
             description: "Fail with ShutDown once cancelled.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -613,7 +613,7 @@ async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first(
     });
     let _release = ReleaseAppend(journal.clone());
     let harness = Harness::builder(journal.clone()).build();
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_uses(vec![
         ("a", "echo", json!({"text":"a"})),
         ("b", "stopped", json!({})),
     ])]));
@@ -630,7 +630,7 @@ async fn a_tool_stopped_by_shutdown_reads_interrupted_even_if_it_returned_first(
     assert!(matches!(handle.join().await, Err(Error::ShutDown)));
     assert_eq!(
         results(&harness_testing::transcript(journal.inner.records())),
-        [("a".into(), "echoed: a".into(), false), ("b".into(), INTERRUPTED.into(), true)]
+        [("a".into(), "echoed: a".into(), false), ("b".into(), UNKNOWN_OUTCOME.into(), true)]
     );
 }
 
@@ -649,7 +649,7 @@ impl DynTool for Gated {
         ToolSpec {
             name: "gated".into(),
             description: "Wait to be released.".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -673,7 +673,7 @@ async fn no_more_calls_run_at_once_than_the_concurrency_limit() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let gated = Arc::new(Gated::default());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("c1", "gated", json!({"label":"one"})),
             ("c2", "gated", json!({"label":"two"})),
             ("c3", "gated", json!({"label":"three"})),
@@ -728,7 +728,7 @@ async fn a_dispatch_dropped_between_results_leaves_them_and_runs_only_the_rest_a
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let gated = Arc::new(Gated::default());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("c1", "gated", json!({"label":"fast"})),
             ("c2", "gated", json!({"label":"slow"})),
         ]),

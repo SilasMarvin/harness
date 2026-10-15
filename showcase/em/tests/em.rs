@@ -15,8 +15,8 @@ use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::input_schema_for;
 use harness_core::render_text;
@@ -25,18 +25,18 @@ use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::json;
 
-fn first_user(request: &Request) -> String {
+fn first_user(request: &ModelRequest) -> String {
     request.messages.iter().find(|m| m.role == Role::User).map(|m| m.text()).unwrap_or_default()
 }
 
 /// `scout`, `engineer-1`, … from a sub-agent's prompt, which starts "You are <name>".
-fn role(request: &Request) -> String {
+fn role(request: &ModelRequest) -> String {
     let prompt = first_user(request);
     let name = prompt.trim_start_matches("You are ").split([',', '.']).next().unwrap_or_default();
     if name.starts_with("scout") { "scout".into() } else { name.into() }
 }
 
-fn tools(request: &Request) -> BTreeSet<String> {
+fn tools(request: &ModelRequest) -> BTreeSet<String> {
     request.tools.iter().map(|t| t.name.clone()).collect()
 }
 
@@ -49,9 +49,9 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
     assert!(Command::new("sh").arg("-c").arg(git).current_dir(&dir).status().unwrap().success());
 
     let em_model = Arc::new(ScriptedProvider::new([
-        Step::tool_call("s", "scout", json!({"questions": ["Is there a done.txt?", "README?"]})),
-        Step::tool_call("b0", "build", json!({"step": 1})),
-        Step::tool_call(
+        Step::tool_use("s", "scout", json!({"questions": ["Is there a done.txt?", "README?"]})),
+        Step::tool_use("b0", "build", json!({"step": 1})),
+        Step::tool_use(
             "p",
             "propose_plan",
             json!({
@@ -60,8 +60,8 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
             }),
         ),
         Step::text("Plan's up. Approve?"),
-        Step::tool_call("b1", "build", json!({"step": 1})),
-        Step::tool_call("b2", "build", json!({"step": 1, "feedback": "Revert extra.txt."})),
+        Step::tool_use("b1", "build", json!({"step": 1})),
+        Step::tool_use("b2", "build", json!({"step": 1, "feedback": "Revert extra.txt."})),
         Step::text("Done. Rejected extra.txt."),
     ]));
     let write = |path: &str| json!({"file_path": path, "content": "x\n"});
@@ -71,7 +71,7 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
             (
                 "scout",
                 vec![
-                    Step::tool_call("g", "grep", json!({"pattern": "hel+o"})),
+                    Step::tool_use("g", "grep", json!({"pattern": "hel+o"})),
                     Step::text("No done.txt."),
                     Step::text("README:1 says hello."),
                 ],
@@ -79,7 +79,7 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
             (
                 "engineer-1",
                 vec![
-                    Step::tool_calls([
+                    Step::tool_uses([
                         ("w1", "write_file", write("done.txt")),
                         ("w2", "write_file", write("extra.txt")),
                     ]),
@@ -89,7 +89,7 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
             (
                 "engineer-2",
                 vec![
-                    Step::tool_call("r", "bash", json!({"command": "rm extra.txt"})),
+                    Step::tool_use("r", "bash", json!({"command": "rm extra.txt"})),
                     Step::text("Reverted extra.txt."),
                 ],
             ),
@@ -122,7 +122,7 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
     assert!(dir.join("done.txt").exists());
     assert!(!dir.join("extra.txt").exists(), "the rework reverted the gold-plating");
 
-    em.close();
+    em.close_inbox();
     em.join().await.unwrap();
     harness.shutdown().await;
 
@@ -171,9 +171,9 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
 async fn proposing_a_new_plan_withdraws_the_approval() {
     let plan = |goal: &str| json!({"goal": goal, "steps": [{"what": "Do it", "check": "true"}]});
     let em_model = Arc::new(ScriptedProvider::new([
-        Step::tool_call("p1", "propose_plan", plan("v1")),
+        Step::tool_use("p1", "propose_plan", plan("v1")),
         Step::text("v1 is up."),
-        Step::tool_calls([("p2", "propose_plan", plan("v2")), ("b", "build", json!({"step": 1}))]),
+        Step::tool_uses([("p2", "propose_plan", plan("v2")), ("b", "build", json!({"step": 1}))]),
         Step::text("v2 is up."),
     ]));
     let workers = Arc::new(ScriptedProvider::new([]));
@@ -198,7 +198,7 @@ async fn proposing_a_new_plan_withdraws_the_approval() {
     assert!(!board.approved());
     assert_eq!(workers.calls(), 0, "no engineer was spawned");
 
-    em.close();
+    em.close_inbox();
     em.join().await.unwrap();
     harness.shutdown().await;
     while let Ok(event) = events.recv().await {

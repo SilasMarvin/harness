@@ -40,7 +40,7 @@ struct Registered {
 /// What an id is registered for.
 #[derive(Clone)]
 pub(crate) enum Owner {
-    /// A mailbox reserved for an agent not yet spawned.
+    /// An inbox reserved for an agent not yet spawned.
     Reserved,
     /// An [`Endpoint`](crate::Endpoint).
     Endpoint,
@@ -57,7 +57,7 @@ pub(crate) struct Control {
 }
 
 impl Router {
-    /// Route deliveries for `id` to `route`, as a reserved mailbox. Fails with
+    /// Route deliveries for `id` to `route`, as a reserved inbox. Fails with
     /// [`Error::DuplicateAgent`] when `id` is already registered.
     pub(crate) fn register(&self, id: AgentId, route: Route) -> Result<()> {
         match self.routes.write().entry(id) {
@@ -81,27 +81,27 @@ impl Router {
         self.routes.write().remove(&id);
     }
 
-    /// The route for `id`. Fails with [`Error::UnknownAgent`] when there is none.
+    /// The route for `id`. Fails with [`Error::Unreachable`] when there is none.
     pub(crate) fn route(&self, id: AgentId) -> Result<Route> {
-        self.routes.read().get(&id).map(|r| r.route.clone()).ok_or(Error::UnknownAgent(id))
+        self.routes.read().get(&id).map(|r| r.route.clone()).ok_or(Error::Unreachable(id))
     }
 
-    /// The controls of agent `id`. Fails with [`Error::UnknownAgent`] when no agent is running
+    /// The controls of agent `id`. Fails with [`Error::Unreachable`] when no agent is running
     /// at `id`.
     fn control(&self, id: AgentId) -> Result<Control> {
         match self.routes.read().get(&id).map(|r| &r.owner) {
             Some(Owner::Agent(control)) => Ok(control.clone()),
-            _ => Err(Error::UnknownAgent(id)),
+            _ => Err(Error::Unreachable(id)),
         }
     }
 
-    /// Fails with [`Error::UnknownAgent`] when `to` has no route or its inbox no longer accepts
+    /// Fails with [`Error::Unreachable`] when `to` has no route or its inbox no longer accepts
     /// deliveries, and with [`Error::RequestWithdrawn`] for a reply nobody waits for.
     pub(crate) fn deliver(&self, to: AgentId, delivery: Delivery) -> Result<()> {
         self.route(to)?.push(delivery).map_err(|e| unreachable_as_unknown(e, to))
     }
 
-    /// Close the inbox of `to`. Fails with [`Error::UnknownAgent`] when `to` has no route.
+    /// Close the inbox of `to`. Fails with [`Error::Unreachable`] when `to` has no route.
     pub(crate) fn close(&self, to: AgentId) -> Result<()> {
         self.route(to)?.close();
         Ok(())
@@ -143,7 +143,7 @@ impl Router {
         live
     }
 
-    /// Cancel agent `to` and its descendants. Fails with [`Error::UnknownAgent`] when no agent is
+    /// Cancel agent `to` and its descendants. Fails with [`Error::Unreachable`] when no agent is
     /// running at `to`.
     pub(crate) fn cancel(&self, to: AgentId) -> Result<()> {
         self.control(to)?.scope.cancel();
@@ -151,7 +151,7 @@ impl Router {
     }
 
     /// Interrupt the work agent `to` has in progress, with `note`. Fails with
-    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    /// [`Error::Unreachable`] when no agent is running at `to`.
     pub(crate) fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
         self.control(to)?.interrupts.interrupt(note);
         Ok(())

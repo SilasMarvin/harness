@@ -1,5 +1,5 @@
-//! Event bus: fans every event out to the queue of each live [`Events`] subscription. It never
-//! journals; the runtime journals durable events before emitting them.
+//! [`Event`], and the event bus: it fans every event out to the queue of each live [`Events`]
+//! subscription. It never journals; the runtime journals durable events before emitting them.
 //!
 //! Subscription queues are bounded. On overflow a queue drops its oldest telemetry event, or its
 //! oldest event when it holds only durable ones. The subscriber then receives a [`Lagged`]
@@ -17,11 +17,181 @@ use std::task::Waker;
 
 use futures::Stream;
 use futures::StreamExt;
+use serde::Deserialize;
+use serde::Deserializer;
+use serde::Serialize;
+use serde::de::Error as _;
+use serde_json::Map;
+use serde_json::Value;
 
 use crate::error::Error;
 use crate::error::Result;
-use crate::event::Event;
+use crate::event::AgentFinished;
+use crate::event::AgentInterrupted;
+use crate::event::AgentSpawned;
+use crate::event::ContextCheckpoint;
+use crate::event::Custom;
+use crate::event::DeliveryDropped;
 use crate::event::Lagged;
+use crate::event::MessageAppended;
+use crate::event::ModelAttemptFailed;
+use crate::event::ModelAttemptStarted;
+use crate::event::ModelCallCompleted;
+use crate::event::ModelCallFailed;
+use crate::event::ModelCallStarted;
+use crate::event::TextDelta;
+use crate::event::ThinkingDelta;
+use crate::event::ToolCallCompleted;
+use crate::event::ToolCallStarted;
+use crate::event::ToolInputDelta;
+use crate::event::UnknownEvent;
+use crate::id::AgentId;
+
+macro_rules! events {
+    ($($variant:ident = $tag:literal,)*) => {
+        /// Something that happened in the runtime, serialized as a JSON object of its payload's
+        /// fields and its [`tag`](Self::tag) under `event`. A [durable](Self::is_durable) event is
+        /// journaled before the agent proceeds; every other event is telemetry, sent to
+        /// subscribers best-effort and never journaled. An extension's events travel as
+        /// [`Custom`](crate::event::Custom).
+        #[derive(Debug, Serialize)]
+        #[serde(tag = "event")]
+        #[non_exhaustive]
+        pub enum Event {
+            $(
+                #[doc = concat!("A [`", stringify!($variant), "`] event.")]
+                #[serde(rename = $tag)]
+                $variant($variant),
+            )*
+            /// An event with a tag this build does not know.
+            #[serde(untagged)]
+            Unknown(UnknownEvent),
+        }
+
+        impl Event {
+            /// The event's serialized tag, such as `"message_appended"`.
+            pub fn tag(&self) -> &str {
+                match self {
+                    $(Event::$variant(_) => $tag,)*
+                    Event::Unknown(event) => event.tag(),
+                }
+            }
+
+            /// The event tagged `tag` with fields `data`, [`Event::Unknown`] for an unknown tag.
+            fn from_tagged(tag: String, data: Map<String, Value>) -> Result<Self, String> {
+                let known = match tag.as_str() {
+                    $($tag => $variant::deserialize(Value::Object(data)).map(Event::$variant),)*
+                    _ => return UnknownEvent::new(tag, data).map(Event::Unknown),
+                };
+                known.map_err(|e| format!("event `{tag}`: {e}"))
+            }
+        }
+
+        $(
+            impl From<$variant> for Event {
+                fn from(event: $variant) -> Self {
+                    Event::$variant(event)
+                }
+            }
+        )*
+    };
+}
+
+events! {
+    AgentSpawned = "agent_spawned",
+    ContextCheckpoint = "context_checkpoint",
+    AgentFinished = "agent_finished",
+    ModelCallStarted = "model_call_started",
+    ModelAttemptStarted = "model_attempt_started",
+    ModelAttemptFailed = "model_attempt_failed",
+    ThinkingDelta = "thinking_delta",
+    TextDelta = "text_delta",
+    ToolInputDelta = "tool_input_delta",
+    MessageAppended = "message_appended",
+    AgentInterrupted = "interrupted",
+    ToolCallStarted = "tool_call_started",
+    ToolCallCompleted = "tool_call_completed",
+    ModelCallCompleted = "model_call_completed",
+    ModelCallFailed = "model_call_failed",
+    DeliveryDropped = "delivery_dropped",
+    Lagged = "lagged",
+    Custom = "custom",
+}
+
+impl Event {
+    /// The agent the event belongs to; `None` for an event about the runtime as a whole, such as
+    /// [`Lagged`](crate::event::Lagged).
+    pub fn agent(&self) -> Option<AgentId> {
+        match self {
+            Event::AgentSpawned(AgentSpawned { agent, .. })
+            | Event::ContextCheckpoint(ContextCheckpoint { agent, .. })
+            | Event::AgentFinished(AgentFinished { agent, .. })
+            | Event::ModelCallStarted(ModelCallStarted { agent, .. })
+            | Event::ModelAttemptStarted(ModelAttemptStarted { agent, .. })
+            | Event::ModelAttemptFailed(ModelAttemptFailed { agent, .. })
+            | Event::ThinkingDelta(ThinkingDelta { agent, .. })
+            | Event::TextDelta(TextDelta { agent, .. })
+            | Event::ToolInputDelta(ToolInputDelta { agent, .. })
+            | Event::MessageAppended(MessageAppended { agent, .. })
+            | Event::AgentInterrupted(AgentInterrupted { agent, .. })
+            | Event::ToolCallStarted(ToolCallStarted { agent, .. })
+            | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
+            | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
+            | Event::ModelCallFailed(ModelCallFailed { agent, .. })
+            | Event::DeliveryDropped(DeliveryDropped { agent, .. })
+            | Event::Custom(Custom { agent, .. }) => Some(*agent),
+            Event::Lagged(_) => None,
+            Event::Unknown(event) => event.agent,
+        }
+    }
+
+    /// Whether the runtime journals this event.
+    pub fn is_durable(&self) -> bool {
+        match self {
+            Event::AgentSpawned(_)
+            | Event::ContextCheckpoint(_)
+            | Event::AgentFinished(_)
+            | Event::MessageAppended(_)
+            | Event::AgentInterrupted(_)
+            | Event::ModelCallCompleted(_)
+            | Event::Unknown(_) => true,
+            Event::Custom(custom) => custom.durable,
+            Event::ModelCallStarted(_)
+            | Event::ModelAttemptStarted(_)
+            | Event::ModelAttemptFailed(_)
+            | Event::ThinkingDelta(_)
+            | Event::TextDelta(_)
+            | Event::ToolInputDelta(_)
+            | Event::ToolCallStarted(_)
+            | Event::ToolCallCompleted(_)
+            | Event::ModelCallFailed(_)
+            | Event::DeliveryDropped(_)
+            | Event::Lagged(_) => false,
+        }
+    }
+}
+
+/// An unknown tag reads as [`Event::Unknown`]; any other malformed event is an error.
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let mut data = match Value::deserialize(de)? {
+            Value::Object(data) => data,
+            other => {
+                return Err(D::Error::custom(format!(
+                    "an event must be a JSON object, got: {other}"
+                )));
+            }
+        };
+        let tag = match data.shift_remove("event") {
+            Some(Value::String(tag)) => tag,
+            Some(other) => {
+                return Err(D::Error::custom(format!("event tag must be a string, got: {other}")));
+            }
+            None => return Err(D::Error::custom("event has no `event` tag")),
+        };
+        Event::from_tagged(tag, data).map_err(D::Error::custom)
+    }
+}
 
 /// Every event emitted after [`Harness::subscribe`](crate::Harness::subscribe) created it, in
 /// each agent's order, ending once [`Harness::shutdown`](crate::Harness::shutdown) has emitted the
@@ -156,7 +326,7 @@ impl Queue {
         let mut state = self.state.lock();
         let arrival = state.next;
         state.next += 1;
-        match ev.durable() {
+        match ev.is_durable() {
             true => state.durable.push_back((arrival, ev)),
             false => state.telemetry.push_back((arrival, ev)),
         }

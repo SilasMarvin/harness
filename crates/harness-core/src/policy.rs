@@ -19,7 +19,7 @@ pub trait Policy: Send + Sync {
     /// promptly: the call or agent that spawned it, and the runtime's shutdown, wait for it.
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>>;
 
-    /// The name recorded in [`AgentSpawned::policy`](crate::AgentSpawned::policy), such as
+    /// The name recorded in [`AgentSpawned::policy`](crate::event::AgentSpawned::policy), such as
     /// `Chat`. A policy wrapping another can include the inner one's name.
     fn name(&self) -> Cow<'static, str>;
 }

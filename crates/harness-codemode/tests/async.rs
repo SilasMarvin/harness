@@ -11,8 +11,8 @@ use anyhow::Result;
 use anyhow::ensure;
 use async_trait::async_trait;
 use common::returned;
-use harness_codemode::Limits;
 use harness_codemode::Vm;
+use harness_codemode::VmLimits;
 use harness_core::Agent;
 use harness_core::Content;
 use harness_core::Cx;
@@ -22,20 +22,20 @@ use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Lifetime;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::ModelCall;
-use harness_core::ModelCallReq;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Session;
-use harness_core::ToolCall;
-use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
+use harness_core::middleware::ToolCall;
+use harness_core::middleware::ToolCallReq;
 use harness_middleware::SchemaValidation;
 use harness_policies::OnMaxTokens;
 use harness_policies::Turns;
@@ -113,13 +113,13 @@ impl Policy for Once {
     }
 }
 fn vm() -> Result<Arc<Vm>> {
-    let limits = Limits {
-        qjs_memory: 8 * 1024 * 1024,
-        wasm_memory: 32 * 1024 * 1024,
-        bridge_bytes: 64 * 1024,
-        pending_bytes: 128 * 1024,
-        output_bytes: 16 * 1024,
-        image_decoded_bytes: 12 * 1024,
+    let limits = VmLimits {
+        max_qjs_memory: 8 * 1024 * 1024,
+        max_wasm_memory: 32 * 1024 * 1024,
+        max_bridge_bytes: 64 * 1024,
+        max_in_flight_bytes: 128 * 1024,
+        max_output_bytes: 16 * 1024,
+        max_image_decoded_bytes: 12 * 1024,
         ..Default::default()
     };
     Ok(Arc::new(Vm::new(limits)?))
@@ -136,7 +136,7 @@ fn setup(
         .layer_tool(Arc::new(SchemaValidation::new()))
         .layer_tool(Arc::new(Gate))
         .build();
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use(
         "async-code",
         "code",
         json!({"source":source}),
@@ -221,7 +221,7 @@ impl DynTool for Local {
         ToolSpec {
             name: self.name.into(),
             description: "Harmless fixture; rendezvous requires two concurrent callers.".into(),
-            schema,
+            input_schema: schema,
         }
     }
     fn output_schema(&self) -> Value {
@@ -512,7 +512,7 @@ async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_fills_its_output_still_reports_the_calls_it_left_running() -> Result<()> {
-    let vm = Vm::new(Limits { max_blocks: 4, max_images: 4, ..Default::default() })?;
+    let vm = Vm::new(VmLimits { max_blocks: 4, max_images: 4, ..Default::default() })?;
     let trace = Arc::new(Trace::default());
     let (content, error) = execute(
         Arc::new(vm),
@@ -557,7 +557,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
             ToolSpec {
                 name: "spawn_and_return".into(),
                 description: "Spawn a sub-agent and return without joining it.".into(),
-                schema: json!({"type":"object"}),
+                input_schema: json!({"type":"object"}),
             }
         }
         fn output_schema(&self) -> Value {
@@ -577,7 +577,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
     let tool = Arc::new(SpawnAndReturn { child, spawned: Mutex::new(None) });
     let code = common::code_tool(vm, vec![tool.clone()]).build()?;
     let agent = Agent::new(
-        Arc::new(ScriptedProvider::new([Step::tool_call(
+        Arc::new(ScriptedProvider::new([Step::tool_use(
             "spawning",
             "code",
             json!({"source":"return await tools.spawn_and_return({});"}),
@@ -614,7 +614,7 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
             ToolSpec {
                 name: "nap".into(),
                 description: "Sleep briefly.".into(),
-                schema: json!({"type":"object"}),
+                input_schema: json!({"type":"object"}),
             }
         }
         fn output_schema(&self) -> Value {

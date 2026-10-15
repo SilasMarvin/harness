@@ -22,17 +22,17 @@ use harness_core::AgentUsage;
 use harness_core::Cx;
 use harness_core::Harness;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::Session;
 use harness_core::Tool;
-use harness_core::ToolCall;
-use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolValue;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::ToolCall;
+use harness_core::middleware::ToolCallReq;
 use harness_core::text_content;
 use harness_middleware::Retry;
 use harness_policies::Action;
@@ -44,7 +44,7 @@ use harness_policies::TurnLoop;
 use harness_policies::Turns;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
-use harness_tools::EditFileTool;
+use harness_tools::EditTool;
 use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
@@ -111,7 +111,7 @@ pub async fn run(pairing: Pairing) -> anyhow::Result<Report> {
     let desk = Arc::new(Desk::default());
     let repo = &pairing.repo.canonicalize()?;
 
-    let driver_inbox = harness.mailbox();
+    let driver_inbox = harness.reserve_inbox();
     let reviewer = Service::new(Arc::new(Chat::new(turns(12)))).batch_deliveries();
     let navigator = Agent::new(pairing.navigator, Arc::new(reviewer))
         .name("navigator")
@@ -129,14 +129,14 @@ pub async fn run(pairing: Pairing) -> anyhow::Result<Report> {
         .name("driver")
         .instructions(DRIVER)
         .tool(Arc::new(ReadFileTool::new(repo, ReadFileOptions::default())?))
-        .tool(Arc::new(EditFileTool::new(repo, FileOptions::default())?))
+        .tool(Arc::new(EditTool::new(repo, FileOptions::default())?))
         .tool(Arc::new(WriteFileTool::new(repo, FileOptions::default())?))
         .tool(Arc::new(BashTool::new(repo, without_secrets())?))
         .layer_tool(Arc::new(handoff));
     let driver = harness.spawn(driver).prompt(&pairing.task).inbox(&driver_inbox).execute().await?;
     let reply = driver.join().await.map(|message| message.text());
 
-    navigator.close();
+    navigator.close_inbox();
     let _ = navigator.join().await;
     harness.shutdown().await;
     printer.await?;

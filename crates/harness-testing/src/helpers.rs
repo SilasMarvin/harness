@@ -60,7 +60,11 @@ pub fn transcript(records: impl IntoIterator<Item = Record>) -> Vec<Arc<Message>
 
 /// Collect events from `events` until `finished` `AgentFinished` events have been seen or the
 /// subscription ends. Lag markers are collected like any other event. Panics after `timeout`.
-pub async fn drain_bus(mut events: Events, finished: usize, timeout: Duration) -> Vec<Arc<Event>> {
+pub async fn drain_events(
+    mut events: Events,
+    finished: usize,
+    timeout: Duration,
+) -> Vec<Arc<Event>> {
     let drain = async {
         let mut out = Vec::new();
         let mut seen = 0;
@@ -74,7 +78,7 @@ pub async fn drain_bus(mut events: Events, finished: usize, timeout: Duration) -
         out
     };
     tokio::time::timeout(timeout, drain).await.unwrap_or_else(|_| {
-        panic!("drain_bus: timed out after {timeout:?} waiting for {finished} AgentFinished")
+        panic!("drain_events: timed out after {timeout:?} waiting for {finished} AgentFinished")
     })
 }
 

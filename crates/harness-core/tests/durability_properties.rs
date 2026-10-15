@@ -21,9 +21,7 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
-use harness_core::AgentFinished;
 use harness_core::AgentId;
-use harness_core::CustomEvent;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -44,6 +42,8 @@ use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
+use harness_core::event::AgentFinished;
+use harness_core::event::CustomEvent;
 use harness_core::render_text;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -89,7 +89,7 @@ impl ToolKind {
 
 #[derive(Clone, Debug)]
 enum StepPlan {
-    /// A text-only reply that ends the turn.
+    /// A text-only reply that answers.
     Final,
     /// A reply calling these tools in parallel.
     Tools(Vec<ToolKind>),
@@ -183,7 +183,7 @@ fn script(steps: &[StepPlan], first: usize) -> Vec<Step> {
                 StepPlan::Final => Step::text(format!("final {s}")),
                 StepPlan::ProviderError => Step::error("scripted failure"),
                 StepPlan::Tools(kinds) => {
-                    Step::tool_calls(kinds.iter().enumerate().map(|(c, k)| {
+                    Step::tool_uses(kinds.iter().enumerate().map(|(c, k)| {
                         let id = call_id(s, c);
                         (id.clone(), k.name(), json!({ "tag": id }))
                     }))
@@ -281,7 +281,7 @@ async fn wait_for_driver(released: &Notify, token: &CancellationToken) {
     }
 }
 
-/// Calls the model and dispatches tool calls until the model ends its turn, stopping between
+/// Calls the model and dispatches tool calls until the model answers, stopping between
 /// steps once its inbox is closed. Records its lineage and, when it returns, its history in the
 /// probe.
 struct Loop {
@@ -335,7 +335,7 @@ impl DynTool for PlanTool {
         ToolSpec {
             name: self.kind.name().into(),
             description: "A tool of the generated plan.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -466,8 +466,8 @@ fn check_pairing(
 
 /// Each tool result reads as its tool returns it, or is an error result that the runtime wrote:
 /// `cancelled` in the batch ending at `cancelled_at` (the dispatch a cancel stopped),
-/// `interrupted` where a shutdown stopped a dispatch or in a resume's repair, or a journal error
-/// when the journal failed.
+/// `unknown outcome` where a shutdown stopped a dispatch or in a resume's repair, or a journal
+/// error when the journal failed.
 fn check_results(
     messages: &[Arc<Message>],
     cancelled_at: Option<usize>,
@@ -487,7 +487,7 @@ fn check_results(
                 ("cancelled", true) => {
                     cancelled_batch.as_ref().is_some_and(|range| range.contains(&i))
                 }
-                (t, true) if t == common::INTERRUPTED => true,
+                (t, true) if t == common::UNKNOWN_OUTCOME => true,
                 (t, true) if t.starts_with("journal error") => {
                     journal_failed && ToolKind::named(&tool_use.name) == ToolKind::Record
                 }
@@ -555,7 +555,7 @@ fn repair(history: &[Arc<Message>]) -> Option<Message> {
         .into_iter()
         .map(|u| {
             let text: Box<dyn harness_core::Block> =
-                Box::new(Text { text: common::INTERRUPTED.into() });
+                Box::new(Text { text: common::UNKNOWN_OUTCOME.into() });
             ToolResult { id: u.id.clone(), content: vec![text], is_error: true }
         })
         .collect();
@@ -632,7 +632,7 @@ async fn run_case(plan: Plan) {
             result = &mut join => break result,
             Some(kind) = from_probe.recv() => match kind {
                 StopKind::Close => {
-                    parent.close(id).unwrap();
+                    parent.close_inbox(id).unwrap();
                     probe.released.notify_one();
                 }
                 StopKind::Shutdown => harness.shutdown().await,
@@ -772,7 +772,8 @@ async fn run_case(plan: Plan) {
         .flat_map(|m| results_of(m))
         .filter(|r| {
             r.is_error
-                && ["cancelled", common::INTERRUPTED].contains(&render_text(&r.content).as_str())
+                && ["cancelled", common::UNKNOWN_OUTCOME]
+                    .contains(&render_text(&r.content).as_str())
         })
         .map(|r| r.id.as_str())
         .collect();

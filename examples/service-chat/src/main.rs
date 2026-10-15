@@ -43,7 +43,7 @@ use harness_journal_jsonl::JsonlJournal;
 use harness_middleware::Budget;
 use harness_middleware::SUMMARY_INSTRUCTIONS;
 use harness_middleware::Summarize;
-use harness_middleware::SummarizeConfig;
+use harness_middleware::SummarizeOptions;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
@@ -91,7 +91,7 @@ async fn main() -> Result<()> {
     }
 
     // Closing the inbox ends the service once it has served what is queued.
-    handle.close();
+    handle.close_inbox();
     handle.join().await?;
     harness.shutdown().await;
     Ok(())
@@ -106,7 +106,7 @@ async fn harness(journal: Arc<JsonlJournal>, max_tokens: u64) -> Result<Harness>
         records.extend(journal.load(agent).try_collect::<Vec<_>>().await?);
     }
     let spent = harness_core::usage(records).tokens.total();
-    let budget = Arc::new(Budget::new().max_tokens(max_tokens, spent));
+    let budget = Arc::new(Budget::new().max_total_tokens(max_tokens, spent));
     Ok(Harness::builder(journal).layer_model(budget).build())
 }
 
@@ -121,7 +121,7 @@ fn chat_agent(provider: Arc<dyn Provider>, summarizer: Arc<dyn Provider>) -> Age
         max_turns: None,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
-    let summarize = Summarize::new(SummarizeConfig {
+    let summarize = Summarize::new(SummarizeOptions {
         provider: summarizer,
         trigger_tokens: 100_000,
         keep_recent_tokens: 20_000,
@@ -189,7 +189,7 @@ mod tests {
             .request(handle.id(), text_content(line), Duration::from_secs(10))
             .await
             .map(|reply| reply.text());
-        handle.close();
+        handle.close_inbox();
         handle.join().await.unwrap();
         harness.shutdown().await;
         (handle.id(), reply)

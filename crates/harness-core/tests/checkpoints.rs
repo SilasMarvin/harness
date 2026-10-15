@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use harness_core::Event;
 use harness_core::NoopJournal;
+use harness_core::event::*;
+use harness_core::middleware::*;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -157,7 +159,7 @@ impl Policy for Inspect {
                 .as_any()
                 .downcast_ref::<ToolResult>()
                 .unwrap();
-            assert_eq!(render_text(&block.content), common::INTERRUPTED);
+            assert_eq!(render_text(&block.content), common::UNKNOWN_OUTCOME);
         }
         Ok(Arc::new(Message::assistant("inspected")))
     }
@@ -277,7 +279,7 @@ impl Policy for LeaveTool {
             session.checkpoint_context(unchanged).await,
             Err(Error::UnansweredToolUses(_))
         ));
-        Err(Error::Policy("stopped before dispatch".into()))
+        Err(Error::Failed("stopped before dispatch".into()))
     }
 }
 #[tokio::test]
@@ -287,7 +289,7 @@ async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_o
     let h = harness
         .spawn(
             Agent::new(
-                Arc::new(ScriptedProvider::new(vec![Step::tool_call(
+                Arc::new(ScriptedProvider::new(vec![Step::tool_use(
                     "pending",
                     "tool",
                     serde_json::json!({}),
@@ -369,10 +371,10 @@ impl Middleware<ContextUpdate> for ReplaceContext {
         mut input: ContextUpdateReq,
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
-        let start = input.messages.iter().rposition(|m| m.role == Role::User).unwrap();
-        let mut out = vec![input.messages[0].clone(), Arc::new(Message::user("summary"))];
-        out.extend_from_slice(&input.messages[start..]);
-        input.messages = out;
+        let start = input.history.iter().rposition(|m| m.role == Role::User).unwrap();
+        let mut out = vec![input.history[0].clone(), Arc::new(Message::user("summary"))];
+        out.extend_from_slice(&input.history[start..]);
+        input.history = out;
         next.run(input).await
     }
 }
@@ -415,7 +417,7 @@ impl Policy for FaultPolicy {
             session.push(Message::user("must not append")).await,
             Err(Error::Journal(_))
         ));
-        let request = Request {
+        let request = ModelRequest {
             messages: session.history().to_vec(),
             tools: Vec::new(),
             params: ModelParams::default(),

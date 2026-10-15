@@ -1,10 +1,11 @@
+//! Event payloads: the value each [`Event`](crate::Event) variant holds, and [`CustomEvent`] for
+//! an extension's own events.
+
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde::Deserializer;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::de::Error as _;
 use serde::ser::SerializeMap as _;
 use serde_json::Map;
 use serde_json::Value;
@@ -18,152 +19,6 @@ use crate::lineage::Lineage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
 use crate::spawn::Lifetime;
-
-macro_rules! events {
-    ($($variant:ident = $tag:literal,)*) => {
-        /// Something that happened in the runtime, serialized as a JSON object of its payload's
-        /// fields and its [`tag`](Self::tag) under `event`. A [durable](Self::durable) event is
-        /// journaled before the agent proceeds; every other event is telemetry, sent to
-        /// subscribers best-effort and never journaled. An extension's events travel as
-        /// [`Custom`].
-        #[derive(Debug, Serialize)]
-        #[serde(tag = "event")]
-        #[non_exhaustive]
-        pub enum Event {
-            $(
-                #[doc = concat!("A [`", stringify!($variant), "`] event.")]
-                #[serde(rename = $tag)]
-                $variant($variant),
-            )*
-            /// An event with a tag this build does not know.
-            #[serde(untagged)]
-            Unknown(UnknownEvent),
-        }
-
-        impl Event {
-            /// The event's serialized tag, such as `"message_appended"`.
-            pub fn tag(&self) -> &str {
-                match self {
-                    $(Event::$variant(_) => $tag,)*
-                    Event::Unknown(event) => event.tag(),
-                }
-            }
-
-            /// The event tagged `tag` with fields `data`, [`Event::Unknown`] for an unknown tag.
-            fn from_tagged(tag: String, data: Map<String, Value>) -> Result<Self, String> {
-                let known = match tag.as_str() {
-                    $($tag => $variant::deserialize(Value::Object(data)).map(Event::$variant),)*
-                    _ => return UnknownEvent::new(tag, data).map(Event::Unknown),
-                };
-                known.map_err(|e| format!("event `{tag}`: {e}"))
-            }
-        }
-
-        $(
-            impl From<$variant> for Event {
-                fn from(event: $variant) -> Self {
-                    Event::$variant(event)
-                }
-            }
-        )*
-    };
-}
-
-events! {
-    AgentSpawned = "agent_spawned",
-    ContextCheckpoint = "context_checkpoint",
-    AgentFinished = "agent_finished",
-    ModelCallStarted = "model_call_started",
-    ModelAttemptStarted = "model_attempt_started",
-    ModelAttemptFailed = "model_attempt_failed",
-    ThinkingDelta = "thinking_delta",
-    TextDelta = "text_delta",
-    ToolInputDelta = "tool_input_delta",
-    MessageAppended = "message_appended",
-    Interrupted = "interrupted",
-    ToolCallStarted = "tool_call_started",
-    ToolCallCompleted = "tool_call_completed",
-    ModelCallCompleted = "model_call_completed",
-    ModelCallFailed = "model_call_failed",
-    DeliveryDropped = "delivery_dropped",
-    Lagged = "lagged",
-    Custom = "custom",
-}
-
-impl Event {
-    /// The agent the event belongs to; `None` for an event about the runtime as a whole, such as
-    /// [`Lagged`].
-    pub fn agent(&self) -> Option<AgentId> {
-        match self {
-            Event::AgentSpawned(AgentSpawned { agent, .. })
-            | Event::ContextCheckpoint(ContextCheckpoint { agent, .. })
-            | Event::AgentFinished(AgentFinished { agent, .. })
-            | Event::ModelCallStarted(ModelCallStarted { agent, .. })
-            | Event::ModelAttemptStarted(ModelAttemptStarted { agent, .. })
-            | Event::ModelAttemptFailed(ModelAttemptFailed { agent, .. })
-            | Event::ThinkingDelta(ThinkingDelta { agent, .. })
-            | Event::TextDelta(TextDelta { agent, .. })
-            | Event::ToolInputDelta(ToolInputDelta { agent, .. })
-            | Event::MessageAppended(MessageAppended { agent, .. })
-            | Event::Interrupted(Interrupted { agent, .. })
-            | Event::ToolCallStarted(ToolCallStarted { agent, .. })
-            | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
-            | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
-            | Event::ModelCallFailed(ModelCallFailed { agent, .. })
-            | Event::DeliveryDropped(DeliveryDropped { agent, .. })
-            | Event::Custom(Custom { agent, .. }) => Some(*agent),
-            Event::Lagged(_) => None,
-            Event::Unknown(event) => event.agent,
-        }
-    }
-
-    /// Whether the runtime journals this event.
-    pub fn durable(&self) -> bool {
-        match self {
-            Event::AgentSpawned(_)
-            | Event::ContextCheckpoint(_)
-            | Event::AgentFinished(_)
-            | Event::MessageAppended(_)
-            | Event::Interrupted(_)
-            | Event::ModelCallCompleted(_)
-            | Event::Unknown(_) => true,
-            Event::Custom(custom) => custom.durable,
-            Event::ModelCallStarted(_)
-            | Event::ModelAttemptStarted(_)
-            | Event::ModelAttemptFailed(_)
-            | Event::ThinkingDelta(_)
-            | Event::TextDelta(_)
-            | Event::ToolInputDelta(_)
-            | Event::ToolCallStarted(_)
-            | Event::ToolCallCompleted(_)
-            | Event::ModelCallFailed(_)
-            | Event::DeliveryDropped(_)
-            | Event::Lagged(_) => false,
-        }
-    }
-}
-
-/// An unknown tag reads as [`Event::Unknown`]; any other malformed event is an error.
-impl<'de> Deserialize<'de> for Event {
-    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        let mut data = match Value::deserialize(de)? {
-            Value::Object(data) => data,
-            other => {
-                return Err(D::Error::custom(format!(
-                    "an event must be a JSON object, got: {other}"
-                )));
-            }
-        };
-        let tag = match data.shift_remove("event") {
-            Some(Value::String(tag)) => tag,
-            Some(other) => {
-                return Err(D::Error::custom(format!("event tag must be a string, got: {other}")));
-            }
-            None => return Err(D::Error::custom("event has no `event` tag")),
-        };
-        Event::from_tagged(tag, data).map_err(D::Error::custom)
-    }
-}
 
 /// Durable: an agent was spawned or resumed.
 #[derive(Debug, Serialize, Deserialize)]
@@ -215,7 +70,7 @@ pub struct ContextCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<Usage>,
     /// Whether the agent's latest work had ended in an interrupt with nothing appended since
-    /// ([`Session::interrupted`](crate::Session::interrupted)).
+    /// ([`Session::is_interrupted`](crate::Session::is_interrupted)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
 }
@@ -352,9 +207,9 @@ pub struct MessageAppended {
 /// ([`Error::Interrupted`](crate::Error::Interrupted)). It is journaled together with what the
 /// interrupt left in the history, in one append and after it: the `cancelled` results of the tool
 /// calls it stopped, the reply it cut off, and its note. A resumed agent with nothing appended
-/// after it reads as interrupted ([`Session::interrupted`](crate::Session::interrupted)).
+/// after it reads as interrupted ([`Session::is_interrupted`](crate::Session::is_interrupted)).
 #[derive(Debug, Serialize, Deserialize)]
-pub struct Interrupted {
+pub struct AgentInterrupted {
     /// The agent the event belongs to.
     pub agent: AgentId,
     /// Whether the message appended just before this event is the interrupt's note.
@@ -374,7 +229,7 @@ pub struct ToolCallStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
     /// The call's id: the tool use it answers, or for an invoked call its
-    /// [`ToolCallReq::id`](crate::ToolCallReq::id).
+    /// [`ToolCallReq::id`](crate::middleware::ToolCallReq::id).
     pub tool_use: String,
     /// The tool name.
     pub name: String,
@@ -417,10 +272,11 @@ pub enum ToolCallOrigin {
     /// went to its caller.
     Invoked {
         /// The id of the tool call whose tool made it
-        /// ([`ToolCallReq::id`](crate::ToolCallReq::id)), so calls nest into a tree;
+        /// ([`ToolCallReq::id`](crate::middleware::ToolCallReq::id)), so calls nest into a tree;
         /// `None` when it was made outside a tool call, as by a policy or a model-call
         /// middleware.
-        parent: Option<String>,
+        #[serde(rename = "parent")]
+        parent_call: Option<String>,
     },
 }
 
@@ -478,8 +334,8 @@ pub struct DeliveryDropped {
 #[non_exhaustive]
 pub enum DropReason {
     /// It was still queued when its recipient stopped: the agent finished, its spawn failed after
-    /// taking the [`Mailbox`](crate::Mailbox) reserving the id, or that mailbox was dropped before
-    /// any agent took it.
+    /// taking the [`InboxReservation`](crate::InboxReservation) reserving the id, or that
+    /// reservation was dropped before any agent took it.
     Finished,
     /// It was a request whose sender had stopped waiting, and the recipient's policy discarded
     /// it ([`Delivery::is_withdrawn`](crate::Delivery::is_withdrawn)).
@@ -535,14 +391,14 @@ impl Custom {
 /// with its tag first and its other fields in their original order. It is durable.
 #[derive(Debug)]
 pub struct UnknownEvent {
-    agent: Option<AgentId>,
+    pub(crate) agent: Option<AgentId>,
     tag: String,
     data: Map<String, Value>,
 }
 
 impl UnknownEvent {
     /// `data` is the event's JSON object without its tag.
-    fn new(tag: String, data: Map<String, Value>) -> Result<Self, String> {
+    pub(crate) fn new(tag: String, data: Map<String, Value>) -> Result<Self, String> {
         let agent = data.get("agent").cloned().unwrap_or(Value::Null);
         let agent =
             serde_json::from_value(agent).map_err(|e| format!("event `{tag}`: agent: {e}"))?;

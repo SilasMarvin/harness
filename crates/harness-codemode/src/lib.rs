@@ -3,7 +3,7 @@
 //! their results before any of it reaches the model.
 //!
 //! Programs run in QuickJS compiled to WebAssembly, in a fresh instance per call with bounded
-//! time, memory, fuel, calls and output (see [`Limits`]). The instance is the only isolation: a
+//! time, memory, fuel, calls and output (see [`VmLimits`]). The instance is the only isolation: a
 //! program has no filesystem, network, clock-driven timers or state between runs, but the tools
 //! it calls act with their own authority. Build one [`Vm`] during setup and share it.
 
@@ -29,7 +29,7 @@ use harness_core::ToolOutput;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
 use harness_core::input_schema_for;
-pub use limits::Limits;
+pub use limits::VmLimits;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -146,19 +146,19 @@ impl Tool for CodeTool {
     fn description(&self) -> &str {
         &self.description
     }
-    fn schema(&self) -> Value {
+    fn input_schema(&self) -> Value {
         let limits = self.vm.limits();
         let mut schema = input_schema_for::<CodeInput>();
         let properties = &mut schema["properties"];
         // `maxLength` counts characters and the limit bytes, so it can only be an upper bound.
-        properties["source"]["maxLength"] = limits.source_bytes.into();
+        properties["source"]["maxLength"] = limits.max_source_bytes.into();
         properties["source"]["description"] = format!(
             "The JavaScript to run, as the body of an async function: at most {} bytes of UTF-8.",
-            limits.source_bytes
+            limits.max_source_bytes
         )
         .into();
         properties["timeout_ms"]["minimum"] = 1.into();
-        properties["timeout_ms"]["maximum"] = (limits.timeout.as_millis() as u64).into();
+        properties["timeout_ms"]["maximum"] = (limits.max_timeout.as_millis() as u64).into();
         schema
     }
     async fn call(&self, input: CodeInput, cx: Cx) -> Result<CodeOutput, ToolError> {
@@ -168,7 +168,7 @@ impl Tool for CodeTool {
                 self.name
             )));
         }
-        let max = self.vm.limits().timeout;
+        let max = self.vm.limits().max_timeout;
         let timeout = match input.timeout_ms {
             None => max,
             Some(ms) => Some(ms)

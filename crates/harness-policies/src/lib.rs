@@ -1,11 +1,11 @@
 //! Reference policies for harness-core.
 //!
 //! - [`Chat`]: request/response. Calls the model, dispatches tool calls, and repeats until the
-//!   model ends its turn.
-//! - [`Service`]: inbox-driven. Idles until a peer delivers a message, runs an inner policy such as
-//!   `Chat` to answer it, replies if the sender asked for a reply, then waits again.
+//!   model answers.
+//! - [`Service`]: inbox-driven. Idles until a delivery arrives, runs an inner policy such as `Chat`
+//!   to answer it, replies if the sender asked for a reply, then waits again.
 //! - [`Collaborative`]: inbox-driven worker for multi-agent conversations. Works continuously,
-//!   folding delivered messages into history as they arrive.
+//!   folding deliveries into history as they arrive.
 //! - [`StructuredOutput`]: like `Chat`, but the final reply must be a JSON value of a given type; a
 //!   reply that is not is sent back to the model with the reason.
 //!
@@ -14,8 +14,8 @@
 //! answered any tool uses in it, whatever the stop reason. Then `Refusal` and `Other` fail with
 //! [`Error::UnexpectedStop`]; `MaxTokens` fails the same way or continues, as
 //! [`Turns::on_max_tokens`] says; a reply with tool uses continues so the model sees their results;
-//! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` end the turn; and a
-//! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
+//! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` finish; and a
+//! `ToolUse` stop with no tool uses fails. [`Collaborative::finish_on_tool`] can finish on a
 //! successful terminal tool before interpreting the stop reason. An interrupt
 //! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
 //! [`Collaborative`] back to waiting for a delivery. Each reads the history it is spawned or
@@ -42,7 +42,7 @@ pub(crate) use delivery::DeliveryContent;
 pub use service::Service;
 pub use service::Serving;
 pub use structured::REJECTED_PROMPT;
-pub use structured::SCHEMA_PROMPT;
+pub use structured::SCHEMA_INSTRUCTIONS;
 pub use structured::StructuredOutput;
 pub use turns::Action;
 pub use turns::CONTINUE_PROMPT;

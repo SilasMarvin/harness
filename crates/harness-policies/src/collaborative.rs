@@ -26,15 +26,15 @@ use crate::start;
 /// calls the model with the request as built, and dispatches the resulting tool calls. With no
 /// input ([`Start::NoInput`]), or resumed after an interrupt ([`Start::Interrupted`]), it first
 /// waits for a delivery. A history that already ends with a finished answer is returned without
-/// calling the model, and one ending in a failed reply fails as that turn did.
+/// calling the model, and one ending in a failed reply fails as that reply did.
 ///
-/// The policy ends when a reply ends the turn without a tool use, or, if
-/// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded. It leaves
-/// the request's tool choice as the agent's [`ModelParams`](harness_core::ModelParams) set it; with
-/// [`ToolChoice::Required`](harness_core::ToolChoice::Required) there, only the exit tool or a
-/// close ends it. Closing its inbox ends it at the first drain after the model has had a turn on
-/// all its input, including deliveries queued before the close; the tool calls of that last turn
-/// run, but the model does not see their results. Cancel the agent to stop it at once. An
+/// The policy ends when the model answers without a tool use, or, if
+/// [`finish_on_tool`](Self::finish_on_tool) is set, once a call to that tool has succeeded. It
+/// leaves the request's tool choice as the agent's [`ModelParams`](harness_core::ModelParams) set
+/// it; with [`ToolChoice::Required`](harness_core::ToolChoice::Required) there, only the finish
+/// tool or a close ends it. Closing its inbox ends it at the first drain after the model has had a
+/// turn on all its input, including deliveries queued before the close; the tool calls of that last
+/// turn run, but the model does not see their results. Cancel the agent to stop it at once. An
 /// interrupt ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)) does not end it:
 /// it waits for the next delivery, then goes on with everything the model has not had a turn on.
 /// An interrupt that lands while its inbox is closed ends it, without the deliveries still
@@ -45,16 +45,16 @@ use crate::start;
 /// folded in as any other, and its requester waits until its timeout or until the agent finishes.
 #[derive(Debug)]
 pub struct Collaborative {
-    exit_on_tool: Option<String>,
+    finish_on_tool: Option<String>,
     delivery_content: DeliveryContent,
     turns: Turns,
 }
 
 impl Collaborative {
-    /// A policy with no exit tool that steps the model under `turns`; [`Turns::max_turns`] caps its
-    /// whole run.
+    /// A policy with no finish tool that steps the model under `turns`; [`Turns::max_turns`] caps
+    /// its whole run.
     pub fn new(turns: Turns) -> Self {
-        Self { exit_on_tool: None, delivery_content: DeliveryContent::default(), turns }
+        Self { finish_on_tool: None, delivery_content: DeliveryContent::default(), turns }
     }
 
     /// Also end once a call to the tool `name` has returned a result that is not an error. A
@@ -63,8 +63,8 @@ impl Collaborative {
     /// The agent's result is then the assistant message that made the call, which often has no
     /// text. The tool's result follows it in the agent's history, as
     /// [`AgentHandle::snapshot`](harness_core::AgentHandle::snapshot) shows.
-    pub fn exit_on_tool(mut self, name: impl Into<String>) -> Self {
-        self.exit_on_tool = Some(name.into());
+    pub fn finish_on_tool(mut self, name: impl Into<String>) -> Self {
+        self.finish_on_tool = Some(name.into());
         self
     }
 
@@ -128,7 +128,7 @@ impl Policy for Collaborative {
                 Err(e) => Err(e),
             };
             let outcome = match stepped {
-                Err(Error::Interrupted) if session.inbox_closed() => break,
+                Err(Error::Interrupted) if session.is_inbox_closed() => break,
                 Err(Error::Interrupted) => {
                     waiting = true;
                     continue;
@@ -136,9 +136,11 @@ impl Policy for Collaborative {
                 outcome => outcome?,
             };
             unseen = false;
-            let exit =
-                self.exit_on_tool.as_deref().is_some_and(|name| succeeded(session, &outcome, name));
-            if exit || turns.next_action(session, &outcome).await? == Action::Finish {
+            let finish = self
+                .finish_on_tool
+                .as_deref()
+                .is_some_and(|name| succeeded(session, &outcome, name));
+            if finish || turns.next_action(session, &outcome).await? == Action::Finish {
                 break;
             }
         }

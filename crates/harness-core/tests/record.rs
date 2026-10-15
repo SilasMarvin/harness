@@ -13,7 +13,6 @@ use common::ToolLoop;
 use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::AgentId;
-use harness_core::CustomEvent;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -29,6 +28,7 @@ use harness_core::Session;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
+use harness_core::event::CustomEvent;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -59,7 +59,7 @@ impl DynTool for CheckpointTool {
         ToolSpec {
             name: "checkpoint".into(),
             description: "Record checkpoints.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -96,7 +96,11 @@ fn describe(ev: &Event) -> String {
 
 /// `agent`'s durable events among `events`, described.
 fn durable_of(events: &[Arc<Event>], agent: AgentId) -> Vec<String> {
-    events.iter().filter(|e| e.durable() && e.agent() == Some(agent)).map(|e| describe(e)).collect()
+    events
+        .iter()
+        .filter(|e| e.is_durable() && e.agent() == Some(agent))
+        .map(|e| describe(e))
+        .collect()
 }
 
 fn journaled(journal: &MemoryJournal, agent: AgentId) -> Vec<String> {
@@ -108,7 +112,7 @@ async fn recorded_events_are_journaled_in_the_agents_order() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let steps = vec![
-        Step::tool_call("c1", "checkpoint", json!({"tag": "a", "count": 2})),
+        Step::tool_use("c1", "checkpoint", json!({"tag": "a", "count": 2})),
         Step::text("done"),
     ];
     let handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
@@ -140,12 +144,12 @@ async fn concurrent_records_reach_the_journal_and_subscribers_in_one_order() {
     let calls = (0..8).map(|i| {
         (format!("c{i}"), "checkpoint".to_string(), json!({"tag": format!("t{i}"), "count": 20}))
     });
-    let steps = vec![Step::tool_calls(calls), Step::text("done")];
+    let steps = vec![Step::tool_uses(calls), Step::text("done")];
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
-    let subscribed = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(5)).await;
+    let subscribed = harness_testing::drain_events(rx, 1, std::time::Duration::from_secs(5)).await;
     harness.shutdown().await;
 
     let journaled = journaled(&journal, id);
@@ -174,7 +178,7 @@ async fn records_are_durable_and_read_back_by_kind() {
 
     let records = journal.records();
     assert_eq!(records.len(), 2, "emitted events are not journaled");
-    assert!(records[0].event.durable());
+    assert!(records[0].event.is_durable());
     assert_eq!(records[0].event.agent(), Some(cx.agent_id()));
     assert_eq!(records[0].custom::<Phase>().unwrap().unwrap(), Phase { step: 2 });
     assert!(records[0].custom::<Checkpoint>().is_none(), "another kind");
@@ -222,7 +226,7 @@ async fn record_fails_once_the_agent_has_finished() {
 async fn resume_ignores_custom_and_unknown_durable_events() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let steps = vec![Step::tool_call("c1", "checkpoint", json!({"tag": "a"})), Step::text("one")];
+    let steps = vec![Step::tool_use("c1", "checkpoint", json!({"tag": "a"})), Step::text("one")];
     let handle = harness.spawn(checkpoint_agent(steps)).prompt("go").execute().await.unwrap();
     let id = handle.id();
     handle.join().await.unwrap();
@@ -332,7 +336,7 @@ impl DynTool for ArmThenRecord {
         ToolSpec {
             name: "checkpoint".into(),
             description: "Record a checkpoint.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -355,7 +359,7 @@ async fn a_cancel_mid_record_still_delivers_the_journaled_event_to_subscribers()
     });
     let harness = Harness::builder(journal.clone()).build();
     let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let steps = vec![Step::tool_call("c1", "checkpoint", json!({})), Step::text("done")];
+    let steps = vec![Step::tool_use("c1", "checkpoint", json!({})), Step::text("done")];
     let agent = Agent::new(Arc::new(ScriptedProvider::new(steps)), Arc::new(ToolLoop))
         .tool(Arc::new(ArmThenRecord(journal.clone())));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();

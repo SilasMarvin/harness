@@ -17,7 +17,6 @@ use crate::error::Result;
 use crate::error::ToolError;
 use crate::event::Custom;
 use crate::event::CustomEvent;
-use crate::event::Event;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
@@ -28,8 +27,8 @@ use crate::interrupt::Interrupts;
 use crate::lineage::Lineage;
 use crate::mailbox::Delivery;
 use crate::mailbox::Endpoint;
+use crate::mailbox::InboxReservation;
 use crate::mailbox::InboxShared;
-use crate::mailbox::Mailbox;
 use crate::mailbox::Requester;
 use crate::middleware::Next;
 use crate::middleware::ToolCall;
@@ -42,6 +41,7 @@ use crate::router::Owner;
 use crate::scope::CallScope;
 use crate::scope::SpawnScope;
 use crate::spawn::Lifetime;
+use crate::subscription::Event;
 use crate::subscription::EventBus;
 use crate::terminal::run_tool_chain;
 use crate::tool::ToolSet;
@@ -135,14 +135,14 @@ impl AgentInfo {
         Self { id, name, lineage, lifetime }
     }
 
-    /// The agent as listed, `idle` saying whether it waits for input.
-    pub(crate) fn live(&self, idle: bool) -> LiveAgent {
+    /// The agent as listed, `waiting_for_input` saying whether it waits for input.
+    pub(crate) fn live(&self, waiting_for_input: bool) -> LiveAgent {
         LiveAgent {
             id: self.id,
             name: self.name.clone(),
             lineage: self.lineage.clone(),
             lifetime: self.lifetime,
-            idle,
+            waiting_for_input,
         }
     }
 }
@@ -263,7 +263,7 @@ impl Cx {
 
     /// The id of the tool use this `Cx` was handed to a tool for; `None` outside a tool call. A
     /// sub-agent spawned with this `Cx` records it in
-    /// [`AgentSpawned::tool_use`](crate::AgentSpawned::tool_use).
+    /// [`AgentSpawned::tool_use`](crate::event::AgentSpawned::tool_use).
     pub fn tool_use_id(&self) -> Option<&str> {
         self.tool_use.as_deref()
     }
@@ -318,14 +318,14 @@ impl Cx {
 
     /// Cancel agent `to`, which may be this agent, and its descendants, as
     /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) does. Fails with
-    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    /// [`Error::Unreachable`] when no agent is running at `to`.
     pub fn cancel(&self, to: AgentId) -> Result<()> {
         self.inner.rt.router.cancel(to)
     }
 
     /// Interrupt the work agent `to`, which may be this agent, has in progress, without ending
     /// the agent, as [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`.
-    /// Fails with [`Error::UnknownAgent`] when no agent is running at `to`.
+    /// Fails with [`Error::Unreachable`] when no agent is running at `to`.
     pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
         self.inner.rt.router.interrupt(to, note)
     }
@@ -353,21 +353,21 @@ impl Cx {
         self.inner.rt.router.live_agents()
     }
 
-    /// Reserve an inbox for an agent this agent will spawn. See [`Mailbox`].
-    pub fn mailbox(&self) -> Mailbox {
-        self.inner.rt.mailbox()
+    /// Reserve an inbox for an agent this agent will spawn. See [`InboxReservation`].
+    pub fn reserve_inbox(&self) -> InboxReservation {
+        self.inner.rt.reserve_inbox()
     }
 
     /// Reserve an inbox under `id` for an agent this agent will spawn. See
-    /// [`Harness::mailbox_at`](crate::Harness::mailbox_at).
-    pub fn mailbox_at(&self, id: AgentId) -> Result<Mailbox> {
-        self.inner.rt.mailbox_at(id)
+    /// [`Harness::reserve_inbox_at`](crate::Harness::reserve_inbox_at).
+    pub fn reserve_inbox_at(&self, id: AgentId) -> Result<InboxReservation> {
+        self.inner.rt.reserve_inbox_at(id)
     }
 
     /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
-    /// [`Error::UnknownAgent`] when nothing at `to` accepts deliveries.
+    /// [`Error::Unreachable`] when nothing at `to` accepts deliveries.
     pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
-        let delivery = Delivery::new(self.agent_id(), content, None, None);
+        let delivery = Delivery::new(self.agent_id(), content, None, false);
         self.inner.rt.router.deliver(to, delivery)
     }
 
@@ -375,9 +375,9 @@ impl Cx {
     /// input: what is queued there is still received, then receiving fails with
     /// [`Error::Closed`], and later sends to `to` fail. What an agent does then is up to its
     /// policy; [`AgentHandle::cancel`](crate::AgentHandle::cancel) stops it at once. Closing an
-    /// inbox that is already closed succeeds. Fails with [`Error::UnknownAgent`] when nothing is
+    /// inbox that is already closed succeeds. Fails with [`Error::Unreachable`] when nothing is
     /// registered at `to`.
-    pub fn close(&self, to: AgentId) -> Result<()> {
+    pub fn close_inbox(&self, to: AgentId) -> Result<()> {
         self.inner.rt.router.close(to)
     }
 
@@ -502,12 +502,13 @@ impl Cx {
     /// [`tool_depth`](Self::tool_depth) is one more than this one's if a tool makes it, and 0
     /// otherwise, and which keeps this one's [`tool_use_id`](Self::tool_use_id). The call is not
     /// part of the history: nothing is appended or journaled for it. Subscribers see a
-    /// [`ToolCallStarted`](crate::ToolCallStarted) and a
-    /// [`ToolCallCompleted`](crate::ToolCallCompleted) with origin [`ToolCallOrigin::Invoked`],
-    /// whose `parent` is the id of the tool call this `Cx` was handed to; a call dropped before
-    /// it finishes completes as `cancelled`, and one made after the caller was cancelled sends
-    /// neither. A caller outside a tool, such as a policy, converts a failure to its own error:
-    /// a cancellation into [`Error`] with `From<CancelCause>`, and a failure as it sees fit.
+    /// [`ToolCallStarted`](crate::event::ToolCallStarted) and a
+    /// [`ToolCallCompleted`](crate::event::ToolCallCompleted) with origin
+    /// [`ToolCallOrigin::Invoked`], whose `parent` is the id of the tool call this `Cx` was
+    /// handed to; a call dropped before it finishes completes as `cancelled`, and one made
+    /// after the caller was cancelled sends neither. A caller outside a tool, such as a policy,
+    /// converts a failure to its own error: a cancellation into [`Error`] with
+    /// `From<CancelCause>`, and a failure as it sees fit.
     ///
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
     /// call. Fails with [`CancelCause::Cancelled`](crate::CancelCause::Cancelled) as soon as the
@@ -535,7 +536,8 @@ impl Cx {
             ..self.clone()
         };
         let (cx, scope) = cx.scoped();
-        let origin = ToolCallOrigin::Invoked { parent: self.call_id.as_deref().map(Into::into) };
+        let origin =
+            ToolCallOrigin::Invoked { parent_call: self.call_id.as_deref().map(Into::into) };
         self.telemetry(ToolCallStarted {
             agent: self.agent_id(),
             tool_use: id.clone(),
@@ -596,7 +598,7 @@ impl Cx {
     /// [`Lifetime::Agent`](crate::Lifetime::Agent) ends when the test agent is cancelled. The
     /// test agent does not appear in the event log unless a tool emits or records events on its
     /// behalf.
-    /// To exchange messages with agents from outside any agent, use
+    /// To exchange deliveries with agents from outside any agent, use
     /// [`Harness::endpoint`](crate::Harness::endpoint).
     pub fn for_test(harness: &crate::harness::Harness) -> Self {
         let shared = harness.shared.clone();

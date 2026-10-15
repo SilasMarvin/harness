@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
-use harness_core::Request;
 use harness_core::Role;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -37,7 +37,7 @@ impl Provider for Gate {
         "gate"
     }
 
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
         if self.calls.fetch_add(1, Ordering::SeqCst) < self.from {
             return self.inner.complete(request);
         }
@@ -62,7 +62,7 @@ fn repo() -> tempfile::TempDir {
 
 fn edit(id: &str, old: &str, new: &str) -> Step {
     let edits = [json!({"old_text": old, "new_text": new})];
-    Step::tool_call(id, "edit", json!({"file_path": "ledger/money.py", "edits": edits}))
+    Step::tool_use(id, "edit", json!({"file_path": "ledger/money.py", "edits": edits}))
 }
 
 async fn pair(repo: &Path, driver: Arc<dyn Provider>, navigator: Arc<dyn Provider>) -> Report {
@@ -90,11 +90,11 @@ async fn an_edit_reaches_the_navigator_and_its_note_the_drivers_next_turn() {
     let repo = repo();
     let driver = Arc::new(ScriptedProvider::new([
         edit("e1", "in cents", "in whole cents, cents only"),
-        Step::tool_call("r1", "read_file", json!({"file_path": "ledger/money.py"})),
+        Step::tool_use("r1", "read_file", json!({"file_path": "ledger/money.py"})),
         Step::text("done"),
     ]));
     let navigator = Arc::new(ScriptedProvider::new([
-        Step::tool_call("n1", "tell_driver", json!({"message": NOTE})),
+        Step::tool_use("n1", "tell_driver", json!({"message": NOTE})),
         Step::text("ok"),
         Step::text("ok"),
     ]));
@@ -130,7 +130,7 @@ async fn a_note_after_the_final_answer_reopens_the_driver() {
         Step::text("fixed"),
     ]));
     let navigator = Arc::new(ScriptedProvider::new([
-        Step::tool_call("n1", "tell_driver", json!({"message": NOTE})),
+        Step::tool_use("n1", "tell_driver", json!({"message": NOTE})),
         Step::text("ok"),
         Step::text("ok"),
         Step::text("ok"),
@@ -164,7 +164,7 @@ async fn a_new_file_reaches_the_navigator_as_a_diff_from_empty() {
     let repo = repo();
     let write = json!({"file_path": "ledger/csv.py", "content": "import csv\n"});
     let driver = Arc::new(ScriptedProvider::new([
-        Step::tool_call("w1", "write_file", write),
+        Step::tool_use("w1", "write_file", write),
         Step::text("done"),
     ]));
     let navigator = Arc::new(ScriptedProvider::new([Step::text("ok"), Step::text("ok")]));

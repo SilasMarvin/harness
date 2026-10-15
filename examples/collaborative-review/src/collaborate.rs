@@ -33,7 +33,7 @@ use crate::repo_context;
 pub const DEFAULT_REVIEW_SYSTEM_PROMPT: &str = "You are one of two agents doing a review. Discuss the work with the other agent. When you are done, you MUST call finish_review with your summary to end your turn — the review is not complete until you do.";
 
 /// The `review` tool. When the parent calls it with a task, the tool spawns two symmetric agents,
-/// wires them to each other via shared mailboxes, kicks off the conversation, and returns the
+/// wires them to each other via reserved inboxes, kicks off the conversation, and returns the
 /// joined `finish_review` summaries as the synthesis.
 pub struct ReviewTool {
     provider: Arc<dyn Provider>,
@@ -80,11 +80,11 @@ impl Tool for ReviewTool {
             max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
         };
         let policy: Arc<dyn Policy> =
-            Arc::new(Collaborative::new(turns).exit_on_tool("finish_review"));
+            Arc::new(Collaborative::new(turns).finish_on_tool("finish_review"));
 
         // Each agent needs the other's id as a peer before either is spawned.
-        let m1 = cx.mailbox();
-        let m2 = cx.mailbox();
+        let m1 = cx.reserve_inbox();
+        let m2 = cx.reserve_inbox();
         let (name1, name2) = ("reviewer-1", "reviewer-2");
         let a1 = build_agent(name1, self.provider.clone(), policy.clone(), m2.id())?;
         let a2 = build_agent(name2, self.provider.clone(), policy.clone(), m1.id())?;
@@ -247,10 +247,10 @@ mod tests {
         // whichever agent calls complete() first gets the first
         // step. The synthesis joins both summaries.
         let combined = Arc::new(ScriptedProvider::new(vec![
-            Step::tool_call("t", "finish_review", json!({ "summary": "summary 1" }))
-                .with_text("summary 1"),
-            Step::tool_call("t", "finish_review", json!({ "summary": "summary 2" }))
-                .with_text("summary 2"),
+            Step::tool_use("t", "finish_review", json!({ "summary": "summary 1" }))
+                .text_before("summary 1"),
+            Step::tool_use("t", "finish_review", json!({ "summary": "summary 2" }))
+                .text_before("summary 2"),
         ]));
         let tool = ReviewTool::new(combined, DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder(Arc::new(NoopJournal)).build();

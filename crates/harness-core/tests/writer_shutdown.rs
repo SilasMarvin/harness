@@ -91,7 +91,7 @@ async fn assert_observed_matches_journal(journal: &GatedJournal, events: Events)
         .collect::<Vec<_>>()
         .await
         .iter()
-        .filter(|event| event.durable())
+        .filter(|event| event.is_durable())
         .map(|event| serde_json::to_value(&**event).unwrap())
         .collect::<Vec<Value>>();
     let committed = journal
@@ -271,7 +271,7 @@ async fn failed_session_append_reports_journal_error_and_is_not_observed() {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Marker;
 
-impl harness_core::CustomEvent for Marker {
+impl harness_core::event::CustomEvent for Marker {
     const KIND: &'static str = "writer_shutdown.marker";
 }
 

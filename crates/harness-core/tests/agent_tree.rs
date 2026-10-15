@@ -19,14 +19,14 @@ use harness_core::Lifetime;
 use harness_core::Limit;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
-use harness_core::Spawn;
-use harness_core::SpawnReq;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 
@@ -421,16 +421,16 @@ async fn cancelling_an_id_with_no_running_agent_fails() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let cx = Cx::for_test(&harness);
-    let mailbox = harness.mailbox();
+    let reservation = harness.reserve_inbox();
     let done = agent(Nest { seen: Seen::default(), levels: 1 });
     let finished = harness.spawn(done).prompt("").execute().await.unwrap();
     finished.join().await.unwrap();
 
-    for id in [AgentId::new(), main.id(), mailbox.id(), finished.id()] {
+    for id in [AgentId::new(), main.id(), reservation.id(), finished.id()] {
         let err = main.cancel(id).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
         let err = cx.cancel(id).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
     }
     harness.shutdown().await;
 }

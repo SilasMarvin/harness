@@ -27,7 +27,6 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
 use crate::event::AgentFinished;
-use crate::event::Event;
 use crate::harness::Harness;
 use crate::harness::RuntimeShared;
 use crate::harness::panic_message;
@@ -37,14 +36,15 @@ use crate::journal::Replay;
 use crate::journal::is_open;
 use crate::journal::replay;
 use crate::lineage::Lineage;
-use crate::mailbox::Mailbox;
-use crate::middleware::LastReply;
+use crate::mailbox::InboxReservation;
 use crate::middleware::SpawnReq;
 use crate::middleware::compose;
 use crate::provider::UsageMeter;
-use crate::session::INTERRUPTED;
+use crate::session::LastReply;
+use crate::session::UNKNOWN_OUTCOME;
+use crate::subscription::Event;
 use crate::tool::ToolSet;
-use crate::tool::Unanswered;
+use crate::tool::UnansweredCall;
 use crate::writer::Writer;
 
 /// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
@@ -79,7 +79,7 @@ async fn spawn_from_cx(
     lifetime: Lifetime,
     agent: Agent,
     seed: Vec<Arc<Message>>,
-    inbox: Option<Mailbox>,
+    inbox: Option<InboxReservation>,
 ) -> Result<AgentHandle> {
     let scope = match lifetime {
         Lifetime::Detached => None,
@@ -112,7 +112,7 @@ async fn spawn_from_cx(
 }
 
 /// The error an abandoned agent's `AgentFinished` holds.
-const ABANDONED: &str = "abandoned: closed out without running after its process stopped";
+const ABANDONED: &str = "abandoned: finished without running after its process stopped";
 
 /// See [`Harness::abandon`].
 pub(crate) async fn abandon(runtime: &RuntimeShared, id: AgentId) -> Result<()> {
@@ -123,10 +123,10 @@ pub(crate) async fn abandon(runtime: &RuntimeShared, id: AgentId) -> Result<()> 
     // Held until the `AgentFinished` is journaled, so nothing in this runtime resumes the agent
     // meanwhile.
     let events = Some(Arc::downgrade(&runtime.events));
-    let _claim = Mailbox::adopt(runtime.router.clone(), id, events)?;
+    let _claim = InboxReservation::adopt(runtime.router.clone(), id, events)?;
     let records = load_records(runtime, id).await?;
     if records.is_empty() {
-        return Err(Error::UnknownAgent(id));
+        return Err(Error::NotJournaled(id));
     }
     if !is_open(records) {
         return Err(Error::AlreadyFinished(id));
@@ -260,7 +260,7 @@ fn unanswered(agent: AgentId, history: &[Arc<Message>]) -> Result<Vec<ToolUse>> 
 }
 
 /// A tool message answering each of `agent`'s `unanswered` tool uses with the result its tool
-/// recovers ([`DynTool::recover`](crate::DynTool::recover)), or an `interrupted` error result.
+/// recovers ([`DynTool::recover`](crate::DynTool::recover)), or an `unknown outcome` error result.
 /// `None` when there are none.
 pub(crate) async fn recovered_results(
     runtime: &RuntimeShared,
@@ -276,7 +276,7 @@ pub(crate) async fn recovered_results(
         let id = tool_use.id.clone();
         let recovered = match tools.get(&tool_use.name) {
             Some(tool) => {
-                let call = Unanswered { agent, tool_use, journal: runtime.journal() };
+                let call = UnansweredCall { agent, tool_use, journal: runtime.journal() };
                 AssertUnwindSafe(async move { tool.recover(call).await }).catch_unwind().await
             }
             None => Ok(None),
@@ -284,7 +284,7 @@ pub(crate) async fn recovered_results(
         let (content, is_error) = match recovered {
             Ok(Some(Ok(value))) => (value.into_content(), false),
             Ok(Some(Err(ToolError::Failed(value)))) => (value.into_content(), true),
-            Ok(Some(Err(ToolError::Cancelled(_))) | None) => (text_content(INTERRUPTED), true),
+            Ok(Some(Err(ToolError::Cancelled(_))) | None) => (text_content(UNKNOWN_OUTCOME), true),
             Err(panic) => {
                 let message = format!("tool panicked while recovering: {}", panic_message(&panic));
                 (text_content(message), true)
@@ -340,7 +340,7 @@ async fn run_spawn(
     seed: Vec<Arc<Message>>,
     resume: Option<Resume>,
     parent: Parent,
-    inbox: Option<Mailbox>,
+    inbox: Option<InboxReservation>,
 ) -> Result<AgentHandle> {
     // Holding a tracker token keeps `shutdown` waiting for this spawn; the terminal checks again
     // for a shutdown that began after this check.
@@ -370,7 +370,7 @@ async fn run_spawn(
         lifetime: parent.lifetime,
         tool_use: parent.tool_use,
         parent_usage: parent.usage,
-        live_agents,
+        live_agent_count: live_agents,
         inbox,
         parent_scope: parent.scope,
         scopes: parent.scopes,
@@ -394,7 +394,7 @@ pub struct SpawnBuilder<'a> {
     spawner: Spawner<'a>,
     agent: Agent,
     seed: Vec<Arc<Message>>,
-    inbox: Option<&'a Mailbox>,
+    inbox: Option<&'a InboxReservation>,
 }
 
 impl<'a> SpawnBuilder<'a> {
@@ -422,21 +422,21 @@ impl<'a> SpawnBuilder<'a> {
         self
     }
 
-    /// Spawn the agent into a [`Mailbox`], reserved under a fresh id or a chosen one.
-    /// The agent takes the mailbox's id, so sends to that id made before the spawn reach it. See
-    /// [`Mailbox`] for what a failed spawn leaves and when a spawn into it fails.
-    pub fn inbox(mut self, m: &'a Mailbox) -> Self {
+    /// Spawn the agent into a [`InboxReservation`], reserved under a fresh id or a chosen one.
+    /// The agent takes the reservation's id, so sends to that id made before the spawn reach it.
+    /// See [`InboxReservation`] for what a failed spawn leaves and when a spawn into it fails.
+    pub fn inbox(mut self, m: &'a InboxReservation) -> Self {
         self.inbox = Some(m);
         self
     }
 
     /// Spawn the agent. Returns the [`AgentHandle`] for the new agent. Fails with
     /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, with
-    /// [`Error::AlreadyJournaled`] when the journal already holds records of the mailbox's id,
+    /// [`Error::AlreadyJournaled`] when the journal already holds records of the reservation's id,
     /// and as [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { spawner, agent, seed, inbox } = self;
-        let inbox = inbox.map(Mailbox::share);
+        let inbox = inbox.map(InboxReservation::share);
         match spawner {
             Spawner::Harness(harness) => {
                 let parent = Parent::root(harness, Lineage::root());
@@ -456,7 +456,7 @@ impl<'a> SpawnBuilder<'a> {
 /// journaled again. If that history ends with tool uses that have no results (the agent stopped
 /// mid-dispatch), a tool message answering each is appended and journaled: with the result its
 /// tool recovers from the journal ([`Tool::recover`](crate::Tool::recover)), or an
-/// `interrupted` error result. Changed [`instructions`](crate::Agent::instructions) are then
+/// `unknown outcome` error result. Changed [`instructions`](crate::Agent::instructions) are then
 /// applied with a context checkpoint, and the seed, if any, follows. Its lifetime turn counter is
 /// restored independently of the number of messages retained in checkpoint context. It reads the
 /// journal with `Journal::load_resume`, and runs under the runtime, whatever its lineage.
@@ -487,7 +487,7 @@ impl<'a> ResumeBuilder<'a> {
     /// Resume the agent. Returns the [`AgentHandle`] for it.
     ///
     /// Fails with [`Error::DuplicateAgent`] while the id is registered (the agent is still
-    /// running or its mailbox is reserved), with [`Error::UnknownAgent`] when the journal holds
+    /// running or its inbox is reserved), with [`Error::NotJournaled`] when the journal holds
     /// nothing for it, and with [`Error::ShutDown`] once [`Harness::shutdown`] has been called.
     /// Also fails with [`Error::Journal`] when another runtime sharing the journal wrote to the
     /// agent, or the agent's records were removed, after this resume read it; the resume then
@@ -500,13 +500,13 @@ impl<'a> ResumeBuilder<'a> {
         // between the read and the claim. Another runtime sharing the journal is caught by
         // `check_unchanged` once the resume is journaled.
         let events = Some(Arc::downgrade(&shared.events));
-        let mailbox = Mailbox::adopt(shared.router.clone(), id, events)?;
+        let reservation = InboxReservation::adopt(shared.router.clone(), id, events)?;
         let records = load_records(shared, id).await?;
         if records.is_empty() {
-            return Err(Error::UnknownAgent(id));
+            return Err(Error::NotJournaled(id));
         }
         let parent = Parent::root(harness, first_lineage(&records));
         let resume = resume_context(&records, id)?;
-        run_spawn(shared, agent, seed, Some(resume), parent, Some(mailbox)).await
+        run_spawn(shared, agent, seed, Some(resume), parent, Some(reservation)).await
     }
 }

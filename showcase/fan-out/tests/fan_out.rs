@@ -17,16 +17,16 @@ use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
 use harness_core::ModelParams;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::Policy;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::text_content;
 use harness_policies::Chat;
 use harness_policies::Service;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
-use harness_testing::drain_bus;
+use harness_testing::drain_events;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use serde_json::json;
@@ -47,7 +47,7 @@ fn lead(model: Arc<ScriptedProvider>, fan_out: impl Policy + 'static) -> Agent {
     Agent::new(model, Arc::new(Service::new(Arc::new(fan_out))))
 }
 
-fn last_user(request: &Request) -> String {
+fn last_user(request: &ModelRequest) -> String {
     request.messages.iter().rev().find(|m| m.role == Role::User).unwrap().text()
 }
 
@@ -69,7 +69,7 @@ async fn every_message_fans_out_to_n_children_and_the_lead_sees_every_reply() {
             let mut first = vec![Step::text(format!("eng-{i} answers the first"))];
             if i == 1 {
                 let search = json!({ "pattern": "needle" });
-                first.insert(0, Step::tool_call("s", "search", search));
+                first.insert(0, Step::tool_use("s", "search", search));
             }
             let second = Step::text(format!("eng-{i} answers the second"));
             Arc::new(ScriptedProvider::new(first.into_iter().chain([second])))
@@ -88,8 +88,8 @@ async fn every_message_fans_out_to_n_children_and_the_lead_sees_every_reply() {
         let reply = me.request(lead.id(), text_content(message), WAIT).await.unwrap();
         assert_eq!(reply.text(), answer);
     }
-    lead.close();
-    let events = drain_bus(events, 2 * n + 1, WAIT).await;
+    lead.close_inbox();
+    let events = drain_events(events, 2 * n + 1, WAIT).await;
     harness.shutdown().await;
 
     assert_eq!(children_of(&events, lead.id()).len(), 2 * n, "not N children per message");
@@ -121,7 +121,7 @@ async fn cancelling_the_lead_cancels_its_children() {
     let path = dir.path().to_path_buf();
     let n = 4;
     let template = move |_| {
-        let sleep = Step::tool_call("b", "bash", json!({ "command": "sleep 60" }));
+        let sleep = Step::tool_use("b", "bash", json!({ "command": "sleep 60" }));
         let model = Arc::new(ScriptedProvider::new([sleep]));
         let bash = BashTool::new(&path, BashOptions::default()).unwrap();
         Ok(Agent::new(model, Arc::new(Chat::new(turns()))).tool(Arc::new(bash)))
@@ -141,7 +141,7 @@ async fn cancelling_the_lead_cancels_its_children() {
     lead.cancel();
     let joined = tokio::time::timeout(WAIT, lead.join()).await.expect("the lead did not stop");
     assert!(joined.is_err());
-    let rest = drain_bus(events, n + 1, WAIT).await;
+    let rest = drain_events(events, n + 1, WAIT).await;
     let cancelled = rest.iter().filter(|e| {
         matches!(&***e, Event::AgentFinished(f) if f.agent != lead.id() && f.cancel_cause == Some(CancelCause::Cancelled))
     });
@@ -162,7 +162,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn write(path: &str, content: &str) -> Step {
-    Step::tool_call("w", "write_file", json!({ "file_path": path, "content": content }))
+    Step::tool_use("w", "write_file", json!({ "file_path": path, "content": content }))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -221,6 +221,6 @@ async fn in_the_code_preset_the_pick_lands_and_the_worktrees_go() {
     assert!(dirs.iter().all(|d| !d.exists()), "a worktree is left");
     assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
     assert_eq!(git(&repo, &["branch", "--format=%(refname:short)"]).lines().count(), 1);
-    lead.close();
+    lead.close_inbox();
     harness.shutdown().await;
 }

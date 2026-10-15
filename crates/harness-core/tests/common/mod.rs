@@ -19,10 +19,10 @@ use harness_core::ToolValue;
 use serde_json::json;
 
 /// The error result of a tool call a shutdown stopped, or a resume found unanswered.
-pub const INTERRUPTED: &str =
-    "interrupted: the process stopped while this call ran; it may or may not have taken effect";
+pub const UNKNOWN_OUTCOME: &str =
+    "unknown outcome: the process stopped while this call ran; it may or may not have taken effect";
 
-/// Calls the model and dispatches tool calls, at most 16 at a time, until the model ends its turn.
+/// Calls the model and dispatches tool calls, at most 16 at a time, until the model answers.
 pub struct ToolLoop;
 
 #[async_trait]
@@ -37,7 +37,7 @@ impl Policy for ToolLoop {
 }
 
 /// Calls the model and dispatches tool calls, at most the given number at a time, until the model
-/// ends its turn.
+/// answers.
 pub struct ToolLoopAt(pub NonZeroUsize);
 
 #[async_trait]
@@ -65,7 +65,7 @@ impl harness_core::DynTool for PanicTool {
         harness_core::ToolSpec {
             name: "boom".into(),
             description: "Panic.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {
@@ -90,7 +90,7 @@ impl harness_core::DynTool for SlowTool {
         harness_core::ToolSpec {
             name: "slow".into(),
             description: "Sleep, then return.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {

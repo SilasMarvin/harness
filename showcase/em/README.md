@@ -9,7 +9,7 @@ against the plan and [Ponytail](https://github.com/DietrichGebert/ponytail).
 
 - Role separation by tool set: the `em` agent holds `scout`, `propose_plan` and `build`; scouts
   hold `ReadFileTool` and `grep` and `list` (typed tools that run `git grep` and `git ls-files`
-  with fixed arguments, no shell); engineers hold `ReadFileTool`, `EditFileTool`, `WriteFileTool`
+  with fixed arguments, no shell); engineers hold `ReadFileTool`, `EditTool`, `WriteFileTool`
   and `BashTool`.
 - Sub-agents as tools: `scout` and `build` are `Tool`s that `cx.spawn(agent, Lifetime::Call)`
   named `Chat` agents (`scout-1`, `engineer-2`) and return their reports; one `scout` call runs

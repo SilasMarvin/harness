@@ -352,9 +352,9 @@ impl State {
 impl Arena {
     pub fn new(rules: Rules, troops: Arc<dyn Provider>) -> Arc<Self> {
         let budget = Budget::new()
-            .max_live(rules.max_live)
+            .max_live_agents(rules.max_live)
             .max_depth(rules.max_depth)
-            .max_tokens(rules.max_tokens, 0);
+            .max_total_tokens(rules.max_tokens, 0);
         Arc::new(Self { rules, budget: Arc::new(budget), troops, state: Mutex::default() })
     }
 

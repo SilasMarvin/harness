@@ -64,7 +64,7 @@ impl Tool for SearchTool {
 #[test]
 fn both_schemas_are_derived_from_the_types() {
     let tool: Arc<dyn DynTool> = Arc::new(SearchTool::default());
-    let schema = tool.spec().schema;
+    let schema = tool.spec().input_schema;
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["properties"]["query"]["description"], "What to look for.");
     assert!(schema.get("description").is_none());
@@ -222,7 +222,7 @@ impl Tool for Configured {
     fn description(&self) -> &str {
         "Search."
     }
-    fn schema(&self) -> Value {
+    fn input_schema(&self) -> Value {
         let mut schema = input_schema_for::<Search>();
         schema["properties"]["limit"]["maximum"] = self.0.into();
         schema
@@ -235,7 +235,7 @@ impl Tool for Configured {
 #[test]
 fn a_tool_can_refine_its_derived_schema() {
     let tools = ToolSet::new(vec![Arc::new(Configured(5))]).unwrap();
-    assert_eq!(tools.specs()[0].schema["properties"]["limit"]["maximum"], 5);
+    assert_eq!(tools.specs()[0].input_schema["properties"]["limit"]["maximum"], 5);
 }
 
 /// Fails with text and an image.
@@ -260,7 +260,7 @@ impl Tool for Shows {
 async fn a_failed_call_shows_the_model_its_content() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(harness_testing::ScriptedProvider::new([
-        harness_testing::Step::tool_call("c1", "shows", json!({})),
+        harness_testing::Step::tool_use("c1", "shows", json!({})),
         harness_testing::Step::text("done"),
     ]));
     let agent = Agent::new(provider.clone(), Arc::new(common::ToolLoop)).tool(Arc::new(Shows));
@@ -314,7 +314,7 @@ fn a_spec_gives_an_input_schema_without_a_type_the_object_type() {
     let schema = input_schema_for::<Choice>();
     assert!(schema.get("type").is_none() && schema.get("oneOf").is_some());
     let tools = ToolSet::new(vec![Arc::new(Remote(schema.clone()))]).unwrap();
-    let spec = &tools.specs()[0].schema;
+    let spec = &tools.specs()[0].input_schema;
     assert_eq!(spec["type"], "object");
     assert_eq!(spec["oneOf"], schema["oneOf"]);
 }
@@ -422,7 +422,7 @@ impl DynTool for Remote {
         ToolSpec {
             name: "remote".into(),
             description: "Forward to a remote server.".into(),
-            schema: self.0.clone(),
+            input_schema: self.0.clone(),
         }
     }
     fn output_schema(&self) -> Value {
@@ -453,8 +453,8 @@ fn a_tool_set_rejects_shared_names_and_inputs_that_are_not_objects() {
     let tools = ToolSet::new(vec![Arc::new(Remote(untyped.clone()))]).unwrap();
     let mut typed = untyped.clone();
     typed["type"] = "object".into();
-    assert_eq!(tools.specs()[0].schema, typed);
-    assert_eq!(tools.get("remote").unwrap().spec().schema, untyped);
+    assert_eq!(tools.specs()[0].input_schema, typed);
+    assert_eq!(tools.get("remote").unwrap().spec().input_schema, untyped);
 }
 
 #[tokio::test]

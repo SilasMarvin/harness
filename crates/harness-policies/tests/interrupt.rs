@@ -9,8 +9,6 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
-use harness_core::ContextUpdate;
-use harness_core::ContextUpdateReq;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -18,8 +16,6 @@ use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Role;
@@ -28,6 +24,10 @@ use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
+use harness_core::middleware::ContextUpdate;
+use harness_core::middleware::ContextUpdateReq;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
 use harness_core::render_text;
 use harness_core::text_content;
 use harness_policies::Chat;
@@ -55,7 +55,7 @@ impl DynTool for Hang {
         ToolSpec {
             name: "hang".into(),
             description: "Run until stopped.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -76,7 +76,7 @@ fn agent(
 }
 
 fn hang_step() -> Step {
-    Step::tool_call("h1", "hang", json!({}))
+    Step::tool_use("h1", "hang", json!({}))
 }
 
 /// The text of the result answering tool use `id` in `handle`'s history.
@@ -119,12 +119,13 @@ async fn chat_fails_when_interrupted_and_resumes_from_its_history() {
 
 /// Waits until `events` has seen an interrupt journaled.
 async fn journaled_interrupt(events: &mut Events) {
-    while !matches!(&*events.recv().await.unwrap(), Event::Interrupted(_)) {}
+    while !matches!(&*events.recv().await.unwrap(), Event::AgentInterrupted(_)) {}
 }
 
 /// Waits until agent `id` waits for input.
 async fn waiting_for_input(harness: &Harness, id: AgentId) {
-    let waiting = || harness.live_agents().iter().any(|agent| agent.id == id && agent.idle);
+    let waiting =
+        || harness.live_agents().iter().any(|agent| agent.id == id && agent.waiting_for_input);
     tokio::time::timeout(Duration::from_secs(5), async {
         while !waiting() {
             tokio::task::yield_now().await;
@@ -192,7 +193,7 @@ async fn a_service_resumed_after_an_interrupt_waits_for_a_delivery() {
     let reply = harness.endpoint().request(resumed.id(), text_content("q"), Duration::MAX).await;
     assert_eq!(reply.unwrap().text(), "answer");
     assert_eq!(provider.calls(), 1, "the interrupted input is not served again");
-    resumed.close();
+    resumed.close_inbox();
     harness.shutdown().await;
 }
 
@@ -287,7 +288,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
         hang_step(),
-        Step::tool_call("h2", "hang", json!({})),
+        Step::tool_use("h2", "hang", json!({})),
         Step::text("second answer"),
     ]));
     let service = agent(&provider, Service::new(Arc::new(Chat::new(turns()))), &hang);
@@ -305,7 +306,7 @@ async fn service_answers_an_interrupted_request_with_an_error_and_serves_the_nex
 
     let reply = main.request(handle.id(), text_content("q2"), Duration::MAX).await.unwrap();
     assert_eq!(reply.text(), "second answer");
-    handle.close();
+    handle.close_inbox();
     assert_eq!(handle.join().await.unwrap().text(), "second answer");
     check_tool_pairing(&handle.snapshot().history).unwrap();
     assert_eq!(
@@ -352,7 +353,7 @@ async fn close_then_interrupt_finishes_a_service_now() {
     let ask = |q: &'static str| main.request(id, text_content(q), Duration::MAX);
     let finish = async {
         hang.0.notified().await;
-        handle.close();
+        handle.close_inbox();
         handle.interrupt(None);
     };
     let (q1, q2, q3, ()) = tokio::join!(ask("q1"), ask("q2"), ask("q3"), finish);
@@ -378,7 +379,7 @@ async fn close_then_interrupt_finishes_collaborative_now() {
     let handle = harness.spawn(collaborative).prompt("work").execute().await.unwrap();
     hang.0.notified().await;
     main.send(handle.id(), text_content("queued")).unwrap();
-    handle.close();
+    handle.close_inbox();
     handle.interrupt(None);
 
     handle.join().await.unwrap();
@@ -388,7 +389,7 @@ async fn close_then_interrupt_finishes_collaborative_now() {
 }
 
 /// Runs `inner`; after its first answer, closes its own inbox and interrupts itself, as a caller's
-/// `close` then `interrupt` landing between two serves would.
+/// `close_inbox` then `interrupt` landing between two serves would.
 struct CloseThenInterruptAfterFirst(Chat, std::sync::atomic::AtomicBool);
 
 #[async_trait]
@@ -401,7 +402,7 @@ impl Policy for CloseThenInterruptAfterFirst {
         let answer = self.0.run(session).await?;
         if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let me = session.cx().agent_id();
-            session.cx().close(me).unwrap();
+            session.cx().close_inbox(me).unwrap();
             session.cx().interrupt(me, None).unwrap();
         }
         Ok(answer)
@@ -416,13 +417,13 @@ async fn close_then_interrupt_between_serves_finishes_a_service_now() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("a1"), Step::text("a2")]));
     let inner = CloseThenInterruptAfterFirst(Chat::new(turns()), Default::default());
     let service = Agent::new(provider.clone(), Arc::new(Service::new(Arc::new(inner))));
-    let mailbox = harness.mailbox();
-    let id = mailbox.id();
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
     let q1 = main.request(id, text_content("q1"), Duration::MAX);
     let q2 = main.request(id, text_content("q2"), Duration::MAX);
     let spawn = async {
         tokio::task::yield_now().await;
-        harness.spawn(service).inbox(&mailbox).execute().await.unwrap()
+        harness.spawn(service).inbox(&reservation).execute().await.unwrap()
     };
     let (q1, q2, handle) = tokio::join!(q1, q2, spawn);
 
@@ -431,7 +432,7 @@ async fn close_then_interrupt_between_serves_finishes_a_service_now() {
     assert_eq!(handle.join().await.unwrap().text(), "a1");
     assert_eq!(provider.calls(), 1);
     let journaled = journal.events_of(id);
-    let interrupts = journaled.iter().filter(|e| matches!(***e, Event::Interrupted(_)));
+    let interrupts = journaled.iter().filter(|e| matches!(***e, Event::AgentInterrupted(_)));
     assert_eq!(interrupts.count(), 1, "the interrupt is journaled when the service finishes");
     harness.shutdown().await;
 }
@@ -460,7 +461,7 @@ async fn collaborative_survives_an_interrupt_that_stops_build_request() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "echo", json!({"text": "a"})),
+        Step::tool_use("c1", "echo", json!({"text": "a"})),
         Step::text("unused"),
     ]));
     let interrupt = InterruptOn(2, std::sync::atomic::AtomicU32::new(0));
@@ -472,7 +473,7 @@ async fn collaborative_survives_an_interrupt_that_stops_build_request() {
     waiting_for_input(&harness, handle.id()).await;
     assert_eq!(provider.calls(), 1, "it waits for a delivery");
 
-    handle.close();
+    handle.close_inbox();
     let last = handle.join().await.unwrap();
     assert_eq!(last.tool_uses()[0].id, "c1");
     harness.shutdown().await;
@@ -492,7 +493,7 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let provider = Arc::new(ScriptedProvider::new([
-            Step::tool_call("c1", "echo", json!({"text": "a"})),
+            Step::tool_use("c1", "echo", json!({"text": "a"})),
             Step::text("done"),
         ]));
         let chat = Agent::new(provider, Arc::new(Chat::new(turns()))).tool(Arc::new(EchoTool));
@@ -509,7 +510,7 @@ async fn an_interrupt_racing_the_end_of_a_chat_answer_leaves_a_history_that_resu
         };
         check_tool_pairing(&handle.snapshot().history).unwrap();
         let journaled = journal.events_of(handle.id());
-        let interrupts = journaled.iter().filter(|e| matches!(***e, Event::Interrupted(_)));
+        let interrupts = journaled.iter().filter(|e| matches!(***e, Event::AgentInterrupted(_)));
         assert_eq!(interrupts.count(), usize::from(interrupted), "iteration {i}");
 
         let provider = Arc::new(ScriptedProvider::new([Step::text("resumed")]));
@@ -548,7 +549,7 @@ async fn an_interrupt_racing_the_end_of_a_service_answer_leaves_it_serving() {
     }
     let reply = main.request(handle.id(), text_content("last"), Duration::MAX).await.unwrap();
     assert!(reply.text().starts_with("answer"));
-    handle.close();
+    handle.close_inbox();
     handle.join().await.unwrap();
     check_tool_pairing(&handle.snapshot().history).unwrap();
     harness.shutdown().await;

@@ -22,10 +22,9 @@ use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::event::AgentInterrupted;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
-use crate::event::Event;
-use crate::event::Interrupted;
 use crate::event::MessageAppended;
 use crate::event::ModelCallCompleted;
 use crate::event::ModelCallFailed;
@@ -39,19 +38,18 @@ use crate::mailbox::Delivery;
 use crate::mailbox::Inbox;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
-use crate::middleware::LastReply;
 use crate::middleware::ModelCall;
 use crate::middleware::ModelCallReq;
 use crate::middleware::Next;
-use crate::middleware::Outcome;
 use crate::middleware::ToolCallReq;
 use crate::provider::ModelParams;
+use crate::provider::ModelRequest;
 use crate::provider::Provider;
-use crate::provider::Request;
 use crate::provider::StopReason;
 use crate::provider::ToolChoice;
 use crate::provider::Usage;
 use crate::router::AGENT_TASK;
+use crate::subscription::Event;
 use crate::terminal::run_tool_chain;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
@@ -76,7 +74,7 @@ pub struct Session {
     pub(crate) context_chain: Next<ContextUpdate>,
     pub(crate) model_chain: Next<ModelCall>,
     pub(crate) history: Vec<Arc<Message>>,
-    /// See [`restored`](Self::restored).
+    /// See [`restored_len`](Self::restored_len).
     pub(crate) restored: usize,
     pub(crate) inbox: Inbox,
     pub(crate) snapshot_tx: watch::Sender<HistorySnapshot>,
@@ -85,7 +83,7 @@ pub struct Session {
     /// An append is being journaled. Still set when a session method is called, it means an
     /// earlier write was dropped or failed, so the journal may differ from the history.
     pub(crate) appending: bool,
-    /// See [`interrupted`](Self::interrupted).
+    /// See [`is_interrupted`](Self::is_interrupted).
     pub(crate) interrupted: bool,
 }
 
@@ -108,7 +106,7 @@ pub struct HistorySnapshot {
 }
 
 impl Session {
-    /// This agent's context.
+    /// This agent's [`Cx`]: its view of the runtime.
     pub fn cx(&self) -> &Cx {
         &self.cx
     }
@@ -123,7 +121,7 @@ impl Session {
     /// with changed [`instructions`](crate::Agent::instructions) applied. The messages after
     /// them, if any, are the seed this spawn brought. 0 for an agent that was
     /// not resumed. Fixed at spawn: a context checkpoint does not change it.
-    pub fn restored(&self) -> usize {
+    pub fn restored_len(&self) -> usize {
         self.restored
     }
 
@@ -144,7 +142,7 @@ impl Session {
     /// nothing has been appended to the history since. It becomes true when the interrupt is
     /// journaled and false at the next append. A resumed agent reads it from its journal, and a
     /// resume that brings a seed clears it.
-    pub fn interrupted(&self) -> bool {
+    pub fn is_interrupted(&self) -> bool {
         self.interrupted
     }
 
@@ -165,8 +163,8 @@ impl Session {
     }
 
     /// Durably replace the history the model sees with `replacement`, recorded as a
-    /// [`ContextCheckpoint`](crate::ContextCheckpoint). The journal keeps every original record,
-    /// and the turn counter is unchanged. A resume replays from the newest checkpoint.
+    /// [`ContextCheckpoint`](crate::event::ContextCheckpoint). The journal keeps every original
+    /// record, and the turn counter is unchanged. A resume replays from the newest checkpoint.
     ///
     /// Core checks only structure: every tool use in `replacement` must be answered, a non-empty
     /// history cannot become empty, a history ending in a model reply must still end in an
@@ -189,13 +187,13 @@ impl Session {
         if replacement.iter().filter(|m| m.role == Role::Assistant).count()
             > self.cx.turn() as usize
         {
-            return Err(Error::Policy(
+            return Err(Error::Failed(
                 "checkpoint contains more assistant messages than lifetime turns".into(),
             ));
         }
-        let event = crate::ContextCheckpoint {
+        let event = crate::event::ContextCheckpoint {
             agent: self.cx.agent_id(),
-            version: crate::ContextCheckpoint::VERSION,
+            version: crate::event::ContextCheckpoint::VERSION,
             lineage: self.cx.lineage().clone(),
             messages: replacement.clone(),
             turn: self.cx.turn(),
@@ -233,7 +231,7 @@ impl Session {
                 self.cx
                     .turn()
                     .checked_add(1)
-                    .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?,
+                    .ok_or_else(|| Error::Failed("turn counter exhausted".into()))?,
             )
         } else {
             None
@@ -263,7 +261,7 @@ impl Session {
     }
 
     /// Journal the interrupts reported and not yet journaled, after `left`, in one append: for
-    /// each, its note as a user message if it has one, then an [`Interrupted`] event. Without
+    /// each, its note as a user message if it has one, then an [`AgentInterrupted`] event. Without
     /// `left`, the interrupts wait while tool uses are unanswered, so a note never comes between
     /// a tool use and its results.
     pub(crate) async fn record_interrupts(&mut self, left: Vec<Left>) -> Result<()> {
@@ -282,7 +280,7 @@ impl Session {
             if left.message.role == Role::Assistant {
                 turn = turn
                     .checked_add(1)
-                    .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?;
+                    .ok_or_else(|| Error::Failed("turn counter exhausted".into()))?;
             }
             if let Some(stop) = &left.stop {
                 let outcome = Outcome::new(left.message.clone(), stop.clone(), Usage::default());
@@ -305,7 +303,7 @@ impl Session {
                 events.push(Arc::new(event.into()));
                 appended.push(message);
             }
-            events.push(Arc::new(Interrupted { agent, note: note.is_some() }.into()));
+            events.push(Arc::new(AgentInterrupted { agent, note: note.is_some() }.into()));
         }
         self.appending = true;
         self.cx.inner.writer.record(&self.cx.inner.rt, events).await?;
@@ -341,7 +339,7 @@ impl Session {
     /// unanswered. Stops the middleware and fails with [`Error::Cancelled`] as soon as the agent
     /// is cancelled, and with [`Error::Interrupted`] as soon as it is interrupted, unless the
     /// checkpoint is already being written.
-    pub async fn build_request(&mut self) -> Result<Request> {
+    pub async fn build_request(&mut self) -> Result<ModelRequest> {
         self.check_consistent()?;
         self.check_answered()?;
         self.record_interrupts(Vec::new()).await?;
@@ -349,7 +347,7 @@ impl Session {
         let call = work.token.child_token();
         let (cx, scope) = self.cx.clone().stopped_by(call.clone()).scoped();
         let input = ContextUpdateReq {
-            messages: self.history.clone(),
+            history: self.history.clone(),
             last_reply: self.last_reply.clone(),
             cx,
         };
@@ -365,14 +363,14 @@ impl Session {
             || !replacement.iter().zip(&self.history).all(|(a, b)| Arc::ptr_eq(a, b))
         {
             let proposed = serde_json::to_value(&replacement)
-                .map_err(|e| Error::Policy(format!("invalid context proposal: {e}")))?;
+                .map_err(|e| Error::Failed(format!("invalid context proposal: {e}")))?;
             let current = serde_json::to_value(&self.history)
-                .map_err(|e| Error::Policy(format!("invalid current context: {e}")))?;
+                .map_err(|e| Error::Failed(format!("invalid current context: {e}")))?;
             if proposed != current {
                 self.checkpoint_context(replacement).await?;
             }
         }
-        Ok(Request {
+        Ok(ModelRequest {
             messages: self.history.clone(),
             tools: self.tools.specs().to_vec(),
             params: self.params.clone(),
@@ -398,9 +396,9 @@ impl Session {
 
     /// The tool results in the history that answer `outcome`'s tool uses, in tool-use order,
     /// however they were added: by [`dispatch`](Self::dispatch), including the `cancelled` and
-    /// `interrupted` results it appends when stopped, or with [`push`](Self::push). A tool use not
-    /// answered yet has no entry. Empty when `outcome`'s message is not in the history, as for a
-    /// [`sample`](Self::sample).
+    /// `unknown outcome` results it appends when stopped, or with [`push`](Self::push). A tool use
+    /// not answered yet has no entry. Empty when `outcome`'s message is not in the history, as
+    /// for a [`sample`](Self::sample).
     pub fn tool_results(&self, outcome: &Outcome) -> Vec<&ToolResult> {
         let Some(at) = self.history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message)) else {
             return Vec::new();
@@ -461,7 +459,7 @@ impl Session {
     /// `max_concurrency` at a time, whatever the stop reason.
     pub async fn step(
         &mut self,
-        request: Request,
+        request: ModelRequest,
         max_concurrency: NonZeroUsize,
     ) -> Result<Outcome> {
         let outcome = self.call(request).await?;
@@ -486,7 +484,7 @@ impl Session {
     ///
     /// Fails with [`Error::UnansweredToolUses`] before calling the model if the history ends with
     /// tool uses that [`dispatch`](Self::dispatch) has not answered.
-    pub async fn call(&mut self, request: Request) -> Result<Outcome> {
+    pub async fn call(&mut self, request: ModelRequest) -> Result<Outcome> {
         self.check_consistent()?;
         self.check_answered()?;
         self.record_interrupts(Vec::new()).await?;
@@ -494,7 +492,7 @@ impl Session {
             self.cx
                 .turn()
                 .checked_add(1)
-                .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?,
+                .ok_or_else(|| Error::Failed("turn counter exhausted".into()))?,
         );
         let measured = holds_history(&request, &self.history);
         let (cx, call) = self.cx.for_call();
@@ -545,7 +543,7 @@ impl Session {
     ///
     /// Unlike `call`, it does not require every tool use in `request` to be answered: the
     /// request need not be the history.
-    pub async fn sample(&self, request: Request) -> Result<Outcome> {
+    pub async fn sample(&self, request: ModelRequest) -> Result<Outcome> {
         self.check_consistent()?;
         let (cx, call) = self.cx.for_call();
         self.started(call, None);
@@ -588,7 +586,7 @@ impl Session {
     ///
     /// The returned outcome carries the tools `request` lets the model call, whatever the
     /// middleware set.
-    async fn run_model_chain(&self, request: Request, cx: Cx) -> Result<Outcome> {
+    async fn run_model_chain(&self, request: ModelRequest, cx: Cx) -> Result<Outcome> {
         let offered = offered(&request);
         let work = self.cx.inner.interrupts.current();
         let call = work.token.child_token();
@@ -605,7 +603,7 @@ impl Session {
     /// [`Error::Interrupted`] as soon as `work` is interrupted, whatever `run` is waiting on. An
     /// `Interrupted` or `Cancelled` from `run` while the agent is not cancelled and `work` not
     /// interrupted, as from a sub-agent it joined or a middleware that cancelled its own token,
-    /// fails it with [`Error::Policy`].
+    /// fails it with [`Error::Failed`].
     async fn until_stopped<T>(
         &self,
         work: &Work,
@@ -624,11 +622,11 @@ impl Session {
         match result {
             // `run` saw the interrupt through its `Cx` before this did.
             Err(Error::Cancelled) if interrupted => Err(Error::Interrupted),
-            Err(Error::Cancelled) if !work.token.is_cancelled() => Err(Error::Policy(
+            Err(Error::Cancelled) if !work.token.is_cancelled() => Err(Error::Failed(
                 "the call was cancelled, but not by a cancel or an interrupt of its agent".into(),
             )),
             Err(Error::Interrupted) if !work.token.is_cancelled() => {
-                Err(Error::Policy("the call failed with another agent's interrupt".into()))
+                Err(Error::Failed("the call failed with another agent's interrupt".into()))
             }
             other => other,
         }
@@ -672,14 +670,14 @@ impl Session {
     ///
     /// If the agent is cancelled or interrupted meanwhile, or before this is called,
     /// in-flight calls are stopped, calls that had already finished keep their results, and each
-    /// call without a result gets an error result reading `cancelled`, or `interrupted` when the
-    /// runtime is shutting down; then this returns [`Error::Cancelled`], or
+    /// call without a result gets an error result reading `cancelled`, or `unknown outcome` when
+    /// the runtime is shutting down; then this returns [`Error::Cancelled`], or
     /// [`Error::Interrupted`] for an interrupt. If appending a result fails, the calls still
     /// running are stopped and this returns the [`Error::Journal`]; resuming the agent answers
     /// the calls its journal left unanswered with what their tools recover
-    /// ([`Tool::recover`](crate::Tool::recover)) or `interrupted`. Either way, the sub-agents of
-    /// every call have finished when this returns. Dropping this future aborts the calls, but
-    /// then their sub-agents are only cancelled; the agent waits for them when it finishes.
+    /// ([`Tool::recover`](crate::Tool::recover)) or `unknown outcome`. Either way, the sub-agents
+    /// of every call have finished when this returns. Dropping this future aborts the calls,
+    /// but then their sub-agents are only cancelled; the agent waits for them when it finishes.
     pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {
         self.check_consistent()?;
         self.record_interrupts(Vec::new()).await?;
@@ -771,10 +769,10 @@ impl Session {
             self.record_interrupts(left).await?;
             return Err(Error::Interrupted);
         }
-        // A shutdown is not a decision about this call; a resumed agent reads `INTERRUPTED`, as
+        // A shutdown is not a decision about this call; a resumed agent reads `UNKNOWN_OUTCOME`, as
         // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
-            Some(CancelCause::ShutDown) => INTERRUPTED,
+            Some(CancelCause::ShutDown) => UNKNOWN_OUTCOME,
             _ => "cancelled",
         };
         for call in unanswered {
@@ -864,7 +862,7 @@ impl Session {
 
     /// Whether the agent's inbox is closed: it takes no more deliveries, though those queued
     /// before the close are still received.
-    pub fn inbox_closed(&self) -> bool {
+    pub fn is_inbox_closed(&self) -> bool {
         self.inbox.is_closed()
     }
 
@@ -874,7 +872,7 @@ impl Session {
     /// answered with [`Error::Discarded`], so its `request` fails at once with
     /// [`Error::ErrorReply`] holding it rather than waiting out its timeout.
     pub fn discard(&self, delivery: Delivery) {
-        let withdrawn = delivery.reply_to().is_some()
+        let withdrawn = delivery.is_request()
             && (delivery.is_withdrawn()
                 || crate::mailbox::reply(
                     &self.cx.inner.rt.router,
@@ -892,13 +890,56 @@ impl Session {
     }
 }
 
+/// The result of a model call. One a session returns also carries the tools the policy's request
+/// let the model call, which bind [`Session::dispatch`]; clones keep
+/// them, and an outcome built with [`new`](Self::new) has none, so every tool runs.
+#[derive(Clone)]
+pub struct Outcome {
+    /// The assistant reply, appended to the agent's history. Its tool uses are the ones
+    /// [`Session::step`] dispatches.
+    pub message: Arc<Message>,
+    /// Why the model stopped.
+    pub stop: StopReason,
+    /// Tokens the call used.
+    pub usage: Usage,
+    pub(crate) offered: Option<Arc<[String]>>,
+}
+
+/// The latest reply appended to an agent's history, as [`Session::last_reply`] reports it.
+#[derive(Clone)]
+pub struct LastReply {
+    /// The reply, why the model stopped, and the usage of the call that produced it. A context
+    /// checkpoint may since have rewritten the message.
+    pub outcome: Outcome,
+    /// Whether `outcome.usage` measures the current history: the request that produced the reply
+    /// held every message of the history before it, as the same messages and in order, its usage
+    /// is not zero, and no checkpoint or resume has happened since. Its input and output tokens
+    /// are then the size of the history through the reply, plus whatever the request added, such
+    /// as an injected system prompt, retrieved context, or tool schemas. Output tokens can also
+    /// count reasoning the provider does not return in the message, so the count can overstate
+    /// the history.
+    pub measures_context: bool,
+}
+
+impl Outcome {
+    /// An outcome of `message`, which stopped for `stop` and used `usage`.
+    pub fn new(message: Arc<Message>, stop: StopReason, usage: Usage) -> Self {
+        Self { message, stop, usage, offered: None }
+    }
+
+    /// The reply's tool uses, in order.
+    pub fn tool_uses(&self) -> Vec<&ToolUse> {
+        self.message.tool_uses()
+    }
+}
+
 /// The error result of a tool call a shutdown cut short, or one a resumed agent's journal left
 /// unanswered. Either way the call may have run.
-pub(crate) const INTERRUPTED: &str =
-    "interrupted: the process stopped while this call ran; it may or may not have taken effect";
+pub(crate) const UNKNOWN_OUTCOME: &str =
+    "unknown outcome: the process stopped while this call ran; it may or may not have taken effect";
 
 /// The names of the tools `request` lets the model call.
-fn offered(request: &Request) -> Arc<[String]> {
+fn offered(request: &ModelRequest) -> Arc<[String]> {
     let listed = request.tools.iter().map(|spec| &spec.name);
     match &request.params.tool_choice {
         ToolChoice::None => Arc::new([]),
@@ -909,7 +950,7 @@ fn offered(request: &Request) -> Arc<[String]> {
 
 /// Whether `request` holds every message of `history`, as the same messages and in order, with
 /// anything else around them. An empty history is never held: the request is then all additions.
-fn holds_history(request: &Request, history: &[Arc<Message>]) -> bool {
+fn holds_history(request: &ModelRequest, history: &[Arc<Message>]) -> bool {
     if history.is_empty() {
         return false;
     }

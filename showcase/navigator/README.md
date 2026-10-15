@@ -11,12 +11,12 @@ reviews that too, and its messages reopen the driver.
   forwards the diff the tool returns; `Cx::send` puts the diff in the navigator's inbox.
 - The navigator is `Service::new(Chat).batch_deliveries()`: it takes every edit queued while it
   was busy and reviews them in one go. Its `tell_driver` tool is a `Cx::send` to the driver's
-  inbox, reserved up front with `Harness::mailbox`.
+  inbox, reserved up front with `Harness::reserve_inbox`.
 - `Driver`, a short `Policy` stepping a `TurnLoop`: before each model call it drains its inbox
   into the history as user messages. When the model answers, it sends the answer to the
   navigator with `Cx::request`, which returns once the navigator has reviewed it and every edit
   queued before it; a message that arrived meanwhile reopens it.
-- `harness-tools` (`ReadFileTool`, `EditFileTool`, `WriteFileTool`, `BashTool`) scoped to the
+- `harness-tools` (`ReadFileTool`, `EditTool`, `WriteFileTool`, `BashTool`) scoped to the
   repository, with credentials stripped from bash's environment; `showcase-term` prints both
   agents, and `AgentHandle::usage` gives each one's model calls and tokens at the end.
 

@@ -25,10 +25,10 @@ use harness_core::Image;
 use harness_core::Json;
 use harness_core::Message;
 use harness_core::ModelParams;
+use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderError;
 use harness_core::ProviderEvent;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::Text;
 use harness_core::Thinking;
@@ -67,10 +67,10 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// [`Thinking`] block and is sent back the same way; signed or redacted thinking is unsupported.
 /// For a server that rejects `reasoning_content` in its input, drop `Thinking` blocks from
 /// requests with `harness_middleware::LowerBlocks`.
-/// Every [`ModelParams`] field is sent (`disable_thinking` as `"reasoning_effort": "none"`, each
-/// `extra` entry as a top-level request field), and the builder's
-/// [`max_tokens`](OpenAIBuilder::max_tokens) as `max_completion_tokens`. An `extra` key naming a
-/// field the provider already sets fails the call as unsupported.
+/// Every [`ModelParams`] field is sent (`stop_sequences` as `stop`, `disable_thinking` as
+/// `"reasoning_effort": "none"`, each `extra` entry as a top-level request field), and the
+/// builder's [`max_tokens`](OpenAIBuilder::max_tokens) as `max_completion_tokens`. An `extra` key
+/// naming a field the provider already sets fails the call as unsupported.
 #[derive(Clone)]
 pub struct OpenAI {
     client: Client,
@@ -98,7 +98,7 @@ impl OpenAI {
         OpenAIBuilder::default()
     }
 
-    pub(crate) fn build_wire(&self, req: &Request) -> Result<wire::Request, ProviderError> {
+    pub(crate) fn build_wire(&self, req: &ModelRequest) -> Result<wire::Request, ProviderError> {
         let mut messages: Vec<wire::Message> = Vec::with_capacity(req.messages.len());
         for m in &req.messages {
             messages.extend(message_to_wire(m)?);
@@ -111,7 +111,7 @@ impl OpenAI {
                 function: ToolFunction {
                     name: t.name.clone(),
                     description: t.description.clone(),
-                    parameters: t.schema.clone(),
+                    parameters: t.input_schema.clone(),
                 },
             })
             .collect();
@@ -125,7 +125,7 @@ impl OpenAI {
             temperature: req.params.temperature,
             max_completion_tokens: self.max_tokens,
             tool_choice,
-            stop: req.params.stop.clone(),
+            stop: req.params.stop_sequences.clone(),
             extra: extra_fields(&req.params)?,
         })
     }
@@ -399,7 +399,7 @@ impl Provider for OpenAI {
         &self.model
     }
 
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
         let wire = match self.build_wire(&request) {
             Ok(w) => w,
             Err(e) => return futures::stream::once(async { ProviderEvent::Error(e) }).boxed(),

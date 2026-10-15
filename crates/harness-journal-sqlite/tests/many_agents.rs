@@ -57,7 +57,7 @@ async fn a_thousand_agents_run_under_a_low_open_file_limit() {
     }
     let main = harness.endpoint();
     for handle in &mut running {
-        main.close(handle.id()).unwrap();
+        main.close_inbox(handle.id()).unwrap();
         assert_eq!(handle.join().await.unwrap().text(), "done");
     }
     harness.shutdown().await;
