@@ -1,95 +1,16 @@
-//! Reference policies for harness-core.
-//!
-//! - [`Chat`]: request/response. Calls the model, dispatches tool calls, and repeats until the
-//!   model ends its turn.
-//! - [`Service`]: inbox-driven. Idles until a peer delivers a message, runs an inner policy such as
-//!   `Chat` to answer it, replies if the sender asked for a reply, then waits again.
-//! - [`Collaborative`]: inbox-driven worker for multi-agent conversations. Works continuously,
-//!   folding delivered messages into history as they arrive.
-//! - [`StructuredOutput`]: like `Chat`, but the final reply must be a JSON value of a given type; a
-//!   reply that is not is sent back to the model with the reason.
-//!
-//! [`Chat`], [`StructuredOutput`] and [`Collaborative`] each take a [`Turns`], which says how they
-//! step the model, and read each model reply with a [`TurnLoop`]: [`Session::step`] has already
-//! answered any tool uses in it, whatever the stop reason. Then `Refusal` and `Other` fail with
-//! [`Error::UnexpectedStop`]; `MaxTokens` fails the same way or continues, as
-//! [`Turns::on_max_tokens`] says; a reply with tool uses continues so the model sees their results;
-//! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` end the turn; and a
-//! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
-//! successful terminal tool before interpreting the stop reason. An interrupt
-//! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
-//! [`Collaborative`] back to waiting for a delivery. Each reads the history it is spawned or
-//! resumed with through [`start`] first: instructions alone are not input, a finished answer is not
-//! asked again, and, except in [`Service`], a reply that stopped short fails again. Work an
-//! interrupt ended is not run again: resumed with no new input, [`Chat`] and [`StructuredOutput`]
-//! fail with [`Error::Interrupted`] again, and [`Service`] and [`Collaborative`] wait for a
-//! delivery. Custom policies can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
-
-mod collaborative;
-mod service;
-mod structured;
-
-use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-pub use collaborative::Collaborative;
-use harness_core::Content;
-use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Limit;
 use harness_core::Message;
 use harness_core::Outcome;
-use harness_core::Policy;
 use harness_core::Request;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
-use harness_core::clone_content;
-pub use service::Service;
-pub use service::Serving;
-pub use structured::REJECTED_PROMPT;
-pub use structured::SCHEMA_PROMPT;
-pub use structured::StructuredOutput;
-
-/// Calls the model and dispatches tool calls until the model ends its turn, under its [`Turns`].
-///
-/// A history that already ends with a finished answer, as when a finished agent is resumed with no
-/// new input, is returned without calling the model, and one ending in a reply that stopped short
-/// fails as that turn did; see [`start`]. A history with no input, empty or holding only
-/// instructions, fails with [`Error::Policy`]. An interrupt fails it with
-/// [`Error::Interrupted`], and so does resuming it with no new input after one.
-#[derive(Clone, Debug)]
-pub struct Chat {
-    turns: Turns,
-}
-
-impl Chat {
-    /// A policy that runs [`run_until_end_turn`] under `turns`.
-    pub fn new(turns: Turns) -> Self {
-        Self { turns }
-    }
-}
-
-#[async_trait]
-impl Policy for Chat {
-    fn name(&self) -> Cow<'static, str> {
-        "Chat".into()
-    }
-
-    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        match start(session) {
-            Start::NoInput => Err(needs_prompt(session, "Chat")),
-            Start::Answered(answer) => Ok(answer),
-            Start::Failed(stop) => Err(Error::UnexpectedStop(stop)),
-            Start::Interrupted => Err(Error::Interrupted),
-            Start::Pending { .. } => run_until_end_turn(session, &self.turns, |_| {}).await,
-        }
-    }
-}
 
 /// How a turn loop steps the model. Every reference policy that calls the model takes one.
 #[derive(Clone, Debug)]
@@ -283,31 +204,4 @@ pub(crate) fn needs_prompt(session: &Session, policy: &str) -> Error {
         "the history holds only instructions"
     };
     Error::Policy(format!("{policy} needs a prompt; {why}"))
-}
-
-/// Builds the user message a policy appends for a delivery.
-#[derive(Default)]
-pub(crate) struct DeliveryContent(Option<Box<DeliveryFn>>);
-
-type DeliveryFn = dyn Fn(&Delivery) -> Content + Send + Sync;
-
-impl DeliveryContent {
-    pub(crate) fn new(f: impl Fn(&Delivery) -> Content + Send + Sync + 'static) -> Self {
-        Self(Some(Box::new(f)))
-    }
-
-    /// A user message holding the hook's content for `delivery`, or by default its content.
-    pub(crate) fn message(&self, delivery: &Delivery) -> Message {
-        let content = match &self.0 {
-            Some(f) => f(delivery),
-            None => clone_content(delivery.content()),
-        };
-        Message::new(Role::User, content)
-    }
-}
-
-impl std::fmt::Debug for DeliveryContent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("DeliveryContent").field(&self.0.is_some()).finish()
-    }
 }

@@ -10,9 +10,9 @@ mod lower_blocks;
 mod retry;
 mod schema;
 mod summarize;
+mod turn_limit;
 
 pub use budget::Budget;
-pub use budget::TurnLimit;
 pub use lower_blocks::LowerBlocks;
 pub use retry::Retry;
 pub use schema::SchemaValidation;
@@ -20,3 +20,4 @@ pub use summarize::SUMMARY_INSTRUCTIONS;
 pub use summarize::Summarize;
 pub use summarize::SummarizeConfig;
 pub use summarize::estimate_tokens;
+pub use turn_limit::TurnLimit;

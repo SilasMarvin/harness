@@ -1,0 +1,25 @@
+//! Test support for code built on harness-core.
+//!
+//! - [`ScriptedProvider`]: replays scripted model responses, from one script or one per key of the
+//!   request, and records every request it receives.
+//! - [`EchoTool`]: a tool with a required-field schema that echoes its input.
+//! - [`MemoryJournal`]: an in-memory journal that can be told to fail.
+//! - [`check_tool_pairing`]: checks that a history is valid provider input with respect to tools.
+//! - [`transcript`]: every message journaled for an agent, ignoring context checkpoints.
+//! - [`drain_bus`]: collects a subscription's events until a number of agents have finished.
+//! - [`serve_once`]: a one-request HTTP server that captures the request, for exercising providers.
+
+mod helpers;
+mod journal;
+mod provider;
+mod tools;
+
+pub use helpers::check_tool_pairing;
+pub use helpers::drain_bus;
+pub use helpers::serve_once;
+pub use helpers::transcript;
+pub use journal::MemoryJournal;
+pub use provider::ScriptedProvider;
+pub use provider::Step;
+pub use tools::EchoInput;
+pub use tools::EchoTool;
