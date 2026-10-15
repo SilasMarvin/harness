@@ -1,4 +1,4 @@
-mod support;
+mod common;
 
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::Recorder;
 use futures::TryStreamExt;
 use harness_core::Agent;
 use harness_core::AgentId;
@@ -36,7 +37,6 @@ use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::Value;
 use serde_json::json;
-use support::Recorder;
 
 fn usage(input: u64, output: u64) -> Usage {
     Usage { input_tokens: input, output_tokens: output, ..Usage::default() }
@@ -179,8 +179,7 @@ async fn the_call_that_exceeds_keeps_its_reply_and_later_calls_are_rejected() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let budget = Arc::new(Budget::new().max_tokens(100, 0));
     let terminal = Recorder::with_usage(usage(40, 20));
-    let call =
-        || support::call(&harness, budget.clone(), terminal.clone(), support::request(vec![]));
+    let call = || common::call(&harness, budget.clone(), terminal.clone(), common::request(vec![]));
 
     assert!(call().await.is_ok());
     assert_eq!(budget.tokens_spent(), 60);
@@ -201,8 +200,7 @@ async fn a_call_that_exactly_reaches_the_limit_succeeds_and_exhausts_it() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let budget = Arc::new(Budget::new().max_tokens(60, 0));
     let terminal = Recorder::with_usage(usage(40, 20));
-    let call =
-        || support::call(&harness, budget.clone(), terminal.clone(), support::request(vec![]));
+    let call = || common::call(&harness, budget.clone(), terminal.clone(), common::request(vec![]));
 
     assert!(call().await.is_ok());
     assert!(is_exceeded(&call().await, Limit::Tokens));
@@ -216,8 +214,7 @@ async fn token_counts_saturate_instead_of_wrapping() {
     let huge = Usage { cache_read_input_tokens: u64::MAX - 1, ..usage(1, 1) };
     assert_eq!(huge.total_input(), u64::MAX);
     let terminal = Recorder::with_usage(usage(u64::MAX - 1, 0));
-    let call =
-        || support::call(&harness, budget.clone(), terminal.clone(), support::request(vec![]));
+    let call = || common::call(&harness, budget.clone(), terminal.clone(), common::request(vec![]));
 
     assert!(call().await.is_ok());
     assert!(call().await.is_ok());
@@ -239,7 +236,7 @@ async fn concurrent_calls_commit_every_token() {
             (harness.clone(), budget.clone(), terminal.clone(), start.clone());
         calls.spawn(async move {
             start.wait().await;
-            support::call(&harness, budget, terminal, support::request(vec![])).await
+            common::call(&harness, budget, terminal, common::request(vec![])).await
         });
     }
     while let Some(result) = calls.join_next().await {
@@ -482,7 +479,7 @@ async fn tokens_are_counted_without_a_token_limit() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let budget = Arc::new(Budget::new());
     let terminal = Recorder::with_usage(usage(3, 4));
-    support::call(&harness, budget.clone(), terminal, support::request(vec![])).await.unwrap();
+    common::call(&harness, budget.clone(), terminal, common::request(vec![])).await.unwrap();
     assert_eq!(budget.tokens_spent(), 7);
 }
 

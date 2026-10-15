@@ -103,36 +103,6 @@ async fn run_to_answer(session: &mut Session, concurrency: NonZeroUsize) -> Resu
     }
 }
 
-/// A provider whose first `hangs` calls say they started and never answer; later calls follow
-/// `then`.
-struct Hanging {
-    hangs: AtomicUsize,
-    started: Arc<Notify>,
-    then: ScriptedProvider,
-}
-
-impl Hanging {
-    fn new(hangs: usize, then: impl IntoIterator<Item = Step>) -> Self {
-        let started = Arc::new(Notify::new());
-        Self { hangs: AtomicUsize::new(hangs), started, then: ScriptedProvider::new(then) }
-    }
-}
-
-impl Provider for Hanging {
-    fn model(&self) -> &str {
-        self.then.model()
-    }
-
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
-        let hang = self.hangs.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-        if hang.is_ok() {
-            self.started.notify_one();
-            return futures::stream::pending().boxed();
-        }
-        self.then.complete(request)
-    }
-}
-
 /// The text and error flag of the result answering tool use `id`.
 fn result_of(history: &[Arc<Message>], id: &str) -> (String, bool) {
     history
@@ -188,11 +158,11 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
 async fn an_interrupted_model_call_appends_nothing() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let provider = Arc::new(Hanging::new(1, [Step::text("done")]));
-    let agent =
-        Agent::new(provider.clone(), Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
+    let provider =
+        Arc::new(ScriptedProvider::new([Step::text("").stall_after(0), Step::text("done")]));
+    let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-    provider.started.notified().await;
+    while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptStarted(_)) {}
     handle.interrupt(None);
 
     assert_eq!(handle.join().await.unwrap().text(), "done");

@@ -30,10 +30,7 @@ use harness_core::Message;
 use harness_core::MessageAppended;
 use harness_core::NoopJournal;
 use harness_core::Policy;
-use harness_core::Provider;
-use harness_core::ProviderEvent;
 use harness_core::Record;
-use harness_core::Request;
 use harness_core::Result;
 use harness_core::Session;
 use harness_core::ToolResult;
@@ -99,19 +96,6 @@ impl Policy for WaitForever {
         loop {
             session.recv().await?;
         }
-    }
-}
-
-/// A provider whose stream never yields.
-struct Hang;
-
-impl Provider for Hang {
-    fn model(&self) -> &str {
-        "hang"
-    }
-
-    fn complete(&self, _request: Request) -> BoxStream<'static, ProviderEvent> {
-        Box::pin(futures::stream::pending())
     }
 }
 
@@ -421,10 +405,11 @@ async fn cancel_before_a_call_starts_still_answers_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_during_a_model_call_appends_nothing() {
+    let hang = ScriptedProvider::new([Step::text("").stall_after(0)]);
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let handle = harness
-        .spawn(Agent::new(Arc::new(Hang), Arc::new(ToolLoop)))
+        .spawn(Agent::new(Arc::new(hang), Arc::new(ToolLoop)))
         .prompt("go")
         .execute()
         .await
