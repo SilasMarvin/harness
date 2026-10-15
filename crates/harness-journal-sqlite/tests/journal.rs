@@ -931,9 +931,9 @@ async fn removing_a_finished_agent_leaves_nothing_of_it() {
     assert_eq!(db.agents().try_collect::<Vec<_>>().await.unwrap(), [b]);
     let harness = harness_core::Harness::builder(Arc::new(db.clone())).build();
     let err = harness.resume(a, idle_agent()).execute().await.err().unwrap();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == a), "got: {err:?}");
+    assert!(matches!(err, Error::NotJournaled(id) if id == a), "got: {err:?}");
     let err = harness.abandon(a).await.unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == a), "got: {err:?}");
+    assert!(matches!(err, Error::NotJournaled(id) if id == a), "got: {err:?}");
     let after: Vec<Record> = db.load(b).try_collect().await.unwrap();
     assert_eq!(after.iter().map(|r| r.seq).collect::<Vec<_>>(), [2, 4]);
     assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&before).unwrap());
@@ -961,7 +961,7 @@ async fn remove_agent_refuses_running_open_and_unknown() {
     assert!(matches!(&err, Error::Journal(m) if m.contains(&open_message)), "got: {err:?}");
     let unknown = AgentId::new();
     let err = db.remove_agent(unknown).await.unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == unknown), "got: {err:?}");
+    assert!(matches!(err, Error::NotJournaled(id) if id == unknown), "got: {err:?}");
     assert_eq!(db.load(mine).try_collect::<Vec<_>>().await.unwrap().len(), 1);
     assert_eq!(db.load(theirs).try_collect::<Vec<_>>().await.unwrap().len(), 1);
 

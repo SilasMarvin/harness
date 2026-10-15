@@ -229,7 +229,7 @@ impl AgentHandle {
 
     /// Close the agent's inbox, so it takes no more input: the agent still receives the
     /// deliveries already queued, then [`Session::recv`] fails with [`Error::Closed`]; what the
-    /// agent does then is up to its policy. Further sends fail with [`Error::UnknownAgent`];
+    /// agent does then is up to its policy. Further sends fail with [`Error::Unreachable`];
     /// replies to the agent's in-flight [`Cx::request`]s still arrive. Closing it again does
     /// nothing. It returns at once: [`join`](Self::join) waits for the agent to finish, and
     /// [`Harness::shutdown`](crate::Harness::shutdown) before then cancels it.
@@ -240,8 +240,8 @@ impl AgentHandle {
 
     /// Wait for the agent to finish and return its policy's result. Every call, on this handle
     /// or a clone, returns the same result once the agent has finished. Fails with
-    /// [`Error::Join`] if the agent's task ended without a result, as when the Tokio runtime
-    /// running it shut down.
+    /// [`Error::AgentTaskFailed`] if the agent's task ended without a result, as when the Tokio
+    /// runtime running it shut down.
     ///
     /// Cancel-safe: if this future is dropped, as when a timeout around it expires, the handle
     /// still works, so the caller can [`cancel`](Self::cancel) the agent or join again. Another
@@ -268,15 +268,14 @@ impl AgentHandle {
     pub async fn join(&self) -> Result<Arc<Message>> {
         let mut finished = self.finished.clone();
         let result = finished.wait_for(Option::is_some).await.map(|result| result.clone());
-        result
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| Err(Error::Join("the agent's task ended without a result".into())))
+        result.ok().flatten().unwrap_or_else(|| {
+            Err(Error::AgentTaskFailed("the agent's task ended without a result".into()))
+        })
     }
 }
 
 /// Takes a running agent out of the router when dropped: removes its route, then closes its
-/// inbox, so a send after the agent finishes consistently fails with [`Error::UnknownAgent`].
+/// inbox, so a send after the agent finishes consistently fails with [`Error::Unreachable`].
 struct Running {
     id: AgentId,
     inbox: Arc<InboxShared>,
@@ -483,7 +482,10 @@ impl Terminal<Spawn> for SpawnTerminal {
                     .catch_unwind()
                     .await
                     .unwrap_or_else(|panic| {
-                        Err(Error::Join(format!("policy panicked: {}", panic_message(&panic))))
+                        Err(Error::AgentTaskFailed(format!(
+                            "policy panicked: {}",
+                            panic_message(&panic)
+                        )))
                     });
                 // Journals what is reported and not journaled, unless tool uses are unanswered. A
                 // failed write fails the agent's finish.

@@ -317,7 +317,7 @@ async fn an_interrupt_while_waiting_for_input_does_nothing() {
 
     handle.interrupt(None);
     let err = main.interrupt(handle.id(), None).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == handle.id()), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(id) if id == handle.id()), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -328,9 +328,9 @@ async fn agents_are_interrupted_by_id_and_unknown_ids_fail() {
     let cx = Cx::for_test(&harness);
     for id in [AgentId::new(), main.id(), harness.mailbox().id()] {
         let err = main.interrupt(id, None).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
         let err = cx.interrupt(id, None).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
     }
 
     let hang = Arc::new(Hang::default());
@@ -749,7 +749,7 @@ async fn a_model_call_failing_as_a_cancel_without_one_fails_as_an_ordinary_error
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let error = policy.0.lock().unwrap().take();
-    assert!(matches!(error, Some(Error::Policy(_))), "got: {error:?}");
+    assert!(matches!(error, Some(Error::Failed(_))), "got: {error:?}");
     assert_eq!(finished(&journal, handle.id()), (None, None), "the agent was not cancelled");
     harness.shutdown().await;
 }
@@ -885,7 +885,7 @@ async fn a_sub_agents_interrupt_is_an_ordinary_failure_of_the_call_that_joined_i
     main.interrupt(sub, None).unwrap();
 
     let error = handle.join().await.unwrap().text();
-    assert!(error.starts_with("Policy("), "got: {error}");
+    assert!(error.starts_with("Failed("), "got: {error}");
     harness.shutdown().await;
 }
 
@@ -996,7 +996,7 @@ impl Policy for DropWaitThenAnswer {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         tokio::select! {
-            _ = session.recv() => return Err(Error::Policy("unexpected delivery".into())),
+            _ = session.recv() => return Err(Error::Failed("unexpected delivery".into())),
             _ = self.0.notified() => {}
         }
         run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
@@ -1024,7 +1024,7 @@ struct CloseInterruptWait;
 fn interrupted(result: Result<impl std::fmt::Debug>) -> Result<()> {
     match result {
         Err(Error::Interrupted) => Ok(()),
-        other => Err(Error::Policy(format!("expected Interrupted, got {other:?}"))),
+        other => Err(Error::Failed(format!("expected Interrupted, got {other:?}"))),
     }
 }
 

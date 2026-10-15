@@ -466,8 +466,8 @@ fn check_pairing(
 
 /// Each tool result reads as its tool returns it, or is an error result that the runtime wrote:
 /// `cancelled` in the batch ending at `cancelled_at` (the dispatch a cancel stopped),
-/// `interrupted` where a shutdown stopped a dispatch or in a resume's repair, or a journal error
-/// when the journal failed.
+/// `unknown outcome` where a shutdown stopped a dispatch or in a resume's repair, or a journal
+/// error when the journal failed.
 fn check_results(
     messages: &[Arc<Message>],
     cancelled_at: Option<usize>,
@@ -487,7 +487,7 @@ fn check_results(
                 ("cancelled", true) => {
                     cancelled_batch.as_ref().is_some_and(|range| range.contains(&i))
                 }
-                (t, true) if t == common::INTERRUPTED => true,
+                (t, true) if t == common::UNKNOWN_OUTCOME => true,
                 (t, true) if t.starts_with("journal error") => {
                     journal_failed && ToolKind::named(&tool_use.name) == ToolKind::Record
                 }
@@ -555,7 +555,7 @@ fn repair(history: &[Arc<Message>]) -> Option<Message> {
         .into_iter()
         .map(|u| {
             let text: Box<dyn harness_core::Block> =
-                Box::new(Text { text: common::INTERRUPTED.into() });
+                Box::new(Text { text: common::UNKNOWN_OUTCOME.into() });
             ToolResult { id: u.id.clone(), content: vec![text], is_error: true }
         })
         .collect();
@@ -772,7 +772,8 @@ async fn run_case(plan: Plan) {
         .flat_map(|m| results_of(m))
         .filter(|r| {
             r.is_error
-                && ["cancelled", common::INTERRUPTED].contains(&render_text(&r.content).as_str())
+                && ["cancelled", common::UNKNOWN_OUTCOME]
+                    .contains(&render_text(&r.content).as_str())
         })
         .map(|r| r.id.as_str())
         .collect();

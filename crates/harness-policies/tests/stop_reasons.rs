@@ -244,7 +244,7 @@ async fn a_resumed_chat_returns_a_finished_answer_and_fails_a_cut_short_one_agai
     let empty =
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Chat::new(turns())));
     let empty = harness.spawn(empty).execute().await.unwrap();
-    assert!(matches!(empty.join().await, Err(Error::Policy(_))));
+    assert!(matches!(empty.join().await, Err(Error::Failed(_))));
     harness.shutdown().await;
 }
 

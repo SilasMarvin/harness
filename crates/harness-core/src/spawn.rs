@@ -43,7 +43,7 @@ use crate::runtime::Harness;
 use crate::runtime::RuntimeShared;
 use crate::runtime::Writer;
 use crate::runtime::panic_message;
-use crate::session::INTERRUPTED;
+use crate::session::UNKNOWN_OUTCOME;
 use crate::tool::ToolSet;
 use crate::tool::Unanswered;
 
@@ -126,7 +126,7 @@ pub(crate) async fn abandon(runtime: &RuntimeShared, id: AgentId) -> Result<()> 
     let _claim = Mailbox::adopt(runtime.router.clone(), id, events)?;
     let records = load_records(runtime, id).await?;
     if records.is_empty() {
-        return Err(Error::UnknownAgent(id));
+        return Err(Error::NotJournaled(id));
     }
     if !is_open(records) {
         return Err(Error::AlreadyFinished(id));
@@ -260,7 +260,7 @@ fn unanswered(agent: AgentId, history: &[Arc<Message>]) -> Result<Vec<ToolUse>> 
 }
 
 /// A tool message answering each of `agent`'s `unanswered` tool uses with the result its tool
-/// recovers ([`DynTool::recover`](crate::DynTool::recover)), or an `interrupted` error result.
+/// recovers ([`DynTool::recover`](crate::DynTool::recover)), or an `unknown outcome` error result.
 /// `None` when there are none.
 pub(crate) async fn recovered_results(
     runtime: &RuntimeShared,
@@ -284,7 +284,7 @@ pub(crate) async fn recovered_results(
         let (content, is_error) = match recovered {
             Ok(Some(Ok(value))) => (value.into_content(), false),
             Ok(Some(Err(ToolError::Failed(value)))) => (value.into_content(), true),
-            Ok(Some(Err(ToolError::Cancelled(_))) | None) => (text_content(INTERRUPTED), true),
+            Ok(Some(Err(ToolError::Cancelled(_))) | None) => (text_content(UNKNOWN_OUTCOME), true),
             Err(panic) => {
                 let message = format!("tool panicked while recovering: {}", panic_message(&panic));
                 (text_content(message), true)
@@ -456,7 +456,7 @@ impl<'a> SpawnBuilder<'a> {
 /// journaled again. If that history ends with tool uses that have no results (the agent stopped
 /// mid-dispatch), a tool message answering each is appended and journaled: with the result its
 /// tool recovers from the journal ([`Tool::recover`](crate::Tool::recover)), or an
-/// `interrupted` error result. Changed [`instructions`](crate::Agent::instructions) are then
+/// `unknown outcome` error result. Changed [`instructions`](crate::Agent::instructions) are then
 /// applied with a context checkpoint, and the seed, if any, follows. Its lifetime turn counter is
 /// restored independently of the number of messages retained in checkpoint context. It reads the
 /// journal with `Journal::load_resume`, and runs under the runtime, whatever its lineage.
@@ -487,7 +487,7 @@ impl<'a> ResumeBuilder<'a> {
     /// Resume the agent. Returns the [`AgentHandle`] for it.
     ///
     /// Fails with [`Error::DuplicateAgent`] while the id is registered (the agent is still
-    /// running or its mailbox is reserved), with [`Error::UnknownAgent`] when the journal holds
+    /// running or its mailbox is reserved), with [`Error::NotJournaled`] when the journal holds
     /// nothing for it, and with [`Error::ShutDown`] once [`Harness::shutdown`] has been called.
     /// Also fails with [`Error::Journal`] when another runtime sharing the journal wrote to the
     /// agent, or the agent's records were removed, after this resume read it; the resume then
@@ -503,7 +503,7 @@ impl<'a> ResumeBuilder<'a> {
         let mailbox = Mailbox::adopt(shared.router.clone(), id, events)?;
         let records = load_records(shared, id).await?;
         if records.is_empty() {
-            return Err(Error::UnknownAgent(id));
+            return Err(Error::NotJournaled(id));
         }
         let parent = Parent::root(harness, first_lineage(&records));
         let resume = resume_context(&records, id)?;

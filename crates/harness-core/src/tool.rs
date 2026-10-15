@@ -99,7 +99,7 @@ pub trait Tool: Send + Sync + 'static {
         cx: Cx,
     ) -> impl Future<Output = Result<Self::Output, ToolError>> + Send;
     /// The result of a call to this tool that a resumed agent's journal left unanswered, read
-    /// before the agent runs. `None` answers it with an `interrupted` error result, and so does
+    /// before the agent runs. `None` answers it with an `unknown outcome` error result, and so does
     /// a [`ToolError::Cancelled`]. It runs while the agent is being resumed, so it must only read
     /// the journal. A tool that records its result with [`Cx::record`] can return it from there.
     /// The default returns `None`.

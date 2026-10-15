@@ -19,8 +19,8 @@ use harness_core::ToolValue;
 use serde_json::json;
 
 /// The error result of a tool call a shutdown stopped, or a resume found unanswered.
-pub const INTERRUPTED: &str =
-    "interrupted: the process stopped while this call ran; it may or may not have taken effect";
+pub const UNKNOWN_OUTCOME: &str =
+    "unknown outcome: the process stopped while this call ran; it may or may not have taken effect";
 
 /// Calls the model and dispatches tool calls, at most 16 at a time, until the model ends its turn.
 pub struct ToolLoop;

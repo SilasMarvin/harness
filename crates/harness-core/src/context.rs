@@ -318,14 +318,14 @@ impl Cx {
 
     /// Cancel agent `to`, which may be this agent, and its descendants, as
     /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) does. Fails with
-    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    /// [`Error::Unreachable`] when no agent is running at `to`.
     pub fn cancel(&self, to: AgentId) -> Result<()> {
         self.inner.rt.router.cancel(to)
     }
 
     /// Interrupt the work agent `to`, which may be this agent, has in progress, without ending
     /// the agent, as [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`.
-    /// Fails with [`Error::UnknownAgent`] when no agent is running at `to`.
+    /// Fails with [`Error::Unreachable`] when no agent is running at `to`.
     pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
         self.inner.rt.router.interrupt(to, note)
     }
@@ -365,7 +365,7 @@ impl Cx {
     }
 
     /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
-    /// [`Error::UnknownAgent`] when nothing at `to` accepts deliveries.
+    /// [`Error::Unreachable`] when nothing at `to` accepts deliveries.
     pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
         let delivery = Delivery::new(self.agent_id(), content, None, None);
         self.inner.rt.router.deliver(to, delivery)
@@ -375,7 +375,7 @@ impl Cx {
     /// input: what is queued there is still received, then receiving fails with
     /// [`Error::Closed`], and later sends to `to` fail. What an agent does then is up to its
     /// policy; [`AgentHandle::cancel`](crate::AgentHandle::cancel) stops it at once. Closing an
-    /// inbox that is already closed succeeds. Fails with [`Error::UnknownAgent`] when nothing is
+    /// inbox that is already closed succeeds. Fails with [`Error::Unreachable`] when nothing is
     /// registered at `to`.
     pub fn close(&self, to: AgentId) -> Result<()> {
         self.inner.rt.router.close(to)

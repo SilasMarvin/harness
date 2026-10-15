@@ -73,7 +73,7 @@ impl<P: Policy> Policy for FanOut<P> {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let message = match session.history().last() {
             Some(last) if last.role == Role::User => last.text(),
-            _ => return Err(Error::Policy("fan-out needs a user message to answer".into())),
+            _ => return Err(Error::Failed("fan-out needs a user message to answer".into())),
         };
         let prompt = match session.last_reply() {
             Some(previous) => format!(

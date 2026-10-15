@@ -123,7 +123,7 @@ async fn chat_and_structured_output_need_a_prompt_besides_instructions() {
         let agent = Agent::new(provider.clone(), policy).instructions("be brief");
         let result = harness.spawn(agent).execute().await.unwrap().join().await;
         assert!(
-            matches!(&result, Err(Error::Policy(m)) if m.ends_with("needs a prompt; the history holds only instructions")),
+            matches!(&result, Err(Error::Failed(m)) if m.ends_with("needs a prompt; the history holds only instructions")),
             "{result:?}"
         );
         assert_eq!(provider.calls(), 0);

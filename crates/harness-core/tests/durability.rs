@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
 use common::ToolLoopAt;
+use common::UNKNOWN_OUTCOME;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
@@ -561,7 +561,7 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     let unknown = AgentId::new();
     let result = harness.resume(unknown, waiter()).execute().await;
     assert!(
-        matches!(result, Err(Error::UnknownAgent(got)) if got == unknown),
+        matches!(result, Err(Error::NotJournaled(got)) if got == unknown),
         "got: {:?}",
         result.err()
     );
@@ -575,7 +575,7 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     let id = handle.id();
     handle.join().await.unwrap();
     let result = unjournaled.resume(id, waiter()).execute().await;
-    assert!(matches!(result, Err(Error::UnknownAgent(_))), "without a journal: {:?}", result.err());
+    assert!(matches!(result, Err(Error::NotJournaled(_))), "without a journal: {:?}", result.err());
     unjournaled.shutdown().await;
 }
 
@@ -606,7 +606,7 @@ async fn a_rejected_resume_releases_the_id() {
     let result = harness.resume(id, rejected).execute().await;
     assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
     let err = harness.endpoint().close(id).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
 
     let resumed = harness.resume(id, agent()).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "x");
@@ -725,7 +725,7 @@ async fn finished_agents_are_unreachable_by_id() {
             .unwrap();
         handle.join().await.unwrap();
         let err = main.close(handle.id()).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     }
     harness.shutdown().await;
 }
@@ -869,7 +869,7 @@ async fn abandon_fails_for_a_running_unknown_finished_or_shut_down_agent() {
 
     let unknown = AgentId::new();
     let result = harness.abandon(unknown).await;
-    assert!(matches!(result, Err(Error::UnknownAgent(got)) if got == unknown), "{result:?}");
+    assert!(matches!(result, Err(Error::NotJournaled(got)) if got == unknown), "{result:?}");
 
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("done")]));
     let finished = harness.spawn(tool_agent(provider)).prompt("go").execute().await.unwrap();
@@ -962,7 +962,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
             .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
             .collect();
         let expected: Vec<(String, String, bool)> =
-            interrupted.iter().map(|id| (id.to_string(), INTERRUPTED.into(), true)).collect();
+            interrupted.iter().map(|id| (id.to_string(), UNKNOWN_OUTCOME.into(), true)).collect();
         assert_eq!(repaired, expected);
 
         let journaled = labels(&journal.events_of(id));
@@ -1371,7 +1371,7 @@ async fn a_resume_answers_unanswered_calls_with_what_their_tools_recover() {
         .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
         .collect();
     assert_eq!(repaired[0], ("a".into(), "from the journal".into(), false));
-    assert_eq!(repaired[1], ("b".into(), INTERRUPTED.into(), true), "a tool without recover");
+    assert_eq!(repaired[1], ("b".into(), UNKNOWN_OUTCOME.into(), true), "a tool without recover");
     assert_eq!(repaired[2].0, "c");
     assert!(repaired[2].1.starts_with("tool panicked while recovering: boom"), "{}", repaired[2].1);
     assert!(repaired[2].2);

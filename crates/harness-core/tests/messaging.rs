@@ -90,7 +90,7 @@ impl Policy for Requester {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let reply = session.cx().request(self.to, text("ping"), Duration::MAX).await?;
         if session.try_recv()?.is_some() {
-            return Err(harness_core::Error::Policy(
+            return Err(harness_core::Error::Failed(
                 "the reply must not enter the requester's inbox".into(),
             ));
         }
@@ -177,7 +177,7 @@ async fn a_mailbox_takes_one_agent() {
     assert!(matches!(after, Err(Error::InvalidSpawn(_))), "got: {:?}", after.err());
     drop(mailbox);
     let err = main.send(first.id(), text("late")).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -500,13 +500,13 @@ async fn delivery_to_an_unknown_or_finished_agent_fails() {
     let main = harness.endpoint();
     let stranger = AgentId::new();
     let err = main.close(stranger).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == stranger), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(id) if id == stranger), "got: {err:?}");
 
     let handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
     main.close(handle.id()).unwrap();
     handle.join().await.unwrap();
     let err = main.send(handle.id(), text("too late")).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -526,7 +526,7 @@ async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
     let closed = harness.spawn(agent(Recorder)).execute().await.unwrap();
     closed.close();
     let err = main.send(closed.id(), text("hi")).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -643,11 +643,11 @@ async fn an_error_reply_fails_the_request_with_its_error() {
     let ask = asker.request(answerer.id(), text("q"), Duration::from_secs(3));
     let answer = async {
         let request = answerer.recv().await.unwrap();
-        answerer.reply_error(&request, Error::Policy("cannot answer".into())).unwrap();
+        answerer.reply_error(&request, Error::Failed("cannot answer".into())).unwrap();
     };
     let (result, ()) = tokio::join!(ask, answer);
     assert!(
-        matches!(&result, Err(Error::ErrorReply(e)) if matches!(&**e, Error::Policy(m) if m == "cannot answer")),
+        matches!(&result, Err(Error::ErrorReply(e)) if matches!(&**e, Error::Failed(m) if m == "cannot answer")),
         "got: {result:?}"
     );
     harness.shutdown().await;

@@ -189,7 +189,7 @@ impl Session {
         if replacement.iter().filter(|m| m.role == Role::Assistant).count()
             > self.cx.turn() as usize
         {
-            return Err(Error::Policy(
+            return Err(Error::Failed(
                 "checkpoint contains more assistant messages than lifetime turns".into(),
             ));
         }
@@ -233,7 +233,7 @@ impl Session {
                 self.cx
                     .turn()
                     .checked_add(1)
-                    .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?,
+                    .ok_or_else(|| Error::Failed("turn counter exhausted".into()))?,
             )
         } else {
             None
@@ -282,7 +282,7 @@ impl Session {
             if left.message.role == Role::Assistant {
                 turn = turn
                     .checked_add(1)
-                    .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?;
+                    .ok_or_else(|| Error::Failed("turn counter exhausted".into()))?;
             }
             if let Some(stop) = &left.stop {
                 let outcome = Outcome::new(left.message.clone(), stop.clone(), Usage::default());
@@ -365,9 +365,9 @@ impl Session {
             || !replacement.iter().zip(&self.history).all(|(a, b)| Arc::ptr_eq(a, b))
         {
             let proposed = serde_json::to_value(&replacement)
-                .map_err(|e| Error::Policy(format!("invalid context proposal: {e}")))?;
+                .map_err(|e| Error::Failed(format!("invalid context proposal: {e}")))?;
             let current = serde_json::to_value(&self.history)
-                .map_err(|e| Error::Policy(format!("invalid current context: {e}")))?;
+                .map_err(|e| Error::Failed(format!("invalid current context: {e}")))?;
             if proposed != current {
                 self.checkpoint_context(replacement).await?;
             }
@@ -398,9 +398,9 @@ impl Session {
 
     /// The tool results in the history that answer `outcome`'s tool uses, in tool-use order,
     /// however they were added: by [`dispatch`](Self::dispatch), including the `cancelled` and
-    /// `interrupted` results it appends when stopped, or with [`push`](Self::push). A tool use not
-    /// answered yet has no entry. Empty when `outcome`'s message is not in the history, as for a
-    /// [`sample`](Self::sample).
+    /// `unknown outcome` results it appends when stopped, or with [`push`](Self::push). A tool use
+    /// not answered yet has no entry. Empty when `outcome`'s message is not in the history, as
+    /// for a [`sample`](Self::sample).
     pub fn tool_results(&self, outcome: &Outcome) -> Vec<&ToolResult> {
         let Some(at) = self.history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message)) else {
             return Vec::new();
@@ -494,7 +494,7 @@ impl Session {
             self.cx
                 .turn()
                 .checked_add(1)
-                .ok_or_else(|| Error::Policy("turn counter exhausted".into()))?,
+                .ok_or_else(|| Error::Failed("turn counter exhausted".into()))?,
         );
         let measured = holds_history(&request, &self.history);
         let (cx, call) = self.cx.for_call();
@@ -605,7 +605,7 @@ impl Session {
     /// [`Error::Interrupted`] as soon as `work` is interrupted, whatever `run` is waiting on. An
     /// `Interrupted` or `Cancelled` from `run` while the agent is not cancelled and `work` not
     /// interrupted, as from a sub-agent it joined or a middleware that cancelled its own token,
-    /// fails it with [`Error::Policy`].
+    /// fails it with [`Error::Failed`].
     async fn until_stopped<T>(
         &self,
         work: &Work,
@@ -624,11 +624,11 @@ impl Session {
         match result {
             // `run` saw the interrupt through its `Cx` before this did.
             Err(Error::Cancelled) if interrupted => Err(Error::Interrupted),
-            Err(Error::Cancelled) if !work.token.is_cancelled() => Err(Error::Policy(
+            Err(Error::Cancelled) if !work.token.is_cancelled() => Err(Error::Failed(
                 "the call was cancelled, but not by a cancel or an interrupt of its agent".into(),
             )),
             Err(Error::Interrupted) if !work.token.is_cancelled() => {
-                Err(Error::Policy("the call failed with another agent's interrupt".into()))
+                Err(Error::Failed("the call failed with another agent's interrupt".into()))
             }
             other => other,
         }
@@ -672,14 +672,14 @@ impl Session {
     ///
     /// If the agent is cancelled or interrupted meanwhile, or before this is called,
     /// in-flight calls are stopped, calls that had already finished keep their results, and each
-    /// call without a result gets an error result reading `cancelled`, or `interrupted` when the
-    /// runtime is shutting down; then this returns [`Error::Cancelled`], or
+    /// call without a result gets an error result reading `cancelled`, or `unknown outcome` when
+    /// the runtime is shutting down; then this returns [`Error::Cancelled`], or
     /// [`Error::Interrupted`] for an interrupt. If appending a result fails, the calls still
     /// running are stopped and this returns the [`Error::Journal`]; resuming the agent answers
     /// the calls its journal left unanswered with what their tools recover
-    /// ([`Tool::recover`](crate::Tool::recover)) or `interrupted`. Either way, the sub-agents of
-    /// every call have finished when this returns. Dropping this future aborts the calls, but
-    /// then their sub-agents are only cancelled; the agent waits for them when it finishes.
+    /// ([`Tool::recover`](crate::Tool::recover)) or `unknown outcome`. Either way, the sub-agents
+    /// of every call have finished when this returns. Dropping this future aborts the calls,
+    /// but then their sub-agents are only cancelled; the agent waits for them when it finishes.
     pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {
         self.check_consistent()?;
         self.record_interrupts(Vec::new()).await?;
@@ -771,10 +771,10 @@ impl Session {
             self.record_interrupts(left).await?;
             return Err(Error::Interrupted);
         }
-        // A shutdown is not a decision about this call; a resumed agent reads `INTERRUPTED`, as
+        // A shutdown is not a decision about this call; a resumed agent reads `UNKNOWN_OUTCOME`, as
         // for calls its journal left unanswered.
         let stopped = match self.cx.cancel_cause() {
-            Some(CancelCause::ShutDown) => INTERRUPTED,
+            Some(CancelCause::ShutDown) => UNKNOWN_OUTCOME,
             _ => "cancelled",
         };
         for call in unanswered {
@@ -894,8 +894,8 @@ impl Session {
 
 /// The error result of a tool call a shutdown cut short, or one a resumed agent's journal left
 /// unanswered. Either way the call may have run.
-pub(crate) const INTERRUPTED: &str =
-    "interrupted: the process stopped while this call ran; it may or may not have taken effect";
+pub(crate) const UNKNOWN_OUTCOME: &str =
+    "unknown outcome: the process stopped while this call ran; it may or may not have taken effect";
 
 /// The names of the tools `request` lets the model call.
 fn offered(request: &Request) -> Arc<[String]> {

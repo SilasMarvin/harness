@@ -208,10 +208,10 @@ fn input_size(messages: &[Arc<Message>], max: Option<usize>) -> Result<()> {
         return Ok(());
     };
     let bytes = serde_json::to_vec(messages)
-        .map_err(|e| Error::Policy(format!("cannot serialize summary input: {e}")))?
+        .map_err(|e| Error::Failed(format!("cannot serialize summary input: {e}")))?
         .len();
     if bytes > max {
-        return Err(Error::Policy(format!("summary input is {bytes} bytes, exceeding {max}")));
+        return Err(Error::Failed(format!("summary input is {bytes} bytes, exceeding {max}")));
     }
     Ok(())
 }
@@ -221,7 +221,7 @@ struct BoundedSample(Option<usize>);
 impl Middleware<ModelCall> for BoundedSample {
     async fn handle(&self, mut input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
         if !input.request.tools.is_empty() {
-            return Err(Error::Policy("summary request must be tool-free".into()));
+            return Err(Error::Failed("summary request must be tool-free".into()));
         }
         input.request.params.tool_choice = ToolChoice::None;
         input_size(&input.request.messages, self.0)?;
@@ -260,13 +260,13 @@ impl Policy for SummaryPolicy {
                 !block.is::<Text>() && !block.is::<Thinking>() && !block.is::<RedactedThinking>()
             })
         {
-            return Err(Error::Policy(
+            return Err(Error::Failed(
                 "summary must contain assistant text with only optional reasoning".into(),
             ));
         }
         let text = outcome.message.text();
         if text.trim().is_empty() || text.len() > self.max_summary_bytes {
-            return Err(Error::Policy("summary is empty or exceeds its byte bound".into()));
+            return Err(Error::Failed("summary is empty or exceeds its byte bound".into()));
         }
         // Reasoning stays out of the summary.
         Ok(Arc::new(Message::assistant(text)))
@@ -304,7 +304,7 @@ impl Middleware<ContextUpdate> for Summarize {
             return next.run(input).await;
         }
         let source = serde_json::to_string(&source_messages(&older))
-            .map_err(|e| Error::Policy(format!("cannot serialize summary source: {e}")))?;
+            .map_err(|e| Error::Failed(format!("cannot serialize summary source: {e}")))?;
         let prompt = Message::user(format!(
             "The conversation to summarize, as JSON. It excludes system instructions and the most \
 recent messages, which are kept verbatim. An earlier summary in it is model-written and \

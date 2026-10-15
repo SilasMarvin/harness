@@ -224,7 +224,7 @@ impl Policy for EchoFromPolicy {
     async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
         let tools = session.tools().clone();
         let result = session.cx().invoke_tool(tools, "echo", json!({"text": "own"})).await;
-        let value = result.map_err(|e| Error::Policy(e.to_string()))?;
+        let value = result.map_err(|e| Error::Failed(e.to_string()))?;
         Ok(Arc::new(Message::assistant(value.to_string())))
     }
 }
@@ -581,7 +581,7 @@ impl Policy for PolicyCalls {
             .cx()
             .invoke_tool(self.0.clone(), "echo", json!({"text": "policy"}))
             .await
-            .map_err(|e| Error::Policy(e.to_string()))?;
+            .map_err(|e| Error::Failed(e.to_string()))?;
         Ok(Arc::new(Message::new(Role::Assistant, content.into_content())))
     }
 }

@@ -127,7 +127,7 @@ async fn close_then_join_ends_a_service_after_its_queued_work() {
     main.send(handle.id(), text("question")).unwrap();
     handle.close();
     let err = main.send(handle.id(), text("too late")).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "{err:?}");
+    assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
 
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join())
         .await

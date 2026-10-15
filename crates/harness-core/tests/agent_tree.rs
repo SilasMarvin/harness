@@ -428,9 +428,9 @@ async fn cancelling_an_id_with_no_running_agent_fails() {
 
     for id in [AgentId::new(), main.id(), mailbox.id(), finished.id()] {
         let err = main.cancel(id).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
         let err = cx.cancel(id).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
     }
     harness.shutdown().await;
 }

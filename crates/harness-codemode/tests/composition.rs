@@ -603,7 +603,7 @@ impl Policy for RunsCode {
             .cx()
             .invoke_tool(self.0.clone(), "code", source)
             .await
-            .map_err(|e| Error::Policy(e.to_string()))?;
+            .map_err(|e| Error::Failed(e.to_string()))?;
         Ok(Arc::new(Message::new(harness_core::Role::Assistant, value.into_content())))
     }
 }

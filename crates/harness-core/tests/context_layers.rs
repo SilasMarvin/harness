@@ -161,7 +161,7 @@ impl Middleware<ContextUpdate> for Invalid {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-            0 => return Err(Error::Policy("hook failed".into())),
+            0 => return Err(Error::Failed("hook failed".into())),
             1 => input.messages.clear(),
             _ => {}
         }

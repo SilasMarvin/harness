@@ -157,7 +157,7 @@ impl Policy for Inspect {
                 .as_any()
                 .downcast_ref::<ToolResult>()
                 .unwrap();
-            assert_eq!(render_text(&block.content), common::INTERRUPTED);
+            assert_eq!(render_text(&block.content), common::UNKNOWN_OUTCOME);
         }
         Ok(Arc::new(Message::assistant("inspected")))
     }
@@ -277,7 +277,7 @@ impl Policy for LeaveTool {
             session.checkpoint_context(unchanged).await,
             Err(Error::UnansweredToolUses(_))
         ));
-        Err(Error::Policy("stopped before dispatch".into()))
+        Err(Error::Failed("stopped before dispatch".into()))
     }
 }
 #[tokio::test]

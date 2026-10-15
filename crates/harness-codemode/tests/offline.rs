@@ -199,7 +199,7 @@ impl Policy for RunOnce {
             .history()
             .last()
             .cloned()
-            .ok_or_else(|| Error::Policy("missing results".into()))?)
+            .ok_or_else(|| Error::Failed("missing results".into()))?)
     }
 }
 fn fixture_limits() -> Limits {
@@ -662,8 +662,8 @@ async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() 
             .downcast_ref::<ToolResult>()
             .is_some_and(|result| result.id == "code-1"
                 && result.is_error
-                && render_text(&result.content).contains("interrupted")))),
-        "shutdown did not append an interrupted outer result"
+                && render_text(&result.content).contains("unknown outcome")))),
+        "shutdown did not append an unknown-outcome outer result"
     );
     Ok(())
 }

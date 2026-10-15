@@ -48,7 +48,7 @@ pub fn subagent(
             root.display(),
         );
         let read = ReadFileTool::new(&root, ReadFileOptions::default())
-            .map_err(|e| Error::Policy(e.to_string()))?;
+            .map_err(|e| Error::Failed(e.to_string()))?;
         Ok(Agent::new(seat.provider.clone(), Arc::new(Chat::new(turns())))
             .name(format!("eng-{}", i + 1))
             .instructions(instructions)

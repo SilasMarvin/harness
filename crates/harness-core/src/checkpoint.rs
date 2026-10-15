@@ -9,7 +9,7 @@ use crate::StopReason;
 use crate::ToolResult;
 
 fn invalid(message: &str) -> Error {
-    Error::Policy(format!("invalid context checkpoint: {message}"))
+    Error::Failed(format!("invalid context checkpoint: {message}"))
 }
 
 /// Validate a closed sequence of tool calls and results, including their roles.
@@ -93,7 +93,7 @@ mod tests {
         assert!(validate(&current, &[], None).is_err(), "emptied");
         let unanswered = validate(&current, &[call("a")], None).unwrap_err();
         assert!(
-            matches!(&unanswered, Error::Policy(m) if m.starts_with("invalid context checkpoint")),
+            matches!(&unanswered, Error::Failed(m) if m.starts_with("invalid context checkpoint")),
             "an unanswered call is the replacement's fault: {unanswered:?}"
         );
         assert!(validate(&current, &[result("a")], None).is_err(), "orphaned result");

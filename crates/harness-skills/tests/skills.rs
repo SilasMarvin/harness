@@ -413,16 +413,16 @@ impl Middleware<ContextUpdate> for RefreshInstructions {
     ) -> harness_core::Result<Vec<Arc<Message>>> {
         let head =
             input.messages.first().filter(|message| message.role == Role::System).ok_or_else(
-                || harness_core::Error::Policy("expected system instructions at the head".into()),
+                || harness_core::Error::Failed("expected system instructions at the head".into()),
             )?;
         if !head.content.iter().all(|block| block.as_any().is::<Text>()) {
-            return Err(harness_core::Error::Policy("expected text system instructions".into()));
+            return Err(harness_core::Error::Failed("expected text system instructions".into()));
         }
         if head.text() != self.text {
             if self.upgrade_notice.is_some()
                 && input.messages.last().is_none_or(|message| message.role != Role::User)
             {
-                return Err(harness_core::Error::Policy(
+                return Err(harness_core::Error::Failed(
                     "expected an incoming user request".into(),
                 ));
             }

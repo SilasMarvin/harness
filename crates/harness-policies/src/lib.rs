@@ -60,7 +60,7 @@ pub use structured::StructuredOutput;
 /// A history that already ends with a finished answer, as when a finished agent is resumed with no
 /// new input, is returned without calling the model, and one ending in a reply that stopped short
 /// fails as that turn did; see [`start`]. A history with no input, empty or holding only
-/// instructions, fails with [`Error::Policy`]. An interrupt fails it with
+/// instructions, fails with [`Error::Failed`]. An interrupt fails it with
 /// [`Error::Interrupted`], and so does resuming it with no new input after one.
 #[derive(Clone, Debug)]
 pub struct Chat {
@@ -275,14 +275,14 @@ pub fn start(session: &Session) -> Start {
     Start::Pending { restored }
 }
 
-/// The [`Error::Policy`] for [`Start::NoInput`].
+/// The [`Error::Failed`] for [`Start::NoInput`].
 pub(crate) fn needs_prompt(session: &Session, policy: &str) -> Error {
     let why = if session.history().is_empty() {
         "the history is empty"
     } else {
         "the history holds only instructions"
     };
-    Error::Policy(format!("{policy} needs a prompt; {why}"))
+    Error::Failed(format!("{policy} needs a prompt; {why}"))
 }
 
 /// Builds the user message a policy appends for a delivery.

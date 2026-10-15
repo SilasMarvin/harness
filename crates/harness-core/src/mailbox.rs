@@ -360,7 +360,7 @@ pub(crate) fn reply(
     };
     let delivery = Delivery { error, ..Delivery::new(me, content, to.correlation(), None) };
     match router.deliver(requester, delivery) {
-        Err(Error::UnknownAgent(_)) => Err(Error::RequestWithdrawn),
+        Err(Error::Unreachable(_)) => Err(Error::RequestWithdrawn),
         other => other,
     }
 }
@@ -418,7 +418,7 @@ impl Route {
 /// A sender sees a closed inbox the same as a missing one: nothing at `id` accepts deliveries.
 pub(crate) fn unreachable_as_unknown(e: Error, id: AgentId) -> Error {
     match e {
-        Error::Closed => Error::UnknownAgent(id),
+        Error::Closed => Error::Unreachable(id),
         other => other,
     }
 }
@@ -570,7 +570,7 @@ impl Endpoint {
         self.inbox().try_recv()
     }
 
-    /// Send `content` to agent or endpoint `to`. Fails with [`Error::UnknownAgent`] when nothing
+    /// Send `content` to agent or endpoint `to`. Fails with [`Error::Unreachable`] when nothing
     /// at `to` accepts deliveries.
     pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
         let delivery = Delivery::new(self.id(), content, None, None);
@@ -581,7 +581,7 @@ impl Endpoint {
     /// is still received, then receiving fails with [`Error::Closed`], and later sends to `to`
     /// fail. What an agent does then is up to its policy;
     /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) stops it at once. Closing an inbox that
-    /// is already closed succeeds. Fails with [`Error::UnknownAgent`] when nothing is registered
+    /// is already closed succeeds. Fails with [`Error::Unreachable`] when nothing is registered
     /// at `to`.
     pub fn close(&self, to: AgentId) -> Result<()> {
         self.mailbox.router().close(to)
@@ -589,14 +589,14 @@ impl Endpoint {
 
     /// Cancel agent `to` and its descendants, as
     /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) does. Fails with
-    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    /// [`Error::Unreachable`] when no agent is running at `to`.
     pub fn cancel(&self, to: AgentId) -> Result<()> {
         self.mailbox.router().cancel(to)
     }
 
     /// Interrupt the work agent `to` has in progress, without ending the agent, as
     /// [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`. Fails with
-    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    /// [`Error::Unreachable`] when no agent is running at `to`.
     pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
         self.mailbox.router().interrupt(to, note)
     }
@@ -673,9 +673,9 @@ mod tests {
         let id = mailbox.id();
         drop(mailbox);
         let err = router.deliver(id, delivery("hi")).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
         let err = router.close(id).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
     }
 
     #[tokio::test]
@@ -811,7 +811,7 @@ mod tests {
         let (router, mailbox) = reserve();
         mailbox.inbox().shared.close();
         let err = router.deliver(mailbox.id(), delivery("hi")).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(id) if id == mailbox.id()), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(id) if id == mailbox.id()), "got: {err:?}");
     }
 
     #[tokio::test]
@@ -822,7 +822,7 @@ mod tests {
         closer.close(closed.id()).unwrap();
         closer.close(closed.id()).unwrap();
         let err = closer.send(closed.id(), text("late")).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(id) if id == closed.id()), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(id) if id == closed.id()), "got: {err:?}");
         assert_eq!(closed.recv().await.unwrap().text(), "queued");
         assert!(matches!(closed.recv().await, Err(Error::Closed)));
         assert!(matches!(closed.try_recv(), Err(Error::Closed)));

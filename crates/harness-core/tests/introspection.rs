@@ -222,7 +222,7 @@ impl Policy for Inbox {
         session.call(request).await?;
         let cx = session.cx().clone();
         tokio::select! {
-            _ = cx.wait_for_delivery() => return Err(Error::Policy("unexpected delivery".into())),
+            _ = cx.wait_for_delivery() => return Err(Error::Failed("unexpected delivery".into())),
             _ = self.wake.notified() => {}
         }
         self.woke.notify_one();

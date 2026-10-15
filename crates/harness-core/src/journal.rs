@@ -183,7 +183,7 @@ pub trait ConsumerCursors: Send + Sync {
 /// replaces the messages before it with its own. Pass one agent's records, as [`Journal::load`] or
 /// [`Journal::load_resume`] return them; every other event is ignored. A resume then answers
 /// any tool uses the history ends with, with the results their tools recover
-/// ([`Tool::recover`](crate::Tool::recover)) or `interrupted`, which this does not add.
+/// ([`Tool::recover`](crate::Tool::recover)) or `unknown outcome`, which this does not add.
 ///
 /// Fails with [`Error::Journal`] for messages or checkpoints of more than one agent, or a
 /// checkpoint a resume would refuse.

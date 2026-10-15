@@ -414,9 +414,9 @@ impl SqliteJournal {
     /// Remove every record of `agent`, which must be finished and not running in any runtime.
     /// Returns how many records were removed. Afterwards the journal holds nothing for `agent`:
     /// `load` is empty, `agents` omits it, and resuming or abandoning it fails with
-    /// [`Error::UnknownAgent`]. Its sub-agents are separate agents and are not removed.
+    /// [`Error::NotJournaled`]. Its sub-agents are separate agents and are not removed.
     ///
-    /// Fails with [`Error::UnknownAgent`] when the journal holds nothing for `agent`, and with
+    /// Fails with [`Error::NotJournaled`] when the journal holds nothing for `agent`, and with
     /// [`Error::Journal`] while a live journal, this one included, holds the agent (it is running)
     /// or while it is open (its last record is not its `AgentFinished`; close out an orphan with
     /// `Harness::abandon` first).
@@ -426,7 +426,7 @@ impl SqliteJournal {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
             owners.check_not_running(&tx, agent)?;
             match last_event(&tx, agent)?.as_deref() {
-                None => return Err(Error::UnknownAgent(agent)),
+                None => return Err(Error::NotJournaled(agent)),
                 Some("agent_finished") => {}
                 Some(_) => {
                     return Err(error(format!(

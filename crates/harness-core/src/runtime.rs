@@ -197,7 +197,7 @@ impl Harness {
     /// for its records. Subscribers see the `AgentFinished`.
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered in this runtime (the agent
-    /// is running or its mailbox is reserved), with [`Error::UnknownAgent`] when the journal
+    /// is running or its mailbox is reserved), with [`Error::NotJournaled`] when the journal
     /// holds nothing for `id`, with [`Error::AlreadyFinished`] when the agent is not open, and with
     /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called. With a journal
     /// several runtimes share, it fails with [`Error::Journal`] when the journal refuses to finish

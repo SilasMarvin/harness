@@ -52,7 +52,7 @@ use crate::start;
 /// ends it, after that reply if it was serving, without serving what is still queued: close the
 /// inbox, then interrupt, to finish it now. The deliveries still queued are dropped as at any
 /// finish, and their requesters fail with [`Error::NoReply`]. The errors it serves past are
-/// [`Error::Provider`], [`Error::UnexpectedStop`], [`Error::BudgetExceeded`], [`Error::Policy`],
+/// [`Error::Provider`], [`Error::UnexpectedStop`], [`Error::BudgetExceeded`], [`Error::Failed`],
 /// [`Error::UnansweredToolUses`] and [`Error::Interrupted`]. It ends once its inbox is closed and
 /// drained, or on any other error, such as cancellation, shutdown, or a journal failure. Its result
 /// is the last answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
@@ -226,7 +226,7 @@ fn can_serve_past(e: &Error) -> bool {
         Error::Provider(_)
             | Error::UnexpectedStop(_)
             | Error::BudgetExceeded { .. }
-            | Error::Policy(_)
+            | Error::Failed(_)
             | Error::UnansweredToolUses(_)
             | Error::Interrupted
     )

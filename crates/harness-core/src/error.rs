@@ -44,10 +44,10 @@ pub enum Error {
     #[error("unexpected stop reason: {0}")]
     UnexpectedStop(StopReason),
 
-    /// For policies, and for code answering a request: it cannot continue or answer. The message
-    /// says why.
-    #[error("policy error: {0}")]
-    Policy(String),
+    /// The operation cannot continue or answer: raised by core, middleware, policies, and code
+    /// answering a request. The message says why.
+    #[error("{0}")]
+    Failed(String),
 
     /// A spawn request that cannot be carried out as configured.
     #[error("invalid spawn: {0}")]
@@ -78,7 +78,7 @@ pub enum Error {
 
     /// The agent's task panicked or could not be joined.
     #[error("agent task failed: {0}")]
-    Join(String),
+    AgentTaskFailed(String),
 
     /// This agent's or endpoint's own inbox is closed: it accepts no more deliveries, or it is
     /// closed and drained. Also returned for anything this agent tries after it has finished,
@@ -87,10 +87,9 @@ pub enum Error {
     Closed,
 
     /// No agent or [`Endpoint`](crate::Endpoint) with this id is accepting deliveries: it never
-    /// existed, has finished, or its inbox is closed. Resuming or abandoning an id the journal
-    /// holds nothing for fails with it too.
+    /// existed, has finished, or its inbox is closed.
     #[error("no route to agent {0}")]
-    UnknownAgent(AgentId),
+    Unreachable(AgentId),
 
     /// An agent with this id is already running, or a mailbox reserves it.
     #[error("agent {0} is already registered")]
@@ -101,6 +100,10 @@ pub enum Error {
     /// [`Harness::resume`](crate::Harness::resume) instead, if it is open.
     #[error("the journal already holds agent {0}")]
     AlreadyJournaled(AgentId),
+
+    /// The journal holds nothing for this id, so it cannot be resumed, abandoned, or removed.
+    #[error("the journal holds nothing for agent {0}")]
+    NotJournaled(AgentId),
 
     /// The agent's last `AgentSpawned` in the journal has an `AgentFinished` after it.
     #[error("agent {0} has already finished")]
@@ -301,6 +304,11 @@ mod tests {
         assert_eq!(shown(Limit::Turns), "budget exceeded: turns limit is 2, spent 3");
         assert_eq!(shown(Limit::TurnsPerRun), "budget exceeded: turns per run limit is 2, spent 3");
         assert_eq!(shown(Limit::Other("cost".into())), "budget exceeded: cost limit is 2, spent 3");
+    }
+
+    #[test]
+    fn a_failure_displays_as_its_message() {
+        assert_eq!(Error::Failed("summary is empty".into()).to_string(), "summary is empty");
     }
 
     #[test]

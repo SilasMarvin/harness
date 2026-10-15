@@ -54,8 +54,8 @@ pub struct TaskOutput {
 /// A call a resumed parent's journal left unanswered is answered from the journal of the last
 /// sub-agent it spawned, as the call would have been: its reply once it has finished, or
 /// `sub_agent_failed` if it failed. While that sub-agent is still open, or was cancelled or shut
-/// down, the call reads `interrupted`; resume the sub-agent first, let it finish, then resume the
-/// parent.
+/// down, the call reads `unknown outcome`; resume the sub-agent first, let it finish, then resume
+/// the parent.
 pub struct TaskTool {
     name: String,
     description: String,
@@ -745,7 +745,7 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_resumed_parent_answers_interrupted_while_the_child_is_open() {
+        async fn a_resumed_parent_answers_unknown_outcome_while_the_child_is_open() {
             let journal = Arc::new(MemoryJournal::new());
             let parent = parent(&journal).await;
             let lineage = Lineage::root().child(parent);
@@ -753,7 +753,7 @@ mod tests {
 
             let (text, is_error) = resumed_result(journal, parent).await;
             assert!(is_error);
-            assert!(text.starts_with("interrupted:"), "{text}");
+            assert!(text.starts_with("unknown outcome:"), "{text}");
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -767,7 +767,7 @@ mod tests {
 
             let (text, is_error) = resumed_result(journal, parent).await;
             assert!(is_error);
-            assert!(text.starts_with("interrupted:"), "{text}");
+            assert!(text.starts_with("unknown outcome:"), "{text}");
         }
     }
 }
