@@ -351,8 +351,7 @@ impl<'a> SpawnBuilder<'a> {
         self
     }
 
-    /// Spawn the agent into a mailbox reserved with [`Harness::mailbox`](crate::Harness::mailbox)
-    /// or [`Cx::mailbox`](crate::Cx::mailbox).
+    /// Spawn the agent into a [`Mailbox`], reserved under a fresh id or a chosen one.
     /// The agent takes the mailbox's id, so sends to that id made before the spawn reach it. See
     /// [`Mailbox`] for what a failed spawn leaves and when a spawn into it fails.
     pub fn inbox(mut self, m: &'a Mailbox) -> Self {
@@ -361,8 +360,9 @@ impl<'a> SpawnBuilder<'a> {
     }
 
     /// Spawn the agent. Returns the [`AgentHandle`] for the new agent. Fails with
-    /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, and as
-    /// [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent.
+    /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, with
+    /// [`Error::AlreadyJournaled`] when the journal already holds records of the mailbox's id,
+    /// and as [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { spawner, agent, seed, inbox } = self;
         let inbox = inbox.map(Mailbox::share);

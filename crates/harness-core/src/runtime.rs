@@ -63,6 +63,13 @@ impl RuntimeShared {
         Mailbox::reserve(self.router.clone(), Some(Arc::downgrade(&self.events)))
     }
 
+    pub(crate) fn mailbox_at(&self, id: AgentId) -> Result<Mailbox> {
+        if self.is_shutting_down() {
+            return Err(Error::ShutDown);
+        }
+        Mailbox::adopt(self.router.clone(), id, Some(Arc::downgrade(&self.events)))
+    }
+
     pub(crate) fn journal(&self) -> Arc<dyn Journal> {
         self.journal.read().clone()
     }
@@ -181,6 +188,16 @@ impl Harness {
     /// Reserve an inbox under a fresh id for an agent about to be spawned. See [`Mailbox`].
     pub fn mailbox(&self) -> Mailbox {
         self.shared.mailbox()
+    }
+
+    /// Reserve an inbox under `id` for an agent about to be spawned, as
+    /// [`mailbox`](Self::mailbox) does under a fresh id. Spawning into it journals a new agent at
+    /// `id`, which fails with [`Error::AlreadyJournaled`] when the journal already holds records
+    /// of `id`; see [`Journal::append`]. Fails with [`Error::DuplicateAgent`] while `id` is
+    /// registered in this runtime, and with [`Error::ShutDown`] once
+    /// [`shutdown`](Self::shutdown) has been called.
+    pub fn mailbox_at(&self, id: AgentId) -> Result<Mailbox> {
+        self.shared.mailbox_at(id)
     }
 
     /// Register an [`Endpoint`] under a fresh id, for code outside any agent to receive

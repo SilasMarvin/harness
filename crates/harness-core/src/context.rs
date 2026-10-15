@@ -275,6 +275,12 @@ impl Cx {
         self.inner.rt.mailbox()
     }
 
+    /// Reserve an inbox under `id` for an agent this agent will spawn. See
+    /// [`Harness::mailbox_at`](crate::Harness::mailbox_at).
+    pub fn mailbox_at(&self, id: AgentId) -> Result<Mailbox> {
+        self.inner.rt.mailbox_at(id)
+    }
+
     /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
     /// [`Error::UnknownAgent`] when nothing at `to` accepts deliveries.
     pub fn send(&self, to: AgentId, content: Content) -> Result<()> {

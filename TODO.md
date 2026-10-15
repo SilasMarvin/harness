@@ -19,8 +19,6 @@ Approved in direction; each still needs its design written before code.
 - **A typed `ErrorReply`**, so a requester can tell a budget error from a cancel.
 - **Restart-surviving `Budget`**: on resume, rebuild what was spent from journaled
   `ModelCallCompleted` events.
-- **Spawn with a chosen `AgentId`**, failing when the journal already holds it, so "one agent per
-  document" can be claimed atomically across processes.
 - **Events for nested tool calls**: `Cx::invoke_tool` sends no tool-call events, so code mode's
   calls and tools calling tools reach a UI only through a custom middleware.
 - **Runtime introspection**: list live agents with name, parent, detached and idle state; say in
