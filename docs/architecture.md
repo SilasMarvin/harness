@@ -241,7 +241,7 @@ A spawn middleware may add layers to the agent it spawns, as in `req.agent = req
 Wiring it up:
 
 ```rust
-let budget = Arc::new(Budget::new().max_depth(3).max_tokens(500_000));
+let budget = Arc::new(Budget::new().max_depth(3).max_tokens(500_000, 0)); // nothing spent yet
 
 let harness = Harness::builder(journal)    // durable history
     .layer_spawn(budget.clone())            // every spawn in this runtime
