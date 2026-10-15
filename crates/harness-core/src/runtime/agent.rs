@@ -370,17 +370,17 @@ impl Terminal<Spawn> for SpawnTerminal {
             resumed: is_resumed,
             tool_use: req.tool_use,
         }));
-        match req.resumed_through {
+        match req.resumed_read {
             None => {
                 let events = std::iter::once(spawned).chain(appended_events).collect();
                 writer.record(&shared, events).await?;
             }
             // The resume's own messages are journaled only once its read is known to be current,
             // so a stale resume adds nothing to the history but its spawn and finish.
-            Some(through) => {
+            Some(read) => {
                 writer.record(&shared, vec![spawned]).await?;
                 let messages = appended_events;
-                let journaled = match check_unchanged(&shared, child_id, through).await {
+                let journaled = match check_unchanged(&shared, child_id, read).await {
                     Ok(()) if messages.is_empty() => Ok(()),
                     Ok(()) => writer.record(&shared, messages).await,
                     Err(e) => Err(e),

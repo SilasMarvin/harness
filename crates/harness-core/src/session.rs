@@ -115,7 +115,7 @@ impl Session {
         self.restored
     }
 
-    /// Every journal record of this agent, in sequence order, as
+    /// Every journal record of this agent that has not been removed, in sequence order, as
     /// [`Journal::load`](crate::Journal::load) returns them: those of earlier runs, before a
     /// resume, and of this one. A policy reads back the custom events it recorded with
     /// [`Cx::record`] with [`Record::custom`]. Empty with a [`NoopJournal`](crate::NoopJournal).

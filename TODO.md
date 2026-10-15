@@ -27,8 +27,6 @@ Approved in direction; each still needs its design written before code.
   `AgentSpawned` whether an agent is detached; an event when an interrupt lands; wait for the next
   of several agents to finish (`AgentHandle::join` takes `&mut self`, and a lagging subscription
   can drop `AgentFinished`).
-- **Journal retention**: no journal deletes or prunes records, and `Journal` has no contract for
-  removing them. Lowest priority.
 
 ## Considered and not done
 

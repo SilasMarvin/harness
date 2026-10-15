@@ -47,6 +47,14 @@ impl Record {
 /// The runtime appends each durable event when it happens and waits for `append` to return before
 /// the agent takes its next step, so an implementation must not return until the events are
 /// durable. A failed append fails the agent. Every journaled event belongs to an agent.
+///
+/// Core never removes records. A backend may offer removal, as `harness-journal-sqlite` does,
+/// provided that: sequence numbers are never reused and [`JournalRead::head`] never regresses;
+/// an agent is removed whole only once it is finished and not running; and otherwise it removes
+/// only `MessageAppended` and `ContextCheckpoint` records that precede the agent's newest
+/// `ContextCheckpoint`, so `load_resume`, [`history`] and [`is_open`] give the same result before
+/// and after. A stream running during a removal may or may not yield a removed record, and yields
+/// every other record as it would have.
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. Takes
@@ -84,18 +92,18 @@ pub trait Journal: Send + Sync {
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>>;
 }
 
-/// Optional ordered reads across every agent, for a consumer that follows the journal. Nothing in
-/// it removes records.
+/// Optional ordered reads across every agent, for a consumer that follows the journal.
 pub trait JournalRead: Journal {
-    /// A finite, ascending scan including records with `seq >= from_seq`, bounded by a committed
-    /// high-water mark captured when the stream starts. No uncommitted record may be returned.
-    /// Implementations must fetch incrementally rather than buffer the complete journal.
+    /// A finite, ascending scan of every record not removed with `seq >= from_seq`, bounded by a
+    /// committed high-water mark captured when the stream starts. No uncommitted record may be
+    /// returned. Implementations must fetch incrementally rather than buffer the complete journal.
     fn scan(&self, from_seq: u64) -> BoxStream<'static, Result<Record, Error>>;
 
-    /// The latest committed sequence, or `None` for an empty journal. Updates may coalesce;
-    /// readers recover every record through [`scan`](Self::scan), not through watch messages.
-    /// Errors must be reported here if following the head fails. Cross-process backends may
-    /// publish external commits after a documented polling delay. Values never regress.
+    /// The highest sequence committed, kept after its record is removed; `None` before the first
+    /// commit. Updates may coalesce; readers recover every record through [`scan`](Self::scan),
+    /// not through watch messages. Errors must be reported here if following the head fails.
+    /// Cross-process backends may publish external commits after a documented polling delay.
+    /// Values never regress.
     fn head(&self) -> tokio::sync::watch::Receiver<Result<Option<u64>, Error>>;
 
     /// Replay from `from_seq` (inclusive), then follow committed records without a replay/live

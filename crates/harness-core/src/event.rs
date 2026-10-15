@@ -185,7 +185,7 @@ pub struct AgentSpawned {
 /// Durable: an agent's history was replaced, by
 /// [`Session::checkpoint_context`](crate::Session::checkpoint_context). Resuming starts from the
 /// newest checkpoint and replays the messages appended after it. Earlier records stay in the
-/// journal.
+/// journal unless a backend removes them; see [`Journal`](crate::Journal).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ContextCheckpoint {
     /// The owning agent.
@@ -194,7 +194,8 @@ pub struct ContextCheckpoint {
     pub version: u32,
     /// The agent's lineage, unchanged by compaction.
     pub lineage: Lineage,
-    /// Replacement model context. Original message records remain in the journal.
+    /// Replacement model context. Original message records remain in the journal unless a
+    /// backend removes them; see [`Journal`](crate::Journal).
     pub messages: Vec<Arc<Message>>,
     /// Lifetime assistant-message count, not the count in the retained context.
     pub turn: u32,

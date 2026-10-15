@@ -158,30 +158,52 @@ fn first_lineage(records: &[Record]) -> Lineage {
 fn resume_context(records: &[Record], agent: AgentId) -> Result<Resume> {
     let Replay { history, last_reply, turn } = replay(records, Some(agent))?;
     let repair = interrupted_results(agent, &history)?.map(Arc::new);
-    let through = records.iter().map(|r| r.seq).max().unwrap_or(0);
-    Ok(Resume { history, repair, last_reply, turn, through })
+    let read = ResumeRead {
+        first: records.iter().map(|r| r.seq).min().unwrap_or(0),
+        through: records.iter().map(|r| r.seq).max().unwrap_or(0),
+    };
+    Ok(Resume { history, repair, last_reply, turn, read })
 }
 
-/// Fails if `agent`'s journal holds anything after record `through`, the last one a resume read,
-/// but the `AgentSpawned` the resume has just journaled: another runtime wrote to the agent
-/// between the resume's read and its `AgentSpawned`, so the history it read is stale.
+/// The sequences of the first and last records a resume read.
+#[derive(Clone, Copy)]
+pub(crate) struct ResumeRead {
+    first: u64,
+    through: u64,
+}
+
+/// Fails if the records a resume of `agent` reads have changed since `read`, but for the
+/// `AgentSpawned` the resume has just journaled: another runtime wrote to the agent, or its
+/// records were removed, between the resume's read and its `AgentSpawned`, so the history it read
+/// is stale.
 pub(crate) async fn check_unchanged(
     runtime: &RuntimeShared,
     agent: AgentId,
-    through: u64,
+    read: ResumeRead,
 ) -> Result<()> {
     let records = load_records(runtime, agent).await?;
-    let mut later = records.iter().filter(|r| r.seq > through);
+    let mut later = records.iter().filter(|r| r.seq > read.through);
     match (later.next(), later.next()) {
-        (Some(only), None) if matches!(*only.event, Event::AgentSpawned(_)) => Ok(()),
-        (None, _) => Err(Error::Journal(format!(
-            "agent {agent}: the journal did not return the resume's AgentSpawned after appending it"
-        ))),
-        _ => Err(Error::Journal(format!(
-            "agent {agent} was written to by another runtime while it was being resumed; resume \
-             it again"
-        ))),
+        (Some(only), None) if matches!(*only.event, Event::AgentSpawned(_)) => {}
+        (None, _) => {
+            return Err(Error::Journal(format!(
+                "agent {agent}: the journal did not return the resume's AgentSpawned after \
+                 appending it"
+            )));
+        }
+        _ => {
+            return Err(Error::Journal(format!(
+                "agent {agent} was written to by another runtime while it was being resumed; \
+                 resume it again"
+            )));
+        }
     }
+    if records.first().map(|r| r.seq) != Some(read.first) {
+        return Err(Error::Journal(format!(
+            "agent {agent}'s records were removed while it was being resumed; resume it again"
+        )));
+    }
+    Ok(())
 }
 
 /// `history` with its leading system message replaced by `instructions`, or with `instructions`
@@ -245,8 +267,7 @@ struct Resume {
     repair: Option<Arc<Message>>,
     last_reply: Option<LastReply>,
     turn: u32,
-    /// The sequence of the last record read.
-    through: u64,
+    read: ResumeRead,
 }
 
 /// Where a new agent sits in the agent tree: its lineage, the scope its own is a child of, its
@@ -283,9 +304,9 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, repair, last_reply, resumed_turn, resumed_through) = match resume {
-        Some(Resume { history, repair, last_reply, turn, through }) => {
-            (Some(history), repair, last_reply, Some(turn), Some(through))
+    let (resumed, repair, last_reply, resumed_turn, resumed_read) = match resume {
+        Some(Resume { history, repair, last_reply, turn, read }) => {
+            (Some(history), repair, last_reply, Some(turn), Some(read))
         }
         None => (None, None, None, None, None),
     };
@@ -296,7 +317,7 @@ async fn run_spawn(
         repair,
         last_reply,
         resumed_turn,
-        resumed_through,
+        resumed_read,
         lineage: parent.lineage,
         tool_use: parent.tool_use,
         live_agents,
@@ -418,8 +439,9 @@ impl<'a> ResumeBuilder<'a> {
     /// running or its mailbox is reserved), with [`Error::UnknownAgent`] when the journal holds
     /// nothing for it, and with [`Error::ShutDown`] once [`Harness::shutdown`] has been called.
     /// Also fails with [`Error::Journal`] when another runtime sharing the journal wrote to the
-    /// agent after this resume read it; the resume then journals only its `AgentSpawned` and an
-    /// `AgentFinished` holding the error, and resuming again reads the newer records.
+    /// agent, or the agent's records were removed, after this resume read it; the resume then
+    /// journals only its `AgentSpawned` and an `AgentFinished` holding the error, and resuming
+    /// again reads the newer records.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { harness, id, agent, seed } = self;
         let shared = &harness.shared;
