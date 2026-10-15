@@ -141,8 +141,6 @@ Python project; each README shows a real run.
 - [`fan-out`](examples/fan-out): a lead agent sends every message to N sub-agents at once and
   answers from their replies: read-only engineers answering a question, or engineers coding in
   separate worktrees with the pick of the best two landing.
-- [`rewind`](examples/rewind): an agent that rewinds its own context after a failed attempt and
-  keeps a one-line lesson.
 - [`core-war`](examples/core-war): two teams of agents fight over one runtime with spawn, cancel
   and interrupt.
 

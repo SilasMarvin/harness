@@ -30,12 +30,6 @@ Approved in direction; each still needs its design written before code.
 - **Journal retention**: no journal deletes or prunes records, and `Journal` has no contract for
   removing them. Lowest priority.
 
-## Open decision
-
-- **A rewind primitive with stable marks.** `checkpoint_context` works as rewind but re-journals the
-  kept prefix and cannot drop a final answer without first appending the message that follows
-  it. Worth building only if rewinding context is a pattern the library supports first-class.
-
 ## Considered and not done
 
 - Deferred: a `Content` newtype with methods in place of `Vec<Box<dyn Block>>` and its free
@@ -43,6 +37,8 @@ Approved in direction; each still needs its design written before code.
 - Deferred: one receive path in place of `Session::recv`, `Session::try_recv` and
   `Cx::wait_for_delivery`, whose wait restarts the interruptible unit only through the agent's
   own `Cx`.
+- Declined: a rewind primitive with stable marks; `checkpoint_context` already rewinds, and
+  rewinding context is not a pattern the library builds for.
 - Declined: renaming the event fields `turn` (the turn being attempted) and `tool_use` (the tool
   use id), since journaled events keep their wire format.
 - Declined: marking a tool exclusive among a turn's concurrent calls; tools that must not overlap
