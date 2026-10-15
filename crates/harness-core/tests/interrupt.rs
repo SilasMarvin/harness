@@ -973,6 +973,103 @@ async fn a_policy_waiting_for_a_delivery_starts_new_work() {
     harness.shutdown().await;
 }
 
+/// Waits until agent `id` waits for input.
+async fn waiting_for_input(harness: &Harness, id: AgentId) {
+    let waiting = || harness.live_agents().iter().any(|agent| agent.id == id && agent.idle);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !waiting() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the agent waits for input");
+}
+
+/// Waits for input until released, dropping the wait, then runs until the model answers.
+struct DropWaitThenAnswer(Arc<Notify>);
+
+#[async_trait]
+impl Policy for DropWaitThenAnswer {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "DropWaitThenAnswer".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        tokio::select! {
+            _ = session.recv() => return Err(Error::Policy("unexpected delivery".into())),
+            _ = self.0.notified() => {}
+        }
+        run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_during_a_dropped_wait_does_not_reach_the_work_after_it() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
+    let release = Arc::new(Notify::new());
+    let agent = Agent::new(provider, Arc::new(DropWaitThenAnswer(release.clone())));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    waiting_for_input(&harness, handle.id()).await;
+    handle.interrupt(None);
+    release.notify_one();
+    assert_eq!(handle.join().await.unwrap().text(), "answer");
+    harness.shutdown().await;
+}
+
+/// Closes its inbox and interrupts itself, with a note, before waiting for input with
+/// [`Session::recv`], then again before waiting with its own `Cx`; then takes the queued delivery.
+struct CloseInterruptWait;
+
+fn interrupted(result: Result<impl std::fmt::Debug>) -> Result<()> {
+    match result {
+        Err(Error::Interrupted) => Ok(()),
+        other => Err(Error::Policy(format!("expected Interrupted, got {other:?}"))),
+    }
+}
+
+#[async_trait]
+impl Policy for CloseInterruptWait {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CloseInterruptWait".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let me = session.cx().agent_id();
+        session.cx().close(me)?;
+        session.cx().interrupt(me, Some(text_content("stop")))?;
+        interrupted(session.recv().await.map(|d| d.into_content().len()))?;
+        session.cx().interrupt(me, None)?;
+        interrupted(session.cx().wait_for_delivery().await)?;
+        let delivery = session.recv().await?;
+        Ok(Arc::new(Message::new(Role::Assistant, delivery.into_content())))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_its_inbox_closed_a_wait_reports_an_interrupt_and_takes_nothing() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let mailbox = harness.mailbox();
+    let id = mailbox.id();
+    harness.endpoint().send(id, text_content("queued")).unwrap();
+    let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(CloseInterruptWait));
+    let handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "queued");
+
+    let journaled = journal.events_of(id);
+    let interrupts: Vec<bool> = journaled
+        .iter()
+        .filter_map(|e| match &**e {
+            Event::Interrupted(interrupted) => Some(interrupted.note),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(interrupts, [true, false], "both are journaled when the agent finishes");
+    assert_eq!(handle.snapshot().history.last().unwrap().text(), "stop");
+    harness.shutdown().await;
+}
+
 /// A journal that holds the append of a context checkpoint until released.
 struct GatedCheckpoints {
     inner: MemoryJournal,

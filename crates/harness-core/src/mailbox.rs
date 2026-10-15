@@ -130,7 +130,7 @@ struct InboxState {
 }
 
 impl InboxShared {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(InboxState {
                 queue: VecDeque::new(),
@@ -219,7 +219,7 @@ impl InboxShared {
         }
     }
 
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.state.lock().closed
     }
 

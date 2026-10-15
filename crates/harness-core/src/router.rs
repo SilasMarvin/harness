@@ -135,7 +135,7 @@ impl Router {
             .read()
             .values()
             .filter_map(|registered| match &registered.owner {
-                Owner::Agent(control) => Some(control.info.live()),
+                Owner::Agent(control) => Some(control.info.live(control.interrupts.waiting())),
                 _ => None,
             })
             .collect();

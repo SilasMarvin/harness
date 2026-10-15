@@ -842,19 +842,16 @@ impl Session {
 
     /// The next delivery to this agent's inbox, waiting for one. Fails with [`Error::Closed`]
     /// once the inbox is closed and drained, and with [`Error::Cancelled`] if the agent is
-    /// cancelled first. The wait starts a new unit of interruptible work: an
-    /// [`interrupt`](crate::AgentHandle::interrupt) before or during it does not reach the work
-    /// after it.
+    /// cancelled first.
+    ///
+    /// It is a wait for input: while the inbox is open, an
+    /// [`interrupt`](crate::AgentHandle::interrupt) during it does nothing, and an interrupt
+    /// before it that no session call reported is dropped, so neither reaches the work after it.
+    /// While the inbox is closed, either fails this with [`Error::Interrupted`] without taking a
+    /// delivery. It journals nothing, so it is cancel-safe: the interrupt it reports is journaled
+    /// by the next session call that appends, or when the agent finishes.
     pub async fn recv(&mut self) -> Result<Delivery> {
-        let idle = self.cx.inner.info.clone();
-        let _idle = idle.idle();
-        let delivery = tokio::select! {
-            biased;
-            _ = self.cx.inner.scope.token.cancelled() => Err(Error::Cancelled),
-            delivery = self.inbox.recv() => delivery,
-        };
-        self.cx.inner.interrupts.restart();
-        delivery
+        self.cx.wait_for_input(self.inbox.recv()).await
     }
 
     /// The next queued delivery, or `None` if nothing is queued. Fails with [`Error::Closed`]

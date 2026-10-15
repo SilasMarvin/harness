@@ -8,6 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentHandle;
+use harness_core::AgentId;
 use harness_core::ContextUpdate;
 use harness_core::ContextUpdateReq;
 use harness_core::Cx;
@@ -22,6 +23,7 @@ use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Role;
+use harness_core::Session;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
@@ -120,6 +122,18 @@ async fn journaled_interrupt(events: &mut Events) {
     while !matches!(&*events.recv().await.unwrap(), Event::Interrupted(_)) {}
 }
 
+/// Waits until agent `id` waits for input.
+async fn waiting_for_input(harness: &Harness, id: AgentId) {
+    let waiting = || harness.live_agents().iter().any(|agent| agent.id == id && agent.idle);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !waiting() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the agent waits for input");
+}
+
 /// Waits until `events` has seen `n` text deltas.
 async fn text_deltas(events: &mut Events, n: usize) {
     let mut seen = 0;
@@ -204,7 +218,7 @@ async fn collaborative_resumed_after_an_interrupt_waits_for_a_delivery() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let collaborative = agent(&provider, Collaborative::new(turns()), &hang);
     let resumed = harness.resume(handle.id(), collaborative).execute().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    waiting_for_input(&harness, resumed.id()).await;
     assert_eq!(provider.calls(), 0, "it waits for a delivery before calling the model");
     harness.endpoint().send(resumed.id(), text_content("more")).unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "done");
@@ -313,7 +327,7 @@ async fn collaborative_waits_for_a_delivery_after_an_interrupt() {
     let handle = harness.spawn(collaborative).prompt("work").execute().await.unwrap();
     hang.0.notified().await;
     handle.interrupt(None);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    waiting_for_input(&harness, handle.id()).await;
     assert_eq!(provider.calls(), 1, "it waits for a delivery before calling the model again");
 
     main.send(handle.id(), text_content("more")).unwrap();
@@ -373,6 +387,55 @@ async fn close_then_interrupt_finishes_collaborative_now() {
     harness.shutdown().await;
 }
 
+/// Runs `inner`; after its first answer, closes its own inbox and interrupts itself, as a caller's
+/// `close` then `interrupt` landing between two serves would.
+struct CloseThenInterruptAfterFirst(Chat, std::sync::atomic::AtomicBool);
+
+#[async_trait]
+impl Policy for CloseThenInterruptAfterFirst {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "CloseThenInterruptAfterFirst".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        let answer = self.0.run(session).await?;
+        if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let me = session.cx().agent_id();
+            session.cx().close(me).unwrap();
+            session.cx().interrupt(me, None).unwrap();
+        }
+        Ok(answer)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_then_interrupt_between_serves_finishes_a_service_now() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let main = harness.endpoint();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("a1"), Step::text("a2")]));
+    let inner = CloseThenInterruptAfterFirst(Chat::new(turns()), Default::default());
+    let service = Agent::new(provider.clone(), Arc::new(Service::new(Arc::new(inner))));
+    let mailbox = harness.mailbox();
+    let id = mailbox.id();
+    let q1 = main.request(id, text_content("q1"), Duration::MAX);
+    let q2 = main.request(id, text_content("q2"), Duration::MAX);
+    let spawn = async {
+        tokio::task::yield_now().await;
+        harness.spawn(service).inbox(&mailbox).execute().await.unwrap()
+    };
+    let (q1, q2, handle) = tokio::join!(q1, q2, spawn);
+
+    assert_eq!(q1.unwrap().text(), "a1");
+    assert!(matches!(q2, Err(Error::NoReply(_))), "{q2:?}");
+    assert_eq!(handle.join().await.unwrap().text(), "a1");
+    assert_eq!(provider.calls(), 1);
+    let journaled = journal.events_of(id);
+    let interrupts = journaled.iter().filter(|e| matches!(***e, Event::Interrupted(_)));
+    assert_eq!(interrupts.count(), 1, "the interrupt is journaled when the service finishes");
+    harness.shutdown().await;
+}
+
 /// Interrupts its own agent on its `n`th run, then waits until its call is stopped.
 struct InterruptOn(u32, std::sync::atomic::AtomicU32);
 
@@ -406,7 +469,7 @@ async fn collaborative_survives_an_interrupt_that_stops_build_request() {
         .layer_context(Arc::new(interrupt));
     let handle = harness.spawn(collaborative).prompt("go").execute().await.unwrap();
     journaled_interrupt(&mut events).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    waiting_for_input(&harness, handle.id()).await;
     assert_eq!(provider.calls(), 1, "it waits for a delivery");
 
     handle.close();

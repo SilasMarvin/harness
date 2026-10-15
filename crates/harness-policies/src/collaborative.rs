@@ -100,7 +100,7 @@ impl Policy for Collaborative {
             if waiting {
                 match session.cx().wait_for_delivery().await {
                     Ok(()) => {}
-                    Err(Error::Closed) => break,
+                    Err(Error::Closed | Error::Interrupted) => break,
                     Err(e) => return Err(e),
                 }
             }

@@ -49,9 +49,9 @@ use crate::start;
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
 /// on: a request it was serving is answered with an error reply holding [`Error::Interrupted`],
 /// and the service waits for the next delivery. An interrupt that lands while its inbox is closed
-/// ends it after that reply, without serving what is still queued: close the inbox, then
-/// interrupt, to finish it now. The deliveries still queued are dropped as at any finish, and
-/// their requesters fail with [`Error::NoReply`]. The errors it serves past are
+/// ends it, after that reply if it was serving, without serving what is still queued: close the
+/// inbox, then interrupt, to finish it now. The deliveries still queued are dropped as at any
+/// finish, and their requesters fail with [`Error::NoReply`]. The errors it serves past are
 /// [`Error::Provider`], [`Error::UnexpectedStop`], [`Error::BudgetExceeded`], [`Error::Policy`],
 /// [`Error::UnansweredToolUses`] and [`Error::Interrupted`]. It ends once its inbox is closed and
 /// drained, or on any other error, such as cancellation, shutdown, or a journal failure. Its result
@@ -125,7 +125,7 @@ impl Policy for Service {
         loop {
             let mut received = match session.recv().await {
                 Ok(delivery) => vec![delivery],
-                Err(Error::Closed) => break,
+                Err(Error::Closed | Error::Interrupted) => break,
                 Err(e) => return Err(e),
             };
             if self.batch_deliveries {

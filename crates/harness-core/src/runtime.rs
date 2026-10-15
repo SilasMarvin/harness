@@ -118,7 +118,7 @@ pub struct LiveAgent {
     /// Whether its policy is waiting for input: blocked in
     /// [`Session::recv`](crate::Session::recv) or its own
     /// [`Cx::wait_for_delivery`](crate::Cx::wait_for_delivery). An
-    /// [`interrupt`](AgentHandle::interrupt) does nothing then.
+    /// [`interrupt`](AgentHandle::interrupt) does nothing then, unless its inbox is closed.
     pub idle: bool,
 }
 

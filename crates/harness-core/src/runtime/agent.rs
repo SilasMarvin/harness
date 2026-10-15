@@ -171,10 +171,10 @@ impl AgentHandle {
     /// Interrupt the agent's work in progress without ending the agent, with `note`, a message
     /// for the agent's history. What the agent does then is up to its policy.
     ///
-    /// The work it interrupts is the agent's work since it last waited for input, which may span
-    /// several model replies ([`Cx::turn`] counts those). A new unit of work starts when the agent
-    /// starts, when its policy's [`Session::recv`] or [`Cx::wait_for_delivery`] returns, and when
-    /// a session call fails with [`Error::Interrupted`]. Interrupting cancels the model call,
+    /// The work it interrupts is the agent's work since it last waited for input
+    /// ([`Session::recv`], or [`Cx::wait_for_delivery`] through its own `Cx`) or since a session
+    /// call last failed with [`Error::Interrupted`], which may span several model replies
+    /// ([`Cx::turn`] counts those). Interrupting cancels the model call,
     /// context update, and tool calls the session is running for the work, as a cancel would:
     /// tool uses without a result are answered with `cancelled` results, and a model call keeps
     /// the text it had streamed as a reply stopped [`StopReason::Interrupted`](crate::StopReason),
@@ -182,19 +182,22 @@ impl AgentHandle {
     /// with [`Error::Interrupted`]; if none was, the next [`Session::call`],
     /// [`sample`](Session::sample), [`dispatch`](Session::dispatch), or
     /// [`build_request`](Session::build_request) does, after answering any tool uses left
-    /// unanswered. Journal writes already started complete.
+    /// unanswered. A wait for input that comes first drops the interrupt while the agent's inbox
+    /// is open, and fails with [`Error::Interrupted`] while it is closed. Journal writes already
+    /// started complete.
     ///
     /// The session call that fails with [`Error::Interrupted`] journals the interrupt as an
     /// [`Interrupted`](crate::Interrupted) event, after what the interrupt left and `note`, a user
-    /// message, if it has one and is not empty. A [`sample`](Session::sample) cannot append, so
-    /// the interrupt it reports is journaled by the agent's next session call that appends, or
-    /// when the agent finishes. A resumed agent reads it with [`Session::interrupted`]. Once the
-    /// work is interrupted, a further interrupt does nothing, so the first note stays.
+    /// message, if it has one and is not empty. A [`sample`](Session::sample) cannot append, and a
+    /// wait for input journals nothing, so the interrupt they report is journaled by the agent's
+    /// next session call that appends, or when the agent finishes. A resumed agent reads it with
+    /// [`Session::interrupted`]. Once the work is interrupted, a further interrupt does
+    /// nothing, so the first note stays.
     ///
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
     /// waits for them; ones that belong to the agent or are detached keep running. Does nothing
-    /// while the agent waits for input or once it has finished, and its note is dropped then, as
-    /// it is for an interrupt no session call reports.
+    /// while the agent waits for input with its inbox open, or once it has finished, and its note
+    /// is dropped then, as it is for an interrupt no session call reports.
     pub fn interrupt(&self, note: Option<Content>) {
         self.interrupts.interrupt(note);
     }

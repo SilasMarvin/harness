@@ -1,6 +1,5 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -118,14 +117,12 @@ pub(crate) struct CxInner {
     _endpoint: Option<Endpoint>,
 }
 
-/// Who an agent is: its id, its [`name`](crate::Agent::name), its ancestors, and what ends it;
-/// and whether it waits for input.
+/// Who an agent is: its id, its [`name`](crate::Agent::name), its ancestors, and what ends it.
 pub(crate) struct AgentInfo {
     pub(crate) id: AgentId,
     pub(crate) name: Option<String>,
     pub(crate) lineage: Lineage,
     pub(crate) lifetime: Lifetime,
-    pub(crate) idle: AtomicBool,
 }
 
 impl AgentInfo {
@@ -135,32 +132,18 @@ impl AgentInfo {
         lineage: Lineage,
         lifetime: Lifetime,
     ) -> Self {
-        Self { id, name, lineage, lifetime, idle: AtomicBool::new(false) }
+        Self { id, name, lineage, lifetime }
     }
 
-    /// Mark the agent idle until the returned guard drops.
-    pub(crate) fn idle(&self) -> Idle<'_> {
-        self.idle.store(true, Ordering::SeqCst);
-        Idle(&self.idle)
-    }
-
-    pub(crate) fn live(&self) -> LiveAgent {
+    /// The agent as listed, `idle` saying whether it waits for input.
+    pub(crate) fn live(&self, idle: bool) -> LiveAgent {
         LiveAgent {
             id: self.id,
             name: self.name.clone(),
             lineage: self.lineage.clone(),
             lifetime: self.lifetime,
-            idle: self.idle.load(Ordering::SeqCst),
+            idle,
         }
-    }
-}
-
-/// Clears an agent's idle mark when dropped.
-pub(crate) struct Idle<'a>(&'a AtomicBool);
-
-impl Drop for Idle<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -180,7 +163,7 @@ impl Cx {
                 info,
                 usage,
                 children: SpawnScope::new(scope.child()),
-                interrupts: Arc::new(Interrupts::new(scope.token())),
+                interrupts: Arc::new(Interrupts::new(scope.token(), inbox.clone())),
                 scope,
                 cause: OnceLock::new(),
                 events: runtime.events.clone(),
@@ -447,19 +430,38 @@ impl Cx {
 
     /// Wait until this agent's inbox holds a delivery, consuming nothing. Fails with
     /// [`Error::Closed`] once the inbox is closed and drained, and with [`Error::Cancelled`] if
-    /// this agent is cancelled first. Through the agent's own `Cx`, as its policy holds, the wait
-    /// starts a new unit of interruptible work, as [`Session::recv`](crate::Session::recv) does.
+    /// this agent is cancelled first. Through the agent's own `Cx`, as its policy holds, it is a
+    /// wait for input and fails with [`Error::Interrupted`] as
+    /// [`Session::recv`](crate::Session::recv) does.
     pub async fn wait_for_delivery(&self) -> Result<()> {
-        let _idle = self.is_agents_own().then(|| self.inner.info.idle());
-        let ready = tokio::select! {
+        let ready = self.inner.inbox.wait_for_delivery();
+        if self.is_agents_own() {
+            return self.wait_for_input(ready).await;
+        }
+        tokio::select! {
             biased;
             _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
-            ready = self.inner.inbox.wait_for_delivery() => ready,
-        };
-        if self.is_agents_own() {
-            self.inner.interrupts.restart();
+            ready = ready => ready,
         }
-        ready
+    }
+
+    /// Run `wait`, a wait of this agent's policy for input, as
+    /// [`Session::recv`](crate::Session::recv) describes.
+    pub(crate) async fn wait_for_input<T>(
+        &self,
+        wait: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let interrupts = &self.inner.interrupts;
+        let (work, _waiting) = interrupts.wait()?;
+        tokio::select! {
+            biased;
+            _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
+            _ = work.token.cancelled() => {
+                interrupts.end(&work);
+                Err(Error::Interrupted)
+            }
+            ready = wait => ready,
+        }
     }
 
     /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent, never
