@@ -24,7 +24,7 @@ Compaction belongs in context middleware, not in each policy. `Session::build_re
 
 ## Rewinding from a policy
 
-A policy may call `checkpoint_context` itself, for example to rewind: to drop a failed attempt and continue from an earlier point. The same checks apply, and one of them shapes a rewind: when the history ends in a model reply, the replacement must also end in an assistant message, so a rewind cannot simply cut a final reply off. `Session::checkpoint_context` shows the pattern: append the message that should follow the rewind, then checkpoint the kept prefix followed by that message.
+A policy may call `checkpoint_context` itself, for example to rewind: to drop a failed attempt and continue from an earlier point. The same checks apply, and one of them shapes a rewind: when the history ends in a model reply, the replacement must also end in an assistant message, so a rewind cannot cut a final reply off. `Session::checkpoint_context` shows the pattern: append the message that should follow the rewind, then checkpoint the kept prefix followed by that message.
 
 Each rewind journals the whole kept prefix again, and the message appended before it stays in the journal's transcript. An index into the history taken before a `build_request` may be stale, since `build_request` may checkpoint; find the point to rewind to by its message (`Arc::ptr_eq`) instead.
 

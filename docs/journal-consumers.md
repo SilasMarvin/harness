@@ -6,11 +6,11 @@
 
 - `scan(from_seq)` yields every record with a sequence at least `from_seq`, in order, up to the newest record committed when the scan starts. It ends there.
 - `head()` is a watch of the newest committed sequence, `None` for an empty journal. Updates may coalesce; it is a wakeup, not a way to receive records.
-- `tail(from_seq, cancel)` scans, then waits on `head` and scans again, forever. It subscribes to `head` before its first scan, so no commit falls between replay and following. A slow consumer loses nothing: it simply scans from further back. Cancelling yields one `Error::Cancelled` and ends the stream.
+- `tail(from_seq, cancel)` scans, then waits on `head` and scans again, forever. It subscribes to `head` before its first scan, so no commit falls between replay and following. A slow consumer loses nothing: it scans from further back. Cancelling yields one `Error::Cancelled` and ends the stream.
 
 Sequences are opaque: global across agents and increasing, but with no promised starting value, and possibly with gaps.
 
-Each record's `event` is an `Arc<Event>`; match it by variant. Every model call that returned is journaled as a `ModelCallCompleted` with its usage, so cost can be derived from the journal; `harness_core::usage` sums it. An `AgentInterrupted` event marks where an interrupt stopped an agent's work; when its `note` is true, the user message appended just before it is the interrupt's note. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
+Each record's `event` is an `Arc<Event>`; match it by variant. Every model call that returned is journaled as a `ModelCallCompleted` with its usage, so cost can be derived from the journal; `harness_core::usage` sums it. An `AgentInterrupted` event marks where an interrupt stopped an agent's work; when its `note` is true, the user message appended immediately before it is the interrupt's note. An event whose tag this build does not know loads as `Event::Unknown`, holding its tag and fields, and serializes back to the JSON it was read from.
 
 ## Progress: `ConsumerCursors`
 
