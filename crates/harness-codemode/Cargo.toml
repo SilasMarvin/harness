@@ -9,7 +9,7 @@ description = "A tool that runs model-written JavaScript over other tools, in Qu
 keywords = ["llm", "agent", "ai", "javascript", "quickjs"]
 categories = ["asynchronous", "development-tools", "wasm"]
 readme = "README.md"
-include = ["src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "guest.wasm", "README.md", "THIRD_PARTY_NOTICES", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "guest.wasm", "README.md", "THIRD_PARTY_NOTICES", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [dependencies]
 anyhow      = { workspace = true }
