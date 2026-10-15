@@ -121,6 +121,7 @@ impl Event {
             | Event::ContextCheckpoint(_)
             | Event::AgentFinished(_)
             | Event::MessageAppended(_)
+            | Event::ModelCallCompleted(_)
             | Event::Unknown(_) => true,
             Event::Custom(custom) => custom.durable,
             Event::ModelCallStarted(_)
@@ -131,7 +132,6 @@ impl Event {
             | Event::ToolInputDelta(_)
             | Event::ToolCallStarted(_)
             | Event::ToolCallCompleted(_)
-            | Event::ModelCallCompleted(_)
             | Event::ModelCallFailed(_)
             | Event::DeliveryDropped(_)
             | Event::Lagged(_) => false,
@@ -366,13 +366,15 @@ pub struct ToolCallCompleted {
     pub is_error: bool,
 }
 
-/// Telemetry: a model call succeeded. For a [`Session::call`](crate::Session::call) its reply has
-/// been appended; a [`Session::sample`](crate::Session::sample)'s has not.
+/// Durable: a model call succeeded. A [`Session::call`](crate::Session::call) journals it right
+/// after its reply's [`MessageAppended`], in the same append; a
+/// [`Session::sample`](crate::Session::sample) journals it alone, and appends no reply.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModelCallCompleted {
     /// The agent the event belongs to.
     pub agent: AgentId,
-    /// The model call, numbered from 1 in each run of the agent.
+    /// The model call, numbered from 1 in each run of the agent, so journaled calls of different
+    /// runs can share a number.
     pub call: u64,
     /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
     /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).

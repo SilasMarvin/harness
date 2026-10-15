@@ -15,7 +15,7 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 | `Tool` | Something the model can call, over Rust types: its input and output schemas are derived from them. A call returns a `ToolValue` (JSON, a content block such as an image, or a list of them), which the model sees as content and a program as JSON; a failed call returns one too, as a `ToolError`. |
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time, such as a remote tool. |
 | Middleware | A layer around one of four operations: spawning an agent, updating its context before a model call, calling the model, or calling a tool. |
-| `Journal` | Durable storage of each agent's durable events: its spawn, every message in its history, custom events, and its finish. Agents are resumed from it. `harness-journal-jsonl` keeps one file, which one runtime holds at a time. `harness-journal-sqlite` keeps one database that several runtimes can append to, each agent in one runtime at a time, and that [consumers](./journal-consumers.md) can follow. |
+| `Journal` | Durable storage of each agent's durable events: its spawn, every message in its history, every model call that returned, custom events, and its finish. Agents are resumed from it. `harness-journal-jsonl` keeps one file, which one runtime holds at a time. `harness-journal-sqlite` keeps one database that several runtimes can append to, each agent in one runtime at a time, and that [consumers](./journal-consumers.md) can follow. |
 | `Endpoint`, `Mailbox` | An `Endpoint` is an inbox with an id but no agent, for code such as `main` to message agents. A `Mailbox` reserves an inbox and its id for an agent not yet spawned. |
 | `Events` | A subscription to the events emitted after it was made (for logging, UIs, metrics), from `Harness::subscribe`. Can never slow an agent down; one that falls behind misses events and is told how many. |
 
@@ -146,7 +146,7 @@ flowchart LR
 ```
 
 - **Middleware chains.** Every spawn, context update, model call, and tool call goes through its chain.
-- **Writer.** Every durable event goes through the agent's single writer, one at a time: spawn, every appended message, custom events from `Cx::record`, and finish. That is why the journal and every subscription see an agent's events in the same order.
+- **Writer.** Every durable event goes through the agent's single writer, one at a time: spawn, every appended message, every completed model call (a reply's in the same append as the reply), custom events from `Cx::record`, and finish. That is why the journal and every subscription see an agent's events in the same order.
 - **Messages and telemetry.** Messages go straight to the recipient's inbox. Telemetry goes straight to the event bus, best-effort and never journaled.
 
 ## One prompt, step by step

@@ -148,9 +148,11 @@ async fn durable_events_are_journaled_in_order_and_telemetry_is_not() {
             "agent_spawned",
             "message_appended:user",
             "message_appended:assistant",
+            "model_call_completed",
             "message_appended:tool",
             "message_appended:tool",
             "message_appended:assistant",
+            "model_call_completed",
             "agent_finished",
         ]
     );
@@ -280,7 +282,11 @@ async fn subscriptions_see_each_agents_events_in_order() {
 
         let durable: Vec<String> = seen
             .into_iter()
-            .filter(|l| l.starts_with("message_appended") || l.starts_with("agent_"))
+            .filter(|l| {
+                l.starts_with("message_appended")
+                    || l.starts_with("agent_")
+                    || l == "model_call_completed"
+            })
             .collect();
         assert_eq!(durable, labels(&journal.events_of(id)), "journal order for {id}");
     }
@@ -473,12 +479,15 @@ async fn resume_keeps_the_id_and_a_second_resume_sees_everything() {
             "agent_spawned",
             "message_appended:user",
             "message_appended:assistant",
+            "model_call_completed",
             "agent_finished",
             "agent_spawned",
             "message_appended:assistant",
+            "model_call_completed",
             "agent_finished",
             "agent_spawned",
             "message_appended:assistant",
+            "model_call_completed",
             "agent_finished",
         ],
         "resumes do not re-journal history"
@@ -908,6 +917,7 @@ async fn changed_instructions_are_checkpointed_after_the_repair_of_a_crashed_dis
             "message_appended",
             "context_checkpoint",
             "message_appended",
+            "model_call_completed",
             "agent_finished"
         ]
     );
@@ -961,6 +971,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
                 "agent_spawned",
                 "message_appended:tool",
                 "message_appended:assistant",
+                "model_call_completed",
                 "agent_finished"
             ],
             "the repair is journaled under the resumed id"
@@ -1134,4 +1145,97 @@ async fn a_lagging_subscription_is_told_how_many_events_it_missed() {
     assert!(!lagged.is_empty(), "{seen:?}");
     assert!(lagged.iter().all(|(agent, _)| agent.is_none()));
     assert_eq!(seen.last().unwrap().1, "agent_finished", "the newest event survives");
+}
+
+/// Samples one reply, after making the journal fail if it holds one, and answers with it.
+struct SampleOnce {
+    fail_journal: Option<Arc<MemoryJournal>>,
+}
+
+#[async_trait]
+impl Policy for SampleOnce {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SampleOnce".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        if let Some(journal) = &self.fail_journal {
+            journal.fail_after(0);
+        }
+        Ok(session.sample(request).await?.message)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sampled_call_is_journaled() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let used = harness_core::Usage { input_tokens: 7, output_tokens: 3, ..Default::default() };
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("draft").usage(used)]));
+    let agent = Agent::new(provider, Arc::new(SampleOnce { fail_journal: None }));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let id = handle.id();
+    assert_eq!(handle.join().await.unwrap().text(), "draft");
+
+    let events = journal.events_of(id);
+    assert_eq!(
+        labels(&events),
+        ["agent_spawned", "message_appended:user", "model_call_completed", "agent_finished"]
+    );
+    let Event::ModelCallCompleted(completed) = events[2].as_ref() else { unreachable!() };
+    assert_eq!((completed.call, completed.turn, completed.usage), (1, None, used));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sample_whose_completion_is_not_journaled_fails() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("draft")]));
+    let policy = SampleOnce { fail_journal: Some(journal.clone()) };
+    let agent = Agent::new(provider.clone(), Arc::new(policy));
+    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let result = handle.join().await;
+    assert!(matches!(result, Err(Error::Journal(_))), "got: {:?}", result.map(|m| m.text()));
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(handle.usage().model_calls, 0, "a call that failed is not counted");
+    harness.shutdown().await;
+}
+
+/// A [`MemoryJournal`] that keeps the labels of each `append` call's events.
+struct Batches {
+    inner: MemoryJournal,
+    batches: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl Journal for Batches {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        self.batches.lock().unwrap().push(labels(events));
+        self.inner.append(events).await
+    }
+
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
+        self.inner.load(agent)
+    }
+
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.inner.agents()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_and_its_completion_are_one_append() {
+    let journal = Arc::new(Batches { inner: MemoryJournal::new(), batches: Default::default() });
+    let harness = Harness::builder(journal.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new(two_echo_calls()));
+    harness.spawn(tool_agent(provider)).prompt("go").execute().await.unwrap().join().await.unwrap();
+    harness.shutdown().await;
+
+    let batches = journal.batches.lock().unwrap().clone();
+    let completions: Vec<&Vec<String>> =
+        batches.iter().filter(|b| b.iter().any(|l| l == "model_call_completed")).collect();
+    let reply = ["message_appended:assistant", "model_call_completed"];
+    assert_eq!(completions, [&reply, &reply], "{batches:?}");
 }

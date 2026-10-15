@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,9 +11,11 @@ use crate::content::Message;
 use crate::content::Role;
 use crate::event::CustomEvent;
 use crate::event::Event;
+use crate::event::MessageAppended;
 use crate::id::AgentId;
 use crate::middleware::LastReply;
 use crate::middleware::Outcome;
+use crate::provider::AgentUsage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
 
@@ -41,8 +44,8 @@ impl Record {
     }
 }
 
-/// Durable storage for agents' durable events: spawn, message, and finish events, and custom events
-/// recorded with [`Cx::record`](crate::Cx::record).
+/// Durable storage for agents' durable events: spawn, message, model-call completion, and finish
+/// events, and custom events recorded with [`Cx::record`](crate::Cx::record).
 ///
 /// The runtime appends each durable event when it happens and waits for `append` to return before
 /// the agent takes its next step, so an implementation must not return until the events are
@@ -184,6 +187,36 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
     })
 }
 
+/// What the model calls recorded in `records` used: each journaled
+/// [`ModelCallCompleted`](crate::ModelCallCompleted), and for a reply journaled without one
+/// (written before model calls were journaled, or by an append that persisted only the message)
+/// the usage on its [`MessageAppended`](crate::MessageAppended). Pass records from
+/// [`Journal::load`] or [`JournalRead::scan`], of one agent or many, each agent's in sequence
+/// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
+pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
+    let mut used = AgentUsage::default();
+    // A reply's usage, until the agent's next record shows whether a completion follows it.
+    let mut replies: HashMap<AgentId, Usage> = HashMap::new();
+    for record in records {
+        let Some(agent) = record.event.agent() else { continue };
+        let reply = replies.remove(&agent);
+        if let Event::ModelCallCompleted(completed) = &*record.event {
+            used.add(completed.usage);
+            continue;
+        }
+        if let Some(usage) = reply {
+            used.add(usage);
+        }
+        if let Event::MessageAppended(MessageAppended { usage: Some(usage), .. }) = &*record.event {
+            replies.insert(agent, *usage);
+        }
+    }
+    for usage in replies.into_values() {
+        used.add(usage);
+    }
+    used
+}
+
 /// An agent's model context rebuilt from its records: its history, latest reply and lifetime turn
 /// count.
 pub(crate) struct Replay {
@@ -283,7 +316,6 @@ mod tests {
 
     use super::*;
     use crate::event::AgentFinished;
-    use crate::event::MessageAppended;
 
     #[test]
     fn unregistered_tag_loads_as_unknown_and_saves_back_unchanged() {
@@ -335,6 +367,100 @@ mod tests {
         assert_eq!(history([appended(agent), appended(agent)]).unwrap().len(), 2);
         let err = history([appended(agent), appended(AgentId::new())]).unwrap_err();
         assert!(matches!(err, Error::Journal(_)), "got: {err:?}");
+    }
+
+    fn record(event: impl Into<Event>) -> Record {
+        Record { seq: 0, ts_millis: 0, event: Arc::new(event.into()) }
+    }
+
+    fn tokens(input_tokens: u64) -> Usage {
+        Usage { input_tokens, output_tokens: 1, ..Usage::default() }
+    }
+
+    fn reply(agent: AgentId, usage: Usage) -> Record {
+        record(MessageAppended {
+            agent,
+            message: Arc::new(Message::assistant("ok")),
+            usage: Some(usage),
+            stop: Some(StopReason::EndTurn),
+        })
+    }
+
+    fn completed(agent: AgentId, turn: Option<u32>, usage: Usage) -> Record {
+        let stop = StopReason::EndTurn;
+        record(crate::ModelCallCompleted { agent, call: 1, turn, stop, usage })
+    }
+
+    fn prompt(agent: AgentId) -> Record {
+        record(MessageAppended {
+            agent,
+            message: Arc::new(Message::user("go")),
+            usage: None,
+            stop: None,
+        })
+    }
+
+    #[test]
+    fn a_reply_and_its_completion_count_once() {
+        let agent = AgentId::new();
+        let used = usage([
+            prompt(agent),
+            reply(agent, tokens(10)),
+            completed(agent, Some(1), tokens(10)),
+            completed(agent, None, tokens(100)),
+        ]);
+        assert_eq!(used.model_calls, 2);
+        assert_eq!(used.tokens, Usage { input_tokens: 110, output_tokens: 2, ..Usage::default() });
+    }
+
+    #[test]
+    fn a_reply_without_a_completion_counts_its_own_usage() {
+        let agent = AgentId::new();
+        let used = usage([prompt(agent), reply(agent, tokens(10)), prompt(agent)]);
+        assert_eq!((used.model_calls, used.tokens.total()), (1, 11));
+        let used = usage([prompt(agent), reply(agent, tokens(10))]);
+        assert_eq!(
+            (used.model_calls, used.tokens.total()),
+            (1, 11),
+            "a reply the records end with"
+        );
+    }
+
+    #[test]
+    fn interleaved_agents_pair_each_reply_with_its_own_agents_next_record() {
+        let (a, b) = (AgentId::new(), AgentId::new());
+        let used = usage([
+            reply(a, tokens(10)),
+            reply(b, tokens(20)),
+            completed(a, Some(1), tokens(10)),
+            prompt(b),
+            reply(b, tokens(30)),
+            completed(b, Some(2), tokens(30)),
+        ]);
+        assert_eq!(used.model_calls, 3);
+        assert_eq!(used.tokens.input_tokens, 60);
+    }
+
+    #[test]
+    fn a_context_checkpoint_does_not_drop_earlier_usage() {
+        let agent = AgentId::new();
+        let checkpoint = crate::ContextCheckpoint {
+            agent,
+            version: crate::ContextCheckpoint::VERSION,
+            lineage: crate::Lineage::root(),
+            messages: vec![Arc::new(Message::user("summary"))],
+            turn: 1,
+            last_stop: None,
+            last_usage: Some(tokens(1_000)),
+        };
+        let used = usage([
+            reply(agent, tokens(10)),
+            completed(agent, Some(1), tokens(10)),
+            record(checkpoint),
+            reply(agent, tokens(20)),
+            completed(agent, Some(2), tokens(20)),
+        ]);
+        assert_eq!((used.model_calls, used.tokens.input_tokens), (2, 30));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! A journal's records load and save back byte for byte: every durable event, with and without
-//! its optional fields, an event with an unknown tag, and a message holding an unknown block.
+//! its optional fields, an event with an unknown tag, and a message holding an unknown block. One
+//! reply has its model call journaled and the other, as in a journal written before model calls
+//! were journaled, does not.
 
 use futures::TryStreamExt;
 use harness_core::Event;
@@ -26,6 +28,7 @@ fn every_record_saves_back_byte_for_byte() {
             "agent_spawned",
             "message_appended",
             "message_appended",
+            "model_call_completed",
             "message_appended",
             "message_appended",
             "message_appended",
@@ -55,4 +58,20 @@ async fn the_journal_loads_every_record_unchanged() {
     records.sort_by_key(|r| r.seq);
     let saved: Vec<String> = records.iter().map(|r| serde_json::to_string(r).unwrap()).collect();
     assert_eq!(saved, FIXTURE.lines().collect::<Vec<_>>());
+}
+
+#[test]
+fn usage_counts_each_reply_once_with_or_without_its_model_call() {
+    let records = FIXTURE.lines().map(|line| serde_json::from_str::<Record>(line).unwrap());
+    let used = harness_core::usage(records);
+    assert_eq!(used.model_calls, 2);
+    assert_eq!(
+        used.tokens,
+        harness_core::Usage {
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_read_input_tokens: 3,
+            cache_creation_input_tokens: 4,
+        }
+    );
 }

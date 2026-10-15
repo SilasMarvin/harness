@@ -121,10 +121,12 @@ async fn recorded_events_are_journaled_in_the_agents_order() {
             "agent_spawned",
             "message:user",
             "message:assistant",
+            "model_call_completed",
             "checkpoint:a-0",
             "checkpoint:a-1",
             "message:tool",
             "message:assistant",
+            "model_call_completed",
             "agent_finished",
         ]
     );

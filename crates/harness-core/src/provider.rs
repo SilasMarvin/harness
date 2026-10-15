@@ -250,9 +250,15 @@ impl Usage {
             .saturating_add(self.cache_read_input_tokens)
             .saturating_add(self.cache_creation_input_tokens)
     }
+
+    /// Every input token, cached or not, plus output, saturating at `u64::MAX`.
+    pub fn total(&self) -> u64 {
+        self.total_input().saturating_add(self.output_tokens)
+    }
 }
 
-/// What one agent's model calls have used: see [`AgentHandle::usage`](crate::AgentHandle::usage).
+/// What model calls have used: one agent's, as [`AgentHandle::usage`](crate::AgentHandle::usage)
+/// reports them, or those a journal recorded, as [`usage`](crate::usage) reads them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentUsage {
     /// Model calls that returned a reply.
