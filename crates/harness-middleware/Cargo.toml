@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Standard middleware implementations for harness-core."
+readme = "README.md"
+keywords = ["llm", "agent", "ai", "middleware"]
+categories = ["asynchronous", "development-tools"]
 
 [dependencies]
 harness-core  = { workspace = true }

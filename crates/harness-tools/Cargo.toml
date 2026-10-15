@@ -5,8 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-include = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "THIRD_PARTY_NOTICES"]
+include = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "README.md", "THIRD_PARTY_NOTICES", "LICENSE-MIT", "LICENSE-APACHE"]
 description = "Reference tool implementations (read_file, write_file, edit, bash, task) for the harness runtime."
+readme = "README.md"
+keywords = ["llm", "agent", "ai", "tools", "coding-agent"]
+categories = ["asynchronous", "development-tools", "filesystem"]
 
 [dependencies]
 harness-core  = { workspace = true }

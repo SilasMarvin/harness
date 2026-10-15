@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Named instructions loaded on demand by harness agents."
+readme = "README.md"
+keywords = ["llm", "agent", "ai", "skills", "prompt"]
+categories = ["development-tools"]
 
 [dependencies]
 harness-core = { workspace = true }

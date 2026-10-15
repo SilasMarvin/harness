@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Anthropic Messages API provider for harness-core. Also compatible with Anthropic-compatible APIs like MiniMax."
+readme = "README.md"
+keywords = ["llm", "agent", "ai", "anthropic", "claude"]
+categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
 harness-core         = { workspace = true }
