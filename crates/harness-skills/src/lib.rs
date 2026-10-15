@@ -1,5 +1,5 @@
-//! Named skills for harness-core agents: descriptions in the system message, full instructions
-//! loaded on demand.
+//! Named skills for harness-core agents: descriptions in the system message, bodies loaded on
+//! demand.
 //!
 //! A [`Skills`] catalog holds [`Skill`]s, each a name, a description and a body. The agent's
 //! system message lists each skill's name and description, and the model loads a skill's body
@@ -123,14 +123,14 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
-/// Instructions advertised by a description and loaded by a stable name.
+/// A body advertised by a description and loaded by a stable name.
 #[derive(Clone, Debug)]
 pub struct Skill {
     /// Exact lookup name, unique within a catalog.
     pub name: String,
     /// What the skill does and when to use it, included in the system message.
     pub description: String,
-    /// Full instructions, returned only when the model calls `read_skill` for this name.
+    /// The skill's text, returned only when the model calls `read_skill` for this name.
     pub body: String,
 }
 
@@ -174,8 +174,8 @@ struct Description<'a> {
 
 impl Skills {
     /// Build a catalog, rejecting an empty one and blank or duplicate names. Descriptions are
-    /// rendered once in lexical name order, independent of input order. Prompt bodies are excluded
-    /// from the index.
+    /// rendered once in lexical name order, independent of input order. Bodies are excluded from
+    /// the index.
     pub fn new(skills: impl IntoIterator<Item = Skill>) -> Result<Self, BuildError> {
         let mut by_name = BTreeMap::new();
         for skill in skills {

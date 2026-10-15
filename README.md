@@ -139,7 +139,7 @@ as they stream.
 | [`harness-middleware`](crates/harness-middleware) | Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and SchemaValidation. |
 | [`harness-tools`](crates/harness-tools) | Reference tools for harness-core: reading, writing and editing files, running bash, and delegating to sub-agents. |
 | [`harness-codemode`](crates/harness-codemode) | A tool for harness-core that runs model-written JavaScript over other tools, in QuickJS on WebAssembly. |
-| [`harness-skills`](crates/harness-skills) | Named skills for harness-core agents: descriptions in the system message, full instructions loaded on demand. |
+| [`harness-skills`](crates/harness-skills) | Named skills for harness-core agents: descriptions in the system message, bodies loaded on demand. |
 | [`harness-anthropic`](crates/harness-anthropic) | A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs. |
 | [`harness-openai`](crates/harness-openai) | A harness-core provider for the OpenAI Chat Completions API and compatible APIs. |
 | [`harness-journal-jsonl`](crates/harness-journal-jsonl) | A durable harness-core journal in one JSONL file, held by one process at a time. |
