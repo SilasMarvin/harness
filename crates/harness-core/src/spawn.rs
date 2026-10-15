@@ -34,6 +34,7 @@ use crate::mailbox::Mailbox;
 use crate::middleware::LastReply;
 use crate::middleware::SpawnReq;
 use crate::middleware::compose;
+use crate::provider::UsageMeter;
 use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::Harness;
@@ -100,7 +101,8 @@ async fn spawn_from_cx(
         }
     };
     let tool_use = cx.tool_use_id().map(str::to_string);
-    let parent = Parent { lineage: cx.child_lineage(), lifetime, scope, scopes, tool_use };
+    let usage = Some(cx.inner.usage.clone());
+    let parent = Parent { lineage: cx.child_lineage(), lifetime, scope, scopes, tool_use, usage };
     run_spawn(&cx.inner.rt, agent, seed, None, parent, inbox).await
 }
 
@@ -253,14 +255,15 @@ struct Resume {
 }
 
 /// Where a new agent sits in the agent tree: its lineage, what ends it, the scope its own is a
-/// child of, its admission to the spawn scopes that wait for it, and the parent's tool use that
-/// spawned it.
+/// child of, its admission to the spawn scopes that wait for it, the parent's tool use that
+/// spawned it, and the usage of the parent it counts toward.
 struct Parent {
     lineage: Lineage,
     lifetime: Lifetime,
     scope: CancelScope,
     scopes: Vec<TaskTrackerToken>,
     tool_use: Option<String>,
+    usage: Option<Arc<UsageMeter>>,
 }
 
 impl Parent {
@@ -272,6 +275,7 @@ impl Parent {
             scope: harness.shared.root.clone(),
             scopes: Vec::new(),
             tool_use: None,
+            usage: None,
         }
     }
 }
@@ -311,6 +315,7 @@ async fn run_spawn(
         lineage: parent.lineage,
         lifetime: parent.lifetime,
         tool_use: parent.tool_use,
+        parent_usage: parent.usage,
         live_agents,
         inbox,
         parent_scope: parent.scope,

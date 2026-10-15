@@ -34,6 +34,7 @@ use crate::middleware::Next;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
 use crate::middleware::compose;
+use crate::provider::UsageMeter;
 use crate::router::AGENT_TASK;
 use crate::router::Control;
 use crate::router::Owner;
@@ -78,6 +79,8 @@ pub(crate) struct CallState {
 
 pub(crate) struct CxInner {
     pub(crate) info: Arc<AgentInfo>,
+    /// What this run's model calls have used, shared with the agent's handle.
+    pub(crate) usage: Arc<UsageMeter>,
     pub(crate) scope: CancelScope,
     /// The sub-agents it spawns, cancelled and waited for when it finishes.
     pub(crate) children: SpawnScope,
@@ -146,7 +149,8 @@ impl Drop for Idle<'_> {
 impl Cx {
     /// A `Cx` for a new agent whose turn counter starts at `turn`.
     pub(crate) fn for_agent(
-        info: AgentInfo,
+        info: Arc<AgentInfo>,
+        usage: Arc<UsageMeter>,
         turn: u32,
         scope: CancelScope,
         runtime: Arc<RuntimeShared>,
@@ -155,7 +159,8 @@ impl Cx {
     ) -> Self {
         Self {
             inner: Arc::new(CxInner {
-                info: Arc::new(info),
+                info,
+                usage,
                 children: SpawnScope::new(scope.child()),
                 interrupts: Arc::new(Interrupts::new(scope.token())),
                 scope,
@@ -572,8 +577,9 @@ impl Cx {
         let (id, inbox) = (endpoint.id(), endpoint.shared().clone());
         let scope = shared.root.child();
         let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
-        let info = AgentInfo::new(id, None, Lineage::root(), Lifetime::Detached);
-        let mut cx = Self::for_agent(info, 0, scope, shared.clone(), inbox, tool_chain);
+        let info = Arc::new(AgentInfo::new(id, None, Lineage::root(), Lifetime::Detached));
+        let usage = Arc::new(UsageMeter::new(None));
+        let mut cx = Self::for_agent(info, usage, 0, scope, shared.clone(), inbox, tool_chain);
         cx.spawn_scope = Some(cx.inner.children.clone());
         shared.router.set_owner(id, Owner::Agent(cx.control()));
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);

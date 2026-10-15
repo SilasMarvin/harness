@@ -35,6 +35,7 @@ use crate::policy::Policy;
 use crate::provider::AgentUsage;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
+use crate::provider::UsageMeter;
 use crate::router::AGENT_TASK;
 use crate::router::Owner;
 use crate::router::Router;
@@ -49,7 +50,7 @@ use crate::tool::ToolSet;
 #[derive(Clone)]
 pub struct Agent {
     pub(crate) provider: Arc<dyn Provider>,
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     pub(crate) instructions: Option<String>,
     pub(crate) tools: Vec<Arc<dyn crate::tool::DynTool>>,
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
@@ -139,12 +140,12 @@ impl Agent {
 /// [`cancel`](Self::cancel).
 #[derive(Clone)]
 pub struct AgentHandle {
-    id: AgentId,
+    info: Arc<AgentInfo>,
     scope: CancelScope,
     interrupts: Arc<Interrupts>,
     inbox: Arc<InboxShared>,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
-    usage: Arc<parking_lot::Mutex<AgentUsage>>,
+    usage: Arc<UsageMeter>,
     /// The policy's result, once the agent has finished.
     finished: watch::Receiver<Option<Result<Arc<Message>>>>,
 }
@@ -152,7 +153,12 @@ pub struct AgentHandle {
 impl AgentHandle {
     /// The agent's id.
     pub fn id(&self) -> AgentId {
-        self.id
+        self.info.id
+    }
+
+    /// The agent's [`name`](Agent::name), if it has one.
+    pub fn name(&self) -> Option<&str> {
+        self.info.name.as_deref()
     }
 
     /// Cancel the agent and its descendants.
@@ -189,10 +195,21 @@ impl AgentHandle {
     }
 
     /// What the agent's model calls have used since it was spawned or resumed: every call through
-    /// its session that returned a reply, appended or sampled, and not its sub-agents' calls. Once
-    /// [`join`](Self::join) has returned, the total.
+    /// its session that returned a reply, appended or sampled, and not its sub-agents' calls, which
+    /// [`usage_with_descendants`](Self::usage_with_descendants) adds. Once [`join`](Self::join)
+    /// has returned, the total.
     pub fn usage(&self) -> AgentUsage {
-        *self.usage.lock()
+        self.usage.own()
+    }
+
+    /// What the model calls of this agent and of every sub-agent spawned below it in this run
+    /// have used, counted as [`usage`](Self::usage) counts: detached sub-agents included, since
+    /// they keep their lineage, and helpers a middleware spawned, such as a summarizer, included.
+    /// An agent resumed into this runtime counts toward no ancestor, as it runs under the
+    /// runtime. A detached descendant still running after [`join`](Self::join) returns keeps
+    /// adding to it.
+    pub fn usage_with_descendants(&self) -> AgentUsage {
+        self.usage.with_descendants()
     }
 
     /// Close the agent's inbox, so it takes no more input: the agent still receives the
@@ -330,11 +347,14 @@ impl Terminal<Spawn> for SpawnTerminal {
         let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };
         let live = req.reservation;
         let scopes = req.scopes;
-        let usage = Arc::new(parking_lot::Mutex::new(AgentUsage::default()));
+        let usage = Arc::new(UsageMeter::new(req.parent_usage));
+        let info =
+            Arc::new(AgentInfo::new(child_id, name.clone(), req.lineage.clone(), req.lifetime));
         let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { history: Vec::new(), turn: 0 });
 
         let child_cx = Cx::for_agent(
-            AgentInfo::new(child_id, name.clone(), req.lineage.clone(), req.lifetime),
+            info.clone(),
+            usage.clone(),
             turn,
             scope.clone(),
             shared.clone(),
@@ -429,7 +449,6 @@ impl Terminal<Spawn> for SpawnTerminal {
             snapshot_tx: snap_tx,
             last_reply,
             appending: false,
-            usage: usage.clone(),
         };
 
         let (finished_tx, finished) = watch::channel(None);
@@ -468,7 +487,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         });
 
         Ok(AgentHandle {
-            id: child_id,
+            info,
             scope,
             interrupts,
             inbox: closer,

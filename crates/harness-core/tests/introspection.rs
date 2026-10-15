@@ -338,3 +338,130 @@ async fn one_clone_cancels_while_another_joins() {
     assert!(matches!(handle.join().await, Err(Error::Cancelled)));
     harness.shutdown().await;
 }
+
+/// Renames the agent it spawns, recording the name it saw before and after.
+#[derive(Default)]
+struct Rename(Mutex<Vec<(Option<String>, Option<String>)>>);
+
+#[async_trait]
+impl Middleware<Spawn> for Rename {
+    async fn handle(&self, mut req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        let before = req.name().map(str::to_string);
+        if before.is_some() {
+            req.agent = req.agent.name("renamed");
+        }
+        self.0.lock().unwrap().push((before, req.name().map(str::to_string)));
+        next.run(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_handle_reports_the_name_the_agent_was_spawned_with() {
+    let rename = Arc::new(Rename::default());
+    let harness =
+        Harness::builder(Arc::new(MemoryJournal::new())).layer_spawn(rename.clone()).build();
+    let named = harness.spawn(agent(Done).name("original")).execute().await.unwrap();
+    let unnamed = harness.spawn(agent(Done)).execute().await.unwrap();
+    assert_eq!(named.name(), Some("renamed"));
+    assert_eq!(named.clone().name(), Some("renamed"));
+    assert_eq!(unnamed.name(), None);
+    let seen = rename.0.lock().unwrap().clone();
+    let original = (Some("original".to_string()), Some("renamed".to_string()));
+    assert_eq!(seen, [original, (None, None)]);
+    harness.shutdown().await;
+}
+
+fn tokens(input_tokens: u64) -> Usage {
+    Usage { input_tokens, ..Usage::default() }
+}
+
+fn replying(text: &str, used: u64) -> Agent {
+    let step = Step::text(text).usage(tokens(used));
+    Agent::new(Arc::new(ScriptedProvider::new([step])), Arc::new(Reply))
+}
+
+/// Spawns a detached sub-agent whose model call waits for a gate, then answers with a model call
+/// of its own.
+struct SpawnDetached {
+    gate: Mutex<Option<oneshot::Receiver<()>>>,
+    detached: Arc<Mutex<Option<AgentHandle>>>,
+}
+
+#[async_trait]
+impl Policy for SpawnDetached {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SpawnDetached".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let gate = self.gate.lock().unwrap().take().unwrap();
+        let step = Step::text("late").usage(tokens(40)).after(gate.map(|_| ()));
+        let late = Agent::new(Arc::new(ScriptedProvider::new([step])), Arc::new(Reply));
+        let handle = session.cx().spawn(late, Lifetime::Detached).prompt("go").execute().await?;
+        *self.detached.lock().unwrap() = Some(handle);
+        Reply.run(session).await
+    }
+}
+
+/// Spawns one sub-agent per input agent and joins them in turn.
+struct SpawnAll(Mutex<Vec<Agent>>, Arc<Mutex<Vec<AgentId>>>);
+
+#[async_trait]
+impl DynTool for SpawnAll {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn".into(),
+            description: "Spawn sub-agents.".into(),
+            schema: json!({"type":"object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        let agents = std::mem::take(&mut *self.0.lock().unwrap());
+        for agent in agents {
+            let handle = cx.spawn(agent, Lifetime::Call).prompt("go").execute().await?;
+            self.1.lock().unwrap().push(handle.id());
+            handle.join().await?;
+        }
+        Ok(ToolValue::text("spawned"))
+    }
+}
+
+#[tokio::test]
+async fn usage_with_descendants_counts_every_sub_agent_of_this_run() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let (gate, opened) = oneshot::channel::<()>();
+    let detached = Arc::new(Mutex::new(None));
+    let spawner = SpawnDetached { gate: Mutex::new(Some(opened)), detached: detached.clone() };
+    let step = Step::text("b").usage(tokens(30));
+    let b = Agent::new(Arc::new(ScriptedProvider::new([step])), Arc::new(spawner));
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let tool = SpawnAll(Mutex::new(vec![replying("a", 20), b]), ids.clone());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c1", "spawn", json!({})).usage(tokens(10)),
+        Step::text("done").usage(tokens(5)),
+    ]));
+    let lead = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(tool));
+    let lead = harness.spawn(lead).prompt("go").execute().await.unwrap();
+    lead.join().await.unwrap();
+
+    assert_eq!((lead.usage().model_calls, lead.usage().tokens), (2, tokens(15)));
+    let total = lead.usage_with_descendants();
+    assert_eq!((total.model_calls, total.tokens), (4, tokens(65)));
+
+    gate.send(()).unwrap();
+    let late = detached.lock().unwrap().take().unwrap();
+    late.join().await.unwrap();
+    assert_eq!(late.usage_with_descendants(), late.usage());
+    let total = lead.usage_with_descendants();
+    assert_eq!((total.model_calls, total.tokens), (5, tokens(105)), "a detached grandchild counts");
+
+    let a = ids.lock().unwrap()[0];
+    let resumed = harness.resume(a, replying("again", 7)).execute().await.unwrap();
+    resumed.join().await.unwrap();
+    assert_eq!(resumed.usage_with_descendants().tokens, tokens(7));
+    assert_eq!(lead.usage_with_descendants().tokens, tokens(105), "a resumed agent counts alone");
+    harness.shutdown().await;
+}
