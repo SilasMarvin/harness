@@ -207,6 +207,46 @@ async fn collaborative_resumed_after_an_interrupt_waits_for_a_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn chat_resumed_without_input_after_an_interrupt_fails_without_calling_the_model() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([hang_step()]));
+    let chat = agent(&provider, Chat::new(turns()), &hang);
+    let mut handle = harness.spawn(chat).prompt("go").execute().await.unwrap();
+    hang.0.notified().await;
+    handle.interrupt(None);
+    assert!(matches!(handle.join().await, Err(Error::Interrupted)));
+
+    let provider = Arc::new(ScriptedProvider::new([Step::text("ran again")]));
+    let chat = agent(&provider, Chat::new(turns()), &hang);
+    let mut resumed = harness.resume(handle.id(), chat).execute().await.unwrap();
+    assert!(matches!(resumed.join().await, Err(Error::Interrupted)));
+    assert_eq!(provider.calls(), 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn structured_output_resumed_without_input_after_an_interrupt_fails_again() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let hang = Arc::new(Hang::default());
+    let structured = |provider: &Arc<ScriptedProvider>| {
+        let policy = StructuredOutput::<u32>::new(turns(), NonZeroU32::new(3).unwrap());
+        agent(provider, policy, &hang)
+    };
+    let provider = Arc::new(ScriptedProvider::new([hang_step()]));
+    let mut handle = harness.spawn(structured(&provider)).prompt("n").execute().await.unwrap();
+    hang.0.notified().await;
+    handle.interrupt(None);
+    assert!(matches!(handle.join().await, Err(Error::Interrupted)));
+
+    let provider = Arc::new(ScriptedProvider::new([Step::text("7")]));
+    let mut resumed = harness.resume(handle.id(), structured(&provider)).execute().await.unwrap();
+    assert!(matches!(resumed.join().await, Err(Error::Interrupted)));
+    assert_eq!(provider.calls(), 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn structured_output_fails_when_interrupted() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let hang = Arc::new(Hang::default());

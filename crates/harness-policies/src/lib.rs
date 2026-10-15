@@ -20,8 +20,10 @@
 //! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
 //! [`Collaborative`] back to waiting for a delivery. Each reads the history it is spawned or
 //! resumed with through [`start`] first: instructions alone are not input, a finished answer is not
-//! asked again, and, except in [`Service`], a reply that stopped short fails again. Custom policies
-//! can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
+//! asked again, and, except in [`Service`], a reply that stopped short fails again. Work an
+//! interrupt ended is not run again: resumed with no new input, [`Chat`] and [`StructuredOutput`]
+//! fail with [`Error::Interrupted`] again, and [`Service`] and [`Collaborative`] wait for a
+//! delivery. Custom policies can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
 
 mod collaborative;
 mod service;
@@ -57,7 +59,7 @@ pub use structured::StructuredOutput;
 /// new input, is returned without calling the model, and one ending in a reply that stopped short
 /// fails as that turn did; see [`start`]. A history with no input, empty or holding only
 /// instructions, fails with [`Error::Policy`]. An interrupt fails it with
-/// [`Error::Interrupted`].
+/// [`Error::Interrupted`], and so does resuming it with no new input after one.
 #[derive(Clone, Debug)]
 pub struct Chat {
     turns: Turns,
@@ -81,9 +83,8 @@ impl Policy for Chat {
             Start::NoInput => Err(needs_prompt(session, "Chat")),
             Start::Answered(answer) => Ok(answer),
             Start::Failed(stop) => Err(Error::UnexpectedStop(stop)),
-            Start::Pending { .. } | Start::Interrupted => {
-                run_until_end_turn(session, &self.turns, |_| {}).await
-            }
+            Start::Interrupted => Err(Error::Interrupted),
+            Start::Pending { .. } => run_until_end_turn(session, &self.turns, |_| {}).await,
         }
     }
 }

@@ -37,7 +37,8 @@ type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send +
 /// [`check`](Self::check). A reply wrapped in a single Markdown code fence is accepted. A reply
 /// that fails is kept in history and answered with a user message, [`REJECTED_PROMPT`] with the
 /// reason in it, and the agent continues. After `max_attempts` failed replies the agent fails with
-/// [`Error::Policy`]. An interrupt fails it with [`Error::Interrupted`].
+/// [`Error::Policy`]. An interrupt fails it with [`Error::Interrupted`], and so does resuming it
+/// with no new input after one.
 ///
 /// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message,
 /// [`SCHEMA_PROMPT`] with the schema in it, added to every request; the history does not keep it.
@@ -115,7 +116,8 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
             Start::NoInput => return Err(needs_prompt(session, "StructuredOutput")),
             Start::Answered(answer) => Some(answer),
             Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
-            Start::Pending { .. } | Start::Interrupted => None,
+            Start::Interrupted => return Err(Error::Interrupted),
+            Start::Pending { .. } => None,
         };
         let mut attempts = 0;
         loop {
