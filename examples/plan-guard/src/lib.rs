@@ -243,7 +243,7 @@ impl Guard {
             let judge = self.judge_agent(plan.steps.len());
             let reply =
                 cx.spawn(judge, Lifetime::Call).prompt(prompt).execute().await?.join().await?;
-            Ok::<_, anyhow::Error>(StructuredOutput::<Verdict>::parse(&reply)?)
+            Ok::<_, anyhow::Error>(StructuredOutput::<Verdict>::parse(&reply.text())?)
         };
         judged.await.unwrap_or_else(|e| Verdict {
             changes: vec![Change { what: "unknown: the judge failed".into(), step: None }],

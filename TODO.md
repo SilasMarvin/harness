@@ -54,6 +54,5 @@ Approved in direction; each still needs its design written before code.
 ## Smaller
 
 - Neither `Agent` nor `AgentHandle` exposes the agent's name.
-- `StructuredOutput::parse` takes a `Message`, not the `Delivery` a request returns.
 - `AgentHandle::usage` covers one agent, not its sub-agents; a lead's total needs a model
   middleware that meters every call.

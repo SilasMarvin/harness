@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
     let reply = handle.join().await?;
     harness.shutdown().await;
 
-    let itinerary = StructuredOutput::<Itinerary>::parse(&reply)?;
+    let itinerary = StructuredOutput::<Itinerary>::parse(&reply.text())?;
     println!("{}", itinerary.city);
     for (i, day) in itinerary.days.iter().enumerate() {
         println!("day {}: {} / {}", i + 1, day.morning, day.afternoon);
