@@ -451,6 +451,10 @@ impl SqliteJournal {
     /// [`history`](harness_core::history), [`is_open`](harness_core::is_open) and `load_resume`
     /// return the same for the agent before and after, and a policy still reads back what it
     /// recorded. Allowed while the agent runs.
+    ///
+    /// A reply journaled before model calls were journaled has no `ModelCallCompleted`: its usage
+    /// is only on its `MessageAppended`. Removing such replies lowers what
+    /// [`usage`](harness_core::usage) reads for the agent.
     pub async fn remove_superseded(&self, agent: AgentId) -> Result<u64, Error> {
         run(self.inner.clone(), move |_, db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;

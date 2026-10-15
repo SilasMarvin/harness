@@ -40,7 +40,10 @@ use harness_core::SpawnReq;
 /// Depth and live agents are facts of the running process, but tokens spent before a restart are
 /// not in a new `Budget`'s count. A program restarted on a journal passes them to
 /// [`max_tokens`](Self::max_tokens) as already spent, read from the journal with
-/// [`harness_core::usage`] before anything runs:
+/// [`harness_core::usage`] before anything runs. A reply journaled before model calls were
+/// journaled has its usage only on its `MessageAppended`, so removing the messages a context
+/// checkpoint supersedes from such a journal, as `SqliteJournal::remove_superseded` does, lowers
+/// what `usage` reads, and a budget rebuilt from it starts below what was spent:
 ///
 /// ```
 /// # use std::sync::Arc;
