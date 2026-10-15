@@ -154,7 +154,7 @@ async fn execute(
     trace: Arc<Trace>,
 ) -> Result<(Content, bool)> {
     let (harness, agent, journal, provider) = setup(vm, source, tools, trace.clone());
-    let mut handle = harness.spawn(agent).execute().await?;
+    let handle = harness.spawn(agent).execute().await?;
     let parent = handle.id();
     let message = tokio::time::timeout(Duration::from_secs(5), handle.join()).await??;
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
@@ -585,7 +585,7 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
         Arc::new(Once),
     )
     .tool(Arc::new(code));
-    let mut handle = harness.spawn(agent).execute().await?;
+    let handle = harness.spawn(agent).execute().await?;
     tokio::time::timeout(Duration::from_secs(5), handle.join()).await??;
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
 

@@ -42,7 +42,7 @@ async fn a_new_agent_at_a_journaled_id_is_refused_and_journals_nothing() {
 
     let mailbox = harness.mailbox_at(id).unwrap();
     assert_eq!(mailbox.id(), id);
-    let mut first = harness.spawn(waiting()).inbox(&mailbox).execute().await.unwrap();
+    let first = harness.spawn(waiting()).inbox(&mailbox).execute().await.unwrap();
     assert_eq!(first.id(), id);
     assert!(matches!(&*journal.events_of(id)[0], Event::AgentSpawned(s) if !s.resumed));
     assert!(matches!(harness.mailbox_at(id), Err(Error::DuplicateAgent(a)) if a == id));
@@ -60,7 +60,7 @@ async fn a_new_agent_at_a_journaled_id_is_refused_and_journals_nothing() {
     assert!(matches!(err, Some(Error::InvalidSpawn(_))), "the refused spawn took the mailbox");
     drop(mailbox);
 
-    let mut resumed = harness.resume(id, waiting()).execute().await.unwrap();
+    let resumed = harness.resume(id, waiting()).execute().await.unwrap();
     resumed.close();
     resumed.join().await.unwrap();
     harness.shutdown().await;
@@ -78,7 +78,7 @@ async fn of_two_runtimes_spawning_at_one_id_exactly_one_succeeds() {
         harnesses[0].spawn(waiting()).inbox(&mailboxes[0]).execute(),
         harnesses[1].spawn(waiting()).inbox(&mailboxes[1]).execute(),
     );
-    let (mut won, lost) = match (a, b) {
+    let (won, lost) = match (a, b) {
         (Ok(handle), Err(e)) | (Err(e), Ok(handle)) => (handle, e),
         (a, b) => panic!("got: {:?}, {:?}", a.map(|h| h.id()), b.map(|h| h.id())),
     };
@@ -107,7 +107,7 @@ impl Policy for SpawnAt {
         let mailbox = cx.mailbox_at(self.0)?;
         let provider = Arc::new(ScriptedProvider::new([Step::text("from the sub-agent")]));
         let agent = Agent::new(provider, Arc::new(Reply));
-        let mut handle =
+        let handle =
             cx.spawn(agent, Lifetime::Agent).inbox(&mailbox).prompt("go").execute().await?;
         handle.join().await
     }
@@ -134,13 +134,13 @@ async fn a_sub_agent_is_spawned_at_a_chosen_id() {
     let harness = Harness::builder(journal.clone()).build();
     let id = chosen();
     let lead = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(SpawnAt(id)));
-    let mut handle = harness.spawn(lead).execute().await.unwrap();
+    let handle = harness.spawn(lead).execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "from the sub-agent");
     let Event::AgentSpawned(spawned) = &*journal.events_of(id)[0] else { panic!() };
     assert_eq!(spawned.lineage.parent(), Some(handle.id()));
 
     let lead = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(SpawnAt(id)));
-    let mut again = harness.spawn(lead).execute().await.unwrap();
+    let again = harness.spawn(lead).execute().await.unwrap();
     let err = again.join().await.unwrap_err();
     assert!(matches!(err, Error::AlreadyJournaled(a) if a == id), "got: {err:?}");
     harness.shutdown().await;

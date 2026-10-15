@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -37,11 +38,13 @@ use crate::router::AGENT_TASK;
 use crate::router::Control;
 use crate::router::Owner;
 use crate::runtime::Agent;
+use crate::runtime::LiveAgent;
 use crate::runtime::RuntimeShared;
 use crate::runtime::Writer;
 use crate::runtime::run_tool_chain;
 use crate::scope::CallScope;
 use crate::scope::SpawnScope;
+use crate::spawn::Lifetime;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
@@ -74,9 +77,7 @@ pub(crate) struct CallState {
 }
 
 pub(crate) struct CxInner {
-    pub(crate) agent_id: AgentId,
-    name: Option<String>,
-    pub(crate) lineage: Lineage,
+    pub(crate) info: Arc<AgentInfo>,
     pub(crate) scope: CancelScope,
     /// The sub-agents it spawns, cancelled and waited for when it finishes.
     pub(crate) children: SpawnScope,
@@ -96,17 +97,56 @@ pub(crate) struct CxInner {
     _endpoint: Option<Endpoint>,
 }
 
-/// Who an agent is: its id, its [`name`](crate::Agent::name), and its ancestors.
-pub(crate) struct Identity {
+/// Who an agent is: its id, its [`name`](crate::Agent::name), its ancestors, and what ends it;
+/// and whether it waits for input.
+pub(crate) struct AgentInfo {
     pub(crate) id: AgentId,
     pub(crate) name: Option<String>,
     pub(crate) lineage: Lineage,
+    pub(crate) lifetime: Lifetime,
+    pub(crate) idle: AtomicBool,
+}
+
+impl AgentInfo {
+    pub(crate) fn new(
+        id: AgentId,
+        name: Option<String>,
+        lineage: Lineage,
+        lifetime: Lifetime,
+    ) -> Self {
+        Self { id, name, lineage, lifetime, idle: AtomicBool::new(false) }
+    }
+
+    /// Mark the agent idle until the returned guard drops.
+    pub(crate) fn idle(&self) -> Idle<'_> {
+        self.idle.store(true, Ordering::SeqCst);
+        Idle(&self.idle)
+    }
+
+    pub(crate) fn live(&self) -> LiveAgent {
+        LiveAgent {
+            id: self.id,
+            name: self.name.clone(),
+            lineage: self.lineage.clone(),
+            lifetime: self.lifetime,
+            idle: self.idle.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// Clears an agent's idle mark when dropped.
+pub(crate) struct Idle<'a>(&'a AtomicBool);
+
+impl Drop for Idle<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Cx {
     /// A `Cx` for a new agent whose turn counter starts at `turn`.
     pub(crate) fn for_agent(
-        Identity { id: agent_id, name, lineage }: Identity,
+        info: AgentInfo,
         turn: u32,
         scope: CancelScope,
         runtime: Arc<RuntimeShared>,
@@ -115,9 +155,7 @@ impl Cx {
     ) -> Self {
         Self {
             inner: Arc::new(CxInner {
-                agent_id,
-                name,
-                lineage,
+                info: Arc::new(info),
                 children: SpawnScope::new(scope.child()),
                 interrupts: Arc::new(Interrupts::new(scope.token())),
                 scope,
@@ -142,7 +180,11 @@ impl Cx {
 
     /// What other code can do to this agent through the router.
     pub(crate) fn control(&self) -> Control {
-        Control { scope: self.inner.scope.clone(), interrupts: self.inner.interrupts.clone() }
+        Control {
+            scope: self.inner.scope.clone(),
+            interrupts: self.inner.interrupts.clone(),
+            info: self.inner.info.clone(),
+        }
     }
 
     /// This `Cx`, for a call that `stop` stops.
@@ -221,22 +263,22 @@ impl Cx {
 
     /// This agent's id.
     pub fn agent_id(&self) -> AgentId {
-        self.inner.agent_id
+        self.inner.info.id
     }
 
     /// This agent's [`name`](crate::Agent::name), if it has one.
     pub fn agent_name(&self) -> Option<&str> {
-        self.inner.name.as_deref()
+        self.inner.info.name.as_deref()
     }
 
     /// This agent's ancestors, nearest first.
     pub fn lineage(&self) -> &Lineage {
-        &self.inner.lineage
+        &self.inner.info.lineage
     }
 
     /// The lineage of a child of this agent, which sub-agents spawned with [`Cx::spawn`] get.
     pub(crate) fn child_lineage(&self) -> Lineage {
-        self.inner.lineage.child(self.inner.agent_id)
+        self.inner.info.lineage.child(self.inner.info.id)
     }
 
     /// Turns this agent has completed, counting model replies: the assistant messages it has
@@ -289,6 +331,12 @@ impl Cx {
             None if self.inner.rt.is_shutting_down() => CancelCause::ShutDown,
             None => CancelCause::Cancelled,
         }))
+    }
+
+    /// The agents running in this agent's runtime. See
+    /// [`Harness::live_agents`](crate::Harness::live_agents).
+    pub fn live_agents(&self) -> Vec<LiveAgent> {
+        self.inner.rt.router.live_agents()
     }
 
     /// Reserve an inbox for an agent this agent will spawn. See [`Mailbox`].
@@ -372,6 +420,7 @@ impl Cx {
     /// this agent is cancelled first. Through the agent's own `Cx`, as its policy holds, the wait
     /// starts a new unit of interruptible work, as [`Session::recv`](crate::Session::recv) does.
     pub async fn wait_for_delivery(&self) -> Result<()> {
+        let _idle = self.is_agents_own().then(|| self.inner.info.idle());
         let ready = tokio::select! {
             biased;
             _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
@@ -523,8 +572,8 @@ impl Cx {
         let (id, inbox) = (endpoint.id(), endpoint.shared().clone());
         let scope = shared.root.child();
         let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
-        let identity = Identity { id, name: None, lineage: Lineage::root() };
-        let mut cx = Self::for_agent(identity, 0, scope, shared.clone(), inbox, tool_chain);
+        let info = AgentInfo::new(id, None, Lineage::root(), Lifetime::Detached);
+        let mut cx = Self::for_agent(info, 0, scope, shared.clone(), inbox, tool_chain);
         cx.spawn_scope = Some(cx.inner.children.clone());
         shared.router.set_owner(id, Owner::Agent(cx.control()));
         Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
@@ -562,8 +611,8 @@ impl Drop for InvokeCompletion {
 impl std::fmt::Debug for Cx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cx")
-            .field("agent_id", &self.inner.agent_id)
-            .field("lineage", &self.inner.lineage)
+            .field("agent_id", &self.inner.info.id)
+            .field("lineage", &self.inner.info.lineage)
             .field("turn", &self.turn())
             .finish()
     }

@@ -706,6 +706,8 @@ impl Session {
     /// [`interrupt`](crate::AgentHandle::interrupt) before or during it does not reach the work
     /// after it.
     pub async fn recv(&mut self) -> Result<Delivery> {
+        let idle = self.cx.inner.info.clone();
+        let _idle = idle.idle();
         let delivery = tokio::select! {
             biased;
             _ = self.cx.inner.scope.token.cancelled() => Err(Error::Cancelled),

@@ -17,6 +17,7 @@ use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
+use crate::spawn::Lifetime;
 
 macro_rules! events {
     ($($variant:ident = $tag:literal,)*) => {
@@ -180,6 +181,11 @@ pub struct AgentSpawned {
     /// The parent's tool use whose call spawned the agent, if a tool spawned it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use: Option<String>,
+    /// What ends the agent in this run: the [`Lifetime`] a sub-agent was spawned with, and
+    /// [`Lifetime::Detached`] for a root agent and for a resumed one, which run under the
+    /// runtime. `None` in records journaled before lifetimes were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<Lifetime>,
 }
 
 /// Durable: an agent's history was replaced, by

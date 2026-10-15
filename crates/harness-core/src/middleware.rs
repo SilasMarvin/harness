@@ -30,6 +30,7 @@ use crate::runtime::Agent;
 use crate::runtime::AgentHandle;
 use crate::runtime::LiveReservation;
 use crate::runtime::RuntimeShared;
+use crate::spawn::Lifetime;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
@@ -124,6 +125,7 @@ pub struct SpawnReq {
     pub(crate) resumed_through: Option<u64>,
     pub(crate) last_reply: Option<LastReply>,
     pub(crate) lineage: Lineage,
+    pub(crate) lifetime: Lifetime,
     pub(crate) tool_use: Option<String>,
     pub(crate) live_agents: usize,
     pub(crate) inbox: Option<Mailbox>,
@@ -139,6 +141,11 @@ impl SpawnReq {
     /// The new agent's ancestors, nearest first. Reported as `AgentSpawned::lineage`.
     pub fn lineage(&self) -> &Lineage {
         &self.lineage
+    }
+
+    /// What will end the new agent. Reported as `AgentSpawned::lifetime`.
+    pub fn lifetime(&self) -> Lifetime {
+        self.lifetime
     }
 
     /// Live agents in this runtime, counting the one being spawned. Its slot is reserved before

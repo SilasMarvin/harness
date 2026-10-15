@@ -166,6 +166,7 @@ async fn load_returns_only_that_agents_records_in_order() {
             name: None,
             resumed: false,
             tool_use: None,
+            lifetime: None,
         }))])
         .await
         .unwrap();
@@ -289,6 +290,7 @@ async fn a_new_agent_at_an_id_in_the_file_is_refused_including_after_reopen() {
             name: None,
             resumed,
             tool_use: None,
+            lifetime: None,
         }))
     };
     let agent = AgentId::new();

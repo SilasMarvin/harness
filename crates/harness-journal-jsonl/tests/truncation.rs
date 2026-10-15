@@ -31,6 +31,7 @@ fn spawned(agent: AgentId, lineage: Lineage) -> Arc<Event> {
         name: None,
         resumed: false,
         tool_use: None,
+        lifetime: None,
     }))
 }
 

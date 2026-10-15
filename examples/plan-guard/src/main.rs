@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
         shared.clone(),
         Arc::new(Terminal),
     )?;
-    let mut handle =
+    let handle =
         harness.spawn(coder).prompt(plan_guard::prompt(&args.task, &plan)).execute().await?;
     let result = handle.join().await;
     harness.shutdown().await;

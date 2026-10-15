@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
         .layer_model(Arc::new(TurnLimit::new(8)));
 
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle = harness.spawn(agent).prompt(&prompt).execute().await?;
+    let handle = harness.spawn(agent).prompt(&prompt).execute().await?;
     let reply = handle.join().await?;
     harness.shutdown().await;
 

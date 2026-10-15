@@ -120,7 +120,7 @@ pub async fn run(pairing: Pairing) -> anyhow::Result<Report> {
         ))
         .tool(Arc::new(ReadFileTool::new(repo, ReadFileOptions::default())?))
         .tool(Arc::new(TellDriver { driver: driver_inbox.id(), desk: desk.clone() }));
-    let mut navigator = harness.spawn(navigator).execute().await?;
+    let navigator = harness.spawn(navigator).execute().await?;
 
     let handoff = Handoff { repo: repo.clone(), navigator: navigator.id(), desk: desk.clone() };
     let policy = Driver { navigator: navigator.id(), desk: desk.clone(), turns: turns(40) };
@@ -132,8 +132,7 @@ pub async fn run(pairing: Pairing) -> anyhow::Result<Report> {
         .tool(Arc::new(WriteFileTool::new(repo, FileOptions::default())?))
         .tool(Arc::new(BashTool::new(repo, without_secrets())?))
         .layer_tool(Arc::new(handoff));
-    let mut driver =
-        harness.spawn(driver).prompt(&pairing.task).inbox(&driver_inbox).execute().await?;
+    let driver = harness.spawn(driver).prompt(&pairing.task).inbox(&driver_inbox).execute().await?;
     let reply = driver.join().await.map(|message| message.text());
 
     navigator.close();

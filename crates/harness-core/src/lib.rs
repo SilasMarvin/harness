@@ -86,7 +86,7 @@
 //! let agent = Agent::new(provider, Arc::new(policy)).tool(Arc::new(Adder));
 //!
 //! let harness = Harness::builder(Arc::new(NoopJournal)).build();
-//! let mut handle = harness.spawn(agent).prompt("What is 2 + 3?").execute().await?;
+//! let handle = harness.spawn(agent).prompt("What is 2 + 3?").execute().await?;
 //! assert_eq!(handle.join().await?.text(), "2 + 3 = 5");
 //! harness.shutdown().await;
 //! # Ok(())
@@ -207,6 +207,7 @@ pub use runtime::Agent;
 pub use runtime::AgentHandle;
 pub use runtime::Harness;
 pub use runtime::HarnessBuilder;
+pub use runtime::LiveAgent;
 pub use session::HistorySnapshot;
 pub use session::Session;
 pub use spawn::Lifetime;

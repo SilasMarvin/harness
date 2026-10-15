@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
         printer = printer.hide_thinking();
     }
     let printer = printer.spawn(harness.subscribe(NonZeroUsize::new(4096).unwrap()));
-    let mut em = harness.spawn(team.em()).execute().await?;
+    let em = harness.spawn(team.em()).execute().await?;
     let me = harness.endpoint();
 
     let mut first = args.task;

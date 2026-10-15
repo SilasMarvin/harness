@@ -27,6 +27,7 @@ use crate::event_bus::Events;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::journal::Record;
+use crate::lineage::Lineage;
 use crate::mailbox::Endpoint;
 use crate::mailbox::Mailbox;
 use crate::middleware::ContextUpdate;
@@ -36,6 +37,7 @@ use crate::middleware::Spawn;
 use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
 use crate::router::Router;
+use crate::spawn::Lifetime;
 
 pub(crate) struct RuntimeShared {
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
@@ -98,6 +100,26 @@ impl RuntimeShared {
         let live = self.live_agents.fetch_add(1, Ordering::SeqCst) + 1;
         (LiveReservation { live_agents: self.live_agents.clone() }, live)
     }
+}
+
+/// A running agent of this runtime, as [`Harness::live_agents`] saw it.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct LiveAgent {
+    /// Its id.
+    pub id: AgentId,
+    /// Its [`name`](Agent::name), if it has one.
+    pub name: Option<String>,
+    /// Its ancestors, nearest first; [`Lineage::parent`] is its parent.
+    pub lineage: Lineage,
+    /// What ends it. A root agent and a resumed agent run under the runtime and report
+    /// [`Lifetime::Detached`].
+    pub lifetime: Lifetime,
+    /// Whether its policy is waiting for input: blocked in
+    /// [`Session::recv`](crate::Session::recv) or its own
+    /// [`Cx::wait_for_delivery`](crate::Cx::wait_for_delivery). An
+    /// [`interrupt`](AgentHandle::interrupt) does nothing then.
+    pub idle: bool,
 }
 
 /// The journal of a runtime that has shut down: it refuses everything.
@@ -183,6 +205,14 @@ impl Harness {
     /// SQLite journal does.
     pub async fn abandon(&self, id: AgentId) -> Result<()> {
         crate::spawn::abandon(&self.shared, id).await
+    }
+
+    /// The agents running in this runtime, sorted by id. An agent is listed from when its
+    /// `AgentSpawned` is journaled until its `AgentFinished` is. The list is a snapshot: an agent
+    /// may finish, or stop being idle, as soon as it is returned. A
+    /// [`Cx::for_test`](crate::Cx::for_test) agent is listed too.
+    pub fn live_agents(&self) -> Vec<LiveAgent> {
+        self.shared.router.live_agents()
     }
 
     /// Reserve an inbox under a fresh id for an agent about to be spawned. See [`Mailbox`].

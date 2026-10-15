@@ -130,7 +130,7 @@ async fn cancelling_the_lead_cancels_its_children() {
         lead(Arc::new(ScriptedProvider::new([])), FanOut::new(n, template, Chat::new(turns())));
 
     let (harness, mut events) = harness();
-    let mut lead = harness.spawn(lead).execute().await.unwrap();
+    let lead = harness.spawn(lead).execute().await.unwrap();
     harness.endpoint().send(lead.id(), text_content("Go.")).unwrap();
     let mut sleeping = 0;
     while sleeping < n {

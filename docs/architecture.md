@@ -6,7 +6,7 @@ A picture-first tour for people new to the codebase. [`spec.md`](./spec.md) is t
 
 | Term | What it is |
 |---|---|
-| `Harness` | The runtime. Spawns agents and owns the journal, event subscriptions, message routing, and runtime-wide middleware. Everything runs in one process. |
+| `Harness` | The runtime. Spawns agents and owns the journal, event subscriptions, message routing, and runtime-wide middleware. Everything runs in one process. `live_agents` lists the agents running in it, with their name, lineage, lifetime and whether each waits for input. |
 | `Agent` | A recipe for an agent: a provider, a policy, tools, per-agent middleware, and model params. Spawning it starts a running agent with an id. |
 | `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for messages, and when it is done. |
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
@@ -259,13 +259,13 @@ let agent = Agent::new(provider, Arc::new(chat))
     .layer_model(Arc::new(TurnLimit::new(16)))              // only this agent's model calls
     .layer_tool(Arc::new(NoBash));                          // only this agent's tool calls
 
-let mut handle = harness.spawn(agent).prompt("...").execute().await?;
+let handle = harness.spawn(agent).prompt("...").execute().await?;
 let reply = handle.join().await?;
 ```
 
 ## Agents spawning agents
 
-A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, detached sub-agents aside, and so does an agent finishing: only a detached sub-agent outlives its parent. Every `Cx::spawn` names the sub-agent's `Lifetime`. `Lifetime::Call` ties it to the tool call, model call or context update whose `Cx` spawned it: it is cancelled when the call ends, and the call's result waits for it. A policy, whose own `Cx` belongs to no call, and a tool that starts a helper the agent keeps working with, spawn with `Lifetime::Agent`, so the sub-agent belongs to the agent. A tool that starts background work spawns with `Lifetime::Detached`: the sub-agent keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it.
+A tool or policy can spawn a sub-agent with `Cx::spawn`, as the reference `TaskTool` does. The sub-agent runs through the spawn chain (the runtime's layers, then its own), records its parent in its lineage, and gets a cancel token derived from its parent's. Cancelling an agent therefore cancels its whole subtree at once, detached sub-agents aside, and so does an agent finishing: only a detached sub-agent outlives its parent. Every `Cx::spawn` names the sub-agent's `Lifetime`. `Lifetime::Call` ties it to the tool call, model call or context update whose `Cx` spawned it: it is cancelled when the call ends, and the call's result waits for it. A policy, whose own `Cx` belongs to no call, and a tool that starts a helper the agent keeps working with, spawn with `Lifetime::Agent`, so the sub-agent belongs to the agent. A tool that starts background work spawns with `Lifetime::Detached`: the sub-agent keeps its lineage, and the tool use that spawned it, but runs under the runtime. The lineage is journaled, so a sub-agent resumed after a restart keeps its depth and depth limits still apply, and so is the lifetime, as `AgentSpawned::lifetime`. A resume starts from `Harness`, under the runtime rather than the parent, so cancelling the parent no longer reaches it, and its `AgentSpawned` reports `Lifetime::Detached`, as a root agent's does.
 
 ```mermaid
 flowchart LR

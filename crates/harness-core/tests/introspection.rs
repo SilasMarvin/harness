@@ -1,0 +1,340 @@
+//! Runtime introspection: live agents, the lifetime an `AgentSpawned` records, and joining
+//! handles by shared reference.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use common::ToolLoop;
+use futures::FutureExt;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+use harness_core::*;
+use harness_testing::MemoryJournal;
+use harness_testing::ScriptedProvider;
+use harness_testing::Step;
+use serde_json::Value;
+use serde_json::json;
+use tokio::sync::Notify;
+use tokio::sync::oneshot;
+
+/// Runs until cancelled.
+struct Wait;
+
+#[async_trait]
+impl Policy for Wait {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Wait".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        session.cx().cancel_token().cancelled().await;
+        Err(Error::Cancelled)
+    }
+}
+
+/// Answers at once.
+struct Done;
+
+#[async_trait]
+impl Policy for Done {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Done".into()
+    }
+
+    async fn run(&self, _session: &mut Session) -> Result<Arc<Message>> {
+        Ok(Arc::new(Message::assistant("done")))
+    }
+}
+
+fn agent(policy: impl Policy + 'static) -> Agent {
+    Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(policy))
+}
+
+const LIFETIMES: [Lifetime; 3] = [Lifetime::Call, Lifetime::Agent, Lifetime::Detached];
+
+/// Spawns a waiting sub-agent of each lifetime, named after it, then holds the call until
+/// released.
+struct SpawnEach {
+    spawned: Arc<Notify>,
+    release: Arc<Notify>,
+    ids: Arc<Mutex<Vec<(Lifetime, AgentId)>>>,
+}
+
+#[async_trait]
+impl DynTool for SpawnEach {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn".into(),
+            description: "Spawn sub-agents.".into(),
+            schema: json!({"type":"object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        for lifetime in LIFETIMES {
+            let sub = agent(Wait).name(format!("{lifetime:?}"));
+            let handle = cx.spawn(sub, lifetime).execute().await?;
+            self.ids.lock().unwrap().push((lifetime, handle.id()));
+        }
+        self.spawned.notify_one();
+        self.release.notified().await;
+        Ok(ToolValue::text("spawned"))
+    }
+}
+
+/// Records the lineage's parent and lifetime of every spawn.
+#[derive(Default)]
+struct SeenSpawns(Mutex<Vec<(Option<AgentId>, Lifetime)>>);
+
+#[async_trait]
+impl Middleware<Spawn> for SeenSpawns {
+    async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        self.0.lock().unwrap().push((req.lineage().parent(), req.lifetime()));
+        next.run(req).await
+    }
+}
+
+#[tokio::test]
+async fn live_agents_lists_each_agent_with_its_parent_name_and_lifetime() {
+    let journal = Arc::new(MemoryJournal::new());
+    let seen = Arc::new(SeenSpawns::default());
+    let harness = Harness::builder(journal.clone()).layer_spawn(seen.clone()).build();
+    let (spawned, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let tool = SpawnEach { spawned: spawned.clone(), release: release.clone(), ids: ids.clone() };
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_call("c1", "spawn", json!({})),
+        Step::text("done"),
+    ]));
+    let root = Agent::new(provider, Arc::new(ToolLoop)).name("root").tool(Arc::new(tool));
+    let root = harness.spawn(root).prompt("go").execute().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), spawned.notified()).await.unwrap();
+
+    let ids = ids.lock().unwrap().clone();
+    let live = harness.live_agents();
+    assert_eq!(live.len(), 4);
+    assert!(live.is_sorted_by_key(|agent| agent.id));
+    let entry = |id| live.iter().find(|agent| agent.id == id).unwrap();
+    let listed = entry(root.id());
+    assert_eq!(listed.name.as_deref(), Some("root"));
+    assert_eq!((listed.lineage.parent(), listed.lifetime), (None, Lifetime::Detached));
+    for (lifetime, id) in &ids {
+        let listed = entry(*id);
+        assert_eq!(listed.name, Some(format!("{lifetime:?}")));
+        assert_eq!((listed.lineage.parent(), listed.lifetime), (Some(root.id()), *lifetime));
+        assert!(!listed.idle);
+    }
+    assert_eq!(Cx::for_test(&harness).live_agents().len(), 5, "a test agent is listed too");
+
+    release.notify_one();
+    root.join().await.unwrap();
+    let detached = ids[2].1;
+    let live: Vec<AgentId> = harness.live_agents().iter().map(|agent| agent.id).collect();
+    assert_eq!(live, [detached], "an agent leaves the list once it has finished");
+    harness.endpoint().cancel(detached).unwrap();
+
+    let call = ids[0].1;
+    let resumed = harness.resume(call, agent(Done)).execute().await.unwrap();
+    resumed.join().await.unwrap();
+    harness.shutdown().await;
+
+    let lifetimes = |id| -> Vec<Option<Lifetime>> {
+        let events = journal.events_of(id);
+        let spawns = events.iter().filter_map(|event| match &**event {
+            Event::AgentSpawned(spawned) => Some(spawned.lifetime),
+            _ => None,
+        });
+        spawns.collect()
+    };
+    assert_eq!(lifetimes(root.id()), [Some(Lifetime::Detached)]);
+    for (lifetime, id) in &ids[1..] {
+        assert_eq!(lifetimes(*id), [Some(*lifetime)]);
+    }
+    assert_eq!(lifetimes(call), [Some(Lifetime::Call), Some(Lifetime::Detached)], "resumed");
+    let mut expected = vec![(None, Lifetime::Detached)];
+    expected.extend(LIFETIMES.map(|lifetime| (Some(root.id()), lifetime)));
+    expected.push((Some(root.id()), Lifetime::Detached));
+    let seen = seen.0.lock().unwrap().clone();
+    assert_eq!(seen, expected, "spawn middleware sees the lifetime");
+}
+
+/// A journal whose appends wait until released, after saying they have arrived, and then fail.
+struct HeldFailingJournal {
+    arrived: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl Journal for HeldFailingJournal {
+    async fn append(&self, _events: &[Arc<Event>]) -> Result<()> {
+        self.arrived.notify_one();
+        self.release.notified().await;
+        Err(Error::Journal("refused".into()))
+    }
+    fn load(&self, _agent: AgentId) -> futures::stream::BoxStream<'static, Result<Record>> {
+        futures::stream::empty().boxed()
+    }
+    fn agents(&self) -> futures::stream::BoxStream<'static, Result<AgentId>> {
+        futures::stream::empty().boxed()
+    }
+}
+
+#[tokio::test]
+async fn an_agent_is_not_listed_before_its_spawn_is_journaled() {
+    let journal = Arc::new(HeldFailingJournal { arrived: Notify::new(), release: Notify::new() });
+    let harness = Arc::new(Harness::builder(journal.clone()).build());
+    let spawn = tokio::spawn({
+        let harness = harness.clone();
+        async move { harness.spawn(agent(Wait)).execute().await.map(|h| h.id()) }
+    });
+    journal.arrived.notified().await;
+    assert!(harness.live_agents().is_empty(), "listed while its spawn is being journaled");
+    journal.release.notify_one();
+    assert!(matches!(spawn.await.unwrap(), Err(Error::Journal(_))));
+    assert!(harness.live_agents().is_empty());
+    harness.shutdown().await;
+}
+
+/// Waits for a delivery and answers it with a model call; then waits for input until woken, and
+/// holds until released.
+struct Inbox {
+    wake: Arc<Notify>,
+    woke: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Policy for Inbox {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Inbox".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let delivery = session.recv().await?;
+        session.push(Message::new(Role::User, clone_content(delivery.content()))).await?;
+        let request = session.build_request().await?;
+        session.call(request).await?;
+        let cx = session.cx().clone();
+        tokio::select! {
+            _ = cx.wait_for_delivery() => return Err(Error::Policy("unexpected delivery".into())),
+            _ = self.wake.notified() => {}
+        }
+        self.woke.notify_one();
+        self.release.notified().await;
+        Ok(Arc::new(Message::assistant("done")))
+    }
+}
+
+async fn idle_becomes(harness: &Harness, id: AgentId, idle: bool) {
+    let listed = || harness.live_agents().iter().any(|a| a.id == id && a.idle == idle);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !listed() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("idle never became {idle}"));
+}
+
+#[tokio::test]
+async fn an_agent_is_idle_only_while_it_waits_for_input() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let (gate, opened) = oneshot::channel::<()>();
+    let provider =
+        Arc::new(ScriptedProvider::new([Step::text("answer").after(opened.map(|_| ()))]));
+    let (wake, woke, release) =
+        (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let policy = Inbox { wake: wake.clone(), woke: woke.clone(), release: release.clone() };
+    let handle =
+        harness.spawn(Agent::new(provider.clone(), Arc::new(policy))).execute().await.unwrap();
+    let id = handle.id();
+    idle_becomes(&harness, id, true).await;
+
+    harness.endpoint().send(id, text_content("question")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while provider.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let listed = harness.live_agents();
+    assert!(!listed[0].idle, "not idle during a model call");
+    gate.send(()).unwrap();
+    idle_becomes(&harness, id, true).await;
+
+    wake.notify_one();
+    woke.notified().await;
+    assert!(!harness.live_agents()[0].idle, "a dropped wait is no longer idle");
+    release.notify_one();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+}
+
+/// Calls the model once and answers its reply.
+struct Reply;
+
+#[async_trait]
+impl Policy for Reply {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Reply".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        Ok(session.call(request).await?.message)
+    }
+}
+
+#[tokio::test]
+async fn handles_join_by_reference_in_the_order_agents_finish() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let mut gates = Vec::new();
+    let mut handles = Vec::new();
+    for i in 0..3 {
+        let (gate, opened) = oneshot::channel::<()>();
+        let step = Step::text(format!("agent {i}")).after(opened.map(|_| ()));
+        let provider = Arc::new(ScriptedProvider::new([step]));
+        let agent = Agent::new(provider, Arc::new(Reply));
+        handles.push(harness.spawn(agent).prompt("go").execute().await.unwrap());
+        gates.push(Some(gate));
+    }
+    let mut finished: FuturesUnordered<_> =
+        handles.iter().map(|h| async move { (h.id(), h.join().await) }).collect();
+    let mut order = Vec::new();
+    for i in [2, 0, 1] {
+        gates[i].take().unwrap().send(()).unwrap();
+        let (id, reply) = finished.next().await.unwrap();
+        assert_eq!(id, handles[i].id());
+        assert_eq!(reply.unwrap().text(), format!("agent {i}"));
+        order.push(i);
+    }
+    drop(finished);
+    assert_eq!(order, [2, 0, 1]);
+
+    let clone = handles[0].clone();
+    assert_eq!(clone.join().await.unwrap().text(), handles[0].join().await.unwrap().text());
+    let joined = handles[1].join().now_or_never().expect("a finished join returns at once");
+    assert_eq!(joined.unwrap().text(), "agent 1");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_clone_cancels_while_another_joins() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let handle = harness.spawn(agent(Wait)).execute().await.unwrap();
+    let joiner = handle.clone();
+    let joined = tokio::spawn(async move { joiner.join().await });
+    tokio::task::yield_now().await;
+    handle.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), joined).await.unwrap().unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)), "got: {result:?}");
+    assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+    harness.shutdown().await;
+}

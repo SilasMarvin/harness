@@ -9,6 +9,8 @@
 use std::sync::Arc;
 
 use futures::TryStreamExt;
+use serde::Deserialize;
+use serde::Serialize;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::cancel::CancelScope;
@@ -41,7 +43,8 @@ use crate::session::INTERRUPTED;
 
 /// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
 /// Cancelling the spawning agent cancels a sub-agent of any lifetime but `Detached`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Lifetime {
     /// The call the `Cx` was handed to: a tool call, model call or context update. When the call
     /// ends, the sub-agent is cancelled, and the call's result waits until it has finished. An
@@ -50,9 +53,9 @@ pub enum Lifetime {
     Call,
     /// The spawning agent, which cancels the sub-agent and waits for it when it finishes.
     Agent,
-    /// The runtime, as a resumed agent runs: the sub-agent keeps its place in the tree (its
-    /// lineage names its parent) but outlives the call and the agent that spawned it, and only
-    /// its own cancel or shutdown stops it.
+    /// The runtime: the sub-agent keeps its place in the tree (its lineage names its parent) but
+    /// outlives the call and the agent that spawned it, and only its own cancel or shutdown stops
+    /// it. A root agent and a resumed agent run this way.
     Detached,
 }
 
@@ -97,7 +100,7 @@ async fn spawn_from_cx(
         }
     };
     let tool_use = cx.tool_use_id().map(str::to_string);
-    let parent = Parent { lineage: cx.child_lineage(), scope, scopes, tool_use };
+    let parent = Parent { lineage: cx.child_lineage(), lifetime, scope, scopes, tool_use };
     run_spawn(&cx.inner.rt, agent, seed, None, parent, inbox).await
 }
 
@@ -249,10 +252,12 @@ struct Resume {
     through: u64,
 }
 
-/// Where a new agent sits in the agent tree: its lineage, the scope its own is a child of, its
-/// admission to the spawn scopes that wait for it, and the parent's tool use that spawned it.
+/// Where a new agent sits in the agent tree: its lineage, what ends it, the scope its own is a
+/// child of, its admission to the spawn scopes that wait for it, and the parent's tool use that
+/// spawned it.
 struct Parent {
     lineage: Lineage,
+    lifetime: Lifetime,
     scope: CancelScope,
     scopes: Vec<TaskTrackerToken>,
     tool_use: Option<String>,
@@ -261,7 +266,13 @@ struct Parent {
 impl Parent {
     /// A place under `harness`'s runtime, with `lineage`.
     fn root(harness: &Harness, lineage: Lineage) -> Self {
-        Self { lineage, scope: harness.shared.root.clone(), scopes: Vec::new(), tool_use: None }
+        Self {
+            lineage,
+            lifetime: Lifetime::Detached,
+            scope: harness.shared.root.clone(),
+            scopes: Vec::new(),
+            tool_use: None,
+        }
     }
 }
 
@@ -298,6 +309,7 @@ async fn run_spawn(
         resumed_turn,
         resumed_through,
         lineage: parent.lineage,
+        lifetime: parent.lifetime,
         tool_use: parent.tool_use,
         live_agents,
         inbox,

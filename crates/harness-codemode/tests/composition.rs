@@ -230,7 +230,7 @@ async fn execute(
 ) -> Result<(Arc<Message>, Arc<MemoryJournal>)> {
     let journal = Arc::new(MemoryJournal::new());
     let harness = harness(trace, &journal, rewrite);
-    let mut handle = harness.spawn(agent(provider, trace, tools)).execute().await?;
+    let handle = harness.spawn(agent(provider, trace, tools)).execute().await?;
     let result = tokio::time::timeout(Duration::from_secs(5), handle.join()).await?;
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
     let message = result?;
@@ -490,7 +490,7 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
     ])]));
     let journal = Arc::new(MemoryJournal::new());
     let harness = harness(&trace, &journal, false);
-    let mut handle = harness.spawn(agent(&provider, &trace, vec![a, b])).execute().await?;
+    let handle = harness.spawn(agent(&provider, &trace, vec![a, b])).execute().await?;
     tokio::time::timeout(Duration::from_secs(2), barrier.wait()).await?;
     ensure!(trace.active.load(Ordering::SeqCst) == 2, "both scoped native calls did not start");
     handle.cancel();
@@ -537,7 +537,7 @@ async fn subscribers_see_each_program_call_under_the_code_call() -> Result<()> {
     let journal = Arc::new(MemoryJournal::new());
     let harness = harness(&trace, &journal, false);
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let mut handle = harness.spawn(agent(&provider, &trace, vec![code])).execute().await?;
+    let handle = harness.spawn(agent(&provider, &trace, vec![code])).execute().await?;
     let message = tokio::time::timeout(Duration::from_secs(5), handle.join()).await??;
     let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
     let shown = common::shown(&result.content);

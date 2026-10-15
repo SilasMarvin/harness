@@ -4,15 +4,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::FutureExt;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 use super::call::ContextUpdateTerminal;
 use super::panic_message;
 use crate::cancel::CancelScope;
 use crate::content::Message;
 use crate::content::Role;
+use crate::context::AgentInfo;
 use crate::context::Cx;
-use crate::context::Identity;
 use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
@@ -135,8 +134,10 @@ impl Agent {
     }
 }
 
-/// A spawned agent. Dropping the handle leaves the agent running and reachable by its id;
-/// stop it with [`close`](Self::close) or [`cancel`](Self::cancel).
+/// A spawned agent. Cheap to clone; clones control the same agent. Dropping every handle leaves
+/// the agent running and reachable by its id; stop it with [`close`](Self::close) or
+/// [`cancel`](Self::cancel).
+#[derive(Clone)]
 pub struct AgentHandle {
     id: AgentId,
     scope: CancelScope,
@@ -144,12 +145,8 @@ pub struct AgentHandle {
     inbox: Arc<InboxShared>,
     snapshot_rx: watch::Receiver<HistorySnapshot>,
     usage: Arc<parking_lot::Mutex<AgentUsage>>,
-    join: Join,
-}
-
-enum Join {
-    Running(JoinHandle<Result<Arc<Message>>>),
-    Done(Result<Arc<Message>>),
+    /// The policy's result, once the agent has finished.
+    finished: watch::Receiver<Option<Result<Arc<Message>>>>,
 }
 
 impl AgentHandle {
@@ -209,24 +206,40 @@ impl AgentHandle {
         self.inbox.close();
     }
 
-    /// Wait for the agent to finish and return its policy's result. Once it has, every later
-    /// call returns the same result at once.
+    /// Wait for the agent to finish and return its policy's result. Every call, on this handle
+    /// or a clone, returns the same result once the agent has finished. Fails with
+    /// [`Error::Join`] if the agent's task ended without a result, as when the Tokio runtime
+    /// running it shut down.
     ///
     /// Cancel-safe: if this future is dropped, as when a timeout around it expires, the handle
-    /// still works, so the caller can [`cancel`](Self::cancel) the agent or join again.
+    /// still works, so the caller can [`cancel`](Self::cancel) the agent or join again. Another
+    /// task may cancel the agent through a clone while this one joins.
     ///
     /// Joining leaves the inbox open, so agents can keep messaging each other while they are
     /// joined. An agent whose policy runs until its inbox closes, such as one serving deliveries,
     /// finishes only after its inbox is closed or it is cancelled.
-    pub async fn join(&mut self) -> Result<Arc<Message>> {
-        if let Join::Running(task) = &mut self.join {
-            let result = task.await.unwrap_or_else(|e| Err(Error::Join(e.to_string())));
-            self.join = Join::Done(result);
-        }
-        match &self.join {
-            Join::Done(result) => result.clone(),
-            Join::Running(_) => unreachable!("a finished join is stored"),
-        }
+    ///
+    /// To handle whichever of several agents finishes next:
+    ///
+    /// ```no_run
+    /// # async fn next(handles: Vec<harness_core::AgentHandle>) {
+    /// use futures::StreamExt;
+    /// use futures::stream::FuturesUnordered;
+    ///
+    /// let mut finished: FuturesUnordered<_> =
+    ///     handles.iter().map(|h| async move { (h.id(), h.join().await) }).collect();
+    /// while let Some((id, result)) = finished.next().await {
+    ///     println!("{id}: {:?}", result.map(|message| message.text()));
+    /// }
+    /// # }
+    /// ```
+    pub async fn join(&self) -> Result<Arc<Message>> {
+        let mut finished = self.finished.clone();
+        let result = finished.wait_for(Option::is_some).await.map(|result| result.clone());
+        result
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Err(Error::Join("the agent's task ended without a result".into())))
     }
 }
 
@@ -321,14 +334,13 @@ impl Terminal<Spawn> for SpawnTerminal {
         let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { history: Vec::new(), turn: 0 });
 
         let child_cx = Cx::for_agent(
-            Identity { id: child_id, name: name.clone(), lineage: req.lineage.clone() },
+            AgentInfo::new(child_id, name.clone(), req.lineage.clone(), req.lifetime),
             turn,
             scope.clone(),
             shared.clone(),
             inbox.shared().clone(),
             compose(&shared.tool_mw, &tool_mw, shared.tool_terminal.clone()),
         );
-        shared.router.set_owner(child_id, Owner::Agent(child_cx.control()));
         let writer = child_cx.inner.writer.clone();
         let interrupts = child_cx.inner.interrupts.clone();
         let closer = inbox.shared().clone();
@@ -369,6 +381,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             name,
             resumed: is_resumed,
             tool_use: req.tool_use,
+            lifetime: Some(req.lifetime),
         }));
         match req.resumed_through {
             None => {
@@ -391,6 +404,8 @@ impl Terminal<Spawn> for SpawnTerminal {
                 }
             }
         }
+
+        shared.router.set_owner(child_id, Owner::Agent(child_cx.control()));
 
         let mut history = reinstructed.unwrap_or(restored);
         let restored = history.len();
@@ -417,7 +432,8 @@ impl Terminal<Spawn> for SpawnTerminal {
             usage: usage.clone(),
         };
 
-        let join = shared.tasks.spawn({
+        let (finished_tx, finished) = watch::channel(None);
+        shared.tasks.spawn({
             let shared = shared.clone();
             async move {
                 let result = AssertUnwindSafe(AGENT_TASK.scope(child_id, policy.run(&mut session)))
@@ -447,7 +463,7 @@ impl Terminal<Spawn> for SpawnTerminal {
                 drop(running);
                 drop(live);
                 drop(scopes);
-                result
+                finished_tx.send_replace(Some(result));
             }
         });
 
@@ -458,7 +474,7 @@ impl Terminal<Spawn> for SpawnTerminal {
             inbox: closer,
             snapshot_rx: snap_rx,
             usage,
-            join: Join::Running(join),
+            finished,
         })
     }
 }

@@ -319,7 +319,7 @@ async fn a_nested_calls_sub_agents_record_the_model_tool_use_and_end_with_the_ca
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(Program(tools)));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;
 
@@ -442,7 +442,7 @@ async fn cancelling_the_agent_ends_a_nested_call() {
         Arc::new(ScriptedProvider::new([Step::tool_calls(vec![("c1", "report", json!({}))])]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(Report(tools)));
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified()).await.unwrap();
     handle.cancel();
     let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle.join()).await;
@@ -557,7 +557,7 @@ async fn a_nested_call_left_running_ends_with_its_caller_before_the_result() {
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(tool));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let join = tokio::time::timeout(std::time::Duration::from_secs(2), handle.join());
     join.await.unwrap().unwrap();
     harness.shutdown().await;

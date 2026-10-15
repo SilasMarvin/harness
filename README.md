@@ -58,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
 
     // NoopJournal keeps nothing; a JSONL or SQLite journal makes agents resumable.
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle = harness.spawn(agent).prompt("What is 1234 + 5678?").execute().await?;
+    let handle = harness.spawn(agent).prompt("What is 1234 + 5678?").execute().await?;
     println!("{}", handle.join().await?.text());
     harness.shutdown().await;
     Ok(())

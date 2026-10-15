@@ -162,7 +162,7 @@ async fn session(args: Args, repo: PathBuf, trees: Arc<Worktrees>) -> anyhow::Re
     let printer = term::Printer::new().hide_thinking();
     let printer = if args.code { printer.hide("lead") } else { printer };
     let printer = printer.spawn(harness.subscribe(NonZeroUsize::new(1 << 16).unwrap()));
-    let mut lead = harness.spawn(lead).execute().await?;
+    let lead = harness.spawn(lead).execute().await?;
     let me = harness.endpoint();
     let preset = if args.code { "code" } else { "ask" };
     term::note(format!("{preset} × {} on {}", args.n, repo.display()));

@@ -167,7 +167,7 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider.clone(), policy.clone()).tool(hang.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
     handle.interrupt();
 
@@ -191,7 +191,7 @@ async fn an_interrupted_model_call_appends_nothing() {
     let provider = Arc::new(Hanging::new(1, [Step::text("done")]));
     let agent =
         Agent::new(provider.clone(), Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     provider.started.notified().await;
     handle.interrupt();
 
@@ -224,7 +224,7 @@ async fn an_interrupt_keeps_finished_tool_results_and_never_starts_waiting_calls
     let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::MIN)))
         .tool(Arc::new(EchoTool))
         .tool(hang.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
     handle.interrupt();
 
@@ -276,7 +276,7 @@ async fn an_interrupt_between_session_calls_fails_the_next_one() {
     let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let policy = PauseBeforeDispatch { paused: paused.clone(), release: release.clone() };
     let agent = Agent::new(provider, Arc::new(policy)).tool(hang.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     paused.notified().await;
     handle.interrupt();
     release.notify_one();
@@ -309,7 +309,7 @@ async fn an_interrupt_while_waiting_for_input_does_nothing() {
     let main = harness.endpoint();
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
     let agent = Agent::new(provider, Arc::new(Receive));
-    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let handle = harness.spawn(agent).execute().await.unwrap();
     handle.interrupt();
     main.interrupt(handle.id()).unwrap();
     main.send(handle.id(), text_content("question")).unwrap();
@@ -340,7 +340,7 @@ async fn agents_are_interrupted_by_id_and_unknown_ids_fail() {
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(hang.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
     cx.interrupt(handle.id()).unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
@@ -380,7 +380,7 @@ async fn a_tool_can_interrupt_its_own_agent() {
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(Arc::new(InterruptSelf));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
     assert_eq!(result_of(&handle.snapshot().history, "c1"), ("cancelled".into(), true));
@@ -422,7 +422,7 @@ impl Spawned {
     async fn spawn_and_join(&self, cx: &Cx) -> Result<()> {
         let kept = cx.spawn(waiting(&self.kept_started), Lifetime::Agent).execute().await?;
         *self.kept.lock().unwrap() = Some(kept.id());
-        let mut call = cx.spawn(waiting(&self.call_started), Lifetime::Call).execute().await?;
+        let call = cx.spawn(waiting(&self.call_started), Lifetime::Call).execute().await?;
         *self.call.lock().unwrap() = Some(call.id());
         call.join().await?;
         Ok(())
@@ -479,7 +479,7 @@ async fn an_interrupted_context_update_ends_the_sub_agents_of_its_call_only() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).layer_context(layer.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     layer.spawned.kept_started.notified().await;
     layer.spawned.call_started.notified().await;
     handle.interrupt();
@@ -538,7 +538,7 @@ async fn an_interrupted_tool_call_ends_its_nested_calls_and_the_sub_agents_of_it
     ]));
     let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())))
         .tool(nest.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
     nest.spawned.kept_started.notified().await;
     nest.spawned.call_started.notified().await;
@@ -613,7 +613,7 @@ async fn a_tool_cancelling_its_token_stops_nothing_but_its_own_work() {
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(Arc::new(Quit)).tool(keep.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     assert_eq!(policy.interrupts.load(Ordering::SeqCst), 0, "nothing was interrupted");
@@ -648,7 +648,7 @@ async fn cancelling_an_agents_cancel_token_does_not_cancel_the_agent() {
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
     let agent = Agent::new(provider, Arc::new(CancelAgentToken));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     assert_eq!(finished(&journal, handle.id()), (None, None), "the agent was not cancelled");
     harness.shutdown().await;
@@ -697,7 +697,7 @@ async fn a_nested_call_has_its_own_token_that_ends_with_it() {
     ]));
     let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())))
         .tool(Arc::new(outer));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let result = result_of(&handle.snapshot().history, "o1");
     assert_eq!(result, ("outer false nested true".into(), false));
@@ -746,7 +746,7 @@ async fn a_model_call_failing_as_a_cancel_without_one_fails_as_an_ordinary_error
     let policy = Arc::new(RetryOnce::default());
     let agent =
         Agent::new(provider, policy.clone()).layer_model(Arc::new(CancelOwnCall::default()));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let error = policy.0.lock().unwrap().take();
     assert!(matches!(error, Some(Error::Policy(_))), "got: {error:?}");
@@ -804,7 +804,7 @@ async fn an_interrupt_after_a_call_returned_leaves_its_result() {
     let agent = Agent::new(provider.clone(), Arc::new(policy))
         .tool(Arc::new(Keep::default()))
         .layer_model(kept.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     paused.notified().await;
     assert!(kept.0.lock().unwrap()[0].is_cancelled(), "a model call's token ends with it");
     handle.interrupt();
@@ -849,7 +849,7 @@ impl Middleware<ContextUpdate> for JoinHangingSubAgent {
     ) -> Result<Vec<Arc<Message>>> {
         let provider = Arc::new(ScriptedProvider::new([Step::tool_call("h", "hang", json!({}))]));
         let sub = Agent::new(provider, Arc::new(ToAnswer)).tool(self.hang.clone());
-        let mut sub = input.cx.spawn(sub, Lifetime::Call).prompt("work").execute().await?;
+        let sub = input.cx.spawn(sub, Lifetime::Call).prompt("work").execute().await?;
         *self.spawned.lock().unwrap() = Some(sub.id());
         sub.join().await?;
         next.run(input).await
@@ -879,7 +879,7 @@ async fn a_sub_agents_interrupt_is_an_ordinary_failure_of_the_call_that_joined_i
     let layer = Arc::new(JoinHangingSubAgent { hang: hang.clone(), spawned: Mutex::default() });
     let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PrepareError))
         .layer_context(layer.clone());
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
     let sub = layer.spawned.lock().unwrap().unwrap();
     main.interrupt(sub).unwrap();
@@ -924,7 +924,7 @@ async fn a_tool_waiting_for_a_delivery_does_not_start_new_work() {
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(Arc::new(WaitThenHang(started.clone())));
-    let mut handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
     started.notified().await;
     handle.interrupt();
 
@@ -964,7 +964,7 @@ async fn a_policy_waiting_for_a_delivery_starts_new_work() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
     let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let policy = WaitThenWork { paused: paused.clone(), release: release.clone() };
-    let mut handle = harness.spawn(Agent::new(provider, Arc::new(policy))).execute().await.unwrap();
+    let handle = harness.spawn(Agent::new(provider, Arc::new(policy))).execute().await.unwrap();
     paused.notified().await;
     handle.interrupt();
     main.send(handle.id(), text_content("question")).unwrap();
@@ -1027,7 +1027,7 @@ async fn an_interrupt_during_a_checkpoint_write_lets_it_complete_and_fails_the_n
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider.clone(), policy.clone())
         .layer_context(Arc::new(SummarizeOnce::default()));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     journal.writing.notified().await;
     handle.interrupt();
     journal.release.notify_one();

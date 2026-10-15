@@ -51,7 +51,7 @@ impl Policy for StepOnce {
 async fn run(agent: Agent) -> (Result<Arc<Message>>, Vec<Arc<Message>>) {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
     let result = handle.join().await;
     harness.shutdown().await;
@@ -311,7 +311,7 @@ async fn a_failed_call_counts_no_turn_and_reports_the_turn_it_attempted() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(CallUntilOk));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "0,1");
     let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
     let started: Vec<u32> = events
@@ -337,7 +337,7 @@ async fn usage_is_journaled_with_the_reply_and_reported_with_tool_io() {
     let harness = Harness::builder(journal.clone()).build();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(StepOnce)).tool(Arc::new(EchoTool));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
 
@@ -401,7 +401,7 @@ async fn sample_calls_the_model_without_appending() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(SampleTwice));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "b");
     let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
     let samples: Vec<harness_core::Usage> = events
@@ -462,7 +462,7 @@ async fn concurrent_samples_number_their_attempts_separately_and_append_nothing(
     let harness = Harness::builder(journal.clone()).build();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let agent = Agent::new(provider, Arc::new(TwoSamples)).layer_model(Arc::new(FailFirstAttempt));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
     let events = harness_testing::drain_bus(rx, 1, std::time::Duration::from_secs(3)).await;
 
@@ -508,7 +508,7 @@ async fn a_cancel_ends_a_model_call_whatever_its_middleware_waits_on() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(StepOnce))
         .layer_model(Arc::new(Stuck));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     handle.cancel();
     let result = tokio::time::timeout(std::time::Duration::from_secs(3), handle.join()).await;
@@ -559,7 +559,7 @@ async fn an_append_dropped_mid_write_fails_every_later_append() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(Arc::new(SlowJournal(journal.clone()))).build();
     let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(AbandonPush));
-    let mut handle = harness.spawn(agent).execute().await.unwrap();
+    let handle = harness.spawn(agent).execute().await.unwrap();
     let result = handle.join().await;
     assert!(matches!(&result, Err(Error::Journal(m)) if m.contains("dropped")), "{result:?}");
     harness.shutdown().await;
@@ -652,7 +652,7 @@ async fn tool_results_answer_a_reply_in_tool_use_order_however_each_was_added() 
     let agent = Agent::new(provider, Arc::new(AnswerThreeWays))
         .tool(Arc::new(EchoTool))
         .tool(Arc::new(Hang(entered.clone())));
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let timeout = std::time::Duration::from_secs(3);
     tokio::time::timeout(timeout, entered.notified()).await.expect("`h` runs after `e`");
     handle.cancel();
@@ -700,14 +700,14 @@ async fn restored_counts_the_journaled_history_and_its_repair_but_not_new_input(
 
     let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_call("c1", "echo", json!({}))]));
     let agent = Agent::new(provider, Arc::new(CallOnce)).instructions("be brief");
-    let mut first = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let first = harness.spawn(agent).prompt("go").execute().await.unwrap();
     first.join().await.unwrap();
     let id = first.id();
 
-    let mut repaired = harness.resume(id, report()).execute().await.unwrap();
+    let repaired = harness.resume(id, report()).execute().await.unwrap();
     let text = repaired.join().await.unwrap().text();
     assert_eq!(text, "4 of 4", "instructions, prompt, reply, and the repair answering its call");
-    let mut prompted = harness.resume(id, report()).prompt("again").execute().await.unwrap();
+    let prompted = harness.resume(id, report()).prompt("again").execute().await.unwrap();
     assert_eq!(prompted.join().await.unwrap().text(), "4 of 5", "the prompt is new input");
     harness.shutdown().await;
 }

@@ -61,7 +61,7 @@ async fn turn_limit_rejects_the_call_after_the_limit_before_it_runs() {
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .layer_model(Arc::new(TurnLimit::new(1)));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let result = handle.join().await;
     assert!(is_exceeded(&result, "turns"), "got: {result:?}");
     assert_eq!(provider.calls(), 1, "the rejected call must not reach the provider");
@@ -76,12 +76,12 @@ async fn turn_limit_counts_turns_from_before_a_resume() {
     };
 
     let first = harness.spawn(agent(Arc::new(ScriptedProvider::new([Step::text("one")]))));
-    let mut first = first.prompt("go").execute().await.unwrap();
+    let first = first.prompt("go").execute().await.unwrap();
     let id = first.id();
     first.join().await.unwrap();
 
     let provider = Arc::new(ScriptedProvider::new([Step::text("two")]));
-    let mut resumed =
+    let resumed =
         harness.resume(id, agent(provider.clone())).prompt("again").execute().await.unwrap();
     let result = resumed.join().await;
     assert!(is_exceeded(&result, "turns"), "got: {result:?}");
@@ -116,7 +116,7 @@ async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
         .tool(Arc::new(EchoTool))
         .layer_model(Arc::new(limit));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
 
     let notes: Vec<Option<String>> = provider
@@ -142,7 +142,7 @@ async fn tokens_count_cached_input() {
     let budget = Arc::new(Budget::new().max_tokens(100));
     let agent = Agent::new(provider, Arc::new(Chat::new(turns()))).layer_model(budget.clone());
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let mut handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.expect("the call that crosses the limit keeps its reply");
     assert_eq!(budget.tokens_spent(), 102, "cached input counts");
 }
@@ -321,7 +321,7 @@ async fn max_depth_applies_to_a_resumed_sub_agent() {
             Arc::new(Chat::new(turns())),
         )
     };
-    let mut child = parent.spawn(agent(), Lifetime::Agent).prompt("go").execute().await.unwrap();
+    let child = parent.spawn(agent(), Lifetime::Agent).prompt("go").execute().await.unwrap();
     let id = child.id();
     child.join().await.unwrap();
     first.shutdown().await;

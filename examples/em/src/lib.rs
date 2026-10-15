@@ -382,7 +382,7 @@ impl Tool for Build {
 }
 
 /// A sub-agent's final text, or what it failed with; a cancel or shutdown stops the call.
-async fn report(mut handle: AgentHandle) -> Result<String, ToolError> {
+async fn report(handle: AgentHandle) -> Result<String, ToolError> {
     match handle.join().await {
         Ok(reply) => Ok(reply.text()),
         Err(e @ (Error::Cancelled | Error::ShutDown)) => Err(e.into()),
