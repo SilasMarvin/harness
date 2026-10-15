@@ -303,7 +303,7 @@ async fn max_turns_caps_the_model_calls_of_one_run() {
                 let Err(Error::BudgetExceeded { limit, max, spent }) = result else {
                     panic!("{name}: {result:?}");
                 };
-                assert_eq!((limit, max, spent), (Limit::TurnsPerRun, 2, 2), "{name}");
+                assert_eq!((limit, max, spent), (Limit::TurnsPerLoop, 2, 2), "{name}");
             }
             assert_eq!(calls, max as usize, "{name}");
         }

@@ -1,7 +1,7 @@
 //! Reference policies for harness-core.
 //!
 //! - [`Chat`]: request/response. Calls the model, dispatches tool calls, and repeats until the
-//!   model ends its turn.
+//!   model answers.
 //! - [`Service`]: inbox-driven. Idles until a delivery arrives, runs an inner policy such as `Chat`
 //!   to answer it, replies if the sender asked for a reply, then waits again.
 //! - [`Collaborative`]: inbox-driven worker for multi-agent conversations. Works continuously,
@@ -14,7 +14,7 @@
 //! answered any tool uses in it, whatever the stop reason. Then `Refusal` and `Other` fail with
 //! [`Error::UnexpectedStop`]; `MaxTokens` fails the same way or continues, as
 //! [`Turns::on_max_tokens`] says; a reply with tool uses continues so the model sees their results;
-//! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` end the turn; and a
+//! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` finish; and a
 //! `ToolUse` stop with no tool uses fails. [`Collaborative::exit_on_tool`] can finish on a
 //! successful terminal tool before interpreting the stop reason. An interrupt
 //! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
@@ -55,11 +55,11 @@ pub use structured::REJECTED_PROMPT;
 pub use structured::SCHEMA_PROMPT;
 pub use structured::StructuredOutput;
 
-/// Calls the model and dispatches tool calls until the model ends its turn, under its [`Turns`].
+/// Calls the model and dispatches tool calls until the model answers, under its [`Turns`].
 ///
 /// A history that already ends with a finished answer, as when a finished agent is resumed with no
 /// new input, is returned without calling the model, and one ending in a reply that stopped short
-/// fails as that turn did; see [`start`]. A history with no input, empty or holding only
+/// fails as that reply did; see [`start`]. A history with no input, empty or holding only
 /// instructions, fails with [`Error::Failed`]. An interrupt fails it with
 /// [`Error::Interrupted`], and so does resuming it with no new input after one.
 #[derive(Clone, Debug)]
@@ -96,8 +96,8 @@ impl Policy for Chat {
 pub struct Turns {
     /// What a reply cut off at the output token limit does.
     pub on_max_tokens: OnMaxTokens,
-    /// The most model calls one run of the loop makes. A reply that would need one more fails the
-    /// run with [`Error::BudgetExceeded`] for [`Limit::TurnsPerRun`]. `None` sets no cap.
+    /// The most model calls one pass of the loop makes. A reply that would need one more fails the
+    /// pass with [`Error::BudgetExceeded`] for [`Limit::TurnsPerLoop`]. `None` sets no cap.
     pub max_turns: Option<NonZeroU32>,
     /// The most tool calls run at a time for one reply.
     pub max_tool_concurrency: NonZeroUsize,
@@ -124,7 +124,7 @@ pub enum OnMaxTokens {
 pub const CONTINUE_PROMPT: &str =
     "Your reply was cut off at the output token limit. Continue from where it stopped.";
 
-/// Step the session until the model ends its turn, reading each outcome with a [`TurnLoop`] under
+/// Step the session until the model answers, reading each outcome with a [`TurnLoop`] under
 /// `turns`, and return the final reply. Each request is passed to `shape` before it is sent, as to
 /// add a message or narrow its tools; only the request changes, not the history. Pass `|_| {}` to
 /// send requests as built.
@@ -133,19 +133,19 @@ pub async fn run_until_end_turn(
     turns: &Turns,
     mut shape: impl FnMut(&mut ModelRequest),
 ) -> Result<Arc<Message>> {
-    let mut run = TurnLoop::new(turns);
+    let mut pass = TurnLoop::new(turns);
     loop {
         let mut request = session.build_request().await?;
         shape(&mut request);
         let outcome = session.step(request, turns.max_tool_concurrency).await?;
-        if let Action::Finish = run.next_action(session, &outcome).await? {
+        if let Action::Finish = pass.next_action(session, &outcome).await? {
             return Ok(outcome.message);
         }
     }
 }
 
-/// One run of a turn loop under [`Turns`]: reads each step's outcome and says whether the run goes
-/// on.
+/// One pass of a turn loop under [`Turns`]: reads each step's outcome and says whether the pass
+/// goes on.
 #[derive(Clone, Copy, Debug)]
 pub struct TurnLoop<'a> {
     turns: &'a Turns,
@@ -154,18 +154,18 @@ pub struct TurnLoop<'a> {
 }
 
 impl<'a> TurnLoop<'a> {
-    /// A run that has taken no steps.
+    /// A pass that has taken no steps.
     pub fn new(turns: &'a Turns) -> Self {
         Self { turns, taken: 0, cut_off_in_a_row: 0 }
     }
 
-    /// Read `outcome`, this run's latest step; [`Session::step`] has already answered its tool
+    /// Read `outcome`, this pass's latest step; [`Session::step`] has already answered its tool
     /// uses, whatever the stop reason. `EndTurn` and `StopSequence` finish. A reply with tool uses
     /// continues, so the model sees their results, and so does `Pause`. `MaxTokens` does what
     /// [`Turns::on_max_tokens`] says. `Refusal`, `Other`, and a `ToolUse` stop with no tool uses
     /// fail with [`Error::UnexpectedStop`], and `Interrupted` with [`Error::Interrupted`]. A step
-    /// that would continue once the run has made [`Turns::max_turns`] model calls fails with
-    /// [`Error::BudgetExceeded`] for [`Limit::TurnsPerRun`].
+    /// that would continue once the pass has made [`Turns::max_turns`] model calls fails with
+    /// [`Error::BudgetExceeded`] for [`Limit::TurnsPerLoop`].
     pub async fn next_action(
         &mut self,
         session: &mut Session,
@@ -194,7 +194,7 @@ impl<'a> TurnLoop<'a> {
             && self.taken >= max.get()
         {
             let (max, spent) = (u64::from(max.get()), u64::from(self.taken));
-            return Err(Error::BudgetExceeded { limit: Limit::TurnsPerRun, max, spent });
+            return Err(Error::BudgetExceeded { limit: Limit::TurnsPerLoop, max, spent });
         }
         if let Some(prompt) = prompt {
             session.push(Message::user(prompt.as_str())).await?;
@@ -206,7 +206,7 @@ impl<'a> TurnLoop<'a> {
 /// What a policy should do after a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// The model ended its turn.
+    /// The model answered.
     Finish,
     /// Call the model again: it used tools, paused, or was cut off.
     Continue,

@@ -111,8 +111,8 @@ impl Policy for Service {
         let mut last_answer = match start(session) {
             Start::NoInput => None,
             Start::Answered(answer) => Some(answer),
-            // A reply that stopped short, or an interrupt, was reported when its turn failed. It
-            // is not an answer, and asking again would repeat the turn.
+            // A reply that stopped short, or an interrupt, was reported when the inner
+            // policy failed. It is not an answer, and asking again would repeat it.
             Start::Failed(_) | Start::Interrupted => None,
             Start::Pending { restored: true } if !restored_input_is_served(session).await? => None,
             Start::Pending { .. } => match self.inner.run(session).await {

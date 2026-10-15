@@ -32,7 +32,7 @@ pub const REJECTED_PROMPT: &str =
 
 type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send + Sync;
 
-/// Runs like [`Chat`](crate::Chat), tools included, until the model ends its turn, then requires
+/// Runs like [`Chat`](crate::Chat), tools included, until the model answers, then requires
 /// the reply's text to be a JSON value of type `T` that passes the optional
 /// [`check`](Self::check). A reply wrapped in a single Markdown code fence is accepted. A reply
 /// that fails is kept in history and answered with a user message, [`REJECTED_PROMPT`] with the

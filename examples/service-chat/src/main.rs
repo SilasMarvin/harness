@@ -106,7 +106,7 @@ async fn harness(journal: Arc<JsonlJournal>, max_tokens: u64) -> Result<Harness>
         records.extend(journal.load(agent).try_collect::<Vec<_>>().await?);
     }
     let spent = harness_core::usage(records).tokens.total();
-    let budget = Arc::new(Budget::new().max_tokens(max_tokens, spent));
+    let budget = Arc::new(Budget::new().max_total_tokens(max_tokens, spent));
     Ok(Harness::builder(journal).layer_model(budget).build())
 }
 

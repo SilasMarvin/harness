@@ -22,7 +22,7 @@ use serde_json::json;
 pub const UNKNOWN_OUTCOME: &str =
     "unknown outcome: the process stopped while this call ran; it may or may not have taken effect";
 
-/// Calls the model and dispatches tool calls, at most 16 at a time, until the model ends its turn.
+/// Calls the model and dispatches tool calls, at most 16 at a time, until the model answers.
 pub struct ToolLoop;
 
 #[async_trait]
@@ -37,7 +37,7 @@ impl Policy for ToolLoop {
 }
 
 /// Calls the model and dispatches tool calls, at most the given number at a time, until the model
-/// ends its turn.
+/// answers.
 pub struct ToolLoopAt(pub NonZeroUsize);
 
 #[async_trait]

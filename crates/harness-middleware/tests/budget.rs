@@ -84,7 +84,7 @@ async fn a_per_run_cap_and_a_lifetime_cap_report_different_limits() {
     let per_run = Turns { max_turns: NonZeroU32::new(1), ..turns() };
     let agent = Agent::new(steps(), Arc::new(Chat::new(per_run))).tool(Arc::new(EchoTool));
     let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
-    assert!(is_exceeded(&result, Limit::TurnsPerRun), "got: {result:?}");
+    assert!(is_exceeded(&result, Limit::TurnsPerLoop), "got: {result:?}");
 
     let agent = Agent::new(steps(), Arc::new(Chat::new(turns())))
         .tool(Arc::new(EchoTool))
@@ -166,7 +166,7 @@ async fn tokens_count_cached_input() {
         cache_creation_input_tokens: 50,
     };
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").usage(usage)]));
-    let budget = Arc::new(Budget::new().max_tokens(100, 0));
+    let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
     let agent = Agent::new(provider, Arc::new(Chat::new(turns()))).layer_model(budget.clone());
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -177,7 +177,7 @@ async fn tokens_count_cached_input() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_call_that_exceeds_keeps_its_reply_and_later_calls_are_rejected() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let budget = Arc::new(Budget::new().max_tokens(100, 0));
+    let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
     let terminal = Recorder::with_usage(usage(40, 20));
     let call =
         || support::call(&harness, budget.clone(), terminal.clone(), support::request(vec![]));
@@ -199,7 +199,7 @@ async fn the_call_that_exceeds_keeps_its_reply_and_later_calls_are_rejected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_exactly_reaches_the_limit_succeeds_and_exhausts_it() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let budget = Arc::new(Budget::new().max_tokens(60, 0));
+    let budget = Arc::new(Budget::new().max_total_tokens(60, 0));
     let terminal = Recorder::with_usage(usage(40, 20));
     let call =
         || support::call(&harness, budget.clone(), terminal.clone(), support::request(vec![]));
@@ -212,7 +212,7 @@ async fn a_call_that_exactly_reaches_the_limit_succeeds_and_exhausts_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn token_counts_saturate_instead_of_wrapping() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let budget = Arc::new(Budget::new().max_tokens(u64::MAX, 0));
+    let budget = Arc::new(Budget::new().max_total_tokens(u64::MAX, 0));
     let huge = Usage { cache_read_input_tokens: u64::MAX - 1, ..usage(1, 1) };
     assert_eq!(huge.total_input(), u64::MAX);
     let terminal = Recorder::with_usage(usage(u64::MAX - 1, 0));
@@ -229,7 +229,7 @@ async fn token_counts_saturate_instead_of_wrapping() {
 async fn concurrent_calls_commit_every_token() {
     const CALLS: u64 = 200;
     let harness = Arc::new(Harness::builder(Arc::new(NoopJournal)).build());
-    let budget = Arc::new(Budget::new().max_tokens(u64::MAX, 0));
+    let budget = Arc::new(Budget::new().max_total_tokens(u64::MAX, 0));
     let terminal = Recorder::with_usage(usage(3, 4));
     let start = Arc::new(tokio::sync::Barrier::new(CALLS as usize));
 
@@ -250,7 +250,7 @@ async fn concurrent_calls_commit_every_token() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_budget_pools_tokens_across_agents() {
-    let budget = Arc::new(Budget::new().max_tokens(100, 0));
+    let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
     let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(budget.clone()).build();
     let agent = || {
         let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").usage(usage(30, 30))]));
@@ -367,10 +367,10 @@ async fn max_depth_applies_to_a_resumed_sub_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_spawns_admit_exactly_max_live() {
+async fn concurrent_spawns_admit_exactly_max_live_agents() {
     const SPAWNS: usize = 16;
     const MAX_LIVE: usize = 3;
-    let budget = Arc::new(Budget::new().max_live(MAX_LIVE));
+    let budget = Arc::new(Budget::new().max_live_agents(MAX_LIVE));
     let harness = Arc::new(Harness::builder(Arc::new(NoopJournal)).layer_spawn(budget).build());
     let start = Arc::new(tokio::sync::Barrier::new(SPAWNS));
 
@@ -404,7 +404,7 @@ async fn concurrent_spawns_admit_exactly_max_live() {
 
 #[tokio::test]
 async fn rejected_and_finished_spawns_release_their_slot() {
-    let budget = Arc::new(Budget::new().max_live(1));
+    let budget = Arc::new(Budget::new().max_live_agents(1));
     let harness = Harness::builder(Arc::new(NoopJournal)).layer_spawn(budget).build();
     let service = || {
         Agent::new(
@@ -417,7 +417,7 @@ async fn rejected_and_finished_spawns_release_their_slot() {
     let second = harness.spawn(service()).execute().await;
     assert!(is_exceeded(&second, Limit::LiveAgents), "got: {:?}", second.err());
     let message = second.err().unwrap().to_string();
-    assert_eq!(message, "budget exceeded: live limit is 1, spent 2");
+    assert_eq!(message, "budget exceeded: live agents limit is 1, spent 2");
 
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     first.close_inbox();
@@ -446,7 +446,7 @@ async fn a_budget_rebuilt_from_the_journal_rejects_after_restart() {
             .layer_model(budget)
     };
 
-    let budget = Arc::new(Budget::new().max_tokens(100, 0));
+    let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("c1", "echo", json!({"text": "a"})).usage(usage(30, 10)),
@@ -461,7 +461,7 @@ async fn a_budget_rebuilt_from_the_journal_rejects_after_restart() {
 
     let spent = spent(journal.as_ref()).await;
     assert_eq!(spent, 80);
-    let budget = Arc::new(Budget::new().max_tokens(100, spent));
+    let budget = Arc::new(Budget::new().max_total_tokens(100, spent));
     let harness = Harness::builder(journal.clone()).build();
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_call("c2", "echo", json!({"text": "b"})).usage(usage(30, 10)),

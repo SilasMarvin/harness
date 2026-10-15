@@ -370,7 +370,7 @@ async fn run_spawn(
         lifetime: parent.lifetime,
         tool_use: parent.tool_use,
         parent_usage: parent.usage,
-        live_agents,
+        live_agent_count: live_agents,
         inbox,
         parent_scope: parent.scope,
         scopes: parent.scopes,

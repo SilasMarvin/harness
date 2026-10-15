@@ -89,7 +89,7 @@ impl ToolKind {
 
 #[derive(Clone, Debug)]
 enum StepPlan {
-    /// A text-only reply that ends the turn.
+    /// A text-only reply that answers.
     Final,
     /// A reply calling these tools in parallel.
     Tools(Vec<ToolKind>),
@@ -281,7 +281,7 @@ async fn wait_for_driver(released: &Notify, token: &CancellationToken) {
     }
 }
 
-/// Calls the model and dispatches tool calls until the model ends its turn, stopping between
+/// Calls the model and dispatches tool calls until the model answers, stopping between
 /// steps once its inbox is closed. Records its lineage and, when it returns, its history in the
 /// probe.
 struct Loop {

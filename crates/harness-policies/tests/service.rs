@@ -181,7 +181,7 @@ async fn max_turns_fails_only_that_delivery() {
 
     let limited = main.request(to, text("loop"), Duration::from_secs(3)).await;
     assert!(
-        matches!(&limited, Err(Error::ErrorReply(e)) if matches!(**e, Error::BudgetExceeded { limit: Limit::TurnsPerRun, max: 1, .. })),
+        matches!(&limited, Err(Error::ErrorReply(e)) if matches!(**e, Error::BudgetExceeded { limit: Limit::TurnsPerLoop, max: 1, .. })),
         "got: {limited:?}"
     );
     let fine = main.request(to, text("again"), Duration::from_secs(3)).await.unwrap();

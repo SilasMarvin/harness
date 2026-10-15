@@ -167,16 +167,16 @@ pub enum Limit {
     /// agent would have.
     Depth,
     /// Agents live in the runtime at once
-    /// ([`SpawnReq::live_agents`](crate::middleware::SpawnReq::live_agents)): `spent` is the count
-    /// the spawn would make.
+    /// ([`SpawnReq::live_agent_count`](crate::middleware::SpawnReq::live_agent_count)): `spent` is
+    /// the count the spawn would make.
     LiveAgents,
     /// Model tokens: every input token, cached or not, plus output.
     Tokens,
     /// Completed turns over an agent's life ([`Cx::turn`](crate::Cx::turn)). Further input does
     /// not reset it.
     Turns,
-    /// Model calls in one run of a policy's turn loop. The next run starts a fresh count.
-    TurnsPerRun,
+    /// Model calls in one pass of a policy's turn loop. The next pass starts a fresh count.
+    TurnsPerLoop,
     /// A limit that other middleware or a policy enforces, by name.
     Other(Cow<'static, str>),
 }
@@ -185,10 +185,10 @@ impl std::fmt::Display for Limit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Limit::Depth => "depth",
-            Limit::LiveAgents => "live",
+            Limit::LiveAgents => "live agents",
             Limit::Tokens => "tokens",
             Limit::Turns => "turns",
-            Limit::TurnsPerRun => "turns per run",
+            Limit::TurnsPerLoop => "turns per loop",
             Limit::Other(name) => name,
         })
     }
@@ -299,10 +299,13 @@ mod tests {
     fn limits_display_as_journaled_finish_errors_name_them() {
         let shown = |limit: Limit| Error::BudgetExceeded { limit, max: 2, spent: 3 }.to_string();
         assert_eq!(shown(Limit::Depth), "budget exceeded: depth limit is 2, spent 3");
-        assert_eq!(shown(Limit::LiveAgents), "budget exceeded: live limit is 2, spent 3");
+        assert_eq!(shown(Limit::LiveAgents), "budget exceeded: live agents limit is 2, spent 3");
         assert_eq!(shown(Limit::Tokens), "budget exceeded: tokens limit is 2, spent 3");
         assert_eq!(shown(Limit::Turns), "budget exceeded: turns limit is 2, spent 3");
-        assert_eq!(shown(Limit::TurnsPerRun), "budget exceeded: turns per run limit is 2, spent 3");
+        assert_eq!(
+            shown(Limit::TurnsPerLoop),
+            "budget exceeded: turns per loop limit is 2, spent 3"
+        );
         assert_eq!(shown(Limit::Other("cost".into())), "budget exceeded: cost limit is 2, spent 3");
     }
 

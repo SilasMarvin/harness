@@ -134,7 +134,7 @@ pub struct SpawnReq {
     pub(crate) tool_use: Option<String>,
     /// The usage of the parent the new agent's model calls also count toward.
     pub(crate) parent_usage: Option<Arc<UsageMeter>>,
-    pub(crate) live_agents: usize,
+    pub(crate) live_agent_count: usize,
     pub(crate) inbox: Option<InboxReservation>,
     pub(crate) parent_scope: CancelScope,
     /// Held until the agent finishes, so the spawn scopes it joined wait for it.
@@ -164,8 +164,8 @@ impl SpawnReq {
     /// Live agents in this runtime, counting the one being spawned. Its slot is reserved before
     /// the spawn chain runs and released if the spawn fails, so concurrent spawns see distinct
     /// counts.
-    pub fn live_agents(&self) -> usize {
-        self.live_agents
+    pub fn live_agent_count(&self) -> usize {
+        self.live_agent_count
     }
 }
 

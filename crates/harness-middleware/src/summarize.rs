@@ -74,8 +74,8 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 /// [`layer_model`](Self::layer_model). Native images in the source become text placeholders.
 /// Reasoning blocks in the summarizer's reply are left out of the summary. A failure, including a
 /// timeout, a source or summary over its byte bound, an empty summary, a reply holding any other
-/// non-text block, or one that did not end its turn, fails the request and leaves the history
-/// unchanged.
+/// non-text block, or one that did not stop with `EndTurn`, fails the request and leaves the
+/// history unchanged.
 ///
 /// The summarizer is journaled as an agent of its own, under its own id. If the process stops
 /// while it writes, it stays open in the journal until

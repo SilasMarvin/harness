@@ -26,9 +26,9 @@ use crate::start;
 /// calls the model with the request as built, and dispatches the resulting tool calls. With no
 /// input ([`Start::NoInput`]), or resumed after an interrupt ([`Start::Interrupted`]), it first
 /// waits for a delivery. A history that already ends with a finished answer is returned without
-/// calling the model, and one ending in a failed reply fails as that turn did.
+/// calling the model, and one ending in a failed reply fails as that reply did.
 ///
-/// The policy ends when a reply ends the turn without a tool use, or, if
+/// The policy ends when the model answers without a tool use, or, if
 /// [`exit_on_tool`](Self::exit_on_tool) is set, once a call to that tool has succeeded. It leaves
 /// the request's tool choice as the agent's [`ModelParams`](harness_core::ModelParams) set it; with
 /// [`ToolChoice::Required`](harness_core::ToolChoice::Required) there, only the exit tool or a
