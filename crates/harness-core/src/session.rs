@@ -473,9 +473,10 @@ impl Session {
     /// with the call's usage and its [`ModelCallCompleted`] first, before this returns, and that
     /// append advances the turn counter. A call that fails or is cancelled appends nothing and
     /// counts no turn. An interrupted call fails with [`Error::Interrupted`] after appending the
-    /// text it had streamed, if any, as a reply stopped [`StopReason::Interrupted`], which counts
-    /// a turn. That reply is built from the latest attempt's text deltas, without the model
-    /// middleware, and is journaled without usage or a [`ModelCallCompleted`].
+    /// text it had streamed as a reply stopped [`StopReason::Interrupted`], which counts a turn,
+    /// unless that text is empty or only whitespace. That reply is built from the latest attempt's
+    /// text deltas, without the model middleware, and is journaled without usage or a
+    /// [`ModelCallCompleted`].
     ///
     /// The tools `request` lets the model call bind the reply: [`dispatch`](Self::dispatch) runs
     /// only those of its tool uses. They are the tools `request` lists, none under
@@ -509,7 +510,7 @@ impl Session {
         self.ended(call, turn, &result);
         if let Err(Error::Interrupted) = result {
             let text = state.map(|state| state.take_streamed()).unwrap_or_default();
-            let cut_off = (!text.is_empty()).then(|| Left {
+            let cut_off = (!text.trim().is_empty()).then(|| Left {
                 message: Arc::new(Message { role: Role::Assistant, content: text_content(text) }),
                 stop: Some(StopReason::Interrupted),
                 completed: None,

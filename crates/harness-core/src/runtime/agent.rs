@@ -178,9 +178,9 @@ impl AgentHandle {
     /// context update, and tool calls the session is running for the work, as a cancel would:
     /// tool uses without a result are answered with `cancelled` results, and a model call keeps
     /// the text it had streamed as a reply stopped [`StopReason::Interrupted`](crate::StopReason),
-    /// appending nothing if it had streamed none. The session call that was running then fails
-    /// with [`Error::Interrupted`]; if none was, the next [`Session::call`],
-    /// [`sample`](Session::sample), [`dispatch`](Session::dispatch), or
+    /// appending nothing if it had streamed no text other than whitespace. The session call that
+    /// was running then fails with [`Error::Interrupted`]; if none was, the next
+    /// [`Session::call`], [`sample`](Session::sample), [`dispatch`](Session::dispatch), or
     /// [`build_request`](Session::build_request) does, after answering any tool uses left
     /// unanswered. A wait for input that comes first drops the interrupt while the agent's inbox
     /// is open, and fails with [`Error::Interrupted`] while it is closed. Journal writes already

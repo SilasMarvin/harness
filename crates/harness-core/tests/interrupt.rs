@@ -1308,6 +1308,27 @@ async fn an_interrupted_call_keeps_the_text_it_streamed() {
     harness.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_call_that_streamed_only_whitespace_appends_nothing() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::text(" \n\nhello").stall_after(3),
+        Step::text("done"),
+    ]));
+    let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    text_deltas(&mut events, 3).await;
+    handle.interrupt(None);
+
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    let snapshot = handle.snapshot();
+    let texts: Vec<String> = snapshot.history.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, ["go", "go on", "done"]);
+    assert_eq!(snapshot.turn, 1, "nothing was appended for the cut-off call");
+    harness.shutdown().await;
+}
+
 /// Runs the rest of the chain twice and returns the second reply.
 struct Twice;
 
