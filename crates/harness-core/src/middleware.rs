@@ -6,6 +6,35 @@
 //! middleware needs (including the calling agent's [`Cx`] for in-loop operations) travels inside
 //! the operation's input, so a middleware can rewrite any of it before calling `next`, answer
 //! without calling `next`, or call `next` more than once.
+//!
+//! A gate, such as an approval step or a confinement rule, is a tool middleware that returns an
+//! error instead of calling `next`. The model reads the error as the tool's result:
+//!
+//! ```
+//! use async_trait::async_trait;
+//! use harness_core::ToolError;
+//! use harness_core::ToolValue;
+//! use harness_core::middleware::Middleware;
+//! use harness_core::middleware::Next;
+//! use harness_core::middleware::ToolCall;
+//! use harness_core::middleware::ToolCallReq;
+//!
+//! struct NoBash;
+//!
+//! #[async_trait]
+//! impl Middleware<ToolCall> for NoBash {
+//!     async fn handle(
+//!         &self,
+//!         req: ToolCallReq,
+//!         next: Next<ToolCall>,
+//!     ) -> Result<ToolValue, ToolError> {
+//!         if req.name == "bash" {
+//!             return Err(ToolError::message("bash is not allowed here"));
+//!         }
+//!         next.run(req).await
+//!     }
+//! }
+//! ```
 
 use std::sync::Arc;
 

@@ -6,14 +6,7 @@ An agent's history grows with every message. A context checkpoint replaces it wi
 
 `Session::checkpoint_context(replacement)` journals a `ContextCheckpoint` event holding the new history, then adopts it. A resume whose agent's instructions differ from the restored history's leading system message journals one too. Resuming an agent replays from its newest checkpoint: the checkpoint's messages, then every message appended after it. `Journal::load_resume` supplies those records. Its default reads the agent's full stream and drops what precedes the newest checkpoint; a backend can override it to skip that work, as the SQLite journal does with an index.
 
-Core checks only that the replacement is structurally valid:
-
-- every tool use in it is answered, by results that follow it;
-- a non-empty history is not replaced with an empty one;
-- if the history ends in a model reply, the replacement still ends in an assistant message;
-- it holds no more assistant messages than the agent has had turns.
-
-What to keep is the caller's decision. Core does not require keeping system messages or the latest request; `Summarize`, below, keeps system messages and the most recent messages.
+Core checks only that the replacement is structurally valid; `Session::checkpoint_context` lists the checks. What to keep is the caller's decision. Core does not require keeping system messages or the latest request; `Summarize`, below, keeps system messages and the most recent messages.
 
 A checkpoint is a self-contained snapshot: it holds every message it keeps, so a resume needs nothing before it, and records before it are never read again. The cost is that each checkpoint writes the whole kept history again, images included, and the journal keeps the superseded copies until they are removed. Layers should therefore change the history rarely, in steps, rather than a little on every request.
 
@@ -25,26 +18,13 @@ A checkpoint is written before it is adopted. If the write fails, or its future 
 
 Compaction belongs in context middleware, not in each policy. `Session::build_request`, the only way to build a request for the history, first runs the agent's `ContextUpdate` middleware chain over the history, checkpoints the result if it differs, and then builds the request from the new history. So every policy that builds requests gets compaction, and none can skip it by accident. Layers are installed with `HarnessBuilder::layer_context` or `Agent::layer_context`; runtime layers run outside agent layers, as for every other chain.
 
-`build_request` is async and may write a checkpoint, so call it outside any timeout or race; dropping it mid-write poisons the session:
-
-```rust,ignore
-let request = session.build_request().await?;
-let outcome = session.step(request, NonZeroUsize::new(16).unwrap()).await?;
-```
+`build_request` is async and may write a checkpoint, so await it on its own, outside any timeout or race, and pass the request it returns to `step`; dropping it mid-write poisons the session.
 
 `sample` and `step` take whatever request they're given and never run context middleware. A policy that hand-builds a request, such as a summarizer's own prompt, bypasses compaction deliberately.
 
 ## Rewinding from a policy
 
-A policy may call `checkpoint_context` itself, for example to rewind: to drop a failed attempt and continue from an earlier point. The same checks apply, and one of them shapes a rewind. When the history ends in a model reply, the replacement must also end in an assistant message, so a rewind cannot simply cut a final reply off. Append the message that should follow the rewind first, then checkpoint the kept prefix followed by that message:
-
-```rust,ignore
-let note = Arc::new(Message::user("That approach failed. Try another."));
-session.push(note.clone()).await?;
-let mut kept = session.history()[..keep].to_vec();
-kept.push(note);
-session.checkpoint_context(kept).await?;
-```
+A policy may call `checkpoint_context` itself, for example to rewind: to drop a failed attempt and continue from an earlier point. The same checks apply, and one of them shapes a rewind: when the history ends in a model reply, the replacement must also end in an assistant message, so a rewind cannot simply cut a final reply off. `Session::checkpoint_context` shows the pattern: append the message that should follow the rewind, then checkpoint the kept prefix followed by that message.
 
 Each rewind journals the whole kept prefix again, and the message appended before it stays in the journal's transcript. An index into the history taken before a `build_request` may be stale, since `build_request` may checkpoint; find the point to rewind to by its message (`Arc::ptr_eq`) instead.
 

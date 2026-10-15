@@ -175,6 +175,25 @@ impl Session {
     ///
     /// The checkpoint is journaled before the history changes. A journal error, or dropping the
     /// future mid-write, leaves the session refusing further work, as for any append.
+    ///
+    /// A policy can rewind with it: drop a failed attempt and continue from an earlier point.
+    /// Since a history ending in a model reply must still end in an assistant message, append the
+    /// message that should follow the rewind first, then checkpoint the kept prefix followed by
+    /// that message:
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use harness_core::Message;
+    /// # use harness_core::Result;
+    /// # use harness_core::Session;
+    /// async fn rewind(session: &mut Session, keep: usize) -> Result<()> {
+    ///     let note = Arc::new(Message::user("That approach failed. Try another."));
+    ///     session.push(note.clone()).await?;
+    ///     let mut kept = session.history()[..keep].to_vec();
+    ///     kept.push(note);
+    ///     session.checkpoint_context(kept).await
+    /// }
+    /// ```
     pub async fn checkpoint_context(&mut self, replacement: Vec<Arc<Message>>) -> Result<()> {
         self.check_consistent()?;
         self.check_answered()?;
