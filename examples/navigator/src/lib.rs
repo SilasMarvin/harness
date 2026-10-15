@@ -49,6 +49,7 @@ use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use harness_tools::WriteFileTool;
+use harness_tools::unified_diff;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use showcase_term as term;
@@ -213,7 +214,7 @@ impl Policy for Driver {
 }
 
 /// Tool middleware that sends each `edit` and `write_file` that succeeds to the navigator, as the
-/// diff the tool returns.
+/// diff the tool returns, or, for a `write_file` that returns none, as a diff from empty.
 struct Handoff {
     repo: PathBuf,
     navigator: AgentId,
@@ -227,10 +228,14 @@ impl Middleware<ToolCall> for Handoff {
             return next.run(req).await;
         }
         let cx = req.cx.clone();
+        let written = match (req.input["file_path"].as_str(), req.input["content"].as_str()) {
+            (Some(file_path), Some(content)) => unified_diff(file_path, "", content),
+            _ => String::new(),
+        };
         let result = next.run(req).await?;
         let ToolValue::Json(output) = &result else { return Ok(result) };
         let path = Path::new(output["path"].as_str().unwrap_or_default());
-        let diff = output["diff"].as_str().unwrap_or_default();
+        let diff = output["diff"].as_str().unwrap_or(&written);
         if !diff.is_empty() {
             self.hand_off(&cx, path, diff);
         }

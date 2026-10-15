@@ -378,7 +378,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     // The UTF-8 byte count written.
     // @integer @minimum 0
     bytes_written: number;
-    // A unified diff from the file's previous contents to the written ones, labelled with the `file_path` the call gave; a new file diffs from empty. Null when the previous contents were not UTF-8 text within the file size limit.
+    // A unified diff from the file's previous contents to the written ones, labelled with the `file_path` the call gave. Null for a new file, and when the previous contents were not UTF-8 text within the file size limit.
     diff: string | null;
   }>;
 };"#;

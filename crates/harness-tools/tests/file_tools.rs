@@ -485,7 +485,7 @@ async fn write_returns_a_diff_from_the_previous_contents() {
     let write = WriteFileTool::new(dir.path(), FileOptions { max_file_bytes: 8 }).unwrap();
 
     let out = write.invoke(json!({"file_path":"./f", "content":"a\nb\n"}), cx.clone()).await;
-    assert_eq!(structured(&out.unwrap())["diff"], unified_diff("./f", "", "a\nb\n"));
+    assert_eq!(structured(&out.unwrap())["diff"], Value::Null, "a new file has no diff");
     let out = write.invoke(json!({"file_path":"f", "content":"a\nc\n"}), cx.clone()).await;
     assert_eq!(structured(&out.unwrap())["diff"], "--- f\n+++ f\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n");
     let out = write.invoke(json!({"file_path":"f", "content":"a\nc\n"}), cx.clone()).await;

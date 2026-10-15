@@ -160,7 +160,7 @@ async fn a_note_after_the_final_answer_reopens_the_driver() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_file_reaches_the_navigator_as_the_diff_write_file_returns() {
+async fn a_new_file_reaches_the_navigator_as_a_diff_from_empty() {
     let repo = repo();
     let write = json!({"file_path": "ledger/csv.py", "content": "import csv\n"});
     let driver = Arc::new(ScriptedProvider::new([

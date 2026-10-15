@@ -17,7 +17,7 @@ use crate::unified_diff;
 
 fn description(options: &FileOptions) -> String {
     format!(
-        "Create or replace a UTF-8 file with the complete supplied content, of at most {}. Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path, the UTF-8 byte count, and a unified diff from the previous contents (empty for a new file). External writers are not coordinated.",
+        "Create or replace a UTF-8 file with the complete supplied content, of at most {}. Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path, the UTF-8 byte count, and a unified diff from the previous contents, which is null for a new file and when the previous contents could not be read as text. External writers are not coordinated.",
         crate::byte_size(options.max_file_bytes),
     )
 }
@@ -66,8 +66,8 @@ pub struct WriteFileOutput {
     /// The UTF-8 byte count written.
     pub bytes_written: usize,
     /// A unified diff from the file's previous contents to the written ones, labelled with the
-    /// `file_path` the call gave; a new file diffs from empty. Null when the previous contents
-    /// were not UTF-8 text within the file size limit.
+    /// `file_path` the call gave. Null for a new file, and when the previous contents were not
+    /// UTF-8 text within the file size limit.
     pub diff: Option<String>,
 }
 
@@ -94,10 +94,7 @@ impl Tool for WriteFileTool {
                 path.parent().ok_or_else(|| invalid_arguments("file path must have a parent"))?;
             std::fs::create_dir_all(parent)
                 .map_err(|e| filesystem::io_error("create directory", parent, e))?;
-            let previous = match std::fs::metadata(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
-                _ => filesystem::read_text(&path, max_bytes).ok(),
-            };
+            let previous = filesystem::read_text(&path, max_bytes).ok();
             filesystem::check_cancel(&cancel)?;
             filesystem::atomic_write(&path, content.as_bytes(), &cancel)?;
             Ok(WriteFileOutput {
