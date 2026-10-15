@@ -270,9 +270,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn per_agent_middleware_runs_only_for_that_agent() {
-        // Middleware on the parent's harness — should run for parent's
-        // own model calls AND for the sub-agent's model calls (sub-agent
-        // inherits the parent's RuntimeShared middleware).
+        // A runtime-wide layer, which wraps the parent's model calls and the sub-agent's.
         let parent_hits: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         struct ParentMw(Arc<Mutex<Vec<&'static str>>>);
         #[async_trait]
@@ -287,8 +285,7 @@ mod tests {
             }
         }
 
-        // Middleware on the sub-agent's Agent (per-agent layer_model)
-        // — should run ONLY for the sub-agent's model calls.
+        // The sub-agent's own layer, which wraps only its model calls.
         let sub_hits: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         let sub_mw = Arc::new(RecordingMw { hits: sub_hits.clone() });
 
@@ -300,8 +297,7 @@ mod tests {
 
         let task = Arc::new(TaskTool::new("task", "Delegate a task.", sub));
 
-        // The parent provider yields a `task` tool call on the first
-        // model call, then a plain text reply on the second.
+        // The parent calls `task` once, then answers.
         let parent_provider = Arc::new(ScriptedProvider::new(vec![
             Step::tool_use("test-call-id", "task", json!({ "prompt": "do the thing" })),
             Step::text("parent done"),
@@ -317,17 +313,12 @@ mod tests {
 
         let _ = harness.spawn(parent).prompt("go").execute().await.unwrap().join().await.unwrap();
 
-        // Parent harness middleware ran for parent's own model calls
-        // AND for the sub-agent's model call (sub-agent inherits the
-        // parent's RuntimeShared, including its middleware).
         let p = parent_hits.lock().unwrap().clone();
         assert!(
             p.len() >= 2,
             "parent harness middleware should run for parent + sub calls; got: {p:?}",
         );
 
-        // Per-agent sub middleware ran ONLY for the sub-agent's
-        // single model call.
         let s = sub_hits.lock().unwrap().clone();
         assert_eq!(s, vec!["recording"], "sub-agent middleware hits: {s:?}");
 

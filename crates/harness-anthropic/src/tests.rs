@@ -105,10 +105,6 @@ fn tool_input_deltas(events: &[ProviderEvent]) -> Vec<(String, String, String)> 
         .collect()
 }
 
-// -----------------------------------------------------------------------------
-// wire::Request shape
-// -----------------------------------------------------------------------------
-
 #[test]
 fn request_round_trip_minimal() {
     let req = wire::Request {
@@ -247,10 +243,6 @@ fn stream_event_round_trip_content_delta() {
         panic!("wrong variant");
     }
 }
-
-// -----------------------------------------------------------------------------
-// build_wire() — harness ModelRequest → wire Request conversion
-// -----------------------------------------------------------------------------
 
 #[test]
 fn max_tokens_is_the_builders() {
@@ -417,10 +409,6 @@ fn tool_choice_named_serializes_as_object() {
     assert_eq!(v["tool_choice"]["type"], "tool");
     assert_eq!(v["tool_choice"]["name"], "search");
 }
-
-// -----------------------------------------------------------------------------
-// Streaming assembler
-// -----------------------------------------------------------------------------
 
 #[tokio::test]
 async fn assembler_emits_text_deltas_and_done() {
@@ -599,10 +587,6 @@ async fn assembler_drains_text_deltas_with_helper() {
     assert_eq!(chunks.join(""), "abcdef");
 }
 
-// -----------------------------------------------------------------------------
-// Roles, unsupported blocks, errors
-// -----------------------------------------------------------------------------
-
 /// A block type no provider knows.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Custom;
@@ -764,10 +748,6 @@ fn http_error_body_is_truncated() {
     assert!(err.message.len() < body.len(), "body must be truncated");
     assert!(err.message.ends_with('…'));
 }
-
-// -----------------------------------------------------------------------------
-// Streaming assembler: stop reasons, usage, loud failure
-// -----------------------------------------------------------------------------
 
 const MESSAGE_START: &str = r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"claude-test","usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}"#;
 
@@ -1094,10 +1074,6 @@ async fn assembler_passes_classified_sse_errors_through() {
     assert_eq!(err.kind, ProviderErrorKind::Transport);
 }
 
-// -----------------------------------------------------------------------------
-// Malformed tool calls
-// -----------------------------------------------------------------------------
-
 fn tool_use_events(start: serde_json::Value, partial_json: &str) -> Vec<eventsource_stream::Event> {
     let start = json!({"type": "content_block_start", "index": 0, "content_block": start});
     let delta = json!({"type": "content_block_delta", "index": 0,
@@ -1148,10 +1124,6 @@ fn raw_tool_input_is_sent_wrapped_in_an_object() {
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["messages"][0]["content"][0]["input"], json!({"raw_arguments": raw}));
 }
-
-// -----------------------------------------------------------------------------
-// Model params, builder, and environment
-// -----------------------------------------------------------------------------
 
 #[test]
 fn stop_and_extra_params_are_sent() {

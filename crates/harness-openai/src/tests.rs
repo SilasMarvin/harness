@@ -144,10 +144,6 @@ fn sse_stream(
     stream::iter(events.into_iter().map(Ok))
 }
 
-// -----------------------------------------------------------------------------
-// Wire types: round-trip
-// -----------------------------------------------------------------------------
-
 #[test]
 fn message_role_tagged_round_trip() {
     let m = wire::Message::User { content: vec![ContentPart::Text { text: "hi".into() }] };
@@ -281,10 +277,6 @@ fn stream_chunk_round_trip() {
     assert_eq!(back.id, chunk.id);
     assert_eq!(back.choices.len(), 0);
 }
-
-// -----------------------------------------------------------------------------
-// build_wire — harness → OpenAI conversion
-// -----------------------------------------------------------------------------
 
 #[test]
 fn user_and_assistant_messages_emit_one_object_each() {
@@ -534,10 +526,6 @@ fn tool_choice_named_serializes_as_object() {
     assert_eq!(v["tool_choice"]["function"]["name"], "search");
 }
 
-// -----------------------------------------------------------------------------
-// Streaming assembler
-// -----------------------------------------------------------------------------
-
 #[tokio::test]
 async fn assembler_emits_text_deltas_and_done() {
     use harness_core::StopReason;
@@ -758,10 +746,6 @@ async fn assembler_yields_error_on_malformed_chunk() {
     assert_eq!(got.expect("expected Error for malformed chunk").kind, ProviderErrorKind::Stream);
 }
 
-// -----------------------------------------------------------------------------
-// Roles, tool descriptions, unsupported blocks, errors
-// -----------------------------------------------------------------------------
-
 /// A block type no provider knows.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Custom;
@@ -914,10 +898,6 @@ async fn http_error_includes_status_and_response_body() {
     assert!(err.message.contains("slow down"), "{err}");
     assert!(!err.message.contains("\"messages\""), "request body leaked into: {err}");
 }
-
-// -----------------------------------------------------------------------------
-// Streaming assembler: stop reasons, loud failure
-// -----------------------------------------------------------------------------
 
 async fn assemble_result(
     chunks: Vec<eventsource_stream::Event>,
@@ -1088,10 +1068,6 @@ async fn assemble_result_from(
     panic!("stream ended without Done or Error");
 }
 
-// -----------------------------------------------------------------------------
-// Malformed tool calls
-// -----------------------------------------------------------------------------
-
 fn tool_call_chunks(id: Option<&str>, arguments: &str) -> Vec<eventsource_stream::Event> {
     let call = match id {
         Some(id) => json!({"index": 0, "id": id, "type": "function",
@@ -1153,10 +1129,6 @@ fn raw_tool_arguments_are_sent_back_verbatim() {
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["messages"][0]["tool_calls"][0]["function"]["arguments"], raw);
 }
-
-// -----------------------------------------------------------------------------
-// Model params, builder, and environment
-// -----------------------------------------------------------------------------
 
 #[test]
 fn stop_and_extra_params_are_sent() {
