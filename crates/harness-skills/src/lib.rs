@@ -1,4 +1,13 @@
-//! Named skills with descriptions in the system prompt and full instructions loaded on demand.
+//! Named skills for harness-core agents: descriptions in the system message, full instructions
+//! loaded on demand.
+//!
+//! A [`Skills`] catalog holds [`Skill`]s, each a name, a description and a body. The agent's
+//! system message lists each skill's name and description, and the model loads a skill's body
+//! when it needs it by calling `read_skill({"name": "review"})`. The application supplies the
+//! catalog; nothing is discovered from the filesystem.
+//!
+//! A catalog is used in two places: [`Skills::instructions`] returns base instructions followed by
+//! the description index, and the catalog itself is the `read_skill` tool. Give an agent both:
 //!
 //! ```no_run
 //! use std::num::NonZeroU32;
@@ -41,9 +50,66 @@
 //! # }
 //! ```
 //!
-//! Each catalog is supplied by the application and is itself its agent's `read_skill` tool.
-//! Different agents can use different catalogs in the same runtime. No filesystem discovery is
-//! needed.
+//! `Skills` is cheap to clone, and a clone reads the same catalog. Agents in one runtime can have
+//! different catalogs, including different bodies under the same name. Here a main agent hands
+//! reviews to a worker with skills of its own; the main agent knows the worker only by the
+//! `TaskTool`'s name and description:
+//!
+//! ```
+//! use std::num::NonZeroUsize;
+//! use std::sync::Arc;
+//!
+//! use harness_core::Agent;
+//! use harness_policies::Chat;
+//! use harness_policies::OnMaxTokens;
+//! use harness_policies::Turns;
+//! use harness_skills::Skill;
+//! use harness_skills::Skills;
+//! use harness_testing::ScriptedProvider;
+//! use harness_tools::TaskTool;
+//!
+//! # fn main() -> Result<(), harness_skills::BuildError> {
+//! let skill = |name: &str, body: &str| Skill {
+//!     name: name.into(),
+//!     description: format!("How to {name}."),
+//!     body: body.into(),
+//! };
+//! let main_skills = Skills::new([skill("plan", "List the steps before acting.")])?;
+//! let worker_skills = Skills::new([skill("review", "Trace each change through its callers.")])?;
+//! let chat = || {
+//!     Arc::new(Chat::new(Turns {
+//!         on_max_tokens: OnMaxTokens::Fail,
+//!         max_turns: None,
+//!         max_tool_concurrency: NonZeroUsize::new(4).unwrap(),
+//!     }))
+//! };
+//!
+//! let worker = Agent::new(Arc::new(ScriptedProvider::new([])), chat())
+//!     .instructions(worker_skills.instructions("You review changes."))
+//!     .tool(Arc::new(worker_skills));
+//! let review = TaskTool::new("review", "Review a change; pass the full diff.", worker);
+//! let main = Agent::new(Arc::new(ScriptedProvider::new([])), chat())
+//!     .instructions(main_skills.instructions("You plan and delegate."))
+//!     .tool(Arc::new(main_skills))
+//!     .tool(Arc::new(review));
+//! # let _ = main;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Skills::new`] fails on an empty catalog and on blank or duplicate names, and an agent holding
+//! two tools named `read_skill` fails to spawn with
+//! [`Error::InvalidTools`](harness_core::Error::InvalidTools). `read_skill` takes exactly one
+//! string `name`; an unknown name or invalid arguments fail the call, and a known name returns the
+//! body unchanged. The index lists skills in name order and holds no bodies, so reordering the
+//! catalog or changing only a body leaves the system message and the tool schema byte for byte
+//! the same.
+//!
+//! On resume, add the catalog's tool again and pass `skills.instructions(base)` to
+//! [`Agent::instructions`](harness_core::Agent::instructions): a resumed agent whose history
+//! starts with a different system message gets this one, durably, so it sees the current
+//! descriptions. Instructions held in any other message are the application's to migrate, with a
+//! context update layer that replaces that message.
 
 #![warn(missing_docs)]
 
@@ -62,7 +128,7 @@ use serde::Serialize;
 pub struct Skill {
     /// Exact lookup name, unique within a catalog.
     pub name: String,
-    /// What the skill does and when to use it, included in the system prompt.
+    /// What the skill does and when to use it, included in the system message.
     pub description: String,
     /// Full instructions, returned only when the model calls `read_skill` for this name.
     pub body: String,
@@ -71,7 +137,7 @@ pub struct Skill {
 /// An immutable, cheaply cloneable catalog of skills, and the `read_skill` tool that loads them.
 ///
 /// Give an agent both halves: [`instructions`](Self::instructions) puts the descriptions in its
-/// system prompt, and the catalog itself, added with
+/// system message, and the catalog itself, added with
 /// [`Agent::tool`](harness_core::Agent::tool), returns a skill's body when the model calls
 /// `read_skill` with its exact, case-sensitive name. An unknown name or invalid arguments fail the
 /// call. An agent that already has a tool named `read_skill` fails to spawn.
@@ -137,9 +203,8 @@ impl Skills {
 
     /// Compose `base` instructions and this catalog's descriptions, excluding skill bodies.
     ///
-    /// This does not update an agent: pass the text to
-    /// [`Agent::instructions`](harness_core::Agent::instructions), which journals it at spawn, or
-    /// have a policy put it in each request so a resumed agent sees the current catalog.
+    /// Pass the text to [`Agent::instructions`](harness_core::Agent::instructions); a resumed
+    /// agent whose history starts with a different system message gets this one, durably.
     pub fn instructions(&self, base: impl Into<String>) -> String {
         let mut instructions = base.into();
         if !instructions.is_empty() {

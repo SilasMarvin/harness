@@ -1,9 +1,9 @@
 # harness-anthropic
 
-A [harness](https://github.com/SilasMarvin/harness) provider for the Anthropic Messages API and
-Anthropic-compatible APIs. `AnthropicBuilder::from_env` reads `ANTHROPIC_API_KEY` (or
-`ANTHROPIC_AUTH_TOKEN`) and `ANTHROPIC_BASE_URL`. The provider never retries; layer
-`harness_middleware::Retry` for that.
+A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs.
+
+The guide is the crate documentation, at <https://docs.rs/harness-anthropic> or, in a checkout of
+<https://github.com/SilasMarvin/harness>, from `cargo doc --open -p harness-anthropic`.
 
 ## License
 

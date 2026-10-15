@@ -1,6 +1,17 @@
-//! Reference file, shell, and task tools, configured and registered by the caller.
-//! Tools run unconfined with the host process's authority.
-//! See [`WriteFileTool`] for file replacement behavior and platform requirements.
+//! Reference tools for harness-core: reading, writing and editing files, running bash, and
+//! delegating to sub-agents.
+//!
+//! | Type | The model calls it | What it does |
+//! |---|---|---|
+//! | [`ReadFileTool`] | `read_file` | Reads a text file, or a range of its lines. |
+//! | [`WriteFileTool`] | `write_file` | Creates or replaces a file. |
+//! | [`EditTool`] | `edit` | Replaces exact text in a file, several edits at once. |
+//! | [`BashTool`] | `bash` | Runs a command with `bash -c`. |
+//! | [`TaskTool`] | the name it is built with | Runs a sub-agent on a task and returns its reply. |
+//!
+//! The caller configures each tool and registers it with
+//! [`Agent::tool`](harness_core::Agent::tool). Every tool runs unconfined, with the host process's
+//! authority. [`WriteFileTool`] says how a file is replaced and what each platform requires.
 //!
 //! A failed call reaches the model as its error result. A failure the model can act on, such as a
 //! missing file, is a JSON object whose `kind` names it, such as

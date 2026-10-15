@@ -1,8 +1,9 @@
 # harness-journal-sqlite
 
-A durable [harness](https://github.com/SilasMarvin/harness) journal in SQLite, with durable follow
-and consumer cursors, for several runtimes sharing one database. See
-[`docs/journal-consumers.md`](https://github.com/SilasMarvin/harness/blob/main/docs/journal-consumers.md).
+A durable harness-core journal in SQLite that several processes can share and consumers can follow.
+
+The guide is the crate documentation, at <https://docs.rs/harness-journal-sqlite> or, in a checkout
+of <https://github.com/SilasMarvin/harness>, from `cargo doc --open -p harness-journal-sqlite`.
 
 ## License
 

@@ -1,4 +1,5 @@
-//! Test support for code built on harness-core.
+//! Test support for code built on harness-core: a scripted provider, an in-memory journal, test
+//! tools and subscription helpers.
 //!
 //! - [`ScriptedProvider`]: replays scripted model responses, from one script or one per key of the
 //!   request, and records every request it receives.

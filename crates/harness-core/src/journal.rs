@@ -44,8 +44,7 @@ impl Record {
     }
 }
 
-/// Durable storage for agents' durable events: spawn, message, model-call completion, interrupt,
-/// and finish events, and custom events recorded with [`Cx::record`](crate::Cx::record).
+/// Durable storage for agents' durable events, the ones [`Event::is_durable`] lists.
 ///
 /// The runtime appends each durable event when it happens and waits for `append` to return before
 /// the agent takes its next step, so an implementation must not return until the events are
@@ -104,22 +103,23 @@ pub trait Journal: Send + Sync {
 
 /// Optional ordered reads across every agent, for a consumer that follows the journal.
 pub trait JournalRead: Journal {
-    /// A finite, ascending scan of every record not removed with `seq >= from_seq`, bounded by a
-    /// committed high-water mark captured when the stream starts. No uncommitted record may be
-    /// returned. Implementations must fetch incrementally rather than buffer the complete journal.
+    /// Every record with a sequence of at least `from_seq` that has not been removed, in
+    /// ascending order, up to the newest record committed when the stream starts. It never yields
+    /// an uncommitted record. An implementation fetches records as the stream is read, not the
+    /// whole journal at once.
     fn scan(&self, from_seq: u64) -> BoxStream<'static, Result<Record, Error>>;
 
-    /// The highest sequence committed, kept after its record is removed; `None` before the first
-    /// commit. Updates may coalesce; readers recover every record through [`scan`](Self::scan),
-    /// not through watch messages. Errors must be reported here if following the head fails.
-    /// Cross-process backends may publish external commits after a documented polling delay.
-    /// Values never regress.
+    /// The highest sequence committed, `None` before the first commit. It never decreases, and
+    /// keeps its value when its record is removed. Updates may coalesce, so it is a wakeup: a
+    /// reader gets the records themselves from [`scan`](Self::scan). A failure to follow the
+    /// head is reported here. A journal several processes share may publish another process's
+    /// commits after a polling delay, which it documents.
     fn head(&self) -> tokio::sync::watch::Receiver<Result<Option<u64>, Error>>;
 
-    /// Replay from `from_seq` (inclusive), then follow committed records without a replay/live
-    /// gap. This is pull-based: a slow consumer resumes scanning its next sequence without
-    /// losing records. Dropping the stream stops following; cancellation yields `Cancelled`
-    /// once and ends the stream. Other errors also terminate it.
+    /// Every record from `from_seq` on, as [`scan`](Self::scan) yields them, then each record as
+    /// it is committed, with no gap between the two. A slow consumer loses nothing: the stream
+    /// scans from its next sequence when it is read. Dropping the stream stops it; `cancel`
+    /// makes it yield [`Error::Cancelled`] once and end, and any other error also ends it.
     fn tail(
         &self,
         from_seq: u64,
@@ -164,17 +164,18 @@ pub trait JournalRead: Journal {
     }
 }
 
-/// Durable, independent consumer progress. A cursor is the next sequence to process, not an
-/// agent snapshot/checkpoint. Consumers commit their own idempotent writes before advancing it.
+/// Durable, named positions of consumers that follow the journal. A cursor is the next sequence
+/// its consumer will process. A consumer commits its own idempotent writes before advancing it.
 #[async_trait]
 pub trait ConsumerCursors: Send + Sync {
-    /// `None` for a name never stored; start its scan/tail at zero. Names are journal-wide.
+    /// The cursor stored under `name`, or `None` if none was, in which case the consumer starts
+    /// at zero. Names are shared across the journal.
     async fn cursor(&self, name: &str) -> Result<Option<u64>, Error>;
 
-    /// Atomically retain the larger of the stored cursor and `next_seq`, returning the stored
-    /// value. Equal/stale updates cannot rewind progress. Reject values beyond committed head
-    /// plus one (zero is valid for an empty journal). This does not commit consumer-side writes
-    /// or provide a lease: concurrently sharing a name requires coordination by the consumer.
+    /// Store the larger of the stored cursor and `next_seq`, in one step, and return the value
+    /// stored; an equal or smaller `next_seq` leaves the cursor unchanged. Fails for a value past
+    /// the committed head plus one (zero for an empty journal). It commits none of the
+    /// consumer's own writes and is not a lease: consumers sharing a name coordinate themselves.
     async fn advance_cursor(&self, name: &str, next_seq: u64) -> Result<u64, Error>;
 }
 

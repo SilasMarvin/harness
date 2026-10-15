@@ -1,6 +1,8 @@
-//! Reference middleware for harness-core. Nothing here is installed by default: layer what you
-//! want onto an agent or the runtime with `layer_spawn`, `layer_model`, `layer_tool`, or
-//! `layer_context`.
+//! Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and
+//! SchemaValidation.
+//!
+//! Nothing here is installed by default: layer what you want onto an agent or the runtime with
+//! `layer_spawn`, `layer_model`, `layer_tool`, or `layer_context`.
 //!
 //! Every middleware is constructed by value; wrap it in an `Arc` to layer it, and share that `Arc`
 //! wherever one instance should serve several chains or agents.

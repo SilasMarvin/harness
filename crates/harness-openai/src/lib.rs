@@ -1,4 +1,4 @@
-//! OpenAI Chat Completions provider, and any Chat Completions-compatible API.
+//! A harness-core provider for the OpenAI Chat Completions API and compatible APIs.
 //!
 //! The provider sends each request once and never retries: a failure, retryable or not, is
 //! returned as is. Layer `harness_middleware::Retry` to retry.

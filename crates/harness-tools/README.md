@@ -1,8 +1,10 @@
 # harness-tools
 
-Reference tools for [harness](https://github.com/SilasMarvin/harness): `read_file`, `write_file`,
-`edit`, `bash`, and `TaskTool` for sub-agents. The tools run unconfined, with the host process's
-authority.
+Reference tools for harness-core: reading, writing and editing files, running bash, and delegating
+to sub-agents.
+
+The guide is the crate documentation, at <https://docs.rs/harness-tools> or, in a checkout of
+<https://github.com/SilasMarvin/harness>, from `cargo doc --open -p harness-tools`.
 
 Parts are adapted from pi-coding-agent; see `THIRD_PARTY_NOTICES`.
 

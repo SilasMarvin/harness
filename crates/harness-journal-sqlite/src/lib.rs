@@ -1,5 +1,8 @@
-//! Durable SQLite journal. Scans are inclusive and cursors store the next sequence to process.
-//! Appends are atomic transactions, never partial batches.
+//! A durable harness-core journal in SQLite that several processes can share and consumers can
+//! follow.
+//!
+//! Scans are inclusive, and cursors store the next sequence to process. Appends are atomic
+//! transactions, never partial batches.
 //!
 //! Several journals, in this process or others, may append to one file, as long as each agent
 //! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds that

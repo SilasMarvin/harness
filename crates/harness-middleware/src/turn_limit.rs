@@ -1,4 +1,4 @@
-//! A per-agent cap on model calls: [`TurnLimit`].
+//! A per-agent cap on completed turns: [`TurnLimit`].
 
 use std::sync::Arc;
 

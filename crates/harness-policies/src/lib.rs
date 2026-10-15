@@ -1,32 +1,31 @@
-//! Reference policies for harness-core.
+//! Reference policies for harness-core: the Chat, StructuredOutput, Service and Collaborative
+//! control loops.
 //!
 //! - [`Chat`]: request/response. Calls the model, dispatches tool calls, and repeats until the
 //!   model answers.
-//! - [`Service`]: inbox-driven. Idles until a delivery arrives, runs an inner policy such as `Chat`
-//!   to answer it, replies if the sender asked for a reply, then waits again.
-//! - [`Collaborative`]: inbox-driven worker for multi-agent conversations. Works continuously,
-//!   folding deliveries into history as they arrive.
 //! - [`StructuredOutput`]: like `Chat`, but the final reply must be a JSON value of a given type; a
 //!   reply that is not is sent back to the model with the reason.
+//! - [`Service`]: inbox-driven. Waits for a delivery, runs an inner policy such as `Chat` to answer
+//!   it, replies if the sender asked for a reply, then waits again.
+//! - [`Collaborative`]: inbox-driven worker for multi-agent conversations. Works continuously,
+//!   folding deliveries into its history as they arrive.
 //!
 //! [`Chat`], [`StructuredOutput`] and [`Collaborative`] each take a [`Turns`], which says how they
-//! step the model, and read each model reply with a [`TurnLoop`]: [`Session::step`] has already
-//! answered any tool uses in it, whatever the stop reason. Then `Refusal` and `Other` fail with
-//! [`Error::UnexpectedStop`]; `MaxTokens` fails the same way or continues, as
-//! [`Turns::on_max_tokens`] says; a reply with tool uses continues so the model sees their results;
-//! `Pause` calls the model again to resume; `EndTurn` and `StopSequence` finish; and a
-//! `ToolUse` stop with no tool uses fails. [`Collaborative::finish_on_tool`] can finish on a
-//! successful terminal tool before interpreting the stop reason. An interrupt
-//! ([`Error::Interrupted`]) fails [`Chat`] and [`StructuredOutput`], and sends [`Service`] and
-//! [`Collaborative`] back to waiting for a delivery. Each reads the history it is spawned or
-//! resumed with through [`start`] first: instructions alone are not input, a finished answer is not
-//! asked again, and, except in [`Service`], a reply that stopped short fails again. Work an
-//! interrupt ended is not run again: resumed with no new input, [`Chat`] and [`StructuredOutput`]
-//! fail with [`Error::Interrupted`] again, and [`Service`] and [`Collaborative`] wait for a
-//! delivery. Custom policies can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
+//! step the model, and read each step with a [`TurnLoop`]; [`TurnLoop::next_action`] says what
+//! each stop reason does. Each policy reads the history it is spawned or resumed with through
+//! [`start`] first, so instructions alone are not input and a finished answer is not asked again.
+//! An interrupt ([`Error::Interrupted`]) affects them as follows; each policy's own documentation
+//! has the details.
 //!
-//! [`Session::step`]: harness_core::Session::step
-//! [`Error::UnexpectedStop`]: harness_core::Error::UnexpectedStop
+//! | Policy | Interrupted | Resumed after an interrupt, with no new input |
+//! |---|---|---|
+//! | [`Chat`] | fails with `Interrupted` | fails with `Interrupted` again, without calling the model |
+//! | [`StructuredOutput`] | fails with `Interrupted` | fails with `Interrupted` again, without calling the model |
+//! | [`Service`] | answers the request it was serving with an error reply, then waits for a delivery | waits for a delivery |
+//! | [`Collaborative`] | waits for a delivery | waits for a delivery |
+//!
+//! Custom policies can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
+//!
 //! [`Error::Interrupted`]: harness_core::Error::Interrupted
 
 mod chat;

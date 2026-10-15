@@ -1,7 +1,9 @@
 # harness-journal-jsonl
 
-A durable [harness](https://github.com/SilasMarvin/harness) journal that appends one JSON record per
-line to a file, `fsync`ed before each append returns, so agents can be resumed after a crash.
+A durable harness-core journal in one JSONL file, held by one process at a time.
+
+The guide is the crate documentation, at <https://docs.rs/harness-journal-jsonl> or, in a checkout
+of <https://github.com/SilasMarvin/harness>, from `cargo doc --open -p harness-journal-jsonl`.
 
 ## License
 

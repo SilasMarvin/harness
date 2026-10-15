@@ -1,4 +1,4 @@
-//! Anthropic Messages API provider, and any Anthropic-compatible API (e.g. MiniMax).
+//! A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs.
 //!
 //! The provider sends each request once and never retries: a failure, retryable or not, is
 //! returned as is. Layer `harness_middleware::Retry` to retry.

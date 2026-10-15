@@ -1,18 +1,34 @@
-//! Primitives, traits, and runtime for building LLM agents.
+//! A runtime for LLM agents, extended through traits for providers, policies, tools, middleware
+//! and journals.
 //!
 //! A [`Harness`] is the runtime. It spawns each [`Agent`] (a [`Provider`], a [`Policy`], its
 //! [`Tool`]s, and per-agent [`Middleware`](middleware::Middleware)) and hands the policy a
 //! [`Session`], through which it calls the model, dispatches tool calls, and reads its inbox.
-//! [`Middleware`](middleware::Middleware) wraps four operations: spawning an agent, updating its
-//! context before a model call, calling the model, and calling a tool. The [`Journal`] durably
-//! records each agent's spawn, messages, completed model calls, interrupts, and finish so it can be
-//! resumed; agents exchange [`Delivery`]s by id through their inboxes. A subscription
+//! Middleware wraps four operations: spawning an agent, updating its history before a model call,
+//! calling the model, and calling a tool. The [`Journal`] durably records each agent's durable
+//! events (see [`Event::is_durable`]) so the agent can be resumed; agents send each other
+//! [`Delivery`]s by id, through their inboxes, which are not journaled. A subscription
 //! ([`Harness::subscribe`]) receives every [`Event`] emitted after it subscribed, unless it falls
 //! behind, when it misses events and is told how many; it never blocks an agent. Core holds no
 //! opinions: reference implementations live in other crates.
 //!
-//! See `docs/spec.md` in the repository for the layering, extension points, and guarantees, and
-//! `docs/architecture.md` for how the pieces fit.
+//! `docs/spec.md` in the repository states the layering, extension points, and guarantees, and
+//! `docs/architecture.md` defines the vocabulary and shows how the pieces fit.
+//!
+//! # Where to start
+//!
+//! - Running agents: [`Harness`], [`Agent`], [`SpawnBuilder`], [`AgentHandle`], [`Lifetime`].
+//! - Writing a policy: [`Policy`], [`Session`], [`Outcome`], [`Cx`].
+//! - Tools: [`Tool`], [`DynTool`], [`ToolValue`], [`ToolError`].
+//! - Middleware: the [`middleware`] module, with [`Middleware`](middleware::Middleware),
+//!   [`Next`](middleware::Next), and the four operations and their requests.
+//! - Messaging: [`Endpoint`], [`InboxReservation`], [`Delivery`].
+//! - Journals and events: [`Journal`], [`JournalRead`], [`Record`], [`Event`], [`Events`], and the
+//!   [`event`] module's payloads.
+//! - Content: [`Message`], [`Block`], [`Content`].
+//!
+//! [`Tool::call`] is a native `async fn`; implement [`Policy`],
+//! [`Middleware`](middleware::Middleware) and [`Journal`] with `#[async_trait]`.
 //!
 //! # Example
 //!

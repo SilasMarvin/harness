@@ -1,8 +1,9 @@
 # harness-openai
 
-A [harness](https://github.com/SilasMarvin/harness) provider for the OpenAI Chat Completions API and
-compatible APIs. `OpenAIBuilder::from_env` reads `OPENAI_API_KEY` and `OPENAI_BASE_URL`. The
-provider never retries; layer `harness_middleware::Retry` for that.
+A harness-core provider for the OpenAI Chat Completions API and compatible APIs.
+
+The guide is the crate documentation, at <https://docs.rs/harness-openai> or, in a checkout of
+<https://github.com/SilasMarvin/harness>, from `cargo doc --open -p harness-openai`.
 
 ## License
 
