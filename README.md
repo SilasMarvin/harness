@@ -130,19 +130,19 @@ journal's path: `cargo run -p service-chat -- chat.jsonl`.
 ### Showcase harnesses
 
 Agent architectures built from the library in a few hundred lines each, with a plain terminal
-UI. The coding ones work on [`showcase-fixture`](examples/showcase-fixture/ledger), a small
+UI. The coding ones work on [`ledger`](showcase/ledger), a small
 Python project; each README shows a real run.
 
-- [`em`](examples/em): you plan with an engineering manager. Its read-only scouts explore the
+- [`em`](showcase/em): you plan with an engineering manager. Its read-only scouts explore the
   code, its engineers build each approved step, and it sends back work the plan did not ask for.
-- [`plan-guard`](examples/plan-guard): every write a coding agent makes is checked against the
+- [`plan-guard`](showcase/plan-guard): every write a coding agent makes is checked against the
   plan by a judge model; a refused write needs an amendment you approve.
-- [`navigator`](examples/navigator): a second agent reviews each edit the driver makes and
+- [`navigator`](showcase/navigator): a second agent reviews each edit the driver makes and
   messages it when one needs changing, reopening the driver if it had already finished.
-- [`fan-out`](examples/fan-out): a lead agent sends every message to N sub-agents at once and
+- [`fan-out`](showcase/fan-out): a lead agent sends every message to N sub-agents at once and
   answers from their replies: read-only engineers answering a question, or engineers coding in
   separate worktrees with the pick of the best two landing.
-- [`core-war`](examples/core-war): two teams of agents fight over one runtime with spawn, cancel
+- [`core-war`](showcase/core-war): two teams of agents fight over one runtime with spawn, cancel
   and interrupt.
 
 ## Docs

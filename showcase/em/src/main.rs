@@ -4,7 +4,7 @@
 //! Ponytail.
 //!
 //! `cargo run -p em -- [--repo DIR] [--test CMD] [--task TEXT] [--thinking]`. Without `--repo` it
-//! works on a fresh git copy of `examples/showcase-fixture/ledger`. Lines come from stdin, so a
+//! works on a fresh git copy of `showcase/ledger`. Lines come from stdin, so a
 //! file of lines piped in runs it unattended. Commands: `/approve`, `/plan`, `/quit`. The EM uses
 //! `HARNESS_MODEL`, scouts and engineers `HARNESS_FAST_MODEL` (or `HARNESS_MODEL`), on the
 //! Anthropic-compatible API at `ANTHROPIC_BASE_URL` with `ANTHROPIC_API_KEY` or

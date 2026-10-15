@@ -32,7 +32,7 @@ HARNESS_MODEL=<driver model> HARNESS_FAST_MODEL=<navigator model> \
 Credentials and endpoint come from `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and
 `ANTHROPIC_BASE_URL`, as in `showcase-term`.
 
-Without `--repo` the driver works on a fresh git copy of `examples/showcase-fixture/ledger`, on
+Without `--repo` the driver works on a fresh git copy of `showcase/ledger`, on
 TASKS.md item 2 (`report --csv`), under four house rules it is never shown.
 
 The driver runs on `HARNESS_MODEL` and the navigator on `HARNESS_FAST_MODEL`. On MiMo, with

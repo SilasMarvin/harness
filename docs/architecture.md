@@ -66,7 +66,7 @@ What each connection promises:
 
 ```mermaid
 flowchart LR
-    examples["examples/*"]
+    examples["examples/*, showcase/*"]
 
     subgraph reference["Reference crates (optional; use only core's public API)"]
         direction TB

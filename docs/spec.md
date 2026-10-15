@@ -9,7 +9,7 @@ Harness is a general-purpose Rust library for building LLM agents. It is for any
 | Core | `harness-core` | Mechanism: primitives, traits, runtime, guarantees. No opinions. |
 | Reference | `harness-middleware`, `harness-policies`, `harness-tools`, `harness-skills`, `harness-anthropic`, `harness-openai`, `harness-journal-*` | Opinionated implementations of core traits that many users will want. Optional. |
 | Test support | `harness-testing` | Scripted providers, in-memory journal, and helpers for testing code built on core. |
-| Examples | `examples/*` | Consumers of the library. Nothing in core or reference depends on them. |
+| Examples | `examples/*`, `showcase/*` | Consumers of the library. Nothing in core or reference depends on them. |
 
 Core never holds or installs a concrete middleware, policy, tool, provider, journal, or limit. Core does name, in `Limit`, the limits it and the reference crates report, so a caller can match them; `Limit::Other` keeps the set open. A reference crate uses only core's public API; if it needs anything more, core is missing an extension point.
 

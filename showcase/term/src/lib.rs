@@ -185,7 +185,7 @@ pub async fn ask(prompt: &str) -> Option<String> {
 /// A fresh git repository in the temp directory holding a copy of the showcase ledger, committed
 /// under the identity `name`; its canonical path.
 pub fn fixture(name: &str) -> anyhow::Result<PathBuf> {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../showcase-fixture/ledger");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ledger");
     let dir = tempfile::Builder::new().prefix(&format!("{name}-")).tempdir()?.keep();
     copy_dir(&source, &dir)?;
     let (user, email) = (format!("user.name={name}"), format!("user.email={name}@localhost"));

@@ -1,12 +1,10 @@
-//! End-to-end smoke test: stream one completion from a real provider and
-//! print the streamed and final text.
+//! End-to-end smoke test: stream one completion from the Anthropic API and print the streamed and
+//! final text. `cargo run -p harness-anthropic --example smoke`.
 //!
 //! Environment:
-//! - `HARNESS_PROVIDER` (optional): `anthropic` (default) or `openai`
 //! - `HARNESS_MODEL` (required): model id
-//! - For `anthropic`: `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required), and
-//!   `ANTHROPIC_BASE_URL` (optional)
-//! - For `openai`: `OPENAI_API_KEY` (required) and `OPENAI_BASE_URL` (optional)
+//! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required), and `ANTHROPIC_BASE_URL`
+//!   (optional)
 
 use std::sync::Arc;
 
@@ -21,9 +19,8 @@ use harness_core::Provider;
 use harness_core::ProviderEvent;
 use harness_core::Request;
 use harness_core::Text;
-use harness_openai::OpenAIBuilder;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let provider = provider_from_env()?;
 
@@ -60,12 +57,5 @@ async fn main() -> Result<()> {
 
 fn provider_from_env() -> Result<Arc<dyn Provider>> {
     let model = std::env::var("HARNESS_MODEL").context("set HARNESS_MODEL to a model id")?;
-    let provider = std::env::var("HARNESS_PROVIDER").unwrap_or_else(|_| "anthropic".into());
-    Ok(match provider.as_str() {
-        "anthropic" => {
-            Arc::new(AnthropicBuilder::from_env()?.model(model).max_tokens(16_000).build()?)
-        }
-        "openai" => Arc::new(OpenAIBuilder::from_env()?.model(model).max_tokens(16_000).build()?),
-        other => anyhow::bail!("HARNESS_PROVIDER must be `anthropic` or `openai`, got `{other}`"),
-    })
+    Ok(Arc::new(AnthropicBuilder::from_env()?.model(model).max_tokens(16_000).build()?))
 }

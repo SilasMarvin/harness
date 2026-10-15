@@ -16,7 +16,7 @@ harness-core       = { workspace = true }
 harness-policies   = { workspace = true }
 harness-middleware = { workspace = true }
 harness-tools      = { workspace = true }
-showcase-term      = { path = "../showcase-term" }
+showcase-term      = { path = "../term" }
 tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "process", "time"] }
 anyhow             = { workspace = true }
 schemars           = { workspace = true }

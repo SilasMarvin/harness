@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/*"]
-exclude = ["examples/showcase-fixture", "guests/codemode"]
+members = ["crates/*", "examples/*", "showcase/*"]
+exclude = ["showcase/ledger", "guests/codemode"]
 
 [workspace.package]
 version = "0.1.0"
