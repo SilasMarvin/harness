@@ -1,4 +1,4 @@
-//! Core War: two teams of agents fight over one harness runtime. Red keeps troops alive, Blue
+//! Core War: two teams of agents fight over one runtime. Red keeps troops alive, Blue
 //! cancels them, and each agent's tools are runtime operations: spawn (attached or detached),
 //! ps, cancel, interrupt and whisper. The screen redraws both process trees once a second.
 //!
@@ -7,8 +7,8 @@
 //!   cargo run -p core-war -- [--rounds 2] [--secs 60]
 //! ```
 //!
-//! The provider comes from the environment. Output that is not a terminal gets the log as it
-//! happens and the trees every ten seconds.
+//! `examples/README.md` lists the environment variables. Output that is not a terminal gets the log
+//! as it happens and the trees every ten seconds.
 
 use std::io::IsTerminal as _;
 use std::io::Write as _;

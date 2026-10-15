@@ -1,4 +1,4 @@
-//! `fan-out`: chat with a lead agent that sends every message to N sub-agents at once and answers
+//! `fan-out`: chat with a lead agent that sends every request to N sub-agents at once and answers
 //! from all N replies.
 //!
 //! ```sh
@@ -12,8 +12,8 @@
 //! where they disagree. `--preset code` engineers each change the code in a git worktree; the
 //! lead ranks the best two, and the one you pick lands on the target. `--instructions` replaces
 //! the engineers' role, `--lead` the lead's instructions, and `--models mix|pro|fast` picks
-//! `HARNESS_MODEL` (pro) or `HARNESS_FAST_MODEL` (fast) for them; the provider comes from the
-//! environment, as in `showcase-term`.
+//! `HARNESS_MODEL` (pro) or `HARNESS_FAST_MODEL` (fast) for them. `examples/README.md` lists the
+//! environment variables.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;

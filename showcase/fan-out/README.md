@@ -1,6 +1,6 @@
 # fan-out
 
-You chat with a lead agent that sends every message to N sub-agents at once, waits for all of
+You chat with a lead agent that sends every request to N sub-agents at once, waits for all of
 them, and answers from their N replies. Define one sub-agent, set N: the `ask` preset fans a
 question out to read-only engineers and merges their answers; the `code` preset has each engineer
 change the code in its own git worktree, and the variant you pick of the lead's top two lands.
@@ -8,8 +8,8 @@ change the code in its own git worktree, and the variant you pick of the lead's 
 ## What makes it work
 
 - `Service::new(Arc::new(FanOut))`: the lead is a `harness_policies::Service`, which reads its
-  inbox, appends each message to the history, runs the inner policy on it, and answers the
-  `Endpoint::request` that sent it. `FanOut<P>` (about 60 lines in `src/lib.rs`) is that inner
+  inbox, appends each delivery to the history as a message, runs the inner policy on it, and
+  answers the `Endpoint::request` that sent it. `FanOut<P>` (about 60 lines in `src/lib.rs`) is that inner
   policy: it builds N `Agent`s from a template closure `Fn(index) -> Agent`, spawns them with
   `Cx::spawn(agent, Lifetime::Agent)` so they are its children (cancelling the lead cancels
   them), joins them with `AgentHandle::join`, appends their replies as one user message with
@@ -45,14 +45,14 @@ the lead's instructions, `--models mix|pro|fast` puts the engineers on `HARNESS_
 `HARNESS_FAST_MODEL`, or alternates (default); temperatures spread from 0.2 to 1.0. In `code`,
 engineers also cycle through four styles (minimal, test-first, refactor, polish), and at the pick
 prompt `1` or `2` lands that variant, `none` drops them all, and anything else is the next
-request. The provider comes from the environment as in `showcase-term`.
+request. [`examples/README.md`](../../examples/README.md) lists the environment variables.
 
-## Runs (MiMo, trimmed)
+## Observed
 
-`ask` with `--n 3`, two messages: 1m31s and 27k tokens, then 38s and 20k tokens (under a cent
-each). The lead settled the engineers' disagreements from the code they quoted, and on the
-follow-up, which reached the engineers with its previous answer, it refused to invent a ranking
-the replies did not support.
+Observed 2026-10-14 on Xiaomi MiMo v2.6, trimmed. `ask` with `--n 3`, two requests: 1m31s and 27k
+tokens, then 38s and 20k tokens. The lead settled the engineers' disagreements from the code they
+quoted, and on the follow-up, which reached the engineers with its previous answer, it refused to
+invent a ranking the replies did not support.
 
 ```
 » ask × 3 on /private/var/folders/.../fan-out-NmKhMy
@@ -75,7 +75,7 @@ you> Which of those rejections is least tested?
 » 0m38s mimo-v2.6-flash: 3 calls, 4.6k in, 511 out; mimo-v2.6-pro: 7 calls, 13.6k in, 1.3k out
 ```
 
-`code` with two engineers on TASKS.md item 1: 3m25s and about 115k tokens (3 cents). Both made
+`code` with two engineers on TASKS.md item 1: 3m25s and about 115k tokens. Both made
 the same one-line fix; the lead ranked the one with regression tests first, and it landed.
 
 ```

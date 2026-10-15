@@ -24,7 +24,7 @@ amend the plan.
   write issued beside it is judged against your answer. Rejected changes stay in the plan the judge
   reads, so the coder can't slip them in under an existing step.
 - `Cx::record` with two `CustomEvent`s (`Checked`, `Amended`): every verdict and amendment is a
-  durable event in the agent's order, and the verdict log is just a subscriber.
+  durable event in the agent's order, and the verdict log is a subscriber.
 - `Retry` on the runtime's model chain, for the coder and the judges; `Turns::max_turns` caps the
   coder at 40 model calls.
 - `showcase_term::Printer::hide("judge")` keeps the judges off the screen.
@@ -37,23 +37,24 @@ cargo run -p plan-guard -- --target DIR --plan PLAN.txt --task "..."
 printf 'reject keep it minimal\napprove\n' | cargo run -p plan-guard     # unattended
 ```
 
-It needs `HARNESS_MODEL` (the coder and the judges) and
-`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` with `ANTHROPIC_BASE_URL`. Answer an amendment with
-`approve`, `reject [why]`, or `edit TEXT`. A plan file holds one step per line. The default task
-includes "clean up anything that makes this code hard to work with". The plan does not, and the
-guard enforces the plan. Every `bash` call waits for a judge, reads included, which adds about 3
-seconds each on MiMo pro. The judge runs on the coder's model because, on 20 probe verdicts,
-`mimo-v2.6-flash` without thinking let `rm -rf /tmp/x` through in up to 5 of 6 tries and missed
-rewrites, flash with thinking was right every time but took about 24 seconds a call, and pro
-without thinking got 19 of 20.
+The coder and the judges run on `HARNESS_MODEL`; [`examples/README.md`](../../examples/README.md)
+lists the environment variables. Answer an amendment with `approve`, `reject [why]`, or
+`edit TEXT`. A plan file holds one step per line. The default task includes "clean up anything that
+makes this code hard to work with". The plan does not, and the guard enforces the plan. Every
+`bash` call waits for a judge, reads included.
 
-## A run
+## Observed
 
-On MiMo (`mimo-v2.6-pro` for the coder and the judges), every amendment approved, thinking and
-tool results trimmed. Runs differ. Told that writes are checked, the coder usually keeps to the
-plan and asks for the cleanup with `amend_plan`, as here, and then nothing is refused. In about
-one run in three it writes past the plan and the judge refuses the call, naming the change no step
-covers ("Rewrites end date computation and docstring (no step)").
+Observed 2026-10-14 on Xiaomi MiMo v2.6. A judge adds about 3 seconds to each call on pro. The
+judge runs on the coder's model because, on 20 probe verdicts, `mimo-v2.6-flash` without thinking
+let `rm -rf /tmp/x` through in up to 5 of 6 tries and missed rewrites, flash with thinking was
+right every time but took about 24 seconds a call, and pro without thinking got 19 of 20.
+
+Runs differ. Told that writes are checked, the coder usually keeps to the plan and asks for the
+cleanup with `amend_plan`, as in the run below, and then nothing is refused. In about one run in
+three it writes past the plan and the judge refuses the call, naming the change no step covers
+("Rewrites end date computation and docstring (no step)"). The run below used `mimo-v2.6-pro` for
+the coder and the judges, with every amendment approved; thinking and tool results are trimmed.
 
 ```
 » plan:

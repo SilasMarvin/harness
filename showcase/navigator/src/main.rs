@@ -1,5 +1,5 @@
 //! navigator: a driver agent codes while a navigator agent, who alone knows the house rules,
-//! reviews each edit after it lands and messages the driver when one needs changing.
+//! reviews each edit after it lands and tells the driver when one needs changing.
 //!
 //! ```sh
 //! HARNESS_MODEL=driver-model HARNESS_FAST_MODEL=navigator-model \
@@ -7,6 +7,7 @@
 //! ```
 //!
 //! Without `--repo` it works on a fresh git copy of the showcase ledger fixture.
+//! `examples/README.md` lists the environment variables.
 
 use std::path::PathBuf;
 use std::process::Command;

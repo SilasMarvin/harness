@@ -2,7 +2,7 @@
 
 Two agents pair on one change. The driver codes with file tools and nothing in its way; every
 edit that lands goes to the navigator as a diff, and the navigator, who alone knows the house
-rules, messages the driver when an edit needs changing. When the driver answers, the navigator
+rules, tells the driver when an edit needs changing. When the driver answers, the navigator
 reviews that too, and its messages reopen the driver.
 
 ## What makes it work
@@ -29,21 +29,19 @@ HARNESS_MODEL=<driver model> HARNESS_FAST_MODEL=<navigator model> \
   cargo run -p navigator -- [--repo PATH] [--task TEXT] [--rules TEXT]
 ```
 
-Credentials and endpoint come from `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and
-`ANTHROPIC_BASE_URL`, as in `showcase-term`.
+The driver runs on `HARNESS_MODEL` and the navigator on `HARNESS_FAST_MODEL`;
+[`examples/README.md`](../../examples/README.md) lists the environment variables. Without `--repo`
+the driver works on a fresh git copy of `showcase/ledger`, on TASKS.md item 2 (`report --csv`),
+under four house rules it is never shown.
 
-Without `--repo` the driver works on a fresh git copy of `showcase/ledger`, on
-TASKS.md item 2 (`report --csv`), under four house rules it is never shown.
+## Observed
 
-The driver runs on `HARNESS_MODEL` and the navigator on `HARNESS_FAST_MODEL`. On MiMo, with
-`mimo-v2.6-pro` driving and `mimo-v2.6-flash` navigating, flash was enough for the navigator: in
-five runs it caught every broken rule (the copied formatting logic and the new test file, each time)
-with no false alarm. It sometimes repeats a note the driver has not read yet, and once in a while
-calls a tool that does not exist (`till_driver`) and recovers. The run below took 11 model calls
-each: the driver 70k input tokens (61k cached) and 4k output, the navigator 39k input (28k cached)
-and under 1k output, about a cent on MiMo.
-
-## A run
+Observed 2026-10-14 on Xiaomi MiMo v2.6, with `mimo-v2.6-pro` driving and `mimo-v2.6-flash`
+navigating. Flash was enough for the navigator: in five runs it caught every broken rule (the
+copied formatting logic and the new test file, each time) with no false alarm. It sometimes
+repeated a note the driver had not read yet, and once in a while called a tool that does not exist
+(`till_driver`) and recovered. The run below took 11 model calls each: the driver 70k input tokens
+(61k cached) and 4k output, the navigator 39k input (28k cached) and under 1k output.
 
 Thinking, tool results and most diff lines are trimmed. The navigator's note on the new test file
 reaches the driver after its summary, while it waits for the navigator's review of it, and

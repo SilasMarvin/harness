@@ -31,15 +31,21 @@ cargo run -p em -- --repo DIR --test "cargo test" # your own git repository
 cargo run -p em -- --task "Fix TASKS.md item 1" < answers.txt   # unattended
 ```
 
-`/approve`, `/plan`, `/quit`. `--thinking` shows the models' thinking. The EM uses
-`HARNESS_MODEL`, scouts and engineers `HARNESS_FAST_MODEL` (or `HARNESS_MODEL`), on the
-Anthropic-compatible API at `ANTHROPIC_BASE_URL` with `ANTHROPIC_API_KEY` or
-`ANTHROPIC_AUTH_TOKEN`. Ponytail's rules are embedded verbatim from `skills/ponytail/SKILL.md`
-under its MIT license ([`PONYTAIL_LICENSE`](PONYTAIL_LICENSE)).
+`/approve`, `/plan`, `/quit`. `--thinking` shows the models' thinking. The EM runs on
+`HARNESS_MODEL`, and scouts and engineers on `HARNESS_FAST_MODEL`;
+[`examples/README.md`](../../examples/README.md) lists the environment variables. Ponytail's rules
+are embedded verbatim, as `src/ponytail.md`, from Ponytail's `skills/ponytail/SKILL.md`, under its
+MIT license ([`PONYTAIL_LICENSE`](PONYTAIL_LICENSE)).
 
-## A run
+## Observed
 
-MiMo v2.6 pro as the EM, flash as scouts and engineers, on TASKS.md item 1, answers piped
+Observed 2026-10-14 on Xiaomi MiMo v2.6. The approval gate shows often: when the user answers a
+plan without `/approve`, the EM tends to call `build` anyway and gets `not approved`. A send-back
+is rarer: in six recorded runs the EM sent a step back with `feedback` once, for a real defect (a
+trailing blank CSV row), not gold-plating, and no run had an engineer add something the plan did
+not ask for.
+
+A run with pro as the EM and flash as scouts and engineers, on TASKS.md item 1, answers piped
 (trimmed). The first answer was not `/approve`, and the EM's `build` was refused:
 
 ```
@@ -73,8 +79,3 @@ MiMo v2.6 pro as the EM, flash as scouts and engineers, on TASKS.md item 1, answ
 [em] Done. `Book.month` (ledger/book.py:40) now uses `start <= e.day < end`, so a 2026-04-01 rent payment lands in April's report
      and still stays out of March and May. …
 ```
-
-The approval gate shows often: when the user answers a plan without `/approve`, the EM tends to
-call `build` anyway and gets `not approved`. A send-back is rarer: in six recorded runs the EM
-sent a step back with `feedback` once, for a real defect (a trailing blank CSV row), not
-gold-plating; no run so far has had an engineer add something the plan did not ask for.
