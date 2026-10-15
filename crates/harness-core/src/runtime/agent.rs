@@ -190,7 +190,9 @@ impl AgentHandle {
     /// [`Interrupted`](crate::Interrupted) event, after what the interrupt left and `note`, a user
     /// message, if it has one and is not empty. A [`sample`](Session::sample) cannot append, and a
     /// wait for input journals nothing, so the interrupt they report is journaled by the agent's
-    /// next session call that appends, or when the agent finishes. A resumed agent reads it with
+    /// next session call that appends, or when the agent finishes, either way only once every
+    /// tool use in its history is answered: an agent that finishes with tool uses unanswered
+    /// never journals it. A resumed agent reads it with
     /// [`Session::interrupted`]. Once the work is interrupted, a further interrupt does
     /// nothing, so the first note stays.
     ///
@@ -483,7 +485,8 @@ impl Terminal<Spawn> for SpawnTerminal {
                     .unwrap_or_else(|panic| {
                         Err(Error::Join(format!("policy panicked: {}", panic_message(&panic))))
                     });
-                // A failed write fails the agent's finish.
+                // Journals what is reported and not journaled, unless tool uses are unanswered. A
+                // failed write fails the agent's finish.
                 let _ = session.record_interrupts(Vec::new()).await;
                 drop(session);
                 running.inbox.close();
