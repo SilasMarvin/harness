@@ -33,7 +33,7 @@ cancellation guarantees.
 - `Harness::subscribe(capacity)`: the referee's tree and its activity column come from the event stream.
   The same tree, uncolored, is what the agents get from `ps`.
 
-## Run it
+## Run
 
 ```sh
 HARNESS_MODEL=<commander model> HARNESS_FAST_MODEL=<troop model> \
@@ -55,8 +55,7 @@ hunter every couple of seconds and Blue scored only with its own (uninterruptibl
 models also kept trying to cancel the protected commanders, which the rules refuse.
 
 A run with `--rounds 1 --secs 45`, piped, trimmed. Red fills the arena by 19 s, so its own late
-spawns fail on the live cap; Blue's two cancels collapse two attached subtrees. The log predates
-the rename of the "turns per run" limit to "turns per loop".
+spawns fail on the live cap; Blue's two cancels collapse two attached subtrees.
 
 ```
   0s  ── round 1 ──
@@ -70,7 +69,7 @@ the rename of the "turns per run" limit to "turns per loop".
  11s  + blue-cmd spawned blue-1
  11s  + blue-cmd spawned blue-2
  11s  + red-2 spawned red-8
- 11s  ✗ red-2 spawn failed: budget exceeded: live limit is 12, spent 13
+ 11s  ✗ red-2 spawn failed: budget exceeded: live agents limit is 12, spent 13
  18s  ✉ blue-cmd → blue-1: Cancel red-3 immediately - it has 2 attached children (red-4
  ...
  25s  ⚡ blue-1 charging cancel of red-1
@@ -99,7 +98,7 @@ RED 21 (+21 this round)  BLUE 15 (+15 this round)
  36s  ⌛ red-2 died of old age
  37s  + red-cmd spawned red-17
  37s  + red-cmd spawned red-18
- 38s  ✗ blue-cmd: the recipient replied with an error: budget exceeded: turns per run limit is 8, spent 8
+ 38s  ✗ blue-cmd: the recipient replied with an error: budget exceeded: turns per loop limit is 8, spent 8
  41s  ⌛ blue-2 died of old age
  41s  ⌛ blue-1 died of old age
  45s  bell: red +27, blue +30 this round

@@ -12,7 +12,7 @@ programs call.
 | Variable | Read by | Meaning |
 |---|---|---|
 | `HARNESS_MODEL` | every program that calls a model | The model id. Required. |
-| `HARNESS_FAST_MODEL` | the showcase harnesses | The model for their helper agents (scouts, engineers, troops, the navigator). Optional; `HARNESS_MODEL` when unset. |
+| `HARNESS_FAST_MODEL` | `em`, `navigator`, `fan-out` and `core-war` | The model for their helper agents (scouts, engineers, troops, the navigator). Optional; `HARNESS_MODEL` when unset. |
 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | every program on the Anthropic provider | The credential, sent as `x-api-key` or as a bearer token. Set exactly one. |
 | `ANTHROPIC_BASE_URL` | every program on the Anthropic provider | An Anthropic-compatible endpoint. Optional; Anthropic's API when unset. |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL` | the `harness-openai` smoke example | The credential, required, and a Chat Completions-compatible endpoint, optional. |
@@ -34,10 +34,12 @@ Run one with `cargo run -p <name>`.
    `Budget` that counts what earlier runs spent. It takes the journal's path:
    `cargo run -p service-chat -- chat.jsonl`.
 5. [`agent-cli`](agent-cli): a coding agent with the file and shell tools and a `TaskTool`
-   sub-agent, printing every event as it streams.
+   sub-agent, printing every event as it streams. It takes the prompt:
+   `cargo run -p agent-cli -- "summarize what this repository does"`.
 6. [`collaborative-review`](collaborative-review): a parent agent's `review` tool starts two
    named peers that discuss the task under `Collaborative`, sending to each other through reserved
-   inboxes, until each calls `finish_review`.
+   inboxes, until each calls `finish_review`. It takes the prompt:
+   `cargo run -p collaborative-review -- "review the error types in crates/harness-core"`.
 
 Three more live beside the crates they exercise:
 
@@ -49,7 +51,7 @@ Three more live beside the crates they exercise:
 ## Showcase
 
 The [`showcase`](../showcase) directory holds agent architectures built from the library in a few
-hundred lines each, with a plain terminal UI from [`showcase-term`](../showcase/term). The coding
+hundred to a thousand lines each, with a plain terminal UI from [`showcase-term`](../showcase/term). The coding
 ones work on [`ledger`](../showcase/ledger), a small Python project, and each README shows a real
 run. The runs shown used Xiaomi MiMo v2.6 (pro and flash) through an Anthropic-compatible endpoint.
 

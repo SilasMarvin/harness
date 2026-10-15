@@ -22,7 +22,7 @@ reviews that too, and its messages reopen the driver.
 
 Writes made through `bash` reach the navigator only if it reads the files itself.
 
-## Run it
+## Run
 
 ```sh
 HARNESS_MODEL=<driver model> HARNESS_FAST_MODEL=<navigator model> \

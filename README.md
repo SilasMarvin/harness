@@ -157,8 +157,8 @@ environment variables they read. After the quickstart, in order:
 - [`agent-cli`](examples/agent-cli): a coding agent with a sub-agent, printing every event.
 - [`collaborative-review`](examples/collaborative-review): two peer agents sending to each other.
 
-The [`showcase`](showcase) harnesses are larger agent architectures, each a few hundred lines with
-a terminal UI.
+The [`showcase`](showcase) harnesses are larger agent architectures, each a few hundred to a thousand
+lines with a terminal UI.
 
 ## Docs
 

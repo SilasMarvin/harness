@@ -29,7 +29,7 @@ amend the plan.
   coder at 40 model calls.
 - `showcase_term::Printer::hide("judge")` keeps the judges off the screen.
 
-## Run it
+## Run
 
 ```sh
 cargo run -p plan-guard                     # TASKS.md item 1 on a fresh git copy of the fixture
