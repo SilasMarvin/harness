@@ -989,6 +989,7 @@ name = "harness-tools"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "harness-core",
  "harness-middleware",
  "harness-policies",

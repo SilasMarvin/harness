@@ -10,6 +10,7 @@ description = "Reference tool implementations (read_file, write_file, edit, bash
 
 [dependencies]
 harness-core  = { workspace = true }
+futures       = { workspace = true }
 tokio         = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util    = { workspace = true }
 schemars      = { workspace = true }

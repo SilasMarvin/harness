@@ -653,7 +653,8 @@ impl Session {
     /// runtime is shutting down; then this returns [`Error::Cancelled`], or
     /// [`Error::Interrupted`] for an interrupt. If appending a result fails, the calls still
     /// running are stopped and this returns the [`Error::Journal`]; resuming the agent answers
-    /// the calls its journal left unanswered with `interrupted`. Either way, the sub-agents of
+    /// the calls its journal left unanswered with what their tools recover
+    /// ([`Tool::recover`](crate::Tool::recover)) or `interrupted`. Either way, the sub-agents of
     /// every call have finished when this returns. Dropping this future aborts the calls, but
     /// then their sub-agents are only cancelled; the agent waits for them when it finishes.
     pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {

@@ -43,6 +43,7 @@ use crate::router::Router;
 use crate::session::HistorySnapshot;
 use crate::session::Session;
 use crate::spawn::check_unchanged;
+use crate::spawn::recovered_results;
 use crate::spawn::with_instructions;
 use crate::tool::ToolSet;
 
@@ -282,6 +283,13 @@ impl Terminal<Spawn> for SpawnTerminal {
             return Err(Error::ShutDown);
         }
         let tools = Arc::new(ToolSet::new(tools)?);
+        // Answers the tool uses a resumed agent's history left unanswered.
+        let repair = match &req.inbox {
+            Some(mailbox) if !req.unanswered.is_empty() => {
+                recovered_results(&shared, mailbox.id(), &tools, req.unanswered).await
+            }
+            _ => None,
+        };
 
         let is_resumed = req.resumed.is_some();
         let instructions = instructions.map(|i| Arc::new(Message::system(i)));
@@ -290,7 +298,7 @@ impl Terminal<Spawn> for SpawnTerminal {
         let (restored, reinstructed) = match req.resumed {
             None => (Vec::new(), None),
             Some(mut history) => {
-                history.extend(req.repair.clone());
+                history.extend(repair.clone());
                 let reinstructed = match &instructions {
                     Some(instructions) => with_instructions(&history, instructions)?,
                     None => None,
@@ -366,8 +374,7 @@ impl Terminal<Spawn> for SpawnTerminal {
                 interrupted,
             }))
         });
-        let appended_events: Vec<Arc<Event>> = req
-            .repair
+        let appended_events: Vec<Arc<Event>> = repair
             .iter()
             .map(appended_event)
             .chain(checkpoint)

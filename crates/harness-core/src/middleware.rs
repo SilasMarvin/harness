@@ -118,7 +118,8 @@ pub struct SpawnReq {
     /// `AgentSpawned`. For a resumed agent they follow the resumed history.
     pub(crate) seed: Vec<Arc<Message>>,
     pub(crate) resumed: Option<Vec<Arc<Message>>>,
-    pub(crate) repair: Option<Arc<Message>>,
+    /// For a resumed agent, the tool uses its history left unanswered.
+    pub(crate) unanswered: Vec<ToolUse>,
     pub(crate) resumed_turn: Option<u32>,
     /// For a resumed agent, the sequence of the last journal record its history was read from.
     pub(crate) resumed_through: Option<u64>,

@@ -1136,3 +1136,171 @@ async fn a_lagging_subscription_is_told_how_many_events_it_missed() {
     assert!(lagged.iter().all(|(agent, _)| agent.is_none()));
     assert_eq!(seen.last().unwrap().1, "agent_finished", "the newest event survives");
 }
+
+/// A tool's result, recorded by the tool before it returns.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Done {
+    tool_use: String,
+    result: String,
+}
+
+impl harness_core::CustomEvent for Done {
+    const KIND: &'static str = "durability.done";
+}
+
+/// A tool named `recorded` whose unanswered calls recover the result it recorded, if any.
+struct Recorded;
+
+impl harness_core::Tool for Recorded {
+    type Input = harness_core::Empty;
+    type Output = String;
+
+    fn name(&self) -> &str {
+        "recorded"
+    }
+    fn description(&self) -> &str {
+        "Record a result."
+    }
+    async fn call(
+        &self,
+        _input: harness_core::Empty,
+        _cx: harness_core::Cx,
+    ) -> Result<String, harness_core::ToolError> {
+        Ok("ran".into())
+    }
+    async fn recover(
+        &self,
+        call: harness_core::Unanswered,
+    ) -> Option<Result<String, harness_core::ToolError>> {
+        let records: Vec<Record> = call.journal().load(call.agent()).try_collect().await.ok()?;
+        let done = records.iter().filter_map(|r| r.custom::<Done>()?.ok());
+        done.filter(|d| d.tool_use == call.tool_use().id).map(|d| Ok(d.result)).next()
+    }
+}
+
+/// A tool named `boom` whose recovery panics.
+struct Boom;
+
+impl harness_core::Tool for Boom {
+    type Input = harness_core::Empty;
+    type Output = String;
+
+    fn name(&self) -> &str {
+        "boom"
+    }
+    fn description(&self) -> &str {
+        "Panic on recovery."
+    }
+    async fn call(
+        &self,
+        _input: harness_core::Empty,
+        _cx: harness_core::Cx,
+    ) -> Result<String, harness_core::ToolError> {
+        Ok("ran".into())
+    }
+    async fn recover(
+        &self,
+        _call: harness_core::Unanswered,
+    ) -> Option<Result<String, harness_core::ToolError>> {
+        panic!("boom")
+    }
+}
+
+/// An assistant message calling each `(id, tool)`.
+fn calls(uses: &[(&str, &str)]) -> Message {
+    let content = uses
+        .iter()
+        .map(|(id, name)| {
+            Box::new(harness_core::ToolUse {
+                id: (*id).into(),
+                name: (*name).into(),
+                input: json!({}),
+            }) as Box<dyn harness_core::Block>
+        })
+        .collect();
+    Message { role: harness_core::Role::Assistant, content }
+}
+
+/// A crashed run that called `recorded` as `a`, which recorded `from the journal`, and the
+/// other `(id, tool)` calls, none of them answered.
+async fn crashed_with_a_recorded_call(journal: &MemoryJournal, others: &[(&str, &str)]) -> AgentId {
+    let uses: Vec<(&str, &str)> =
+        [("a", "recorded")].into_iter().chain(others.iter().copied()).collect();
+    let id = crashed_run(journal, vec![Message::user("go"), calls(&uses)]).await;
+    let done = Done { tool_use: "a".into(), result: "from the journal".into() };
+    let custom = harness_core::Custom {
+        agent: id,
+        kind: <Done as harness_core::CustomEvent>::KIND.into(),
+        data: serde_json::to_value(done).unwrap(),
+        durable: true,
+    };
+    journal.append(&[Arc::new(Event::from(custom))]).await.unwrap();
+    id
+}
+
+fn recovering_agent(provider: Arc<ScriptedProvider>) -> Agent {
+    Agent::new(provider, Arc::new(ToolLoop))
+        .tool(Arc::new(Recorded))
+        .tool(Arc::new(EchoTool))
+        .tool(Arc::new(Boom))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_answers_unanswered_calls_with_what_their_tools_recover() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let id = crashed_with_a_recorded_call(&journal, &[("b", "echo"), ("c", "boom")]).await;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::text("after")]));
+    let mut handle =
+        harness.resume(id, recovering_agent(provider.clone())).execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "after");
+
+    let first = &provider.requests()[0].messages;
+    check_tool_pairing(first).unwrap();
+    let repaired: Vec<(String, String, bool)> = first
+        .last()
+        .unwrap()
+        .content
+        .iter()
+        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
+        .collect();
+    assert_eq!(repaired[0], ("a".into(), "from the journal".into(), false));
+    assert_eq!(repaired[1], ("b".into(), INTERRUPTED.into(), true), "a tool without recover");
+    assert_eq!(repaired[2].0, "c");
+    assert!(repaired[2].1.starts_with("tool panicked while recovering: boom"), "{}", repaired[2].1);
+    assert!(repaired[2].2);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_resume_journals_no_recovered_results() {
+    let journal = Arc::new(MemoryJournal::new());
+    let first = Harness::builder(journal.clone()).build();
+    let second = Harness::builder(journal.clone()).build();
+    let id = crashed_with_a_recorded_call(&journal, &[]).await;
+    let recite = || {
+        Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Recite))
+            .tool(Arc::new(Recorded))
+    };
+
+    let gate = Arc::new(Gate::default());
+    let stale = recite().layer_spawn(gate.clone());
+    let resume = tokio::spawn(async move {
+        let result = second.resume(id, stale).execute().await;
+        (second, result.map(|_| ()))
+    });
+    gate.arrived.notified().await;
+    let mut fresh = first.resume(id, recite()).execute().await.unwrap();
+    assert_eq!(fresh.join().await.unwrap().text(), "go||from the journal");
+    gate.release.notify_one();
+    let (second, result) = resume.await.unwrap();
+    assert!(matches!(&result, Err(Error::Journal(_))), "got: {result:?}");
+
+    let tool_messages =
+        journal.events_of(id).iter().filter(|e| label(e) == "message_appended:tool").count();
+    assert_eq!(tool_messages, 1, "only the fresh resume journaled its recovered result");
+    first.shutdown().await;
+    second.shutdown().await;
+}

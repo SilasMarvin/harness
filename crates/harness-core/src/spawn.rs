@@ -6,20 +6,22 @@
 //! `Harness::resume(id, agent)` returns a [`ResumeBuilder`], which continues an agent from its
 //! journal.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use futures::TryStreamExt;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::cancel::CancelScope;
-use crate::content::Block;
 use crate::content::Message;
 use crate::content::Role;
-use crate::content::Text;
 use crate::content::ToolResult;
 use crate::content::ToolUse;
+use crate::content::text_content;
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::ToolError;
 use crate::event::AgentFinished;
 use crate::event::Event;
 use crate::id::AgentId;
@@ -37,7 +39,10 @@ use crate::runtime::AgentHandle;
 use crate::runtime::Harness;
 use crate::runtime::RuntimeShared;
 use crate::runtime::Writer;
+use crate::runtime::panic_message;
 use crate::session::INTERRUPTED;
+use crate::tool::ToolSet;
+use crate::tool::Unanswered;
 
 /// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
 /// Cancelling the spawning agent cancels a sub-agent of any lifetime but `Detached`.
@@ -157,9 +162,9 @@ fn first_lineage(records: &[Record]) -> Lineage {
 /// The history, latest reply, turn count and repair to resume from.
 fn resume_context(records: &[Record], agent: AgentId) -> Result<Resume> {
     let Replay { history, last_reply, turn, interrupted } = replay(records, Some(agent))?;
-    let repair = interrupted_results(agent, &history)?.map(Arc::new);
+    let unanswered = unanswered(agent, &history)?;
     let through = records.iter().map(|r| r.seq).max().unwrap_or(0);
-    Ok(Resume { history, repair, last_reply, turn, interrupted, through })
+    Ok(Resume { history, unanswered, last_reply, turn, interrupted, through })
 }
 
 /// Fails if `agent`'s journal holds anything after record `through`, the last one a resume read,
@@ -203,12 +208,11 @@ pub(crate) fn with_instructions(
     Ok(Some(std::iter::once(instructions.clone()).chain(kept.iter().cloned()).collect()))
 }
 
-/// A tool message answering, with an `interrupted` error result, each tool use at the end of
-/// `history` that no tool result answers, as when the agent stopped mid-dispatch. `None` when every
-/// tool use is answered. Fails when an unanswered tool use is followed by anything but tool
-/// messages, because results appended after that cannot directly follow their tool use.
-fn interrupted_results(agent: AgentId, history: &[Arc<Message>]) -> Result<Option<Message>> {
-    let mut pending: Vec<String> = Vec::new();
+/// The tool uses at the end of `history` that no tool result answers, as when the agent stopped
+/// mid-dispatch. Fails when an unanswered tool use is followed by anything but tool messages,
+/// because results appended after that cannot directly follow their tool use.
+fn unanswered(agent: AgentId, history: &[Arc<Message>]) -> Result<Vec<ToolUse>> {
+    let mut pending: Vec<ToolUse> = Vec::new();
     for (i, message) in history.iter().enumerate() {
         if !pending.is_empty() && message.role != Role::Tool {
             return Err(Error::Journal(format!(
@@ -219,30 +223,56 @@ fn interrupted_results(agent: AgentId, history: &[Arc<Message>]) -> Result<Optio
         for block in &message.content {
             let any = block.as_any();
             if let Some(tool_use) = any.downcast_ref::<ToolUse>() {
-                pending.push(tool_use.id.clone());
+                pending.push(tool_use.clone());
             } else if let Some(result) = any.downcast_ref::<ToolResult>() {
-                pending.retain(|id| *id != result.id);
+                pending.retain(|tool_use| tool_use.id != result.id);
             }
         }
     }
-    if pending.is_empty() {
-        return Ok(None);
-    }
-    let results = pending
-        .into_iter()
-        .map(|id| {
-            let text: Box<dyn Block> = Box::new(Text { text: INTERRUPTED.into() });
-            ToolResult { id, content: vec![text], is_error: true }
-        })
-        .collect();
-    Ok(Some(Message::tool_results(results)))
+    Ok(pending)
 }
 
-/// A resumed agent's journaled history, the message answering tool uses it left unanswered, its
-/// latest reply, its turn count, and whether its latest work ended in an interrupt.
+/// A tool message answering each of `agent`'s `unanswered` tool uses with the result its tool
+/// recovers ([`DynTool::recover`](crate::DynTool::recover)), or an `interrupted` error result.
+/// `None` when there are none.
+pub(crate) async fn recovered_results(
+    runtime: &RuntimeShared,
+    agent: AgentId,
+    tools: &ToolSet,
+    unanswered: Vec<ToolUse>,
+) -> Option<Arc<Message>> {
+    if unanswered.is_empty() {
+        return None;
+    }
+    let mut results = Vec::with_capacity(unanswered.len());
+    for tool_use in unanswered {
+        let id = tool_use.id.clone();
+        let recovered = match tools.get(&tool_use.name) {
+            Some(tool) => {
+                let call = Unanswered { agent, tool_use, journal: runtime.journal() };
+                AssertUnwindSafe(async move { tool.recover(call).await }).catch_unwind().await
+            }
+            None => Ok(None),
+        };
+        let (content, is_error) = match recovered {
+            Ok(Some(Ok(value))) => (value.into_content(), false),
+            Ok(Some(Err(ToolError::Failed(value)))) => (value.into_content(), true),
+            Ok(Some(Err(ToolError::Cancelled(_))) | None) => (text_content(INTERRUPTED), true),
+            Err(panic) => {
+                let message = format!("tool panicked while recovering: {}", panic_message(&panic));
+                (text_content(message), true)
+            }
+        };
+        results.push(ToolResult { id, content, is_error });
+    }
+    Some(Arc::new(Message::tool_results(results)))
+}
+
+/// A resumed agent's journaled history, the tool uses it left unanswered, its latest reply, its
+/// turn count, and whether its latest work ended in an interrupt.
 struct Resume {
     history: Vec<Arc<Message>>,
-    repair: Option<Arc<Message>>,
+    unanswered: Vec<ToolUse>,
     last_reply: Option<LastReply>,
     turn: u32,
     interrupted: bool,
@@ -284,18 +314,18 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, repair, last_reply, resumed_turn, resumed_through, resumed_interrupted) =
+    let (resumed, unanswered, last_reply, resumed_turn, resumed_through, resumed_interrupted) =
         match resume {
-            Some(Resume { history, repair, last_reply, turn, interrupted, through }) => {
-                (Some(history), repair, last_reply, Some(turn), Some(through), interrupted)
+            Some(Resume { history, unanswered, last_reply, turn, interrupted, through }) => {
+                (Some(history), unanswered, last_reply, Some(turn), Some(through), interrupted)
             }
-            None => (None, None, None, None, None, false),
+            None => (None, Vec::new(), None, None, None, false),
         };
     let req = SpawnReq {
         agent,
         seed,
         resumed,
-        repair,
+        unanswered,
         last_reply,
         resumed_turn,
         resumed_through,
@@ -386,11 +416,12 @@ impl<'a> SpawnBuilder<'a> {
 /// The resumed agent takes the id it is resumed from and the lineage of its first
 /// `AgentSpawned`, and starts from its [`history`](crate::history) in the journal, which is not
 /// journaled again. If that history ends with tool uses that have no results (the agent stopped
-/// mid-dispatch), a tool message answering each with an `interrupted` error result is appended
-/// and journaled. Changed [`instructions`](crate::Agent::instructions) are then applied with a
-/// context checkpoint, and the seed, if any, follows. Its lifetime turn counter is restored
-/// independently of the number of messages retained in checkpoint context. It reads the journal
-/// with `Journal::load_resume`, and runs under the runtime, whatever its lineage.
+/// mid-dispatch), a tool message answering each is appended and journaled: with the result its
+/// tool recovers from the journal ([`Tool::recover`](crate::Tool::recover)), or an
+/// `interrupted` error result. Changed [`instructions`](crate::Agent::instructions) are then
+/// applied with a context checkpoint, and the seed, if any, follows. Its lifetime turn counter is
+/// restored independently of the number of messages retained in checkpoint context. It reads the
+/// journal with `Journal::load_resume`, and runs under the runtime, whatever its lineage.
 pub struct ResumeBuilder<'a> {
     harness: &'a Harness,
     id: AgentId,

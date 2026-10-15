@@ -219,4 +219,5 @@ pub use tool::Tool;
 pub use tool::ToolOutput;
 pub use tool::ToolSet;
 pub use tool::ToolValue;
+pub use tool::Unanswered;
 pub use tool::input_schema_for;
