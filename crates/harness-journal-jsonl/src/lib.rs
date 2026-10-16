@@ -1,3 +1,5 @@
+//! A durable harness-core journal in one JSONL file, held by one process at a time.
+//!
 //! A [`Journal`] that appends one JSON [`Record`] per line to a file.
 //!
 //! Every append is flushed and `fsync`ed before it returns, and completes even if its caller stops
@@ -182,7 +184,7 @@ impl Journal for JsonlJournal {
                     ))
                 };
                 let agent = event.agent().ok_or_else(|| refuse("belongs to no agent"))?;
-                if !event.durable() {
+                if !event.is_durable() {
                     return Err(refuse("is not durable"));
                 }
                 Ok((agent, event.clone()))

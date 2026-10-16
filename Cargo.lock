@@ -818,6 +818,7 @@ dependencies = [
 name = "harness-anthropic"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-stream",
  "eventsource-stream",
  "futures",
@@ -930,6 +931,7 @@ dependencies = [
 name = "harness-openai"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-stream",
  "eventsource-stream",
  "futures",
@@ -1778,18 +1780,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "provider-smoke"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures",
- "harness-anthropic",
- "harness-core",
- "harness-openai",
- "tokio",
-]
-
-[[package]]
 name = "pulley-interpreter"
 version = "42.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1810,6 +1800,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "quickstart"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "harness-anthropic",
+ "harness-core",
+ "harness-policies",
+ "schemars",
+ "serde",
+ "tokio",
 ]
 
 [[package]]

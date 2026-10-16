@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use harness_core::Event;
 use harness_core::NoopJournal;
+use harness_core::middleware::*;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -25,7 +26,7 @@ impl Middleware<ContextUpdate> for Layer {
     ) -> Result<Vec<Arc<Message>>> {
         self.log.lock().unwrap().push(format!("{} in", self.name));
         if self.change {
-            input.messages[1] = Arc::new(Message::user("summary"));
+            input.history[1] = Arc::new(Message::user("summary"));
         }
         if self.retry {
             next.clone().run(input.clone()).await?;
@@ -131,7 +132,7 @@ async fn sampling_is_pure_and_hooks_require_completed_tool_cycle() {
     let journal = Arc::new(MemoryJournal::new());
     let h = Harness::builder(journal.clone()).build();
     let uses = || {
-        Step::tool_calls([
+        Step::tool_uses([
             ("a", "missing", serde_json::json!({})),
             ("b", "missing", serde_json::json!({})),
         ])
@@ -161,8 +162,8 @@ impl Middleware<ContextUpdate> for Invalid {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-            0 => return Err(Error::Policy("hook failed".into())),
-            1 => input.messages.clear(),
+            0 => return Err(Error::Failed("hook failed".into())),
+            1 => input.history.clear(),
             _ => {}
         }
         next.run(input).await
@@ -209,7 +210,7 @@ impl Middleware<ContextUpdate> for Rewrite {
         mut input: ContextUpdateReq,
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
-        input.messages[self.0] = Arc::new(if self.0 == 0 {
+        input.history[self.0] = Arc::new(if self.0 == 0 {
             Message::system("forged")
         } else {
             Message::user("rewritten latest")

@@ -1,7 +1,6 @@
 //! SSE chunk → `ProviderEvent` assembly for OpenAI Chat Completions.
 //!
-//! Tracks in-flight tool calls by their `index` (the delta stream doesn't
-//! guarantee `id` is present on every chunk — it arrives with the first one).
+//! Tracks in-flight tool calls by their `index`: a call's `id` arrives with its first chunk only.
 
 use std::collections::HashMap;
 
@@ -31,8 +30,8 @@ where
         let mut text = String::new();
         let mut refusal = String::new();
         let mut tool_calls: HashMap<usize, PendingCall> = HashMap::new();
-        // OpenAI preserves tool_call order by `index`; we record insertion order
-        // so the final `Done.content` matches what the model emitted.
+        // Tool calls arrive keyed by `index`; their first-seen order is the order the model
+        // emitted them, which `Done.content` keeps.
         let mut tool_order: Vec<usize> = Vec::new();
         let mut finish_reason: Option<String> = None;
         let mut usage = Usage::default();

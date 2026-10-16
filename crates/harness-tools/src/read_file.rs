@@ -108,7 +108,7 @@ impl Tool for ReadFileTool {
         &self.description
     }
 
-    fn schema(&self) -> Value {
+    fn input_schema(&self) -> Value {
         let max = self.options.max_lines;
         let limit = json!({"type": "integer", "minimum": 1, "maximum": max, "default": max});
         crate::refine(input_schema_for::<ReadFileInput>(), "limit", limit)
@@ -191,10 +191,8 @@ fn format_page(
         let line_len = formatted_line_len(lineno, raw);
         let remaining = max_output_bytes.saturating_sub(out.len());
         if line_len > remaining {
-            // Line doesn't fit in the remaining byte budget. Emit a
-            // partial line (prefix-of-line + truncation marker) if
-            // there's room for at least the marker, then stop — the
-            // byte cap is hard, the tail of this line is unreachable.
+            // The line does not fit the remaining byte budget. Emit its prefix and the
+            // truncation marker if the marker fits, then stop: the byte cap is hard.
             if emit_partial_line(&mut out, lineno, raw, remaining) {
                 actual_end = lineno;
             }
@@ -231,8 +229,8 @@ fn format_page(
 }
 
 fn formatted_line_len(lineno: usize, content: &str) -> usize {
-    // Matches the `{lineno:>6}→{content}\n` writeln! template above:
-    // 6-char lineno field + 3-byte `→` + content + 1-byte `\n`.
+    // A rendered line is `{lineno:>6}→{content}\n`: a 6-character line number field, the
+    // 3-byte `→`, the content, and the 1-byte `\n`.
     6.max(decimal_digits(lineno)) + "→".len() + content.len() + 1
 }
 
@@ -443,7 +441,7 @@ mod tests {
     async fn long_line_under_byte_cap_is_not_truncated() {
         let dir = TempDir::new().expect("tempdir");
         let path = dir.path().join("long.txt");
-        // 5000 chars renders to ~5010 bytes — well under the 64 KiB cap.
+        // 5000 characters render to about 5010 bytes, under the 64 KiB cap.
         let long_line: String = "x".repeat(5000);
         tokio::fs::write(&path, format!("{long_line}\n")).await.expect("write");
 
@@ -461,16 +459,15 @@ mod tests {
     async fn line_exceeding_byte_cap_renders_partial_with_marker() {
         let dir = TempDir::new().expect("tempdir");
         let path = dir.path().join("giant.txt");
-        // 100 KB single line — well over the 64 KiB byte cap.
+        // One 100 KB line, over the 64 KiB cap.
         let giant_line: String = "y".repeat(100 * 1024);
         tokio::fs::write(&path, format!("{giant_line}\n")).await.expect("write");
 
         let out = call(json!({ "file_path": path })).await.expect("read");
         let body = out;
-        // Body should contain the line prefix + a long run of `y`s
-        // (the partial-line content) + the marker + the cap footer.
-        // The long `y` run checks that the slicer emits the partial
-        // line's content, not just the marker.
+        // The output holds the line number prefix, a long run of `y`s from the partial line,
+        // the marker and the cap footer. The `y`s show the partial line's content is emitted,
+        // not just the marker.
         assert!(
             body.contains("     1→"),
             "expected line-1 prefix, last 200 bytes: {}",
@@ -495,8 +492,7 @@ mod tests {
             "expected output-cap footer, last 200 bytes: {}",
             &body[body.len().saturating_sub(200)..],
         );
-        // Hard cap: total output never exceeds the byte budget plus a
-        // small footer overhead (~150 bytes for the footer line).
+        // The output never exceeds the byte budget plus the footer line, about 150 bytes.
         assert!(
             body.len() <= MAX_OUTPUT_BYTES + 512,
             "body length {} exceeds cap with footer overhead",
@@ -520,8 +516,8 @@ mod tests {
     async fn caps_rendered_output_at_byte_limit() {
         let dir = TempDir::new().expect("tempdir");
         let path = dir.path().join("fat.txt");
-        // Each line is 1000 chars of payload + line number prefix; 200
-        // lines is ~200 KiB rendered — well over the 64 KiB cap.
+        // 200 lines of 1000 characters and a line number prefix render to about 200 KiB, over
+        // the 64 KiB cap.
         let chunk: String = "x".repeat(1000);
         let body: String = (0..200).map(|_| format!("{chunk}\n")).collect();
         tokio::fs::write(&path, body).await.expect("write");

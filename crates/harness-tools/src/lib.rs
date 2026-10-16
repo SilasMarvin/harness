@@ -1,6 +1,17 @@
-//! Reference file, shell, and task tools, configured and registered by the caller.
-//! Tools run unconfined with the host process's authority.
-//! See [`WriteFileTool`] for file replacement behavior and platform requirements.
+//! Reference tools for harness-core: reading, writing and editing files, running bash, and
+//! delegating to sub-agents.
+//!
+//! | Type | The model calls it | What it does |
+//! |---|---|---|
+//! | [`ReadFileTool`] | `read_file` | Reads a text file, or a range of its lines. |
+//! | [`WriteFileTool`] | `write_file` | Creates or replaces a file. |
+//! | [`EditTool`] | `edit` | Replaces exact text in a file, several edits at once. |
+//! | [`BashTool`] | `bash` | Runs a command with `bash -c`. |
+//! | [`TaskTool`] | the name it is built with | Runs a sub-agent on a task and returns its reply. |
+//!
+//! The caller configures each tool and registers it with
+//! [`Agent::tool`](harness_core::Agent::tool). Every tool runs unconfined, with the host process's
+//! authority. [`WriteFileTool`] says how a file is replaced and what each platform requires.
 //!
 //! A failed call reaches the model as its error result. A failure the model can act on, such as a
 //! missing file, is a JSON object whose `kind` names it, such as
@@ -13,7 +24,7 @@ mod edit_file;
 mod error;
 mod filesystem;
 mod read_file;
-mod sub_agent;
+mod task;
 mod text_edits;
 mod write_file;
 
@@ -22,18 +33,18 @@ pub use bash::BashOptions;
 pub use bash::BashOutput;
 pub use bash::BashTool;
 pub use diff::unified_diff;
-pub use edit_file::EditFileInput;
-pub use edit_file::EditFileOutput;
-pub use edit_file::EditFileTool;
+pub use edit_file::EditInput;
+pub use edit_file::EditOutput;
+pub use edit_file::EditTool;
 pub use error::BuildError;
 pub use filesystem::FileOptions;
 pub use filesystem::resolve_path;
 pub use read_file::ReadFileInput;
 pub use read_file::ReadFileOptions;
 pub use read_file::ReadFileTool;
-pub use sub_agent::TaskInput;
-pub use sub_agent::TaskOutput;
-pub use sub_agent::TaskTool;
+pub use task::TaskInput;
+pub use task::TaskOutput;
+pub use task::TaskTool;
 pub use text_edits::Edit;
 pub use text_edits::apply_edits;
 pub use write_file::WriteFileInput;

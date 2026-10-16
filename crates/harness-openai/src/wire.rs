@@ -77,7 +77,7 @@ pub enum Message {
 }
 
 /// `assistant` content is `null` (when only `tool_calls` is set) or an array of
-/// content parts. We don't emit the bare-string form — it isn't multimodal.
+/// content parts; the bare-string form is never emitted, since it cannot hold images.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AssistantContent {
@@ -183,10 +183,6 @@ pub struct ToolCallFunction {
     pub arguments: String,
 }
 
-// -----------------------------------------------------------------------------
-// Streaming response
-// -----------------------------------------------------------------------------
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StreamChunk {
     #[serde(default, deserialize_with = "null_as_default")]
@@ -216,7 +212,7 @@ pub struct ChunkChoice {
     pub finish_reason: Option<String>,
 }
 
-/// The `delta` field of a streaming chunk — every field is optional.
+/// The `delta` field of a streaming chunk; every field is optional.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct StreamDelta {
     #[serde(default)]

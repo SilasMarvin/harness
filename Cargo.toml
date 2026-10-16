@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/*"]
-exclude = ["examples/showcase-fixture", "guests/codemode"]
+members = ["crates/*", "examples/*", "showcase/*"]
+exclude = ["showcase/ledger", "crates/harness-codemode/guest"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,7 +12,7 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 harness-core        = { path = "crates/harness-core", version = "0.1.0" }
-harness-testing     = { path = "crates/harness-testing", version = "0.1.0" }
+harness-testing     = { path = "crates/harness-testing" }
 harness-anthropic   = { path = "crates/harness-anthropic", version = "0.1.0" }
 harness-openai      = { path = "crates/harness-openai", version = "0.1.0" }
 harness-middleware  = { path = "crates/harness-middleware", version = "0.1.0" }

@@ -1,5 +1,5 @@
-use harness_codemode::Limits;
 use harness_codemode::Vm;
+use harness_codemode::VmLimits;
 use wasm_encoder::CodeSection;
 use wasm_encoder::EntityType;
 use wasm_encoder::ExportKind;
@@ -89,7 +89,7 @@ impl Guest {
     fn rejection(self) -> String {
         format!(
             "{:#}",
-            Vm::from_guest(&self.bytes(), Limits::default())
+            Vm::from_guest(&self.bytes(), VmLimits::default())
                 .err()
                 .expect("guest should be rejected")
         )
@@ -98,7 +98,7 @@ impl Guest {
 
 #[test]
 fn setup_validates_without_running_guest_start() {
-    Vm::from_guest(&Guest::default().bytes(), Limits::default()).unwrap();
+    Vm::from_guest(&Guest::default().bytes(), VmLimits::default()).unwrap();
     let guest = Guest {
         imports: vec![
             ("env", "__rquickjs_host_now_us", 4),
@@ -109,7 +109,7 @@ fn setup_validates_without_running_guest_start() {
         ],
         ..Default::default()
     };
-    Vm::from_guest(&guest.bytes(), Limits::default()).unwrap();
+    Vm::from_guest(&guest.bytes(), VmLimits::default()).unwrap();
 }
 
 #[test]

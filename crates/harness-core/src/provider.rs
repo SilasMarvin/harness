@@ -19,7 +19,7 @@ pub enum StopReason {
     ToolUse,
     /// The reply hit the output token limit.
     MaxTokens,
-    /// The reply hit one of [`ModelParams::stop`].
+    /// The reply hit one of [`ModelParams::stop_sequences`].
     StopSequence,
     /// The model declined to answer.
     Refusal,
@@ -79,9 +79,10 @@ impl From<String> for StopReason {
     }
 }
 
-/// Live streaming deltas. They drive [`TextDelta`](crate::TextDelta),
-/// [`ThinkingDelta`](crate::ThinkingDelta) and [`ToolInputDelta`](crate::ToolInputDelta) events
-/// and are never stored in history; the final content arrives in `ProviderEvent::Done`.
+/// Live streaming deltas. They drive [`TextDelta`](crate::event::TextDelta),
+/// [`ThinkingDelta`](crate::event::ThinkingDelta) and
+/// [`ToolInputDelta`](crate::event::ToolInputDelta) events and are never stored in history; the
+/// final content arrives in `ProviderEvent::Done`.
 #[derive(Debug)]
 pub enum Delta {
     /// A piece of reply text.
@@ -166,7 +167,7 @@ impl ProviderError {
     /// [`RateLimited`](ProviderErrorKind::RateLimited),
     /// [`Overloaded`](ProviderErrorKind::Overloaded), [`Server`](ProviderErrorKind::Server) or
     /// [`Transport`](ProviderErrorKind::Transport).
-    pub fn retryable(&self) -> bool {
+    pub fn is_retryable(&self) -> bool {
         matches!(
             self.kind,
             ProviderErrorKind::RateLimited
@@ -215,7 +216,7 @@ impl ProviderError {
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self.kind)?;
-        if self.retryable() {
+        if self.is_retryable() {
             f.write_str(" (retryable)")?;
         }
         write!(f, ": {}", self.message)
@@ -335,7 +336,8 @@ pub enum ToolChoice {
 }
 
 /// Per-agent model settings. `None`, `false` and empty fields, and [`ToolChoice::Auto`], leave the
-/// provider's default. Set fields directly or chain the methods of the same names:
+/// provider's default. Set fields directly or chain the methods named after them
+/// (`stop_sequence` adds one entry to `stop_sequences`):
 ///
 /// ```
 /// use harness_core::ModelParams;
@@ -348,7 +350,7 @@ pub struct ModelParams {
     /// Sampling temperature.
     pub temperature: Option<f32>,
     /// Stop sequences.
-    pub stop: Vec<String>,
+    pub stop_sequences: Vec<String>,
     /// Tool choice.
     pub tool_choice: ToolChoice,
     /// Turn the model's thinking (reasoning) off. Each provider sends it as its own request field,
@@ -373,8 +375,8 @@ impl ModelParams {
     }
 
     /// Add the stop sequence `sequence`.
-    pub fn stop(mut self, sequence: impl Into<String>) -> Self {
-        self.stop.push(sequence.into());
+    pub fn stop_sequence(mut self, sequence: impl Into<String>) -> Self {
+        self.stop_sequences.push(sequence.into());
         self
     }
 
@@ -406,12 +408,12 @@ pub struct ToolSpec {
     pub description: String,
     /// JSON Schema for the tool's input. In a [`ToolSet`](crate::ToolSet)'s specs, it has
     /// `"type": "object"` if the tool's own schema had no `type` at its root.
-    pub schema: Value,
+    pub input_schema: Value,
 }
 
 /// Everything a provider needs for one model call.
 #[derive(Clone, Debug)]
-pub struct Request {
+pub struct ModelRequest {
     /// The conversation so far.
     pub messages: Vec<Arc<Message>>,
     /// Tools the model may call. A spec added here, outside a [`ToolSet`](crate::ToolSet), needs
@@ -429,5 +431,5 @@ pub trait Provider: Send + Sync {
 
     /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
     /// yields a [`ProviderEvent::Error`].
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent>;
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent>;
 }

@@ -1,8 +1,10 @@
 # harness-testing
 
-Test support for code built on [harness](https://github.com/SilasMarvin/harness): a scripted
-provider, an in-memory journal, a simple tool, event-bus helpers, and a one-request HTTP server for
-exercising providers.
+Test support for code built on harness-core: a scripted provider, an in-memory journal, test tools
+and subscription helpers.
+
+The guide is the crate documentation, at <https://docs.rs/harness-testing> or, in a checkout of
+<https://github.com/SilasMarvin/harness>, from `cargo doc --open -p harness-testing`.
 
 ## License
 

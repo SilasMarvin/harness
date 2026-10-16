@@ -7,10 +7,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness_core::Event;
 use harness_core::NoopJournal;
+use harness_core::middleware::*;
 use harness_core::*;
 use harness_middleware::SUMMARY_INSTRUCTIONS;
 use harness_middleware::Summarize;
-use harness_middleware::SummarizeConfig;
+use harness_middleware::SummarizeOptions;
 use harness_policies::OnMaxTokens;
 use harness_policies::Turns;
 use harness_testing::MemoryJournal;
@@ -174,14 +175,14 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
         Step::text(""),
         Step::text("too long".repeat(100)),
         Step::text("partial").stop(StopReason::MaxTokens),
-        Step::tool_call("x", "must never execute", serde_json::json!({})),
+        Step::tool_use("x", "must never execute", serde_json::json!({})),
     ] {
         let journal = Arc::new(MemoryJournal::new());
         let h = Harness::builder(journal.clone()).build();
         let handle = h
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure)).layer_context(
-                    Arc::new(Summarize::new(SummarizeConfig {
+                    Arc::new(Summarize::new(SummarizeOptions {
                         max_summary_bytes: 100,
                         ..config(Arc::new(ScriptedProvider::new([step])), 0)
                     })),
@@ -203,7 +204,7 @@ async fn oversized_source_fails_before_model_call() {
     let h = Harness::builder(Arc::new(NoopJournal)).build();
     let handle = h
         .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure)).layer_context(
-            Arc::new(Summarize::new(SummarizeConfig {
+            Arc::new(Summarize::new(SummarizeOptions {
                 max_input_bytes: Some(10),
                 ..config(provider.clone(), 0)
             })),
@@ -262,7 +263,7 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
         let dropped = Arc::new(AtomicUsize::new(0));
         let abandoned = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let layer = Summarize::new(SummarizeConfig {
+        let layer = Summarize::new(SummarizeOptions {
             timeout: if drop_preparation {
                 Duration::from_secs(60)
             } else {
@@ -403,7 +404,7 @@ async fn bound_is_checked_after_runtime_request_enrichment() {
     let h = Harness::builder(Arc::new(NoopJournal)).layer_model(Arc::new(Enrich)).build();
     let handle = h
         .spawn(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Failure)).layer_context(
-            Arc::new(Summarize::new(SummarizeConfig {
+            Arc::new(Summarize::new(SummarizeOptions {
                 keep_recent_tokens: 5,
                 max_input_bytes: Some(5000),
                 ..config(provider.clone(), 0)
@@ -706,7 +707,7 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
         .spawn(
             Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(PreserveImages))
                 .instructions("trusted")
-                .layer_context(Arc::new(Summarize::new(SummarizeConfig {
+                .layer_context(Arc::new(Summarize::new(SummarizeOptions {
                     keep_recent_tokens: 5,
                     max_input_bytes: Some(5000),
                     ..config(provider.clone(), 0)
@@ -735,7 +736,7 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
         (0..20).map(|i| Step::text(format!("request: do it; {i} tool calls so far"))),
     ));
     let mut steps: Vec<Step> = (0..20)
-        .map(|i| Step::tool_call(format!("t{i}"), "echo", serde_json::json!({"text": "x"})))
+        .map(|i| Step::tool_use(format!("t{i}"), "echo", serde_json::json!({"text": "x"})))
         .collect();
     steps.push(Step::text("done"));
     let provider = Arc::new(ScriptedProvider::new(steps));
@@ -743,7 +744,7 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
     let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns())))
         .instructions("trusted")
         .tool(Arc::new(harness_testing::EchoTool))
-        .layer_context(Arc::new(Summarize::new(SummarizeConfig {
+        .layer_context(Arc::new(Summarize::new(SummarizeOptions {
             keep_recent_tokens: 8,
             instructions: "Summarize tersely.".into(),
             ..config(summarizer.clone(), 0)
@@ -866,7 +867,7 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
     for (content, expected) in cases {
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
-        let summary = Summarize::new(SummarizeConfig {
+        let summary = Summarize::new(SummarizeOptions {
             max_summary_bytes: "Final summary.".len(),
             ..config(Arc::new(ScriptedProvider::new([Step::text("provider reply")])), 0)
         })
@@ -954,7 +955,7 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
     for (content, stop, role) in cases {
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
-        let summary = Summarize::new(SummarizeConfig {
+        let summary = Summarize::new(SummarizeOptions {
             max_summary_bytes: "Final summary.".len(),
             ..config(Arc::new(ScriptedProvider::new([Step::text("provider reply")])), 0)
         })
@@ -995,8 +996,8 @@ fn turns() -> Turns {
 
 /// Summarize with `provider` once the history reaches `trigger_tokens`, keeping only the last
 /// message.
-fn config(provider: Arc<dyn Provider>, trigger_tokens: u64) -> SummarizeConfig {
-    SummarizeConfig {
+fn config(provider: Arc<dyn Provider>, trigger_tokens: u64) -> SummarizeOptions {
+    SummarizeOptions {
         provider,
         trigger_tokens,
         keep_recent_tokens: 0,

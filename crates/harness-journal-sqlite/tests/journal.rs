@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
-use harness_core::AgentFinished;
 use harness_core::AgentId;
 use harness_core::ConsumerCursors;
 use harness_core::Error;
@@ -14,12 +13,18 @@ use harness_core::Event;
 use harness_core::Journal;
 use harness_core::JournalRead;
 use harness_core::Record;
+use harness_core::event::AgentFinished;
 use harness_journal_sqlite::SqliteJournal;
 use tokio_util::sync::CancellationToken;
 
 fn event(agent: AgentId) -> Arc<Event> {
     let message = Arc::new(harness_core::Message::user("hi"));
-    Arc::new(Event::from(harness_core::MessageAppended { agent, message, usage: None, stop: None }))
+    Arc::new(Event::from(harness_core::event::MessageAppended {
+        agent,
+        message,
+        usage: None,
+        stop: None,
+    }))
 }
 fn finished(agent: AgentId) -> Arc<Event> {
     Arc::new(Event::from(AgentFinished { agent, message: None, error: None, cancel_cause: None }))
@@ -31,7 +36,7 @@ fn resumed(agent: AgentId) -> Arc<Event> {
     spawn_event(agent, true)
 }
 fn spawn_event(agent: AgentId, resumed: bool) -> Arc<Event> {
-    Arc::new(Event::from(harness_core::AgentSpawned {
+    Arc::new(Event::from(harness_core::event::AgentSpawned {
         agent,
         lineage: harness_core::Lineage::root(),
         policy: "test".into(),
@@ -598,9 +603,9 @@ async fn indexed_checkpoint_reopen_repeated_resume_and_full_policy_replay() {
 
 #[tokio::test]
 async fn resume_stream_has_fixed_upper_bound_and_selects_newest_even_if_unsupported() {
-    use harness_core::ContextCheckpoint;
     use harness_core::Lineage;
     use harness_core::Message;
+    use harness_core::event::ContextCheckpoint;
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir.path().join("checkpoint.db")).await;
     let agent = AgentId::new();
@@ -667,13 +672,13 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     let still_running = format!("agent {id} is still running, in this process or another");
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
-    first.endpoint().close(id).unwrap();
+    first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     let resumed = second.resume(id, agent()).execute().await.unwrap();
     let err = first.resume(id, agent()).execute().await.err().unwrap();
     assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
 
-    second.endpoint().close(id).unwrap();
+    second.endpoint().close_inbox(id).unwrap();
     resumed.join().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;
@@ -697,7 +702,7 @@ async fn abandoning_an_agent_another_runtime_runs_fails() {
     let elsewhere = format!("agent {id} is running in another runtime");
     assert!(matches!(&err, Error::Journal(e) if e.contains(&elsewhere)), "got: {err:?}");
 
-    first.endpoint().close(id).unwrap();
+    first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     let records: Vec<Record> = reader.load(id).map(Result::unwrap).collect().await;
     let finished = records.iter().filter(|r| matches!(*r.event, Event::AgentFinished(_))).count();
@@ -767,11 +772,11 @@ struct Gate {
 }
 
 #[async_trait]
-impl harness_core::Middleware<harness_core::Spawn> for Gate {
+impl harness_core::middleware::Middleware<harness_core::middleware::Spawn> for Gate {
     async fn handle(
         &self,
-        req: harness_core::SpawnReq,
-        next: harness_core::Next<harness_core::Spawn>,
+        req: harness_core::middleware::SpawnReq,
+        next: harness_core::middleware::Next<harness_core::middleware::Spawn>,
     ) -> Result<harness_core::AgentHandle, Error> {
         self.arrived.notify_one();
         self.release.notified().await;
@@ -799,7 +804,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
-    first.endpoint().close(id).unwrap();
+    first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
@@ -807,7 +812,7 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
 
     let resumed = second.resume(id, agent()).execute().await.unwrap();
-    second.endpoint().close(id).unwrap();
+    second.endpoint().close_inbox(id).unwrap();
     resumed.join().await.unwrap();
     first.shutdown().await;
     second.shutdown().await;
@@ -890,14 +895,14 @@ async fn append_refuses_events_that_are_not_durable() {
     let db = open(&dir.path().join("journal.db")).await;
     let agent = AgentId::new();
     let delta =
-        Arc::new(Event::from(harness_core::TextDelta { agent, call: 1, text: "hi".into() }));
+        Arc::new(Event::from(harness_core::event::TextDelta { agent, call: 1, text: "hi".into() }));
     let err = db.append(&[event(agent), delta]).await.unwrap_err();
     assert!(matches!(&err, Error::Journal(m) if m.contains("durable")), "got: {err:?}");
     assert!(db.scan(0).try_collect::<Vec<_>>().await.unwrap().is_empty());
 }
 
 fn checkpoint(agent: AgentId, text: &str) -> Arc<Event> {
-    Arc::new(Event::from(harness_core::ContextCheckpoint {
+    Arc::new(Event::from(harness_core::event::ContextCheckpoint {
         agent,
         version: 1,
         lineage: harness_core::Lineage::root(),
@@ -931,9 +936,9 @@ async fn removing_a_finished_agent_leaves_nothing_of_it() {
     assert_eq!(db.agents().try_collect::<Vec<_>>().await.unwrap(), [b]);
     let harness = harness_core::Harness::builder(Arc::new(db.clone())).build();
     let err = harness.resume(a, idle_agent()).execute().await.err().unwrap();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == a), "got: {err:?}");
+    assert!(matches!(err, Error::NotJournaled(id) if id == a), "got: {err:?}");
     let err = harness.abandon(a).await.unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == a), "got: {err:?}");
+    assert!(matches!(err, Error::NotJournaled(id) if id == a), "got: {err:?}");
     let after: Vec<Record> = db.load(b).try_collect().await.unwrap();
     assert_eq!(after.iter().map(|r| r.seq).collect::<Vec<_>>(), [2, 4]);
     assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&before).unwrap());
@@ -961,7 +966,7 @@ async fn remove_agent_refuses_running_open_and_unknown() {
     assert!(matches!(&err, Error::Journal(m) if m.contains(&open_message)), "got: {err:?}");
     let unknown = AgentId::new();
     let err = db.remove_agent(unknown).await.unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == unknown), "got: {err:?}");
+    assert!(matches!(err, Error::NotJournaled(id) if id == unknown), "got: {err:?}");
     assert_eq!(db.load(mine).try_collect::<Vec<_>>().await.unwrap().len(), 1);
     assert_eq!(db.load(theirs).try_collect::<Vec<_>>().await.unwrap().len(), 1);
 
@@ -977,13 +982,14 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir.path().join("journal.db")).await;
     let agent = AgentId::new();
-    let note = Arc::new(Event::Custom(harness_core::Custom {
+    let note = Arc::new(Event::Custom(harness_core::event::Custom {
         agent,
         kind: "note".into(),
         data: serde_json::json!("kept"),
         durable: true,
     }));
-    let interrupted = Arc::new(Event::from(harness_core::Interrupted { agent, note: false }));
+    let interrupted =
+        Arc::new(Event::from(harness_core::event::AgentInterrupted { agent, note: false }));
     db.append(&[spawned(agent), event(agent), event(agent), interrupted, note]).await.unwrap();
     db.append(&[checkpoint(agent, "first"), event(agent)]).await.unwrap();
     db.append(&[checkpoint(agent, "second"), event(agent), event(agent)]).await.unwrap();
@@ -1069,7 +1075,7 @@ async fn a_resume_that_read_before_removal_fails() {
     let harness = Harness::builder(Arc::new(db.clone())).build();
     let running = harness.spawn(idle_agent()).prompt("hello").execute().await.unwrap();
     let id = running.id();
-    harness.endpoint().close(id).unwrap();
+    harness.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
 
     let gate = Arc::new(Gate::default());

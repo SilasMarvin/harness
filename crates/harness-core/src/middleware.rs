@@ -6,6 +6,35 @@
 //! middleware needs (including the calling agent's [`Cx`] for in-loop operations) travels inside
 //! the operation's input, so a middleware can rewrite any of it before calling `next`, answer
 //! without calling `next`, or call `next` more than once.
+//!
+//! A gate, such as an approval step or a confinement rule, is a tool middleware that returns an
+//! error instead of calling `next`. The model reads the error as the tool's result:
+//!
+//! ```
+//! use async_trait::async_trait;
+//! use harness_core::ToolError;
+//! use harness_core::ToolValue;
+//! use harness_core::middleware::Middleware;
+//! use harness_core::middleware::Next;
+//! use harness_core::middleware::ToolCall;
+//! use harness_core::middleware::ToolCallReq;
+//!
+//! struct NoBash;
+//!
+//! #[async_trait]
+//! impl Middleware<ToolCall> for NoBash {
+//!     async fn handle(
+//!         &self,
+//!         req: ToolCallReq,
+//!         next: Next<ToolCall>,
+//!     ) -> Result<ToolValue, ToolError> {
+//!         if req.name == "bash" {
+//!             return Err(ToolError::message("bash is not allowed here"));
+//!         }
+//!         next.run(req).await
+//!     }
+//! }
+//! ```
 
 use std::sync::Arc;
 
@@ -13,24 +42,24 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
+use crate::agent::Agent;
+use crate::agent::AgentHandle;
 use crate::cancel::CancelScope;
 use crate::content::Message;
 use crate::content::ToolUse;
-use crate::context::Cx;
+use crate::cx::Cx;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::harness::LiveReservation;
+use crate::harness::RuntimeShared;
 use crate::lineage::Lineage;
-use crate::mailbox::Mailbox;
+use crate::mailbox::InboxReservation;
+use crate::provider::ModelRequest;
 use crate::provider::Provider;
-use crate::provider::Request;
-use crate::provider::StopReason;
-use crate::provider::Usage;
 use crate::provider::UsageMeter;
-use crate::runtime::Agent;
-use crate::runtime::AgentHandle;
-use crate::runtime::LiveReservation;
-use crate::runtime::RuntimeShared;
+use crate::session::LastReply;
+use crate::session::Outcome;
 use crate::spawn::Lifetime;
 use crate::spawn::ResumeRead;
 use crate::tool::ToolSet;
@@ -134,8 +163,8 @@ pub struct SpawnReq {
     pub(crate) tool_use: Option<String>,
     /// The usage of the parent the new agent's model calls also count toward.
     pub(crate) parent_usage: Option<Arc<UsageMeter>>,
-    pub(crate) live_agents: usize,
-    pub(crate) inbox: Option<Mailbox>,
+    pub(crate) live_agent_count: usize,
+    pub(crate) inbox: Option<InboxReservation>,
     pub(crate) parent_scope: CancelScope,
     /// Held until the agent finishes, so the spawn scopes it joined wait for it.
     pub(crate) scopes: Vec<TaskTrackerToken>,
@@ -164,8 +193,8 @@ impl SpawnReq {
     /// Live agents in this runtime, counting the one being spawned. Its slot is reserved before
     /// the spawn chain runs and released if the spawn fails, so concurrent spawns see distinct
     /// counts.
-    pub fn live_agents(&self) -> usize {
-        self.live_agents
+    pub fn live_agent_count(&self) -> usize {
+        self.live_agent_count
     }
 }
 
@@ -188,56 +217,11 @@ impl Operation for ModelCall {
 #[derive(Clone)]
 pub struct ModelCallReq {
     /// What to send.
-    pub request: Request,
+    pub request: ModelRequest,
     /// Where to send it.
     pub provider: Arc<dyn Provider>,
-    /// The calling agent's context.
+    /// The calling agent's [`Cx`].
     pub cx: Cx,
-}
-
-/// The result of a model call. One a session returns also carries the tools the policy's request
-/// let the model call, which bind [`Session::dispatch`](crate::Session::dispatch); clones keep
-/// them, and an outcome built with [`new`](Self::new) has none, so every tool runs.
-#[derive(Clone)]
-pub struct Outcome {
-    /// The assistant reply, appended to the agent's history. Its tool uses are the ones
-    /// [`Session::step`](crate::Session::step) dispatches.
-    pub message: Arc<Message>,
-    /// Why the model stopped.
-    pub stop: StopReason,
-    /// Tokens the call used.
-    pub usage: Usage,
-    pub(crate) offered: Option<Arc<[String]>>,
-}
-
-/// The latest reply appended to an agent's history, as [`Session::last_reply`] reports it.
-///
-/// [`Session::last_reply`]: crate::Session::last_reply
-#[derive(Clone)]
-pub struct LastReply {
-    /// The reply, why the model stopped, and the usage of the call that produced it. A context
-    /// checkpoint may since have rewritten the message.
-    pub outcome: Outcome,
-    /// Whether `outcome.usage` measures the current history: the request that produced the reply
-    /// held every message of the history before it, as the same messages and in order, its usage
-    /// is not zero, and no checkpoint or resume has happened since. Its input and output tokens
-    /// are then the size of the history through the reply, plus whatever the request added, such
-    /// as an injected system prompt, retrieved context, or tool schemas. Output tokens can also
-    /// count reasoning the provider does not return in the message, so the count can overstate
-    /// the history.
-    pub measures_context: bool,
-}
-
-impl Outcome {
-    /// An outcome of `message`, which stopped for `stop` and used `usage`.
-    pub fn new(message: Arc<Message>, stop: StopReason, usage: Usage) -> Self {
-        Self { message, stop, usage, offered: None }
-    }
-
-    /// The reply's tool uses, in order.
-    pub fn tool_uses(&self) -> Vec<&ToolUse> {
-        self.message.tool_uses()
-    }
 }
 
 /// Calling a tool.
@@ -263,7 +247,7 @@ pub struct ToolCallReq {
     /// The tools `name` is looked up in: for a call answering the model, the agent's tools that
     /// the reply's request let the model call (see [`Session::call`](crate::Session::call)).
     pub tools: Arc<ToolSet>,
-    /// The calling agent's context.
+    /// The calling agent's [`Cx`].
     pub cx: Cx,
 }
 
@@ -291,10 +275,10 @@ impl Operation for ContextUpdate {
 #[derive(Clone)]
 pub struct ContextUpdateReq {
     /// The agent's history. Returning it unchanged writes no checkpoint.
-    pub messages: Vec<Arc<Message>>,
+    pub history: Vec<Arc<Message>>,
     /// The latest reply in the history, to size it from the provider's own token count; see
     /// [`LastReply::measures_context`].
     pub last_reply: Option<LastReply>,
-    /// The agent's context.
+    /// The agent's [`Cx`].
     pub cx: Cx,
 }

@@ -1,9 +1,11 @@
 //! `ModelCall` middleware: block lowering.
 
-mod support;
+mod common;
 
 use std::sync::Arc;
 
+use common::Recorder;
+use common::request;
 use harness_core::Harness;
 use harness_core::Image;
 use harness_core::Message;
@@ -14,8 +16,6 @@ use harness_core::ToolResult;
 use harness_core::ToolUse;
 use harness_middleware::LowerBlocks;
 use serde_json::json;
-use support::Recorder;
-use support::request;
 
 fn uses(ids: &[&str]) -> Arc<Message> {
     let content = ids
@@ -40,7 +40,7 @@ async fn lower_blocks_rewrites_matching_blocks_inside_tool_results_too() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let terminal = Arc::new(Recorder::default());
     let req = request(messages.clone());
-    support::call(&harness, Arc::new(lower), terminal.clone(), req).await.unwrap();
+    common::call(&harness, Arc::new(lower), terminal.clone(), req).await.unwrap();
     let out = terminal.requests().remove(0).messages;
     assert_eq!(out[0].text(), "[image]\nhi");
     assert!(Arc::ptr_eq(&out[1], &messages[1]), "an untouched message is not copied");

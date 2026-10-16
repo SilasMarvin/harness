@@ -26,12 +26,12 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
-use crate::event_bus::EventBus;
 use crate::id::AgentId;
 use crate::router::Owner;
 use crate::router::Router;
+use crate::subscription::EventBus;
 
-/// A message for an agent, built by [`Cx::send`](crate::Cx::send),
+/// Content sent to an agent's inbox, built by [`Cx::send`](crate::Cx::send),
 /// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), or the same methods on
 /// [`Endpoint`].
 #[derive(Debug)]
@@ -39,7 +39,7 @@ pub struct Delivery {
     from: AgentId,
     content: Content,
     correlation: Option<Uuid>,
-    reply_to: Option<AgentId>,
+    request: bool,
     error: Option<Error>,
     withdrawn: Option<CancellationToken>,
 }
@@ -49,9 +49,9 @@ impl Delivery {
         from: AgentId,
         content: Content,
         correlation: Option<Uuid>,
-        reply_to: Option<AgentId>,
+        request: bool,
     ) -> Self {
-        Self { from, content, correlation, reply_to, error: None, withdrawn: None }
+        Self { from, content, correlation, request, error: None, withdrawn: None }
     }
 
     /// The sending agent or [`Endpoint`].
@@ -79,10 +79,10 @@ impl Delivery {
         self.correlation
     }
 
-    /// Who is waiting for a reply, if the sender asked for one. Answer with
+    /// Whether the sender asked for a reply. Answer a request with
     /// [`Cx::reply`](crate::Cx::reply) or [`Endpoint::reply`].
-    pub fn reply_to(&self) -> Option<AgentId> {
-        self.reply_to
+    pub fn is_request(&self) -> bool {
+        self.request
     }
 
     /// Whether this is a request whose sender has stopped waiting for the reply: it has its
@@ -94,7 +94,7 @@ impl Delivery {
 
     /// A reply answers a request: it carries the request's correlation and asks for no reply.
     fn is_reply(&self) -> bool {
-        self.correlation.is_some() && self.reply_to.is_none()
+        self.correlation.is_some() && !self.request
     }
 }
 
@@ -104,7 +104,7 @@ impl Clone for Delivery {
             from: self.from,
             content: clone_content(&self.content),
             correlation: self.correlation,
-            reply_to: self.reply_to,
+            request: self.request,
             error: self.error.clone(),
             withdrawn: self.withdrawn.clone(),
         }
@@ -322,9 +322,9 @@ pub(crate) async fn request(
     let stopped = route.shared.stopped();
     let delivery = Delivery {
         withdrawn: Some(pending.withdrawn.clone()),
-        ..Delivery::new(me, content, Some(correlation), Some(me))
+        ..Delivery::new(me, content, Some(correlation), true)
     };
-    route.push(delivery).map_err(|e| unreachable_as_unknown(e, to))?;
+    route.push(delivery).map_err(|e| closed_as_unreachable(e, to))?;
     let cancelled = async {
         match cancel {
             Some(token) => token.cancelled().await,
@@ -353,14 +353,17 @@ pub(crate) fn reply(
     to: &Delivery,
     answer: Result<Content, Error>,
 ) -> Result<()> {
-    let requester = to.reply_to().ok_or(Error::NoReplyTo)?;
+    if !to.is_request() {
+        return Err(Error::NotARequest);
+    }
+    let requester = to.from();
     let (content, error) = match answer {
         Ok(content) => (content, None),
         Err(error) => (Content::new(), Some(error)),
     };
-    let delivery = Delivery { error, ..Delivery::new(me, content, to.correlation(), None) };
+    let delivery = Delivery { error, ..Delivery::new(me, content, to.correlation(), false) };
     match router.deliver(requester, delivery) {
-        Err(Error::UnknownAgent(_)) => Err(Error::RequestWithdrawn),
+        Err(Error::Unreachable(_)) => Err(Error::RequestWithdrawn),
         other => other,
     }
 }
@@ -416,46 +419,47 @@ impl Route {
 }
 
 /// A sender sees a closed inbox the same as a missing one: nothing at `id` accepts deliveries.
-pub(crate) fn unreachable_as_unknown(e: Error, id: AgentId) -> Error {
+pub(crate) fn closed_as_unreachable(e: Error, id: AgentId) -> Error {
     match e {
-        Error::Closed => Error::UnknownAgent(id),
+        Error::Closed => Error::Unreachable(id),
         other => other,
     }
 }
 
 /// An inbox reserved ahead of a spawn, so peers can be given its id before the agent exists.
-/// Reserve one under a fresh id with [`Harness::mailbox`](crate::Harness::mailbox) or
-/// [`Cx::mailbox`](crate::Cx::mailbox), or under a chosen id with
-/// [`Harness::mailbox_at`](crate::Harness::mailbox_at) or
-/// [`Cx::mailbox_at`](crate::Cx::mailbox_at); the id is registered immediately, so deliveries sent
-/// before the spawn are queued. Pass it to [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and
-/// the spawned agent takes this id and the deliveries queued for it.
+/// Reserve one under a fresh id with [`Harness::reserve_inbox`](crate::Harness::reserve_inbox) or
+/// [`Cx::reserve_inbox`](crate::Cx::reserve_inbox), or under a chosen id with
+/// [`Harness::reserve_inbox_at`](crate::Harness::reserve_inbox_at) or
+/// [`Cx::reserve_inbox_at`](crate::Cx::reserve_inbox_at); the id is registered immediately, so
+/// deliveries sent before the spawn are queued. Pass it to
+/// [`SpawnBuilder::inbox`](crate::SpawnBuilder::inbox) and the spawned agent takes this id and the
+/// deliveries queued for it.
 ///
 /// A spawn that fails before the agent takes the inbox, in spawn middleware or while the agent
 /// is being validated, leaves it reserved, so the spawn can be retried. A spawn that fails while
 /// journaling the agent's spawn, as when the journal refuses it with
 /// [`Error::AlreadyJournaled`], consumes it. Once an agent has taken it, spawning into it again
-/// fails with [`Error::InvalidSpawn`]. Dropping the mailbox before an
+/// fails with [`Error::InvalidSpawn`]. Dropping the reservation before an
 /// agent takes it closes it, unregisters the id, and fails requests sent to it with
 /// [`Error::NoReply`], and reports each delivery still queued in it as a [`DeliveryDropped`];
 /// after that, dropping it does nothing.
-pub struct Mailbox {
+pub struct InboxReservation {
     reservation: Arc<Reservation>,
 }
 
-/// A registered inbox, unregistered when the last [`Mailbox`] sharing it drops unless an agent
-/// has taken it.
+/// A registered inbox, unregistered when the last [`InboxReservation`] sharing it drops unless an
+/// agent has taken it.
 struct Reservation {
     id: AgentId,
     inbox: Inbox,
     router: Arc<Router>,
     taken: AtomicBool,
     /// Where deliveries discarded with an untaken reservation are reported, if anywhere. Weak, so
-    /// a mailbox kept after its runtime is dropped does not keep subscriptions open.
+    /// a reservation kept after its runtime is dropped does not keep subscriptions open.
     events: Option<Weak<EventBus>>,
 }
 
-impl Mailbox {
+impl InboxReservation {
     pub(crate) fn reserve(router: Arc<Router>, events: Option<Weak<EventBus>>) -> Self {
         Self::adopt(router, AgentId::new(), events).expect("a fresh agent id is never registered")
     }
@@ -488,7 +492,9 @@ impl Mailbox {
     pub(crate) fn take(&self) -> Result<(AgentId, Inbox, Arc<Router>)> {
         let Reservation { id, inbox, router, taken, .. } = &*self.reservation;
         if taken.swap(true, Ordering::SeqCst) {
-            return Err(Error::InvalidSpawn(format!("mailbox {id} already belongs to an agent")));
+            return Err(Error::InvalidSpawn(format!(
+                "reserved inbox {id} already belongs to an agent"
+            )));
         }
         Ok((*id, Inbox { shared: inbox.shared.clone() }, router.clone()))
     }
@@ -517,17 +523,17 @@ impl Drop for Reservation {
     }
 }
 
-impl std::fmt::Debug for Mailbox {
+impl std::fmt::Debug for InboxReservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mailbox").field("id", &self.id()).finish()
+        f.debug_struct("InboxReservation").field("id", &self.id()).finish()
     }
 }
 
 /// A registered inbox with no agent behind it, for code outside any agent (such as `main`) to
-/// exchange messages with agents: receive deliveries, send, make requests, reply, close inboxes,
+/// exchange deliveries with agents: receive them, send, make requests, reply, close inboxes,
 /// cancel agents, and interrupt them. Create one with
 /// [`Harness::endpoint`](crate::Harness::endpoint). It is not an agent: nothing journals its
-/// messages, it has no lineage or middleware, and nothing can cancel it.
+/// deliveries, it has no lineage or middleware, and nothing can cancel it.
 ///
 /// Only [`recv`](Self::recv) and [`request`](Self::request) wait; inboxes are unbounded, so
 /// sending, replying, and closing return at once, as cancelling and interrupting do.
@@ -535,18 +541,18 @@ impl std::fmt::Debug for Mailbox {
 /// Dropping it unregisters its id. Requests agents made to it then fail with [`Error::NoReply`],
 /// and replies to its own requests are refused.
 pub struct Endpoint {
-    mailbox: Mailbox,
+    reservation: InboxReservation,
 }
 
 impl Endpoint {
     pub(crate) fn new(router: Arc<Router>) -> Self {
-        let mailbox = Mailbox::reserve(router, None);
-        mailbox.router().set_owner(mailbox.id(), Owner::Endpoint);
-        Self { mailbox }
+        let reservation = InboxReservation::reserve(router, None);
+        reservation.router().set_owner(reservation.id(), Owner::Endpoint);
+        Self { reservation }
     }
 
     fn inbox(&self) -> &Inbox {
-        self.mailbox.inbox()
+        self.reservation.inbox()
     }
 
     pub(crate) fn shared(&self) -> &Arc<InboxShared> {
@@ -555,7 +561,7 @@ impl Endpoint {
 
     /// Its id, which [`Delivery::from`] reports for what it sends.
     pub fn id(&self) -> AgentId {
-        self.mailbox.id()
+        self.reservation.id()
     }
 
     /// The next delivery sent to it, waiting for one. Fails with [`Error::Closed`] once its inbox
@@ -570,35 +576,35 @@ impl Endpoint {
         self.inbox().try_recv()
     }
 
-    /// Send `content` to agent or endpoint `to`. Fails with [`Error::UnknownAgent`] when nothing
+    /// Send `content` to agent or endpoint `to`. Fails with [`Error::Unreachable`] when nothing
     /// at `to` accepts deliveries.
     pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
-        let delivery = Delivery::new(self.id(), content, None, None);
-        self.mailbox.router().deliver(to, delivery)
+        let delivery = Delivery::new(self.id(), content, None, false);
+        self.reservation.router().deliver(to, delivery)
     }
 
     /// Close the inbox of agent or endpoint `to`, so it takes no more input: what is queued there
     /// is still received, then receiving fails with [`Error::Closed`], and later sends to `to`
     /// fail. What an agent does then is up to its policy;
     /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) stops it at once. Closing an inbox that
-    /// is already closed succeeds. Fails with [`Error::UnknownAgent`] when nothing is registered
+    /// is already closed succeeds. Fails with [`Error::Unreachable`] when nothing is registered
     /// at `to`.
-    pub fn close(&self, to: AgentId) -> Result<()> {
-        self.mailbox.router().close(to)
+    pub fn close_inbox(&self, to: AgentId) -> Result<()> {
+        self.reservation.router().close(to)
     }
 
     /// Cancel agent `to` and its descendants, as
     /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) does. Fails with
-    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    /// [`Error::Unreachable`] when no agent is running at `to`.
     pub fn cancel(&self, to: AgentId) -> Result<()> {
-        self.mailbox.router().cancel(to)
+        self.reservation.router().cancel(to)
     }
 
     /// Interrupt the work agent `to` has in progress, without ending the agent, as
     /// [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`. Fails with
-    /// [`Error::UnknownAgent`] when no agent is running at `to`.
+    /// [`Error::Unreachable`] when no agent is running at `to`.
     pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
-        self.mailbox.router().interrupt(to, note)
+        self.reservation.router().interrupt(to, note)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
@@ -616,19 +622,19 @@ impl Endpoint {
         timeout: Duration,
     ) -> Result<Delivery> {
         let me = Requester::Endpoint(self.id());
-        request(me, self.shared(), self.mailbox.router(), to, content, timeout).await
+        request(me, self.shared(), self.reservation.router(), to, content, timeout).await
     }
 
-    /// Answer `to` with `content`. Fails with [`Error::NoReplyTo`] if its sender did not ask for a
-    /// reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
+    /// Answer `to` with `content`. Fails with [`Error::NotARequest`] if its sender did not ask for
+    /// a reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
     pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
-        reply(self.mailbox.router(), self.id(), to, Ok(content))
+        reply(self.reservation.router(), self.id(), to, Ok(content))
     }
 
     /// Answer `to` with `error`: the requester's `request` fails with [`Error::ErrorReply`]
     /// holding it. Fails as [`reply`](Self::reply) does.
     pub fn reply_error(&self, to: &Delivery, error: Error) -> Result<()> {
-        reply(self.mailbox.router(), self.id(), to, Err(error))
+        reply(self.reservation.router(), self.id(), to, Err(error))
     }
 }
 
@@ -649,33 +655,33 @@ mod tests {
     }
 
     fn delivery(t: &str) -> Delivery {
-        Delivery::new(AgentId::new(), text(t), None, None)
+        Delivery::new(AgentId::new(), text(t), None, false)
     }
 
-    fn reserve() -> (Arc<Router>, Mailbox) {
+    fn reserve() -> (Arc<Router>, InboxReservation) {
         let router = Arc::new(Router::default());
-        let mailbox = Mailbox::reserve(router.clone(), None);
-        (router, mailbox)
+        let reservation = InboxReservation::reserve(router.clone(), None);
+        (router, reservation)
     }
 
     #[tokio::test]
     async fn sending_by_id_delivers_to_inbox() {
-        let (router, mailbox) = reserve();
+        let (router, reservation) = reserve();
         let sender = Endpoint::new(router);
-        let (id, inbox, _) = mailbox.take().unwrap();
+        let (id, inbox, _) = reservation.take().unwrap();
         sender.send(id, text("hi")).unwrap();
         assert_eq!(inbox.recv().await.unwrap().content().len(), 1);
     }
 
     #[tokio::test]
-    async fn dropping_unspawned_mailbox_unregisters_it() {
-        let (router, mailbox) = reserve();
-        let id = mailbox.id();
-        drop(mailbox);
+    async fn dropping_an_unspawned_reservation_unregisters_its_inbox() {
+        let (router, reservation) = reserve();
+        let id = reservation.id();
+        drop(reservation);
         let err = router.deliver(id, delivery("hi")).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
         let err = router.close(id).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
     }
 
     #[tokio::test]
@@ -717,12 +723,15 @@ mod tests {
 
     #[tokio::test]
     async fn adopting_a_registered_id_fails() {
-        let (router, mailbox) = reserve();
-        let err = Mailbox::adopt(router.clone(), mailbox.id(), None).unwrap_err();
-        assert!(matches!(err, Error::DuplicateAgent(got) if got == mailbox.id()), "got: {err:?}");
-        let id = mailbox.id();
-        drop(mailbox);
-        assert_eq!(Mailbox::adopt(router, id, None).unwrap().id(), id);
+        let (router, reservation) = reserve();
+        let err = InboxReservation::adopt(router.clone(), reservation.id(), None).unwrap_err();
+        assert!(
+            matches!(err, Error::DuplicateAgent(got) if got == reservation.id()),
+            "got: {err:?}"
+        );
+        let id = reservation.id();
+        drop(reservation);
+        assert_eq!(InboxReservation::adopt(router, id, None).unwrap().id(), id);
     }
 
     #[tokio::test]
@@ -732,7 +741,10 @@ mod tests {
         let mut pending = inbox.shared.expect_reply(first).unwrap();
         inbox.shared.close();
         let mut after_close = inbox.shared.expect_reply(Uuid::now_v7()).unwrap();
-        inbox.shared.push(Delivery::new(AgentId::new(), text("reply"), Some(first), None)).unwrap();
+        inbox
+            .shared
+            .push(Delivery::new(AgentId::new(), text("reply"), Some(first), false))
+            .unwrap();
         assert_eq!(pending.wait().await.unwrap().correlation(), Some(first));
         assert!(matches!(inbox.shared.push(delivery("late")), Err(Error::Closed)));
 
@@ -748,7 +760,7 @@ mod tests {
         let mut pending = inbox.shared.expect_reply(correlation).unwrap();
         inbox
             .shared
-            .push(Delivery::new(AgentId::new(), text("reply"), Some(correlation), None))
+            .push(Delivery::new(AgentId::new(), text("reply"), Some(correlation), false))
             .unwrap();
         let reply = pending.wait().await.unwrap();
         assert_eq!(reply.correlation(), Some(correlation));
@@ -760,23 +772,23 @@ mod tests {
         let inbox = Inbox::new();
         let correlation = Uuid::now_v7();
         drop(inbox.shared.expect_reply(correlation).unwrap());
-        let late = Delivery::new(AgentId::new(), text("late"), Some(correlation), None);
+        let late = Delivery::new(AgentId::new(), text("late"), Some(correlation), false);
         assert!(matches!(inbox.shared.push(late), Err(Error::RequestWithdrawn)));
         assert!(matches!(inbox.try_recv(), Ok(None)));
     }
 
     #[tokio::test]
-    async fn a_request_to_a_mailbox_dropped_unanswered_fails_with_no_reply() {
+    async fn a_request_to_an_inbox_dropped_unanswered_fails_with_no_reply() {
         let router = Arc::new(Router::default());
         let me = Endpoint::new(router.clone());
-        let mailbox = Mailbox::reserve(router, None);
-        let to = mailbox.id();
+        let reservation = InboxReservation::reserve(router, None);
+        let to = reservation.id();
         let request = me.request(to, text("q"), Duration::MAX);
-        let drop_mailbox = async move {
+        let drop_inbox = async move {
             tokio::task::yield_now().await;
-            drop(mailbox);
+            drop(reservation);
         };
-        let (result, ()) = tokio::join!(request, drop_mailbox);
+        let (result, ()) = tokio::join!(request, drop_inbox);
         assert!(matches!(result, Err(Error::NoReply(id)) if id == to), "got: {result:?}");
     }
 
@@ -808,10 +820,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_closed_inbox_is_unknown_to_senders() {
-        let (router, mailbox) = reserve();
-        mailbox.inbox().shared.close();
-        let err = router.deliver(mailbox.id(), delivery("hi")).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(id) if id == mailbox.id()), "got: {err:?}");
+        let (router, reservation) = reserve();
+        reservation.inbox().shared.close();
+        let err = router.deliver(reservation.id(), delivery("hi")).unwrap_err();
+        assert!(matches!(err, Error::Unreachable(id) if id == reservation.id()), "got: {err:?}");
     }
 
     #[tokio::test]
@@ -819,10 +831,10 @@ mod tests {
         let router = Arc::new(Router::default());
         let (closer, closed) = (Endpoint::new(router.clone()), Endpoint::new(router));
         closer.send(closed.id(), text("queued")).unwrap();
-        closer.close(closed.id()).unwrap();
-        closer.close(closed.id()).unwrap();
+        closer.close_inbox(closed.id()).unwrap();
+        closer.close_inbox(closed.id()).unwrap();
         let err = closer.send(closed.id(), text("late")).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(id) if id == closed.id()), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(id) if id == closed.id()), "got: {err:?}");
         assert_eq!(closed.recv().await.unwrap().text(), "queued");
         assert!(matches!(closed.recv().await, Err(Error::Closed)));
         assert!(matches!(closed.try_recv(), Err(Error::Closed)));

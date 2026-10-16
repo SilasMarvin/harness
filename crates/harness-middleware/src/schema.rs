@@ -7,13 +7,13 @@ use std::sync::Weak;
 
 use async_trait::async_trait;
 use harness_core::DynTool;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::Result;
-use harness_core::ToolCall;
-use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolValue;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::ToolCall;
+use harness_core::middleware::ToolCallReq;
 use jsonschema::Validator;
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -169,10 +169,10 @@ impl Middleware<ToolCall> for SchemaValidation {
             return next.run(req).await;
         };
         let name = req.name.clone();
-        let input = validator(&self.inputs, &name, "input", &spec.schema)?;
+        let input = validator(&self.inputs, &name, "input", &spec.input_schema)?;
         if let Some(errors) = violations(&input, &req.input) {
             let mut present = req.input.clone();
-            drop_optional_nulls(&spec.schema, &spec.schema, &mut present);
+            drop_optional_nulls(&spec.input_schema, &spec.input_schema, &mut present);
             if violations(&input, &present).is_some() {
                 return Err(ToolError::message(format!(
                     "invalid input for tool `{name}`:\n{errors}"

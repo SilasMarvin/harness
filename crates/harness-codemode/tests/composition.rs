@@ -12,8 +12,8 @@ use anyhow::Result;
 use anyhow::ensure;
 use async_trait::async_trait;
 use common::returned;
-use harness_codemode::Limits;
 use harness_codemode::Vm;
+use harness_codemode::VmLimits;
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::DynTool;
@@ -21,18 +21,18 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Session;
-use harness_core::ToolCall;
-use harness_core::ToolCallOrigin;
-use harness_core::ToolCallReq;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
+use harness_core::event::ToolCallOrigin;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::ToolCall;
+use harness_core::middleware::ToolCallReq;
 use harness_core::render_text;
 use harness_middleware::SchemaValidation;
 use harness_testing::EchoTool;
@@ -119,7 +119,7 @@ impl DynTool for ValueTool {
         ToolSpec {
             name: self.name.into(),
             description: self.instance.into(),
-            schema: json!({"type":"object","required":["value"],"additionalProperties":false,
+            input_schema: json!({"type":"object","required":["value"],"additionalProperties":false,
                 "properties":{"value":{"type":if self.integer {"integer"} else {"string"}},
                     "bad_output":{"type":"boolean"},"deny":{"type":"boolean"},"hold":{"type":"boolean"}}}),
         }
@@ -151,7 +151,7 @@ impl DynTool for Renamed {
         ToolSpec {
             name: self.0.into(),
             description: "renamed fixture".into(),
-            schema: json!({"type":"object"}),
+            input_schema: json!({"type":"object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -178,7 +178,7 @@ impl Middleware<ToolCall> for Rewrite {
     }
 }
 fn vm() -> Result<Arc<Vm>> {
-    Ok(Arc::new(Vm::new(Limits::default())?))
+    Ok(Arc::new(Vm::new(VmLimits::default())?))
 }
 fn native(
     name: &'static str,
@@ -267,7 +267,7 @@ async fn one_collection_drives_description_execution_and_native_ownership() -> R
     let tools: Vec<Arc<dyn DynTool>> = vec![first, second];
     let code = Arc::new(common::code_tool(vm, tools).build()?);
     ensure!(weak.upgrade().is_some(), "wrapper did not retain its native tool");
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use(
         "outer",
         "code",
         json!({"source":"const [a,b] = await Promise.all([tools.code({value:7}), tools.lookup({value:'ok'})]); return [Object.keys(tools),a.value,b.value];"}),
@@ -326,7 +326,7 @@ async fn named_wrappers_and_ordinary_tool_compose_with_same_name_native_schemas(
     )?;
     let b =
         wrapper(&vm, "other_code", &[native("lookup", "strings", false, &trace, Some(barrier))])?;
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls([
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_uses([
         ("a", "data_code", json!({"source":"return await tools.lookup({value:42});"})),
         ("b", "other_code", json!({"source":"return await tools.lookup({value:'text'});"})),
         ("c", "echo", json!({"text":"ordinary"})),
@@ -379,7 +379,7 @@ async fn each_wrapper_uses_its_own_input_output_and_approval_middleware() -> Res
     let trace = Arc::new(Trace::default());
     let a = wrapper(&vm, "a_code", &[native("lookup", "numbers", true, &trace, None)])?;
     let b = wrapper(&vm, "b_code", &[native("lookup", "strings", false, &trace, None)])?;
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls([
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_uses([
         (
             "a",
             "a_code",
@@ -416,7 +416,7 @@ async fn middleware_renames_resolve_in_the_code_tools_own_tools() -> Result<()> 
         Arc::new(Renamed("escape")),
     ];
     let code = wrapper(&vm, "scoped_code", &private)?;
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use(
         "outer",
         "scoped_code",
         json!({"source":
@@ -453,7 +453,7 @@ async fn a_code_tool_runs_only_when_the_model_calls_it() -> Result<()> {
     let trace = Arc::new(Trace::default());
     let inner = wrapper(&vm, "inner_code", &[native("lookup", "inner", true, &trace, None)])?;
     let outer = wrapper(&vm, "outer_code", &[inner])?;
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use(
         "outer",
         "outer_code",
         json!({"source":"try { await tools.inner_code({source:'return 1;'}); } catch (e) { return e.message; }"}),
@@ -484,7 +484,7 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
         "b_code",
         &[native("lookup", "strings", false, &trace, Some(barrier.clone()))],
     )?;
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls([
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_uses([
         ("a", "a_code", json!({"source":"return await tools.lookup({value:1,hold:true});"})),
         ("b", "b_code", json!({"source":"return await tools.lookup({value:'x',hold:true});"})),
     ])]));
@@ -529,7 +529,7 @@ async fn subscribers_see_each_program_call_under_the_code_call() -> Result<()> {
         native("other", "strings", false, &trace, Some(barrier)),
     ];
     let code = Arc::new(common::code_tool(vm, tools).build()?);
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call(
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use(
         "outer",
         "code",
         json!({"source":"tools.lookup({value:3,hold:true}); const [a,b] = await Promise.all([tools.lookup({value:1}), tools.other({value:'s'})]); return [a.value,b.value];"}),
@@ -544,7 +544,7 @@ async fn subscribers_see_each_program_call_under_the_code_call() -> Result<()> {
     ensure!(shown.contains("Output:\n[1,\"s\"]"), "the program failed: {shown}");
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
 
-    let invoked = ToolCallOrigin::Invoked { parent: Some("outer".into()) };
+    let invoked = ToolCallOrigin::Invoked { parent_call: Some("outer".into()) };
     let (mut started, mut completed) = (Vec::new(), Vec::new());
     while let Ok(event) = events.recv().await {
         match event.as_ref() {
@@ -603,7 +603,7 @@ impl Policy for RunsCode {
             .cx()
             .invoke_tool(self.0.clone(), "code", source)
             .await
-            .map_err(|e| Error::Policy(e.to_string()))?;
+            .map_err(|e| Error::Failed(e.to_string()))?;
         Ok(Arc::new(Message::new(harness_core::Role::Assistant, value.into_content())))
     }
 }

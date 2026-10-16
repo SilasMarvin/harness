@@ -1,4 +1,4 @@
-guest.wasm is built from guests/codemode in the harness repository and statically
+guest.wasm is built from crates/harness-codemode/guest in the harness repository and statically
 contains the following third-party software. Where a component is offered under
 a choice of licenses, it is redistributed here under the MIT license.
 

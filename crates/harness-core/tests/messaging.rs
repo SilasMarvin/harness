@@ -12,22 +12,22 @@ use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Content;
 use harness_core::Cx;
-use harness_core::DropReason;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
-use harness_core::Mailbox;
+use harness_core::InboxReservation;
 use harness_core::Message;
-use harness_core::Middleware;
-use harness_core::Next;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
-use harness_core::Spawn;
-use harness_core::SpawnReq;
 use harness_core::Text;
+use harness_core::event::DropReason;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_core::render_text;
 use harness_testing::ScriptedProvider;
 
@@ -90,7 +90,7 @@ impl Policy for Requester {
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let reply = session.cx().request(self.to, text("ping"), Duration::MAX).await?;
         if session.try_recv()?.is_some() {
-            return Err(harness_core::Error::Policy(
+            return Err(harness_core::Error::Failed(
                 "the reply must not enter the requester's inbox".into(),
             ));
         }
@@ -100,14 +100,15 @@ impl Policy for Requester {
 }
 
 #[tokio::test]
-async fn deliveries_sent_to_a_reserved_mailbox_before_spawn_reach_the_agent() {
+async fn deliveries_sent_to_a_reserved_inbox_before_spawn_reach_the_agent() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let mailbox = harness.mailbox();
-    main.send(mailbox.id(), text("early")).unwrap();
-    main.close(mailbox.id()).unwrap();
+    let reservation = harness.reserve_inbox();
+    main.send(reservation.id(), text("early")).unwrap();
+    main.close_inbox(reservation.id()).unwrap();
 
-    let handle = harness.spawn(agent(Recorder)).prompt("").inbox(&mailbox).execute().await.unwrap();
+    let handle =
+        harness.spawn(agent(Recorder)).prompt("").inbox(&reservation).execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), main.id().to_string());
     harness.shutdown().await;
 }
@@ -123,61 +124,61 @@ impl Middleware<Spawn> for Reject {
 }
 
 #[tokio::test]
-async fn a_spawn_rejected_before_it_takes_the_mailbox_can_be_retried() {
+async fn a_spawn_rejected_before_it_takes_the_reservation_can_be_retried() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let mailbox = harness.mailbox();
-    main.send(mailbox.id(), text("before")).unwrap();
+    let reservation = harness.reserve_inbox();
+    main.send(reservation.id(), text("before")).unwrap();
 
     let rejected = agent(Recorder).layer_spawn(Arc::new(Reject));
-    let result = harness.spawn(rejected).inbox(&mailbox).execute().await;
+    let result = harness.spawn(rejected).inbox(&reservation).execute().await;
     assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
 
     let echo = Arc::new(harness_testing::EchoTool);
     let invalid = agent(Recorder).tool(echo.clone()).tool(echo);
-    let result = harness.spawn(invalid).inbox(&mailbox).execute().await;
+    let result = harness.spawn(invalid).inbox(&reservation).execute().await;
     assert!(matches!(result, Err(Error::InvalidTools(_))), "got: {:?}", result.err());
 
-    main.send(mailbox.id(), text("between")).unwrap();
-    let handle = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
-    assert_eq!(handle.id(), mailbox.id());
-    main.close(handle.id()).unwrap();
+    main.send(reservation.id(), text("between")).unwrap();
+    let handle = harness.spawn(agent(Recorder)).inbox(&reservation).execute().await.unwrap();
+    assert_eq!(handle.id(), reservation.id());
+    main.close_inbox(handle.id()).unwrap();
     let senders = format!("{0},{0}", main.id());
     assert_eq!(handle.join().await.unwrap().text(), senders, "both queued sends arrive");
     harness.shutdown().await;
 }
 
 #[tokio::test]
-async fn dropping_a_taken_mailbox_leaves_its_agent_reachable() {
+async fn dropping_a_taken_reservation_leaves_its_agent_reachable() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let mailbox = harness.mailbox();
-    let id = mailbox.id();
-    let handle = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
-    drop(mailbox);
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
+    let handle = harness.spawn(agent(Recorder)).inbox(&reservation).execute().await.unwrap();
+    drop(reservation);
     main.send(id, text("after the drop")).unwrap();
-    main.close(id).unwrap();
+    main.close_inbox(id).unwrap();
     assert_eq!(handle.join().await.unwrap().text(), main.id().to_string());
     harness.shutdown().await;
 }
 
 #[tokio::test]
-async fn a_mailbox_takes_one_agent() {
+async fn a_reservation_takes_one_agent() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let mailbox = harness.mailbox();
-    let first = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await.unwrap();
+    let reservation = harness.reserve_inbox();
+    let first = harness.spawn(agent(Recorder)).inbox(&reservation).execute().await.unwrap();
 
-    let second = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
+    let second = harness.spawn(agent(Recorder)).inbox(&reservation).execute().await;
     assert!(matches!(second, Err(Error::InvalidSpawn(_))), "got: {:?}", second.err());
 
-    main.close(first.id()).unwrap();
+    main.close_inbox(first.id()).unwrap();
     first.join().await.unwrap();
-    let after = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
+    let after = harness.spawn(agent(Recorder)).inbox(&reservation).execute().await;
     assert!(matches!(after, Err(Error::InvalidSpawn(_))), "got: {:?}", after.err());
-    drop(mailbox);
+    drop(reservation);
     let err = main.send(first.id(), text("late")).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -191,7 +192,7 @@ async fn runtime_stamps_the_sender() {
 
     main.send(to, text("from outside")).unwrap();
     sender.send(to, text("from an agent")).unwrap();
-    sender.close(to).unwrap();
+    sender.close_inbox(to).unwrap();
 
     let senders = handle.join().await.unwrap().text();
     assert_eq!(senders, format!("{},{}", main.id(), sender.agent_id()));
@@ -315,14 +316,14 @@ async fn deliveries_left_unread_are_reported_before_the_agent_finishes() {
 }
 
 #[tokio::test]
-async fn deliveries_left_in_a_dropped_mailbox_are_reported() {
+async fn deliveries_left_in_a_dropped_reservation_are_reported() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let mailbox = harness.mailbox();
-    let id = mailbox.id();
-    main.send(mailbox.id(), text("never read")).unwrap();
-    drop(mailbox);
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
+    main.send(reservation.id(), text("never read")).unwrap();
+    drop(reservation);
     harness.shutdown().await;
 
     let dropped: Vec<_> = received(rx)
@@ -359,19 +360,19 @@ async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let main = harness.endpoint();
-    let mailbox = harness.mailbox();
-    let to = mailbox.id();
+    let reservation = harness.reserve_inbox();
+    let to = reservation.id();
     let gave_up = main.request(to, text("early"), Duration::from_millis(10)).await;
     assert!(matches!(gave_up, Err(Error::TimedOut)), "got: {gave_up:?}");
     main.send(to, text("note")).unwrap();
 
-    let handle = harness.spawn(agent(DiscardAll)).inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent(DiscardAll)).inbox(&reservation).execute().await.unwrap();
     let asked = main.request(to, text("question"), Duration::from_secs(30)).await;
     assert!(
         matches!(&asked, Err(Error::ErrorReply(e)) if matches!(**e, Error::Discarded)),
         "answered at once: {asked:?}"
     );
-    main.close(to).unwrap();
+    main.close_inbox(to).unwrap();
     handle.join().await.unwrap();
     harness.shutdown().await;
 
@@ -395,15 +396,15 @@ async fn a_discarded_delivery_is_reported_and_a_waiting_requester_answered() {
 }
 
 #[tokio::test]
-async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
+async fn deliveries_in_a_reservation_a_failed_spawn_took_are_reported() {
     let journal = Arc::new(harness_testing::MemoryJournal::new());
     journal.fail_after(0);
     let harness = Harness::builder(journal).build();
     let main = harness.endpoint();
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let mailbox = harness.mailbox();
-    main.send(mailbox.id(), text("never read")).unwrap();
-    let spawn = harness.spawn(agent(Recorder)).inbox(&mailbox).execute().await;
+    let reservation = harness.reserve_inbox();
+    main.send(reservation.id(), text("never read")).unwrap();
+    let spawn = harness.spawn(agent(Recorder)).inbox(&reservation).execute().await;
     assert!(matches!(spawn, Err(Error::Journal(_))), "got: {:?}", spawn.err());
     harness.shutdown().await;
 
@@ -416,13 +417,13 @@ async fn deliveries_in_a_mailbox_a_failed_spawn_took_are_reported() {
         })
         .map(|d| (d.agent, d.reason))
         .collect();
-    assert_eq!(dropped, [(mailbox.id(), DropReason::Finished)]);
+    assert_eq!(dropped, [(reservation.id(), DropReason::Finished)]);
 }
 
 #[tokio::test]
 async fn cancelling_the_requester_ends_the_wait() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let silent = harness.mailbox();
+    let silent = harness.reserve_inbox();
     let requester =
         harness.spawn(agent(Requester { to: silent.id() })).prompt("").execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -443,7 +444,8 @@ async fn replying_to_an_unrequested_delivery_fails() {
     main.send(responder.id(), text("no reply wanted")).unwrap();
 
     let result = responder.join().await;
-    assert!(matches!(result, Err(Error::NoReplyTo)), "got: {result:?}");
+    assert!(matches!(result, Err(Error::NotARequest)), "got: {result:?}");
+    assert_eq!(result.unwrap_err().to_string(), "delivery is not a request");
     harness.shutdown().await;
 }
 
@@ -468,7 +470,7 @@ async fn wait_for_delivery_resolves_on_a_queued_delivery_without_consuming_it() 
         .unwrap()
         .unwrap();
 
-    main.close(cx.agent_id()).unwrap();
+    main.close_inbox(cx.agent_id()).unwrap();
     tokio::time::timeout(Duration::from_millis(100), cx.wait_for_delivery())
         .await
         .expect("the delivery is still queued")
@@ -485,7 +487,7 @@ async fn wait_for_delivery_fails_once_the_inbox_is_closed_and_drained() {
         async move { cx.wait_for_delivery().await }
     });
     tokio::task::yield_now().await;
-    harness.endpoint().close(cx.agent_id()).unwrap();
+    harness.endpoint().close_inbox(cx.agent_id()).unwrap();
     let result = tokio::time::timeout(Duration::from_secs(1), waiter)
         .await
         .expect("closing the inbox must wake the waiter")
@@ -499,14 +501,14 @@ async fn delivery_to_an_unknown_or_finished_agent_fails() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let stranger = AgentId::new();
-    let err = main.close(stranger).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == stranger), "got: {err:?}");
+    let err = main.close_inbox(stranger).unwrap_err();
+    assert!(matches!(err, Error::Unreachable(id) if id == stranger), "got: {err:?}");
 
     let handle = harness.spawn(agent(Recorder)).prompt("").execute().await.unwrap();
-    main.close(handle.id()).unwrap();
+    main.close_inbox(handle.id()).unwrap();
     handle.join().await.unwrap();
     let err = main.send(handle.id(), text("too late")).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -520,13 +522,13 @@ async fn dropping_the_handle_leaves_the_agent_reachable_and_close_does_not() {
     let dropped_id = dropped.id();
     drop(dropped);
     main.send(dropped_id, text("hi")).unwrap();
-    main.close(dropped_id).unwrap();
-    harness_testing::drain_bus(rx, 1, Duration::from_secs(3)).await;
+    main.close_inbox(dropped_id).unwrap();
+    harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
 
     let closed = harness.spawn(agent(Recorder)).execute().await.unwrap();
-    closed.close();
+    closed.close_inbox();
     let err = main.send(closed.id(), text("hi")).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -643,11 +645,11 @@ async fn an_error_reply_fails_the_request_with_its_error() {
     let ask = asker.request(answerer.id(), text("q"), Duration::from_secs(3));
     let answer = async {
         let request = answerer.recv().await.unwrap();
-        answerer.reply_error(&request, Error::Policy("cannot answer".into())).unwrap();
+        answerer.reply_error(&request, Error::Failed("cannot answer".into())).unwrap();
     };
     let (result, ()) = tokio::join!(ask, answer);
     assert!(
-        matches!(&result, Err(Error::ErrorReply(e)) if matches!(&**e, Error::Policy(m) if m == "cannot answer")),
+        matches!(&result, Err(Error::ErrorReply(e)) if matches!(&**e, Error::Failed(m) if m == "cannot answer")),
         "got: {result:?}"
     );
     harness.shutdown().await;
@@ -728,7 +730,7 @@ impl harness_core::DynTool for Ask {
         harness_core::ToolSpec {
             name: "ask".into(),
             description: "Ask another agent.".into(),
-            schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> serde_json::Value {
@@ -805,7 +807,7 @@ impl Policy for Turn {
 /// A scripted turn that asks `to`, on a task of its own if `own_task`, then answers `answer`.
 fn asking(to: AgentId, answer: &str, own_task: bool) -> Arc<ScriptedProvider> {
     let input = serde_json::json!({"to": to, "own_task": own_task});
-    let ask = harness_testing::Step::tool_call("ask-1", "ask", input);
+    let ask = harness_testing::Step::tool_use("ask-1", "ask", input);
     Arc::new(ScriptedProvider::new([ask, harness_testing::Step::text(answer)]))
 }
 
@@ -823,31 +825,31 @@ enum Closing {
 async fn ask_along(agents: usize, closing: Closing) -> (Vec<AgentId>, String, Vec<Error>) {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let ask = Arc::new(Ask::default());
-    let mailboxes: Vec<_> = (0..agents).map(|_| harness.mailbox()).collect();
+    let reservations: Vec<_> = (0..agents).map(|_| harness.reserve_inbox()).collect();
     let mut handles = Vec::new();
-    for (i, mailbox) in mailboxes.iter().enumerate() {
+    for (i, reservation) in reservations.iter().enumerate() {
         let answer = format!("answer {i}");
-        let provider = match mailboxes.get(i + 1) {
+        let provider = match reservations.get(i + 1) {
             Some(next) => asking(next.id(), &answer, false),
             None if closing != Closing::No => {
-                asking(mailboxes[0].id(), &answer, closing == Closing::OnOwnTask)
+                asking(reservations[0].id(), &answer, closing == Closing::OnOwnTask)
             }
             None => Arc::new(ScriptedProvider::new([harness_testing::Step::text(answer)])),
         };
         let policy: Arc<dyn Policy> = if i == 0 { Arc::new(Turn) } else { Arc::new(Serve) };
         let agent = Agent::new(provider, policy).tool(ask.clone());
-        let spawn = harness.spawn(agent).inbox(mailbox);
+        let spawn = harness.spawn(agent).inbox(reservation);
         let spawn = if i == 0 { spawn.prompt("go") } else { spawn };
         handles.push(spawn.execute().await.unwrap());
     }
     let answer = handles[0].join().await.unwrap().text();
     for handle in &handles[1..] {
-        handle.close();
+        handle.close_inbox();
         handle.join().await.unwrap();
     }
     harness.shutdown().await;
     let errors = std::mem::take(&mut *ask.errors.lock().unwrap());
-    (mailboxes.iter().map(Mailbox::id).collect(), answer, errors)
+    (reservations.iter().map(InboxReservation::id).collect(), answer, errors)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -881,7 +883,7 @@ async fn a_request_awaited_on_a_task_of_its_own_falls_back_to_its_timeout() {
 async fn a_request_from_a_policy_counts_toward_a_cycle() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let ask = Arc::new(Ask::default());
-    let (requester, server) = (harness.mailbox(), harness.mailbox());
+    let (requester, server) = (harness.reserve_inbox(), harness.reserve_inbox());
     let serve = Agent::new(asking(requester.id(), "served", false), Arc::new(Serve));
     let serve = harness.spawn(serve.tool(ask.clone())).inbox(&server).execute().await.unwrap();
     let policy = Requester { to: server.id() };
@@ -892,7 +894,7 @@ async fn a_request_from_a_policy_counts_toward_a_cycle() {
     let errors = std::mem::take(&mut *ask.errors.lock().unwrap());
     let [Error::RequestCycle(cycle)] = &errors[..] else { panic!("got: {errors:?}") };
     assert_eq!(*cycle, [server.id(), requester.id()]);
-    serve.close();
+    serve.close_inbox();
     serve.join().await.unwrap();
     harness.shutdown().await;
 }
@@ -916,7 +918,7 @@ async fn an_endpoints_request_never_counts_toward_a_cycle() {
         });
     assert_eq!(reply.unwrap().text(), "served");
     assert!(ask.errors.lock().unwrap().is_empty());
-    serve.close();
+    serve.close_inbox();
     serve.join().await.unwrap();
     harness.shutdown().await;
 }

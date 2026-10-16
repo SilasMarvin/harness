@@ -5,8 +5,8 @@
 //! Every message is journaled to the JSONL file named on the command line. Run the example again
 //! with the same file, after Ctrl-D or a crash, and it resumes the chat with its history. A line
 //! whose answer was not journaled when the process stopped is not answered on resume; type it
-//! again. Once the history reaches 100,000 tokens,
-//! `Summarize` replaces all but its most recent 20,000 with a summary.
+//! again. Once the history reaches 100,000 tokens, `Summarize` replaces all but its most recent
+//! 20,000 with a summary.
 //!
 //! Every run on one journal draws on one budget of 2,000,000 tokens, summaries included: a run
 //! starts its `Budget` from what the journal says earlier runs spent, and once the budget is spent
@@ -14,11 +14,7 @@
 //!
 //! Usage: `service-chat <journal.jsonl>`
 //!
-//! Environment:
-//! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required): sent as `x-api-key` or as a
-//!   bearer token
-//! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
-//! - `HARNESS_MODEL` (required): model id
+//! Needs `HARNESS_MODEL` and an Anthropic credential; `examples/README.md` lists the variables.
 
 use std::io::Write as _;
 use std::num::NonZeroU32;
@@ -43,7 +39,7 @@ use harness_journal_jsonl::JsonlJournal;
 use harness_middleware::Budget;
 use harness_middleware::SUMMARY_INSTRUCTIONS;
 use harness_middleware::Summarize;
-use harness_middleware::SummarizeConfig;
+use harness_middleware::SummarizeOptions;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
@@ -91,7 +87,7 @@ async fn main() -> Result<()> {
     }
 
     // Closing the inbox ends the service once it has served what is queued.
-    handle.close();
+    handle.close_inbox();
     handle.join().await?;
     harness.shutdown().await;
     Ok(())
@@ -106,7 +102,7 @@ async fn harness(journal: Arc<JsonlJournal>, max_tokens: u64) -> Result<Harness>
         records.extend(journal.load(agent).try_collect::<Vec<_>>().await?);
     }
     let spent = harness_core::usage(records).tokens.total();
-    let budget = Arc::new(Budget::new().max_tokens(max_tokens, spent));
+    let budget = Arc::new(Budget::new().max_total_tokens(max_tokens, spent));
     Ok(Harness::builder(journal).layer_model(budget).build())
 }
 
@@ -121,7 +117,7 @@ fn chat_agent(provider: Arc<dyn Provider>, summarizer: Arc<dyn Provider>) -> Age
         max_turns: None,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
-    let summarize = Summarize::new(SummarizeConfig {
+    let summarize = Summarize::new(SummarizeOptions {
         provider: summarizer,
         trigger_tokens: 100_000,
         keep_recent_tokens: 20_000,
@@ -189,7 +185,7 @@ mod tests {
             .request(handle.id(), text_content(line), Duration::from_secs(10))
             .await
             .map(|reply| reply.text());
-        handle.close();
+        handle.close_inbox();
         handle.join().await.unwrap();
         harness.shutdown().await;
         (handle.id(), reply)

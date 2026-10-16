@@ -13,6 +13,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use harness_core::Lifetime;
 use harness_core::NoopJournal;
+use harness_core::middleware::*;
 use harness_core::*;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -48,7 +49,7 @@ impl DynTool for Hang {
         ToolSpec {
             name: "hang".into(),
             description: "Run until stopped.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -103,36 +104,6 @@ async fn run_to_answer(session: &mut Session, concurrency: NonZeroUsize) -> Resu
     }
 }
 
-/// A provider whose first `hangs` calls say they started and never answer; later calls follow
-/// `then`.
-struct Hanging {
-    hangs: AtomicUsize,
-    started: Arc<Notify>,
-    then: ScriptedProvider,
-}
-
-impl Hanging {
-    fn new(hangs: usize, then: impl IntoIterator<Item = Step>) -> Self {
-        let started = Arc::new(Notify::new());
-        Self { hangs: AtomicUsize::new(hangs), started, then: ScriptedProvider::new(then) }
-    }
-}
-
-impl Provider for Hanging {
-    fn model(&self) -> &str {
-        self.then.model()
-    }
-
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
-        let hang = self.hangs.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-        if hang.is_ok() {
-            self.started.notify_one();
-            return futures::stream::pending().boxed();
-        }
-        self.then.complete(request)
-    }
-}
-
 /// The text and error flag of the result answering tool use `id`.
 fn result_of(history: &[Arc<Message>], id: &str) -> (String, bool) {
     history
@@ -162,7 +133,7 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
     let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "hang", json!({})),
+        Step::tool_use("c1", "hang", json!({})),
         Step::text("done"),
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
@@ -188,11 +159,11 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
 async fn an_interrupted_model_call_appends_nothing() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let provider = Arc::new(Hanging::new(1, [Step::text("done")]));
-    let agent =
-        Agent::new(provider.clone(), Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
+    let provider =
+        Arc::new(ScriptedProvider::new([Step::text("").stall_after(0), Step::text("done")]));
+    let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-    provider.started.notified().await;
+    while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptStarted(_)) {}
     handle.interrupt(None);
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
@@ -214,7 +185,7 @@ async fn an_interrupt_keeps_finished_tool_results_and_never_starts_waiting_calls
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls([
+        Step::tool_uses([
             ("c1", "echo", json!({"text": "a"})),
             ("c2", "hang", json!({})),
             ("c3", "hang", json!({})),
@@ -270,7 +241,7 @@ async fn an_interrupt_between_session_calls_fails_the_next_one() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "hang", json!({})),
+        Step::tool_use("c1", "hang", json!({})),
         Step::text("ok"),
     ]));
     let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -317,7 +288,7 @@ async fn an_interrupt_while_waiting_for_input_does_nothing() {
 
     handle.interrupt(None);
     let err = main.interrupt(handle.id(), None).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(id) if id == handle.id()), "got: {err:?}");
+    assert!(matches!(err, Error::Unreachable(id) if id == handle.id()), "got: {err:?}");
     harness.shutdown().await;
 }
 
@@ -326,16 +297,16 @@ async fn agents_are_interrupted_by_id_and_unknown_ids_fail() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let cx = Cx::for_test(&harness);
-    for id in [AgentId::new(), main.id(), harness.mailbox().id()] {
+    for id in [AgentId::new(), main.id(), harness.reserve_inbox().id()] {
         let err = main.interrupt(id, None).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
         let err = cx.interrupt(id, None).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(got) if got == id), "got: {err:?}");
+        assert!(matches!(err, Error::Unreachable(got) if got == id), "got: {err:?}");
     }
 
     let hang = Arc::new(Hang::default());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "hang", json!({})),
+        Step::tool_use("c1", "hang", json!({})),
         Step::text("done"),
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
@@ -358,7 +329,7 @@ impl DynTool for InterruptSelf {
         ToolSpec {
             name: "interrupt".into(),
             description: "Interrupt this agent.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -375,7 +346,7 @@ impl DynTool for InterruptSelf {
 async fn a_tool_can_interrupt_its_own_agent() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "interrupt", json!({})),
+        Step::tool_use("c1", "interrupt", json!({})),
         Step::text("done"),
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
@@ -511,7 +482,7 @@ impl DynTool for Nest {
         ToolSpec {
             name: "nest".into(),
             description: "Call a tool and a sub-agent.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -533,7 +504,7 @@ async fn an_interrupted_tool_call_ends_its_nested_calls_and_the_sub_agents_of_it
     let tools = Arc::new(ToolSet::new(vec![hang.clone() as Arc<dyn DynTool>]).unwrap());
     let nest = Arc::new(Nest { spawned: Spawned::default(), tools });
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("c1", "nest", json!({})),
+        Step::tool_use("c1", "nest", json!({})),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())))
@@ -569,7 +540,7 @@ impl DynTool for Quit {
         ToolSpec {
             name: "quit".into(),
             description: "Cancel this call.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -591,7 +562,7 @@ impl DynTool for Keep {
         ToolSpec {
             name: "keep".into(),
             description: "Keep the call's token.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -608,7 +579,7 @@ async fn a_tool_cancelling_its_token_stops_nothing_but_its_own_work() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let keep = Arc::new(Keep::default());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_calls([("q1", "quit", json!({})), ("k1", "keep", json!({}))]),
+        Step::tool_uses([("q1", "quit", json!({})), ("k1", "keep", json!({}))]),
         Step::text("done"),
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
@@ -667,7 +638,7 @@ impl DynTool for Outer {
         ToolSpec {
             name: "outer".into(),
             description: "Call nested tools.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -692,7 +663,7 @@ async fn a_nested_call_has_its_own_token_that_ends_with_it() {
     let nested = vec![Arc::new(Quit) as Arc<dyn DynTool>, keep.clone()];
     let outer = Outer { keep, tools: Arc::new(ToolSet::new(nested).unwrap()) };
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("o1", "outer", json!({})),
+        Step::tool_use("o1", "outer", json!({})),
         Step::text("done"),
     ]));
     let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())))
@@ -749,7 +720,7 @@ async fn a_model_call_failing_as_a_cancel_without_one_fails_as_an_ordinary_error
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let error = policy.0.lock().unwrap().take();
-    assert!(matches!(error, Some(Error::Policy(_))), "got: {error:?}");
+    assert!(matches!(error, Some(Error::Failed(_))), "got: {error:?}");
     assert_eq!(finished(&journal, handle.id()), (None, None), "the agent was not cancelled");
     harness.shutdown().await;
 }
@@ -795,7 +766,7 @@ impl Middleware<ModelCall> for KeepModelTokens {
 async fn an_interrupt_after_a_call_returned_leaves_its_result() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("k1", "keep", json!({})),
+        Step::tool_use("k1", "keep", json!({})),
         Step::text("done"),
     ]));
     let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -847,7 +818,7 @@ impl Middleware<ContextUpdate> for JoinHangingSubAgent {
         input: ContextUpdateReq,
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
-        let provider = Arc::new(ScriptedProvider::new([Step::tool_call("h", "hang", json!({}))]));
+        let provider = Arc::new(ScriptedProvider::new([Step::tool_use("h", "hang", json!({}))]));
         let sub = Agent::new(provider, Arc::new(ToAnswer)).tool(self.hang.clone());
         let sub = input.cx.spawn(sub, Lifetime::Call).prompt("work").execute().await?;
         *self.spawned.lock().unwrap() = Some(sub.id());
@@ -885,7 +856,7 @@ async fn a_sub_agents_interrupt_is_an_ordinary_failure_of_the_call_that_joined_i
     main.interrupt(sub, None).unwrap();
 
     let error = handle.join().await.unwrap().text();
-    assert!(error.starts_with("Policy("), "got: {error}");
+    assert!(error.starts_with("Failed("), "got: {error}");
     harness.shutdown().await;
 }
 
@@ -898,7 +869,7 @@ impl DynTool for WaitThenHang {
         ToolSpec {
             name: "wait".into(),
             description: "Wait for a delivery.".into(),
-            schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
         }
     }
     fn output_schema(&self) -> Value {
@@ -915,16 +886,16 @@ impl DynTool for WaitThenHang {
 async fn a_tool_waiting_for_a_delivery_does_not_start_new_work() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
-    let mailbox = harness.mailbox();
-    main.send(mailbox.id(), text_content("queued")).unwrap();
+    let reservation = harness.reserve_inbox();
+    main.send(reservation.id(), text_content("queued")).unwrap();
     let started = Arc::new(Notify::new());
     let provider = Arc::new(ScriptedProvider::new([
-        Step::tool_call("w1", "wait", json!({})),
+        Step::tool_use("w1", "wait", json!({})),
         Step::text("done"),
     ]));
     let policy = Arc::new(Persist::new(NonZeroUsize::new(16).unwrap()));
     let agent = Agent::new(provider, policy.clone()).tool(Arc::new(WaitThenHang(started.clone())));
-    let handle = harness.spawn(agent).prompt("go").inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).prompt("go").inbox(&reservation).execute().await.unwrap();
     started.notified().await;
     handle.interrupt(None);
 
@@ -975,7 +946,8 @@ async fn a_policy_waiting_for_a_delivery_starts_new_work() {
 
 /// Waits until agent `id` waits for input.
 async fn waiting_for_input(harness: &Harness, id: AgentId) {
-    let waiting = || harness.live_agents().iter().any(|agent| agent.id == id && agent.idle);
+    let waiting =
+        || harness.live_agents().iter().any(|agent| agent.id == id && agent.waiting_for_input);
     tokio::time::timeout(Duration::from_secs(5), async {
         while !waiting() {
             tokio::task::yield_now().await;
@@ -996,7 +968,7 @@ impl Policy for DropWaitThenAnswer {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         tokio::select! {
-            _ = session.recv() => return Err(Error::Policy("unexpected delivery".into())),
+            _ = session.recv() => return Err(Error::Failed("unexpected delivery".into())),
             _ = self.0.notified() => {}
         }
         run_to_answer(session, NonZeroUsize::new(16).unwrap()).await
@@ -1024,7 +996,7 @@ struct CloseInterruptWait;
 fn interrupted(result: Result<impl std::fmt::Debug>) -> Result<()> {
     match result {
         Err(Error::Interrupted) => Ok(()),
-        other => Err(Error::Policy(format!("expected Interrupted, got {other:?}"))),
+        other => Err(Error::Failed(format!("expected Interrupted, got {other:?}"))),
     }
 }
 
@@ -1036,7 +1008,7 @@ impl Policy for CloseInterruptWait {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let me = session.cx().agent_id();
-        session.cx().close(me)?;
+        session.cx().close_inbox(me)?;
         session.cx().interrupt(me, Some(text_content("stop")))?;
         interrupted(session.recv().await.map(|d| d.into_content().len()))?;
         session.cx().interrupt(me, None)?;
@@ -1050,18 +1022,18 @@ impl Policy for CloseInterruptWait {
 async fn with_its_inbox_closed_a_wait_reports_an_interrupt_and_takes_nothing() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let mailbox = harness.mailbox();
-    let id = mailbox.id();
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
     harness.endpoint().send(id, text_content("queued")).unwrap();
     let agent = Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(CloseInterruptWait));
-    let handle = harness.spawn(agent).inbox(&mailbox).execute().await.unwrap();
+    let handle = harness.spawn(agent).inbox(&reservation).execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "queued");
 
     let journaled = journal.events_of(id);
     let interrupts: Vec<bool> = journaled
         .iter()
         .filter_map(|e| match &**e {
-            Event::Interrupted(interrupted) => Some(interrupted.note),
+            Event::AgentInterrupted(interrupted) => Some(interrupted.note),
             _ => None,
         })
         .collect();
@@ -1106,7 +1078,7 @@ impl Middleware<ContextUpdate> for SummarizeOnce {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         if !self.0.swap(true, Ordering::SeqCst) {
-            input.messages = vec![Arc::new(Message::user("summary"))];
+            input.history = vec![Arc::new(Message::user("summary"))];
         }
         next.run(input).await
     }
@@ -1189,7 +1161,7 @@ impl Policy for StopOnInterrupt {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let result = run_to_answer(session, NonZeroUsize::new(16).unwrap()).await;
-        self.interrupted.store(session.interrupted(), Ordering::SeqCst);
+        self.interrupted.store(session.is_interrupted(), Ordering::SeqCst);
         result
     }
 }
@@ -1209,7 +1181,7 @@ fn journaled(journal: &MemoryJournal, agent: AgentId) -> Vec<String> {
     let events = journal.events_of(agent);
     let described = events.iter().filter_map(|e| match e.as_ref() {
         Event::MessageAppended(m) => Some(format!("{:?}: {}", m.message.role, m.message.text())),
-        Event::Interrupted(i) => Some(format!("interrupted, note: {}", i.note)),
+        Event::AgentInterrupted(i) => Some(format!("interrupted, note: {}", i.note)),
         _ => None,
     });
     described.collect()
@@ -1220,7 +1192,7 @@ async fn an_interrupt_is_journaled_in_one_append_after_the_cancelled_results() {
     let journal = Arc::new(Appends::default());
     let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_calls([
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_uses([
         ("c1", "hang", json!({})),
         ("c2", "hang", json!({})),
     ])]));
@@ -1249,7 +1221,7 @@ async fn an_interrupt_note_is_appended_as_a_user_message_before_the_event() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call("c1", "hang", json!({}))]));
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use("c1", "hang", json!({}))]));
     let policy = Arc::new(StopOnInterrupt::default());
     let agent = Agent::new(provider, policy.clone()).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
@@ -1378,11 +1350,11 @@ impl Policy for SampleThen {
         self.started.notify_one();
         assert!(matches!(session.sample(request).await, Err(Error::Interrupted)));
         let records: Vec<Record> = session.records().map(|r| r.unwrap()).collect().await;
-        assert!(!records.iter().any(|r| matches!(*r.event, Event::Interrupted(_))));
-        assert!(!session.interrupted(), "a sample's interrupt is not journaled yet");
+        assert!(!records.iter().any(|r| matches!(*r.event, Event::AgentInterrupted(_))));
+        assert!(!session.is_interrupted(), "a sample's interrupt is not journaled yet");
         if let Some(next) = self.next {
             session.push(Message::user(next)).await?;
-            assert!(!session.interrupted(), "the push came after the interrupt");
+            assert!(!session.is_interrupted(), "the push came after the interrupt");
         }
         Ok(Arc::new(Message::assistant("done")))
     }
@@ -1436,7 +1408,7 @@ async fn a_second_interrupt_keeps_the_first_note() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call("c1", "hang", json!({}))]));
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use("c1", "hang", json!({}))]));
     let agent = Agent::new(provider, Arc::new(StopOnInterrupt::default())).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
@@ -1454,7 +1426,7 @@ async fn a_failed_interrupt_write_fails_the_call_with_the_journal_error() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call("c1", "hang", json!({}))]));
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use("c1", "hang", json!({}))]));
     let agent = Agent::new(provider, Arc::new(StopOnInterrupt::default())).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
@@ -1463,7 +1435,9 @@ async fn a_failed_interrupt_write_fails_the_call_with_the_journal_error() {
 
     let err = handle.join().await.unwrap_err();
     assert!(matches!(err, Error::Journal(_)), "got: {err:?}");
-    assert!(!journal.events_of(handle.id()).iter().any(|e| matches!(**e, Event::Interrupted(_))));
+    assert!(
+        !journal.events_of(handle.id()).iter().any(|e| matches!(**e, Event::AgentInterrupted(_)))
+    );
     harness.shutdown().await;
 }
 
@@ -1480,7 +1454,7 @@ impl Policy for Probe {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        self.interrupted.store(session.interrupted(), Ordering::SeqCst);
+        self.interrupted.store(session.is_interrupted(), Ordering::SeqCst);
         Ok(Arc::new(Message::assistant("probed")))
     }
 }
@@ -1490,7 +1464,7 @@ async fn a_resume_reads_the_interrupt() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let hang = Arc::new(Hang::default());
-    let provider = Arc::new(ScriptedProvider::new([Step::tool_call("c1", "hang", json!({}))]));
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use("c1", "hang", json!({}))]));
     let agent = Agent::new(provider, Arc::new(StopOnInterrupt::default())).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;

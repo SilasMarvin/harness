@@ -1,12 +1,7 @@
-monorepo_root = true
-
-[monorepo]
-config_roots = ["crates/*"]
-
-[tools]
-rust = "1.99.0"
+[env]
+# rustfmt.toml uses nightly-only options; the stable toolchain is pinned in rust-toolchain.toml.
+RUSTFMT_TOOLCHAIN = "nightly-2026-10-12"
 
 [settings]
-experimental = true
-[settings.task]
-monorepo_depth = 5
+# mise takes the stable Rust from rust-toolchain.toml.
+idiomatic_version_file_enable_tools = ["rust"]

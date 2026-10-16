@@ -2,11 +2,7 @@
 //! Schema with every request, and answers a reply that does not parse, or that `check` rejects,
 //! with the reason, until the model gets it right or runs out of attempts.
 //!
-//! Environment:
-//! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required): sent as `x-api-key` or as a
-//!   bearer token
-//! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
-//! - `HARNESS_MODEL` (required): model id
+//! Needs `HARNESS_MODEL` and an Anthropic credential; `examples/README.md` lists the variables.
 
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;

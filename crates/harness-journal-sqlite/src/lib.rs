@@ -1,5 +1,8 @@
-//! Durable SQLite journal. Scans are inclusive and cursors store the next sequence to process.
-//! Appends are atomic transactions, never partial batches.
+//! A durable harness-core journal in SQLite that several processes can share and consumers can
+//! follow.
+//!
+//! Scans are inclusive, and cursors store the next sequence to process. Appends are atomic
+//! transactions, never partial batches.
 //!
 //! Several journals, in this process or others, may append to one file, as long as each agent
 //! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds that
@@ -31,7 +34,7 @@
 //! Records are removed only on request. [`SqliteJournal::remove_superseded`] removes the messages,
 //! interrupts and checkpoints an agent's newest context checkpoint supersedes, and may run at any
 //! time, while the agent runs included. [`SqliteJournal::remove_agent`] removes a finished agent
-//! that nothing will resume; close out an orphan with `Harness::abandon` first. A resume that read
+//! that nothing will resume; abandon an orphan with `Harness::abandon` first. A resume that read
 //! an agent before `remove_agent` removed it fails. Sequences are never reused and `head` never
 //! regresses. A consumer following the journal misses records removed before it reads them, so to
 //! keep one complete, remove an agent's records only once that consumer's cursor is past them.
@@ -414,11 +417,11 @@ impl SqliteJournal {
     /// Remove every record of `agent`, which must be finished and not running in any runtime.
     /// Returns how many records were removed. Afterwards the journal holds nothing for `agent`:
     /// `load` is empty, `agents` omits it, and resuming or abandoning it fails with
-    /// [`Error::UnknownAgent`]. Its sub-agents are separate agents and are not removed.
+    /// [`Error::NotJournaled`]. Its sub-agents are separate agents and are not removed.
     ///
-    /// Fails with [`Error::UnknownAgent`] when the journal holds nothing for `agent`, and with
+    /// Fails with [`Error::NotJournaled`] when the journal holds nothing for `agent`, and with
     /// [`Error::Journal`] while a live journal, this one included, holds the agent (it is running)
-    /// or while it is open (its last record is not its `AgentFinished`; close out an orphan with
+    /// or while it is open (its last record is not its `AgentFinished`; abandon an orphan with
     /// `Harness::abandon` first).
     pub async fn remove_agent(&self, agent: AgentId) -> Result<u64, Error> {
         let owners = self.owners.clone();
@@ -426,7 +429,7 @@ impl SqliteJournal {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
             owners.check_not_running(&tx, agent)?;
             match last_event(&tx, agent)?.as_deref() {
-                None => return Err(Error::UnknownAgent(agent)),
+                None => return Err(Error::NotJournaled(agent)),
                 Some("agent_finished") => {}
                 Some(_) => {
                     return Err(error(format!(
@@ -444,13 +447,13 @@ impl SqliteJournal {
         .await
     }
 
-    /// Remove the `MessageAppended`, `Interrupted` and `ContextCheckpoint` records of `agent` that
-    /// precede its newest `ContextCheckpoint`: the records that checkpoint supersedes. Returns how
-    /// many were removed; 0 when the agent has no checkpoint. Every other record is kept, its
-    /// `AgentSpawned`, `AgentFinished`, `ModelCallCompleted` and custom events included, so
-    /// [`history`](harness_core::history), [`is_open`](harness_core::is_open) and `load_resume`
-    /// return the same for the agent before and after, and a policy still reads back what it
-    /// recorded. Allowed while the agent runs.
+    /// Remove the `MessageAppended`, `AgentInterrupted` and `ContextCheckpoint` records of `agent`
+    /// that precede its newest `ContextCheckpoint`: the records that checkpoint supersedes.
+    /// Returns how many were removed; 0 when the agent has no checkpoint. Every other record is
+    /// kept, its `AgentSpawned`, `AgentFinished`, `ModelCallCompleted` and custom events
+    /// included, so [`history`](harness_core::history), [`is_open`](harness_core::is_open) and
+    /// `load_resume` return the same for the agent before and after, and a policy still reads
+    /// back what it recorded. Allowed while the agent runs.
     ///
     /// A reply journaled before model calls were journaled has no `ModelCallCompleted`: its usage
     /// is only on its `MessageAppended`. Removing such replies lowers what
@@ -547,7 +550,7 @@ impl Journal for SqliteJournal {
             .map(|event| {
                 let agent =
                     event.agent().ok_or_else(|| error("journal event must belong to an agent"))?;
-                if !event.durable() {
+                if !event.is_durable() {
                     return Err(error("journal event must be durable"));
                 }
                 match &**event {

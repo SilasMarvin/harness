@@ -6,19 +6,19 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::MessageAppended;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
 use harness_core::StopReason;
+use harness_core::event::AgentSpawned;
+use harness_core::event::MessageAppended;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
 use harness_policies::StructuredOutput;
@@ -62,11 +62,11 @@ async fn a_start_tells_instructions_answers_and_restored_input_apart() {
     assert_eq!(finished(resumed).await, "NoInput", "a resume restores only the instructions");
 
     let prompted = harness.spawn(report()).prompt("go").execute().await.unwrap();
-    assert_eq!(prompted.join().await.unwrap().text(), "Pending { restored: false }");
+    assert_eq!(prompted.join().await.unwrap().text(), "Pending { new_input: true }");
     let resumed = harness.resume(prompted.id(), report()).execute().await;
-    assert_eq!(finished(resumed).await, "Pending { restored: true }");
+    assert_eq!(finished(resumed).await, "Pending { new_input: false }");
     let resumed = harness.resume(prompted.id(), report()).prompt("again");
-    assert_eq!(finished(resumed.execute().await).await, "Pending { restored: false }");
+    assert_eq!(finished(resumed.execute().await).await, "Pending { new_input: true }");
 
     let chat = Agent::new(
         Arc::new(ScriptedProvider::new([Step::text("done")])),
@@ -107,7 +107,7 @@ async fn a_history_ending_in_a_cut_off_reply_starts_interrupted() {
     let harness = Harness::builder(journal).build();
     assert_eq!(finished(harness.resume(id, report()).execute().await).await, "Interrupted");
     let resumed = harness.resume(id, report()).prompt("again").execute().await;
-    assert_eq!(finished(resumed).await, "Pending { restored: false }");
+    assert_eq!(finished(resumed).await, "Pending { new_input: true }");
     harness.shutdown().await;
 }
 
@@ -123,7 +123,7 @@ async fn chat_and_structured_output_need_a_prompt_besides_instructions() {
         let agent = Agent::new(provider.clone(), policy).instructions("be brief");
         let result = harness.spawn(agent).execute().await.unwrap().join().await;
         assert!(
-            matches!(&result, Err(Error::Policy(m)) if m.ends_with("needs a prompt; the history holds only instructions")),
+            matches!(&result, Err(Error::Failed(m)) if m.ends_with("needs a prompt; the history holds only instructions")),
             "{result:?}"
         );
         assert_eq!(provider.calls(), 0);

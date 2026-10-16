@@ -6,7 +6,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use harness_core::Content;
-use harness_core::CustomEvent;
 use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Event;
@@ -16,6 +15,7 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::clone_content;
+use harness_core::event::CustomEvent;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -52,7 +52,7 @@ use crate::start;
 /// ends it, after that reply if it was serving, without serving what is still queued: close the
 /// inbox, then interrupt, to finish it now. The deliveries still queued are dropped as at any
 /// finish, and their requesters fail with [`Error::NoReply`]. The errors it serves past are
-/// [`Error::Provider`], [`Error::UnexpectedStop`], [`Error::BudgetExceeded`], [`Error::Policy`],
+/// [`Error::Provider`], [`Error::UnexpectedStop`], [`Error::BudgetExceeded`], [`Error::Failed`],
 /// [`Error::UnansweredToolUses`] and [`Error::Interrupted`]. It ends once its inbox is closed and
 /// drained, or on any other error, such as cancellation, shutdown, or a journal failure. Its result
 /// is the last answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
@@ -111,13 +111,15 @@ impl Policy for Service {
         let mut last_answer = match start(session) {
             Start::NoInput => None,
             Start::Answered(answer) => Some(answer),
-            // A reply that stopped short, or an interrupt, was reported when its turn failed. It
-            // is not an answer, and asking again would repeat the turn.
+            // A reply that stopped short, or an interrupt, was reported when the inner
+            // policy failed. It is not an answer, and asking again would repeat it.
             Start::Failed(_) | Start::Interrupted => None,
-            Start::Pending { restored: true } if !restored_input_is_served(session).await? => None,
+            Start::Pending { new_input: false } if !restored_input_is_served(session).await? => {
+                None
+            }
             Start::Pending { .. } => match self.inner.run(session).await {
                 Ok(answer) => Some(answer),
-                Err(Error::Interrupted) if session.inbox_closed() => return Ok(answer(None)),
+                Err(Error::Interrupted) if session.is_inbox_closed() => return Ok(answer(None)),
                 Err(e) if can_serve_past(&e) => None,
                 Err(e) => return Err(e),
             },
@@ -141,7 +143,7 @@ impl Policy for Service {
             if served.is_empty() {
                 continue;
             }
-            let requests_only = served.iter().all(|d| d.reply_to().is_some());
+            let requests_only = served.iter().all(|d| d.is_request());
             session.cx().record(&Serving { requests_only }).await?;
             for delivery in &served {
                 session.push(self.delivery_content.message(delivery)).await?;
@@ -153,14 +155,14 @@ impl Policy for Service {
                 Err(_) => {}
             }
             let cx = session.cx();
-            for delivery in served.iter().filter(|d| d.reply_to().is_some()) {
+            for delivery in served.iter().filter(|d| d.is_request()) {
                 // The requester may have stopped waiting; nobody else needs the reply.
                 let _ = match &result {
                     Ok(message) => cx.reply(delivery, clone_content(&message.content)),
                     Err(e) => cx.reply_error(delivery, e.clone()),
                 };
             }
-            if matches!(result, Err(Error::Interrupted)) && session.inbox_closed() {
+            if matches!(result, Err(Error::Interrupted)) && session.is_inbox_closed() {
                 break;
             }
         }
@@ -226,7 +228,7 @@ fn can_serve_past(e: &Error) -> bool {
         Error::Provider(_)
             | Error::UnexpectedStop(_)
             | Error::BudgetExceeded { .. }
-            | Error::Policy(_)
+            | Error::Failed(_)
             | Error::UnansweredToolUses(_)
             | Error::Interrupted
     )

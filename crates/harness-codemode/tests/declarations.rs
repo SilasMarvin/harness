@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_codemode::CodeTool;
-use harness_codemode::Limits;
 use harness_codemode::Vm;
+use harness_codemode::VmLimits;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Image;
@@ -125,7 +125,7 @@ impl DynTool for Raw {
         ToolSpec {
             name: self.0.into(),
             description: "A hand-written schema.".into(),
-            schema: self.1.clone(),
+            input_schema: self.1.clone(),
         }
     }
     fn output_schema(&self) -> Value {
@@ -152,7 +152,7 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
             harness_tools::BashTool::new(&dir, harness_tools::BashOptions::default()).unwrap(),
         ),
         Arc::new(
-            harness_tools::EditFileTool::new(&dir, harness_tools::FileOptions::default()).unwrap(),
+            harness_tools::EditTool::new(&dir, harness_tools::FileOptions::default()).unwrap(),
         ),
         Arc::new(
             harness_tools::WriteFileTool::new(&dir, harness_tools::FileOptions::default()).unwrap(),
@@ -216,7 +216,7 @@ fn corpus() -> Vec<Arc<dyn DynTool>> {
 fn description(tools: Vec<Arc<dyn DynTool>>) -> String {
     let code = tools
         .into_iter()
-        .fold(CodeTool::builder(Arc::new(Vm::new(Limits::default()).unwrap())), |code, tool| {
+        .fold(CodeTool::builder(Arc::new(Vm::new(VmLimits::default()).unwrap())), |code, tool| {
             code.tool(tool)
         })
         .build()

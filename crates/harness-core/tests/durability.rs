@@ -9,16 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::INTERRUPTED;
 use common::SlowTool;
 use common::ToolLoop;
 use common::ToolLoopAt;
+use common::UNKNOWN_OUTCOME;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
-use harness_core::AgentSpawned;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Events;
@@ -27,16 +26,14 @@ use harness_core::Journal;
 use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
-use harness_core::MessageAppended;
 use harness_core::NoopJournal;
 use harness_core::Policy;
-use harness_core::Provider;
-use harness_core::ProviderEvent;
 use harness_core::Record;
-use harness_core::Request;
 use harness_core::Result;
 use harness_core::Session;
 use harness_core::ToolResult;
+use harness_core::event::AgentSpawned;
+use harness_core::event::MessageAppended;
 use harness_core::is_open;
 use harness_core::render_text;
 use harness_testing::EchoTool;
@@ -102,26 +99,13 @@ impl Policy for WaitForever {
     }
 }
 
-/// A provider whose stream never yields.
-struct Hang;
-
-impl Provider for Hang {
-    fn model(&self) -> &str {
-        "hang"
-    }
-
-    fn complete(&self, _request: Request) -> BoxStream<'static, ProviderEvent> {
-        Box::pin(futures::stream::pending())
-    }
-}
-
 fn tool_agent(provider: Arc<ScriptedProvider>) -> Agent {
     Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(EchoTool))
 }
 
 fn two_echo_calls() -> Vec<Step> {
     vec![
-        Step::tool_calls(vec![
+        Step::tool_uses(vec![
             ("a", "echo", json!({"text": "1"})),
             ("b", "echo", json!({"text": "2"})),
         ]),
@@ -336,7 +320,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let mut rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_uses(vec![
         ("fast", "echo", json!({"text": "x"})),
         ("stuck", "slow", json!({})),
     ])]));
@@ -388,7 +372,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
 async fn cancel_before_a_call_starts_still_answers_it() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_calls(vec![
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_uses(vec![
         ("stuck", "slow", json!({})),
         ("queued", "echo", json!({"text": "never"})),
     ])]));
@@ -421,10 +405,11 @@ async fn cancel_before_a_call_starts_still_answers_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_during_a_model_call_appends_nothing() {
+    let hang = ScriptedProvider::new([Step::text("").stall_after(0)]);
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let handle = harness
-        .spawn(Agent::new(Arc::new(Hang), Arc::new(ToolLoop)))
+        .spawn(Agent::new(Arc::new(hang), Arc::new(ToolLoop)))
         .prompt("go")
         .execute()
         .await
@@ -561,7 +546,7 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     let unknown = AgentId::new();
     let result = harness.resume(unknown, waiter()).execute().await;
     assert!(
-        matches!(result, Err(Error::UnknownAgent(got)) if got == unknown),
+        matches!(result, Err(Error::NotJournaled(got)) if got == unknown),
         "got: {:?}",
         result.err()
     );
@@ -575,7 +560,7 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
     let id = handle.id();
     handle.join().await.unwrap();
     let result = unjournaled.resume(id, waiter()).execute().await;
-    assert!(matches!(result, Err(Error::UnknownAgent(_))), "without a journal: {:?}", result.err());
+    assert!(matches!(result, Err(Error::NotJournaled(_))), "without a journal: {:?}", result.err());
     unjournaled.shutdown().await;
 }
 
@@ -583,11 +568,11 @@ async fn resume_fails_for_a_running_or_unknown_agent() {
 struct Reject;
 
 #[async_trait]
-impl harness_core::Middleware<harness_core::Spawn> for Reject {
+impl harness_core::middleware::Middleware<harness_core::middleware::Spawn> for Reject {
     async fn handle(
         &self,
-        _req: harness_core::SpawnReq,
-        _next: harness_core::Next<harness_core::Spawn>,
+        _req: harness_core::middleware::SpawnReq,
+        _next: harness_core::middleware::Next<harness_core::middleware::Spawn>,
     ) -> Result<harness_core::AgentHandle> {
         Err(Error::InvalidSpawn("rejected".into()))
     }
@@ -605,8 +590,8 @@ async fn a_rejected_resume_releases_the_id() {
     let rejected = agent().layer_spawn(Arc::new(Reject));
     let result = harness.resume(id, rejected).execute().await;
     assert!(matches!(result, Err(Error::InvalidSpawn(_))), "got: {:?}", result.err());
-    let err = harness.endpoint().close(id).unwrap_err();
-    assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+    let err = harness.endpoint().close_inbox(id).unwrap_err();
+    assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
 
     let resumed = harness.resume(id, agent()).execute().await.unwrap();
     assert_eq!(resumed.join().await.unwrap().text(), "x");
@@ -659,11 +644,11 @@ struct Gate {
 }
 
 #[async_trait]
-impl harness_core::Middleware<harness_core::Spawn> for Gate {
+impl harness_core::middleware::Middleware<harness_core::middleware::Spawn> for Gate {
     async fn handle(
         &self,
-        req: harness_core::SpawnReq,
-        next: harness_core::Next<harness_core::Spawn>,
+        req: harness_core::middleware::SpawnReq,
+        next: harness_core::middleware::Next<harness_core::middleware::Spawn>,
     ) -> Result<harness_core::AgentHandle> {
         self.arrived.notify_one();
         self.release.notified().await;
@@ -692,7 +677,7 @@ async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
         (second, result.map(|_| ()))
     });
     gate.arrived.notified().await;
-    first.endpoint().close(id).unwrap();
+    first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
@@ -724,8 +709,8 @@ async fn finished_agents_are_unreachable_by_id() {
             .await
             .unwrap();
         handle.join().await.unwrap();
-        let err = main.close(handle.id()).unwrap_err();
-        assert!(matches!(err, Error::UnknownAgent(_)), "got: {err:?}");
+        let err = main.close_inbox(handle.id()).unwrap_err();
+        assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
     }
     harness.shutdown().await;
 }
@@ -807,7 +792,7 @@ async fn abandon_closes_out_an_open_agent_without_running_it() {
 
     harness.abandon(id).await.unwrap();
     assert_eq!(open_in(&journal, id).await, (false, false));
-    let abandoned = Some("abandoned: closed out without running after its process stopped".into());
+    let abandoned = Some("abandoned: finished without running after its process stopped".into());
     assert_eq!(finishes(&journal, id), [(abandoned.clone(), None)]);
     let seen = events.recv().await.unwrap();
     assert!(matches!(seen.as_ref(), Event::AgentFinished(f) if f.agent == id), "{seen:?}");
@@ -838,9 +823,9 @@ async fn abandon_closes_out_an_agent_that_stopped_after_a_checkpoint() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let id = crashed_run(&journal, vec![Message::user("go")]).await;
-    let checkpoint = harness_core::ContextCheckpoint {
+    let checkpoint = harness_core::event::ContextCheckpoint {
         agent: id,
-        version: harness_core::ContextCheckpoint::VERSION,
+        version: harness_core::event::ContextCheckpoint::VERSION,
         lineage: Lineage::root(),
         messages: vec![Arc::new(Message::user("summary"))],
         turn: 0,
@@ -869,7 +854,7 @@ async fn abandon_fails_for_a_running_unknown_finished_or_shut_down_agent() {
 
     let unknown = AgentId::new();
     let result = harness.abandon(unknown).await;
-    assert!(matches!(result, Err(Error::UnknownAgent(got)) if got == unknown), "{result:?}");
+    assert!(matches!(result, Err(Error::NotJournaled(got)) if got == unknown), "{result:?}");
 
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("done")]));
     let finished = harness.spawn(tool_agent(provider)).prompt("go").execute().await.unwrap();
@@ -962,7 +947,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
             .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
             .collect();
         let expected: Vec<(String, String, bool)> =
-            interrupted.iter().map(|id| (id.to_string(), INTERRUPTED.into(), true)).collect();
+            interrupted.iter().map(|id| (id.to_string(), UNKNOWN_OUTCOME.into(), true)).collect();
         assert_eq!(repaired, expected);
 
         let journaled = labels(&journal.events_of(id));
@@ -1108,7 +1093,7 @@ async fn resume_continues_the_turn_counter() {
 
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let steps = vec![Step::tool_call("c1", "echo", json!({"text": "hi"})), Step::text("one")];
+    let steps = vec![Step::tool_use("c1", "echo", json!({"text": "hi"})), Step::text("one")];
     let first = harness.spawn(tool_agent(Arc::new(ScriptedProvider::new(steps))));
     let first = first.prompt("go").execute().await.unwrap();
     let id = first.id();
@@ -1249,7 +1234,7 @@ struct Done {
     result: String,
 }
 
-impl harness_core::CustomEvent for Done {
+impl harness_core::event::CustomEvent for Done {
     const KIND: &'static str = "durability.done";
 }
 
@@ -1275,7 +1260,7 @@ impl harness_core::Tool for Recorded {
     }
     async fn recover(
         &self,
-        call: harness_core::Unanswered,
+        call: harness_core::UnansweredCall,
     ) -> Option<Result<String, harness_core::ToolError>> {
         let records: Vec<Record> = call.journal().load(call.agent()).try_collect().await.ok()?;
         let done = records.iter().filter_map(|r| r.custom::<Done>()?.ok());
@@ -1305,7 +1290,7 @@ impl harness_core::Tool for Boom {
     }
     async fn recover(
         &self,
-        _call: harness_core::Unanswered,
+        _call: harness_core::UnansweredCall,
     ) -> Option<Result<String, harness_core::ToolError>> {
         panic!("boom")
     }
@@ -1333,9 +1318,9 @@ async fn crashed_with_a_recorded_call(journal: &MemoryJournal, others: &[(&str, 
         [("a", "recorded")].into_iter().chain(others.iter().copied()).collect();
     let id = crashed_run(journal, vec![Message::user("go"), calls(&uses)]).await;
     let done = Done { tool_use: "a".into(), result: "from the journal".into() };
-    let custom = harness_core::Custom {
+    let custom = harness_core::event::Custom {
         agent: id,
-        kind: <Done as harness_core::CustomEvent>::KIND.into(),
+        kind: <Done as harness_core::event::CustomEvent>::KIND.into(),
         data: serde_json::to_value(done).unwrap(),
         durable: true,
     };
@@ -1371,7 +1356,7 @@ async fn a_resume_answers_unanswered_calls_with_what_their_tools_recover() {
         .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
         .collect();
     assert_eq!(repaired[0], ("a".into(), "from the journal".into(), false));
-    assert_eq!(repaired[1], ("b".into(), INTERRUPTED.into(), true), "a tool without recover");
+    assert_eq!(repaired[1], ("b".into(), UNKNOWN_OUTCOME.into(), true), "a tool without recover");
     assert_eq!(repaired[2].0, "c");
     assert!(repaired[2].1.starts_with("tool panicked while recovering: boom"), "{}", repaired[2].1);
     assert!(repaired[2].2);

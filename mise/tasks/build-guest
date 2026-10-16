@@ -5,7 +5,7 @@ set -euo pipefail
 REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 # The guest's .cargo/config.toml sets its stack size and its rust-toolchain.toml pins the compiler;
 # cargo and rustup read both from the working directory.
-cd "${REPO_ROOT}/guests/codemode"
+cd "${REPO_ROOT}/crates/harness-codemode/guest"
 unset RUSTUP_TOOLCHAIN
 
 rustup target add wasm32-unknown-unknown >/dev/null

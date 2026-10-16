@@ -1,8 +1,9 @@
 # harness-skills
 
-Named skills for [harness](https://github.com/SilasMarvin/harness) agents: each skill's description
-goes in the system prompt, and the model loads its full instructions on demand with `read_skill`.
-See [`docs/skills.md`](https://github.com/SilasMarvin/harness/blob/main/docs/skills.md).
+Named skills for harness-core agents: descriptions in the system message, bodies loaded on demand.
+
+The guide is the crate documentation, at <https://docs.rs/harness-skills> or, in a checkout of
+<https://github.com/SilasMarvin/harness>, from `cargo doc --open -p harness-skills`.
 
 ## License
 

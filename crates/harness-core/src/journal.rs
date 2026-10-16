@@ -10,14 +10,14 @@ use crate::Error;
 use crate::content::Message;
 use crate::content::Role;
 use crate::event::CustomEvent;
-use crate::event::Event;
 use crate::event::MessageAppended;
 use crate::id::AgentId;
-use crate::middleware::LastReply;
-use crate::middleware::Outcome;
 use crate::provider::AgentUsage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
+use crate::session::LastReply;
+use crate::session::Outcome;
+use crate::subscription::Event;
 
 /// One journaled event. The journal assigns `seq` and `ts_millis` when it appends the event.
 ///
@@ -35,7 +35,7 @@ pub struct Record {
 
 impl Record {
     /// The custom event this record holds, as `E`; `None` for any other event, custom events of
-    /// another kind included. See [`Custom::parse`](crate::Custom::parse).
+    /// another kind included. See [`Custom::parse`](crate::event::Custom::parse).
     pub fn custom<E: CustomEvent>(&self) -> Option<serde_json::Result<E>> {
         match &*self.event {
             Event::Custom(custom) => custom.parse(),
@@ -44,8 +44,7 @@ impl Record {
     }
 }
 
-/// Durable storage for agents' durable events: spawn, message, model-call completion, interrupt,
-/// and finish events, and custom events recorded with [`Cx::record`](crate::Cx::record).
+/// Durable storage for agents' durable events, the ones [`Event::is_durable`] lists.
 ///
 /// The runtime appends each durable event when it happens and waits for `append` to return before
 /// the agent takes its next step, so an implementation must not return until the events are
@@ -54,19 +53,19 @@ impl Record {
 /// Core never removes records. A backend may offer removal, as `harness-journal-sqlite` does,
 /// provided that: sequence numbers are never reused and [`JournalRead::head`] never regresses;
 /// an agent is removed whole only once it is finished and not running; and otherwise it removes
-/// only `MessageAppended`, `Interrupted` and `ContextCheckpoint` records that precede the agent's
-/// newest `ContextCheckpoint`, so `load_resume`, [`history`] and [`is_open`] give the same result
-/// before and after. A stream running during a removal may or may not yield a removed record, and
-/// yields every other record as it would have.
+/// only `MessageAppended`, `AgentInterrupted` and `ContextCheckpoint` records that precede the
+/// agent's newest `ContextCheckpoint`, so `load_resume`, [`history`] and [`is_open`] give the same
+/// result before and after. A stream running during a removal may or may not yield a removed
+/// record, and yields every other record as it would have.
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. Takes
-    /// durable events only (see [`Event::durable`]); an implementation may fail with
+    /// durable events only (see [`Event::is_durable`]); an implementation may fail with
     /// [`Error::Journal`] for any other. A failed append may have persisted a prefix of `events`.
     /// Once it returns `Ok`, `load` and `load_resume` include the events.
     ///
-    /// An [`AgentSpawned`](crate::AgentSpawned) with `resumed: false` starts a new agent. When
-    /// the journal already holds any record of that agent, the append fails with
+    /// An [`AgentSpawned`](crate::event::AgentSpawned) with `resumed: false` starts a new agent.
+    /// When the journal already holds any record of that agent, the append fails with
     /// [`Error::AlreadyJournaled`] and appends nothing. The check and the append are one step
     /// with respect to every other append to the journal: of two appends starting the same
     /// agent, at most one succeeds. A journal several processes share must make that hold across
@@ -104,22 +103,23 @@ pub trait Journal: Send + Sync {
 
 /// Optional ordered reads across every agent, for a consumer that follows the journal.
 pub trait JournalRead: Journal {
-    /// A finite, ascending scan of every record not removed with `seq >= from_seq`, bounded by a
-    /// committed high-water mark captured when the stream starts. No uncommitted record may be
-    /// returned. Implementations must fetch incrementally rather than buffer the complete journal.
+    /// Every record with a sequence of at least `from_seq` that has not been removed, in
+    /// ascending order, up to the newest record committed when the stream starts. It never yields
+    /// an uncommitted record. An implementation fetches records as the stream is read, not the
+    /// whole journal at once.
     fn scan(&self, from_seq: u64) -> BoxStream<'static, Result<Record, Error>>;
 
-    /// The highest sequence committed, kept after its record is removed; `None` before the first
-    /// commit. Updates may coalesce; readers recover every record through [`scan`](Self::scan),
-    /// not through watch messages. Errors must be reported here if following the head fails.
-    /// Cross-process backends may publish external commits after a documented polling delay.
-    /// Values never regress.
+    /// The highest sequence committed, `None` before the first commit. It never decreases, and
+    /// keeps its value when its record is removed. Updates may coalesce, so it is a wakeup: a
+    /// reader gets the records themselves from [`scan`](Self::scan). A failure to follow the
+    /// head is reported here. A journal several processes share may publish another process's
+    /// commits after a polling delay, which it documents.
     fn head(&self) -> tokio::sync::watch::Receiver<Result<Option<u64>, Error>>;
 
-    /// Replay from `from_seq` (inclusive), then follow committed records without a replay/live
-    /// gap. This is pull-based: a slow consumer resumes scanning its next sequence without
-    /// losing records. Dropping the stream stops following; cancellation yields `Cancelled`
-    /// once and ends the stream. Other errors also terminate it.
+    /// Every record from `from_seq` on, as [`scan`](Self::scan) yields them, then each record as
+    /// it is committed, with no gap between the two. A slow consumer loses nothing: the stream
+    /// scans from its next sequence when it is read. Dropping the stream stops it; `cancel`
+    /// makes it yield [`Error::Cancelled`] once and end, and any other error also ends it.
     fn tail(
         &self,
         from_seq: u64,
@@ -164,26 +164,28 @@ pub trait JournalRead: Journal {
     }
 }
 
-/// Durable, independent consumer progress. A cursor is the next sequence to process, not an
-/// agent snapshot/checkpoint. Consumers commit their own idempotent writes before advancing it.
+/// Durable, named positions of consumers that follow the journal. A cursor is the next sequence
+/// its consumer will process. A consumer commits its own idempotent writes before advancing it.
 #[async_trait]
 pub trait ConsumerCursors: Send + Sync {
-    /// `None` for a name never stored; start its scan/tail at zero. Names are journal-wide.
+    /// The cursor stored under `name`, or `None` if none was, in which case the consumer starts
+    /// at zero. Names are shared across the journal.
     async fn cursor(&self, name: &str) -> Result<Option<u64>, Error>;
 
-    /// Atomically retain the larger of the stored cursor and `next_seq`, returning the stored
-    /// value. Equal/stale updates cannot rewind progress. Reject values beyond committed head
-    /// plus one (zero is valid for an empty journal). This does not commit consumer-side writes
-    /// or provide a lease: concurrently sharing a name requires coordination by the consumer.
+    /// Store the larger of the stored cursor and `next_seq`, in one step, and return the value
+    /// stored; an equal or smaller `next_seq` leaves the cursor unchanged. Fails for a value past
+    /// the committed head plus one (zero for an empty journal). It commits none of the
+    /// consumer's own writes and is not a lease: consumers sharing a name coordinate themselves.
     async fn advance_cursor(&self, name: &str, next_seq: u64) -> Result<u64, Error>;
 }
 
 /// An agent's history rebuilt from its records as resuming it rebuilds it: the messages of its
-/// `MessageAppended` events, in order, where each [`ContextCheckpoint`](crate::ContextCheckpoint)
-/// replaces the messages before it with its own. Pass one agent's records, as [`Journal::load`] or
-/// [`Journal::load_resume`] return them; every other event is ignored. A resume then answers
-/// any tool uses the history ends with, with the results their tools recover
-/// ([`Tool::recover`](crate::Tool::recover)) or `interrupted`, which this does not add.
+/// `MessageAppended` events, in order, where each
+/// [`ContextCheckpoint`](crate::event::ContextCheckpoint) replaces the messages before it with its
+/// own. Pass one agent's records, as [`Journal::load`] or [`Journal::load_resume`] return them;
+/// every other event is ignored. A resume then answers any tool uses the history ends with, with
+/// the results their tools recover ([`Tool::recover`](crate::Tool::recover)) or `unknown outcome`,
+/// which this does not add.
 ///
 /// Fails with [`Error::Journal`] for messages or checkpoints of more than one agent, or a
 /// checkpoint a resume would refuse.
@@ -204,9 +206,9 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
 }
 
 /// What the model calls recorded in `records` used: each journaled
-/// [`ModelCallCompleted`](crate::ModelCallCompleted), and for a reply journaled without one
+/// [`ModelCallCompleted`](crate::event::ModelCallCompleted), and for a reply journaled without one
 /// (written before model calls were journaled, or by an append that persisted only the message)
-/// the usage on its [`MessageAppended`](crate::MessageAppended). Pass records from
+/// the usage on its [`MessageAppended`](crate::event::MessageAppended). Pass records from
 /// [`Journal::load`] or [`JournalRead::scan`], of one agent or many, each agent's in sequence
 /// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
 pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
@@ -253,7 +255,7 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
     let mut turn = 0_u32;
     let mut interrupted = false;
     for record in records {
-        if let Event::Interrupted(interrupt) = &*record.event {
+        if let Event::AgentInterrupted(interrupt) = &*record.event {
             if !owned_by(interrupt.agent) {
                 return Err(Error::Journal("foreign interrupt in agent journal".into()));
             }
@@ -413,7 +415,7 @@ mod tests {
 
     fn completed(agent: AgentId, turn: Option<u32>, usage: Usage) -> Record {
         let stop = StopReason::EndTurn;
-        record(crate::ModelCallCompleted { agent, call: 1, turn, stop, usage })
+        record(crate::event::ModelCallCompleted { agent, call: 1, turn, stop, usage })
     }
 
     fn prompt(agent: AgentId) -> Record {
@@ -469,9 +471,9 @@ mod tests {
     #[test]
     fn a_context_checkpoint_does_not_drop_earlier_usage() {
         let agent = AgentId::new();
-        let checkpoint = crate::ContextCheckpoint {
+        let checkpoint = crate::event::ContextCheckpoint {
             agent,
-            version: crate::ContextCheckpoint::VERSION,
+            version: crate::event::ContextCheckpoint::VERSION,
             lineage: crate::Lineage::root(),
             messages: vec![Arc::new(Message::user("summary"))],
             turn: 1,

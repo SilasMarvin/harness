@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_core::NoopJournal;
+use harness_core::middleware::*;
 use harness_core::*;
 use harness_policies::OnMaxTokens;
 use harness_policies::Turns;
@@ -45,7 +46,7 @@ async fn every_reference_policy_runs_context_layers_before_sampling() {
             .execute()
             .await
             .unwrap();
-        handle.close();
+        handle.close_inbox();
         handle.join().await.unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(provider.calls(), 1);

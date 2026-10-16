@@ -1,8 +1,10 @@
 # harness-policies
 
-Reference policies (control loops) for [harness](https://github.com/SilasMarvin/harness): `Chat`,
-`StructuredOutput`, `Service` and `Collaborative`, and the `Turns` and `TurnLoop` pieces custom
-policies can reuse.
+Reference policies for harness-core: the Chat, StructuredOutput, Service and Collaborative control
+loops.
+
+The guide is the crate documentation, at <https://docs.rs/harness-policies> or, in a checkout of
+<https://github.com/SilasMarvin/harness>, from `cargo doc --open -p harness-policies`.
 
 ## License
 

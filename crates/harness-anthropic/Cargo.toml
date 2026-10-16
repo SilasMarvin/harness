@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Anthropic Messages API provider for harness-core. Also compatible with Anthropic-compatible APIs like MiniMax."
+description = "A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs."
 readme = "README.md"
 keywords = ["llm", "agent", "ai", "anthropic", "claude"]
 categories = ["api-bindings", "asynchronous"]
@@ -22,6 +22,7 @@ thiserror            = { workspace = true }
 
 [dev-dependencies]
 harness-testing      = { workspace = true }
+anyhow               = { workspace = true }
 typetag              = { workspace = true }
 serde_json           = { workspace = true, features = ["preserve_order"] }
 tokio                = { workspace = true, features = ["macros", "rt"] }

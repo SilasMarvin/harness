@@ -3,11 +3,7 @@
 //! event is printed to stderr as it happens, with the replies streamed; the final reply goes to
 //! stdout.
 //!
-//! Environment:
-//! - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (one required): sent as `x-api-key` or as a
-//!   bearer token
-//! - `ANTHROPIC_BASE_URL` (optional): Anthropic-compatible endpoint
-//! - `HARNESS_MODEL` (required): model id
+//! Needs `HARNESS_MODEL` and an Anthropic credential; `examples/README.md` lists the variables.
 
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
@@ -26,7 +22,7 @@ use harness_policies::OnMaxTokens;
 use harness_policies::Turns;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
-use harness_tools::EditFileTool;
+use harness_tools::EditTool;
 use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
@@ -57,7 +53,7 @@ async fn main() -> Result<()> {
     let sub = Agent::new(provider.clone(), Arc::new(Chat::new(turns.clone())))
         .name("worker")
         .tool(Arc::new(ReadFileTool::new(&cwd, ReadFileOptions::default())?))
-        .tool(Arc::new(EditFileTool::new(&cwd, FileOptions::default())?))
+        .tool(Arc::new(EditTool::new(&cwd, FileOptions::default())?))
         .tool(Arc::new(WriteFileTool::new(&cwd, FileOptions::default())?))
         .tool(Arc::new(BashTool::new(&cwd, BashOptions::default())?));
     let task = Arc::new(TaskTool::new(
@@ -70,7 +66,7 @@ async fn main() -> Result<()> {
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns)))
         .name("main")
         .tool(Arc::new(ReadFileTool::new(&cwd, ReadFileOptions::default())?))
-        .tool(Arc::new(EditFileTool::new(&cwd, FileOptions::default())?))
+        .tool(Arc::new(EditTool::new(&cwd, FileOptions::default())?))
         .tool(Arc::new(WriteFileTool::new(&cwd, FileOptions::default())?))
         .tool(Arc::new(BashTool::new(&cwd, BashOptions::default())?))
         .tool(task);

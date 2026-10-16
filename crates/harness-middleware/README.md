@@ -1,8 +1,10 @@
 # harness-middleware
 
-Reference middleware for [harness](https://github.com/SilasMarvin/harness): `Budget`, `TurnLimit`,
-`Retry`, `Summarize`, `LowerBlocks` and `SchemaValidation`. Nothing is installed by default; layer
-what you want onto an agent or the runtime.
+Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and
+SchemaValidation.
+
+The guide is the crate documentation, at <https://docs.rs/harness-middleware> or, in a checkout of
+<https://github.com/SilasMarvin/harness>, from `cargo doc --open -p harness-middleware`.
 
 ## License
 

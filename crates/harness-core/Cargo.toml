@@ -5,13 +5,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Primitives, traits, and runtime for the harness agent library."
+description = "A runtime for LLM agents, extended through traits for providers, policies, tools, middleware and journals."
 readme = "README.md"
 keywords = ["llm", "agent", "ai", "runtime", "async"]
 categories = ["asynchronous", "development-tools"]
 
 [dependencies]
-tokio        = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio        = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util   = { workspace = true }
 futures      = { workspace = true }
 async-trait  = { workspace = true }

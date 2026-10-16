@@ -18,14 +18,14 @@ use crate::content::Json;
 use crate::content::Text;
 use crate::content::ToolUse;
 use crate::content::render_text;
-use crate::context::Cx;
+use crate::cx::Cx;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
-use crate::event::Event;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::provider::ToolSpec;
+use crate::subscription::Event;
 
 /// A function the model can call, over Rust types. Its input and output schemas are derived from
 /// [`Input`](Self::Input) and [`Output`](Self::Output), so they always match what the tool
@@ -88,7 +88,7 @@ pub trait Tool: Send + Sync + 'static {
     /// JSON Schema for the input, shown to the model: [`Input`](Self::Input)'s by default.
     /// Override it to add what only this instance knows, such as a configured maximum, without
     /// admitting input that [`Input`](Self::Input) rejects.
-    fn schema(&self) -> Value {
+    fn input_schema(&self) -> Value {
         input_schema_for::<Self::Input>()
     }
     /// Run the tool. A [`ToolError::Failed`] is the error result its caller sees: the model, or
@@ -99,13 +99,13 @@ pub trait Tool: Send + Sync + 'static {
         cx: Cx,
     ) -> impl Future<Output = Result<Self::Output, ToolError>> + Send;
     /// The result of a call to this tool that a resumed agent's journal left unanswered, read
-    /// before the agent runs. `None` answers it with an `interrupted` error result, and so does
+    /// before the agent runs. `None` answers it with an `unknown outcome` error result, and so does
     /// a [`ToolError::Cancelled`]. It runs while the agent is being resumed, so it must only read
     /// the journal. A tool that records its result with [`Cx::record`] can return it from there.
     /// The default returns `None`.
     fn recover(
         &self,
-        call: Unanswered,
+        call: UnansweredCall,
     ) -> impl Future<Output = Option<Result<Self::Output, ToolError>>> + Send {
         drop(call);
         std::future::ready(None)
@@ -114,13 +114,13 @@ pub trait Tool: Send + Sync + 'static {
 
 /// A call that a resumed agent's journal left unanswered, as when the process stopped while it
 /// ran, passed to [`Tool::recover`].
-pub struct Unanswered {
+pub struct UnansweredCall {
     pub(crate) agent: AgentId,
     pub(crate) tool_use: ToolUse,
     pub(crate) journal: Arc<dyn Journal>,
 }
 
-impl Unanswered {
+impl UnansweredCall {
     /// The resumed agent.
     pub fn agent(&self) -> AgentId {
         self.agent
@@ -515,7 +515,7 @@ pub trait DynTool: Send + Sync {
     /// a tool that called it with [`Cx::invoke_tool`].
     async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError>;
     /// See [`Tool::recover`]. The default returns `None`.
-    async fn recover(&self, call: Unanswered) -> Option<Result<ToolValue, ToolError>> {
+    async fn recover(&self, call: UnansweredCall) -> Option<Result<ToolValue, ToolError>> {
         drop(call);
         None
     }
@@ -527,7 +527,7 @@ impl<T: Tool> DynTool for T {
         ToolSpec {
             name: self.name().to_string(),
             description: self.description().to_string(),
-            schema: self.schema(),
+            input_schema: self.input_schema(),
         }
     }
     fn output_schema(&self) -> Value {
@@ -538,7 +538,7 @@ impl<T: Tool> DynTool for T {
             .map_err(|e| ToolError::message(format!("invalid arguments: {e}")))?;
         self.call(input, cx).await?.into_value()
     }
-    async fn recover(&self, call: Unanswered) -> Option<Result<ToolValue, ToolError>> {
+    async fn recover(&self, call: UnansweredCall) -> Option<Result<ToolValue, ToolError>> {
         Tool::recover(self, call).await.map(|r| r.and_then(ToolOutput::into_value))
     }
 }
@@ -561,7 +561,7 @@ impl ToolSet {
         let mut specs: Vec<ToolSpec> = Vec::with_capacity(tools.len());
         let mut index = HashMap::with_capacity(tools.len());
         for tool in &tools {
-            let ToolSpec { name, description, mut schema } = tool.spec();
+            let ToolSpec { name, description, input_schema: mut schema } = tool.spec();
             if index.insert(name.clone(), specs.len()).is_some() {
                 return Err(Error::InvalidTools(format!("two tools are named `{name}`")));
             }
@@ -578,7 +578,7 @@ impl ToolSet {
                      object (`Empty` for a tool without arguments)"
                 )));
             }
-            specs.push(ToolSpec { name, description, schema });
+            specs.push(ToolSpec { name, description, input_schema: schema });
         }
         Ok(Self { inner: tools, specs, index })
     }

@@ -1,17 +1,17 @@
-# Code Comments
+# Code comments
 
-Code comments are meant to do exactly one thing: make the code easier to understand.
+A comment exists only to make the code easier to understand. If it does not, delete it.
 
-If a comment does not make the code easier to understand it should not exist. That includes `TODO`s: open work goes in [`TODO.md`](../TODO.md).
+- It is about the code next to it: what that code does that is not obvious, and its contract.
+- It describes the code as it is now. No plans, history, or `TODO`s; open work goes in
+  [`TODO.md`](../TODO.md).
+- It does not restate the code.
+- It does not list things that change elsewhere, such as callers or callsites.
+- It does not claim an invariant the code does not enforce.
 
-A good comment:
-- is directly about the code it is around
-- only refers to the present state of the code
-- is succinct
+Doc comments on a tool's input and output types are different: they become the descriptions in
+the schema the model reads. Write them for the model, and put notes for developers in `//`
+comments.
 
-A bad comment:
-- references plans or non-existent invariants
-- reiterates what the code does verbatim
-- accrues debt by explicitly listing things that change like callsites, etc...
-
-A litmus test: "If I have never seen this codebase and this comment is the first thing I read, is it easy to skim and does it make sense?"
+The test: a reader who has never seen this codebase reads the comment first. Is it quick to skim,
+and does it make sense?

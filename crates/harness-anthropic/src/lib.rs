@@ -1,4 +1,4 @@
-//! Anthropic Messages API provider, and any Anthropic-compatible API (e.g. MiniMax).
+//! A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs.
 //!
 //! The provider sends each request once and never retries: a failure, retryable or not, is
 //! returned as is. Layer `harness_middleware::Retry` to retry.
@@ -28,12 +28,12 @@ use harness_core::Image;
 use harness_core::Json;
 use harness_core::Message;
 use harness_core::ModelParams;
+use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
-use harness_core::Request;
 use harness_core::Role;
 use harness_core::Text;
 use harness_core::Thinking;
@@ -58,7 +58,7 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// A [`Provider`] for the Anthropic Messages API. Build one with [`Anthropic::builder`] or
 /// [`AnthropicBuilder::from_env`].
 ///
-/// Every [`ModelParams`] field is sent: `stop` as `stop_sequences`,
+/// Every [`ModelParams`] field is sent:
 /// `disable_thinking` as `"thinking": {"type": "disabled"}`, and each `extra` entry as a top-level
 /// request field. An `extra` key naming a field the provider already sets fails the call as
 /// unsupported.
@@ -108,7 +108,7 @@ impl Anthropic {
         AnthropicBuilder::default()
     }
 
-    pub(crate) fn build_wire(&self, req: &Request) -> Result<wire::Request, ProviderError> {
+    pub(crate) fn build_wire(&self, req: &ModelRequest) -> Result<wire::Request, ProviderError> {
         let (system, messages) = split_messages(&req.messages)?;
         let tools = req
             .tools
@@ -116,7 +116,7 @@ impl Anthropic {
             .map(|t| wire::Tool {
                 name: t.name.clone(),
                 description: t.description.clone(),
-                input_schema: t.schema.clone(),
+                input_schema: t.input_schema.clone(),
             })
             .collect();
         let tool_choice = wire_tool_choice(&req.params.tool_choice);
@@ -129,7 +129,7 @@ impl Anthropic {
             temperature: req.params.temperature,
             stream: true,
             tool_choice,
-            stop_sequences: req.params.stop.clone(),
+            stop_sequences: req.params.stop_sequences.clone(),
             extra: extra_fields(&req.params, &messages)?,
             messages,
         })
@@ -431,7 +431,7 @@ impl Provider for Anthropic {
         &self.model
     }
 
-    fn complete(&self, request: Request) -> BoxStream<'static, ProviderEvent> {
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
         let wire = match self.build_wire(&request) {
             Ok(w) => w,
             Err(e) => return futures::stream::once(async { ProviderEvent::Error(e) }).boxed(),

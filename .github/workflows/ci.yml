@@ -18,32 +18,18 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           version: 2026.10.9
-      - name: Install clippy and nightly rustfmt
+      - name: Install clippy and the rustfmt nightly
         run: |
           rustup component add clippy
-          rustup toolchain install nightly-2026-10-12 --profile minimal --component rustfmt
+          mise exec -- bash -c 'rustup toolchain install "$RUSTFMT_TOOLCHAIN" --profile minimal --component rustfmt'
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v7
         with:
           node-version: 26
       - name: Install tsc
         run: npm install --global typescript@7.0.2
-      - name: Format
-        run: |
-          cargo +nightly-2026-10-12 fmt --all --check
-          cd guests/codemode && cargo +nightly-2026-10-12 fmt --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --workspace --all-targets
-      - name: Doctests
-        run: cargo test --workspace --doc
-      - name: Docs
-        run: cargo doc --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - name: Code mode tsc tests
-        run: cargo test -p harness-codemode -- --ignored
+      - name: Gates
+        run: mise run ci
 
   guest:
     runs-on: ubuntu-latest

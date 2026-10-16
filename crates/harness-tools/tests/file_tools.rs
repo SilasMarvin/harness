@@ -1,5 +1,6 @@
 //! Public file and shell tool contracts.
 use std::sync::Arc;
+use std::time::Duration;
 
 use harness_core::Cx;
 use harness_core::DynTool;
@@ -9,7 +10,7 @@ use harness_core::Tool;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
 use harness_tools::BuildError;
-use harness_tools::EditFileTool;
+use harness_tools::EditTool;
 use harness_tools::FileOptions;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
@@ -30,7 +31,7 @@ async fn relative_paths_round_trip_utf8_with_exact_editing_and_paging() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let write = WriteFileTool::new(dir.path(), FileOptions::default()).unwrap();
-    let edit = EditFileTool::new(dir.path(), FileOptions::default()).unwrap();
+    let edit = EditTool::new(dir.path(), FileOptions::default()).unwrap();
     let read =
         ReadFileTool::new(dir.path(), ReadFileOptions { max_lines: 1, ..Default::default() })
             .unwrap();
@@ -49,7 +50,7 @@ async fn relative_paths_round_trip_utf8_with_exact_editing_and_paging() {
     assert_eq!(std::fs::read_to_string(dir.path().join("nested/file")).unwrap(), "α\r\n二\r\n");
     let page = read.invoke(json!({"file_path":"nested/file", "offset":1}), cx).await.unwrap();
     assert!(page.to_string().contains("     2→二\n"));
-    assert_eq!(read.schema()["properties"]["limit"]["maximum"], 1);
+    assert_eq!(read.input_schema()["properties"]["limit"]["maximum"], 1);
     harness.shutdown().await;
 }
 
@@ -60,7 +61,7 @@ async fn file_limits_reject_growth_without_modifying_the_original() {
     let cx = Cx::for_test(&harness);
     let options = FileOptions { max_file_bytes: 4 };
     let write = WriteFileTool::new(dir.path(), options.clone()).unwrap();
-    let edit = EditFileTool::new(dir.path(), options).unwrap();
+    let edit = EditTool::new(dir.path(), options).unwrap();
     write.invoke(json!({"file_path":"file", "content":"xx"}), cx.clone()).await.unwrap();
     assert!(
         write.invoke(json!({"file_path":"file", "content":"12345"}), cx.clone()).await.is_err()
@@ -112,7 +113,7 @@ async fn public_schemas_and_parsers_reject_unknown_fields() {
             json!({"file_path":"x", "content":"x", "unknown":true}),
         ),
         (
-            Box::new(EditFileTool::new(dir.path(), FileOptions::default()).unwrap()),
+            Box::new(EditTool::new(dir.path(), FileOptions::default()).unwrap()),
             json!({"file_path":"x", "edits":[{"old_text":"a", "new_text":"b"}], "unknown":true}),
         ),
         (
@@ -121,7 +122,7 @@ async fn public_schemas_and_parsers_reject_unknown_fields() {
         ),
     ];
     for (tool, input) in tools {
-        assert_eq!(tool.spec().schema["additionalProperties"], false);
+        assert_eq!(tool.spec().input_schema["additionalProperties"], false);
         assert!(
             tool.invoke(input, cx.clone()).await.unwrap_err().to_string().contains("unknown field")
         );
@@ -182,14 +183,14 @@ fn descriptions_state_the_configured_limits() {
     assert!(read.contains("70 lines or 5000 bytes"), "{read}");
     let write = WriteFileTool::new(dir.path(), files.clone()).unwrap();
     assert!(write.description().contains("at most 3 MiB"), "{}", write.description());
-    let edit = EditFileTool::new(dir.path(), files).unwrap();
+    let edit = EditTool::new(dir.path(), files).unwrap();
     assert!(edit.description().contains("at most 3 MiB"), "{}", edit.description());
     let bash = BashTool::new(
         dir.path(),
         BashOptions {
             max_output_bytes: 8 * 1024,
-            default_timeout_ms: 900,
-            max_timeout_ms: 1800,
+            default_timeout: Duration::from_millis(900),
+            max_timeout: Duration::from_millis(1800),
             ..BashOptions::default()
         },
     )
@@ -226,7 +227,16 @@ fn invalid_configuration_fails_at_construction() {
         Err(BuildError::InvalidOptions(_))
     ));
     assert!(matches!(
-        BashTool::new(dir.path(), BashOptions { max_timeout_ms: 1, ..Default::default() }),
+        BashTool::new(
+            dir.path(),
+            BashOptions { max_timeout: Duration::from_millis(1), ..Default::default() }
+        ),
+        Err(BuildError::InvalidOptions(_))
+    ));
+    let under_a_millisecond =
+        BashOptions { default_timeout: Duration::from_micros(500), ..Default::default() };
+    assert!(matches!(
+        BashTool::new(dir.path(), under_a_millisecond),
         Err(BuildError::InvalidOptions(_))
     ));
 }
@@ -275,7 +285,7 @@ async fn symlink_edits_and_writes_preserve_target_permissions() {
     std::fs::write(&path, "before").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
     symlink(&path, dir.path().join("link")).unwrap();
-    EditFileTool::new(dir.path(), FileOptions::default())
+    EditTool::new(dir.path(), FileOptions::default())
         .unwrap()
         .invoke(
             json!({"file_path":"link", "edits":[{"old_text":"before", "new_text":"edited"}]}),
@@ -333,7 +343,7 @@ async fn fifo_read_and_edit_fail_without_blocking_other_mutations() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
     let read = ReadFileTool::new(dir.path(), ReadFileOptions::default()).unwrap();
-    let edit = EditFileTool::new(dir.path(), FileOptions::default()).unwrap();
+    let edit = EditTool::new(dir.path(), FileOptions::default()).unwrap();
     // A writer releases an accidentally blocking open, keeping regressions from hanging shutdown.
     let release_path = fifo.clone();
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
@@ -374,9 +384,9 @@ async fn edit_batch_contract_and_failures_leave_original_untouched() {
     let path = dir.path().join("file");
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
-    let edit = EditFileTool::new(dir.path(), FileOptions::default()).unwrap();
+    let edit = EditTool::new(dir.path(), FileOptions::default()).unwrap();
     assert_eq!(edit.name(), "edit");
-    assert_eq!(edit.schema()["required"], json!(["file_path", "edits"]));
+    assert_eq!(edit.input_schema()["required"], json!(["file_path", "edits"]));
     for batch in [
         json!([]),
         json!([{"old_text":"a", "new_text":"A"}, {"old_text":"missing", "new_text":"B"}]),
@@ -434,7 +444,7 @@ async fn edit_rejects_missing_nonregular_binary_and_oversized_files() {
     std::fs::write(dir.path().join("large"), "abcde").unwrap();
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
-    let edit = EditFileTool::new(dir.path(), FileOptions { max_file_bytes: 4 }).unwrap();
+    let edit = EditTool::new(dir.path(), FileOptions { max_file_bytes: 4 }).unwrap();
     for (path, kind) in [
         ("missing", "file_not_found"),
         ("directory", "is_directory"),
@@ -459,11 +469,11 @@ async fn a_guard_can_resolve_an_edit_and_preview_its_result() {
     let canonical = dir.path().canonicalize().unwrap();
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let cx = Cx::for_test(&harness);
-    let edit = EditFileTool::new(dir.path(), FileOptions::default()).unwrap();
+    let edit = EditTool::new(dir.path(), FileOptions::default()).unwrap();
     std::fs::write(dir.path().join("file"), "one\ntwo\n").unwrap();
     let input = json!({"file_path":"sub/../file", "edits":[{"old_text":"two", "new_text":"2"}]});
 
-    let parsed: harness_tools::EditFileInput = serde_json::from_value(input.clone()).unwrap();
+    let parsed: harness_tools::EditInput = serde_json::from_value(input.clone()).unwrap();
     let path = resolve_path(&canonical, &parsed.file_path).unwrap();
     assert_eq!(path, canonical.join("file"));
     let before = std::fs::read_to_string(&path).unwrap();
