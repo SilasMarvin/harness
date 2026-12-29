@@ -833,6 +833,7 @@ dependencies = [
  "harness-policies",
  "harness-testing",
  "harness-tools",
+ "hegeltest",
  "schemars",
  "serde",
  "serde_json",
