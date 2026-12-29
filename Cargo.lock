@@ -909,6 +909,7 @@ dependencies = [
  "hegeltest",
  "jsonschema",
  "parking_lot",
+ "percent-encoding",
  "serde_json",
  "tokio",
 ]
@@ -938,6 +939,7 @@ dependencies = [
  "futures",
  "harness-core",
  "harness-testing",
+ "hegeltest",
  "schemars",
  "serde",
  "serde_json",
