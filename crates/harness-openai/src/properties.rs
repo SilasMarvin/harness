@@ -286,8 +286,11 @@ fn draw_marked(tc: &TestCase, mark: &str) -> Block {
     }
 }
 
-/// A history of any shape, and the marks its blocks hold, by message.
-fn draw_history(tc: &TestCase) -> (Vec<Arc<Message>>, Vec<(Role, Vec<String>)>) {
+/// A message's role, and the marks its blocks hold.
+type Marks = (Role, Vec<String>);
+
+/// A history of any shape, and the marks of each message.
+fn draw_history(tc: &TestCase) -> (Vec<Arc<Message>>, Vec<Marks>) {
     let mut messages = Vec::new();
     let mut marks = Vec::new();
     for m in 0..below(tc, 5) {
