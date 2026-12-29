@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use harness_core::Block;
 use harness_core::Content;
+use harness_core::Custom;
 use harness_core::Image;
 use harness_core::Json;
 use harness_core::Message;
@@ -17,11 +18,9 @@ use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
 use harness_core::Role;
 use harness_core::StopReason;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
-use harness_core::UnknownBlock;
 use hegel::TestCase;
 use hegel::generators as gs;
 use serde_json::Value;
@@ -273,17 +272,17 @@ fn a_reply_that_never_ends_runs_out_of_room() {
 }
 
 /// Any block, holding `mark` once.
-fn draw_marked(tc: &TestCase, mark: &str) -> Box<dyn Block> {
+fn draw_marked(tc: &TestCase, mark: &str) -> Block {
     let mark = mark.to_string();
     match below(tc, 9) {
-        0 => Box::new(Json { value: json!({"v": mark}) }),
-        1 => Box::new(Image { media_type: "image/png".into(), data: mark }),
-        2 => Box::new(Thinking { text: mark, signature: None }),
-        3 => Box::new(Thinking { text: mark, signature: Some("sig".into()) }),
-        4 => Box::new(RedactedThinking { data: mark }),
-        5 => Box::new(ToolUse { id: mark, name: "f".into(), input: json!({}) }),
-        6 => Box::new(UnknownBlock::from_json(json!({"type": "odd", "v": mark})).unwrap()),
-        _ => Box::new(Text { text: mark }),
+        0 => Json { value: json!({"v": mark}) }.into(),
+        1 => Image { media_type: "image/png".into(), data: mark }.into(),
+        2 => Thinking { text: mark, signature: None }.into(),
+        3 => Thinking { text: mark, signature: Some("sig".into()) }.into(),
+        4 => RedactedThinking { data: mark }.into(),
+        5 => ToolUse { id: mark, name: "f".into(), input: json!({}) }.into(),
+        6 => Custom::new("odd", json!({"v": mark})).unwrap().into(),
+        _ => Block::text(mark),
     }
 }
 
@@ -301,7 +300,7 @@ fn draw_history(tc: &TestCase) -> (Vec<Arc<Message>>, Vec<(Role, Vec<String>)>) 
                 let parts = ["a", "b"].map(mark);
                 let result = parts.iter().map(|mark| draw_marked(tc, mark)).collect();
                 let is_error = tc.draw(gs::booleans());
-                content.push(Box::new(ToolResult { id: mark(""), content: result, is_error }));
+                content.push(ToolResult { id: mark(""), content: result, is_error }.into());
                 held.push(mark(""));
                 held.extend(parts);
             } else {

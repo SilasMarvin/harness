@@ -13,6 +13,7 @@ use common::ToolLoop;
 use common::UNKNOWN_OUTCOME;
 use futures::StreamExt;
 use harness_core::Agent;
+use harness_core::Block;
 use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Error;
@@ -25,9 +26,7 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
-use harness_core::Text;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolValue;
 use harness_core::render_text;
 use harness_testing::MemoryJournal;
@@ -299,7 +298,7 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
     let id = cx.agent_id();
     let clone = cx.clone();
     drop(cx);
-    main.send(id, vec![Box::new(Text { text: "hi".into() })]).unwrap();
+    main.send(id, vec![Block::text("hi")]).unwrap();
     drop(clone);
     let err = main.close_inbox(id).unwrap_err();
     assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
@@ -321,7 +320,7 @@ async fn shutdown_reports_in_flight_tool_calls_as_unknown_outcome() {
     let history = harness_testing::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
-    let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>().cloned();
+    let result = history.last().unwrap().content[0].as_tool_result().cloned();
     let result = result.expect("the dispatch's tool message is journaled");
     assert_eq!((render_text(&result.content).as_str(), result.is_error), (UNKNOWN_OUTCOME, true));
 }
@@ -364,7 +363,7 @@ async fn a_detached_sub_agent_outlives_its_parent_and_names_the_tool_use_that_sp
         let parent = harness.spawn(parent).prompt("go").execute().await.unwrap();
         parent.join().await.unwrap();
         let tool_message = provider.requests()[1].messages.last().unwrap().clone();
-        let result = tool_message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+        let result = tool_message.content[0].as_tool_result().unwrap();
         let child: harness_core::AgentId = render_text(&result.content).parse().unwrap();
 
         let spawned = journal.events_of(child);
@@ -479,7 +478,7 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_unknown_outcome() {
 
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
         let history = harness_testing::transcript(records);
-        let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
+        let result = history.last().unwrap().content[0].as_tool_result();
         assert_eq!(render_text(&result.unwrap().content), UNKNOWN_OUTCOME);
     }
 }

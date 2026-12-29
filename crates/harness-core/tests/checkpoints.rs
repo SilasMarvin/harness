@@ -155,10 +155,7 @@ impl Policy for Inspect {
         if self.tools {
             check_tool_pairing(session.history()).unwrap();
             assert_eq!(session.history().last().unwrap().role, Role::Tool);
-            let block = session.history().last().unwrap().content[0]
-                .as_any()
-                .downcast_ref::<ToolResult>()
-                .unwrap();
+            let block = session.history().last().unwrap().content[0].as_tool_result().unwrap();
             assert_eq!(render_text(&block.content), common::UNKNOWN_OUTCOME);
         }
         Ok(Arc::new(Message::assistant("inspected")))

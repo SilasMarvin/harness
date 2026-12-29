@@ -20,7 +20,6 @@ use harness_core::Limit;
 use harness_core::NoopJournal;
 use harness_core::Role;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::Usage;
@@ -323,7 +322,7 @@ async fn max_depth_rejects_a_sub_agent_below_the_limit() {
 
         let tool_msg = provider.requests()[1].messages.last().unwrap().clone();
         assert_eq!(tool_msg.role, Role::Tool);
-        let result = tool_msg.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+        let result = tool_msg.content[0].as_tool_result().unwrap();
         let text = render_text(&result.content);
         if allowed {
             assert_eq!(text, "child done", "max_depth {max_depth}");

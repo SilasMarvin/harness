@@ -2,7 +2,6 @@ use harness_core::Content;
 use harness_core::Delivery;
 use harness_core::Message;
 use harness_core::Role;
-use harness_core::clone_content;
 
 /// Builds the user message a policy appends for a delivery.
 #[derive(Default)]
@@ -19,7 +18,7 @@ impl DeliveryContent {
     pub(crate) fn message(&self, delivery: &Delivery) -> Message {
         let content = match &self.0 {
             Some(f) => f(delivery),
-            None => clone_content(delivery.content()),
+            None => delivery.content().clone(),
         };
         Message::new(Role::User, content)
     }

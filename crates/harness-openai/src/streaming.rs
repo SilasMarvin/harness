@@ -5,13 +5,13 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use harness_core::Block;
 use harness_core::Content;
 use harness_core::Delta;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::StopReason;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolUse;
 use serde_json::Value;
@@ -123,17 +123,16 @@ impl Reply {
         let mut content = Content::new();
         if !self.thinking.is_empty() {
             let text = std::mem::take(&mut self.thinking);
-            content.push(Box::new(Thinking { text, signature: None }));
+            content.push(Block::Thinking(Thinking { text, signature: None }));
         }
         for text in [&mut self.text, &mut self.refusal] {
             if !text.is_empty() {
-                content.push(Box::new(Text { text: std::mem::take(text) }));
+                content.push(Block::text(std::mem::take(text)));
             }
         }
         if matches!(stop, StopReason::EndTurn | StopReason::ToolUse) {
-            for tool_use in std::mem::take(&mut self.calls).finish(&stop)? {
-                content.push(Box::new(tool_use));
-            }
+            let tool_uses = std::mem::take(&mut self.calls).finish(&stop)?;
+            content.extend(tool_uses.into_iter().map(Block::ToolUse));
         }
         Ok(ProviderEvent::Done { content, stop, usage: usage_of(self.usage) })
     }

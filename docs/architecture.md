@@ -22,6 +22,7 @@ The types first, then the words the docs use for what they do.
 | `Delivery`, inbox | A delivery is what `send`, `request` and `reply` put in an agent's inbox. Inboxes are in memory and not journaled; a policy turns a delivery into a history message. |
 | `Endpoint`, `InboxReservation` | An endpoint is an inbox with an id but no agent, for code such as `main`. A reservation holds an inbox and its id for an agent not yet spawned. |
 | `Events` | A subscription to the events emitted after it was made, from `Harness::subscribe`. It never slows an agent; one that falls behind misses events and is told how many. |
+| `Block`, content | One piece of a message or tool result: text, an image, JSON, a tool use, a tool result, or reasoning. The set is closed; an application's own block (`CustomBlock`) and one of a type this build does not know are `Block::Custom`, a tagged JSON object. Content is an ordered list of blocks. |
 | message | A `Message` in an agent's history: a prompt, instructions, a model reply, or tool results. Never an inbox item; that is a delivery. |
 | history | The messages the model sees. "Context" in `ContextUpdate` and `checkpoint_context` means the history. |
 | instructions, prompt | Instructions are a system message (`Agent::instructions`). A prompt is the user message that starts work (`SpawnBuilder::prompt`). |

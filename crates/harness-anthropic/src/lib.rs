@@ -26,8 +26,6 @@ use std::sync::Arc;
 use futures::stream::BoxStream;
 use futures::stream::StreamExt;
 use harness_core::Block;
-use harness_core::Image;
-use harness_core::Json;
 use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::ModelRequest;
@@ -35,15 +33,8 @@ use harness_core::Provider;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
-use harness_core::RedactedThinking;
 use harness_core::Role;
-use harness_core::Text;
-use harness_core::Thinking;
 use harness_core::ToolChoice;
-use harness_core::ToolResult;
-use harness_core::ToolUse;
-use harness_core::UnknownBlock;
-use harness_core::block_type;
 use reqwest::Client;
 use serde_json::Map;
 use serde_json::Value;
@@ -66,9 +57,9 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// request field. An `extra` key naming a field the provider already sets fails the call as
 /// unsupported.
 ///
-/// [`Thinking`] blocks are sent as given. The Anthropic API rejects one without a signature with a
-/// 400, so for history from another provider, drop or convert unsigned `Thinking` blocks in
-/// requests with `harness_middleware::LowerBlocks`.
+/// [`Thinking`](Block::Thinking) blocks are sent as given. The Anthropic API rejects one without a
+/// signature with a 400, so for history from another provider, drop or convert unsigned `Thinking`
+/// blocks in requests with `harness_middleware::LowerBlocks`.
 ///
 /// With manual extended thinking (an `extra` entry `"thinking": {"type": "enabled", ...}`), the API
 /// requires the assistant turn in progress to begin with a thinking block. A request in that mode
@@ -78,17 +69,20 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// and is sent as given.
 ///
 /// A model output block of a type this provider does not parse, such as `server_tool_use`, is kept
-/// as an [`UnknownBlock`], and any `UnknownBlock` is sent as the JSON it holds. A reply with
-/// citations fails the call as unsupported.
+/// as a [`Custom`](Block::Custom) block, and a custom block is sent as the JSON it holds, for the
+/// API to accept or reject. One whose tag has a `.` in it, as an application's
+/// [`CustomBlock`](harness_core::CustomBlock) should, is none of the API's and is unsupported. A
+/// reply with citations fails the call as unsupported.
 ///
 /// System messages are sent in the request's `system` field wherever they are in the history.
 /// Empty text blocks are left out, since the API rejects them, and so are assistant messages with
 /// nothing else in them.
 ///
-/// A reply has [`ToolUse`] blocks only if the model finished it: one that stopped for any reason
-/// but `EndTurn`, `ToolUse` or `Pause`, such as the output token limit, has none, since its last
-/// call may lack arguments. A finished reply whose tool input is not a JSON object fails the call
-/// with a retryable error. So does a response that ends before the API's `message_stop` event.
+/// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
+/// for any reason but `EndTurn`, `ToolUse` or `Pause`, such as the output token limit, has none,
+/// since its last call may lack arguments. A finished reply whose tool input is not a JSON object
+/// fails the call with a retryable error. So does a response that ends before the API's
+/// `message_stop` event.
 #[derive(Clone, Debug)]
 pub struct Anthropic {
     client: Client,
@@ -353,8 +347,8 @@ fn split_messages(
         let role = match m.role {
             Role::System => {
                 for b in &m.content {
-                    let Some(t) = b.as_any().downcast_ref::<Text>() else {
-                        return Err(unsupported(b.as_ref(), "system message"));
+                    let Some(t) = b.as_text() else {
+                        return Err(unsupported(b, "system message"));
                     };
                     if !t.text.is_empty() {
                         system_chunks.push(t.text.clone());
@@ -365,13 +359,13 @@ fn split_messages(
             Role::User | Role::Tool => wire::Role::User,
             Role::Assistant => wire::Role::Assistant,
         };
+        let place = format!("{} message", role_name(m.role));
         let mut content = Vec::with_capacity(m.content.len());
         for b in &m.content {
-            if !belongs(b.as_ref(), m.role) {
-                let place = format!("{} message", role_name(m.role));
-                return Err(unsupported(b.as_ref(), &place));
+            if !belongs(b, m.role) {
+                return Err(unsupported(b, &place));
             }
-            content.push(block_to_wire(b.as_ref())?);
+            content.push(block_to_wire(b, &place)?);
         }
         content.retain(|b| !is_empty_text(b));
         if content.is_empty() && m.role == Role::Assistant {
@@ -385,13 +379,13 @@ fn split_messages(
 
 /// Whether a message from `role` may hold `b`. The API takes tool results from the user, so it
 /// would read a tool message's other blocks as the user's words.
-fn belongs(b: &dyn Block, role: Role) -> bool {
-    let any = b.as_any();
-    let model_only = any.is::<ToolUse>() || any.is::<Thinking>() || any.is::<RedactedThinking>();
-    match role {
-        Role::Tool => any.is::<ToolResult>(),
-        Role::Assistant => !any.is::<ToolResult>(),
-        Role::User | Role::System => !model_only && !any.is::<ToolResult>(),
+fn belongs(b: &Block, role: Role) -> bool {
+    match b {
+        Block::Text(_) | Block::Json(_) | Block::Image(_) | Block::Custom(_) => role != Role::Tool,
+        Block::ToolUse(_) | Block::Thinking(_) | Block::RedactedThinking(_) => {
+            role == Role::Assistant
+        }
+        Block::ToolResult(_) => role == Role::Tool,
     }
 }
 
@@ -408,38 +402,39 @@ fn is_empty_text(b: &ContentBlock) -> bool {
     matches!(b, ContentBlock::Text { text } if text.is_empty())
 }
 
-fn block_to_wire(b: &dyn Block) -> Result<ContentBlock, ProviderError> {
-    if let Some(block) = media_to_wire(b) {
-        return Ok(block);
-    }
-    let any = b.as_any();
-    if let Some(tr) = any.downcast_ref::<ToolResult>() {
-        let mut content = tr
-            .content
-            .iter()
-            .map(|b| {
-                media_to_wire(b.as_ref()).ok_or_else(|| unsupported(b.as_ref(), "tool result"))
+fn block_to_wire(b: &Block, place: &str) -> Result<ContentBlock, ProviderError> {
+    match b {
+        Block::Text(_) | Block::Json(_) | Block::Image(_) => media_to_wire(b, place),
+        Block::ToolResult(tr) => {
+            let mut content = tr
+                .content
+                .iter()
+                .map(|b| media_to_wire(b, "tool result"))
+                .collect::<Result<Vec<_>, _>>()?;
+            content.retain(|b| !is_empty_text(b));
+            Ok(ContentBlock::ToolResult {
+                tool_use_id: tr.id.clone(),
+                is_error: tr.is_error,
+                content,
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        content.retain(|b| !is_empty_text(b));
-        Ok(ContentBlock::ToolResult { tool_use_id: tr.id.clone(), is_error: tr.is_error, content })
-    } else if let Some(tu) = any.downcast_ref::<ToolUse>() {
-        Ok(ContentBlock::ToolUse {
+        }
+        Block::ToolUse(tu) => Ok(ContentBlock::ToolUse {
             id: tu.id.clone(),
             name: tu.name.clone(),
             input: tool_input_to_wire(&tu.input),
-        })
-    } else if let Some(th) = any.downcast_ref::<Thinking>() {
-        Ok(ContentBlock::Thinking { thinking: th.text.clone(), signature: th.signature.clone() })
-    } else if let Some(rt) = any.downcast_ref::<RedactedThinking>() {
-        Ok(ContentBlock::RedactedThinking { data: rt.data.clone() })
-    } else if let Some(unknown) = any.downcast_ref::<UnknownBlock>() {
-        let mut data = Map::with_capacity(unknown.data().len() + 1);
-        data.insert("type".into(), unknown.tag().into());
-        data.extend(unknown.data().iter().map(|(k, v)| (k.clone(), v.clone())));
-        Ok(ContentBlock::Other(data))
-    } else {
-        Err(unsupported(b, "message"))
+        }),
+        Block::Thinking(th) => Ok(ContentBlock::Thinking {
+            thinking: th.text.clone(),
+            signature: th.signature.clone(),
+        }),
+        Block::RedactedThinking(rt) => Ok(ContentBlock::RedactedThinking { data: rt.data.clone() }),
+        Block::Custom(custom) if custom.tag().contains('.') => Err(unsupported(b, place)),
+        Block::Custom(custom) => {
+            let mut data = Map::with_capacity(custom.data().len() + 1);
+            data.insert("type".into(), custom.tag().into());
+            data.extend(custom.data().iter().map(|(k, v)| (k.clone(), v.clone())));
+            Ok(ContentBlock::Other(data))
+        }
     }
 }
 
@@ -454,26 +449,28 @@ fn tool_input_to_wire(input: &Value) -> Value {
 }
 
 /// Text, JSON (as its text) and images: the blocks a `tool_result` may contain.
-fn media_to_wire(b: &dyn Block) -> Option<ContentBlock> {
-    let any = b.as_any();
-    if let Some(t) = any.downcast_ref::<Text>() {
-        Some(ContentBlock::Text { text: t.text.clone() })
-    } else if let Some(json) = any.downcast_ref::<Json>() {
-        Some(ContentBlock::Text { text: json.value.to_string() })
-    } else {
-        any.downcast_ref::<Image>().map(|img| ContentBlock::Image {
+fn media_to_wire(b: &Block, place: &str) -> Result<ContentBlock, ProviderError> {
+    match b {
+        Block::Text(t) => Ok(ContentBlock::Text { text: t.text.clone() }),
+        Block::Json(json) => Ok(ContentBlock::Text { text: json.value.to_string() }),
+        Block::Image(img) => Ok(ContentBlock::Image {
             source: ImageSource::Base64 {
                 media_type: img.media_type.clone(),
                 data: img.data.clone(),
             },
-        })
+        }),
+        Block::ToolUse(_)
+        | Block::ToolResult(_)
+        | Block::Thinking(_)
+        | Block::RedactedThinking(_)
+        | Block::Custom(_) => Err(unsupported(b, place)),
     }
 }
 
-fn unsupported(b: &dyn Block, place: &str) -> ProviderError {
+fn unsupported(b: &Block, place: &str) -> ProviderError {
     ProviderError::unsupported(format!(
         "Anthropic cannot represent a `{}` block in a {place}",
-        block_type(b)
+        b.tag()
     ))
 }
 

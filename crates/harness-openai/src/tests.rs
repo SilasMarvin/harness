@@ -9,6 +9,7 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::stream::StreamExt;
 use futures::stream::{self};
+use harness_core::Block;
 use harness_core::Delta;
 use harness_core::Image;
 use harness_core::Message;
@@ -18,7 +19,6 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
 use harness_core::Role;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
@@ -299,12 +299,10 @@ fn user_and_assistant_messages_emit_one_object_each() {
 #[test]
 fn single_tool_result_message_emits_one_flat_object() {
     let p = provider();
-    let tr = ToolResult {
-        id: "c1".into(),
-        content: vec![Box::new(Text { text: "echoed: ping".into() })],
-        is_error: false,
-    };
-    let req = request(vec![Arc::new(Message { role: Role::Tool, content: vec![Box::new(tr)] })]);
+    let tr =
+        ToolResult { id: "c1".into(), content: vec![Block::text("echoed: ping")], is_error: false };
+    let req =
+        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let msgs = v["messages"].as_array().expect("messages is array");
@@ -320,19 +318,11 @@ fn single_tool_result_message_emits_one_flat_object() {
 #[test]
 fn multi_tool_result_message_emits_one_object_per_result() {
     let p = provider();
-    let t1 = ToolResult {
-        id: "a".into(),
-        content: vec![Box::new(Text { text: "first".into() })],
-        is_error: false,
-    };
-    let t2 = ToolResult {
-        id: "b".into(),
-        content: vec![Box::new(Text { text: "second".into() })],
-        is_error: true,
-    };
+    let t1 = ToolResult { id: "a".into(), content: vec![Block::text("first")], is_error: false };
+    let t2 = ToolResult { id: "b".into(), content: vec![Block::text("second")], is_error: true };
     let req = request(vec![Arc::new(Message {
         role: Role::Tool,
-        content: vec![Box::new(t1), Box::new(t2)],
+        content: vec![Block::ToolResult(t1), Block::ToolResult(t2)],
     })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
@@ -349,8 +339,10 @@ fn multi_tool_result_message_emits_one_object_per_result() {
 fn assistant_tool_use_splits_content_and_tool_calls() {
     let p = provider();
     let tu = ToolUse { id: "c1".into(), name: "echo".into(), input: json!({"text": "ping"}) };
-    let req =
-        request(vec![Arc::new(Message { role: Role::Assistant, content: vec![Box::new(tu)] })]);
+    let req = request(vec![Arc::new(Message {
+        role: Role::Assistant,
+        content: vec![Block::ToolUse(tu)],
+    })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -390,10 +382,10 @@ fn assistant_thinking_is_sent_as_reasoning_content() {
     let req = request(vec![message(
         Role::Assistant,
         vec![
-            Box::new(Thinking { text: "First, ".into(), signature: None }),
-            Box::new(Thinking { text: "check the weather.".into(), signature: None }),
-            Box::new(Text { text: "Checking.".into() }),
-            Box::new(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({}) }),
+            Block::Thinking(Thinking { text: "First, ".into(), signature: None }),
+            Block::Thinking(Thinking { text: "check the weather.".into(), signature: None }),
+            Block::text("Checking."),
+            Block::ToolUse(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({}) }),
         ],
     )]);
     let v = serde_json::to_value(p.build_wire(&req).unwrap()).unwrap();
@@ -417,8 +409,8 @@ fn user_image_emits_image_url_data_block() {
     let req = request(vec![Arc::new(Message {
         role: Role::User,
         content: vec![
-            Box::new(Text { text: "what is in this image?".into() }),
-            Box::new(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+            Block::text("what is in this image?"),
+            Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
         ],
     })]);
     let wire = p.build_wire(&req).unwrap();
@@ -435,12 +427,10 @@ fn user_image_emits_image_url_data_block() {
 #[test]
 fn text_only_tool_result_keeps_string_content() {
     let p = provider();
-    let tr = ToolResult {
-        id: "c1".into(),
-        content: vec![Box::new(Text { text: "echoed: ping".into() })],
-        is_error: false,
-    };
-    let req = request(vec![Arc::new(Message { role: Role::Tool, content: vec![Box::new(tr)] })]);
+    let tr =
+        ToolResult { id: "c1".into(), content: vec![Block::text("echoed: ping")], is_error: false };
+    let req =
+        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -452,10 +442,13 @@ fn text_only_tool_result_keeps_string_content() {
 fn json_tool_result_is_sent_as_its_json_text() {
     let tr = ToolResult {
         id: "c1".into(),
-        content: vec![Box::new(harness_core::Json { value: serde_json::json!({"sum": 5}) })],
+        content: vec![harness_core::Block::Json(harness_core::Json {
+            value: serde_json::json!({"sum": 5}),
+        })],
         is_error: false,
     };
-    let req = request(vec![Arc::new(Message { role: Role::Tool, content: vec![Box::new(tr)] })]);
+    let req =
+        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["messages"][0]["content"], r#"{"sum":5}"#);
 }
@@ -466,12 +459,13 @@ fn multimodal_tool_result_emits_array_content() {
     let tr = ToolResult {
         id: "c1".into(),
         content: vec![
-            Box::new(Text { text: "see attached".into() }),
-            Box::new(Image { media_type: "image/png".into(), data: "BBBB".into() }),
+            Block::text("see attached"),
+            Block::Image(Image { media_type: "image/png".into(), data: "BBBB".into() }),
         ],
         is_error: false,
     };
-    let req = request(vec![Arc::new(Message { role: Role::Tool, content: vec![Box::new(tr)] })]);
+    let req =
+        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -586,7 +580,7 @@ async fn assembler_accepts_null_fields() {
     let Some(ProviderEvent::Done { content, usage, .. }) = events.last() else {
         panic!("expected Done last: {events:?}");
     };
-    let tool_use = content[1].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
+    let tool_use = content[1].as_tool_use().expect("tool_use block");
     assert_eq!(tool_use.name, "echo");
     assert_eq!((usage.input_tokens, usage.output_tokens), (5, 0));
 }
@@ -629,11 +623,11 @@ async fn assembler_streams_reasoning_and_puts_thinking_first() {
     let (content, stop) = done.expect("Done event");
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 3);
-    let thinking = content[0].as_any().downcast_ref::<Thinking>().expect("thinking first");
+    let thinking = content[0].as_thinking().expect("thinking first");
     assert_eq!(thinking.text, "Let me think.");
     assert_eq!(thinking.signature, None);
-    assert_eq!(content[1].as_any().downcast_ref::<Text>().expect("text").text, "Answer");
-    assert_eq!(content[2].as_any().downcast_ref::<ToolUse>().expect("tool use").id, "call_1");
+    assert_eq!(content[1].as_text().expect("text").text, "Answer");
+    assert_eq!(content[2].as_tool_use().expect("tool use").id, "call_1");
 }
 
 #[tokio::test]
@@ -667,7 +661,7 @@ async fn assembler_stitches_partial_tool_call_args() {
     };
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 1);
-    let tu = content[0].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
+    let tu = content[0].as_tool_use().expect("tool_use block");
     assert_eq!(tu.id, "call_1");
     assert_eq!(tu.name, "get_weather");
     assert_eq!(tu.input, json!({"location": "NYC"}));
@@ -725,8 +719,8 @@ async fn assembler_handles_multiple_tool_calls_in_one_completion() {
     };
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 2);
-    let a = content[0].as_any().downcast_ref::<ToolUse>().unwrap();
-    let b = content[1].as_any().downcast_ref::<ToolUse>().unwrap();
+    let a = content[0].as_tool_use().unwrap();
+    let b = content[1].as_tool_use().unwrap();
     assert_eq!(a.id, "call_a");
     assert_eq!(a.name, "f1");
     assert_eq!(b.id, "call_b");
@@ -748,18 +742,9 @@ async fn assembler_yields_error_on_malformed_chunk() {
     assert_eq!(got.expect("expected Error for malformed chunk").kind, ProviderErrorKind::Stream);
 }
 
-/// A block type no provider knows.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct Custom;
-
-#[typetag::serde(name = "openai_test_custom")]
-impl harness_core::Block for Custom {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn clone_box(&self) -> Box<dyn harness_core::Block> {
-        Box::new(self.clone())
-    }
+/// An application's block, which no provider knows.
+fn custom() -> Block {
+    Block::Custom(harness_core::Custom::new("test.custom", json!({})).unwrap())
 }
 
 fn message(role: Role, content: harness_core::Content) -> Arc<Message> {
@@ -781,7 +766,7 @@ fn every_role_maps_to_its_wire_role() {
         Arc::new(Message::assistant("hello")),
         Arc::new(Message::tool_results(vec![ToolResult {
             id: "c1".into(),
-            content: vec![Box::new(Text { text: "ok".into() })],
+            content: vec![Block::text("ok")],
             is_error: false,
         }])),
     ]);
@@ -816,27 +801,27 @@ fn request_without_stream_usage_sends_no_stream_options() {
 fn signed_and_redacted_thinking_are_unsupported() {
     let thinking = Thinking { text: "hmm".into(), signature: Some("sig".into()) };
     assert_unsupported(
-        vec![message(Role::Assistant, vec![Box::new(thinking)])],
+        vec![message(Role::Assistant, vec![Block::Thinking(thinking)])],
         "signed `thinking`",
     );
     let redacted = RedactedThinking { data: "x".into() };
     assert_unsupported(
-        vec![message(Role::Assistant, vec![Box::new(redacted)])],
+        vec![message(Role::Assistant, vec![Block::RedactedThinking(redacted)])],
         "`redacted_thinking`",
     );
 }
 
 #[test]
 fn unknown_block_is_unsupported() {
-    assert_unsupported(vec![message(Role::User, vec![Box::new(Custom)])], "`openai_test_custom`");
+    assert_unsupported(vec![message(Role::User, vec![custom()])], "`test.custom`");
 }
 
 #[test]
 fn non_media_tool_result_block_is_unsupported() {
     let nested = ToolUse { id: "x".into(), name: "y".into(), input: json!({}) };
-    let tr = ToolResult { id: "c1".into(), content: vec![Box::new(nested)], is_error: false };
+    let tr = ToolResult { id: "c1".into(), content: vec![Block::ToolUse(nested)], is_error: false };
     assert_unsupported(
-        vec![message(Role::Tool, vec![Box::new(tr)])],
+        vec![message(Role::Tool, vec![Block::ToolResult(tr)])],
         "`tool_use` block in a tool result message",
     );
 }
@@ -844,7 +829,7 @@ fn non_media_tool_result_block_is_unsupported() {
 #[test]
 fn non_tool_result_block_in_tool_message_is_unsupported() {
     assert_unsupported(
-        vec![message(Role::Tool, vec![Box::new(Text { text: "loose".into() })])],
+        vec![message(Role::Tool, vec![Block::text("loose")])],
         "`text` block in a tool message",
     );
 }
@@ -852,14 +837,17 @@ fn non_tool_result_block_in_tool_message_is_unsupported() {
 #[test]
 fn tool_use_outside_assistant_is_unsupported() {
     let tu = ToolUse { id: "x".into(), name: "y".into(), input: json!({}) };
-    assert_unsupported(vec![message(Role::User, vec![Box::new(tu)])], "`tool_use` block in a user");
+    assert_unsupported(
+        vec![message(Role::User, vec![Block::ToolUse(tu)])],
+        "`tool_use` block in a user",
+    );
 }
 
 #[test]
 fn non_text_system_block_is_unsupported() {
     let img = Image { media_type: "image/png".into(), data: "AAAA".into() };
     assert_unsupported(
-        vec![message(Role::System, vec![Box::new(img)])],
+        vec![message(Role::System, vec![Block::Image(img)])],
         "`image` block in a system",
     );
 }
@@ -870,7 +858,7 @@ async fn unsupported_request_errors_without_sending() {
 
     // Nothing listens on port 1: a request that reached the network would fail with `Transport`.
     let p = provider_at("http://127.0.0.1:1");
-    let mut s = p.complete(request(vec![message(Role::User, vec![Box::new(Custom)])]));
+    let mut s = p.complete(request(vec![message(Role::User, vec![custom()])]));
     match s.next().await {
         Some(ProviderEvent::Error(e)) => assert_eq!(e.kind, ProviderErrorKind::Unsupported),
         other => panic!("expected Unsupported error, got {other:?}"),
@@ -977,10 +965,10 @@ async fn in_stream_error_code_takes_precedence_over_type() {
 fn error_tool_result_is_prefixed_once() {
     let tr = ToolResult {
         id: "c1".into(),
-        content: vec![Box::new(Text { text: "boom".into() }), Box::new(Text { text: "!".into() })],
+        content: vec![Block::text("boom"), Block::text("!")],
         is_error: true,
     };
-    let req = request(vec![message(Role::Tool, vec![Box::new(tr)])]);
+    let req = request(vec![message(Role::Tool, vec![Block::ToolResult(tr)])]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["messages"][0]["content"], "Error: boom\n!");
 }
@@ -990,12 +978,12 @@ fn error_tool_result_with_image_gets_a_leading_error_part() {
     let tr = ToolResult {
         id: "c1".into(),
         content: vec![
-            Box::new(Text { text: "see".into() }),
-            Box::new(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+            Block::text("see"),
+            Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
         ],
         is_error: true,
     };
-    let req = request(vec![message(Role::Tool, vec![Box::new(tr)])]);
+    let req = request(vec![message(Role::Tool, vec![Block::ToolResult(tr)])]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     let parts = v["messages"][0]["content"].as_array().expect("parts");
     assert_eq!(parts.len(), 3);
@@ -1034,7 +1022,7 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
     assert_eq!(deltas, "I can't help.");
     assert_eq!(stop, StopReason::Refusal);
     assert_eq!(content.len(), 1);
-    assert_eq!(content[0].as_any().downcast_ref::<Text>().expect("text").text, "I can't help.");
+    assert_eq!(content[0].as_text().expect("text").text, "I can't help.");
 }
 
 async fn assemble_result_from(
@@ -1070,7 +1058,7 @@ async fn assembled_tool_input(
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Done { content, .. } => {
-                let tu = content[0].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
+                let tu = content[0].as_tool_use().expect("tool_use block");
                 return Ok(tu.input.clone());
             }
             ProviderEvent::Error(e) => return Err(e),
@@ -1322,8 +1310,10 @@ async fn assembler_errors_on_a_tool_call_without_an_id() {
 fn raw_tool_arguments_are_sent_back_verbatim() {
     let raw = r#"{"text": "unterminated"#;
     let tu = ToolUse { id: "c1".into(), name: "echo".into(), input: json!(raw) };
-    let req =
-        request(vec![Arc::new(Message { role: Role::Assistant, content: vec![Box::new(tu)] })]);
+    let req = request(vec![Arc::new(Message {
+        role: Role::Assistant,
+        content: vec![Block::ToolUse(tu)],
+    })]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["messages"][0]["tool_calls"][0]["function"]["arguments"], raw);
 }

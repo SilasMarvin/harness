@@ -95,7 +95,7 @@ impl std::fmt::Display for StopReason {
 /// [`ThinkingDelta`](crate::event::ThinkingDelta) and
 /// [`ToolInputDelta`](crate::event::ToolInputDelta) events and are never stored in history; the
 /// final content arrives in `ProviderEvent::Done`.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta {
     /// A piece of reply text.
     Text(String),
@@ -114,7 +114,7 @@ pub enum Delta {
 }
 
 /// One item of a [`Provider::complete`] stream. A successful stream ends with `Done`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ProviderEvent {
     /// Streaming progress.
     Delta(Delta),
@@ -334,7 +334,7 @@ impl UsageMeter {
 }
 
 /// Whether and which tools the model must call.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ToolChoice {
     /// Nothing is sent, so the provider's default applies.
     #[default]
@@ -357,7 +357,7 @@ pub enum ToolChoice {
 /// let params = ModelParams::new().temperature(0.2).disable_thinking();
 /// assert!(params.disable_thinking);
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelParams {
     /// Sampling temperature.
     pub temperature: Option<f32>,
@@ -412,7 +412,7 @@ impl ModelParams {
 }
 
 /// A tool as described to the model.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolSpec {
     /// The tool's name.
     pub name: String,
@@ -424,7 +424,7 @@ pub struct ToolSpec {
 }
 
 /// Everything a provider needs for one model call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModelRequest {
     /// The conversation so far.
     pub messages: Vec<Arc<Message>>,

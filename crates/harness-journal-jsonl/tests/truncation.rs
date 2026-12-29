@@ -6,6 +6,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Event;
 use harness_core::Journal;
 use harness_core::Lineage;
@@ -61,7 +62,7 @@ fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<Event>>> {
         vec![spawned(a, Lineage::root())],
         vec![spawned(b, Lineage::root().child(a)), appended(a, Message::user("héllo — 日本語 🦀"))],
         vec![
-            appended(b, Message { role: Role::Assistant, content: vec![Box::new(tool_use)] }),
+            appended(b, Message { role: Role::Assistant, content: vec![Block::ToolUse(tool_use)] }),
             appended(b, Message::tool_results(vec![tool_result])),
         ],
         vec![Arc::new(Event::from(Custom {

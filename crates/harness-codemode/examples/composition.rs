@@ -10,14 +10,12 @@ use harness_codemode::CodeTool;
 use harness_codemode::Vm;
 use harness_codemode::VmLimits;
 use harness_core::Agent;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::Harness;
-use harness_core::Json;
 use harness_core::NoopJournal;
-use harness_core::Text;
 use harness_core::Tool;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_middleware::SchemaValidation;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -114,12 +112,12 @@ async fn main() -> Result<()> {
         .messages
         .iter()
         .flat_map(|message| &message.content)
-        .find_map(|block| block.as_any().downcast_ref::<ToolResult>())
+        .find_map(Block::as_tool_result)
         .expect("the program's result");
     for block in &result.content {
-        if let Some(json) = block.as_any().downcast_ref::<Json>() {
+        if let Some(json) = block.as_json() {
             println!("The program returned: {}", json.value);
-        } else if let Some(text) = block.as_any().downcast_ref::<Text>() {
+        } else if let Some(text) = block.as_text() {
             println!("The program wrote: {}", text.text);
         }
     }

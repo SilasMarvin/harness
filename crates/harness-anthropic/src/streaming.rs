@@ -1,7 +1,7 @@
 //! Assembles a reply from the events of a Messages API stream.
 //!
 //! The reply is exactly what the events say, or an error. Events of an unknown type are skipped,
-//! as the API asks of clients. A block of an unknown type is kept as an [`UnknownBlock`];
+//! as the API asks of clients. A block of an unknown type is kept as a [`Custom`] block;
 //! `input_json_delta`s build its `input` field, as for `tool_use`. Anything else that is not
 //! understood, or that breaks the order the API documents, is an error.
 
@@ -9,16 +9,16 @@ use std::collections::HashSet;
 
 use harness_core::Block;
 use harness_core::Content;
+use harness_core::Custom;
 use harness_core::Delta;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
 use harness_core::StopReason;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolUse;
-use harness_core::UnknownBlock;
+use serde::Deserialize as _;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -271,7 +271,7 @@ impl StreamingBlock {
     }
 }
 
-/// [`Text`] has no place for citations, and a reply without them is not what the model said.
+/// A `text` block has no place for citations, and a reply without them is not what the model said.
 fn citations_unsupported() -> ProviderError {
     ProviderError::unsupported("the reply cites sources, which a `text` block cannot hold")
 }
@@ -358,16 +358,16 @@ impl Body {
         }
     }
 
-    fn finish(self) -> Result<Box<dyn Block>, ProviderError> {
+    fn finish(self) -> Result<Block, ProviderError> {
         Ok(match self {
-            Body::Text(text) => Box::new(Text { text }),
-            Body::Thinking { text, signature } => Box::new(Thinking { text, signature }),
-            Body::RedactedThinking(data) => Box::new(RedactedThinking { data }),
+            Body::Text(text) => Block::text(text),
+            Body::Thinking { text, signature } => Block::Thinking(Thinking { text, signature }),
+            Body::RedactedThinking(data) => Block::RedactedThinking(RedactedThinking { data }),
             // The start event carries a placeholder `input` (usually `{}`); when deltas follow,
             // their concatenated `partial_json` is the real input.
             Body::ToolUse { id, name, input, partial_json } => {
                 let json = if partial_json.is_empty() { input.to_string() } else { partial_json };
-                Box::new(ToolUse { id, input: tool_input(&name, &json)?, name })
+                Block::ToolUse(ToolUse { id, input: tool_input(&name, &json)?, name })
             }
             Body::Other { mut data, partial_json } => {
                 if !partial_json.is_empty() {
@@ -375,9 +375,9 @@ impl Body {
                     let input = tool_input(name, &partial_json)?;
                     data.insert("input".into(), input);
                 }
-                Box::new(
-                    UnknownBlock::from_json(Value::Object(data)).map_err(ProviderError::stream)?,
-                )
+                Custom::deserialize(Value::Object(data))
+                    .map_err(|e| ProviderError::stream(e.to_string()))?
+                    .into()
             }
         })
     }

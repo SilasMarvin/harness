@@ -15,7 +15,6 @@ use crate::content::Block;
 use crate::content::Content;
 use crate::content::Image;
 use crate::content::Json;
-use crate::content::Text;
 use crate::content::ToolUse;
 use crate::content::render_text;
 use crate::cx::Cx;
@@ -171,7 +170,7 @@ pub struct Empty {}
 /// What a tool returns, and what a failed call shows. The model sees it as content blocks, and a
 /// program calling the tool receives it as [`to_json`](Self::to_json) gives it, which the tool's
 /// [`output_schema`](DynTool::output_schema) describes.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolValue {
     /// A JSON value. A string becomes a text block holding the string itself; any other value
     /// becomes a JSON block, which providers send to the model as compact JSON text. A program
@@ -179,18 +178,18 @@ pub enum ToolValue {
     Json(Value),
     /// A content block, such as an [`Image`], shown to the model as it is. A program receives
     /// its serialized form, such as `{"type": "image", "media_type", "data"}`.
-    Block(Box<dyn Block>),
+    Block(Block),
     /// Several parts, shown to the model in order. A program receives them as an array.
     Parts(Vec<Part>),
 }
 
 /// One part of a [`ToolValue::Parts`], read as the variant of the same name.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
     /// A JSON value, as [`ToolValue::Json`].
     Json(Value),
     /// A content block, as [`ToolValue::Block`].
-    Block(Box<dyn Block>),
+    Block(Block),
 }
 
 impl ToolValue {
@@ -226,12 +225,12 @@ impl Part {
     }
 
     /// A content block part, shown to the model as it is.
-    pub fn block(block: impl Block) -> Self {
-        Part::Block(Box::new(block))
+    pub fn block(block: impl Into<Block>) -> Self {
+        Part::Block(block.into())
     }
 
     /// The part as the content block the model sees.
-    pub fn into_block(self) -> Box<dyn Block> {
+    pub fn into_block(self) -> Block {
         match self {
             Part::Json(value) => json_block(value),
             Part::Block(block) => block,
@@ -248,29 +247,10 @@ impl Part {
 }
 
 /// `value` as a block: a string as text, anything else as JSON.
-fn json_block(value: Value) -> Box<dyn Block> {
+fn json_block(value: Value) -> Block {
     match value {
-        Value::String(text) => Box::new(Text { text }),
-        value => Box::new(Json { value }),
-    }
-}
-
-impl Clone for ToolValue {
-    fn clone(&self) -> Self {
-        match self {
-            ToolValue::Json(value) => ToolValue::Json(value.clone()),
-            ToolValue::Block(block) => ToolValue::Block(block.clone_box()),
-            ToolValue::Parts(parts) => ToolValue::Parts(parts.clone()),
-        }
-    }
-}
-
-impl Clone for Part {
-    fn clone(&self) -> Self {
-        match self {
-            Part::Json(value) => Part::Json(value.clone()),
-            Part::Block(block) => Part::Block(block.clone_box()),
-        }
+        Value::String(text) => Block::text(text),
+        value => Block::Json(Json { value }),
     }
 }
 
@@ -283,13 +263,13 @@ impl std::fmt::Display for ToolValue {
 
 impl From<Image> for ToolValue {
     fn from(image: Image) -> Self {
-        ToolValue::Block(Box::new(image))
+        ToolValue::Block(image.into())
     }
 }
 
 impl From<Image> for Part {
     fn from(image: Image) -> Self {
-        Part::Block(Box::new(image))
+        Part::Block(image.into())
     }
 }
 

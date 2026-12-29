@@ -14,7 +14,6 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
-use harness_core::clone_content;
 use harness_core::event::CustomEvent;
 use serde::Deserialize;
 use serde::Serialize;
@@ -158,7 +157,7 @@ impl Policy for Service {
             for delivery in served.iter().filter(|d| d.is_request()) {
                 // The requester may have stopped waiting; nobody else needs the reply.
                 let _ = match &result {
-                    Ok(message) => cx.reply(delivery, clone_content(&message.content)),
+                    Ok(message) => cx.reply(delivery, message.content.clone()),
                     Err(e) => cx.reply_error(delivery, e.clone()),
                 };
             }
