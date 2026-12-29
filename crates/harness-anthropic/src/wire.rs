@@ -133,15 +133,19 @@ pub enum StreamEvent {
         message: MessageStart,
     },
     ContentBlockStart {
-        index: usize,
-        content_block: ContentBlock,
+        index: u64,
+        /// A [`ContentBlock`], as JSON so that fields it has no place for can be refused.
+        content_block: Value,
     },
     ContentBlockDelta {
-        index: usize,
+        index: u64,
         delta: ContentDelta,
     },
     ContentBlockStop {
-        index: usize,
+        index: u64,
+        /// Set when the block was cut off.
+        #[serde(default)]
+        incomplete: bool,
     },
     MessageDelta {
         delta: MessageDelta,
@@ -209,11 +213,19 @@ pub struct ErrorResponse {
 pub struct ErrorPayload {
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
+    #[serde(default)]
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<ErrorDetails>,
 }
 
-/// `delta` payload of a `content_block_delta` event. A delta of a type not listed here, such as
-/// `citations_delta`, parses as `Unknown`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ErrorDetails {
+    #[serde(default)]
+    pub error_code: Option<String>,
+}
+
+/// `delta` payload of a `content_block_delta` event.
 #[derive(Debug, Serialize, Deserialize)]
 #[allow(clippy::enum_variant_names)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -230,6 +242,7 @@ pub enum ContentDelta {
     SignatureDelta {
         signature: String,
     },
-    #[serde(other)]
-    Unknown,
+    /// Any other delta, such as `citations_delta`, or a malformed one of the types above.
+    #[serde(untagged)]
+    Other(Map<String, Value>),
 }

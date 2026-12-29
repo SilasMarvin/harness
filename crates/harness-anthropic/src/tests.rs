@@ -27,7 +27,8 @@ use harness_core::ToolUse;
 use serde_json::json;
 
 use crate::Anthropic;
-use crate::streaming::assemble;
+use crate::reader::Reader;
+use crate::streaming::Reply;
 use crate::wire::ContentBlock;
 use crate::wire::ContentDelta;
 use crate::wire::ImageSource;
@@ -58,20 +59,19 @@ fn request(messages: Vec<Arc<Message>>) -> ModelRequest {
     ModelRequest { messages, tools: Vec::new(), params: ModelParams::default() }
 }
 
-/// Build a Stream<Result<Event, _>> for feeding the assembler in tests.
-fn sse_stream(
-    events: Vec<eventsource_stream::Event>,
-) -> impl futures::Stream<Item = Result<eventsource_stream::Event, harness_core::ProviderError>> {
-    stream::iter(events.into_iter().map(Ok))
+/// What the provider reads from a response whose events hold `events`.
+fn assemble(events: Vec<String>) -> stream::Iter<std::vec::IntoIter<ProviderEvent>> {
+    let mut reader = Reader::new(Reply::default());
+    let mut out = Vec::new();
+    for data in events {
+        out.extend(reader.feed(format!("data: {data}\n\n").as_bytes()));
+    }
+    out.extend(reader.end());
+    stream::iter(out)
 }
 
-fn sse(data: &str) -> eventsource_stream::Event {
-    eventsource_stream::Event {
-        event: String::new(),
-        data: data.to_string(),
-        id: String::new(),
-        retry: None,
-    }
+fn sse(data: &str) -> String {
+    data.to_string()
 }
 
 /// Async helper: drain an assemble() stream into (deltas, optional Done).
@@ -433,7 +433,7 @@ async fn assembler_emits_text_deltas_and_done() {
         sse(r#"{"type":"message_stop"}"#),
     ];
 
-    let mut s = std::pin::pin!(assemble(sse_stream(events)));
+    let mut s = std::pin::pin!(assemble(events));
     let mut chunks = Vec::new();
     let mut done = None;
     while let Some(ev) = s.next().await {
@@ -475,7 +475,7 @@ async fn assembler_stitches_partial_json_into_tool_use() {
         sse(r#"{"type":"message_stop"}"#),
     ];
 
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert_eq!(
         tool_input_deltas(&received),
         [
@@ -519,11 +519,12 @@ async fn assembler_streams_thinking_deltas_and_captures_signature() {
         sse(
             r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}"#,
         ),
+        sse(r#"{"type":"content_block_stop","index":1}"#),
         sse(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null}}"#),
         sse(r#"{"type":"message_stop"}"#),
     ];
 
-    let mut s = std::pin::pin!(assemble(sse_stream(events)));
+    let mut s = std::pin::pin!(assemble(events));
     let mut thinking_deltas = Vec::new();
     let mut text_deltas = Vec::new();
     let mut done = None;
@@ -551,7 +552,7 @@ async fn assembler_streams_thinking_deltas_and_captures_signature() {
 async fn assembler_maps_in_stream_overloaded_error_to_retryable_overloaded() {
     let events =
         vec![sse(r#"{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"#)];
-    let err = stream_error(assemble(sse_stream(events))).await;
+    let err = stream_error(assemble(events)).await;
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
     assert!(err.is_retryable());
     assert_eq!(err.status, None);
@@ -559,17 +560,38 @@ async fn assembler_maps_in_stream_overloaded_error_to_retryable_overloaded() {
 }
 
 #[tokio::test]
-async fn assembler_maps_other_in_stream_errors_to_stream() {
-    let events =
-        vec![sse(r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#)];
-    let err = stream_error(assemble(sse_stream(events))).await;
-    assert_eq!(err.kind, ProviderErrorKind::Stream);
-    assert!(!err.is_retryable());
+async fn in_stream_errors_have_the_kind_they_would_have_as_a_response() {
+    for (kind, expected) in [
+        ("rate_limit_error", ProviderErrorKind::RateLimited),
+        ("api_error", ProviderErrorKind::Server),
+        ("timeout_error", ProviderErrorKind::Server),
+        ("authentication_error", ProviderErrorKind::Auth),
+        ("permission_error", ProviderErrorKind::Auth),
+        ("invalid_request_error", ProviderErrorKind::InvalidRequest),
+        ("not_found_error", ProviderErrorKind::InvalidRequest),
+        ("request_too_large", ProviderErrorKind::InvalidRequest),
+        ("some_future_error", ProviderErrorKind::Stream),
+    ] {
+        let event = json!({"type": "error", "error": {"type": kind, "message": "why"}});
+        let err = stream_error(assemble(vec![sse(&event.to_string())])).await;
+        assert_eq!(err.kind, expected, "{kind}");
+        assert_eq!(err.message, format!("{kind}: why"));
+    }
+}
+
+#[tokio::test]
+async fn a_spend_limit_is_not_retryable() {
+    let body = json!({"type": "error", "error": {"type": "rate_limit_error", "message": "m",
+        "details": {"error_code": "enforced_spend_limit_reached"}}})
+    .to_string();
+    assert!(!http_error(429, &body).is_retryable());
+    assert!(!stream_error(assemble(vec![body])).await.is_retryable());
 }
 
 #[tokio::test]
 async fn assembler_drains_text_deltas_with_helper() {
     let events = vec![
+        sse(MESSAGE_START),
         sse(
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
         ),
@@ -579,10 +601,11 @@ async fn assembler_drains_text_deltas_with_helper() {
         sse(
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"def"}}"#,
         ),
+        sse(r#"{"type":"content_block_stop","index":0}"#),
         sse(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#),
         sse(r#"{"type":"message_stop"}"#),
     ];
-    let (chunks, _) = drain(assemble(sse_stream(events))).await;
+    let (chunks, _) = drain(assemble(events)).await;
     assert_eq!(chunks.join(""), "abcdef");
 }
 
@@ -675,7 +698,7 @@ fn non_text_system_block_is_unsupported() {
 #[test]
 fn unknown_block_is_unsupported() {
     let req = request(vec![Arc::new(Message { role: Role::User, content: vec![custom()] })]);
-    assert_unsupported(req, "`test.custom` block in a message");
+    assert_unsupported(req, "`test.custom` block in a user message");
 }
 
 #[test]
@@ -696,10 +719,13 @@ async fn unsupported_request_errors_without_sending() {
     assert_eq!(err.kind, ProviderErrorKind::Unsupported);
 }
 
+/// The error for a response with `status` and `body`, before its headers are read.
+fn http_error(status: u16, body: &str) -> harness_core::ProviderError {
+    crate::classify(harness_core::ProviderError::http(status, body), body)
+}
+
 #[test]
 fn http_errors_are_classified_by_status() {
-    use crate::http_error;
-
     for (status, kind, retryable) in [
         (429, ProviderErrorKind::RateLimited, true),
         (529, ProviderErrorKind::Overloaded, true),
@@ -722,7 +748,7 @@ fn http_errors_are_classified_by_status() {
 #[test]
 fn overloaded_error_body_is_overloaded_whatever_the_status() {
     let body = r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#;
-    let err = crate::http_error(500, body);
+    let err = http_error(500, body);
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
     assert!(err.is_retryable());
 }
@@ -730,7 +756,7 @@ fn overloaded_error_body_is_overloaded_whatever_the_status() {
 #[test]
 fn http_error_body_is_truncated() {
     let body = "é".repeat(harness_core::ProviderError::MAX_BODY_LEN);
-    let err = crate::http_error(400, &body);
+    let err = http_error(400, &body);
     assert!(err.message.len() < body.len(), "body must be truncated");
     assert!(err.message.ends_with('…'));
 }
@@ -765,7 +791,7 @@ async fn done(
     panic!("stream ended without Done");
 }
 
-fn stop_events(stop_reason: &str) -> Vec<eventsource_stream::Event> {
+fn stop_events(stop_reason: &str) -> Vec<String> {
     vec![
         sse(MESSAGE_START),
         sse(&format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"{stop_reason}"}}}}"#)),
@@ -790,7 +816,7 @@ async fn assembler_maps_every_stop_reason() {
             StopReason::Other("model_context_window_exceeded".into()),
         ),
     ] {
-        let (_, stop, _) = done(assemble(sse_stream(stop_events(wire)))).await;
+        let (_, stop, _) = done(assemble(stop_events(wire))).await;
         assert_eq!(stop, expected, "{wire}");
     }
 }
@@ -798,7 +824,7 @@ async fn assembler_maps_every_stop_reason() {
 #[tokio::test]
 async fn assembler_errors_when_stream_ends_without_stop_reason() {
     let events = vec![sse(MESSAGE_START), sse(r#"{"type":"message_stop"}"#)];
-    let err = stream_error(assemble(sse_stream(events))).await;
+    let err = stream_error(assemble(events)).await;
     assert_eq!(err.kind, ProviderErrorKind::Stream);
     assert!(err.message.contains("stop_reason"), "{err}");
 }
@@ -812,7 +838,7 @@ async fn assembler_merges_usage_across_start_and_delta() {
         ),
         sse(r#"{"type":"message_stop"}"#),
     ];
-    let (_, _, usage) = done(assemble(sse_stream(events))).await;
+    let (_, _, usage) = done(assemble(events)).await;
     assert_eq!(
         usage,
         harness_core::Usage {
@@ -834,7 +860,7 @@ async fn assembler_assembles_redacted_thinking() {
         sse(r#"{"type":"content_block_stop","index":0}"#),
     ];
     events.extend(stop_events("end_turn").into_iter().skip(1));
-    let (content, _, _) = done(assemble(sse_stream(events))).await;
+    let (content, _, _) = done(assemble(events)).await;
     let block = content[0].as_redacted_thinking().expect("redacted_thinking");
     assert_eq!(block.data, "opaque");
 }
@@ -846,9 +872,10 @@ async fn assembler_keeps_start_input_when_no_json_deltas_follow() {
         sse(
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"now","input":{}}}"#,
         ),
+        sse(r#"{"type":"content_block_stop","index":0}"#),
     ];
     events.extend(stop_events("tool_use").into_iter().skip(1));
-    let (content, _, _) = done(assemble(sse_stream(events))).await;
+    let (content, _, _) = done(assemble(events)).await;
     let tu = content[0].as_tool_use().expect("tool_use");
     assert_eq!(tu.input, json!({}));
 }
@@ -874,9 +901,10 @@ async fn assembler_keeps_unknown_blocks_and_sends_them_back_verbatim() {
         sse(
             r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":"found"}}"#,
         ),
+        sse(r#"{"type":"content_block_stop","index":2}"#),
     ];
     events.extend(stop_events("end_turn").into_iter().skip(1));
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert!(tool_input_deltas(&received).is_empty(), "{received:?}");
     let (content, _, _) = done(stream::iter(received)).await;
     assert_eq!(content.len(), 3);
@@ -908,7 +936,7 @@ async fn assembler_errors_on_a_malformed_known_block() {
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t"}}"#,
         ),
     ];
-    let err = stream_error(assemble(sse_stream(events))).await;
+    let err = stream_error(assemble(events)).await;
     assert_eq!(err.kind, ProviderErrorKind::Stream);
     assert!(err.message.contains("malformed tool_use block"), "{err}");
 }
@@ -921,7 +949,7 @@ async fn assembler_rejects_input_only_blocks_in_output() {
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}}"#,
         ),
     ];
-    let err = stream_error(assemble(sse_stream(events))).await;
+    let err = stream_error(assemble(events)).await;
     assert_eq!(err.kind, ProviderErrorKind::Unsupported);
 }
 
@@ -936,7 +964,7 @@ async fn assembler_errors_on_delta_that_does_not_match_its_block() {
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
         ),
     ];
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert_eq!(received.len(), 1);
     assert!(matches!(&received[0], ProviderEvent::Error(e) if e.kind == ProviderErrorKind::Stream));
 }
@@ -947,7 +975,7 @@ async fn assembler_errors_on_delta_for_unstarted_block() {
         sse(MESSAGE_START),
         sse(r#"{"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"x"}}"#),
     ];
-    let err = stream_error(assemble(sse_stream(events))).await;
+    let err = stream_error(assemble(events)).await;
     assert!(err.message.contains("unstarted block 3"), "{err}");
 }
 
@@ -1008,63 +1036,175 @@ async fn assembler_skips_unknown_event_types() {
         sse(
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hi"}}"#,
         ),
-        sse(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#),
-        sse(r#"{"type":"message_stop"}"#),
-    ];
-    let (content, _, _) = done(assemble(sse_stream(events))).await;
-    assert_eq!(content[0].as_text().expect("text").text, "hi");
-}
-
-#[tokio::test]
-async fn assembler_skips_unknown_delta_types() {
-    let events = vec![
-        sse(MESSAGE_START),
-        sse(
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
-        ),
-        sse(
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
-        ),
-        sse(
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location","cited_text":"x"}}}"#,
-        ),
-        sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"!"}}"#),
         sse(r#"{"type":"content_block_stop","index":0}"#),
         sse(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#),
         sse(r#"{"type":"message_stop"}"#),
     ];
-    let (content, _, _) = done(assemble(sse_stream(events))).await;
-    assert_eq!(content.len(), 1);
-    assert_eq!(content[0].as_text().expect("text").text, "hi!");
-}
-
-#[test]
-fn sse_transport_errors_are_retryable_transport_and_parse_errors_are_stream() {
-    use eventsource_stream::EventStreamError;
-
-    let err = crate::sse_error(EventStreamError::Transport("connection reset"));
-    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Transport, true));
-
-    let utf8 = String::from_utf8(vec![0xff]).unwrap_err();
-    let err = crate::sse_error(EventStreamError::<&str>::Utf8(utf8));
-    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Stream, false));
+    let (content, _, _) = done(assemble(events)).await;
+    assert_eq!(content[0].as_text().expect("text").text, "hi");
 }
 
 #[tokio::test]
-async fn assembler_passes_classified_sse_errors_through() {
-    let events = futures::stream::iter(vec![
-        Ok(sse(MESSAGE_START)),
-        Err(harness_core::ProviderError::transport("reset")),
-    ]);
-    let err = stream_error(assemble(events)).await;
-    assert_eq!(err.kind, ProviderErrorKind::Transport);
+async fn output_a_block_cannot_hold_is_unsupported() {
+    let start = |block| json!({"type": "content_block_start", "index": 0, "content_block": block});
+    let delta = |delta| json!({"type": "content_block_delta", "index": 0, "delta": delta});
+    let citation = json!({"type": "char_location", "cited_text": "x"});
+    let text = json!({"type": "text", "text": "", "citations": null});
+    for (events, needle) in [
+        (
+            vec![
+                start(text.clone()),
+                delta(json!({"type": "citations_delta", "citation": citation})),
+            ],
+            "cites sources",
+        ),
+        (
+            vec![start(json!({"type": "text", "text": "", "citations": [citation]}))],
+            "cites sources",
+        ),
+        (vec![start(text), delta(json!({"type": "future_delta", "x": 1}))], "`future_delta`"),
+    ] {
+        let events = events.iter().map(|e| e.to_string());
+        let events = [sse(MESSAGE_START)].into_iter().chain(events).chain(stop_events("end_turn"));
+        let err = stream_error(assemble(events.collect())).await;
+        assert_eq!(err.kind, ProviderErrorKind::Unsupported);
+        assert!(err.message.contains(needle), "{err}");
+    }
 }
 
-fn tool_use_events(start: serde_json::Value, partial_json: &str) -> Vec<eventsource_stream::Event> {
+/// A reply of `blocks` with `stop_reason`; each block is its start, its deltas, and whether it is
+/// stopped.
+fn reply_events(
+    blocks: &[(serde_json::Value, &[serde_json::Value], bool)],
+    stop_reason: &str,
+) -> Vec<String> {
+    let mut events = vec![sse(MESSAGE_START)];
+    for (index, (block, deltas, stopped)) in blocks.iter().enumerate() {
+        let start = json!({"type": "content_block_start", "index": index, "content_block": block});
+        events.push(start.to_string());
+        events.extend(deltas.iter().map(|delta| {
+            json!({"type": "content_block_delta", "index": index, "delta": delta}).to_string()
+        }));
+        if *stopped {
+            events.push(json!({"type": "content_block_stop", "index": index}).to_string());
+        }
+    }
+    events.extend(stop_events(stop_reason).into_iter().skip(1));
+    events
+}
+
+#[tokio::test]
+async fn a_reply_cut_short_keeps_no_tool_uses_and_no_open_block_but_text() {
+    let tool = |id: &str| json!({"type": "tool_use", "id": id, "name": "write", "input": {}});
+    let whole = [json!({"type": "input_json_delta", "partial_json": "{\"path\":\"a\"}"})];
+    let part = [json!({"type": "input_json_delta", "partial_json": "{\"path\":\"a"})];
+    let text = json!({"type": "text", "text": "I will"});
+    let thinking = json!({"type": "thinking", "thinking": "hm"});
+    for (stop_reason, stop) in [
+        ("max_tokens", harness_core::StopReason::MaxTokens),
+        ("stop_sequence", harness_core::StopReason::StopSequence),
+        ("refusal", harness_core::StopReason::Refusal),
+        (
+            "model_context_window_exceeded",
+            harness_core::StopReason::Other("model_context_window_exceeded".into()),
+        ),
+        (
+            "schema_enforcement_failed",
+            harness_core::StopReason::Other("schema_enforcement_failed".into()),
+        ),
+    ] {
+        for last in [
+            (tool("b"), &[][..], true),
+            (tool("b"), &[][..], false),
+            (tool("b"), &part[..], true),
+            (tool("b"), &whole[..], true),
+            (thinking.clone(), &[][..], false),
+        ] {
+            let blocks = [(text.clone(), &[][..], true), (tool("a"), &whole[..], true), last];
+            let (content, got, usage) = done(assemble(reply_events(&blocks, stop_reason))).await;
+            assert_eq!(got, stop);
+            assert_eq!(usage.input_tokens, 10);
+            assert_eq!(harness_core::render_text(&content), "I will");
+            assert_eq!(content.len(), 1, "{content:?}");
+        }
+        let (content, _, _) =
+            done(assemble(reply_events(&[(text.clone(), &[], false)], stop_reason))).await;
+        assert_eq!(harness_core::render_text(&content), "I will");
+    }
+}
+
+#[tokio::test]
+async fn a_finished_reply_with_a_block_left_open_is_an_error() {
+    let tool = json!({"type": "tool_use", "id": "a", "name": "write", "input": {}});
+    for block in [tool, json!({"type": "text", "text": "hi"})] {
+        let open = reply_events(&[(block.clone(), &[], false)], "tool_use");
+        let incomplete: Vec<String> = reply_events(&[(block, &[], true)], "tool_use")
+            .iter()
+            .map(|e| e.replace("content_block_stop\"", "content_block_stop\",\"incomplete\":true"))
+            .collect();
+        for events in [open, incomplete] {
+            assert_eq!(stream_error(assemble(events)).await.kind, ProviderErrorKind::Stream);
+        }
+    }
+}
+
+#[tokio::test]
+async fn events_that_break_the_documented_order_are_errors() {
+    let start = |index: u64| {
+        json!({"type": "content_block_start", "index": index,
+               "content_block": {"type": "tool_use", "id": format!("t{index}"), "name": "x",
+                                 "input": {}}})
+        .to_string()
+    };
+    let text = json!({"type": "content_block_start", "index": 0,
+                      "content_block": {"type": "text", "text": "second"}})
+    .to_string();
+    let delta = json!({"type": "content_block_delta", "index": 0,
+                       "delta": {"type": "input_json_delta", "partial_json": "{}"}})
+    .to_string();
+    let stop = json!({"type": "content_block_stop", "index": 0}).to_string();
+    let first = sse(MESSAGE_START);
+    let foreign = json!({"type": "message_start", "message": {"role": "user"}}).to_string();
+    let filled = json!({"type": "message_start", "message": {"content": [{"type": "text"}]}});
+    for (events, needle) in [
+        (vec![start(0)], "does not begin with message_start"),
+        (vec![first.clone(), first.clone()], "second message_start"),
+        (vec![foreign], "role `user`"),
+        (vec![filled.to_string()], "already holds content"),
+        (vec![first.clone(), start(u64::MAX)], "the next block is 0"),
+        (vec![first.clone(), start(1_000_000_000_000_000_000)], "the next block is 0"),
+        (vec![first.clone(), start(1)], "the next block is 0"),
+        (vec![first.clone(), start(0), text], "the next block is 1"),
+        (vec![first.clone(), start(0), stop.clone(), delta], "stopped block 0"),
+        (vec![first.clone(), start(0), stop.clone(), stop.clone()], "stopped block 0"),
+        (vec![first.clone(), stop], "unstarted block 0"),
+        (
+            vec![first, start(0), start(0).replace("\"index\":0", "\"index\":1")],
+            "two tool uses have the id `t0`",
+        ),
+    ] {
+        let err = stream_error(assemble(events)).await;
+        assert!(err.message.contains(needle), "{err} must mention {needle}");
+        assert!(!err.is_retryable());
+    }
+}
+
+#[tokio::test]
+async fn a_response_that_ends_before_message_stop_is_a_retryable_error() {
+    let mut events = stop_events("end_turn");
+    events.pop();
+    let err = stream_error(assemble(events)).await;
+    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Transport, true));
+}
+
+fn tool_use_events(start: serde_json::Value, partial_json: &str) -> Vec<String> {
     let start = json!({"type": "content_block_start", "index": 0, "content_block": start});
     let delta = json!({"type": "content_block_delta", "index": 0,
                        "delta": {"type": "input_json_delta", "partial_json": partial_json}});
-    let mut events = vec![sse(MESSAGE_START), sse(&start.to_string()), sse(&delta.to_string())];
+    let stop = json!({"type": "content_block_stop", "index": 0});
+    let mut events = [MESSAGE_START, &start.to_string(), &delta.to_string(), &stop.to_string()]
+        .map(sse)
+        .to_vec();
     events.extend(stop_events("tool_use").into_iter().skip(1));
     events
 }
@@ -1075,18 +1215,18 @@ async fn tool_input_deltas_skip_keepalives_and_empty_fragments() {
     let mut events = tool_use_events(start, "{}");
     events.insert(2, sse(r#"{"type":"ping"}"#));
     events.insert(3, sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}"#));
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), "{}".into())]);
     assert!(matches!(received.last(), Some(ProviderEvent::Done { .. })));
 }
 
 #[tokio::test]
-async fn assembler_keeps_input_that_is_not_an_object_as_the_raw_string() {
+async fn finished_input_that_is_not_an_object_is_a_retryable_error() {
     for raw in [r#"{"text": "unterminated"#, "[1, 2]"] {
         let start = json!({"type": "tool_use", "id": "t", "name": "echo", "input": {}});
-        let (content, _, _) = done(assemble(sse_stream(tool_use_events(start, raw)))).await;
-        let tu = content[0].as_tool_use().expect("tool_use");
-        assert_eq!(tu.input, json!(raw), "{raw}");
+        let err = stream_error(assemble(tool_use_events(start, raw))).await;
+        assert!(err.is_retryable(), "{err}");
+        assert!(err.message.contains("`echo`") && err.message.contains(raw), "{err}");
     }
 }
 
@@ -1095,8 +1235,9 @@ async fn assembler_errors_on_a_tool_use_without_an_id() {
     for start in [
         json!({"type": "tool_use", "name": "echo", "input": {}}),
         json!({"type": "tool_use", "id": "", "name": "echo", "input": {}}),
+        json!({"type": "tool_use", "id": "t", "name": "", "input": {}}),
     ] {
-        let err = stream_error(assemble(sse_stream(tool_use_events(start.clone(), "{}")))).await;
+        let err = stream_error(assemble(tool_use_events(start.clone(), "{}"))).await;
         assert_eq!(err.kind, ProviderErrorKind::Stream, "{start}");
     }
 }
@@ -1282,4 +1423,55 @@ fn from_env_rejects_two_credentials_and_leaves_missing_ones_to_build() {
     assert!(matches!(err, crate::BuildError::ConflictingCredentials), "{err}");
     let err = from_vars(&[]).unwrap().model("m").max_tokens(1).build().unwrap_err();
     assert!(matches!(err, crate::BuildError::MissingCredential), "{err}");
+}
+
+#[test]
+fn empty_text_is_omitted() {
+    let empty = || Block::text("");
+    let req = request(vec![
+        Arc::new(Message::system("")),
+        Arc::new(Message::user("q")),
+        assistant(vec![empty()]),
+        assistant(vec![empty(), call("a")]),
+        tool_result("a", vec![empty()]),
+    ]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert!(v.get("system").is_none(), "{v}");
+    assert_eq!(
+        v["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "q"}]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "a", "name": "now", "input": {}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a", "is_error": false, "content": []},
+            ]},
+        ])
+    );
+}
+
+#[test]
+fn a_block_in_a_message_its_role_cannot_send_is_unsupported() {
+    let result =
+        || Block::ToolResult(ToolResult { id: "a".into(), content: ok(), is_error: false });
+    let text = || Block::text("loose");
+    for (role, block, needle) in [
+        (Role::Tool, text(), "`text` block in a tool message"),
+        (Role::User, result(), "`tool_result` block in a user message"),
+        (Role::User, call("a"), "`tool_use` block in a user message"),
+        (Role::User, signed_thinking(), "`thinking` block in a user message"),
+        (Role::Assistant, result(), "`tool_result` block in a assistant message"),
+    ] {
+        assert_unsupported(request(vec![Arc::new(Message::new(role, vec![block]))]), needle);
+    }
+}
+
+#[test]
+fn a_temperature_json_cannot_hold_is_unsupported() {
+    for t in [f32::NAN, f32::INFINITY] {
+        let mut req = request(vec![Arc::new(Message::user("hi"))]);
+        req.params = ModelParams::new().temperature(t);
+        assert_unsupported(req, "temperature");
+    }
 }

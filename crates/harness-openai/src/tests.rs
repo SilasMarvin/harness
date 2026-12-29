@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
 use futures::stream::StreamExt;
 use futures::stream::{self};
 use harness_core::Block;
@@ -26,7 +27,8 @@ use harness_core::ToolUse;
 use serde_json::json;
 
 use crate::OpenAI;
-use crate::streaming::assemble;
+use crate::reader::Reader;
+use crate::streaming::Reply;
 use crate::wire::AssistantContent;
 use crate::wire::ContentPart;
 use crate::wire::ImageUrlRef;
@@ -70,13 +72,8 @@ fn request(messages: Vec<Arc<Message>>) -> ModelRequest {
     }
 }
 
-fn sse(data: &str) -> eventsource_stream::Event {
-    eventsource_stream::Event {
-        event: String::new(),
-        data: data.to_string(),
-        id: String::new(),
-        retry: None,
-    }
+fn sse(data: &str) -> String {
+    data.to_string()
 }
 
 /// Every `Delta::ToolInput` in `events`, as (tool use, name, json).
@@ -103,7 +100,7 @@ async fn tool_input_deltas_skip_empty_fragments() {
         ),
         sse("[DONE]"),
     ];
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), "{}".into())]);
     assert!(matches!(received.last(), Some(ProviderEvent::Done { .. })));
 }
@@ -119,7 +116,7 @@ async fn tool_input_that_arrives_before_the_name_streams_once_the_name_is_known(
         ),
         sse("[DONE]"),
     ];
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), r#"{"text":1}"#.into())]);
 }
 
@@ -134,14 +131,19 @@ async fn tool_input_that_arrives_before_the_id_streams_once_the_id_is_known() {
         ),
         sse("[DONE]"),
     ];
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), r#"{"text":1}"#.into())]);
 }
 
-fn sse_stream(
-    events: Vec<eventsource_stream::Event>,
-) -> impl futures::Stream<Item = Result<eventsource_stream::Event, harness_core::ProviderError>> {
-    stream::iter(events.into_iter().map(Ok))
+/// What the provider reads from a response whose events hold `events`.
+fn assemble(events: Vec<String>) -> stream::Iter<std::vec::IntoIter<ProviderEvent>> {
+    let mut reader = Reader::new(Reply::default());
+    let mut out = Vec::new();
+    for data in events {
+        out.extend(reader.feed(format!("data: {data}\n\n").as_bytes()));
+    }
+    out.extend(reader.end());
+    stream::iter(out)
 }
 
 #[test]
@@ -540,7 +542,7 @@ async fn assembler_emits_text_deltas_and_done() {
         sse(r#"[DONE]"#),
     ];
 
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut text = String::new();
     let mut done = None;
     while let Some(ev) = s.next().await {
@@ -573,7 +575,7 @@ async fn assembler_accepts_null_fields() {
         ),
         sse(r#"[DONE]"#),
     ];
-    let events: Vec<ProviderEvent> = assemble(sse_stream(chunks)).collect().await;
+    let events: Vec<ProviderEvent> = assemble(chunks).collect().await;
     assert!(matches!(&events[0], ProviderEvent::Delta(Delta::Text(t)) if t == "Hi"));
     let Some(ProviderEvent::Done { content, usage, .. }) = events.last() else {
         panic!("expected Done last: {events:?}");
@@ -603,7 +605,7 @@ async fn assembler_streams_reasoning_and_puts_thinking_first() {
         sse(r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#),
         sse("[DONE]"),
     ];
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut thinking_deltas = Vec::new();
     let mut text_deltas = Vec::new();
     let mut done = None;
@@ -646,7 +648,7 @@ async fn assembler_stitches_partial_tool_call_args() {
         sse(r#"[DONE]"#),
     ];
 
-    let received: Vec<_> = assemble(sse_stream(chunks)).collect().await;
+    let received: Vec<_> = assemble(chunks).collect().await;
     assert_eq!(
         tool_input_deltas(&received),
         [
@@ -676,7 +678,7 @@ async fn assembler_preserves_usage_when_provider_sends_it() {
         ),
         sse(r#"[DONE]"#),
     ];
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut usage = None;
     while let Some(ev) = s.next().await {
         if let ProviderEvent::Done { usage: u, .. } = ev {
@@ -704,7 +706,7 @@ async fn assembler_handles_multiple_tool_calls_in_one_completion() {
         sse(r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#),
         sse(r#"[DONE]"#),
     ];
-    let received: Vec<_> = assemble(sse_stream(chunks)).collect().await;
+    let received: Vec<_> = assemble(chunks).collect().await;
     assert_eq!(
         tool_input_deltas(&received),
         [
@@ -729,7 +731,7 @@ async fn assembler_handles_multiple_tool_calls_in_one_completion() {
 #[tokio::test]
 async fn assembler_yields_error_on_malformed_chunk() {
     let chunks = vec![sse("not json")];
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut got = None;
     while let Some(ev) = s.next().await {
         if let ProviderEvent::Error(e) = ev {
@@ -888,9 +890,9 @@ async fn http_error_includes_status_and_response_body() {
 }
 
 async fn assemble_result(
-    chunks: Vec<eventsource_stream::Event>,
+    chunks: Vec<String>,
 ) -> Result<harness_core::StopReason, harness_core::ProviderError> {
-    assemble_result_from(sse_stream(chunks)).await
+    assemble_result_from(assemble(chunks)).await
 }
 
 #[tokio::test]
@@ -942,7 +944,7 @@ async fn assembler_classifies_in_stream_errors() {
         (r#"{"message":"m","code":503}"#, ProviderErrorKind::Overloaded),
         (r#"{"message":"m","type":"invalid_request_error"}"#, ProviderErrorKind::InvalidRequest),
         (r#"{"message":"m","code":"invalid_api_key"}"#, ProviderErrorKind::Auth),
-        (r#"{"message":"m","code":"insufficient_quota"}"#, ProviderErrorKind::Stream),
+        (r#"{"message":"m","code":"insufficient_quota"}"#, ProviderErrorKind::Other),
         (r#""bare string""#, ProviderErrorKind::Stream),
     ] {
         let chunk = format!(r#"{{"error":{error}}}"#);
@@ -968,7 +970,7 @@ fn error_tool_result_is_prefixed_once() {
     };
     let req = request(vec![message(Role::Tool, vec![Block::ToolResult(tr)])]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["messages"][0]["content"], "Error: boom!");
+    assert_eq!(v["messages"][0]["content"], "Error: boom\n!");
 }
 
 #[test]
@@ -1004,7 +1006,7 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
         sse(r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#),
         sse("[DONE]"),
     ];
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut deltas = String::new();
     let mut done = None;
     while let Some(ev) = s.next().await {
@@ -1023,29 +1025,10 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
     assert_eq!(content[0].as_text().expect("text").text, "I can't help.");
 }
 
-#[test]
-fn sse_transport_errors_are_retryable_transport_and_parse_errors_are_stream() {
-    use eventsource_stream::EventStreamError;
-
-    let err = crate::sse_error(EventStreamError::Transport("connection reset"));
-    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Transport, true));
-
-    let utf8 = String::from_utf8(vec![0xff]).unwrap_err();
-    let err = crate::sse_error(EventStreamError::<&str>::Utf8(utf8));
-    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Stream, false));
-}
-
-#[tokio::test]
-async fn assembler_passes_classified_sse_errors_through() {
-    let events = futures::stream::iter(vec![Err(harness_core::ProviderError::transport("reset"))]);
-    let err = assemble_result_from(events).await.unwrap_err();
-    assert_eq!(err.kind, ProviderErrorKind::Transport);
-}
-
 async fn assemble_result_from(
-    events: impl futures::Stream<Item = Result<eventsource_stream::Event, harness_core::ProviderError>>,
+    events: impl futures::Stream<Item = ProviderEvent>,
 ) -> Result<harness_core::StopReason, harness_core::ProviderError> {
-    let mut s = std::pin::pin!(assemble(events));
+    let mut s = std::pin::pin!(events);
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Done { stop, .. } => return Ok(stop),
@@ -1056,7 +1039,7 @@ async fn assemble_result_from(
     panic!("stream ended without Done or Error");
 }
 
-fn tool_call_chunks(id: Option<&str>, arguments: &str) -> Vec<eventsource_stream::Event> {
+fn tool_call_chunks(id: Option<&str>, arguments: &str) -> Vec<String> {
     let call = match id {
         Some(id) => json!({"index": 0, "id": id, "type": "function",
                            "function": {"name": "echo", "arguments": arguments}}),
@@ -1069,9 +1052,9 @@ fn tool_call_chunks(id: Option<&str>, arguments: &str) -> Vec<eventsource_stream
 }
 
 async fn assembled_tool_input(
-    chunks: Vec<eventsource_stream::Event>,
+    chunks: Vec<String>,
 ) -> Result<serde_json::Value, harness_core::ProviderError> {
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Done { content, .. } => {
@@ -1086,10 +1069,225 @@ async fn assembled_tool_input(
 }
 
 #[tokio::test]
-async fn assembler_keeps_arguments_that_are_not_an_object_as_the_raw_string() {
+async fn finished_arguments_that_are_not_an_object_are_a_retryable_error() {
     for raw in [r#"{"text": "unterminated"#, "[1, 2]", "\"just a string\""] {
-        let input = assembled_tool_input(tool_call_chunks(Some("c1"), raw)).await.unwrap();
-        assert_eq!(input, json!(raw), "{raw}");
+        let err = assembled_tool_input(tool_call_chunks(Some("c1"), raw)).await.unwrap_err();
+        assert!(err.is_retryable(), "{err}");
+        assert!(err.message.contains("`echo`") && err.message.contains(raw), "{err}");
+    }
+}
+
+/// A stream of the deltas in `deltas`, then `finish_reason`.
+fn delta_chunks(deltas: &[serde_json::Value], finish_reason: &str) -> Vec<String> {
+    let chunk = |delta: &serde_json::Value, finish: Option<&str>| {
+        json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}).to_string()
+    };
+    let mut chunks: Vec<String> = deltas.iter().map(|delta| chunk(delta, None)).collect();
+    chunks.push(chunk(&json!({}), Some(finish_reason)));
+    chunks.push("[DONE]".into());
+    chunks
+}
+
+/// The tool uses, as (id, name, input), of the reply that `pieces` of tool calls make.
+fn calls_of(
+    pieces: &[serde_json::Value],
+    finish_reason: &str,
+) -> Result<Vec<(String, String, serde_json::Value)>, harness_core::ProviderError> {
+    let deltas: Vec<_> = pieces.iter().map(|piece| json!({"tool_calls": [piece]})).collect();
+    match assemble(delta_chunks(&deltas, finish_reason))
+        .collect::<Vec<_>>()
+        .now_or_never()
+        .unwrap()
+        .pop()
+    {
+        Some(ProviderEvent::Done { content, .. }) => Ok(Message::new(Role::Assistant, content)
+            .tool_uses()
+            .into_iter()
+            .map(|t| (t.id.clone(), t.name.clone(), t.input.clone()))
+            .collect()),
+        Some(ProviderEvent::Error(e)) => Err(e),
+        other => panic!("expected Done or Error last, got {other:?}"),
+    }
+}
+
+#[test]
+fn calls_whose_index_is_missing_or_shared_are_kept_apart_by_their_id() {
+    for index in [json!({}), json!({"index": null}), json!({"index": 0})] {
+        let piece = |fields: serde_json::Value| {
+            let mut piece = index.clone();
+            piece.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            piece
+        };
+        let calls = calls_of(
+            &[
+                piece(json!({"id": "a", "function": {"name": "read", "arguments": "{\"p\""}})),
+                piece(json!({"function": {"arguments": ":1}"}})),
+                piece(json!({"id": "b", "function": {"name": "write", "arguments": ""}})),
+                piece(json!({"id": "b", "function": {"arguments": "{\"p\""}})),
+                piece(json!({"function": {"arguments": ":2}"}})),
+            ],
+            "tool_calls",
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                ("a".into(), "read".into(), json!({"p": 1})),
+                ("b".into(), "write".into(), json!({"p": 2})),
+            ],
+            "{index}"
+        );
+    }
+}
+
+#[test]
+fn interleaved_calls_without_an_index_are_assembled_by_id() {
+    let calls = calls_of(
+        &[
+            json!({"id": "a", "function": {"name": "f", "arguments": "{"}}),
+            json!({"id": "b", "function": {"name": "g", "arguments": "{\"x\""}}),
+            json!({"id": "a", "function": {"arguments": "}"}}),
+            json!({"id": "b", "function": {"arguments": ":1}"}}),
+        ],
+        "tool_calls",
+    )
+    .unwrap();
+    assert_eq!(
+        calls,
+        [("a".into(), "f".into(), json!({})), ("b".into(), "g".into(), json!({"x": 1}))]
+    );
+}
+
+#[test]
+fn interleaved_calls_are_assembled_by_index() {
+    let calls = calls_of(
+        &[
+            json!({"index": 7, "id": "a", "function": {"name": "f", "arguments": "{"}}),
+            json!({"index": u64::MAX, "id": "b", "function": {"name": "g", "arguments": "{\"x\""}}),
+            json!({"index": 7, "function": {"arguments": "}"}}),
+            json!({"index": u64::MAX, "function": {"arguments": ":1}"}}),
+        ],
+        "stop",
+    )
+    .unwrap();
+    assert_eq!(
+        calls,
+        [("a".into(), "f".into(), json!({})), ("b".into(), "g".into(), json!({"x": 1}))]
+    );
+}
+
+#[test]
+fn calls_that_cannot_be_told_apart_or_answered_are_errors() {
+    let call = |index: u64, id: &str, name: &str| json!({"index": index, "id": id, "function": {"name": name, "arguments": "{}"}});
+    for (pieces, needle) in [
+        (vec![call(0, "a", "f"), call(1, "a", "f")], "two tool calls have the id `a`"),
+        (vec![call(0, "a", "")], "`a` has no name"),
+        (vec![json!({"function": {"name": "f"}})], "neither an index nor an id"),
+        (vec![json!({"index": 0, "id": "a", "type": "custom"})], "type `custom`"),
+    ] {
+        let err = calls_of(&pieces, "tool_calls").unwrap_err();
+        assert!(err.message.contains(needle), "{err} must mention {needle}");
+        assert!(!err.is_retryable());
+    }
+}
+
+#[test]
+fn a_reply_cut_short_keeps_no_tool_uses() {
+    for arguments in ["", "{\"path\":\"a", "{\"path\":\"a\"}"] {
+        let piece =
+            json!({"index": 0, "id": "a", "function": {"name": "write", "arguments": arguments}});
+        for finish_reason in ["length", "content_filter", "some_future_reason"] {
+            assert_eq!(calls_of(std::slice::from_ref(&piece), finish_reason).unwrap(), []);
+        }
+    }
+}
+
+#[test]
+fn missing_arguments_are_empty_only_when_the_model_finished_calling() {
+    let piece = json!({"index": 0, "id": "a", "function": {"name": "now"}});
+    let calls = calls_of(std::slice::from_ref(&piece), "tool_calls").unwrap();
+    assert_eq!(calls, [("a".into(), "now".into(), json!({}))]);
+    // `stop` is also what a reply cut off by a stop sequence reports.
+    assert!(calls_of(&[piece], "stop").unwrap_err().is_retryable());
+}
+
+#[tokio::test]
+async fn output_there_is_no_block_for_is_an_error() {
+    for (delta, needle) in [
+        (json!({"function_call": {"name": "f", "arguments": "{}"}}), "`function_call`"),
+        (json!({"audio": {"id": "a"}}), "`audio`"),
+        (json!({"annotations": [{"type": "url_citation"}]}), "`annotations`"),
+        (json!({"role": "user", "content": "x"}), "role `user`"),
+    ] {
+        let err = assemble_result(delta_chunks(&[delta], "stop")).await.unwrap_err();
+        assert!(err.message.contains(needle), "{err} must mention {needle}");
+    }
+    let harmless = json!({"role": "", "content": "x", "annotations": [], "audio": null});
+    assemble_result(delta_chunks(&[harmless], "stop")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_second_choice_is_unsupported() {
+    let chunk = json!({"choices": [
+        {"index": 0, "delta": {"content": "The "}},
+        {"index": 1, "delta": {"content": "No, "}},
+    ]});
+    let err = assemble_result(vec![chunk.to_string()]).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Unsupported);
+}
+
+#[tokio::test]
+async fn a_response_that_ends_before_done_is_a_retryable_error() {
+    let mut chunks = delta_chunks(&[json!({"content": "hi"})], "stop");
+    chunks.pop();
+    let err = assemble_result(chunks).await.unwrap_err();
+    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Transport, true));
+}
+
+#[test]
+fn an_exhausted_balance_and_an_overloaded_model_are_told_from_their_status() {
+    for (status, error, kind) in [
+        (429, json!({"code": "slow_down", "type": "rate_limit_error"}), "RateLimited"),
+        (429, json!({"code": "credit_balance_exhausted"}), "Other"),
+        (429, json!({"code": null, "type": "insufficient_quota"}), "Other"),
+        (503, json!({"code": "server_is_overloaded"}), "Overloaded"),
+        (503, json!({}), "Server"),
+        (400, json!({"code": "context_length_exceeded"}), "InvalidRequest"),
+    ] {
+        let body = json!({"error": error}).to_string();
+        let err = crate::classify(harness_core::ProviderError::http(status, &body), &body);
+        assert_eq!(format!("{:?}", err.kind), kind, "{status} {body}");
+    }
+    let err = crate::classify(harness_core::ProviderError::http(502, "<html>"), "<html>");
+    assert_eq!(err.kind, ProviderErrorKind::Server);
+}
+
+#[test]
+fn an_assistant_message_with_no_blocks_is_omitted() {
+    let req = request(vec![Arc::new(Message::user("q")), message(Role::Assistant, vec![])]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["messages"].as_array().unwrap().len(), 1, "{v}");
+}
+
+#[test]
+fn a_temperature_json_cannot_hold_is_unsupported() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    req.params = ModelParams::new().temperature(f32::NAN);
+    let err = provider().build_wire(&req).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Unsupported);
+}
+
+/// The modules that hold no protocol are the same file in both provider crates.
+#[test]
+fn the_shared_modules_match_the_anthropic_crates() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let other = root.join("../harness-anthropic/src");
+    if !other.exists() {
+        return;
+    }
+    for file in ["reader.rs", "http.rs"] {
+        let read = |dir: &std::path::Path| std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(read(&root.join("src")) == read(&other), "{file} differs");
     }
 }
 
