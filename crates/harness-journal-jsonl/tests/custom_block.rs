@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Block;
 use harness_core::Harness;
+use harness_core::Journal;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
@@ -75,6 +76,19 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     let history = seen.lock().unwrap().clone();
     let resumed = history[0].content[0].as_any().downcast_ref::<Pin>();
     assert_eq!(resumed, Some(&pin), "history: {history:?}");
+}
+
+#[tokio::test]
+async fn a_block_that_would_not_load_again_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = JsonlJournal::open(dir.path().join("journal.jsonl")).await.unwrap();
+    // JSON has no NaN: it is written as `null`, which is not an `f64`.
+    let pin = Pin { lat: f64::NAN, lon: 0.0 };
+    let message = Arc::new(Message { role: Role::User, content: vec![Box::new(pin)] });
+    let agent = harness_core::AgentId::new();
+    let event = harness_core::event::MessageAppended { agent, message, usage: None, stop: None };
+    let error = journal.append(&[Arc::new(event.into())]).await.unwrap_err().to_string();
+    assert!(error.contains("would not load again"), "got: {error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
