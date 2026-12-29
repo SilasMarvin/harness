@@ -783,7 +783,8 @@ async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_h
     // A few dozen tokens by estimate; the rest of what the provider counted is what the history
     // does not hold, such as tool schemas. When that alone reaches the trigger, a summary of so
     // little would not help.
-    for (input_tokens, summarized) in [(9_990, true), (0, false), (50_000, false), (u64::MAX, false)]
+    for (input_tokens, summarized) in
+        [(9_990, true), (0, false), (50_000, false), (u64::MAX, false)]
     {
         let summarizer = Arc::new(ScriptedProvider::new([Step::text("summary")]));
         let usage = Usage { input_tokens, output_tokens: 10, ..Default::default() };
@@ -918,11 +919,7 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
             max_summary_bytes: "Final summary.".len(),
             ..config(Arc::new(ScriptedProvider::new([Step::text("provider reply")])), 0)
         })
-        .layer_model(Arc::new(ResponseShape {
-            content,
-            stop,
-            role: Role::Assistant,
-        }));
+        .layer_model(Arc::new(ResponseShape { content, stop, role: Role::Assistant }));
         let handle = harness
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(AcceptReasonedSummary))

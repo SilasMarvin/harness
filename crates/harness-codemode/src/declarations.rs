@@ -678,7 +678,6 @@ fn pascal_case(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hegel::generators as gs;
     use std::sync::Arc;
 
     use async_trait::async_trait;
@@ -689,6 +688,7 @@ mod tests {
     use harness_core::ToolOutput;
     use harness_core::ToolSpec;
     use harness_core::ToolValue;
+    use hegel::generators as gs;
     use serde_json::Value;
     use serde_json::json;
 
@@ -1147,7 +1147,8 @@ declare const tools: {
             definitions[format!("d{len}")] = json!({"type": "string"});
             let schema = with(json!({"$ref": "#/definitions/d0"}), definitions);
             let actual = declare("t", schema.clone(), Some(schema));
-            let types = if declared { ("{ p: TD0; }", "{ p: TD02; }") } else { ("unknown", "unknown") };
+            let types =
+                if declared { ("{ p: TD0; }", "{ p: TD02; }") } else { ("unknown", "unknown") };
             let call = format!("  t(args: {}): Promise<{}>;", types.0, types.1);
             assert!(actual.contains(&call), "{}", &actual[actual.len() - 500..]);
             assert_eq!(actual.contains("type TD99 = Array<TD100>;"), declared);
@@ -1160,7 +1161,10 @@ declare const tools: {
             (0..2000).map(|i| (format!("property{i}"), json!({"type": "string"}))).collect();
         let output = json!({"type": "object", "properties": huge});
         let actual = declare("t", json!({"type": "object"}), Some(output));
-        assert!(actual.contains("  t(args?: Record<string, unknown>): Promise<unknown>;"), "{actual}");
+        assert!(
+            actual.contains("  t(args?: Record<string, unknown>): Promise<unknown>;"),
+            "{actual}"
+        );
     }
 
     /// A schema up to `depth` levels deep that may refer to the definitions `a`, `b` and `c`.

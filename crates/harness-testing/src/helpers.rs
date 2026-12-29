@@ -30,7 +30,9 @@ pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
             match block {
                 Block::ToolUse(ToolUse { id, .. }) => {
                     if role != Role::Assistant {
-                        return Err(format!("message {i}, a {role:?} message, has tool use {id:?}"));
+                        return Err(format!(
+                            "message {i}, a {role:?} message, has tool use {id:?}"
+                        ));
                     }
                     if !open.insert(id) {
                         return Err(format!("message {i} repeats tool use id {id:?}"));

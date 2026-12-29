@@ -383,10 +383,7 @@ mod tests {
             (json!({"items": string}), json!([null])),
             (string.clone(), json!(null)),
             (json!({"properties": {"a": string}, "minProperties": 1}), json!({"a": null})),
-            (
-                json!({"properties": {"a": string, "b": string}}),
-                json!({"a": null, "b": 1}),
-            ),
+            (json!({"properties": {"a": string, "b": string}}), json!({"a": null, "b": 1})),
         ] {
             assert!(!accepts(&schema, &input), "{schema} accepts {input}");
         }

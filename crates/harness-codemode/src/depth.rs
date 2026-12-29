@@ -1,5 +1,5 @@
-//! How deep the JSON a tool built in memory nests. Cloning, serializing or dropping a value recurses
-//! as deep as it nests, and running out of stack aborts the process.
+//! How deep the JSON a tool built in memory nests. Cloning, serializing or dropping a value
+//! recurses as deep as it nests, and running out of stack aborts the process.
 
 use harness_core::Block;
 use harness_core::Part;
@@ -43,10 +43,9 @@ fn block_fits(block: &Block, levels: usize) -> bool {
             Block::ToolResult(result) => {
                 levels > 1 && result.content.iter().all(|block| block_fits(block, levels - 2))
             }
-            Block::Text(_)
-            | Block::Image(_)
-            | Block::Thinking(_)
-            | Block::RedactedThinking(_) => true,
+            Block::Text(_) | Block::Image(_) | Block::Thinking(_) | Block::RedactedThinking(_) => {
+                true
+            }
         }
 }
 
@@ -59,7 +58,10 @@ mod tests {
     use super::*;
 
     fn nested(levels: usize) -> Value {
-        (0..levels).fold(json!(1), |inner, i| if i % 2 == 0 { json!([inner]) } else { json!({"a": inner}) })
+        (0..levels).fold(
+            json!(1),
+            |inner, i| if i % 2 == 0 { json!([inner]) } else { json!({"a": inner}) },
+        )
     }
 
     #[test]

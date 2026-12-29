@@ -326,8 +326,18 @@ async fn offline_runtime_fixtures() -> Result<()> {
 async fn a_run_waiting_on_a_tool_call_can_be_stopped() -> Result<()> {
     let vm = Arc::new(Vm::new(fixture_limits())?);
     for case in [
-        Case{name:"host_deadline",source:"await tools.slow({});".into(),error:true,options:json!({"timeout_ms":100})},
-        Case{name:"timeout_keeps_output",source:"text('before'); console.log('logged'); await tools.slow({});".into(),error:true,options:json!({"timeout_ms":100})},
+        Case {
+            name: "host_deadline",
+            source: "await tools.slow({});".into(),
+            error: true,
+            options: json!({"timeout_ms":100}),
+        },
+        Case {
+            name: "timeout_keeps_output",
+            source: "text('before'); console.log('logged'); await tools.slow({});".into(),
+            error: true,
+            options: json!({"timeout_ms":100}),
+        },
     ] {
         run_case(vm.clone(), case).await?;
     }
@@ -584,10 +594,7 @@ async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> 
     }
     handle.cancel();
     ensure!(
-        matches!(
-            tokio::time::timeout(GUARD, handle.join()).await?,
-            Err(Error::Cancelled)
-        ),
+        matches!(tokio::time::timeout(GUARD, handle.join()).await?, Err(Error::Cancelled)),
         "CPU cancel did not settle"
     );
     ensure!(
@@ -656,10 +663,7 @@ async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() 
     tokio::time::timeout(GUARD, trace.slow_entered.notified()).await?;
     tokio::time::timeout(GUARD, harness.shutdown()).await?;
     ensure!(
-        matches!(
-            tokio::time::timeout(GUARD, handle.join()).await?,
-            Err(Error::ShutDown)
-        ),
+        matches!(tokio::time::timeout(GUARD, handle.join()).await?, Err(Error::ShutDown)),
         "runtime shutdown lost its cause"
     );
     ensure!(trace.active.load(Ordering::SeqCst) == 0, "shutdown left host work running");
@@ -872,11 +876,8 @@ async fn a_large_webassembly_stack_leaves_room_for_the_host() -> Result<()> {
          if (deep++ === 0) text({nested}); throw e; }} }}; try {{ f(0); }} catch {{}} return deep > 0;"
     );
     for max_wasm_stack in [2 << 20, 8 << 20] {
-        let limits = VmLimits {
-            max_wasm_stack,
-            max_qjs_stack: VmLimits::MAX_QJS_STACK,
-            ..fixture_limits()
-        };
+        let limits =
+            VmLimits { max_wasm_stack, max_qjs_stack: VmLimits::MAX_QJS_STACK, ..fixture_limits() };
         let code = common::code_tool(Arc::new(Vm::new(limits)?), vec![]).build()?;
         let out = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await?;
         ensure!(common::body(&out).contains("true"), "{}", common::body(&out));
@@ -937,8 +938,16 @@ async fn json_nested_too_deep_is_an_error_the_program_can_catch() -> Result<()> 
     let nest = "const nest = n => { let v = []; for (let i = 1; i < n; i++) v = [v]; return v; };";
     for (levels, source, expected) in [
         (127, "return typeof await tools.nests({levels: N});", "object"),
-        (128, "return typeof await tools.nests({levels: N});", "result nests more than 127 levels deep"),
-        (128, "return await tools.nests({levels: N, fail: true});", "failure value nests more than 127"),
+        (
+            128,
+            "return typeof await tools.nests({levels: N});",
+            "result nests more than 127 levels deep",
+        ),
+        (
+            128,
+            "return await tools.nests({levels: N, fail: true});",
+            "failure value nests more than 127",
+        ),
         (126, "return typeof await tools.nests({deep: nest(N)});", "object"),
         (127, "return typeof await tools.nests({deep: nest(N)});", "arguments are not valid JSON"),
         (5000, "return typeof await tools.nests({deep: nest(N)});", "call stack exhausted"),
