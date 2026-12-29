@@ -10,7 +10,8 @@ use harness_core::Event;
 use harness_core::Journal;
 use harness_core::Record;
 
-/// A [`Journal`] that keeps records in memory.
+/// A [`Journal`] that keeps records in memory, for as long as it lives, and shares the events with
+/// whoever appended them. It takes and refuses what a durable journal does.
 #[derive(Default)]
 pub struct MemoryJournal {
     records: Mutex<Vec<Record>>,
@@ -48,9 +49,10 @@ impl MemoryJournal {
 
 #[async_trait]
 impl Journal for MemoryJournal {
-    /// Fails with [`Error::Journal`], storing nothing, for an event that is not durable or that
-    /// belongs to no agent, and with [`Error::AlreadyJournaled`] for a new agent's
-    /// `AgentSpawned` when it holds a record of that agent.
+    /// Fails with [`Error::Journal`], storing nothing, for an event that is not durable, that
+    /// belongs to no agent or that [`Event::to_json`] refuses, and with
+    /// [`Error::AlreadyJournaled`] for a new agent's `AgentSpawned` when a record it holds, or an
+    /// earlier one of `events`, belongs to that agent.
     async fn append(&self, events: &[Arc<Event>]) -> harness_core::Result<()> {
         for event in events {
             let refuse = |why: &str| {
@@ -65,12 +67,14 @@ impl Journal for MemoryJournal {
             if !event.is_durable() {
                 return Err(refuse("is not durable"));
             }
+            event.to_json()?;
         }
         let mut records = self.records.lock().unwrap();
-        for event in events {
+        for (i, event) in events.iter().enumerate() {
             if let Event::AgentSpawned(spawned) = &**event
                 && !spawned.resumed
-                && records.iter().any(|r| r.event.agent() == Some(spawned.agent))
+                && (records.iter().map(|r| &r.event).chain(&events[..i]))
+                    .any(|earlier| earlier.agent() == Some(spawned.agent))
             {
                 return Err(Error::AlreadyJournaled(spawned.agent));
             }
@@ -119,6 +123,25 @@ fn clone_record(r: &Record) -> Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::JournalStore;
+
+    struct Memory(Arc<MemoryJournal>);
+
+    #[async_trait]
+    impl JournalStore for Memory {
+        type Journal = MemoryJournal;
+        async fn open(&self) -> Arc<MemoryJournal> {
+            self.0.clone()
+        }
+        fn shared(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_does_what_a_journal_promises() {
+        crate::check_journal(|| Memory(Arc::new(MemoryJournal::new()))).await;
+    }
 
     #[test]
     fn memory_journal_refuses_events_that_are_not_durable_or_belong_to_no_agent() {

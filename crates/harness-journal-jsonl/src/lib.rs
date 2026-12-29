@@ -2,23 +2,56 @@
 //!
 //! A [`Journal`] that appends one JSON [`Record`] per line to a file.
 //!
-//! Every append is flushed and `fsync`ed before it returns, and completes even if its caller stops
-//! waiting. Opening the journal scans the file once to recover the next sequence number and an
-//! index of each agent's records, so [`Journal::load`] reads only that agent's lines. A final line
-//! without a newline is an append that never returned (the process died mid-write); opening
-//! truncates it. Records are never removed; `harness-journal-sqlite` can remove them.
+//! # What an append guarantees
+//!
+//! - **`Ok` means durable.** The events are written and `fsync`ed first, and the name of a file the
+//!   journal created is synced when it is opened. This is as strong as the file system's and the
+//!   device's own promise to have stored what they synced.
+//! - **All or nothing.** The records of an append of several events each say `"batch":[i,n]`,
+//!   record `i` of `n`. If the process or the machine stops during an append, the next open finds
+//!   either all of its events or none of them.
+//! - **Failure keeps nothing.** A failed append cuts the file back. If that fails too, the error
+//!   says so: the events stay invisible, and the next append retries the cut before it writes, but
+//!   opening the file again before then may find all of them.
+//! - **Cancel-safe.** Dropping an append's future while it waits for earlier appends keeps nothing;
+//!   after that the append completes.
+//!
+//! An append refuses an event [`Event::to_json`] refuses, so what is written loads again. It fails
+//! rather than write to a file that has been deleted (where the platform tells) or whose length
+//! another program changed. Records are never removed; `harness-journal-sqlite` can remove them.
+//!
+//! # Opening
+//!
+//! Opening reads the file once to recover the next sequence number and an index of each agent's
+//! records, so [`Journal::load`] reads only that agent's lines. It never changes a file that
+//! exists. What an append that never returned left at the end is ignored, and the next append
+//! removes it.
+//!
+//! Only damage a crash can leave is ignored: a last append cut short, or holding a hole that reads
+//! as zeros. A file that is not a journal, a line that is not a record, and damage that a later
+//! append follows all fail the open. Damage inside a line that is still JSON is not detected, or
+//! only when its record is loaded: records carry no checksum.
+//!
+//! # One journal at a time
 //!
 //! An open journal holds an exclusive advisory lock on its file, so no other `JsonlJournal`, in
-//! this process or another, can append to it at the same time. On macOS, a process spawned while
-//! the journal is closing its file can briefly share the lock, so reopening the file in that
-//! moment can be refused.
+//! this process or another, can open it, by any path or link. The operating system releases a
+//! crashed process's lock. Opening fails where file locks are not supported. Other programs can
+//! read the file at any time, and may see an append before it is durable.
+//!
+//! An open journal keeps using the file it opened, whatever happens to the path or the working
+//! directory.
 //!
 //! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the file already holds
 //! a record of that agent. Only one process can open the file, so this does not let several live
 //! processes claim ids; use the SQLite journal for that.
 
+mod recover;
+mod storage;
+
 use std::collections::HashMap;
-use std::io::SeekFrom;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,169 +65,108 @@ use harness_core::Event;
 use harness_core::Journal;
 use harness_core::Record;
 use harness_core::now_millis;
-use serde::Deserialize;
-use tokio::fs::File;
-use tokio::fs::OpenOptions;
-use tokio::io::AsyncBufReadExt;
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncSeekExt;
-use tokio::io::AsyncWriteExt;
-use tokio::io::BufReader;
 use tokio::sync::Mutex;
-use tokio::sync::OwnedMutexGuard;
+
+use crate::recover::Line;
+use crate::recover::Recovered;
+use crate::recover::recover;
+use crate::storage::Storage;
 
 /// A [`Journal`] backed by one JSON-lines file.
 pub struct JsonlJournal {
+    /// The path the journal was opened with, for errors only.
     path: PathBuf,
     state: Arc<Mutex<State>>,
 }
 
 struct State {
-    file: File,
+    storage: Arc<Storage>,
     /// Length of the file's acknowledged content; the write position.
     len: u64,
-    next_seq: u64,
+    /// Whether the file may hold anything after `len`, left by an append that did not finish.
+    torn: bool,
+    /// Whether the last acknowledged record has no newline.
+    unterminated: bool,
+    /// `None` once the largest sequence number is taken.
+    next_seq: Option<u64>,
     lines: HashMap<AgentId, Vec<Line>>,
-    /// Set when a failed append could not be rolled back, leaving the file's tail unknown.
-    poisoned: bool,
 }
 
-/// Byte range of one record, excluding its newline.
-#[derive(Clone, Copy)]
-struct Line {
-    offset: u64,
-    len: usize,
+/// Releases the file at once, unless an append whose future was dropped is still running: then
+/// that append does, as it ends. Appends and streams can own the state or its file a moment longer
+/// than they use it, so the lock does not wait for the last of them.
+impl Drop for JsonlJournal {
+    fn drop(&mut self) {
+        if let Ok(state) = self.state.try_lock() {
+            state.storage.unlock();
+        }
+    }
 }
 
-/// The fields of a record the index needs, read without decoding the event.
-#[derive(Deserialize)]
-struct Header {
-    seq: u64,
-    event: EventHeader,
-}
-
-#[derive(Deserialize)]
-struct EventHeader {
-    agent: AgentId,
+impl Drop for State {
+    fn drop(&mut self) {
+        self.storage.unlock();
+    }
 }
 
 impl JsonlJournal {
     /// Open the journal at `path`, creating it and its parent directories if needed. The file
     /// stays locked until the journal is dropped.
     ///
-    /// Fails if another journal holds the file open, a complete line is not a record, or sequence
-    /// numbers do not increase.
+    /// Fails, leaving the file as it was, if another journal holds it open, it is not a regular
+    /// file, a line is not a record, or sequence numbers do not increase; see the
+    /// [crate docs](crate#opening) for the damage it reads past.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .await?
-            .into_std()
-            .await;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(Error::Journal(format!(
+        let opening = path.clone();
+        let state = blocking(&path, move || {
+            let in_file = |e| Error::Journal(format!("{}: {e}", opening.display()));
+            let storage = Storage::open(&opening).map_err(in_file)?.ok_or_else(|| {
+                Error::Journal(format!(
                     "{}: journal is still open, in this process or another",
-                    path.display()
-                )));
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-        }
-        let mut file = File::from_std(file);
-
-        let mut lines: HashMap<AgentId, Vec<Line>> = HashMap::new();
-        let mut next_seq = 0;
-        let mut len = 0u64;
-        let mut torn = false;
-        {
-            let mut reader = BufReader::new(&mut file);
-            let mut buf = Vec::new();
-            let mut line_no = 0usize;
-            loop {
-                buf.clear();
-                let read = reader.read_until(b'\n', &mut buf).await?;
-                if read == 0 {
-                    break;
-                }
-                line_no += 1;
-                if buf.last() != Some(&b'\n') {
-                    torn = true;
-                    break;
-                }
-                let body = &buf[..buf.len() - 1];
-                let header: Header = serde_json::from_slice(body).map_err(|e| {
-                    Error::Journal(format!("{}: line {line_no}: {e}", path.display()))
-                })?;
-                if header.seq < next_seq {
-                    return Err(Error::Journal(format!(
-                        "{}: line {line_no}: sequence number {} after {}",
-                        path.display(),
-                        header.seq,
-                        next_seq - 1
-                    )));
-                }
-                next_seq = header.seq + 1;
-                lines
-                    .entry(header.event.agent)
-                    .or_default()
-                    .push(Line { offset: len, len: body.len() });
-                len += read as u64;
-            }
-        }
-        if torn {
-            file.set_len(len).await?;
-            file.sync_data().await?;
-        }
-        file.seek(SeekFrom::Start(len)).await?;
-
-        Ok(Self {
-            path,
-            state: Arc::new(Mutex::new(State { file, len, next_seq, lines, poisoned: false })),
+                    opening.display()
+                ))
+            })?;
+            let Recovered { len, torn, unterminated, next_seq, lines } =
+                recover(storage.file(), &opening)?;
+            let storage = Arc::new(storage);
+            Ok(State { storage, len, torn, unterminated, next_seq, lines })
         })
+        .await?;
+        Ok(Self { path, state: Arc::new(Mutex::new(state)) })
     }
 }
 
 #[async_trait]
 impl Journal for JsonlJournal {
-    /// Fails with [`Error::Journal`], appending nothing, for an event that is not durable or that
-    /// belongs to no agent.
+    /// See the [crate docs](crate#what-an-append-guarantees) for what this guarantees.
     ///
-    /// Cancel-safe: once the journal's lock is acquired, the write, `fsync`, and index update run
-    /// to completion on their own task even if this future is dropped.
+    /// Fails with [`Error::Journal`], appending nothing, for an event that is not durable, that
+    /// belongs to no agent, or that [`Event::to_json`] refuses, and once the largest sequence
+    /// number is taken.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
         if events.is_empty() {
             return Ok(());
         }
-        let events = events
-            .iter()
-            .map(|event| {
-                let refuse = |why: &str| {
-                    Error::Journal(format!(
-                        "{}: `{}` {why} and cannot be journaled",
-                        self.path.display(),
-                        event.tag()
-                    ))
-                };
-                let agent = event.agent().ok_or_else(|| refuse("belongs to no agent"))?;
-                if !event.is_durable() {
-                    return Err(refuse("is not durable"));
-                }
-                Ok((agent, event.clone()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let state = self.state.clone().lock_owned().await;
+        let mut encoded = Vec::with_capacity(events.len());
+        for event in events {
+            let refuse = |why: &str| {
+                Error::Journal(format!(
+                    "{}: `{}` {why} and cannot be journaled",
+                    self.path.display(),
+                    event.tag()
+                ))
+            };
+            let agent = event.agent().ok_or_else(|| refuse("belongs to no agent"))?;
+            if !event.is_durable() {
+                return Err(refuse("is not durable"));
+            }
+            let starts = matches!(&**event, Event::AgentSpawned(spawned) if !spawned.resumed);
+            encoded.push(Encoded { agent, starts, json: event.to_json()? });
+        }
+        let mut state = self.state.clone().lock_owned().await;
         let path = self.path.clone();
-        tokio::spawn(append_locked(state, path, events))
-            .await
-            .map_err(|e| Error::Journal(format!("{}: append failed: {e}", self.path.display())))?
+        blocking(&self.path, move || state.append(&path, &encoded)).await
     }
 
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>> {
@@ -218,25 +190,142 @@ impl Journal for JsonlJournal {
         let path = self.path.clone();
         let state = Arc::downgrade(&self.state);
         Box::pin(async_stream::try_stream! {
-            let state = open_state(&state, &path)?;
-            let lines = state.lock().await.lines.get(&agent).cloned().unwrap_or_default();
-            drop(state);
-            if lines.is_empty() {
-                return;
-            }
-            let mut file = File::open(&path).await?;
-            let mut buf = Vec::new();
-            for line in lines {
-                buf.resize(line.len, 0);
-                file.seek(SeekFrom::Start(line.offset)).await?;
-                file.read_exact(&mut buf).await?;
-                let record: Record = serde_json::from_slice(&buf).map_err(|e| {
-                    Error::Journal(format!("{}: record at byte {}: {e}", path.display(), line.offset))
-                })?;
-                yield record;
+            let (storage, lines) = {
+                let state = open_state(&state, &path)?;
+                let state = state.lock().await;
+                (state.storage.clone(), state.lines.get(&agent).cloned().unwrap_or_default())
+            };
+            for page in pages(&lines) {
+                let (storage, page, file) = (storage.clone(), page.to_vec(), path.clone());
+                let read = move || {
+                    Ok(page.iter().map(|line| read(&storage, &file, agent, *line)).collect())
+                };
+                let records: Vec<Result<Record, Error>> = blocking(&path, read).await?;
+                for record in records {
+                    yield record?;
+                }
             }
         })
     }
+}
+
+/// An event to append, as the JSON to store.
+struct Encoded {
+    agent: AgentId,
+    /// Whether it starts a new agent.
+    starts: bool,
+    json: String,
+}
+
+impl State {
+    fn append(&mut self, path: &Path, events: &[Encoded]) -> Result<(), Error> {
+        let fail = |why: String| Error::Journal(format!("{}: {why}", path.display()));
+        let mut earlier = HashSet::new();
+        for Encoded { agent, starts, .. } in events {
+            if *starts && (self.lines.contains_key(agent) || earlier.contains(agent)) {
+                return Err(Error::AlreadyJournaled(*agent));
+            }
+            earlier.insert(*agent);
+        }
+        let size = events.len() as u64;
+        let (first_seq, last_seq) = self
+            .next_seq
+            .and_then(|first| Some((first, first.checked_add(size - 1)?)))
+            .ok_or_else(|| fail("no sequence numbers are left".into()))?;
+
+        self.prepare().map_err(|e| fail(format!("nothing was appended: {e}")))?;
+
+        let ts_millis = now_millis();
+        let mut buf = String::new();
+        if self.unterminated {
+            buf.push('\n');
+        }
+        let mut lines = Vec::with_capacity(events.len());
+        for (seq, Encoded { agent, json, .. }) in (first_seq..=last_seq).zip(events) {
+            let start = buf.len();
+            let _ = write!(buf, "{{\"seq\":{seq},\"ts_millis\":{ts_millis},");
+            if size > 1 {
+                let _ = write!(buf, "\"batch\":[{},{size}],", seq - first_seq + 1);
+            }
+            let _ = write!(buf, "\"event\":{json}}}");
+            let line = Line { offset: self.len + start as u64, len: buf.len() - start };
+            lines.push((*agent, line));
+            buf.push('\n');
+        }
+
+        self.torn = true;
+        let written = self.storage.write_all_at(buf.as_bytes(), self.len);
+        if let Err(e) = written.and_then(|()| self.storage.sync()) {
+            return Err(match self.cut() {
+                Ok(()) => fail(format!("nothing was appended: {e}")),
+                Err(cut) => fail(format!(
+                    "append failed: {e}; removing it failed too, so opening the file again may \
+                     find its events: {cut}"
+                )),
+            });
+        }
+        self.torn = false;
+        self.unterminated = false;
+        self.len += buf.len() as u64;
+        self.next_seq = last_seq.checked_add(1);
+        for (agent, line) in lines {
+            self.lines.entry(agent).or_default().push(line);
+        }
+        Ok(())
+    }
+
+    /// Checks that the file is still the one this journal wrote, and removes what an append that
+    /// did not finish left at its end.
+    fn prepare(&mut self) -> std::io::Result<()> {
+        if self.storage.is_deleted()? {
+            return Err(std::io::Error::other("the file has been deleted"));
+        }
+        let len = self.storage.len()?;
+        if len < self.len || (len > self.len && !self.torn) {
+            return Err(std::io::Error::other(format!(
+                "another program changed the file: it is {len} bytes long, not {}; reopen the \
+                 journal",
+                self.len
+            )));
+        }
+        if self.torn { self.cut() } else { Ok(()) }
+    }
+
+    /// Cuts the file back to its acknowledged content. Durable before anything is written there
+    /// again, so that a crash cannot leave a new append joined to the end of an old one.
+    fn cut(&mut self) -> std::io::Result<()> {
+        self.storage.truncate(self.len)?;
+        self.torn = false;
+        Ok(())
+    }
+}
+
+/// `lines` in runs to read at once: at most 64 records, and more than one only up to 1 MiB.
+fn pages(mut lines: &[Line]) -> impl Iterator<Item = &[Line]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let fits = lines.iter().take(64).take_while(|line| {
+            bytes += line.len;
+            bytes <= 1 << 20
+        });
+        let (page, rest) = lines.split_at(fits.count().max(1).min(lines.len()));
+        lines = rest;
+        (!page.is_empty()).then_some(page)
+    })
+}
+
+fn read(storage: &Storage, path: &Path, agent: AgentId, line: Line) -> Result<Record, Error> {
+    let fail = |why: String| {
+        Error::Journal(format!("{}: record at byte {}: {why}", path.display(), line.offset))
+    };
+    let mut buf = vec![0; line.len];
+    storage.read_exact_at(&mut buf, line.offset).map_err(|e| fail(e.to_string()))?;
+    let json = std::str::from_utf8(&buf).map_err(|e| fail(e.to_string()))?;
+    let record = Record::from_json(json).map_err(|e| fail(e.to_string()))?;
+    if record.event.agent() != Some(agent) {
+        return Err(fail(format!("another program changed it: it is not agent {agent}'s")));
+    }
+    Ok(record)
 }
 
 /// The journal's state, unless the journal has been dropped. Streams hold the state weakly, so
@@ -245,61 +334,14 @@ fn open_state(state: &Weak<Mutex<State>>, path: &Path) -> Result<Arc<Mutex<State
     state.upgrade().ok_or_else(|| Error::Journal(format!("{}: journal closed", path.display())))
 }
 
-async fn append_locked(
-    mut state: OwnedMutexGuard<State>,
-    path: PathBuf,
-    events: Vec<(AgentId, Arc<Event>)>,
-) -> Result<(), Error> {
-    if state.poisoned {
-        return Err(Error::Journal(format!(
-            "{}: a failed append left the file in an unknown state; reopen the journal",
-            path.display()
-        )));
-    }
-
-    for (agent, event) in &events {
-        if matches!(&**event, Event::AgentSpawned(e) if !e.resumed)
-            && state.lines.contains_key(agent)
-        {
-            return Err(Error::AlreadyJournaled(*agent));
-        }
-    }
-
-    let ts_millis = now_millis();
-    let mut buf = Vec::new();
-    let mut appended = Vec::with_capacity(events.len());
-    for (seq, (agent, event)) in (state.next_seq..).zip(&events) {
-        let record = Record { seq, ts_millis, event: event.clone() };
-        let start = buf.len();
-        serde_json::to_writer(&mut buf, &record)?;
-        appended.push((*agent, Line { offset: state.len + start as u64, len: buf.len() - start }));
-        buf.push(b'\n');
-    }
-
-    if let Err(e) = write_durably(&mut state.file, &buf).await {
-        let len = state.len;
-        if rollback(&mut state.file, len).await.is_err() {
-            state.poisoned = true;
-        }
-        return Err(e.into());
-    }
-
-    state.len += buf.len() as u64;
-    state.next_seq += events.len() as u64;
-    for (agent, line) in appended {
-        state.lines.entry(agent).or_default().push(line);
-    }
-    Ok(())
+/// Runs `f` where it may block. It runs to its end even if this future is dropped.
+async fn blocking<T: Send + 'static>(
+    path: &Path,
+    f: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    let done = tokio::task::spawn_blocking(f).await;
+    done.map_err(|e| Error::Journal(format!("{}: {e}", path.display())))?
 }
 
-async fn write_durably(file: &mut File, buf: &[u8]) -> std::io::Result<()> {
-    file.write_all(buf).await?;
-    file.flush().await?;
-    file.sync_data().await
-}
-
-async fn rollback(file: &mut File, len: u64) -> std::io::Result<()> {
-    file.set_len(len).await?;
-    file.seek(SeekFrom::Start(len)).await?;
-    Ok(())
-}
+#[cfg(all(test, unix))]
+mod tests;
