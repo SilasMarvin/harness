@@ -998,6 +998,7 @@ dependencies = [
  "harness-middleware",
  "harness-policies",
  "harness-testing",
+ "hegeltest",
  "libc",
  "schemars",
  "serde",
