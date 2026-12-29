@@ -109,7 +109,7 @@ fn result_of(history: &[Arc<Message>], id: &str) -> (String, bool) {
     history
         .iter()
         .flat_map(|m| &m.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .find(|r| r.id == id)
         .map(|r| (render_text(&r.content), r.is_error))
         .unwrap_or_else(|| panic!("tool use {id} has no result"))

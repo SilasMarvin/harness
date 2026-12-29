@@ -14,7 +14,6 @@ use harness_core::NoopJournal;
 use harness_core::Part;
 use harness_core::Role;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::middleware::Middleware;
@@ -51,7 +50,7 @@ async fn run_one_call(
     let requests = provider.requests();
     let tool_msg = requests[1].messages.last().unwrap();
     assert_eq!(tool_msg.role, Role::Tool);
-    let result = tool_msg.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+    let result = tool_msg.content[0].as_tool_result().unwrap();
     (render_text(&result.content), result.is_error)
 }
 

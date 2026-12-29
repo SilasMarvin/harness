@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -21,7 +22,6 @@ use harness_core::Policy;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::middleware::ContextUpdate;
@@ -86,7 +86,7 @@ fn result_of(handle: &AgentHandle, id: &str) -> String {
         .history
         .iter()
         .flat_map(|m| &m.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .find(|r| r.id == id)
         .map(|r| render_text(&r.content));
     result.unwrap_or_else(|| panic!("tool use {id} has no result"))

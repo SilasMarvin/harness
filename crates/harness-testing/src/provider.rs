@@ -9,6 +9,7 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::future::Shared;
 use futures::stream::BoxStream;
+use harness_core::Block;
 use harness_core::Content;
 use harness_core::Delta;
 use harness_core::ModelRequest;
@@ -17,7 +18,6 @@ use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::StopReason;
-use harness_core::Text;
 use harness_core::ToolUse;
 use harness_core::Usage;
 use serde_json::Value;
@@ -211,7 +211,7 @@ impl Step {
             if streamed {
                 events.extend(text.chars().map(|c| ProviderEvent::Delta(Delta::Text(c.into()))));
             }
-            content.push(Box::new(Text { text }));
+            content.push(Block::text(text));
         }
         let stop = stop.unwrap_or(if tool_uses.is_empty() {
             StopReason::EndTurn
@@ -231,7 +231,7 @@ impl Step {
                 }));
             }
         }
-        content.extend(tool_uses.into_iter().map(|t| Box::new(t) as _));
+        content.extend(tool_uses.into_iter().map(Block::ToolUse));
         events.push(ProviderEvent::Done { content, stop, usage });
         events
     }

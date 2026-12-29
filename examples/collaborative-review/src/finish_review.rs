@@ -3,7 +3,6 @@ use harness_core::Message;
 use harness_core::Role;
 use harness_core::Tool;
 use harness_core::ToolError;
-use harness_core::ToolUse;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -44,7 +43,7 @@ pub fn extract_summary(last_assistant: &Message) -> Option<String> {
         return None;
     }
     for block in &last_assistant.content {
-        let Some(tu) = block.as_any().downcast_ref::<ToolUse>() else { continue };
+        let Some(tu) = block.as_tool_use() else { continue };
         if tu.name != "finish_review" {
             continue;
         }

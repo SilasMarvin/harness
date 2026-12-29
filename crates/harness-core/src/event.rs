@@ -21,7 +21,7 @@ use crate::provider::Usage;
 use crate::spawn::Lifetime;
 
 /// Durable: an agent was spawned or resumed.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSpawned {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -50,7 +50,7 @@ pub struct AgentSpawned {
 /// [`Session::checkpoint_context`](crate::Session::checkpoint_context). Resuming starts from the
 /// newest checkpoint and replays the messages appended after it. Earlier records stay in the
 /// journal unless a backend removes them; see [`Journal`](crate::Journal).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextCheckpoint {
     /// The owning agent.
     pub agent: AgentId,
@@ -81,7 +81,7 @@ impl ContextCheckpoint {
 }
 
 /// Durable: an agent's policy returned and the agent stopped running.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentFinished {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -108,7 +108,7 @@ where
 /// Telemetry: a model call is starting: a [`Session::call`](crate::Session::call) or a
 /// [`Session::sample`](crate::Session::sample). Every call then ends with exactly one
 /// [`ModelCallCompleted`] or [`ModelCallFailed`].
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCallStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -123,7 +123,7 @@ pub struct ModelCallStarted {
 /// runs the terminal again, so a new attempt within one call means the deltas streamed since the
 /// call's previous attempt were discarded. A middleware that answers without calling the
 /// provider, such as a cache hit, makes no attempt.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelAttemptStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -137,7 +137,7 @@ pub struct ModelAttemptStarted {
 
 /// Telemetry: an attempt reported by [`ModelAttemptStarted`] failed. Its streamed deltas are void;
 /// a middleware may retry with a new attempt.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelAttemptFailed {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -150,7 +150,7 @@ pub struct ModelAttemptFailed {
 }
 
 /// Telemetry: a piece of streamed model reasoning.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinkingDelta {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -161,7 +161,7 @@ pub struct ThinkingDelta {
 }
 
 /// Telemetry: a piece of streamed model text.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextDelta {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -173,7 +173,7 @@ pub struct TextDelta {
 
 /// Telemetry: a piece of a tool use's input as the model streams it. The tool use's input in the
 /// appended reply is authoritative.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolInputDelta {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -188,7 +188,7 @@ pub struct ToolInputDelta {
 }
 
 /// Durable: a message was appended to an agent's history.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageAppended {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -208,7 +208,7 @@ pub struct MessageAppended {
 /// interrupt left in the history, in one append and after it: the `cancelled` results of the tool
 /// calls it stopped, the reply it cut off, and its note. A resumed agent with nothing appended
 /// after it reads as interrupted ([`Session::is_interrupted`](crate::Session::is_interrupted)).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInterrupted {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -224,7 +224,7 @@ pub struct AgentInterrupted {
 ///
 /// [`Session::dispatch`]: crate::Session::dispatch
 /// [`Cx::invoke_tool`]: crate::Cx::invoke_tool
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallStarted {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -241,7 +241,7 @@ pub struct ToolCallStarted {
 
 /// Telemetry: a tool call finished, successfully or not. For a call answering the model its
 /// result was appended; an invoked call's result went to its caller.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallCompleted {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -252,7 +252,6 @@ pub struct ToolCallCompleted {
     /// What the tool returned, or the error text when `is_error`: for a call answering the
     /// model, the content of its tool result. An invoked call dropped before it finished reads
     /// `cancelled`.
-    #[serde(deserialize_with = "crate::content::deserialize_content")]
     pub content: Content,
     /// Whether the result is an error.
     pub is_error: bool,
@@ -283,7 +282,7 @@ pub enum ToolCallOrigin {
 /// Durable: a model call succeeded. A [`Session::call`](crate::Session::call) journals it right
 /// after its reply's [`MessageAppended`], in the same append; a
 /// [`Session::sample`](crate::Session::sample) journals it alone, and appends no reply.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCallCompleted {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -301,7 +300,7 @@ pub struct ModelCallCompleted {
 
 /// Telemetry: a model call failed or was cancelled, and appended nothing, except an interrupted
 /// [`Session::call`](crate::Session::call)'s cut-off reply.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCallFailed {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -316,7 +315,7 @@ pub struct ModelCallFailed {
 
 /// Telemetry: a delivery queued in an agent's inbox was discarded without being handled, though
 /// its `send` had succeeded. A request's sender also learns of it from its failed `request`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryDropped {
     /// The agent whose inbox held the delivery: the recipient.
     pub agent: AgentId,
@@ -350,7 +349,7 @@ pub enum DropReason {
 /// `dropped` events were discarded from its queue since it last received one of these. The queue
 /// drops telemetry before any durable event, oldest first, so the dropped events need not be
 /// contiguous: events it receives next may have been emitted before some of them.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lagged {
     /// Number of events discarded.
     pub dropped: u64,
@@ -368,7 +367,7 @@ pub trait CustomEvent: Serialize + DeserializeOwned + Send + Sync + 'static {
 
 /// A [`CustomEvent`] an agent sent: telemetry from [`Cx::emit`](crate::Cx::emit), or durable from
 /// [`Cx::record`](crate::Cx::record).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Custom {
     /// The agent the event belongs to.
     pub agent: AgentId,
@@ -389,7 +388,7 @@ impl Custom {
 
 /// An event whose tag this build does not know. It serializes back to the JSON it was read from,
 /// with its tag first and its other fields in their original order. It is durable.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownEvent {
     pub(crate) agent: Option<AgentId>,
     tag: String,

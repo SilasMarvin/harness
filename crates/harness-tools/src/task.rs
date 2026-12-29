@@ -188,6 +188,7 @@ mod tests {
 
     use async_trait::async_trait;
     use harness_core::AgentHandle;
+    use harness_core::Block;
     use harness_core::CancelCause;
     use harness_core::Content;
     use harness_core::Cx;
@@ -199,7 +200,6 @@ mod tests {
     use harness_core::Outcome;
     use harness_core::Policy;
     use harness_core::Session;
-    use harness_core::Text;
     use harness_core::Thinking;
     use harness_core::ToolValue;
     use harness_core::middleware::Middleware;
@@ -444,7 +444,7 @@ mod tests {
             .messages
             .iter()
             .flat_map(|m| &m.content)
-            .filter_map(|b| b.as_any().downcast_ref::<harness_core::ToolResult>())
+            .filter_map(Block::as_tool_result)
             .map(|r| {
                 let output: serde_json::Value =
                     serde_json::from_str(&harness_core::render_text(&r.content)).unwrap();
@@ -511,9 +511,9 @@ mod tests {
         async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             *self.0.lock().unwrap() = Some(session.cx().agent_id());
             let content: Content = vec![
-                Box::new(Thinking { text: "private".into(), signature: None }),
-                Box::new(Text { text: "done".into() }),
-                Box::new(Json { value: json!({"passed": 3}) }),
+                Block::Thinking(Thinking { text: "private".into(), signature: None }),
+                Block::text("done"),
+                Block::Json(Json { value: json!({"passed": 3}) }),
             ];
             Ok(Arc::new(Message::new(Role::Assistant, content)))
         }
@@ -619,7 +619,6 @@ mod tests {
         use harness_core::Event;
         use harness_core::Journal;
         use harness_core::Lineage;
-        use harness_core::ToolResult;
         use harness_core::ToolUse;
         use harness_core::event::AgentFinished;
         use harness_core::event::AgentSpawned;
@@ -663,7 +662,7 @@ mod tests {
             let id = AgentId::new();
             let call =
                 ToolUse { id: "t1".into(), name: "task".into(), input: json!({"prompt": "p"}) };
-            let calling = Message { role: Role::Assistant, content: vec![Box::new(call)] };
+            let calling = Message { role: Role::Assistant, content: vec![Block::ToolUse(call)] };
             let messages = vec![Message::user("go"), calling];
             journal_agent(journal, id, Lineage::root(), None, messages, None).await;
             id
@@ -690,10 +689,7 @@ mod tests {
             assert_eq!(handle.join().await.unwrap().text(), "done");
             harness.shutdown().await;
             let request = &provider.requests()[0];
-            let result = request.messages.last().unwrap().content[0]
-                .as_any()
-                .downcast_ref::<ToolResult>()
-                .unwrap();
+            let result = request.messages.last().unwrap().content[0].as_tool_result().unwrap();
             assert_eq!(result.id, "t1");
             (render_text(&result.content), result.is_error)
         }

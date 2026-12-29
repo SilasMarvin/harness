@@ -54,7 +54,7 @@ macro_rules! events {
         /// journaled before the agent proceeds; every other event is telemetry, sent to
         /// subscribers best-effort and never journaled. An extension's events travel as
         /// [`Custom`](crate::event::Custom).
-        #[derive(Debug, Serialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
         #[serde(tag = "event")]
         #[non_exhaustive]
         pub enum Event {

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use futures::stream::StreamExt;
 use futures::stream::{self};
+use harness_core::Block;
 use harness_core::Delta;
 use harness_core::Image;
 use harness_core::Message;
@@ -18,13 +19,11 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
 use harness_core::Role;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
-use harness_core::UnknownBlock;
 use serde_json::json;
 
 use crate::Anthropic;
@@ -259,8 +258,8 @@ fn user_image_emits_base64_source_block() {
     let req = request(vec![Arc::new(Message {
         role: Role::User,
         content: vec![
-            Box::new(Text { text: "what is this?".into() }),
-            Box::new(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+            Block::text("what is this?"),
+            Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
         ],
     })]);
     let wire = p.build_wire(&req).unwrap();
@@ -305,7 +304,7 @@ fn tool_use_survives_round_trip() {
     let p = provider();
     let req = request(vec![Arc::new(Message {
         role: Role::Assistant,
-        content: vec![Box::new(ToolUse {
+        content: vec![Block::ToolUse(ToolUse {
             id: "c1".into(),
             name: "search".into(),
             input: json!({"q": "rust"}),
@@ -325,10 +324,10 @@ fn tool_result_emits_tool_use_id_with_is_error() {
     let p = provider();
     let req = request(vec![Arc::new(Message {
         role: Role::Tool,
-        content: vec![Box::new(ToolResult {
+        content: vec![Block::ToolResult(ToolResult {
             id: "c1".into(),
             is_error: true,
-            content: vec![Box::new(Text { text: "boom".into() })],
+            content: vec![Block::text("boom")],
         })],
     })]);
     let wire = p.build_wire(&req).unwrap();
@@ -345,7 +344,7 @@ fn thinking_block_with_signature_serializes_signature_top_level() {
     let p = provider();
     let req = request(vec![Arc::new(Message {
         role: Role::Assistant,
-        content: vec![Box::new(Thinking {
+        content: vec![Block::Thinking(Thinking {
             text: "considering options".into(),
             signature: Some("sig-abc".into()),
         })],
@@ -489,7 +488,7 @@ async fn assembler_stitches_partial_json_into_tool_use() {
     };
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 1);
-    let tu = content[0].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
+    let tu = content[0].as_tool_use().expect("tool_use block");
     assert_eq!(tu.id, "toolu_1");
     assert_eq!(tu.name, "get_weather");
     assert_eq!(tu.input, json!({"location": "NYC"}));
@@ -541,10 +540,10 @@ async fn assembler_streams_thinking_deltas_and_captures_signature() {
     assert_eq!(text_deltas, ["answer"]);
     let content = done.expect("Done event");
     assert_eq!(content.len(), 2);
-    let thinking = content[0].as_any().downcast_ref::<Thinking>().expect("thinking block");
+    let thinking = content[0].as_thinking().expect("thinking block");
     assert_eq!(thinking.text, "Hmm, maybe");
     assert_eq!(thinking.signature.as_deref(), Some("sig-zzz"));
-    let text = content[1].as_any().downcast_ref::<Text>().expect("text block");
+    let text = content[1].as_text().expect("text block");
     assert_eq!(text.text, "answer");
 }
 
@@ -587,18 +586,9 @@ async fn assembler_drains_text_deltas_with_helper() {
     assert_eq!(chunks.join(""), "abcdef");
 }
 
-/// A block type no provider knows.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct Custom;
-
-#[typetag::serde(name = "anthropic_test_custom")]
-impl harness_core::Block for Custom {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn clone_box(&self) -> Box<dyn harness_core::Block> {
-        Box::new(self.clone())
-    }
+/// An application's block, which no provider knows.
+fn custom() -> Block {
+    Block::Custom(harness_core::Custom::new("test.custom", json!({})).unwrap())
 }
 
 fn tool_result(id: &str, content: harness_core::Content) -> Arc<Message> {
@@ -614,7 +604,7 @@ fn assert_unsupported(req: ModelRequest, needle: &str) {
 
 #[test]
 fn tool_message_is_sent_with_user_role() {
-    let req = request(vec![tool_result("c1", vec![Box::new(Text { text: "ok".into() })])]);
+    let req = request(vec![tool_result("c1", vec![Block::text("ok")])]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["messages"][0]["role"], "user");
     assert_eq!(v["messages"][0]["content"][0]["type"], "tool_result");
@@ -623,7 +613,7 @@ fn tool_message_is_sent_with_user_role() {
 #[test]
 fn json_tool_result_is_sent_as_its_json_text() {
     let json = harness_core::Json { value: json!({"sum": 5}) };
-    let req = request(vec![tool_result("c1", vec![Box::new(json)])]);
+    let req = request(vec![tool_result("c1", vec![Block::Json(json)])]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     let content = &v["messages"][0]["content"][0]["content"][0];
     assert_eq!(content["type"], "text");
@@ -632,10 +622,8 @@ fn json_tool_result_is_sent_as_its_json_text() {
 
 #[test]
 fn consecutive_user_role_messages_are_sent_unmerged() {
-    let req = request(vec![
-        tool_result("c1", vec![Box::new(Text { text: "ok".into() })]),
-        Arc::new(Message::user("next")),
-    ]);
+    let req =
+        request(vec![tool_result("c1", vec![Block::text("ok")]), Arc::new(Message::user("next"))]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     let msgs = v["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 2);
@@ -666,7 +654,7 @@ fn empty_assistant_message_is_omitted() {
 fn redacted_thinking_lowers_to_wire_block() {
     let req = request(vec![Arc::new(Message {
         role: Role::Assistant,
-        content: vec![Box::new(RedactedThinking { data: "opaque".into() })],
+        content: vec![Block::RedactedThinking(RedactedThinking { data: "opaque".into() })],
     })]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(
@@ -679,22 +667,21 @@ fn redacted_thinking_lowers_to_wire_block() {
 fn non_text_system_block_is_unsupported() {
     let req = request(vec![Arc::new(Message {
         role: Role::System,
-        content: vec![Box::new(Image { media_type: "image/png".into(), data: "AAAA".into() })],
+        content: vec![Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() })],
     })]);
     assert_unsupported(req, "`image` block in a system message");
 }
 
 #[test]
 fn unknown_block_is_unsupported() {
-    let req =
-        request(vec![Arc::new(Message { role: Role::User, content: vec![Box::new(Custom)] })]);
-    assert_unsupported(req, "`anthropic_test_custom` block in a message");
+    let req = request(vec![Arc::new(Message { role: Role::User, content: vec![custom()] })]);
+    assert_unsupported(req, "`test.custom` block in a message");
 }
 
 #[test]
 fn non_media_tool_result_block_is_unsupported() {
     let nested = ToolUse { id: "x".into(), name: "y".into(), input: json!({}) };
-    let req = request(vec![tool_result("c1", vec![Box::new(nested)])]);
+    let req = request(vec![tool_result("c1", vec![Block::ToolUse(nested)])]);
     assert_unsupported(req, "`tool_use` block in a tool result");
 }
 
@@ -704,8 +691,7 @@ async fn unsupported_request_errors_without_sending() {
 
     // Nothing listens on port 1: a request that reached the network would fail with `Transport`.
     let p = provider_at("http://127.0.0.1:1");
-    let req =
-        request(vec![Arc::new(Message { role: Role::User, content: vec![Box::new(Custom)] })]);
+    let req = request(vec![Arc::new(Message { role: Role::User, content: vec![custom()] })]);
     let err = stream_error(p.complete(req)).await;
     assert_eq!(err.kind, ProviderErrorKind::Unsupported);
 }
@@ -849,7 +835,7 @@ async fn assembler_assembles_redacted_thinking() {
     ];
     events.extend(stop_events("end_turn").into_iter().skip(1));
     let (content, _, _) = done(assemble(sse_stream(events))).await;
-    let block = content[0].as_any().downcast_ref::<RedactedThinking>().expect("redacted_thinking");
+    let block = content[0].as_redacted_thinking().expect("redacted_thinking");
     assert_eq!(block.data, "opaque");
 }
 
@@ -863,7 +849,7 @@ async fn assembler_keeps_start_input_when_no_json_deltas_follow() {
     ];
     events.extend(stop_events("tool_use").into_iter().skip(1));
     let (content, _, _) = done(assemble(sse_stream(events))).await;
-    let tu = content[0].as_any().downcast_ref::<ToolUse>().expect("tool_use");
+    let tu = content[0].as_tool_use().expect("tool_use");
     assert_eq!(tu.input, json!({}));
 }
 
@@ -894,7 +880,7 @@ async fn assembler_keeps_unknown_blocks_and_sends_them_back_verbatim() {
     assert!(tool_input_deltas(&received).is_empty(), "{received:?}");
     let (content, _, _) = done(stream::iter(received)).await;
     assert_eq!(content.len(), 3);
-    let server_use = content[0].as_any().downcast_ref::<UnknownBlock>().expect("unknown block");
+    let server_use = content[0].as_custom().expect("custom block");
     assert_eq!(server_use.tag(), "server_tool_use");
     assert_eq!(server_use.data()["input"], json!({"query": "rust"}));
 
@@ -1026,7 +1012,7 @@ async fn assembler_skips_unknown_event_types() {
         sse(r#"{"type":"message_stop"}"#),
     ];
     let (content, _, _) = done(assemble(sse_stream(events))).await;
-    assert_eq!(content[0].as_any().downcast_ref::<Text>().expect("text").text, "hi");
+    assert_eq!(content[0].as_text().expect("text").text, "hi");
 }
 
 #[tokio::test]
@@ -1049,7 +1035,7 @@ async fn assembler_skips_unknown_delta_types() {
     ];
     let (content, _, _) = done(assemble(sse_stream(events))).await;
     assert_eq!(content.len(), 1);
-    assert_eq!(content[0].as_any().downcast_ref::<Text>().expect("text").text, "hi!");
+    assert_eq!(content[0].as_text().expect("text").text, "hi!");
 }
 
 #[test]
@@ -1099,7 +1085,7 @@ async fn assembler_keeps_input_that_is_not_an_object_as_the_raw_string() {
     for raw in [r#"{"text": "unterminated"#, "[1, 2]"] {
         let start = json!({"type": "tool_use", "id": "t", "name": "echo", "input": {}});
         let (content, _, _) = done(assemble(sse_stream(tool_use_events(start, raw)))).await;
-        let tu = content[0].as_any().downcast_ref::<ToolUse>().expect("tool_use");
+        let tu = content[0].as_tool_use().expect("tool_use");
         assert_eq!(tu.input, json!(raw), "{raw}");
     }
 }
@@ -1119,8 +1105,10 @@ async fn assembler_errors_on_a_tool_use_without_an_id() {
 fn raw_tool_input_is_sent_wrapped_in_an_object() {
     let raw = r#"{"text": "unterminated"#;
     let tu = ToolUse { id: "t".into(), name: "echo".into(), input: json!(raw) };
-    let req =
-        request(vec![Arc::new(Message { role: Role::Assistant, content: vec![Box::new(tu)] })]);
+    let req = request(vec![Arc::new(Message {
+        role: Role::Assistant,
+        content: vec![Block::ToolUse(tu)],
+    })]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["messages"][0]["content"][0]["input"], json!({"raw_arguments": raw}));
 }
@@ -1148,20 +1136,20 @@ fn disable_thinking_is_sent_as_thinking_disabled() {
     assert_unsupported(req, "`thinking`");
 }
 
-fn assistant(blocks: Vec<Box<dyn harness_core::Block>>) -> Arc<Message> {
+fn assistant(blocks: Vec<harness_core::Block>) -> Arc<Message> {
     Arc::new(Message { role: Role::Assistant, content: blocks })
 }
 
-fn call(id: &str) -> Box<dyn harness_core::Block> {
-    Box::new(ToolUse { id: id.into(), name: "now".into(), input: json!({}) })
+fn call(id: &str) -> harness_core::Block {
+    Block::ToolUse(ToolUse { id: id.into(), name: "now".into(), input: json!({}) })
 }
 
-fn signed_thinking() -> Box<dyn harness_core::Block> {
-    Box::new(Thinking { text: "hmm".into(), signature: Some("sig".into()) })
+fn signed_thinking() -> harness_core::Block {
+    Block::Thinking(Thinking { text: "hmm".into(), signature: Some("sig".into()) })
 }
 
 fn ok() -> harness_core::Content {
-    vec![Box::new(Text { text: "ok".into() })]
+    vec![Block::text("ok")]
 }
 
 /// The `thinking` field `messages` are sent with under `thinking`.
@@ -1201,7 +1189,8 @@ fn manual_thinking_is_dropped_for_a_tool_loop_that_began_without_it() {
         tool_result("b", ok()),
     ];
     assert_eq!(thinking_sent(manual.clone(), interleaved), manual);
-    let redacted: Box<dyn harness_core::Block> = Box::new(RedactedThinking { data: "x".into() });
+    let redacted: harness_core::Block =
+        Block::RedactedThinking(RedactedThinking { data: "x".into() });
     let redacted = vec![q(), assistant(vec![redacted, call("a")]), tool_result("a", ok())];
     assert_eq!(thinking_sent(manual.clone(), redacted), manual);
     let after_an_earlier_turn = vec![

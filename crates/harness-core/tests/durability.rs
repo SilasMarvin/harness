@@ -18,6 +18,7 @@ use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Events;
@@ -348,7 +349,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
     let results: Vec<(String, String, bool)> = history
         .iter()
         .flat_map(|message| &message.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
         .collect();
     assert_eq!(
@@ -393,7 +394,7 @@ async fn cancel_before_a_call_starts_still_answers_it() {
     let results: Vec<(String, String)> = history
         .iter()
         .flat_map(|message| &message.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .map(|r| (r.id.clone(), render_text(&r.content)))
         .collect();
     assert_eq!(
@@ -719,11 +720,11 @@ fn tool_uses(ids: &[&str]) -> Message {
     let content = ids
         .iter()
         .map(|id| {
-            Box::new(harness_core::ToolUse {
+            harness_core::Block::ToolUse(harness_core::ToolUse {
                 id: (*id).into(),
                 name: "echo".into(),
                 input: json!({}),
-            }) as Box<dyn harness_core::Block>
+            })
         })
         .collect();
     Message { role: harness_core::Role::Assistant, content }
@@ -943,7 +944,7 @@ async fn resume_answers_tool_uses_left_unanswered_by_a_crash() {
             .unwrap()
             .content
             .iter()
-            .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+            .filter_map(Block::as_tool_result)
             .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
             .collect();
         let expected: Vec<(String, String, bool)> =
@@ -1301,11 +1302,11 @@ fn calls(uses: &[(&str, &str)]) -> Message {
     let content = uses
         .iter()
         .map(|(id, name)| {
-            Box::new(harness_core::ToolUse {
+            harness_core::Block::ToolUse(harness_core::ToolUse {
                 id: (*id).into(),
                 name: (*name).into(),
                 input: json!({}),
-            }) as Box<dyn harness_core::Block>
+            })
         })
         .collect();
     Message { role: harness_core::Role::Assistant, content }
@@ -1352,7 +1353,7 @@ async fn a_resume_answers_unanswered_calls_with_what_their_tools_recover() {
         .unwrap()
         .content
         .iter()
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
         .collect();
     assert_eq!(repaired[0], ("a".into(), "from the journal".into(), false));

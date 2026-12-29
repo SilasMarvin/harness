@@ -10,6 +10,7 @@ use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Error;
@@ -22,7 +23,6 @@ use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
-use harness_core::Text;
 use harness_core::event::DropReason;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::Next;
@@ -32,7 +32,7 @@ use harness_core::render_text;
 use harness_testing::ScriptedProvider;
 
 fn text(t: &str) -> Content {
-    vec![Box::new(Text { text: t.into() })]
+    vec![Block::text(t)]
 }
 
 fn agent(policy: impl Policy + 'static) -> Agent {
@@ -781,10 +781,10 @@ impl Policy for Serve {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         while let Ok(delivery) = session.recv().await {
-            let content = harness_core::clone_content(delivery.content());
+            let content = delivery.content().clone();
             session.push(Message::new(harness_core::Role::User, content)).await?;
             let answer = run_turn(session).await?;
-            session.cx().reply(&delivery, harness_core::clone_content(&answer.content))?;
+            session.cx().reply(&delivery, answer.content.clone())?;
         }
         Ok(Arc::new(Message::assistant("")))
     }

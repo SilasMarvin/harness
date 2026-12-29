@@ -18,6 +18,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use crate::agent::Agent;
 use crate::agent::AgentHandle;
 use crate::cancel::CancelScope;
+use crate::content::Block;
 use crate::content::Message;
 use crate::content::Role;
 use crate::content::ToolResult;
@@ -248,11 +249,15 @@ fn unanswered(agent: AgentId, history: &[Arc<Message>]) -> Result<Vec<ToolUse>> 
             )));
         }
         for block in &message.content {
-            let any = block.as_any();
-            if let Some(tool_use) = any.downcast_ref::<ToolUse>() {
-                pending.push(tool_use.clone());
-            } else if let Some(result) = any.downcast_ref::<ToolResult>() {
-                pending.retain(|tool_use| tool_use.id != result.id);
+            match block {
+                Block::ToolUse(tool_use) => pending.push(tool_use.clone()),
+                Block::ToolResult(result) => pending.retain(|tool_use| tool_use.id != result.id),
+                Block::Text(_)
+                | Block::Image(_)
+                | Block::Json(_)
+                | Block::Thinking(_)
+                | Block::RedactedThinking(_)
+                | Block::Custom(_) => {}
             }
         }
     }

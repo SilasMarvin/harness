@@ -22,7 +22,7 @@ use crate::subscription::Event;
 /// One journaled event. The journal assigns `seq` and `ts_millis` when it appends the event.
 ///
 /// An unknown event tag loads as [`Event::Unknown`]; any other malformed record is an error.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// Position in the journal: opaque and increasing within one journal, possibly with gaps,
     /// from no promised starting value.

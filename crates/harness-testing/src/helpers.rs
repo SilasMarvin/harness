@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use harness_core::Block;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Message;
@@ -26,24 +27,30 @@ pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
         }
         let mut results = 0;
         for block in &message.content {
-            let block = block.as_any();
-            if let Some(ToolUse { id, .. }) = block.downcast_ref() {
-                if role != Role::Assistant {
-                    return Err(format!("message {i}, a {role:?} message, has tool use {id:?}"));
+            match block {
+                Block::ToolUse(ToolUse { id, .. }) => {
+                    if role != Role::Assistant {
+                        return Err(format!("message {i}, a {role:?} message, has tool use {id:?}"));
+                    }
+                    if !open.insert(id) {
+                        return Err(format!("message {i} repeats tool use id {id:?}"));
+                    }
                 }
-                if !open.insert(id) {
-                    return Err(format!("message {i} repeats tool use id {id:?}"));
+                Block::ToolResult(ToolResult { id, .. }) => {
+                    if role != Role::Tool {
+                        return Err(format!("message {i}, a {role:?} message, has result {id:?}"));
+                    }
+                    if !open.remove(id.as_str()) {
+                        return Err(format!("message {i} has result {id:?}, which is not open"));
+                    }
+                    results += 1;
                 }
-            } else if let Some(ToolResult { id, .. }) = block.downcast_ref() {
-                if role != Role::Tool {
-                    return Err(format!(
-                        "message {i}, a {role:?} message, has a result for {id:?}"
-                    ));
-                }
-                if !open.remove(id.as_str()) {
-                    return Err(format!("message {i} has a result for {id:?}, which is not open"));
-                }
-                results += 1;
+                Block::Text(_)
+                | Block::Image(_)
+                | Block::Json(_)
+                | Block::Thinking(_)
+                | Block::RedactedThinking(_)
+                | Block::Custom(_) => {}
             }
         }
         if role == Role::Tool && results == 0 {
@@ -136,13 +143,15 @@ fn http_request_complete(read: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use harness_core::ToolResult;
+
     use super::*;
 
     fn uses(ids: &[&str]) -> Arc<Message> {
         let content = ids
             .iter()
             .map(|id| {
-                Box::new(ToolUse {
+                Block::ToolUse(ToolUse {
                     id: (*id).into(),
                     name: "t".into(),
                     input: serde_json::json!({}),
@@ -161,7 +170,7 @@ mod tests {
     }
 
     fn with_role(role: Role, message: &Message) -> Arc<Message> {
-        Arc::new(Message { role, content: message.content.iter().map(|b| b.clone_box()).collect() })
+        Arc::new(Message { role, content: message.content.clone() })
     }
 
     #[test]
@@ -196,8 +205,8 @@ mod tests {
             (vec![with_role(Role::Tool, &uses(&["a"]))], "has tool use"),
             (vec![user, results(&["a"])], "not open"),
             (vec![uses(&["a"]), results(&["a", "a"])], "not open"),
-            (vec![with_role(Role::User, &results(&["a"]))], "has a result"),
-            (vec![with_role(Role::Assistant, &results(&["a"]))], "has a result"),
+            (vec![with_role(Role::User, &results(&["a"]))], "has result"),
+            (vec![with_role(Role::Assistant, &results(&["a"]))], "has result"),
             (vec![uses(&["a"]), empty.clone(), results(&["a"])], "has no result"),
             (vec![empty], "has no result"),
         ] {

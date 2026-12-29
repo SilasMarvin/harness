@@ -170,16 +170,16 @@ async fn outputs_become_values_and_values_content() {
     assert!(matches!(&value, ToolValue::Json(Value::String(text)) if text == "plain"));
     assert_eq!(Fixed(String::new()).output_schema(), json!({"type": "string"}));
     let content = value.into_content();
-    assert_eq!(content[0].as_any().downcast_ref::<Text>().unwrap().text, "plain");
+    assert_eq!(content[0].as_text().unwrap().text, "plain");
 
     let value = value_of(42).await.unwrap();
     assert!(matches!(&value, ToolValue::Json(number) if number == &json!(42)));
-    assert_eq!(value.into_content()[0].as_any().downcast_ref::<Json>().unwrap().value, json!(42));
+    assert_eq!(value.into_content()[0].as_json().unwrap().value, json!(42));
 
     let image = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
     let value = value_of(image.clone()).await.unwrap();
     let ToolValue::Block(block) = &value else { panic!("an image is a block") };
-    assert_eq!(block.as_any().downcast_ref::<Image>(), Some(&image));
+    assert_eq!(block.as_image(), Some(&image));
     assert_eq!(
         value.to_json().unwrap(),
         json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="})
@@ -190,8 +190,8 @@ async fn outputs_become_values_and_values_content() {
     assert_eq!(list.to_json().unwrap()[1], json!({"b": 1}));
     let content = list.into_content();
     assert_eq!(content.len(), 3);
-    assert!(content[0].as_any().is::<Text>() && content[1].as_any().is::<Json>());
-    assert!(content[2].as_any().is::<Image>());
+    assert!(content[0].as_text().is_some() && matches!(content[1], Block::Json(_)));
+    assert!(matches!(content[2], Block::Image(_)));
 }
 
 /// Fails to serialize.
@@ -267,15 +267,11 @@ async fn a_failed_call_shows_the_model_its_content() {
     harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
     harness.shutdown().await;
     let request = &provider.requests()[1];
-    let result = request
-        .messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .find_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        .unwrap();
+    let result =
+        request.messages.iter().flat_map(|m| &m.content).find_map(Block::as_tool_result).unwrap();
     assert!(result.is_error);
-    assert_eq!(result.content[0].as_any().downcast_ref::<Text>().unwrap().text, "it broke");
-    assert!(result.content[1].as_any().is::<Image>());
+    assert_eq!(result.content[0].as_text().unwrap().text, "it broke");
+    assert!(matches!(result.content[1], Block::Image(_)));
 }
 
 /// Serializes differently from how it deserializes.
@@ -366,10 +362,10 @@ fn runtime_errors_stop_a_call_only_when_it_was_cancelled_or_shut_down() {
 
 #[test]
 fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
-    let value = ToolValue::Block(Box::new(Text { text: "hi".into() }));
+    let value = ToolValue::Block(Block::text("hi"));
     assert_eq!(value.to_json().unwrap(), json!({"type": "text", "text": "hi"}));
     assert_eq!(value.to_string(), "hi");
-    let json = ToolValue::Block(Box::new(Json { value: json!({"a": 1}) }));
+    let json = ToolValue::Block(Block::Json(Json { value: json!({"a": 1}) }));
     assert_eq!(json.to_string(), ToolValue::Json(json!({"a": 1})).to_string());
     let png = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
     let image = ToolValue::from(png.clone());
@@ -378,7 +374,7 @@ fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
         json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="})
     );
     assert_eq!(image.to_string(), "");
-    assert!(image.into_content()[0].as_any().is::<Image>());
+    assert!(matches!(image.into_content()[0], Block::Image(_)));
     let parts = ToolValue::Parts(vec![Part::text("a"), png.into(), Part::text("b")]);
     assert_eq!(parts.to_string(), "a\nb");
 }

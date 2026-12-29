@@ -348,12 +348,12 @@ async fn recent_suffix_extends_over_parallel_tool_results_and_preserves_all_syst
         Arc::new(Message::new(
             Role::Assistant,
             vec![
-                Box::new(ToolUse {
+                Block::ToolUse(ToolUse {
                     id: "a".into(),
                     name: "tool".into(),
                     input: serde_json::json!({}),
                 }),
-                Box::new(ToolUse {
+                Block::ToolUse(ToolUse {
                     id: "b".into(),
                     name: "tool".into(),
                     input: serde_json::json!({}),
@@ -638,32 +638,26 @@ impl Policy for PreserveImages {
         assert_eq!(request.messages[0].text(), "trusted");
         assert!(request.messages.iter().any(|m| m.text() == "later system"));
         let latest = &request.messages[request.messages.len() - 2];
-        assert_eq!(
-            latest.content[1].as_any().downcast_ref::<Image>().unwrap().data,
-            "RECENT_NATIVE_PAYLOAD"
-        );
+        assert_eq!(latest.content[1].as_image().unwrap().data, "RECENT_NATIVE_PAYLOAD");
         Ok(Arc::new(Message::assistant("preserved")))
     }
 }
 #[tokio::test]
 async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images_are_verbatim() {
     let image = || {
-        Box::new(Image { media_type: "image/png".into(), data: "OLD_NATIVE_PAYLOAD".repeat(10000) })
-            as Box<dyn Block>
+        Block::Image(Image {
+            media_type: "image/png".into(),
+            data: "OLD_NATIVE_PAYLOAD".repeat(10000),
+        })
     };
     let seed = vec![
         Arc::new(Message::new(
             Role::User,
-            vec![
-                Box::new(Text {
-                    text: "captured at 2026-10-02T12:00:00Z; compare this later".into(),
-                }),
-                image(),
-            ],
+            vec![Block::text("captured at 2026-10-02T12:00:00Z; compare this later"), image()],
         )),
         Arc::new(Message::new(
             Role::Assistant,
-            vec![Box::new(ToolUse {
+            vec![Block::ToolUse(ToolUse {
                 id: "a".into(),
                 name: "image source".into(),
                 input: serde_json::json!({}),
@@ -674,7 +668,7 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
             is_error: false,
             content: vec![
                 image(),
-                Box::new(ToolResult {
+                Block::ToolResult(ToolResult {
                     id: "nested".into(),
                     is_error: false,
                     content: vec![image()],
@@ -685,8 +679,8 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
         Arc::new(Message::new(
             Role::User,
             vec![
-                Box::new(Text { text: "current picture".into() }),
-                Box::new(Image {
+                Block::text("current picture"),
+                Block::Image(Image {
                     media_type: "image/png".into(),
                     data: "RECENT_NATIVE_PAYLOAD".into(),
                 }),
@@ -817,7 +811,7 @@ struct ResponseShape {
 impl Middleware<ModelCall> for ResponseShape {
     async fn handle(&self, input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
         let mut outcome = next.run(input).await?;
-        outcome.message = Arc::new(Message::new(self.role, clone_content(&self.content)));
+        outcome.message = Arc::new(Message::new(self.role, self.content.clone()));
         outcome.stop = self.stop.clone();
         Ok(outcome)
     }
@@ -836,31 +830,26 @@ impl Policy for AcceptReasonedSummary {
         assert!(summary.text().ends_with("summary."));
         assert!(!summary.text().contains("PRIVATE_REASONING"));
         assert!(!summary.text().contains("OPAQUE_REASONING"));
-        assert!(summary.content.iter().all(|b| b.as_any().is::<Text>()));
+        assert!(summary.content.iter().all(|b| b.as_text().is_some()));
         Ok(Arc::new(Message::assistant("accepted")))
     }
 }
 #[tokio::test]
 async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
     let thinking = || {
-        Box::new(Thinking {
+        Block::Thinking(Thinking {
             text: "PRIVATE_REASONING".repeat(100),
             signature: Some("opaque-signature".into()),
-        }) as Box<dyn Block>
+        })
     };
     let redacted =
-        || Box::new(RedactedThinking { data: "OPAQUE_REASONING".repeat(100) }) as Box<dyn Block>;
-    let text = || Box::new(Text { text: "Final summary.".into() }) as Box<dyn Block>;
+        || Block::RedactedThinking(RedactedThinking { data: "OPAQUE_REASONING".repeat(100) });
+    let text = || Block::text("Final summary.");
     let cases: Vec<(Content, &str)> = vec![
         (vec![thinking(), text()], "Final summary."),
         (vec![redacted(), text()], "Final summary."),
         (
-            vec![
-                thinking(),
-                Box::new(Text { text: "Final".into() }),
-                redacted(),
-                Box::new(Text { text: "summary.".into() }),
-            ],
+            vec![thinking(), Block::text("Final"), redacted(), Block::text("summary.")],
             "Final\nsummary.",
         ),
     ];
@@ -904,23 +893,18 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
             .unwrap();
         assert_eq!(result.text(), expected);
         assert_eq!(result.content.len(), 1);
-        assert!(result.content[0].as_any().is::<Text>());
+        assert!(result.content[0].as_text().is_some());
         harness.shutdown().await;
     }
 }
 #[tokio::test]
 async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
-    let thinking = || {
-        Box::new(Thinking { text: "PRIVATE_REASONING".into(), signature: None }) as Box<dyn Block>
-    };
-    let text = || Box::new(Text { text: "Final summary.".into() }) as Box<dyn Block>;
+    let thinking =
+        || Block::Thinking(Thinking { text: "PRIVATE_REASONING".into(), signature: None });
+    let text = || Block::text("Final summary.");
     let cases: Vec<(Content, StopReason, Role)> = vec![
         (vec![thinking()], StopReason::EndTurn, Role::Assistant),
-        (
-            vec![thinking(), Box::new(Text { text: "  ".into() })],
-            StopReason::EndTurn,
-            Role::Assistant,
-        ),
+        (vec![thinking(), Block::text("  ")], StopReason::EndTurn, Role::Assistant),
         (vec![thinking(), text()], StopReason::MaxTokens, Role::Assistant),
         (vec![thinking(), text()], StopReason::Refusal, Role::Assistant),
         (vec![thinking(), text()], StopReason::EndTurn, Role::User),
@@ -928,7 +912,7 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
             vec![
                 thinking(),
                 text(),
-                Box::new(ToolUse {
+                Block::ToolUse(ToolUse {
                     id: "x".into(),
                     name: "never execute".into(),
                     input: serde_json::json!({}),
@@ -941,13 +925,13 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
             vec![
                 thinking(),
                 text(),
-                Box::new(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+                Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
             ],
             StopReason::EndTurn,
             Role::Assistant,
         ),
         (
-            vec![thinking(), Box::new(Text { text: "Final summary. too large".into() })],
+            vec![thinking(), Block::text("Final summary. too large")],
             StopReason::EndTurn,
             Role::Assistant,
         ),
