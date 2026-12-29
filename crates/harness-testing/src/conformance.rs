@@ -202,8 +202,12 @@ fn every_event(agent: AgentId) -> Vec<Arc<Event>> {
         "event": "message_appended", "agent": agent,
         "message": {"role": "user", "content": [{"type": "conformance_gone", "x": [1]}]},
     });
+    // About a third of all floats change unless their JSON is parsed exactly.
+    let floats = (1..100_u64).map(|i| f64::from_bits(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+    let floats: Vec<f64> = floats.filter(|float| float.is_finite()).collect();
     vec![
         spawned(agent, false),
+        note(agent, json!(floats)),
         message(agent, "newlines \n\r\u{2028}, \0, \"quotes\", \\ and 日本語 🦀"),
         message(agent, ""),
         event(MessageAppended {

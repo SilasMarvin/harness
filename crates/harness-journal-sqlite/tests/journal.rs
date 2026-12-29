@@ -853,6 +853,21 @@ async fn dropping_a_journal_releases_its_agents() {
 }
 
 #[tokio::test]
+async fn an_unfinished_stream_does_not_keep_a_dropped_journals_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let (a, b) = (open(&path).await, open(&path).await);
+    let id = AgentId::new();
+    a.append(&[spawned(id), event(id)]).await.unwrap();
+    let mut streams = [a.load(id), a.load_resume(id), a.scan(0)];
+    for stream in &mut streams {
+        stream.next().await.unwrap().unwrap();
+    }
+    drop(a);
+    b.append(&[resumed(id)]).await.unwrap();
+}
+
+#[tokio::test]
 async fn of_concurrent_new_agents_at_one_id_exactly_one_is_journaled() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");

@@ -106,3 +106,14 @@ async fn dropping_the_journal_unlocks_a_file_another_handle_still_shares() {
     drop(journal);
     JsonlJournal::open(&path).await.unwrap();
 }
+
+#[tokio::test]
+async fn dropping_the_journal_unlocks_a_file_whose_state_is_still_owned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    // As a finished append does between releasing the state and letting go of it.
+    let _owned = journal.state.clone();
+    drop(journal);
+    JsonlJournal::open(&path).await.unwrap();
+}

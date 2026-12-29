@@ -581,7 +581,7 @@ impl SqliteJournal {
         from: u64,
         agent: Option<AgentId>,
     ) -> BoxStream<'static, Result<Record, Error>> {
-        let (inner, owners) = (self.inner.clone(), self.owners.clone());
+        let (inner, path) = (self.inner.clone(), self.owners.path.clone());
         Box::pin(async_stream::try_stream! {
             let upper = run(inner.clone(), |_, db| head_of(db)).await?;
             let mut next = Some(from);
@@ -597,7 +597,7 @@ impl SqliteJournal {
                 .await?;
                 // Fewer than a page are the last ones.
                 next = page.get(PAGE - 1).and_then(|row| row.seq.checked_add(1));
-                for record in decode(page, &owners).await? {
+                for record in decode(page, &path).await? {
                     yield record?;
                 }
             }
@@ -622,12 +622,13 @@ fn rows(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec
     rows.collect::<Result<_, _>>().map_err(error)
 }
 
-/// The records `rows` hold. One that does not decode is an error naming it, in its place.
-async fn decode(rows: Vec<Row>, owners: &Arc<Owners>) -> Result<Vec<Result<Record, Error>>, Error> {
-    let owners = owners.clone();
+/// The records `rows` hold. One that does not decode is an error naming it, in its place. Takes the
+/// database's path and not the journal's `Owners`, which a stream must not keep alive.
+async fn decode(rows: Vec<Row>, path: &Path) -> Result<Vec<Result<Record, Error>>, Error> {
+    let path = path.to_path_buf();
     let decode = move |Row { seq, ts_millis, event }| match Event::from_json(&event) {
         Ok(event) => Ok(Record { seq, ts_millis, event: Arc::new(event) }),
-        Err(e) => Err(error(format!("{}: record {seq}: {e}", owners.path.display()))),
+        Err(e) => Err(error(format!("{}: record {seq}: {e}", path.display()))),
     };
     tokio::task::spawn_blocking(move || rows.into_iter().map(decode).collect()).await.map_err(error)
 }
@@ -751,7 +752,7 @@ impl Journal for SqliteJournal {
     }
 
     fn load_resume(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
-        let (inner, owners) = (self.inner.clone(), self.owners.clone());
+        let (inner, path) = (self.inner.clone(), self.owners.path.clone());
         Box::pin(async_stream::try_stream! {
             // One statement reads one committed state: the checkpoint it finds cannot be removed
             // before the records after it are read.
@@ -766,7 +767,7 @@ impl Journal for SqliteJournal {
                 )
             })
             .await?;
-            for record in decode(resume, &owners).await? {
+            for record in decode(resume, &path).await? {
                 yield record?;
             }
         })

@@ -92,7 +92,17 @@ struct State {
     lines: HashMap<AgentId, Vec<Line>>,
 }
 
-/// Unfinished streams share the storage, so the lock is released here and not with the file.
+/// Releases the file at once, unless an append whose future was dropped is still running: then
+/// that append does, as it ends. Appends and streams can own the state or its file a moment longer
+/// than they use it, so the lock does not wait for the last of them.
+impl Drop for JsonlJournal {
+    fn drop(&mut self) {
+        if let Ok(state) = self.state.try_lock() {
+            state.storage.unlock();
+        }
+    }
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         self.storage.unlock();
