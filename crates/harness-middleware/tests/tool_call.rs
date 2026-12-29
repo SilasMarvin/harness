@@ -365,6 +365,49 @@ async fn schema_validation_reads_null_for_an_optional_property_as_absent() {
     }
 }
 
+/// Returns its input nested `.0` arrays deep.
+struct Nests(usize);
+
+#[async_trait]
+impl DynTool for Nests {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "nests".into(),
+            description: "Nests.".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, input: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        Ok(ToolValue::Json((0..self.0).fold(input, |inner, _| Value::Array(vec![inner]))))
+    }
+}
+
+/// 127 levels is the most `serde_json` parses.
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_validation_refuses_json_nested_too_deep() {
+    for (input, levels, expected) in [
+        (126, 0, None),
+        (127, 0, Some("invalid input for tool `nests`:\n- /: it nests more than 127 levels deep")),
+        (1, 125, None),
+        (1, 126, Some("its result nests more than 127 levels deep")),
+        (1, 1_000_000, Some("its result nests more than 127 levels deep")),
+    ] {
+        let input = (1..input).fold(json!([]), |inner, _| Value::Array(vec![inner]));
+        let (text, is_error) = run_one_call(
+            vec![Arc::new(Nests(levels))],
+            Arc::new(SchemaValidation::new()),
+            "nests",
+            json!({"a": input}),
+        )
+        .await;
+        assert_eq!(is_error, expected.is_some(), "{text}");
+        assert!(text.contains(expected.unwrap_or("[")), "{text}");
+    }
+}
+
 /// Declares the input schema `{"properties": {}}`, which has no root `type`.
 struct Untyped;
 

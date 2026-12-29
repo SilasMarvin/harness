@@ -24,6 +24,10 @@ use parking_lot::RwLock;
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
+use crate::depth::MAX_DEPTH;
+use crate::depth::fits;
+use crate::depth::tool_value_fits;
+
 /// Validates each tool call's input against the input schema its [`ToolSet`] shows the model, and
 /// its result against the tool's output schema. It is for a [`DynTool`] whose schemas are known
 /// only at run time, which nothing else checks, and for constraints serde does not check, such as
@@ -41,6 +45,9 @@ use serde_json::Value;
 /// [`output_schema`](harness_core::DynTool::output_schema), as a program calling the tool
 /// receives it ([`ToolValue::to_json`]); a result that does not fails the call, listing the
 /// violations the same way.
+///
+/// Input, results and schemas that nest more than 127 levels deep, the most `serde_json` parses,
+/// fail the call too: running out of stack on one would abort the process.
 ///
 /// Validators are compiled on first use and cached by tool name. A tool of the same name with a
 /// different schema gets its own validator, so one instance can be shared by agents whose tool
@@ -119,6 +126,12 @@ fn output_validator(
 const MAX_SCHEMA_DEPTH: usize = 256;
 
 fn compile(name: &str, which: &str, schema: &Value) -> Result<Arc<Validator>, ToolError> {
+    if !fits(schema, MAX_DEPTH) {
+        return Err(ToolError::message(format!(
+            "tool `{name}` has an invalid {which} schema: it nests more than {MAX_DEPTH} levels \
+             deep"
+        )));
+    }
     if depth(schema) > MAX_SCHEMA_DEPTH {
         return Err(ToolError::message(format!(
             "tool `{name}` has an invalid {which} schema: with its `$ref`s followed, it nests more \
@@ -264,6 +277,13 @@ impl Middleware<ToolCall> for SchemaValidation {
             return next.run(req).await;
         };
         let name = req.name.clone();
+        if !fits(&req.input, MAX_DEPTH) {
+            // Dropping it recurses as deep as it nests.
+            std::mem::forget(req.input);
+            return Err(ToolError::message(format!(
+                "invalid input for tool `{name}`:\n- /: it nests more than {MAX_DEPTH} levels deep"
+            )));
+        }
         let input = validator(&self.inputs, &name, "input", &spec.input_schema)?;
         if let Some(errors) = violations(&input, &req.input)
             && !accepts_without_nulls(&input, &req.input, &mut { MAX_TRIES })
@@ -273,6 +293,13 @@ impl Middleware<ToolCall> for SchemaValidation {
         let output = output_validator(&self.outputs, &name, &tool)?;
         let value = next.run(req).await?;
         // The tool has already run, so these are its faults, not the caller's to retry.
+        if !tool_value_fits(&value, MAX_DEPTH) {
+            std::mem::forget(value);
+            return Err(ToolError::message(format!(
+                "tool `{name}` ran, but its result nests more than {MAX_DEPTH} levels deep; this \
+                 is a bug in the tool"
+            )));
+        }
         let json = value.to_json().map_err(|e| {
             ToolError::message(format!(
                 "tool `{name}` ran, but its result cannot be serialized: {e}; this is a bug in \

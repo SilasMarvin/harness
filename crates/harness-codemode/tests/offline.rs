@@ -903,6 +903,91 @@ async fn invalid_inputs_are_reported_as_such() -> Result<()> {
     Ok(())
 }
 
+/// An array nested `levels` deep.
+fn nested(levels: usize) -> Value {
+    (1..levels).fold(json!([]), |inner, _| Value::Array(vec![inner]))
+}
+
+/// Succeeds, or fails, with JSON nested as deep as its input says.
+struct Nests;
+#[async_trait]
+impl DynTool for Nests {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "nests".into(),
+            description: "Nests.".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, input: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        let value = ToolValue::Json(nested(input["levels"].as_u64().unwrap_or(1) as usize));
+        if input["fail"] == true { Err(ToolError::Failed(value)) } else { Ok(value) }
+    }
+}
+
+/// 127 levels is the most `serde_json` parses.
+#[tokio::test]
+async fn json_nested_too_deep_is_an_error_the_program_can_catch() -> Result<()> {
+    let code = common::code_tool(Arc::new(Vm::new(fixture_limits())?), vec![Arc::new(Nests)]);
+    let code = code.build()?;
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let nest = "const nest = n => { let v = []; for (let i = 1; i < n; i++) v = [v]; return v; };";
+    for (levels, source, expected) in [
+        (127, "return typeof await tools.nests({levels: N});", "object"),
+        (128, "return typeof await tools.nests({levels: N});", "result nests more than 127 levels deep"),
+        (128, "return await tools.nests({levels: N, fail: true});", "failure value nests more than 127"),
+        (126, "return typeof await tools.nests({deep: nest(N)});", "object"),
+        (127, "return typeof await tools.nests({deep: nest(N)});", "arguments are not valid JSON"),
+        (5000, "return typeof await tools.nests({deep: nest(N)});", "call stack exhausted"),
+        // The guest makes text of what it outputs, so the host parses a string.
+        (128, "text(nest(N));", "[[[["),
+        (128, "return nest(N);", "[[[["),
+        (128, "image(nest(N));", "output is not valid JSON"),
+    ] {
+        let source = format!("{nest}\n{}", source.replace('N', &levels.to_string()));
+        let result = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await;
+        let text = match &result {
+            Ok(value) => common::body(value),
+            Err(error) => error.to_string(),
+        };
+        ensure!(text.contains(expected), "{levels} levels: {source}: {text}");
+    }
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn a_schema_nested_too_deep_is_refused() -> Result<()> {
+    struct Deep(&'static str);
+    #[async_trait]
+    impl DynTool for Deep {
+        fn spec(&self) -> ToolSpec {
+            let levels = if self.0 == "input" { 1_000_000 } else { 1 };
+            let input_schema = json!({"type": "object", "default": null});
+            let mut spec = ToolSpec { name: "deep".into(), description: "".into(), input_schema };
+            spec.input_schema["default"] = nested(levels);
+            spec
+        }
+        fn output_schema(&self) -> Value {
+            nested(if self.0 == "output" { 1_000_000 } else { 1 })
+        }
+        async fn invoke(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+            Err(ToolError::message("never called"))
+        }
+    }
+    let vm = Arc::new(Vm::new(fixture_limits())?);
+    for which in ["input", "output"] {
+        let error = common::code_tool(vm.clone(), vec![Arc::new(Deep(which))]).build().err();
+        let error = error.expect("refused").to_string();
+        let expected = format!("tool `deep` has an {which} schema that nests more than 127");
+        ensure!(error.starts_with(&expected), "{error}");
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn results_a_program_never_read_are_reported() -> Result<()> {
     let trace = Arc::new(Trace::default());
