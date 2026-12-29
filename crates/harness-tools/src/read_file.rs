@@ -21,7 +21,7 @@ use crate::error::invalid_arguments;
 // Description adapted from Pi; see THIRD_PARTY_NOTICES.
 fn description(options: &ReadFileOptions) -> String {
     format!(
-        "Read the contents of a regular UTF-8 text file of at most {}. Returns text with one-based line numbers; offset is zero-based. Output is truncated to {} lines or {}, whichever is hit first, plus a continuation footer. Use offset/limit for large files. If a line is partially returned, its omitted text cannot be retrieved by advancing offset.",
+        "Read the contents of a regular UTF-8 text file of at most {}. Returns text with one-based line numbers; offset is zero-based. Output is truncated to {} lines or {}, whichever is hit first, plus a continuation footer. Use offset/limit for large files. A line too long for a page of its own is cut, and the rest of it cannot be read.",
         crate::byte_size(options.files.max_file_bytes),
         options.max_lines,
         crate::byte_size(options.max_output_bytes as u64),
@@ -32,8 +32,7 @@ fn description(options: &ReadFileOptions) -> String {
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_LIMIT: usize = 2000;
-/// Appended in-line when a line doesn't fit in the remaining byte
-/// budget; the page ends after the partial line.
+/// Ends a line too long for a page of its own, which is all its page shows.
 const LINE_TRUNCATED_SUFFIX: &str = "… [line truncated, output cap hit]";
 
 /// What `read_file` takes.
@@ -191,9 +190,9 @@ fn format_page(
         let line_len = formatted_line_len(lineno, raw);
         let remaining = max_output_bytes.saturating_sub(out.len());
         if line_len > remaining {
-            // The line does not fit the remaining byte budget. Emit its prefix and the
-            // truncation marker if the marker fits, then stop: the byte cap is hard.
-            if emit_partial_line(&mut out, lineno, raw, remaining) {
+            // The next page shows the line whole, unless no page can.
+            if out.is_empty() {
+                emit_partial_line(&mut out, lineno, raw, remaining);
                 actual_end = lineno;
             }
             byte_capped = true;
@@ -208,13 +207,13 @@ fn format_page(
     } else if byte_capped {
         writeln!(
             &mut out,
-            "(showing lines {}–{actual_end} of {line_count}; output cap of {max_output_bytes} bytes hit — pass offset to continue)",
+            "(showing lines {}–{actual_end} of {line_count}; output cap of {max_output_bytes} bytes hit; pass offset {actual_end} to continue)",
             offset + 1,
         )
     } else if actual_end < line_count {
         writeln!(
             &mut out,
-            "(showing lines {}–{actual_end} of {line_count}; pass offset to continue)",
+            "(showing lines {}–{actual_end} of {line_count}; pass offset {actual_end} to continue)",
             offset + 1,
         )
     } else {
@@ -234,29 +233,13 @@ fn formatted_line_len(lineno: usize, content: &str) -> usize {
     6.max(decimal_digits(lineno)) + "→".len() + content.len() + 1
 }
 
-/// Emit a partial-line render for `raw` into `out` using at most
-/// `budget` bytes. Writes as much of `raw` as fits (sliced at a
-/// UTF-8 char boundary) followed by [`LINE_TRUNCATED_SUFFIX`] and a
-/// trailing `\n`. Returns `true` if anything was written; `false`
-/// when `budget` is too small to even hold the line prefix + marker
-/// + newline (caller must not advance `actual_end` in that case).
-fn emit_partial_line(out: &mut String, lineno: usize, raw: &str, budget: usize) -> bool {
+/// Appends to `out` as much of `raw` as fits in `budget` bytes with its line number and
+/// [`LINE_TRUNCATED_SUFFIX`].
+fn emit_partial_line(out: &mut String, lineno: usize, raw: &str, budget: usize) {
     let overhead = formatted_line_len(lineno, "") + LINE_TRUNCATED_SUFFIX.len();
-    if budget <= overhead {
-        return false;
-    }
-    let content_budget = budget - overhead;
-    let mut last_end = 0;
-    for (i, c) in raw.char_indices() {
-        let end = i + c.len_utf8();
-        if end > content_budget {
-            break;
-        }
-        last_end = end;
-    }
-    writeln!(out, "{lineno:>6}→{}{}", &raw[..last_end], LINE_TRUNCATED_SUFFIX,)
+    let end = raw.floor_char_boundary(budget.saturating_sub(overhead));
+    writeln!(out, "{lineno:>6}→{}{LINE_TRUNCATED_SUFFIX}", &raw[..end])
         .expect("writing to String is infallible");
-    true
 }
 
 fn decimal_digits(mut n: usize) -> usize {
@@ -287,6 +270,7 @@ fn split_lines(contents: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use harness_core::ToolValue;
+    use hegel::generators as gs;
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
@@ -302,6 +286,38 @@ mod tests {
             )));
         }
         read_file(&file_path, offset, limit, CancellationToken::new()).await
+    }
+
+    /// Reads page after page, each from the offset the last one's footer gives.
+    #[hegel::test(test_cases = 500)]
+    fn following_the_footer_shows_every_line_once(tc: hegel::TestCase) {
+        const CAP: usize = 128;
+        let line = gs::text().alphabet("aé€").max_size(80);
+        let lines: Vec<String> = tc.draw(gs::vecs(line).max_size(12));
+        let limit = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+        let contents: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let (mut offset, mut seen) = (0, 0);
+        loop {
+            let page = format_page(&contents, offset, limit, "f".as_ref(), CAP).unwrap();
+            let (body, footer) = page.trim_end().rsplit_once('\n').unwrap_or(("", page.trim_end()));
+            assert!(body.len() < CAP, "{page}");
+            for shown in body.lines() {
+                let (number, text) = shown.split_once('→').unwrap();
+                let line = &lines[seen];
+                seen += 1;
+                assert_eq!(number.trim().parse(), Ok(seen));
+                match text.strip_suffix(LINE_TRUNCATED_SUFFIX) {
+                    None => assert_eq!(text, line),
+                    Some(start) => {
+                        assert!(formatted_line_len(seen, line) > CAP && line.starts_with(start));
+                    }
+                }
+            }
+            let Some((_, next)) = footer.split_once("pass offset ") else { break };
+            offset = next.strip_suffix(" to continue)").unwrap().parse().unwrap();
+            assert_eq!(offset, seen);
+        }
+        assert_eq!(seen, lines.len());
     }
 
     #[tokio::test]
@@ -330,7 +346,7 @@ mod tests {
         assert!(rendered.contains("     8→line8"));
         assert!(!rendered.contains("line9"));
         assert!(
-            rendered.trim_end().ends_with("(showing lines 6–8 of 20; pass offset to continue)")
+            rendered.trim_end().ends_with("(showing lines 6–8 of 20; pass offset 8 to continue)")
         );
     }
 

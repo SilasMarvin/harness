@@ -241,6 +241,21 @@ fn invalid_configuration_fails_at_construction() {
     ));
 }
 
+#[tokio::test]
+async fn bash_refuses_a_missing_command_and_a_timeout_out_of_range() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let bash = BashTool::new(std::env::temp_dir(), BashOptions::default()).unwrap();
+    for input in [
+        json!({}),
+        json!({"command":"echo hi", "timeout_ms":0}),
+        json!({"command":"echo hi", "timeout_ms":600_001}),
+    ] {
+        let error = bash.invoke(input, Cx::for_test(&harness)).await.unwrap_err();
+        assert!(error.to_string().starts_with("invalid arguments:"), "{error}");
+    }
+    harness.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_uses_explicit_environment_directory_and_limits() {
