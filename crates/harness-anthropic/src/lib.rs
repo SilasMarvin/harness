@@ -16,6 +16,8 @@
 //! # }
 //! ```
 
+mod http;
+mod reader;
 mod streaming;
 mod wire;
 
@@ -38,7 +40,8 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
-use crate::streaming::assemble;
+use crate::streaming::Reply;
+use crate::streaming::is_spend_limit;
 use crate::wire::ContentBlock;
 use crate::wire::ImageSource;
 use crate::wire::ToolChoice as WireToolChoice;
@@ -68,7 +71,18 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// A model output block of a type this provider does not parse, such as `server_tool_use`, is kept
 /// as a [`Custom`](Block::Custom) block, and a custom block is sent as the JSON it holds, for the
 /// API to accept or reject. One whose tag has a `.` in it, as an application's
-/// [`CustomBlock`](harness_core::CustomBlock) should, is none of the API's and is unsupported.
+/// [`CustomBlock`](harness_core::CustomBlock) should, is none of the API's and is unsupported. A
+/// reply with citations fails the call as unsupported.
+///
+/// System messages are sent in the request's `system` field wherever they are in the history.
+/// Empty text blocks are left out, since the API rejects them, and so are assistant messages with
+/// nothing else in them.
+///
+/// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
+/// for any reason but `EndTurn`, `ToolUse` or `Pause`, such as the output token limit, has none,
+/// since its last call may lack arguments. A finished reply whose tool input is not a JSON object
+/// fails the call with a retryable error. So does a response that ends before the API's
+/// `message_stop` event.
 #[derive(Clone, Debug)]
 pub struct Anthropic {
     client: Client,
@@ -102,6 +116,7 @@ impl Anthropic {
     }
 
     pub(crate) fn build_wire(&self, req: &ModelRequest) -> Result<wire::Request, ProviderError> {
+        check_temperature(&req.params)?;
         let (system, messages) = split_messages(&req.messages)?;
         let tools = req
             .tools
@@ -126,6 +141,16 @@ impl Anthropic {
             extra: extra_fields(&req.params, &messages)?,
             messages,
         })
+    }
+}
+
+/// JSON has no infinities or NaN; serde_json would write them as `null`.
+fn check_temperature(params: &ModelParams) -> Result<(), ProviderError> {
+    match params.temperature {
+        Some(t) if !t.is_finite() => {
+            Err(ProviderError::unsupported(format!("ModelParams::temperature is {t}")))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -311,8 +336,8 @@ impl AnthropicBuilder {
 /// Hoists `Role::System` messages into the top-level `system` string (joined with blank lines) and
 /// converts every other message into a wire `Message`. Tool results travel in user messages, since
 /// the API has no tool role. Consecutive same-role messages are sent as they are; the API merges
-/// them into one turn. Assistant messages with no blocks are omitted, since the API rejects empty
-/// content.
+/// them into one turn. Empty text is omitted, since the API rejects it, and so are assistant
+/// messages left without blocks.
 fn split_messages(
     messages: &[Arc<Message>],
 ) -> Result<(Option<String>, Vec<wire::Message>), ProviderError> {
@@ -325,33 +350,74 @@ fn split_messages(
                     let Some(t) = b.as_text() else {
                         return Err(unsupported(b, "system message"));
                     };
-                    system_chunks.push(t.text.clone());
+                    if !t.text.is_empty() {
+                        system_chunks.push(t.text.clone());
+                    }
                 }
                 continue;
             }
             Role::User | Role::Tool => wire::Role::User,
-            Role::Assistant if m.content.is_empty() => continue,
             Role::Assistant => wire::Role::Assistant,
         };
-        let content = m.content.iter().map(block_to_wire).collect::<Result<_, _>>()?;
+        let place = format!("{} message", role_name(m.role));
+        let mut content = Vec::with_capacity(m.content.len());
+        for b in &m.content {
+            if !belongs(b, m.role) {
+                return Err(unsupported(b, &place));
+            }
+            content.push(block_to_wire(b, &place)?);
+        }
+        content.retain(|b| !is_empty_text(b));
+        if content.is_empty() && m.role == Role::Assistant {
+            continue;
+        }
         wire_messages.push(wire::Message { role, content });
     }
     let system = if system_chunks.is_empty() { None } else { Some(system_chunks.join("\n\n")) };
     Ok((system, wire_messages))
 }
 
-fn block_to_wire(b: &Block) -> Result<ContentBlock, ProviderError> {
+/// Whether a message from `role` may hold `b`. The API takes tool results from the user, so it
+/// would read a tool message's other blocks as the user's words.
+fn belongs(b: &Block, role: Role) -> bool {
     match b {
-        Block::Text(_) | Block::Json(_) | Block::Image(_) => media_to_wire(b, "message"),
-        Block::ToolResult(tr) => Ok(ContentBlock::ToolResult {
-            tool_use_id: tr.id.clone(),
-            is_error: tr.is_error,
-            content: tr
+        Block::Text(_) | Block::Json(_) | Block::Image(_) | Block::Custom(_) => role != Role::Tool,
+        Block::ToolUse(_) | Block::Thinking(_) | Block::RedactedThinking(_) => {
+            role == Role::Assistant
+        }
+        Block::ToolResult(_) => role == Role::Tool,
+    }
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn is_empty_text(b: &ContentBlock) -> bool {
+    matches!(b, ContentBlock::Text { text } if text.is_empty())
+}
+
+fn block_to_wire(b: &Block, place: &str) -> Result<ContentBlock, ProviderError> {
+    match b {
+        Block::Text(_) | Block::Json(_) | Block::Image(_) => media_to_wire(b, place),
+        Block::ToolResult(tr) => {
+            let mut content = tr
                 .content
                 .iter()
                 .map(|b| media_to_wire(b, "tool result"))
-                .collect::<Result<_, _>>()?,
-        }),
+                .collect::<Result<Vec<_>, _>>()?;
+            content.retain(|b| !is_empty_text(b));
+            Ok(ContentBlock::ToolResult {
+                tool_use_id: tr.id.clone(),
+                is_error: tr.is_error,
+                content,
+            })
+        }
         Block::ToolUse(tu) => Ok(ContentBlock::ToolUse {
             id: tu.id.clone(),
             name: tu.name.clone(),
@@ -362,7 +428,7 @@ fn block_to_wire(b: &Block) -> Result<ContentBlock, ProviderError> {
             signature: th.signature.clone(),
         }),
         Block::RedactedThinking(rt) => Ok(ContentBlock::RedactedThinking { data: rt.data.clone() }),
-        Block::Custom(custom) if custom.tag().contains('.') => Err(unsupported(b, "message")),
+        Block::Custom(custom) if custom.tag().contains('.') => Err(unsupported(b, place)),
         Block::Custom(custom) => {
             let mut data = Map::with_capacity(custom.data().len() + 1);
             data.insert("type".into(), custom.tag().into());
@@ -435,54 +501,23 @@ impl Provider for Anthropic {
             Credential::ApiKey(key) => req_builder.header("x-api-key", key),
             Credential::AuthToken(token) => req_builder.bearer_auth(token),
         };
-        let send_fut = req_builder.send();
-        Box::pin(async_stream::stream! {
-            let response = match send_fut.await {
-                Ok(r) => r,
-                Err(e) => {
-                    yield ProviderEvent::Error(ProviderError::transport(format!("{url}: {e}")));
-                    return;
-                }
-            };
-            if !response.status().is_success() {
-                let status = response.status().as_u16();
-                let body = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
-                yield ProviderEvent::Error(http_error(status, &body));
-                return;
-            }
-            let parser = eventsource_stream::EventStream::new(response.bytes_stream());
-            let mut events = Box::pin(assemble(parser.map(|r| r.map_err(sse_error))));
-            while let Some(ev) = events.next().await {
-                yield ev;
-            }
-        })
+        http::stream(req_builder, Reply::default(), classify)
     }
 }
 
-/// A failure of the byte stream under the SSE parser is `Transport`; malformed SSE is `Stream`.
-fn sse_error<E: std::fmt::Display>(e: eventsource_stream::EventStreamError<E>) -> ProviderError {
-    match e {
-        eventsource_stream::EventStreamError::Transport(e) => {
-            ProviderError::transport(format!("sse transport: {e}"))
+/// Refines an error classified by status with what its `body` says: an `overloaded_error` is
+/// `Overloaded` whatever the status, and a spend limit cannot be waited out.
+fn classify(error: ProviderError, body: &str) -> ProviderError {
+    match serde_json::from_str::<wire::ErrorResponse>(body) {
+        Ok(r) if r.error.kind.as_deref() == Some("overloaded_error") => {
+            error.with_kind(ProviderErrorKind::Overloaded)
         }
-        e => ProviderError::stream(format!("sse: {e}")),
+        Ok(r) if is_spend_limit(&r.error) => error.with_kind(ProviderErrorKind::Other),
+        _ => error,
     }
 }
 
-/// Classifies by status, except that an `overloaded_error` body is `Overloaded` whatever the
-/// status.
-fn http_error(status: u16, body: &str) -> ProviderError {
-    let err = ProviderError::http(status, body);
-    let error_type =
-        serde_json::from_str::<wire::ErrorResponse>(body).ok().and_then(|r| r.error.kind);
-    match error_type.as_deref() {
-        Some("overloaded_error") => err.with_kind(ProviderErrorKind::Overloaded),
-        _ => err,
-    }
-}
-
+#[cfg(test)]
+mod properties;
 #[cfg(test)]
 mod tests;
