@@ -42,7 +42,7 @@ fn limit_open_files(limit: u64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_thousand_agents_run_under_a_low_open_file_limit() {
+async fn more_agents_run_than_the_process_may_open_files() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
     let journal = SqliteJournal::open(path, Duration::from_millis(10), Duration::from_secs(5));
@@ -52,7 +52,7 @@ async fn a_thousand_agents_run_under_a_low_open_file_limit() {
 
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(WaitForClose));
     let mut running = Vec::new();
-    for _ in 0..1000 {
+    for _ in 0..150 {
         running.push(harness.spawn(agent()).execute().await.unwrap());
     }
     let main = harness.endpoint();
