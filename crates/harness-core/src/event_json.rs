@@ -25,9 +25,9 @@ impl Event {
     /// that stores only what this returns never holds a record it cannot load.
     ///
     /// Fails with [`Error::Journal`] for an event that does not serialize, that nests more than
-    /// 256 levels deep, or that its own type refuses to read back, such as a block whose float is
-    /// NaN, which JSON writes as `null`. An event refused for its depth is never freed, since
-    /// freeing a value recurses as deep as it nests and could overflow the stack.
+    /// 256 levels deep, or that does not read back as the same kind of event of the same agent. An
+    /// event refused for its depth is never freed, since freeing a value recurses as deep as it
+    /// nests and could overflow the stack.
     pub fn to_json(self: &Arc<Self>) -> Result<String, Error> {
         let refuse =
             |why: String| Error::Journal(format!("`{}` cannot be journaled: {why}", self.tag()));
@@ -42,8 +42,8 @@ impl Event {
         let json = json.map_err(|e| refuse(e.to_string()))?;
         let read =
             Self::from_json(&json).map_err(|e| refuse(format!("it would not load again: {e}")))?;
-        if read.agent() != self.agent() || read.tag() != self.tag() {
-            return Err(refuse("it would load as another event".into()));
+        if (read.tag(), read.agent()) != (self.tag(), self.agent()) {
+            return Err(refuse("it would load as a different event".into()));
         }
         Ok(json)
     }

@@ -1,7 +1,7 @@
 //! SSE event → `ProviderEvent` assembly.
 //!
 //! Drives a stream of SSE events into the harness `ProviderEvent` stream. Unknown event types and
-//! unknown delta types are skipped. A block of an unknown type is kept as an [`UnknownBlock`];
+//! unknown delta types are skipped. A block of an unknown type is kept as a [`Custom`] block;
 //! `input_json_delta`s build its `input` field, as for `tool_use`. Anything else the assembler
 //! does not understand (a delta that does not match its block, or a missing stop reason) ends the
 //! stream with an error.
@@ -10,16 +10,16 @@ use futures::stream::Stream;
 use futures::stream::StreamExt;
 use harness_core::Block;
 use harness_core::Content;
+use harness_core::Custom;
 use harness_core::Delta;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
 use harness_core::StopReason;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolUse;
-use harness_core::UnknownBlock;
+use serde::Deserialize as _;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -253,26 +253,30 @@ impl StreamingBlock {
         }
     }
 
-    fn finish(self) -> Result<Box<dyn Block>, ProviderError> {
+    fn finish(self) -> Result<Block, ProviderError> {
         Ok(match self {
-            StreamingBlock::Text(text) => Box::new(Text { text }),
-            StreamingBlock::Thinking { text, signature } => Box::new(Thinking { text, signature }),
-            StreamingBlock::RedactedThinking(data) => Box::new(RedactedThinking { data }),
+            StreamingBlock::Text(text) => Block::text(text),
+            StreamingBlock::Thinking { text, signature } => {
+                Block::Thinking(Thinking { text, signature })
+            }
+            StreamingBlock::RedactedThinking(data) => {
+                Block::RedactedThinking(RedactedThinking { data })
+            }
             // The start event carries a placeholder `input` (usually `{}`); when deltas follow,
             // their concatenated `partial_json` is the real input. Input that is not a JSON object
             // is kept as the raw string, for the tool call to reject.
             StreamingBlock::ToolUse { id, name, input, partial_json } => {
                 let input =
                     if partial_json.is_empty() { input } else { streamed_input(partial_json) };
-                Box::new(ToolUse { id, name, input })
+                Block::ToolUse(ToolUse { id, name, input })
             }
             StreamingBlock::Other { mut data, partial_json } => {
                 if !partial_json.is_empty() {
                     data.insert("input".into(), streamed_input(partial_json));
                 }
-                Box::new(
-                    UnknownBlock::from_json(Value::Object(data)).map_err(ProviderError::stream)?,
-                )
+                Custom::deserialize(Value::Object(data))
+                    .map_err(|e| ProviderError::stream(e.to_string()))?
+                    .into()
             }
         })
     }

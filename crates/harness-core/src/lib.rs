@@ -25,7 +25,8 @@
 //! - Messaging: [`Endpoint`], [`InboxReservation`], [`Delivery`].
 //! - Journals and events: [`Journal`], [`JournalRead`], [`Record`], [`Event`], [`Events`], and the
 //!   [`event`] module's payloads.
-//! - Content: [`Message`], [`Block`], [`Content`].
+//! - Content: [`Message`], [`Block`], [`Content`], and [`CustomBlock`] for a block type of your
+//!   own.
 //!
 //! [`Tool::call`] is a native `async fn`; implement [`Policy`],
 //! [`Middleware`](middleware::Middleware) and [`Journal`] with `#[async_trait]`.
@@ -63,8 +64,8 @@
 //! # fn scripted(replies: impl IntoIterator<Item = ProviderEvent>) -> Arc<Scripted> {
 //! #     Arc::new(Scripted(std::sync::Mutex::new(replies.into_iter().collect())))
 //! # }
-//! # fn reply(block: impl Block + 'static, stop: StopReason) -> ProviderEvent {
-//! #     ProviderEvent::Done { content: vec![Box::new(block)], stop, usage: Default::default() }
+//! # fn reply(block: impl Into<Block>, stop: StopReason) -> ProviderEvent {
+//! #     ProviderEvent::Done { content: vec![block.into()], stop, usage: Default::default() }
 //! # }
 //! # fn text(text: &str) -> ProviderEvent {
 //! #     reply(Text { text: text.into() }, StopReason::EndTurn)
@@ -165,6 +166,8 @@ pub use agent::Agent;
 pub use agent::AgentHandle;
 pub use content::Block;
 pub use content::Content;
+pub use content::Custom;
+pub use content::CustomBlock;
 pub use content::Image;
 pub use content::Json;
 pub use content::Message;
@@ -174,10 +177,6 @@ pub use content::Text;
 pub use content::Thinking;
 pub use content::ToolResult;
 pub use content::ToolUse;
-pub use content::UnknownBlock;
-pub use content::block_type;
-pub use content::clone_content;
-pub use content::deserialize_content;
 pub use content::json_content;
 pub use content::render_text;
 pub use content::text_content;

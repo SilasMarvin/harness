@@ -1,14 +1,13 @@
-//! A user-defined content block survives the journal and comes back as its own type on resume.
+//! An application's content block survives the journal and parses as its own type on resume.
 
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Block;
+use harness_core::CustomBlock;
 use harness_core::Harness;
-use harness_core::Journal;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
@@ -25,14 +24,8 @@ struct Pin {
     lon: f64,
 }
 
-#[typetag::serde(name = "custom_block_test_pin")]
-impl Block for Pin {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn clone_box(&self) -> Box<dyn Block> {
-        Box::new(self.clone())
-    }
+impl CustomBlock for Pin {
+    const TAG: &'static str = "test.pin";
 }
 
 /// Stores the history it starts with, then finishes.
@@ -51,12 +44,12 @@ impl Policy for Capture {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_custom_block_is_resumed_as_its_own_type() {
+async fn a_resumed_custom_block_parses_as_its_own_type() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.jsonl");
     let pin = Pin { lat: 51.5, lon: -0.1 };
     let first = Harness::builder(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
-    let message = Message { role: Role::User, content: vec![Box::new(pin.clone())] };
+    let message = Message { role: Role::User, content: vec![Block::custom(&pin).unwrap()] };
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new(Vec::new())),
         Arc::new(Capture(Default::default())),
@@ -74,21 +67,8 @@ async fn a_custom_block_is_resumed_as_its_own_type() {
     restarted.shutdown().await;
 
     let history = seen.lock().unwrap().clone();
-    let resumed = history[0].content[0].as_any().downcast_ref::<Pin>();
-    assert_eq!(resumed, Some(&pin), "history: {history:?}");
-}
-
-#[tokio::test]
-async fn a_block_that_would_not_load_again_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let journal = JsonlJournal::open(dir.path().join("journal.jsonl")).await.unwrap();
-    // JSON has no NaN: it is written as `null`, which is not an `f64`.
-    let pin = Pin { lat: f64::NAN, lon: 0.0 };
-    let message = Arc::new(Message { role: Role::User, content: vec![Box::new(pin)] });
-    let agent = harness_core::AgentId::new();
-    let event = harness_core::event::MessageAppended { agent, message, usage: None, stop: None };
-    let error = journal.append(&[Arc::new(event.into())]).await.unwrap_err().to_string();
-    assert!(error.contains("would not load again"), "got: {error}");
+    let resumed = history[0].content[0].as_custom().unwrap().parse::<Pin>();
+    assert_eq!(resumed.unwrap().unwrap(), pin, "history: {history:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

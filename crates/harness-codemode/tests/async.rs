@@ -27,7 +27,6 @@ use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Session;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::middleware::Middleware;
@@ -158,7 +157,7 @@ async fn execute(
     let parent = handle.id();
     let message = tokio::time::timeout(Duration::from_secs(5), handle.join()).await??;
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
-    let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+    let result = message.content[0].as_tool_result().unwrap();
     ensure!(
         provider.requests().len() == 1
             && provider.requests()[0].tools.len() == 1
@@ -201,7 +200,7 @@ async fn execute(
     );
     harness_testing::check_tool_pairing(&history).map_err(anyhow::Error::msg)?;
     ensure!(trace.active.load(Ordering::SeqCst) == 0, "tool work survived execution");
-    Ok((harness_core::clone_content(&result.content), result.is_error))
+    Ok((result.content.clone(), result.is_error))
 }
 
 struct Local {

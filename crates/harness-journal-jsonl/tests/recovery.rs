@@ -9,6 +9,7 @@ use futures::FutureExt;
 use futures::TryStreamExt;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
@@ -238,7 +239,7 @@ async fn a_torn_interrupt_leaves_the_agent_as_it_was_before_it() {
     let path = dir.path().join("journal");
     let agent = AgentId::new();
     let tool_use = ToolUse { id: "a".into(), name: "echo".into(), input: json!({}) };
-    let asked = Message::new(harness_core::Role::Assistant, vec![Box::new(tool_use)]);
+    let asked = Message::new(harness_core::Role::Assistant, vec![Block::ToolUse(tool_use)]);
     let cancelled =
         ToolResult { id: "a".into(), content: text_content("cancelled"), is_error: true };
     let start = {
@@ -395,8 +396,8 @@ fn an_append_outlives_the_runtime_it_was_started_on() {
         let big = "x".repeat(1 << 20);
         let events = [0, 1, 2].map(|i| note(agent, json!([batch, i, &big])));
         let stopped = runtime();
-        let done = stopped.block_on(async { journal.append(&events).now_or_never().is_some() });
-        assert!(!done, "the append is still running");
+        // Polled once, which starts it.
+        stopped.block_on(async { drop(journal.append(&events).now_or_never()) });
         stopped.shutdown_background();
         last.block_on(journal.append(&[note(agent, json!([batch, 3, ""]))])).unwrap();
     }

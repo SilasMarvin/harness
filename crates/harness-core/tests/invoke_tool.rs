@@ -110,10 +110,7 @@ async fn a_nested_call_runs_through_the_tool_chain_and_stays_out_of_the_history(
     assert_ne!(calls[1].id, "c1");
 
     let requests = provider.requests();
-    let result = requests[1].messages.last().unwrap().content[0]
-        .as_any()
-        .downcast_ref::<ToolResult>()
-        .unwrap();
+    let result = requests[1].messages.last().unwrap().content[0].as_tool_result().unwrap();
     assert_eq!((result.id.as_str(), render_text(&result.content)), ("c1", "echoed: nested".into()));
     assert_eq!(requests[1].messages.len(), 3, "user, tool use, one tool result");
     let invoked = ToolCallOrigin::Invoked { parent_call: Some("c1".into()) };
@@ -154,7 +151,7 @@ async fn invoked_completions(events: &mut Events) -> Vec<ToolCallCompleted> {
                 agent: e.agent,
                 tool_use: e.tool_use.clone(),
                 name: e.name.clone(),
-                content: clone_content(&e.content),
+                content: e.content.clone(),
                 is_error: e.is_error,
                 origin: e.origin.clone(),
             });
@@ -254,10 +251,7 @@ async fn a_nested_call_sees_only_the_tools_it_was_given() {
     harness.shutdown().await;
 
     let requests = provider.requests();
-    let result = requests[1].messages.last().unwrap().content[0]
-        .as_any()
-        .downcast_ref::<ToolResult>()
-        .unwrap();
+    let result = requests[1].messages.last().unwrap().content[0].as_tool_result().unwrap();
     assert!(result.is_error);
     assert_eq!(render_text(&result.content), "unknown tool: program; the available tools are echo");
 }
@@ -422,7 +416,7 @@ async fn a_nested_panic_or_error_reaches_the_calling_tool_and_not_the_history() 
         .messages
         .iter()
         .flat_map(|m| &m.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .map(|r| (r.id.clone(), render_text(&r.content)))
         .collect();
     results.sort();

@@ -42,8 +42,8 @@
 //! # fn scripted(replies: impl IntoIterator<Item = ProviderEvent>) -> Arc<Scripted> {
 //! #     Arc::new(Scripted(std::sync::Mutex::new(replies.into_iter().collect())))
 //! # }
-//! # fn reply(block: impl Block + 'static, stop: StopReason) -> ProviderEvent {
-//! #     ProviderEvent::Done { content: vec![Box::new(block)], stop, usage: Default::default() }
+//! # fn reply(block: impl Into<Block>, stop: StopReason) -> ProviderEvent {
+//! #     ProviderEvent::Done { content: vec![block.into()], stop, usage: Default::default() }
 //! # }
 //! # fn text(text: &str) -> ProviderEvent {
 //! #     reply(Text { text: text.into() }, StopReason::EndTurn)

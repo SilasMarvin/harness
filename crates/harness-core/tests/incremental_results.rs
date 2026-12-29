@@ -13,6 +13,7 @@ use common::UNKNOWN_OUTCOME;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -85,7 +86,7 @@ fn results(messages: &[Arc<Message>]) -> Vec<(String, String, bool)> {
     messages
         .iter()
         .flat_map(|m| &m.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
         .collect()
 }
@@ -158,8 +159,11 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
             ["a", "b", "c"]
                 .into_iter()
                 .map(|id| {
-                    Box::new(ToolUse { id: id.into(), name: "unused".into(), input: json!({}) })
-                        as Box<dyn harness_core::Block>
+                    Block::ToolUse(ToolUse {
+                        id: id.into(),
+                        name: "unused".into(),
+                        input: json!({}),
+                    })
                 })
                 .collect(),
         ),

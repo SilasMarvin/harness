@@ -6,13 +6,13 @@ use std::collections::HashMap;
 
 use futures::stream::Stream;
 use futures::stream::StreamExt;
+use harness_core::Block;
 use harness_core::Content;
 use harness_core::Delta;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::StopReason;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolUse;
 use serde_json::Value;
@@ -102,14 +102,14 @@ where
 
         let mut content: Content = Vec::new();
         if !thinking.is_empty() {
-            content.push(Box::new(Thinking { text: thinking, signature: None }));
+            content.push(Block::Thinking(Thinking { text: thinking, signature: None }));
         }
         if !text.is_empty() {
-            content.push(Box::new(Text { text }));
+            content.push(Block::text(text));
         }
         let refused = !refusal.is_empty();
         if refused {
-            content.push(Box::new(Text { text: refusal }));
+            content.push(Block::text(refusal));
         }
         let stop = match finish_reason {
             Some(_) if refused => StopReason::Refusal,
@@ -127,7 +127,7 @@ where
                     )));
                     return;
                 };
-                content.push(Box::new(ToolUse { id, name, input: tool_input(args) }));
+                content.push(Block::ToolUse(ToolUse { id, name, input: tool_input(args) }));
             }
         }
         yield ProviderEvent::Done {

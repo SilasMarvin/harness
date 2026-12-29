@@ -26,7 +26,6 @@ harness-testing = { workspace = true }
 harness-policies = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
-typetag = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = { workspace = true }

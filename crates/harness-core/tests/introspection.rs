@@ -218,7 +218,7 @@ impl Policy for Inbox {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let delivery = session.recv().await?;
-        session.push(Message::new(Role::User, clone_content(delivery.content()))).await?;
+        session.push(Message::new(Role::User, delivery.content().clone())).await?;
         let request = session.build_request().await?;
         session.call(request).await?;
         let cx = session.cx().clone();

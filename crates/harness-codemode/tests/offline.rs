@@ -18,6 +18,7 @@ use harness_codemode::CodeTool;
 use harness_codemode::Vm;
 use harness_codemode::VmLimits;
 use harness_core::Agent;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -28,7 +29,6 @@ use harness_core::Message;
 use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSet;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
@@ -376,7 +376,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
     let result = message
         .content
         .iter()
-        .find_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .find_map(Block::as_tool_result)
         .ok_or_else(|| anyhow!("missing paired code result"))?;
     ensure!(
         result.id == "code-1" && result.is_error == case.error,
@@ -425,7 +425,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "nested_then_getter_snapshot" => ensure!(text == "{\"nested\":{\"then\":1}}", "Promise validation reread a JSON getter: {text}"),
         "text_then_getter_snapshot" => ensure!(text == "{\"then\":1}", "text validation reread a JSON getter: {text}"),
         "argument_then_getter_snapshot" => ensure!(text == "1", "argument validation reread a JSON getter: {text}"),
-        "image_getter_snapshot" => ensure!(result.content.len() == 3 && result.content[1].as_any().is::<Image>() && text.ends_with("{\"type\":1,\"media\":1,\"data\":1}"), "image fields were evaluated more than once: {text}"),
+        "image_getter_snapshot" => ensure!(result.content.len() == 3 && matches!(result.content[1], Block::Image(_)) && text.ends_with("{\"type\":1,\"media\":1,\"data\":1}"), "image fields were evaluated more than once: {text}"),
         "unawaited_promise_value" => ensure!(text.contains("Await Promise"), "Promise was emitted or passed as an empty object: {text}"),
         "undeclared_tool" => ensure!(text.contains("unknown tool: hidden")&&trace.effects.load(Ordering::SeqCst)==0&&!calls.iter().any(|call|call["name"]=="hidden"),"capability list bypassed"),
         "caught_cancel" | "caught_shutdown" | "caught_journal" => ensure!(text == "caught success", "a tool's error was not the script's to catch: {text}"),
@@ -434,13 +434,13 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "guest_diagnostic_bound" => ensure!(text.starts_with("Error: xxx") && text.ends_with("(truncated)") && text.len()<=4096,"guest diagnostic escaped bound: {text}"),
         "oversized_native_error" => ensure!(text.contains("xxx") && text.ends_with("(truncated)") && text.len()<=4096,"native error was not bounded: {text}"),
         "image_helper_extra_fields" => ensure!(text.contains("image() takes"),"an unawaited image was accepted: {text}"),
-        "image_declared_type_ignored" | "image_mime_signature_mismatch" | "image_extra_fields" => ensure!(result.content.iter().any(|b| b.as_any().downcast_ref::<Image>().is_some_and(|i| i.media_type == "image/png")), "the image's own type was not kept"),
-        "media_default_at_limit" => ensure!(result.content.iter().find_map(|b| b.as_any().downcast_ref::<Image>()).is_some_and(|image|base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap().len()==2*1024*1024),"default image boundary rejected"),
+        "image_declared_type_ignored" | "image_mime_signature_mismatch" | "image_extra_fields" => ensure!(result.content.iter().any(|b| b.as_image().is_some_and(|i| i.media_type == "image/png")), "the image's own type was not kept"),
+        "media_default_at_limit" => ensure!(result.content.iter().find_map(Block::as_image).is_some_and(|image|base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap().len()==2*1024*1024),"default image boundary rejected"),
         "media_default_over_limit" => ensure!(text.contains("the image exceeds the image size limit"),"decoded image limit bypassed"),
         "explicit_null" => ensure!(text=="null", "null lost: {text}"),
         "empty_content" => ensure!(text == "0", "an empty list did not reach the script as an empty array: {text}"),
-        "mixed_json_image" => ensure!(text == "3" && result.content.iter().any(|b| b.as_any().is::<Image>()), "a list did not reach the script as an array: {text}"),
-        "partial_output_kept" => ensure!(result.content.iter().any(|b| b.as_any().is::<Image>()) && text.starts_with("kept\nScript error:\nError: later failure"), "partial output lost: {text}"),
+        "mixed_json_image" => ensure!(text == "3" && result.content.iter().any(|b| matches!(b, Block::Image(_))), "a list did not reach the script as an array: {text}"),
+        "partial_output_kept" => ensure!(result.content.iter().any(|b| matches!(b, Block::Image(_))) && text.starts_with("kept\nScript error:\nError: later failure"), "partial output lost: {text}"),
         "host_image_count" => ensure!(text.contains("the output has as many images as it may"),"host did not bound image expansion"),
         "image_output_byte_bound" => ensure!(text.contains("the output exceeds the output limit"),"image bytes escaped the output bound"),
         "private_helper_state" => ensure!(text=="[\"undefined\",\"undefined\",\"undefined\",\"undefined\"]","helper state leaked"),
@@ -486,10 +486,10 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "declarations_shadow_globals" => ensure!(text == "9", "the program could not redeclare a global: {text}"),
         "rejection_stack" => ensure!(text.starts_with("Error: tools.fail failed: fixture failed\n    at <anonymous> (eval_script:3:"), "a rejection did not name its call and line: {text}"),
         "call_tool_rejection_stack" => ensure!(text.starts_with("Error: tools.fail failed: fixture failed\n    at <anonymous> (eval_script:2:"), "a callTool rejection did not name its call and line: {text}"),
-        "returned_image" => ensure!(text.is_empty() && result.content.len() == 2 && result.content[1].as_any().is::<Image>(), "a returned image was not output as one: {text}"),
-        "nested_returned_image" => ensure!(text.contains("holds a NativeImage") && !result.content.iter().any(|b| b.as_any().is::<Image>()), "an image inside a return value was accepted: {text}"),
+        "returned_image" => ensure!(text.is_empty() && result.content.len() == 2 && matches!(result.content[1], Block::Image(_)), "a returned image was not output as one: {text}"),
+        "nested_returned_image" => ensure!(text.contains("holds a NativeImage") && !result.content.iter().any(|b| matches!(b, Block::Image(_))), "an image inside a return value was accepted: {text}"),
         "call_count_bound" => ensure!(text.contains("as many tool calls as it may (32)"), "the call limit was not named: {text}"),
-        "output_order" => ensure!(result.content.len()==3 && result.content[0].as_any().is::<harness_core::Text>() && result.content[1].as_any().is::<Image>() && result.content[2].as_any().is::<harness_core::Text>(), "output reordered"),
+        "output_order" => ensure!(result.content.len()==3 && result.content[0].as_text().is_some() && matches!(result.content[1], Block::Image(_)) && result.content[2].as_text().is_some(), "output reordered"),
         "cpu_deadline" | "host_deadline" => ensure!(started.elapsed()<Duration::from_millis(500) && text.contains("the program ran past its 100 ms timeout"),"timeout did not interrupt tool work: {text}"),
         "serial_await_middleware" => ensure!(
             text == "[\"one\",\"two\"]"
@@ -500,8 +500,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "structured_array" => ensure!(text == "6", "structured array not usable"),
         "image_forwarding" => ensure!(
             result.content.iter().any(|b| b
-                .as_any()
-                .downcast_ref::<Image>()
+                .as_image()
                 .is_some_and(|i| i.data == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=")),
             "image flattened"
         ),
@@ -544,10 +543,10 @@ async fn cancellation(vm: Arc<Vm>) -> Result<()> {
     ensure!(matches!(result, Err(Error::Cancelled)), "unexpected cancel: {:?}", result.err());
     let snapshot = handle.snapshot();
     ensure!(
-        snapshot.history.last().is_some_and(|m| m.content.iter().any(|b| b
-            .as_any()
-            .downcast_ref::<ToolResult>()
-            .is_some_and(|r| r.id == "code-1" && r.is_error))),
+        snapshot.history.last().is_some_and(|m| m
+            .content
+            .iter()
+            .any(|b| b.as_tool_result().is_some_and(|r| r.id == "code-1" && r.is_error))),
         "cancel did not settle outer result"
     );
     harness.shutdown().await;
@@ -581,10 +580,10 @@ async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> 
         "CPU cancel did not settle"
     );
     ensure!(
-        handle.snapshot().history.last().is_some_and(|m| m.content.iter().any(|block| block
-            .as_any()
-            .downcast_ref::<ToolResult>()
-            .is_some_and(|r| r.is_error && r.id == "code-1"))),
+        handle.snapshot().history.last().is_some_and(|m| m
+            .content
+            .iter()
+            .any(|b| b.as_tool_result().is_some_and(|r| r.is_error && r.id == "code-1"))),
         "CPU cancel pairing missing"
     );
     harness.shutdown().await;
@@ -604,7 +603,7 @@ async fn unregistered_native_model_calls_fail_lookup() -> Result<()> {
     let agent = Agent::new(provider.clone(), Arc::new(RunOnce));
     let handle = harness.spawn(agent).prompt("direct native gate").execute().await?;
     let message = handle.join().await?;
-    let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+    let result = message.content[0].as_tool_result().unwrap();
     ensure!(
         result.is_error && render_text(&result.content).contains("unknown tool: echo"),
         "unregistered tool did not fail lookup"
@@ -657,9 +656,8 @@ async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() 
     let snapshot = handle.snapshot();
     harness_testing::check_tool_pairing(&snapshot.history).map_err(anyhow::Error::msg)?;
     ensure!(
-        snapshot.history.last().is_some_and(|message| message.content.iter().any(|block| block
-            .as_any()
-            .downcast_ref::<ToolResult>()
+        snapshot.history.last().is_some_and(|message| message.content.iter().any(|b| b
+            .as_tool_result()
             .is_some_and(|result| result.id == "code-1"
                 && result.is_error
                 && render_text(&result.content).contains("unknown outcome")))),

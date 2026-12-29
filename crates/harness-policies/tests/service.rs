@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Agent;
+use harness_core::Block;
 use harness_core::Content;
 use harness_core::Error;
 use harness_core::Event;
@@ -18,7 +19,6 @@ use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::Result;
 use harness_core::Role;
-use harness_core::Text;
 use harness_core::event::DropReason;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
@@ -39,7 +39,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 fn text(text: &str) -> Content {
-    vec![Box::new(Text { text: text.into() })]
+    vec![Block::text(text)]
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -241,7 +241,7 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_serves_past_it_if_that
         Arc::new(harness_core::Message::user("seed")),
         Arc::new(harness_core::Message::new(
             Assistant,
-            vec![Box::new(harness_core::ToolUse {
+            vec![harness_core::Block::ToolUse(harness_core::ToolUse {
                 id: "c1".into(),
                 name: "echo".into(),
                 input: json!({"text": "x"}),
