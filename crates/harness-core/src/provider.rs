@@ -9,9 +9,11 @@ use serde_json::Value;
 
 use crate::content::Message;
 
-/// Why the model stopped generating. Serializes as the string [`as_str`](Self::as_str) returns.
+/// Why the model stopped generating. Serializes as the string [`as_str`](Self::as_str) returns,
+/// except that an [`Other`](Self::Other) holding another variant's name, such as `end_turn`,
+/// serializes as `{"other": "end_turn"}`, so every value reads back as itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "String", from = "String")]
+#[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model finished its reply.
     EndTurn,
@@ -30,7 +32,41 @@ pub enum StopReason {
     /// streamed until then. Providers never report it.
     Interrupted,
     /// A stop reason this crate has no variant for, verbatim from the provider.
+    #[serde(untagged, with = "other_stop")]
     Other(String),
+}
+
+/// [`StopReason::Other`] as its string, or as `{"other": string}` when the string alone would read
+/// back as another variant.
+mod other_stop {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize;
+    use serde::Serializer;
+    use serde::de::IntoDeserializer;
+    use serde::de::value::Error;
+
+    use super::StopReason;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Wire<S> {
+        Plain(S),
+        Marked { other: S },
+    }
+
+    pub(super) fn serialize<S: Serializer>(stop: &str, ser: S) -> Result<S::Ok, S::Error> {
+        let plain: Result<_, Error> = StopReason::deserialize(stop.into_deserializer());
+        match plain {
+            Ok(StopReason::Other(_)) => Wire::Plain(stop),
+            _ => Wire::Marked { other: stop },
+        }
+        .serialize(ser)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+        Wire::deserialize(de).map(|(Wire::Plain(stop) | Wire::Marked { other: stop })| stop)
+    }
 }
 
 impl StopReason {
@@ -52,30 +88,6 @@ impl StopReason {
 impl std::fmt::Display for StopReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl From<StopReason> for String {
-    fn from(stop: StopReason) -> Self {
-        match stop {
-            StopReason::Other(s) => s,
-            known => known.as_str().to_string(),
-        }
-    }
-}
-
-impl From<String> for StopReason {
-    fn from(s: String) -> Self {
-        match s.as_str() {
-            "end_turn" => StopReason::EndTurn,
-            "tool_use" => StopReason::ToolUse,
-            "max_tokens" => StopReason::MaxTokens,
-            "stop_sequence" => StopReason::StopSequence,
-            "refusal" => StopReason::Refusal,
-            "pause" => StopReason::Pause,
-            "interrupted" => StopReason::Interrupted,
-            _ => StopReason::Other(s),
-        }
     }
 }
 
@@ -432,4 +444,44 @@ pub trait Provider: Send + Sync {
     /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
     /// yields a [`ProviderEvent::Error`].
     fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent>;
+}
+
+#[cfg(test)]
+mod tests {
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use serde_json::json;
+
+    use super::*;
+
+    const NAMED: [StopReason; 7] = [
+        StopReason::EndTurn,
+        StopReason::ToolUse,
+        StopReason::MaxTokens,
+        StopReason::StopSequence,
+        StopReason::Refusal,
+        StopReason::Pause,
+        StopReason::Interrupted,
+    ];
+
+    fn round_trip(stop: &StopReason) -> StopReason {
+        serde_json::from_str(&serde_json::to_string(stop).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_other_holding_a_variants_name_reads_back_as_other() {
+        for named in NAMED {
+            assert_eq!(serde_json::to_value(&named).unwrap(), json!(named.as_str()));
+            assert_eq!(round_trip(&named), named);
+            let other = StopReason::Other(named.as_str().into());
+            assert_eq!(serde_json::to_value(&other).unwrap(), json!({"other": named.as_str()}));
+            assert_eq!(round_trip(&other), other);
+        }
+    }
+
+    #[hegel::test]
+    fn every_other_reads_back_as_itself(tc: TestCase) {
+        let stop = StopReason::Other(tc.draw(gs::text()));
+        assert_eq!(round_trip(&stop), stop);
+    }
 }
