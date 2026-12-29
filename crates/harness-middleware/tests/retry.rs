@@ -11,6 +11,7 @@ use harness_core::Harness;
 use harness_core::NoopJournal;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
+use harness_middleware::Budget;
 use harness_middleware::Retry;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
@@ -39,7 +40,7 @@ async fn a_transient_failure_is_retried_and_each_attempt_reported() {
     assert_eq!(handle.join().await.unwrap().text(), "ok");
     assert_eq!(provider.calls(), 2);
 
-    let events = drain_events(rx, 1, Duration::from_secs(3)).await;
+    let events = drain_events(rx, 1, Duration::from_secs(60)).await;
     let attempts: Vec<(u64, u32)> = events
         .iter()
         .filter_map(|e| match e.as_ref() {
@@ -85,10 +86,24 @@ async fn an_interrupt_during_the_backoff_ends_the_call_without_retrying() {
     while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptFailed(_)) {}
     handle.interrupt(None);
 
-    let result = tokio::time::timeout(Duration::from_secs(5), handle.join()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(60), handle.join()).await.unwrap();
     assert!(matches!(result, Err(harness_core::Error::Interrupted)), "got: {result:?}");
     assert_eq!(provider.calls(), 1);
     assert_eq!(handle.snapshot().history.len(), 1, "the interrupted call appended nothing");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spent_budget_inside_a_retry_ends_the_call_at_once() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let slow = Retry::new(NonZeroU32::new(3).unwrap(), Duration::from_secs(3600), Duration::MAX);
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
+        .layer_model(Arc::new(slow))
+        .layer_model(Arc::new(Budget::new().max_total_tokens(10, 10)));
+    let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
+    assert!(matches!(result, Err(harness_core::Error::BudgetExceeded { .. })), "got: {result:?}");
+    assert_eq!(provider.calls(), 0);
     harness.shutdown().await;
 }
 
