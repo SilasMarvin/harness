@@ -853,6 +853,21 @@ async fn dropping_a_journal_releases_its_agents() {
 }
 
 #[tokio::test]
+async fn an_unfinished_stream_does_not_keep_a_dropped_journals_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let (a, b) = (open(&path).await, open(&path).await);
+    let id = AgentId::new();
+    a.append(&[spawned(id), event(id)]).await.unwrap();
+    let mut streams = [a.load(id), a.load_resume(id), a.scan(0)];
+    for stream in &mut streams {
+        stream.next().await.unwrap().unwrap();
+    }
+    drop(a);
+    b.append(&[resumed(id)]).await.unwrap();
+}
+
+#[tokio::test]
 async fn of_concurrent_new_agents_at_one_id_exactly_one_is_journaled() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
@@ -990,7 +1005,8 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     }));
     let interrupted =
         Arc::new(Event::from(harness_core::event::AgentInterrupted { agent, note: false }));
-    db.append(&[spawned(agent), event(agent), event(agent), interrupted, note]).await.unwrap();
+    db.append(&[spawned(agent), event(agent)]).await.unwrap();
+    db.append(&[note, event(agent), interrupted]).await.unwrap();
     db.append(&[checkpoint(agent, "first"), event(agent)]).await.unwrap();
     db.append(&[checkpoint(agent, "second"), event(agent), event(agent)]).await.unwrap();
     let plain = AgentId::new();
@@ -1023,7 +1039,7 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     };
     let before = read().await;
     let removed = db.remove_superseded(agent).await.unwrap();
-    assert_eq!(removed, 5, "three messages, an interrupt and a checkpoint");
+    assert_eq!(removed, 4, "two messages, an interrupt and a checkpoint");
     let after = read().await;
     assert_eq!(after.history, before.history);
     assert_eq!(after.resume, before.resume);
@@ -1033,7 +1049,15 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     let left: Vec<Record> = db.load(agent).try_collect().await.unwrap();
     assert_eq!(
         tags(&left),
-        ["agent_spawned", "custom", "context_checkpoint", "message_appended", "message_appended"]
+        [
+            "agent_spawned",
+            "message_appended",
+            "custom",
+            "context_checkpoint",
+            "message_appended",
+            "message_appended"
+        ],
+        "the message the run started with is kept"
     );
     assert_eq!(db.remove_superseded(agent).await.unwrap(), 0);
     assert_eq!(db.remove_superseded(plain).await.unwrap(), 0, "no checkpoint");

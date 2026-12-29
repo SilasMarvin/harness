@@ -143,6 +143,7 @@ mod content;
 mod cx;
 mod error;
 pub mod event;
+mod event_json;
 mod harness;
 mod id;
 mod interrupt;
