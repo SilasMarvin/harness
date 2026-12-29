@@ -28,8 +28,8 @@ pub fn json_content(value: impl Serialize) -> serde_json::Result<Content> {
 }
 
 /// `content` as text, a line for each block that has a text form: a text block's text, a JSON
-/// block's compact JSON, the text of a tool result's content, and `[custom block: <tag>]` in place
-/// of a [`Custom`] block. Images, reasoning and tool uses have none and are left out.
+/// block's compact JSON, and the text of a tool result's content. Images, reasoning, tool uses and
+/// [`Custom`] blocks have none and are left out.
 pub fn render_text(content: &[Block]) -> String {
     let lines: Vec<String> = content
         .iter()
@@ -37,11 +37,11 @@ pub fn render_text(content: &[Block]) -> String {
             Block::Text(text) => Some(text.text.clone()),
             Block::Json(json) => Some(json.value.to_string()),
             Block::ToolResult(result) => Some(render_text(&result.content)),
-            Block::Custom(custom) => Some(format!("[custom block: {}]", custom.tag)),
             Block::Image(_)
             | Block::ToolUse(_)
             | Block::Thinking(_)
-            | Block::RedactedThinking(_) => None,
+            | Block::RedactedThinking(_)
+            | Block::Custom(_) => None,
         })
         .collect();
     lines.join("\n")
@@ -444,7 +444,7 @@ mod tests {
             RedactedThinking { data: "x".into() }.into(),
             Block::custom(&Score { points: 3 }).unwrap(),
         ];
-        assert_eq!(render_text(&content), "hi\n{\"a\":[1,\"b\"]}\n[custom block: score]");
+        assert_eq!(render_text(&content), "hi\n{\"a\":[1,\"b\"]}");
         assert_eq!(render_text(&[]), "");
     }
 
