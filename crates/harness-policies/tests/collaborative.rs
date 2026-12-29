@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Agent;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Event;
@@ -12,7 +13,6 @@ use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::NoopJournal;
 use harness_core::Role;
-use harness_core::Text;
 use harness_core::ToolChoice;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
@@ -97,7 +97,7 @@ async fn queued_delivery_is_folded_into_history_on_current_thread_runtime() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let reservation = harness.reserve_inbox();
-    main.send(reservation.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
+    main.send(reservation.id(), vec![Block::text("from peer")]).unwrap();
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
         .tool(Arc::new(CloseOwnInbox));
@@ -155,7 +155,7 @@ async fn closed_while_working_it_answers_what_was_queued_then_ends() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
-    main.send(handle.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
+    main.send(handle.id(), vec![Block::text("from peer")]).unwrap();
     handle.close_inbox();
     release.notify_one();
 
@@ -174,7 +174,7 @@ async fn closed_while_waiting_it_answers_what_was_queued_then_ends() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let reservation = harness.reserve_inbox();
-    main.send(reservation.id(), vec![Box::new(Text { text: "from peer".into() })]).unwrap();
+    main.send(reservation.id(), vec![Block::text("from peer")]).unwrap();
     main.close_inbox(reservation.id()).unwrap();
 
     let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())))
@@ -294,7 +294,7 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
         seed.extend([
             Arc::new(Message::new(
                 harness_core::Role::Assistant,
-                vec![Box::new(harness_core::ToolUse {
+                vec![harness_core::Block::ToolUse(harness_core::ToolUse {
                     id: "prior-terminal".into(),
                     name: "submit".into(),
                     input: json!({"ok":true}),
@@ -340,7 +340,7 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
     };
     let last = batch.last().unwrap();
     assert_eq!(last.role, harness_core::Role::Tool);
-    let last_result = last.content[0].as_any().downcast_ref::<harness_core::ToolResult>().unwrap();
+    let last_result = last.content[0].as_tool_result().unwrap();
     assert_eq!(last_result.id, "sibling", "terminal success cannot depend on history.last");
 }
 
@@ -368,7 +368,7 @@ async fn collaborative_with_no_history_waits_for_a_delivery() {
     let handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "nothing to answer yet");
-    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).unwrap();
+    main.send(handle.id(), vec![Block::text("task")]).unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     harness.shutdown().await;
@@ -384,7 +384,7 @@ async fn collaborative_with_only_instructions_waits_for_a_delivery() {
     let handle = harness.spawn(agent).execute().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(provider.calls(), 0, "instructions alone ask for nothing");
-    main.send(handle.id(), vec![Box::new(Text { text: "task".into() })]).unwrap();
+    main.send(handle.id(), vec![Block::text("task")]).unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap().unwrap();
     assert_eq!(msg.text(), "got it");
     let roles: Vec<Role> = provider.requests()[0].messages.iter().map(|m| m.role).collect();

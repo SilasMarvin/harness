@@ -2,11 +2,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use harness_core::Block;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Message;
 use harness_core::Record;
-use harness_core::ToolResult;
 use harness_core::ToolUse;
 
 /// Checks that every tool use in `messages` is answered by exactly one tool result before the
@@ -15,8 +15,7 @@ use harness_core::ToolUse;
 pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
     let mut pending: HashSet<String> = HashSet::new();
     for (i, message) in messages.iter().enumerate() {
-        let uses: Vec<&ToolUse> =
-            message.content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolUse>()).collect();
+        let uses: Vec<&ToolUse> = message.content.iter().filter_map(Block::as_tool_use).collect();
         if !uses.is_empty() {
             if !pending.is_empty() {
                 return Err(format!("message {i} uses tools while {pending:?} are unanswered"));
@@ -28,8 +27,7 @@ pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
             }
             continue;
         }
-        for result in message.content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        {
+        for result in message.content.iter().filter_map(Block::as_tool_result) {
             if !pending.remove(&result.id) {
                 return Err(format!(
                     "message {i} has a tool result for {}, which is not an unanswered tool use",
@@ -127,13 +125,15 @@ fn http_request_complete(read: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use harness_core::ToolResult;
+
     use super::*;
 
     fn uses(ids: &[&str]) -> Arc<Message> {
         let content = ids
             .iter()
             .map(|id| {
-                Box::new(ToolUse {
+                Block::ToolUse(ToolUse {
                     id: (*id).into(),
                     name: "t".into(),
                     input: serde_json::json!({}),

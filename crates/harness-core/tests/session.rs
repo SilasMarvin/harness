@@ -7,6 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Event;
@@ -82,7 +83,7 @@ async fn tool_uses_added_by_middleware_are_dispatched() {
             let mut outcome = next.run(req).await?;
             let mut message = (*outcome.message).clone();
             let tool_use = ToolUse { id: "added".into(), name: "echo".into(), input: json!({}) };
-            message.content.push(Box::new(tool_use));
+            message.content.push(Block::ToolUse(tool_use));
             outcome.message = Arc::new(message);
             Ok(outcome)
         }
@@ -139,7 +140,7 @@ fn echo_use(id: &str) -> Message {
     let input = json!({"text": "x"});
     Message::new(
         Role::Assistant,
-        vec![Box::new(ToolUse { id: id.into(), name: "echo".into(), input })],
+        vec![Block::ToolUse(ToolUse { id: id.into(), name: "echo".into(), input })],
     )
 }
 
@@ -156,7 +157,7 @@ impl Middleware<ModelCall> for DropTools {
 
 /// The text of the tool result `message` holds, and whether it is an error.
 fn answer(message: &Message) -> (String, bool) {
-    let result = message.content[0].as_any().downcast_ref::<harness_core::ToolResult>().unwrap();
+    let result = message.content[0].as_tool_result().unwrap();
     (harness_core::render_text(&result.content), result.is_error)
 }
 

@@ -25,4 +25,3 @@ tempfile = { workspace = true }
 harness-testing = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
-typetag = { workspace = true }

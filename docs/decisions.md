@@ -5,8 +5,8 @@ a design; declined ones stay declined unless the reason stops holding.
 
 ## Deferred
 
-- **A `Content` newtype with methods**, in place of `Vec<Box<dyn Block>>` and its free helper
-  functions. It touches every provider and test for a gain in discoverability.
+- **A `Content` newtype with methods**, in place of `Vec<Block>` and its free helper functions.
+  It touches every provider and test for a gain in discoverability.
 - **One receive path** in place of `Session::recv`, `Session::try_recv` and
   `Cx::wait_for_delivery`. The wait restarts the interruptible unit of work only through the
   agent's own `Cx`, which one path would have to keep.

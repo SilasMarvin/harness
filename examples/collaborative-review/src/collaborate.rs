@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::Lifetime;
 use harness_core::Message;
@@ -163,10 +164,17 @@ fn clip(s: &str) -> String {
 fn describe_last(msg: &Message) -> String {
     let mut parts: Vec<String> = Vec::new();
     for block in &msg.content {
-        if let Some(tu) = block.as_any().downcast_ref::<harness_core::ToolUse>() {
-            parts.push(format!("tool_use {} input={}", tu.name, clip(&tu.input.to_string())));
-        } else if let Some(t) = block.as_any().downcast_ref::<harness_core::Text>() {
-            parts.push(format!("text: {}", clip(t.text.trim())));
+        match block {
+            Block::ToolUse(tu) => {
+                parts.push(format!("tool_use {} input={}", tu.name, clip(&tu.input.to_string())));
+            }
+            Block::Text(t) => parts.push(format!("text: {}", clip(t.text.trim()))),
+            Block::Image(_)
+            | Block::Json(_)
+            | Block::ToolResult(_)
+            | Block::Thinking(_)
+            | Block::RedactedThinking(_)
+            | Block::Custom(_) => parts.push(block.tag().to_string()),
         }
     }
     if parts.is_empty() { "<empty>".into() } else { parts.join(" | ") }
@@ -182,7 +190,6 @@ mod tests {
     use harness_core::Message;
     use harness_core::NoopJournal;
     use harness_core::Role;
-    use harness_core::Text;
     use harness_core::ToolUse;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
@@ -192,12 +199,12 @@ mod tests {
 
     fn last_assistant_with_summary(summary: &str) -> Message {
         let mut content: Content = Vec::new();
-        content.push(Box::new(Text { text: format!("ok: {summary}") }) as Box<dyn Block>);
-        content.push(Box::new(ToolUse {
+        content.push(Block::text(format!("ok: {summary}")));
+        content.push(Block::ToolUse(ToolUse {
             id: "t".into(),
             name: "finish_review".into(),
             input: json!({ "summary": summary }),
-        }) as Box<dyn Block>);
+        }));
         Message { role: Role::Assistant, content }
     }
 
@@ -215,10 +222,7 @@ mod tests {
 
     #[test]
     fn extract_summary_returns_none_when_finish_review_not_called() {
-        let msg = Message {
-            role: Role::Assistant,
-            content: vec![Box::new(Text { text: "no tool call".into() }) as Box<dyn Block>],
-        };
+        let msg = Message { role: Role::Assistant, content: vec![Block::text("no tool call")] };
         assert_eq!(extract_summary(&msg), None);
     }
 
@@ -227,12 +231,12 @@ mod tests {
         let msg = Message {
             role: Role::Assistant,
             content: vec![
-                Box::new(Text { text: "thinking".into() }) as Box<dyn Block>,
-                Box::new(ToolUse {
+                Block::text("thinking"),
+                Block::ToolUse(ToolUse {
                     id: "t".into(),
                     name: "broadcast_message".into(),
                     input: json!({ "content": "hi" }),
-                }) as Box<dyn Block>,
+                }),
             ],
         };
         let desc = describe_last(&msg);

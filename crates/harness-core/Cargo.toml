@@ -20,7 +20,6 @@ base64       = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true, features = ["preserve_order"] }
 schemars     = { workspace = true }
-typetag      = { workspace = true }
 thiserror    = { workspace = true }
 uuid         = { workspace = true }
 parking_lot  = { workspace = true }

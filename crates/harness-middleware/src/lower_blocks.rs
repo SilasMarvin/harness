@@ -15,22 +15,23 @@ use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
 use harness_core::middleware::Next;
 
-type Lower = dyn Fn(&dyn Block) -> Option<Content> + Send + Sync;
+type Lower = dyn Fn(&Block) -> Option<Content> + Send + Sync;
 
 /// Rewrites the blocks of every outgoing request with a function: where it returns `Some`, the
 /// block is replaced by the returned blocks; where it returns `None`, the block is kept. The
 /// content of each [`ToolResult`] the function keeps is rewritten the same way.
 ///
-/// Use it to send custom block types to a provider that cannot represent them, for example a
-/// citation lowered to text. Only the request is rewritten; the history and journal keep the
-/// original blocks, so the agent can be resumed and the blocks lowered differently later.
+/// Use it to send [custom blocks](harness_core::CustomBlock) to a provider that cannot represent
+/// them, for example a citation lowered to text. Only the request is rewritten; the history and
+/// journal keep the original blocks, so the agent can be resumed and the blocks lowered differently
+/// later.
 pub struct LowerBlocks {
     lower: Box<Lower>,
 }
 
 impl LowerBlocks {
     /// Rewrite blocks with `lower`.
-    pub fn new(lower: impl Fn(&dyn Block) -> Option<Content> + Send + Sync + 'static) -> Self {
+    pub fn new(lower: impl Fn(&Block) -> Option<Content> + Send + Sync + 'static) -> Self {
         Self { lower: Box::new(lower) }
     }
 
@@ -46,20 +47,29 @@ impl LowerBlocks {
     }
 
     /// `content` rewritten, or `None` if nothing in it changed.
-    fn content(&self, content: &[Box<dyn Block>]) -> Option<Content> {
+    fn content(&self, content: &[Block]) -> Option<Content> {
         let mut changed = false;
         let mut out: Content = Vec::with_capacity(content.len());
         for block in content {
-            if let Some(lowered) = (self.lower)(block.as_ref()) {
-                out.extend(lowered);
-                changed = true;
-            } else if let Some(result) = block.as_any().downcast_ref::<ToolResult>()
-                && let Some(inner) = self.content(&result.content)
-            {
-                out.push(Box::new(ToolResult { content: inner, ..result.clone() }));
-                changed = true;
-            } else {
-                out.push(block.clone_box());
+            let lowered = (self.lower)(block).or_else(|| match block {
+                Block::ToolResult(result) => self.content(&result.content).map(|content| {
+                    let (id, is_error) = (result.id.clone(), result.is_error);
+                    vec![Block::ToolResult(ToolResult { id, content, is_error })]
+                }),
+                Block::Text(_)
+                | Block::Image(_)
+                | Block::Json(_)
+                | Block::ToolUse(_)
+                | Block::Thinking(_)
+                | Block::RedactedThinking(_)
+                | Block::Custom(_) => None,
+            });
+            match lowered {
+                Some(blocks) => {
+                    out.extend(blocks);
+                    changed = true;
+                }
+                None => out.push(block.clone()),
             }
         }
         changed.then_some(out)

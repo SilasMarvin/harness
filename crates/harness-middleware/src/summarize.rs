@@ -6,10 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_core::Agent;
+use harness_core::Block;
 use harness_core::Content;
 use harness_core::Error;
-use harness_core::Image;
-use harness_core::Json;
 use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::ModelParams;
@@ -17,16 +16,12 @@ use harness_core::ModelRequest;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Provider;
-use harness_core::RedactedThinking;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
-use harness_core::Text;
-use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
-use harness_core::ToolUse;
 use harness_core::middleware::ContextUpdate;
 use harness_core::middleware::ContextUpdateReq;
 use harness_core::middleware::Middleware;
@@ -144,22 +139,21 @@ fn message_tokens(message: &Message) -> u64 {
 fn content_size(content: &Content) -> (usize, usize) {
     let mut size = (0, 0);
     for block in content {
-        let any = block.as_any();
-        if let Some(text) = any.downcast_ref::<Text>() {
-            size.0 += text.text.chars().count();
-        } else if let Some(thinking) = any.downcast_ref::<Thinking>() {
-            size.0 += thinking.text.chars().count();
-        } else if let Some(call) = any.downcast_ref::<ToolUse>() {
-            size.0 += call.name.chars().count() + call.input.to_string().chars().count();
-        } else if let Some(result) = any.downcast_ref::<ToolResult>() {
-            let (chars, images) = content_size(&result.content);
-            size = (size.0 + chars, size.1 + images);
-        } else if let Some(json) = any.downcast_ref::<Json>() {
-            size.0 += json.value.to_string().chars().count();
-        } else if any.is::<Image>() {
-            size.1 += 1;
-        } else {
-            size.0 += serde_json::to_string(block).map_or(0, |json| json.chars().count());
+        match block {
+            Block::Text(text) => size.0 += text.text.chars().count(),
+            Block::Thinking(thinking) => size.0 += thinking.text.chars().count(),
+            Block::ToolUse(call) => {
+                size.0 += call.name.chars().count() + call.input.to_string().chars().count();
+            }
+            Block::ToolResult(result) => {
+                let (chars, images) = content_size(&result.content);
+                size = (size.0 + chars, size.1 + images);
+            }
+            Block::Json(json) => size.0 += json.value.to_string().chars().count(),
+            Block::Image(_) => size.1 += 1,
+            Block::RedactedThinking(_) | Block::Custom(_) => {
+                size.0 += serde_json::to_string(block).map_or(0, |json| json.chars().count());
+            }
         }
     }
     size
@@ -193,12 +187,19 @@ fn source_messages(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
 fn source_content(content: &Content, path: &str) -> Content {
     content.iter().enumerate().map(|(index, block)| {
         let path = format!("{path}.content[{index}]");
-        if let Some(image) = block.as_any().downcast_ref::<Image>() {
-            Box::new(Text { text: format!("[Image payload omitted from summary source at {path}; media_type={}; encoded_bytes={}; not visually interpreted. No image timestamp is available in this block.]", image.media_type, image.data.len()) }) as Box<dyn harness_core::Block>
-        } else if let Some(result) = block.as_any().downcast_ref::<ToolResult>() {
-            Box::new(ToolResult { id: result.id.clone(), content: source_content(&result.content, &path), is_error: result.is_error })
-        } else {
-            block.clone_box()
+        match block {
+            Block::Image(image) => Block::text(format!("[Image payload omitted from summary source at {path}; media_type={}; encoded_bytes={}; not visually interpreted. No image timestamp is available in this block.]", image.media_type, image.data.len())),
+            Block::ToolResult(result) => Block::ToolResult(ToolResult {
+                id: result.id.clone(),
+                content: source_content(&result.content, &path),
+                is_error: result.is_error,
+            }),
+            Block::Text(_)
+            | Block::Json(_)
+            | Block::ToolUse(_)
+            | Block::Thinking(_)
+            | Block::RedactedThinking(_)
+            | Block::Custom(_) => block.clone(),
         }
     }).collect()
 }
@@ -255,9 +256,13 @@ impl Policy for SummaryPolicy {
             return Err(Error::UnexpectedStop(outcome.stop));
         }
         if outcome.message.role != Role::Assistant
-            || outcome.message.content.iter().any(|b| {
-                let block = b.as_any();
-                !block.is::<Text>() && !block.is::<Thinking>() && !block.is::<RedactedThinking>()
+            || outcome.message.content.iter().any(|b| match b {
+                Block::Text(_) | Block::Thinking(_) | Block::RedactedThinking(_) => false,
+                Block::Image(_)
+                | Block::Json(_)
+                | Block::ToolUse(_)
+                | Block::ToolResult(_)
+                | Block::Custom(_) => true,
             })
         {
             return Err(Error::Failed(

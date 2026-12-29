@@ -4,6 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Event;
@@ -14,7 +15,6 @@ use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Role;
 use harness_core::Session;
-use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::middleware::ContextUpdate;
@@ -76,7 +76,7 @@ fn results(request: &ModelRequest) -> Vec<&ToolResult> {
         .messages
         .iter()
         .flat_map(|message| &message.content)
-        .filter_map(|block| block.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .collect()
 }
 
@@ -415,7 +415,7 @@ impl Middleware<ContextUpdate> for RefreshInstructions {
             input.history.first().filter(|message| message.role == Role::System).ok_or_else(
                 || harness_core::Error::Failed("expected system instructions at the head".into()),
             )?;
-        if !head.content.iter().all(|block| block.as_any().is::<Text>()) {
+        if !head.content.iter().all(|block| block.as_text().is_some()) {
             return Err(harness_core::Error::Failed("expected text system instructions".into()));
         }
         if head.text() != self.text {

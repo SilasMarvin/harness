@@ -2,8 +2,21 @@
 //! saves back byte for byte. The fixtures hold every built-in block, custom blocks, unknown tags,
 //! and all of them nested in tool results.
 
+use harness_core::Block;
+use harness_core::Custom;
+use harness_core::CustomBlock;
 use harness_core::Event;
+use harness_core::Image;
+use harness_core::Json;
 use harness_core::Message;
+use harness_core::RedactedThinking;
+use harness_core::Role;
+use harness_core::Thinking;
+use harness_core::ToolResult;
+use harness_core::ToolUse;
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::json;
 
 const MESSAGES: &str = include_str!("fixtures/messages.jsonl");
 const EVENTS: &str = include_str!("fixtures/events.jsonl");
@@ -11,6 +24,65 @@ const EVENTS: &str = include_str!("fixtures/events.jsonl");
 /// A message holding the block `json`.
 fn message(json: &str) -> serde_json::Result<Message> {
     serde_json::from_str(&format!(r#"{{"role":"user","content":[{json}]}}"#))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Pin {
+    lat: f64,
+    lon: f64,
+    #[serde(rename = "type_of")]
+    kind: Option<String>,
+    tags: Vec<serde_json::Value>,
+}
+
+impl CustomBlock for Pin {
+    const TAG: &'static str = "fixture.pin";
+}
+
+/// The blocks each message of every role holds in the fixture.
+fn blocks() -> Vec<Block> {
+    let custom = |tag: &str, data| Block::Custom(Custom::new(tag, data).unwrap());
+    let numbers = json!({"z": 1, "a": [1, 2.5, 1.0, -3, u64::MAX, null, true], "type": "text"});
+    let input = json!({"z": {"b": 1, "a": 2}, "a": []});
+    let raw = json!("not json");
+    let pin = Pin { lat: 51.5, lon: -0.1, kind: None, tags: vec![json!({"type": "text", "n": 3})] };
+    vec![
+        Block::text("hi \"q\" \\ \n é 🦀 \u{1}"),
+        Block::text(""),
+        Image { media_type: "image/png".into(), data: "AAAA".into() }.into(),
+        Json { value: numbers }.into(),
+        Json { value: json!(null) }.into(),
+        ToolUse { id: "c1".into(), name: "echo".into(), input }.into(),
+        ToolUse { id: "c2".into(), name: "raw".into(), input: raw }.into(),
+        Thinking { text: "hmm".into(), signature: Some("sig".into()) }.into(),
+        Thinking { text: "hmm".into(), signature: None }.into(),
+        RedactedThinking { data: "opaque".into() }.into(),
+        Block::custom(&pin).unwrap(),
+        custom("fixture.unit", json!({})),
+        custom("fixture.score", json!({"value": 3})),
+        custom("gone_block", json!({"z": 1, "a": {"type": "image", "y": [1]}, "m": "n"})),
+        custom("gone_empty", json!({})),
+    ]
+}
+
+#[test]
+fn blocks_built_now_are_written_as_the_journaled_ones() {
+    let mut nested = blocks();
+    nested.push(ToolResult { id: "inner".into(), content: blocks(), is_error: true }.into());
+    let messages = [
+        Message::new(Role::System, blocks()),
+        Message::new(Role::User, blocks()),
+        Message::new(Role::Assistant, blocks()),
+        Message::new(Role::User, Vec::new()),
+        Message::tool_results(vec![
+            ToolResult { id: "c1".into(), content: nested, is_error: false },
+            ToolResult { id: "c2".into(), content: Vec::new(), is_error: true },
+        ]),
+    ];
+    for (message, line) in messages.iter().zip(MESSAGES.lines()) {
+        assert_eq!(serde_json::to_string(message).unwrap(), line);
+        assert_eq!(&serde_json::from_str::<Message>(line).unwrap(), message);
+    }
 }
 
 #[test]
@@ -60,29 +132,26 @@ fn a_block_written_in_another_form_saves_in_the_journals() {
 }
 
 #[test]
-fn a_malformed_block_is_an_error_naming_its_position_and_tag() {
+fn a_malformed_block_is_an_error_naming_its_tag() {
     for (block, error) in [
-        (r#"{"text":"no tag"}"#, "block 0 (``)"),
-        (r#""text""#, "block 0 (``)"),
-        (r#"null"#, "block 0 (``)"),
-        (r#"{"type":1}"#, "block 0 (``)"),
-        (r#"{"type":"text"}"#, "block 0 (`text`): missing field `text`"),
-        (r#"{"type":"text","text":1}"#, "block 0 (`text`): invalid type"),
-        (r#"{"type":"image","data":"x"}"#, "block 0 (`image`): missing field `media_type`"),
-        (r#"{"type":"json"}"#, "block 0 (`json`): missing field `value`"),
-        (r#"{"type":"thinking"}"#, "block 0 (`thinking`): missing field `text`"),
-        (r#"{"type":"redacted_thinking"}"#, "block 0 (`redacted_thinking`): missing field `data`"),
-        (
-            r#"{"type":"tool_use","id":"i","name":"n"}"#,
-            "block 0 (`tool_use`): missing field `input`",
-        ),
+        (r#"{"text":"no tag"}"#, "block has no `type` tag"),
+        (r#""text""#, "a block must be a JSON object"),
+        (r#"null"#, "a block must be a JSON object"),
+        (r#"{"type":1}"#, "block tag must be a string, got: 1"),
+        (r#"{"type":"text"}"#, "block `text`: missing field `text`"),
+        (r#"{"type":"text","text":1}"#, "block `text`: invalid type"),
+        (r#"{"type":"image","data":"x"}"#, "block `image`: missing field `media_type`"),
+        (r#"{"type":"json"}"#, "block `json`: missing field `value`"),
+        (r#"{"type":"thinking"}"#, "block `thinking`: missing field `text`"),
+        (r#"{"type":"redacted_thinking"}"#, "block `redacted_thinking`: missing field `data`"),
+        (r#"{"type":"tool_use","id":"i","name":"n"}"#, "block `tool_use`: missing field `input`"),
         (
             r#"{"type":"tool_result","id":"t","content":[]}"#,
-            "block 0 (`tool_result`): missing field `is_error`",
+            "block `tool_result`: missing field `is_error`",
         ),
         (
             r#"{"type":"tool_result","id":"t","is_error":false,"content":[{"type":"gone"},{"type":"text"}]}"#,
-            "block 0 (`tool_result`): block 1 (`text`): missing field `text`",
+            "block `tool_result`: block `text`: missing field `text`",
         ),
     ] {
         let err = message(block).err().unwrap_or_else(|| panic!("{block} loaded")).to_string();
