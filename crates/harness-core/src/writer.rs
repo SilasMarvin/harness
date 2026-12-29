@@ -94,7 +94,7 @@ impl Writer {
         let bus = rt.events.clone();
         // Runs to completion even if the caller is dropped, so an event that reaches the journal
         // always reaches subscribers too, and the lock is held until it has.
-        let write = rt.tasks.spawn(async move {
+        let write = rt.tasks.track_future(async move {
             let result = AssertUnwindSafe(async { journal.append(&events).await })
                 .catch_unwind()
                 .await
@@ -117,6 +117,7 @@ impl Writer {
             }
             Ok(())
         });
-        write.await.map_err(|e| Error::Journal(format!("journal write panicked: {e}")))?
+        let written = crate::executor::spawn(&**rt.executor(), write).await;
+        written.map_err(|_| Error::Journal("the journal write's task did not finish".into()))?
     }
 }

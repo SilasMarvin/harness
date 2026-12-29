@@ -327,7 +327,7 @@ pub(crate) async fn request(
         },
         _ = cancelled => Err(Error::Cancelled),
         _ = stopped.cancelled() => Err(Error::NoReply(to)),
-        _ = tokio::time::sleep(timeout) => Err(Error::TimedOut),
+        _ = router.executor.sleep(timeout) => Err(Error::TimedOut),
     }
 }
 
@@ -644,7 +644,7 @@ mod tests {
     }
 
     fn reserve() -> (Arc<Router>, InboxReservation) {
-        let router = Arc::new(Router::default());
+        let router = Arc::new(Router::new(Arc::new(crate::TokioExecutor)));
         let reservation = InboxReservation::reserve(router.clone(), None);
         (router, reservation)
     }
@@ -764,7 +764,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_to_an_inbox_dropped_unanswered_fails_with_no_reply() {
-        let router = Arc::new(Router::default());
+        let router = Arc::new(Router::new(Arc::new(crate::TokioExecutor)));
         let me = Endpoint::new(router.clone());
         let reservation = InboxReservation::reserve(router, None);
         let to = reservation.id();
@@ -779,7 +779,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_request_times_out_and_its_late_reply_is_refused() {
-        let router = Arc::new(Router::default());
+        let router = Arc::new(Router::new(Arc::new(crate::TokioExecutor)));
         let (asker, answerer) = (Endpoint::new(router.clone()), Endpoint::new(router));
         let result = asker.request(answerer.id(), text("q"), Duration::from_secs(5)).await;
         assert!(matches!(result, Err(Error::TimedOut)), "got: {result:?}");
@@ -790,7 +790,7 @@ mod tests {
 
     #[tokio::test]
     async fn endpoints_request_and_reply() {
-        let router = Arc::new(Router::default());
+        let router = Arc::new(Router::new(Arc::new(crate::TokioExecutor)));
         let (asker, answerer) = (Endpoint::new(router.clone()), Endpoint::new(router));
         let ask = asker.request(answerer.id(), text("ping"), Duration::MAX);
         let answer = async {
@@ -813,7 +813,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_closed_by_id_drains_then_fails() {
-        let router = Arc::new(Router::default());
+        let router = Arc::new(Router::new(Arc::new(crate::TokioExecutor)));
         let (closer, closed) = (Endpoint::new(router.clone()), Endpoint::new(router));
         closer.send(closed.id(), text("queued")).unwrap();
         closer.close_inbox(closed.id()).unwrap();
