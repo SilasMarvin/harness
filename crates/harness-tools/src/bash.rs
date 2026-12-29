@@ -531,7 +531,10 @@ mod tests {
     #[test]
     fn bytes_that_are_not_text_are_replaced() {
         assert_eq!(decode(b"a\xffb\xe2\x82", false), "a\u{fffd}b\u{fffd}");
-        assert_eq!(decode(b"a\xffb\xff", true), format!("a\u{fffd}b\u{fffd}{STREAM_TRUNCATED_SUFFIX}"));
+        assert_eq!(
+            decode(b"a\xffb\xff", true),
+            format!("a\u{fffd}b\u{fffd}{STREAM_TRUNCATED_SUFFIX}")
+        );
     }
 
     #[tokio::test]
@@ -637,7 +640,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_shell_leads_its_own_session() {
-        let out = call("read -r _ _ _ _ _ session _ < /proc/$$/stat; echo $((session == $$))").await;
+        let out =
+            call("read -r _ _ _ _ _ session _ < /proc/$$/stat; echo $((session == $$))").await;
         assert_eq!(out.stdout, "1\n");
     }
 

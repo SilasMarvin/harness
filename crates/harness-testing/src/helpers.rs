@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,42 +6,51 @@ use harness_core::Event;
 use harness_core::Events;
 use harness_core::Message;
 use harness_core::Record;
+use harness_core::Role;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 
-/// Checks that every tool use in `messages` is answered by exactly one tool result before the
-/// next assistant message, and that every tool result answers an earlier tool use. Returns a
-/// description of the first violation.
+/// Checks `messages` against the history rules for tool calls, and that no call is left open.
+/// Returns a description of the first violation. The rules:
+///
+/// - A tool use is in an assistant message, and its id differs from the others in that message. The
+///   call it opens stays open until a result answers it, after which its id may be used again.
+/// - A tool result is in a tool message and answers an open call. A tool message has at least one.
+/// - While a call is open, only tool messages follow.
 pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
-    let mut pending: HashSet<String> = HashSet::new();
+    let mut open: BTreeSet<&str> = BTreeSet::new();
     for (i, message) in messages.iter().enumerate() {
-        let uses: Vec<&ToolUse> =
-            message.content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolUse>()).collect();
-        if !uses.is_empty() {
-            if !pending.is_empty() {
-                return Err(format!("message {i} uses tools while {pending:?} are unanswered"));
-            }
-            for tu in uses {
-                if !pending.insert(tu.id.clone()) {
-                    return Err(format!("message {i} repeats tool use id {}", tu.id));
+        let role = message.role;
+        if role != Role::Tool && !open.is_empty() {
+            return Err(format!("message {i}, a {role:?} message, follows open calls {open:?}"));
+        }
+        let mut results = 0;
+        for block in &message.content {
+            let block = block.as_any();
+            if let Some(ToolUse { id, .. }) = block.downcast_ref() {
+                if role != Role::Assistant {
+                    return Err(format!("message {i}, a {role:?} message, has tool use {id:?}"));
                 }
+                if !open.insert(id) {
+                    return Err(format!("message {i} repeats tool use id {id:?}"));
+                }
+            } else if let Some(ToolResult { id, .. }) = block.downcast_ref() {
+                if role != Role::Tool {
+                    return Err(format!(
+                        "message {i}, a {role:?} message, has a result for {id:?}"
+                    ));
+                }
+                if !open.remove(id.as_str()) {
+                    return Err(format!("message {i} has a result for {id:?}, which is not open"));
+                }
+                results += 1;
             }
-            continue;
         }
-        for result in message.content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
-        {
-            if !pending.remove(&result.id) {
-                return Err(format!(
-                    "message {i} has a tool result for {}, which is not an unanswered tool use",
-                    result.id
-                ));
-            }
-        }
-        if message.role == harness_core::Role::Assistant && !pending.is_empty() {
-            return Err(format!("assistant message {i} follows unanswered tool uses {pending:?}"));
+        if role == Role::Tool && results == 0 {
+            return Err(format!("message {i}, a tool message, has no result"));
         }
     }
-    if pending.is_empty() { Ok(()) } else { Err(format!("tool uses {pending:?} are unanswered")) }
+    if open.is_empty() { Ok(()) } else { Err(format!("calls {open:?} are left open")) }
 }
 
 /// Every message appended to an agent's history, in order: the messages of its
@@ -140,7 +149,7 @@ mod tests {
                 }) as _
             })
             .collect();
-        Arc::new(Message { role: harness_core::Role::Assistant, content })
+        Arc::new(Message { role: Role::Assistant, content })
     }
 
     fn results(ids: &[&str]) -> Arc<Message> {
@@ -151,22 +160,49 @@ mod tests {
         Arc::new(Message::tool_results(results))
     }
 
+    fn with_role(role: Role, message: &Message) -> Arc<Message> {
+        Arc::new(Message { role, content: message.content.iter().map(|b| b.clone_box()).collect() })
+    }
+
     #[test]
-    fn tool_pairing() {
+    fn legal_histories_pass() {
         let user = Arc::new(Message::user("go"));
         let done = Arc::new(Message::assistant("done"));
-        let ok = [user.clone(), uses(&["a", "b"]), results(&["b", "a"]), done.clone()];
-        assert!(check_tool_pairing(&ok).is_ok());
-
-        for bad in [
-            vec![user.clone(), uses(&["a", "b"]), results(&["a"])],
-            vec![user.clone(), uses(&["a"]), done.clone()],
-            vec![user.clone(), uses(&["a"]), uses(&["b"]), results(&["a", "b"])],
-            vec![user.clone(), results(&["a"])],
-            vec![user.clone(), uses(&["a"]), results(&["a", "a"])],
-            vec![user, uses(&["a", "a"]), results(&["a"])],
+        for legal in [
+            vec![],
+            vec![user.clone(), done.clone(), done.clone(), user.clone(), user.clone()],
+            vec![user.clone(), uses(&["a", "b"]), results(&["b", "a"]), done.clone()],
+            vec![uses(&["a", "b"]), results(&["b"]), results(&["a"]), user.clone()],
+            // An answered id is free again.
+            vec![uses(&["a"]), results(&["a"]), uses(&["a"]), results(&["a"])],
         ] {
-            assert!(check_tool_pairing(&bad).is_err(), "{:?}", check_tool_pairing(&bad));
+            assert_eq!(check_tool_pairing(&legal), Ok(()), "{legal:?}");
+        }
+    }
+
+    #[test]
+    fn each_broken_rule_is_named() {
+        let user = Arc::new(Message::user("go"));
+        let done = Arc::new(Message::assistant("done"));
+        let empty = Arc::new(Message { role: Role::Tool, content: Vec::new() });
+        for (illegal, error) in [
+            (vec![uses(&["a", "b"]), results(&["a"])], "left open"),
+            (vec![uses(&["a"]), done.clone(), results(&["a"])], "follows open calls"),
+            (vec![uses(&["a"]), user.clone(), results(&["a"])], "follows open calls"),
+            (vec![uses(&["a", "b"]), results(&["a"]), user.clone()], "follows open calls"),
+            (vec![uses(&["a"]), uses(&["b"]), results(&["a", "b"])], "follows open calls"),
+            (vec![uses(&["a", "a"]), results(&["a"])], "repeats"),
+            (vec![with_role(Role::User, &uses(&["a"])), results(&["a"])], "has tool use"),
+            (vec![with_role(Role::Tool, &uses(&["a"]))], "has tool use"),
+            (vec![user, results(&["a"])], "not open"),
+            (vec![uses(&["a"]), results(&["a", "a"])], "not open"),
+            (vec![with_role(Role::User, &results(&["a"]))], "has a result"),
+            (vec![with_role(Role::Assistant, &results(&["a"]))], "has a result"),
+            (vec![uses(&["a"]), empty.clone(), results(&["a"])], "has no result"),
+            (vec![empty], "has no result"),
+        ] {
+            let found = check_tool_pairing(&illegal).expect_err(error);
+            assert!(found.contains(error), "expected {error:?}, got {found:?}");
         }
     }
 }
