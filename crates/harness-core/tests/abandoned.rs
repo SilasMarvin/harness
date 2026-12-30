@@ -967,6 +967,36 @@ async fn what_follows_a_resume_given_up_early_waits_for_it_to_clear() {
 }
 
 /// An inbox somebody holds is refused at once, though no agent runs there.
+/// The spawn's write failed, and the journal holds the finish that follows it.
+#[tokio::test]
+async fn what_waits_for_a_failed_start_to_clear_ends_with_a_shutdown() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, _) = faulty(move |append, _| match append {
+        1 => Some(Fault::Fail),
+        _ => Some(Fault::Hold(hold.clone())),
+    });
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
+    let spawn = harness.spawn(looping([])).inbox(&reservation).execute();
+    let next = async {
+        gate.reached().await;
+        let resume = harness.resume(id, looping([])).execute();
+        let (resumed, abandoned, ()) = tokio::time::timeout(SOON, async {
+            tokio::join!(resume, harness.abandon(id), async {
+                let _ = futures::poll!(Box::pin(harness.shutdown()));
+            })
+        })
+        .await
+        .expect("they end before the write does");
+        gate.open();
+        (resumed.err(), abandoned.err())
+    };
+    let (_, ended) = tokio::join!(spawn, next);
+    assert!(matches!(ended, (Some(Error::ShutDown), Some(Error::ShutDown))), "{ended:?}");
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_resume_does_not_wait_for_a_reservation() {
     let (journal, id) = crashed().await;
