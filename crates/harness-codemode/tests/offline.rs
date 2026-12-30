@@ -281,7 +281,10 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case{name:"helper_intrinsic_isolation",source:"try{JSON.stringify=()=>'{\"items\":[]}';}catch{} try{Array.prototype.toJSON=()=>[];}catch{} try{Promise.prototype.then=()=>null;}catch{} text('kept'); return await tools.structured({kind:'object'});".into(),error:false,options:json!({})},
         Case{name:"text_promise_rejected",source:"text(Promise.resolve(3));".into(),error:true,options:json!({})},
         Case{name:"stalled_promise",source:"await new Promise(()=>{});".into(),error:true,options:json!({})},
-        Case{name:"microtask_loop_bound",source:"await new Promise(()=>{const tick=()=>Promise.resolve().then(tick);tick();});".into(),error:true,options:json!({"timeout_ms":100})},
+        Case{name:"stalled_by_a_rejection",source:"Promise.reject(Error('the cause')); await new Promise(()=>{});".into(),error:true,options:json!({})},
+        Case{name:"microtask_loop_bound",source:"await new Promise(()=>{const tick=()=>{Promise.resolve().then(tick);};tick();});".into(),error:true,options:json!({})},
+        // Each round leaves a promise waiting on the next one's, until the heap is full.
+        Case{name:"microtask_chain_bound",source:"await new Promise(()=>{const tick=()=>Promise.resolve().then(tick);tick();});".into(),error:true,options:json!({})},
         Case{name:"floating_continuation_discarded",source:"Promise.resolve().then(()=>text('lost continuation')); return 3;".into(),error:false,options:json!({})},
         Case{name:"getter_continuation_discarded",source:"return {get value(){Promise.resolve().then(()=>text('getter continuation'));return 3;}};".into(),error:false,options:json!({})},
         Case{name:"large_arguments",source:"try{await tools.echo({text:'x'.repeat(70000)});return 'ok';}catch(e){return e.message;}".into(),error:false,options:json!({})},
@@ -470,7 +473,9 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "helper_intrinsic_isolation" => ensure!(text == "==> text 1/2 <==\nkept\n==> text 2/2 <==\n{\"value\":7,\"tags\":[\"a\",\"b\"]}","intrinsic mutation corrupted canonical output: {text}"),
         "text_promise_rejected" => ensure!(text.contains("Await Promise"),"Promise silently emitted as empty object"),
         "stalled_promise" => ensure!(text.contains("cannot settle"),"stalled Promise was not diagnosed"),
-        "microtask_loop_bound" => ensure!(text.contains("the program ran past its 100 ms timeout") || text.contains("Promise jobs"),"microtasks were not bounded: {text}"),
+        "stalled_by_a_rejection" => ensure!(text.contains("Unhandled Promise rejection: Error: the cause"),"the rejection was hidden: {text}"),
+        "microtask_loop_bound" => ensure!(text.contains("Promise job count exceeds bound (100000)"),"microtasks were not bounded: {text}"),
+        "microtask_chain_bound" => ensure!(!text.contains("timeout"),"a chain of promises was not bounded: {text}"),
         "floating_continuation_discarded" => ensure!(!text.contains("lost continuation") && text.contains("discarded queued Promise continuations"),"floating continuation ran or disappeared silently"),
         "getter_continuation_discarded" => ensure!(!text.contains("getter continuation") && text.contains("discarded queued Promise continuations"), "getter-created queued work disappeared silently"),
         "getter_late_rejection" | "to_json_late_rejection" => {
