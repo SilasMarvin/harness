@@ -135,8 +135,8 @@ impl Session {
     /// value or an error. One that was dropped may still append to the agent's history, which shows
     /// here once the next has returned, as does the note of an interrupt that a wait through
     /// [`cx`](Self::cx) reported. Two things do not wait for that append, which then may show only
-    /// later: a [`recv`](Self::recv) that a cancel or shutdown ends, and an operation refused
-    /// because what it was given nests too deep.
+    /// later: a [`recv`](Self::recv) that takes a delivery or fails with anything but
+    /// [`Error::Interrupted`], and an operation refused because what it was given nests too deep.
     /// [`AgentHandle::snapshot`](crate::AgentHandle::snapshot) and [`Cx::turn`] are of the
     /// moment.
     pub fn history(&self) -> &[Arc<Message>] {
@@ -582,6 +582,11 @@ impl Session {
     /// While the inbox is closed, an interrupt before it fails this with [`Error::Interrupted`],
     /// once the interrupt is journaled, without taking a delivery. Cancel-safe: dropping the
     /// future leaves every delivery queued.
+    ///
+    /// A delivery does not wait for what an operation dropped before may still append, so
+    /// [`history`](Self::history) may lack that until another of the session's operations returns.
+    /// A [`checkpoint_context`](Self::checkpoint_context) made without it fails with
+    /// [`Error::StaleCheckpoint`].
     pub async fn recv(&mut self) -> Result<Delivery> {
         let received = self.receive().await;
         self.returns(received)
