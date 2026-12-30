@@ -180,6 +180,8 @@ impl State {
         holds!(distinct(now.parked()), "parked calls are distinct");
         holds!(now.parked().iter().all(|c| now.open().contains(c)), "a parked call is open");
         holds!(implies(now.is_interrupted(), now.open().is_empty()), "an interrupt leaves none");
+        let blank = now.open().is_empty() && now.turns() == 0 && !now.ends_in_reply();
+        holds!(implies(now.is_empty(), blank), "an empty history has nothing");
 
         holds!(self.writing.is_some() == flight.is_some(), "one write is in flight");
         holds!(implies(!self.queue.is_empty(), self.writing.is_some()), "the journal is not idle");

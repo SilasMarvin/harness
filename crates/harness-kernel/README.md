@@ -52,7 +52,8 @@ The history:
 
 - Every write is checked against the history it will follow, by the rules `History::check` states,
   before the journal sees it. Seeds, notes, replies, checkpoints and resumed journals obey the same
-  ones.
+  ones. What a resumed journal says about notes is not checked: an `Interrupted` entry may claim one
+  where the message before it is none. Nothing in the history depends on it.
 - `State::history` is what `replay` gives for the agent's durable entries, whether from the first
   or from the newest checkpoint. It changes only when a write becomes durable.
 - A call gets one result. It is given a result it did not return only once it has ended.

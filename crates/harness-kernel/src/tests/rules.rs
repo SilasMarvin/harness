@@ -8,6 +8,7 @@ use crate::Cause;
 use crate::Checkpoint;
 use crate::Entry;
 use crate::History;
+use crate::Invalid;
 use crate::Message;
 use crate::Role;
 use crate::Rule;
@@ -177,9 +178,19 @@ fn the_rule_broken_is_named() {
 
 #[test]
 fn the_turn_counter_does_not_wrap() {
-    let full = Checkpoint { messages: vec![], turns: u32::MAX, reply: false, interrupted: false };
+    let messages = vec![message(Role::User, &[], &[])];
+    let full = Checkpoint { messages, turns: u32::MAX, reply: false, interrupted: false };
     let history = History::restore(&full).unwrap();
     let reply = entry(message(Role::Assistant, &[], &[]), true);
     assert_eq!(history.check(&reply), Err(Rule::TurnOverflow));
     assert_eq!(history.check(&entry(message(Role::User, &[], &[]), false)), Ok(()));
+}
+
+#[test]
+fn an_empty_checkpoint_counts_no_turns() {
+    let empty = |turns| Checkpoint { messages: vec![], turns, reply: false, interrupted: false };
+    assert_eq!(History::restore(&empty(0)), Ok(History::new()));
+    assert_eq!(History::restore(&empty(5)), Err(Rule::CheckpointTurns));
+    let broken = Invalid { at: 0, rule: Rule::CheckpointTurns };
+    assert_eq!(replay(&[Entry::Checkpoint(empty(5))]), Err(broken));
 }

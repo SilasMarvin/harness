@@ -63,6 +63,7 @@ fn sound(checkpoint: &Checkpoint) -> bool {
     (0..messages.len()).all(|i| message_may_follow(&messages[..i], &messages[i]))
         && open(messages).is_empty()
         && assistants(messages) <= checkpoint.turns as usize
+        && (!messages.is_empty() || checkpoint.turns == 0)
         && (!checkpoint.reply || messages.last().is_some_and(|m| m.role == Role::Assistant))
 }
 

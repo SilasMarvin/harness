@@ -60,7 +60,8 @@ pub enum Entry {
     Checkpoint(Checkpoint),
     /// The agent's work was interrupted.
     Interrupted {
-        /// The message before this entry is the interrupt's note.
+        /// The message before this entry is the interrupt's note. The rules do not check that
+        /// there is one.
         note: bool,
     },
     /// The call waits for something outside the agent, and nothing it guards has run.
@@ -116,7 +117,8 @@ pub enum Rule {
     CheckpointOpen,
     /// An empty checkpoint of a history that is not empty.
     CheckpointEmpty,
-    /// A checkpoint whose turn count is not the agent's, or is below its assistant messages.
+    /// A checkpoint whose turn count is not the agent's, is below its assistant messages, or is not
+    /// zero although it is empty.
     CheckpointTurns,
     /// A checkpoint that does not end in an assistant message although the history ends in a
     /// reply, or that misstates whether it does.
@@ -319,6 +321,9 @@ impl History {
             return Err(Rule::CheckpointOpen);
         }
         if history.turns > checkpoint.turns {
+            return Err(Rule::CheckpointTurns);
+        }
+        if checkpoint.messages.is_empty() && checkpoint.turns != 0 {
             return Err(Rule::CheckpointTurns);
         }
         if checkpoint.reply && !ends_in_assistant(&checkpoint.messages) {
