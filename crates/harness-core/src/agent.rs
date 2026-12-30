@@ -187,7 +187,9 @@ impl AgentHandle {
     /// [`AgentInterrupted`](crate::event::AgentInterrupted) event, in one write after what the
     /// interrupt left and `note`, a user message, if it has one and is not empty. A resumed agent
     /// reads it with [`Session::is_interrupted`](crate::Session::is_interrupted). Once the work is
-    /// interrupted, a further interrupt does nothing, so the first note stays.
+    /// interrupted, a further interrupt does nothing, so the first note stays, until a session call
+    /// has failed with the first or each that was to has been dropped. One after that is for the
+    /// work that follows.
     ///
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
     /// waits for them; ones that belong to the agent or are detached keep running.

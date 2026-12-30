@@ -8,6 +8,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::Fault;
+use common::FaultyJournal;
+use common::Gate;
 use common::ToolLoop;
 use common::cap;
 use common::policy;
@@ -537,6 +540,40 @@ fn a_spawn_made_on_an_agents_end_does_not_count_it() {
     let counts = counts.0.lock().unwrap();
     let wrong = counts.iter().filter(|count| **count != 1).count();
     assert_eq!(wrong, 0, "of {ROUNDS} spawns while no agent was live, {wrong} counted another");
+}
+
+/// Its finish is lost with the journal, so only its end says that it is over. The spawn is made as
+/// the joiner is woken.
+#[tokio::test]
+async fn a_spawn_made_as_a_join_returns_does_not_count_the_agent() {
+    let memory = Arc::new(MemoryJournal::new());
+    let journal = FaultyJournal::new(&memory, |_, events| {
+        matches!(&*events[0], Event::AgentFinished(_)).then_some(Fault::Fail)
+    });
+    let counts = Arc::new(Counts::default());
+    let harness = Arc::new(Harness::builder(journal).layer_spawn(counts.clone()).build());
+    let gate = Gate::new();
+    let held = gate.clone();
+    let waits = policy(move |_: &mut Session| {
+        let held = held.clone();
+        async move {
+            held.hold().await;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), waits)).execute().await.unwrap();
+    let (told, spawned) = oneshot::channel();
+    let spawning = harness.clone();
+    common::run_inline(async move {
+        assert!(matches!(handle.join().await, Err(Error::Journal(_))));
+        let spawned = spawning.spawn(agent(Done)).execute().await;
+        assert!(told.send(spawned.is_ok()).is_ok());
+    });
+    gate.reached().await;
+    gate.open();
+    assert!(spawned.await.unwrap());
+    assert_eq!(*counts.0.lock().unwrap(), [1, 1]);
 }
 
 /// Whoever hears of a model call finds its usage counted.

@@ -33,6 +33,7 @@ use harness_core::ModelParams;
 use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::Outcome;
+use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
 use harness_core::Record;
@@ -218,10 +219,8 @@ impl CustomEvent for Mark {
 
 /// The agent never has a moment without a write to make, and gives up every other sample as its
 /// reply is being written.
-#[test]
-fn samples_leave_nothing_behind_while_the_agent_always_writes() {
-    const ROUNDS: usize = 1_000;
-    let grown = growth_with(Arc::new(Slow), ROUNDS, |marks| {
+fn growth_while_writing(rounds: usize, agent: impl Fn(Arc<dyn Policy>) -> Agent) -> f64 {
+    growth_with(Arc::new(Slow), rounds, |marks| {
         let samples = policy(move |session| {
             let marks = marks.clone();
             async move {
@@ -232,7 +231,7 @@ fn samples_leave_nothing_behind_while_the_agent_always_writes() {
                     }
                 }));
                 let samples = async {
-                    for round in 0..=ROUNDS {
+                    for round in 0..=rounds {
                         let request = ModelRequest {
                             messages: Vec::new(),
                             tools: Vec::new(),
@@ -240,7 +239,7 @@ fn samples_leave_nothing_behind_while_the_agent_always_writes() {
                         };
                         let polls = if round % 2 == 0 { usize::MAX } else { 6 };
                         drop_after(polls, session.sample(request)).await.transpose()?;
-                        if round == 100 || round == ROUNDS {
+                        if round == 100 || round == rounds {
                             marks.lock().unwrap().push(LIVE.load(Relaxed));
                         }
                     }
@@ -253,7 +252,20 @@ fn samples_leave_nothing_behind_while_the_agent_always_writes() {
             }
             .boxed()
         });
-        Agent::new(Arc::new(Streams), samples)
+        agent(samples)
+    })
+}
+
+#[test]
+fn samples_leave_nothing_behind_while_the_agent_always_writes() {
+    let grown = growth_while_writing(1_000, |samples| Agent::new(Arc::new(Streams), samples));
+    assert!(grown < 8.0, "each sample leaves {grown} bytes");
+}
+
+#[test]
+fn tool_uses_of_samples_leave_nothing_behind_while_the_agent_always_writes() {
+    let grown = growth_while_writing(5_000, |samples| {
+        Agent::new(common::provider([]), samples).layer_model(Arc::new(Classifies::default()))
     });
     assert!(grown < 8.0, "each sample leaves {grown} bytes");
 }

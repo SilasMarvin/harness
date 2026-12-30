@@ -486,7 +486,8 @@ fn a_cut_sample_is_to_be_told_until_it_ends() {
         (DURABLE, effects)
     };
     let last = reply(3, INTERRUPTED);
-    let before = [dropped(), again(5), (ended(3), vec![]), again(6), durable(std::slice::from_ref(&last))];
+    let before =
+        [dropped(), again(5), (ended(3), vec![]), again(6), durable(std::slice::from_ref(&last))];
     let after = [dropped(), durable(&[]), again(5), (ended(3), vec![last]), (interrupt(6), vec![])];
     expect(&mut sampling(), before);
     expect(&mut sampling(), after);

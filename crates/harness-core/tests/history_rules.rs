@@ -6,6 +6,9 @@ mod common;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use common::Fault;
+use common::FaultyJournal;
+use common::Gate;
 use common::brief;
 use common::brief_history;
 use common::check_settled;
@@ -17,6 +20,7 @@ use futures::FutureExt;
 use harness_core::Agent;
 use harness_core::Block;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Outcome;
@@ -26,6 +30,7 @@ use harness_core::StopReason;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use harness_core::Usage;
+use harness_core::event::MessageAppended;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
@@ -165,4 +170,42 @@ async fn a_note_that_holds_a_tool_use_is_refused_and_interrupts_nothing() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "fine");
     check_settled(&harness, &journal).await;
+}
+
+/// Core forgets the ids that nothing uses. A message being written is in no history yet.
+#[tokio::test]
+async fn a_reply_with_many_tool_uses_is_answered_whatever_happens_as_it_is_written() {
+    const CALLS: usize = 200;
+    let memory = Arc::new(MemoryJournal::new());
+    let gate = Gate::new();
+    let held = gate.clone();
+    let journal = FaultyJournal::new(&memory, move |_, events| {
+        let pushed = |m: &MessageAppended| m.message.tool_uses().len() == CALLS;
+        matches!(&*events[0], Event::MessageAppended(m) if pushed(m))
+            .then(|| Fault::Hold(held.clone()))
+    });
+    let harness = Harness::builder(journal).build();
+    let pushes = policy(move |session| {
+        let gate = gate.clone();
+        async move {
+            let call = |i| ToolUse { id: format!("call-{i}"), name: "ok".into(), input: json!({}) };
+            let calls = (0..CALLS).map(|i| Block::from(call(i))).collect();
+            let cx = session.cx().clone();
+            let other = async {
+                gate.reached().await;
+                assert!(cx.wait_for_delivery().now_or_never().is_none());
+                gate.open();
+            };
+            let pushed = session.push(Message::new(Role::Assistant, calls));
+            tokio::join!(pushed, other).0?;
+            session.dispatch(common::ONE).await?;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([]), pushes).tool(ok_tool());
+    let handle = harness.spawn(agent).execute().await.unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(handle.snapshot().history.len(), 1 + CALLS);
+    check_settled(&harness, &memory).await;
 }

@@ -607,6 +607,50 @@ async fn a_spawn_fails_with_its_own_ending_whatever_middleware_it_has() {
     assert!(matches!(spawned, Err(Error::Journal(_))), "{:?}", spawned.err());
 }
 
+/// Ends what would end the new agent, and fails with what it hears of that, all in one poll.
+struct Stops(Box<dyn Fn(&SpawnReq) -> Error + Send + Sync>);
+
+#[async_trait]
+impl Middleware<Spawn> for Stops {
+    async fn handle(&self, req: SpawnReq, _: Next<Spawn>) -> Result<AgentHandle> {
+        Err((self.0)(&req))
+    }
+}
+
+#[tokio::test]
+async fn a_spawn_whose_middleware_hears_of_its_own_stop_first_fails_with_it() {
+    let harness = Arc::new(harness().0);
+    let stopping = harness.clone();
+    let shuts_down = Stops(Box::new(move |_| {
+        assert!(stopping.shutdown().now_or_never().is_some(), "no agent runs");
+        Error::ShutDown
+    }));
+    let spawned = harness.spawn(looping([]).layer_spawn(Arc::new(shuts_down))).execute().await;
+    assert!(matches!(spawned, Err(Error::ShutDown)), "{:?}", spawned.err());
+
+    let (harness, _) = self::harness();
+    let outside = harness.endpoint();
+    let cancels = Arc::new(Stops(Box::new(move |req| {
+        outside.cancel(req.lineage().parent().unwrap()).unwrap();
+        Error::Cancelled
+    })));
+    let heard = Arc::new(Mutex::new(None));
+    let hears = heard.clone();
+    let spawns = policy(move |session: &mut Session| {
+        let (child, hears) = (looping([]).layer_spawn(cancels.clone()), hears.clone());
+        async move {
+            let spawned = session.cx().spawn(child, Lifetime::Agent).execute().await;
+            *hears.lock().unwrap() = spawned.err();
+            Err(Error::Cancelled)
+        }
+        .boxed()
+    });
+    let parent = harness.spawn(Agent::new(provider([]), spawns)).execute().await.unwrap();
+    assert!(matches!(parent.join().await, Err(Error::Cancelled)));
+    let heard = heard.lock().unwrap().take();
+    assert!(matches!(heard, Some(Error::Cancelled)), "{heard:?}");
+}
+
 /// A tool's error of another agent's is what the call failed with, and stops nobody who made it.
 #[tokio::test]
 async fn a_nested_call_that_heard_of_another_shutdown_is_not_cancelled() {
