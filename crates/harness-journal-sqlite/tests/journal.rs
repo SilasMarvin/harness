@@ -174,6 +174,8 @@ async fn appends_land_in_the_order_they_are_first_polled_also_when_dropped() {
         let other = rusqlite::Connection::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         let agents: Vec<_> = (0..100).map(|_| AgentId::new()).collect();
+        // A task that has used up its budget is put off by whatever it waits for.
+        while tokio::task::consume_budget().now_or_never().is_some() {}
         for agent in &agents {
             assert!(db.append(&[event(*agent)]).now_or_never().is_none());
         }

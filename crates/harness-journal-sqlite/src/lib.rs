@@ -496,9 +496,10 @@ async fn run<T: Send + 'static>(
     inner: Arc<Inner>,
     f: impl FnOnce(&Inner, &Connection) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    // The first poll takes this run's place, before the task that waits for its turn starts.
+    // The first poll takes this run's place, before the task that waits for its turn starts. In a
+    // task that has used up its budget it would be put off, and others could go first.
     let mut turn = Box::pin(inner.db.clone().lock_owned());
-    let taken = futures::poll!(&mut turn);
+    let taken = futures::poll!(tokio::task::unconstrained(&mut turn));
     let blocking = move |db: tokio::sync::OwnedMutexGuard<Connection>| {
         if !db.is_autocommit() {
             return Err(error("connection has an unfinished transaction; reopen the journal"));
