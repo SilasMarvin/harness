@@ -309,12 +309,13 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
 async fn shutdown_reports_in_flight_tool_calls_as_unknown_outcome() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(64).unwrap());
     let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "slow", json!({}))]));
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(60) }));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    while !matches!(&*events.recv().await.unwrap(), Event::ToolCallStarted(_)) {}
     harness.shutdown().await;
 
     let history = harness_testing::transcript(
@@ -442,8 +443,9 @@ async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
     harness.shutdown().await;
 }
 
-/// Waits for the agent's cancel, then fails as a tool that notices a cancel does.
-struct StopsOnCancel;
+/// Says that it started, waits for the agent's cancel, then fails as a tool that notices a cancel
+/// does.
+struct StopsOnCancel(Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl harness_core::DynTool for StopsOnCancel {
@@ -458,6 +460,7 @@ impl harness_core::DynTool for StopsOnCancel {
         json!({})
     }
     async fn invoke(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        self.0.notify_one();
         cx.cancel_token().cancelled().await;
         Err(Error::Cancelled.into())
     }
@@ -470,10 +473,12 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_unknown_outcome() {
         let harness = Harness::builder(journal.clone()).build();
         let provider =
             Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "wait", json!({}))]));
-        let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(StopsOnCancel));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let agent =
+            Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(StopsOnCancel(started.clone())));
         let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let id = handle.id();
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        started.notified().await;
         harness.shutdown().await;
 
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
