@@ -1270,13 +1270,27 @@ impl Checker<'_> {
                     }
                 },
                 None => {
-                    let missed = stops.iter().any(|(begun, done, stop)| {
-                        matches!(stop, Stopping::Cancel(a) if *a == life.agent)
-                            && *begun > life.from
-                            && done.is_some_and(|done| done < ended)
+                    let over = self.belonging_to(life);
+                    let missed = stops.iter().find(|(begun, done, stop)| match stop {
+                        // It reaches every descendant before it returns, and those that start
+                        // later.
+                        Stopping::Cancel(a) => {
+                            let of = |life: &&Life| life.agent == *a && *begun > life.from;
+                            over.iter().any(of) && done.is_some_and(|done| done < ended)
+                        }
+                        Stopping::Shutdown => self.at(*begun) < self.at(ended),
+                        _ => false,
                     });
-                    if missed {
-                        wrong("none", "it was cancelled before its policy returned".into());
+                    let finished = |life: &&&Life| {
+                        life.ended.is_some_and(|parent| self.at(parent) < self.at(ended))
+                    };
+                    if let Some((begun, _, stop)) = missed {
+                        let detail =
+                            format!("{stop:?} at #{begun} came before its policy returned");
+                        wrong("none", detail);
+                    } else if let Some(parent) = over[1..].iter().find(finished) {
+                        let detail = format!("{} finished before it", self.name(parent.agent));
+                        wrong("none-of-parent", detail);
                     }
                 }
                 _ => {}
