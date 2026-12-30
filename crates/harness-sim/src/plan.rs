@@ -397,6 +397,12 @@ pub enum Move {
     Receive(Micros),
     /// Take a delivery if one comes in time, and discard it.
     Discard(Micros),
+    /// Take a delivery if one comes within `wait`, and leave it to a task of its own, which answers
+    /// it `after` this long, whether or not the agent still runs.
+    HandOff {
+        wait: Micros,
+        after: Micros,
+    },
     /// Take each delivery that is there already, up to this many, and append it.
     TryReceive(usize),
     /// Wait this long for a delivery through the agent's `Cx`, taking none.
@@ -964,6 +970,7 @@ impl Generator {
             11 => Move::Sample(1 + self.rng.below(2)),
             12 => Move::StepAndWatch(self.time()),
             13 if self.rng.one_in(3) => Move::Discard(self.time()),
+            14 if self.rng.one_in(4) => Move::HandOff { wait: self.time(), after: self.time() },
             13..=15 => Move::Receive(self.time()),
             16 | 17 => Move::PushUser,
             18 if self.rng.one_in(4) => Move::PushOrphanResult,

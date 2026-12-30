@@ -314,6 +314,21 @@ impl Moves {
                     world.saw(What::Discarded { agent, token });
                 }
             }
+            Move::HandOff { wait, after } => {
+                let Some(mut delivery) = self.delivery(session, *wait).await? else {
+                    return Ok(());
+                };
+                let (world, cx, after) = (world.clone(), session.cx().clone(), *after);
+                world.clone().sim().spawn_task(async move {
+                    world.wait(after).await;
+                    let token = delivery.get().text();
+                    if delivery.get().is_request() {
+                        let answer = text_content(format!("re {token}"));
+                        let ok = delivery.answer(|delivery| cx.reply(delivery, answer));
+                        world.saw(What::Replied { token, ok });
+                    }
+                });
+            }
             Move::PushUser => {
                 let text = format!("prompt {}", world.number());
                 self.push(session, user(text)).await?;
