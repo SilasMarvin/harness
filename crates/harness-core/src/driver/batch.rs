@@ -327,17 +327,16 @@ impl Inner {
 
     /// The write in progress is durable.
     pub(super) fn apply_changes(&mut self) {
+        self.live.version += 1;
         for change in std::mem::take(&mut self.changes) {
             match change {
                 Change::Append(message, reply) => {
-                    self.live.version += 1;
                     Arc::make_mut(&mut self.live.history).push(message);
                     if reply.is_some() {
                         self.live.last_reply = reply;
                     }
                 }
                 Change::Replace { messages, reply } => {
-                    self.live.version += 1;
                     self.live.last_reply = self.live.last_reply.take().filter(|_| reply);
                     if let (Some(reply), Some(last)) = (&mut self.live.last_reply, messages.last())
                     {

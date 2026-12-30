@@ -69,7 +69,8 @@ pub struct Session {
     params: ModelParams,
     context_chain: Next<ContextUpdate>,
     model_chain: Next<ModelCall>,
-    seen: Seen,
+    /// What the session shows of the history.
+    view: View,
     /// See [`restored_len`](Self::restored_len).
     pub(crate) restored: usize,
     /// Instructions a resume could not apply while calls it left parked are open.
@@ -93,23 +94,28 @@ impl Session {
         context_chain: Next<ContextUpdate>,
         model_chain: Next<ModelCall>,
     ) -> Self {
-        let (seen, restored, instructions) = (Seen::default(), 0, None);
-        Self { cx, provider, params, context_chain, model_chain, seen, restored, instructions }
+        let (view, restored, instructions) = (View::default(), 0, None);
+        Self { cx, provider, params, context_chain, model_chain, view, restored, instructions }
     }
 
     fn driver(&self) -> &Arc<Driver> {
         self.cx.driver()
     }
 
-    /// The history as the agent has it now.
-    fn live(&self) -> &Live {
-        self.seen.latest(self.driver().live())
+    /// Show the policy the history as the agent has it now.
+    pub(crate) fn show(&mut self) {
+        self.view = View::of(self.driver().live());
     }
 
-    /// Forget the histories seen, which nothing borrows. While the session holds none, the agent's
-    /// grows in place.
-    fn forget_seen(&mut self) {
-        self.seen = Seen::default();
+    /// Return `result` from an operation to the policy.
+    fn returns<T>(&mut self, result: Result<T>) -> Result<T> {
+        self.show();
+        result
+    }
+
+    /// The history as the session shows it.
+    fn shown(&self) -> &Live {
+        self.view.latest()
     }
 
     /// Ask for `request`, which brings `bodies`.
@@ -122,10 +128,13 @@ impl Session {
         &self.cx
     }
 
-    /// The agent's history. It changes only by this session's operations, but one that was dropped
-    /// may still append to it until the next has returned.
+    /// The agent's history as it was when the last of this session's async methods returned, with a
+    /// value or an error. One that was dropped may still append to the agent's history, which shows
+    /// here once the next has returned, as does the note of an interrupt that a wait through
+    /// [`cx`](Self::cx) reported. [`AgentHandle::snapshot`](crate::AgentHandle::snapshot) and
+    /// [`Cx::turn`] are of the moment.
     pub fn history(&self) -> &[Arc<Message>] {
-        &self.live().history
+        &self.shown().history
     }
 
     /// How many messages at the head of the history the agent was spawned with came from its
@@ -155,7 +164,7 @@ impl Session {
     /// journaled and false at the next append. A resumed agent reads it from its journal, and a
     /// resume that brings a seed clears it.
     pub fn is_interrupted(&self) -> bool {
-        self.driver().is_interrupted()
+        self.shown().interrupted
     }
 
     /// Append `message` to the history. Returns once the message is journaled; a failed write is an
@@ -169,9 +178,13 @@ impl Session {
     /// that are unanswered; other messages hold none; only an assistant message holds tool uses,
     /// no two with one id; and nothing nests more than 127 levels deep.
     pub async fn push(&mut self, message: impl Into<Arc<Message>>) -> Result<()> {
-        let message = checked_message(message.into(), "the message")?;
+        let pushed = self.append(message.into()).await;
+        self.returns(pushed)
+    }
+
+    async fn append(&self, message: Arc<Message>) -> Result<()> {
+        let message = checked_message(message, "the message")?;
         let shape = message.clone();
-        self.forget_seen();
         let pushed = self.driver().ask(Asked::Push, vec![Body::Message(message)], |op, ids| {
             Input::Begin { op, request: Request::Push(vec![ids.shape(&shape)]) }
         });
@@ -189,9 +202,12 @@ impl Session {
     /// or if `replacement` has; a rejected replacement leaves the session unchanged.
     ///
     /// The checkpoint is journaled before the history changes. Dropping the future leaves it in
-    /// place if its write had been asked for, as for [`push`](Self::push). What an earlier dropped
-    /// operation still appends is not in [`history`](Self::history) yet, so a replacement made from
-    /// that loses it: after dropping one, let another operation return first.
+    /// place if its write had been asked for, as for [`push`](Self::push).
+    ///
+    /// It replaces the history that [`history`](Self::history) shows when it is called. Fails with
+    /// [`Error::StaleCheckpoint`], journaling nothing, if an operation dropped before it has
+    /// appended to the agent's history since: `history` then shows that, to make the replacement
+    /// again.
     ///
     /// A policy can rewind with it: drop a failed attempt and continue from an earlier point.
     /// Since a history ending in a model reply must still end in an assistant message, append the
@@ -212,12 +228,24 @@ impl Session {
     /// }
     /// ```
     pub async fn checkpoint_context(&mut self, replacement: Vec<Arc<Message>>) -> Result<()> {
+        let replaced = self.replace(replacement).await;
+        self.returns(replaced)
+    }
+
+    async fn replace(&self, replacement: Vec<Arc<Message>>) -> Result<()> {
         let replacement = checked_messages(replacement, "the replacement")?;
+        // It appends nothing, and ends once every operation dropped before it is settled. From then
+        // on only this one can change the history.
+        self.begin(Asked::Push, Vec::new(), Request::Push(Vec::new())).await?;
+        // The view holds the history it shows, so the agent's is another once it has changed.
+        if !Arc::ptr_eq(&self.driver().live().history, &self.shown().history) {
+            return Err(Error::StaleCheckpoint);
+        }
         let shapes = replacement.clone();
         let body = Body::Context(replacement);
-        self.forget_seen();
-        let replaced = self.driver().ask(Asked::Checkpoint, vec![body], |op, ids| {
-            Input::Begin { op, request: Request::Checkpoint(ids.shapes(&shapes)) }
+        let replaced = self.driver().ask(Asked::Checkpoint, vec![body], |op, ids| Input::Begin {
+            op,
+            request: Request::Checkpoint(ids.shapes(&shapes)),
         });
         replaced.await.map(drop)
     }
@@ -236,9 +264,10 @@ impl Session {
     /// [`Error::Interrupted`] as soon as it is interrupted, unless the checkpoint is already being
     /// written.
     pub async fn build_request(&mut self) -> Result<ModelRequest> {
-        self.update_context().await?;
+        let updated = self.update_context().await;
+        self.returns(updated)?;
         Ok(ModelRequest {
-            messages: self.live().history.to_vec(),
+            messages: self.history().to_vec(),
             tools: self.tools().specs().to_vec(),
             params: self.params.clone(),
         })
@@ -247,7 +276,6 @@ impl Session {
     /// Run the context middleware, over the history with the instructions that a resume could not
     /// apply, and replace the history with what it returns.
     async fn update_context(&mut self) -> Result<()> {
-        self.forget_seen();
         let driver = self.driver().clone();
         let mut waiting = self.begin(Asked::Context, Vec::new(), Request::Context);
         let (scope, stop) = waiting.run().await?;
@@ -294,7 +322,7 @@ impl Session {
 
     /// Tool uses of the latest assistant message that no later tool result answers.
     pub fn unanswered_tool_uses(&self) -> Vec<ToolUse> {
-        unanswered(&self.live().history).into_iter().cloned().collect()
+        unanswered(&self.shown().history).into_iter().cloned().collect()
     }
 
     /// The tool results in the history that answer `outcome`'s tool uses, in tool-use order,
@@ -303,11 +331,11 @@ impl Session {
     /// not answered yet has no entry. Empty when `outcome`'s message is not in the history, as
     /// for a [`sample`](Self::sample).
     pub fn tool_results(&self, outcome: &Outcome) -> Vec<&ToolResult> {
-        let Some(at) = self.live().history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message))
-        else {
+        let history = self.history();
+        let Some(at) = history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message)) else {
             return Vec::new();
         };
-        let results: Vec<&ToolResult> = self.live().history[at + 1..]
+        let results: Vec<&ToolResult> = history[at + 1..]
             .iter()
             .take_while(|m| m.role != Role::Assistant)
             .flat_map(|m| &m.content)
@@ -327,7 +355,7 @@ impl Session {
     /// is the history's last message, its stop reason tells a policy resuming an agent a finished
     /// answer from one cut short.
     pub fn last_reply(&self) -> Option<&LastReply> {
-        self.live().last_reply.as_ref()
+        self.shown().last_reply.as_ref()
     }
 
     /// One model call, then [`dispatch`](Self::dispatch) of the reply's tool uses, at most
@@ -338,9 +366,13 @@ impl Session {
         request: ModelRequest,
         max_concurrency: NonZeroUsize,
     ) -> Result<Outcome> {
-        let outcome = self.call(request).await?;
-        self.dispatch(max_concurrency).await?;
-        Ok(outcome)
+        let stepped = async {
+            let outcome = self.call_model(request).await?;
+            self.answer_calls(max_concurrency).await?;
+            Ok(outcome)
+        };
+        let stepped = stepped.await;
+        self.returns(stepped)
     }
 
     /// One model call through the model chain. The reply is appended to the history, journaled
@@ -368,7 +400,11 @@ impl Session {
     /// nevertheless, and as nobody has seen its tool uses, they are answered with `cancelled`
     /// results before the next operation.
     pub async fn call(&mut self, request: ModelRequest) -> Result<Outcome> {
-        self.forget_seen();
+        let called = self.call_model(request).await;
+        self.returns(called)
+    }
+
+    async fn call_model(&self, request: ModelRequest) -> Result<Outcome> {
         let waiting = self.begin(Asked::Call, Vec::new(), Request::Call);
         self.run_model_chain(waiting, request, true).await
     }
@@ -382,8 +418,12 @@ impl Session {
     /// appending nothing, if the agent was interrupted or cancelled before. Dropping the future
     /// does what dropping a `call` that has its reply does.
     pub async fn append_reply(&mut self, outcome: Outcome) -> Result<()> {
+        let appended = self.append_outcome(outcome).await;
+        self.returns(appended)
+    }
+
+    async fn append_outcome(&self, outcome: Outcome) -> Result<()> {
         checked_message(outcome.message.clone(), "the reply")?;
-        self.forget_seen();
         let mut waiting = self.begin(Asked::Call, Vec::new(), Request::Call);
         let (scope, _) = waiting.run().await?;
         drop(CallScope::new(self.driver().clone(), scope));
@@ -411,7 +451,9 @@ impl Session {
     /// has its reply is still journaled and counted.
     pub async fn sample(&self, request: ModelRequest) -> Result<Outcome> {
         let waiting = self.begin(Asked::Sample, Vec::new(), Request::Sample);
-        self.run_model_chain(waiting, request, false).await
+        let sampled = self.run_model_chain(waiting, request, false).await;
+        self.view.show(self.driver().live());
+        sampled
     }
 
     /// Run the model chain for `waiting`, a call or a sample, and end it with the chain's reply.
@@ -492,7 +534,11 @@ impl Session {
     /// Dropping the future stops the calls as an interrupt does. The next operation waits until
     /// they and their sub-agents have finished and every call is answered.
     pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {
-        self.forget_seen();
+        let dispatched = self.answer_calls(max_concurrency).await;
+        self.returns(dispatched)
+    }
+
+    async fn answer_calls(&self, max_concurrency: NonZeroUsize) -> Result<()> {
         let request = Request::Dispatch { max: max_concurrency.get() };
         self.begin(Asked::Dispatch, Vec::new(), request).await.map(drop)
     }
@@ -508,11 +554,16 @@ impl Session {
     /// once the interrupt is journaled, without taking a delivery. Cancel-safe: dropping the
     /// future leaves every delivery queued.
     pub async fn recv(&mut self) -> Result<Delivery> {
+        let received = self.receive().await;
+        self.returns(received)
+    }
+
+    async fn receive(&self) -> Result<Delivery> {
         loop {
             let ready = |op, _: &mut _| Input::Receive { op, how: Receive::Ready };
             self.driver().ask(Asked::Receive, Vec::new(), ready).await?;
             // Taken in the poll that finds it ready, so a drop cannot come between.
-            if let Some(delivery) = self.try_recv()? {
+            if let Some(delivery) = self.driver().take_delivery()? {
                 return Ok(delivery);
             }
         }
@@ -549,27 +600,35 @@ impl Session {
     }
 }
 
-/// The histories a session has seen, the latest last: it lends each out for as long as it is
-/// borrowed itself.
+/// What a session shows, and what it has come to show since through `&self`. Each is lent out for
+/// as long as the session is borrowed.
 #[derive(Default)]
-struct Seen {
+struct View {
     live: Live,
-    next: OnceLock<Box<Seen>>,
+    next: OnceLock<Box<View>>,
 }
 
-impl Seen {
-    /// The latest history seen, `now` included.
-    fn latest(&self, now: Live) -> &Live {
-        let version = now.version;
-        let mut now = Some(Box::new(Seen { live: now, next: OnceLock::new() }));
+impl View {
+    fn of(live: Live) -> Self {
+        Self { live, next: OnceLock::new() }
+    }
+
+    fn latest(&self) -> &Live {
         let mut at = self;
-        while at.live.version < version {
-            at = at.next.get_or_init(|| now.take().expect("it is newer, so it ends the search"));
-        }
         while let Some(next) = at.next.get() {
             at = next;
         }
         &at.live
+    }
+
+    /// Show `now`, unless something later is shown.
+    fn show(&self, now: Live) {
+        let version = now.version;
+        let mut now = Some(Box::new(View::of(now)));
+        let mut at = self;
+        while at.live.version < version {
+            at = at.next.get_or_init(|| now.take().expect("it is as late, so it ends the search"));
+        }
     }
 }
 

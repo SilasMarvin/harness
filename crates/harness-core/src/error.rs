@@ -63,8 +63,16 @@ pub enum Error {
     #[error("the harness is shut down")]
     ShutDown,
 
+    /// The history that [`Session::checkpoint_context`](crate::Session::checkpoint_context) was to
+    /// replace has changed since the session showed it, as an operation dropped earlier can still
+    /// append to it. Nothing was journaled, and
+    /// [`Session::history`](crate::Session::history) shows the change.
+    #[error("the history has changed since the replacement was made from it; make it again")]
+    StaleCheckpoint,
+
     /// The history, or one that was to replace it, ends with tool uses that have no results, so it
-    /// is not valid provider input. Holds their ids. Answer those of the history with [`Session::dispatch`](crate::Session::dispatch).
+    /// is not valid provider input. Holds their ids. Answer those of the history with
+    /// [`Session::dispatch`](crate::Session::dispatch).
     #[error("tool uses {0:?} have no results; dispatch them first")]
     UnansweredToolUses(Vec<String>),
 

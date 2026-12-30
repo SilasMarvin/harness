@@ -140,10 +140,12 @@ pub(crate) struct Resumed {
 /// The agent's history as its journal has it.
 #[derive(Clone, Default)]
 pub(crate) struct Live {
-    /// Greater after every change.
+    /// The writes made when it was read.
     pub(crate) version: u64,
     pub(crate) history: Arc<Vec<Arc<Message>>>,
     pub(crate) last_reply: Option<LastReply>,
+    /// See [`Session::is_interrupted`].
+    pub(crate) interrupted: bool,
 }
 
 /// What the pump has to do.
@@ -435,12 +437,9 @@ impl Driver {
         self.inner.lock().state.history().turns()
     }
 
-    pub(crate) fn is_interrupted(&self) -> bool {
-        self.inner.lock().state.history().is_interrupted()
-    }
-
     pub(crate) fn live(&self) -> Live {
-        self.inner.lock().live.clone()
+        let inner = self.inner.lock();
+        Live { interrupted: inner.state.history().is_interrupted(), ..inner.live.clone() }
     }
 
     pub(crate) fn snapshot(&self) -> HistorySnapshot {
@@ -626,7 +625,7 @@ impl Inner {
         if let Some(resumed) = resumed {
             self.ids = resumed.ids;
             let history = Arc::new(resumed.history);
-            self.live = Live { version: 1, history, last_reply: resumed.last_reply };
+            self.live = Live { history, last_reply: resumed.last_reply, ..Live::default() };
             self.instructions = resumed.instructions;
             entries = Some(resumed.entries);
         }
@@ -793,12 +792,7 @@ impl Inner {
         }
     }
 
-    fn invalid(
-        &self,
-        op: Ticket,
-        asked: Option<Asked>,
-        invalid: harness_kernel::Invalid,
-    ) -> Error {
+    fn invalid(&self, op: Ticket, asked: Option<Asked>, invalid: harness_kernel::Invalid) -> Error {
         if invalid.rule == harness_kernel::Rule::CheckpointOpen
             && let Some(Body::Context(messages)) = self.given.get(&op).and_then(VecDeque::front)
         {

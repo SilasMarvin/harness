@@ -736,7 +736,7 @@ impl harness_core::Policy for DropsDispatch {
         )
         .await;
         assert!(first.is_err(), "the slow call holds the first dispatch");
-        assert_eq!(session.unanswered_tool_uses().len(), 1);
+        assert_eq!(session.unanswered_tool_uses().len(), 2, "no operation has returned since");
         let request = session.build_request().await?;
         Ok(session.call(request).await?.message)
     }
