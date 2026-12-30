@@ -43,7 +43,7 @@ const SCENARIOS: Plans = scenarios![
     "interrupt-of-what-was-reserved-for" "interrupt-for-a-later-delivery"
     "request-answered-unpolled" "shutdown-as-a-calls-sub-agent-ends"
     "interrupt-for-a-delivery-in-a-closed-inbox" "interrupt-after-a-failed-write"
-    "wait-beside-a-service" "request-reaches-a-dropped-resume"
+    "wait-beside-a-service" "request-reaches-a-dropped-resume" "cancel-overlaps-a-resume"
 ];
 
 /// Programs that do too much to be run in every way: one with a history of thousands of messages,

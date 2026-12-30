@@ -287,8 +287,11 @@ impl Checker<'_> {
                     && life.from < asked
             });
             let stops = parent.map_or_else(Vec::new, |life| self.stops(life, returned));
+            // One that began before that life may have stopped an earlier one of its agent.
+            let from = parent.map_or(0, |life| life.from);
             let stop = stops
                 .iter()
+                .filter(|(begun, ..)| *begun > from)
                 .filter_map(|(_, done, _)| *done)
                 .chain(self.shutting_down(runtime, phase))
                 .find(|stop| *stop > asked && self.at(*stop) < self.at(returned));
