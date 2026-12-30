@@ -107,9 +107,11 @@ impl Scopes {
     /// Stop scope `id`, the scopes inside it, and the sub-agents of each, for `cause`. A scope
     /// already stopped keeps its cause, and so do its sub-agents.
     pub(super) fn stop(&mut self, id: ScopeId, cause: Cause, after: &mut After) {
+        // In order, as the scopes are.
         let mut stopped = Vec::new();
         for (inner, scope) in self.open.range_mut(id..) {
-            if *inner != id && !scope.parent.is_some_and(|parent| stopped.contains(&parent)) {
+            let inside = |parent| stopped.binary_search(&parent).is_ok();
+            if *inner != id && !scope.parent.is_some_and(inside) {
                 continue;
             }
             stopped.push(*inner);
