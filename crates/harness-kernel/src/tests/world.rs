@@ -105,7 +105,7 @@ pub struct World {
     marks: Vec<(u64, u64)>,
     /// The policy waits for input, or was told of a delivery and has not gone on.
     idle: bool,
-    /// The waits that told it, but for those dropped since.
+    /// The waits told last, but for those dropped since.
     pub ready: Vec<u64>,
     /// Deliveries taken when the current work began.
     before: u64,
@@ -436,6 +436,9 @@ impl World {
             }
             Input::Receive { op, how } => {
                 self.ticket = *op;
+                if *how == Receive::Ready {
+                    self.ready.clear();
+                }
                 // A closed inbox keeps the interrupt for whoever waits, and such a wait is at work.
                 if *how == Receive::Ready
                     && self.running()

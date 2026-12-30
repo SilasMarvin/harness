@@ -105,6 +105,10 @@ impl State {
             if how == Receive::Take {
                 self.take_delivery(op, out);
             } else {
+                // The rest is this wait's now, not that of those told before.
+                if how == Receive::Ready {
+                    self.roused = Vec::new();
+                }
                 self.rouse(op, how, out);
             }
         } else if self.inbox_closed {

@@ -87,7 +87,7 @@ pub struct State {
 
     /// The policy waits for input, or was told of a delivery and has yet to take it.
     resting: bool,
-    /// The waits that told it, but for those dropped since.
+    /// The waits told last, but for those dropped since.
     roused: Vec<Ticket>,
     /// The deliveries up to this one were taken by work that has ended.
     served: DeliveryId,

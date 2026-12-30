@@ -593,6 +593,23 @@ fn the_agent_rests_while_a_wait_is_left() {
 }
 
 #[test]
+fn a_policy_that_waits_again_and_again_rests_with_its_last_wait() {
+    let mut state = running(false, vec![user()]);
+    step(&mut state, Input::Deliver);
+    for op in 2..10 {
+        assert_eq!(step(&mut state, receive(op, Receive::Ready)), [reply(op, READY)]);
+    }
+    let script = [
+        (Input::Drop(2), vec![]),
+        (interrupt(10), vec![reply(10, IGNORED)]),
+        (Input::Drop(9), vec![]),
+        (interrupt(11), vec![]),
+        (begin(12, Request::Call), vec![report(11)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
 fn an_interrupt_is_ignored_when_a_write_fails_before_it_is_reported() {
     let failed = || Input::Written(Written::Failed);
     let told = vec![reply(4, IGNORED), reply(3, Err(Error::Journal))];

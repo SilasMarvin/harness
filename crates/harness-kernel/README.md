@@ -86,7 +86,8 @@ Stops and interrupts:
   interrupt instead, once a dropped operation has settled.
 - The agent then rests, and an interrupt finds no work, until the policy takes a delivery or begins
   an operation. Without either it rests no longer once its wait is answered `Closed`, or the last of
-  its waits is dropped before it returned.
+  its waits is dropped before it returned. A wait that finds a delivery queued takes the place of
+  those told before it.
 - An interrupt belongs to the work it finds, or to the one that will serve its delivery. It is
   answered once. `Reported`: every open call is answered, and the note and the interrupt are
   journaled, in one write, and only then does an operation learn of it. `Ignored`: there was no
