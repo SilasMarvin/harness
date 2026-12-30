@@ -758,6 +758,8 @@ async fn dropping_an_endpoint_unregisters_it_and_ends_the_requests_made_to_it() 
     let mut own = endpoint.request(other.id(), text("own"), Duration::MAX).boxed();
     assert!(futures::poll!(&mut own).is_pending());
     drop(own);
+    let taken_id = harness.reserve_inbox_at(id).err();
+    assert!(matches!(taken_id, Some(Error::DuplicateAgent(at)) if at == id), "{taken_id:?}");
 
     drop(endpoint);
     for asked in [taken, queued] {
@@ -767,6 +769,7 @@ async fn dropping_an_endpoint_unregisters_it_and_ends_the_requests_made_to_it() 
     assert!(holds.is_withdrawn());
     let sent = cx.send(id, text("late"));
     assert!(matches!(sent, Err(Error::Unreachable(at)) if at == id), "{sent:?}");
+    harness.reserve_inbox_at(id).expect("the id is free");
     let asked = other.recv().await.unwrap();
     let replied = other.reply(&asked, text("late"));
     assert!(matches!(replied, Err(Error::RequestWithdrawn)), "{replied:?}");
