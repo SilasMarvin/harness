@@ -612,7 +612,7 @@ impl Cx {
     /// Build a `Cx` for testing a `Tool` outside an agent. The returned `Cx` belongs to a "test
     /// agent" that has an inbox and can be cancelled, but no session or policy, and never finishes.
     /// Requests made through it receive their replies. Its id is unregistered when the last clone
-    /// drops.
+    /// drops, once every event it was asked to [`record`](Self::record) by then is journaled.
     ///
     /// The test agent is a root agent. Sub-agents spawned from this `Cx` have it as their parent.
     /// The `Cx` stands for a tool call that lasts as long as the test agent, so a sub-agent

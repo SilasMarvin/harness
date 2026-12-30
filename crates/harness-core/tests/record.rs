@@ -9,7 +9,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::Fault;
+use common::FaultyJournal;
+use common::Gate;
 use common::ToolLoop;
+use common::yields;
+use futures::FutureExt;
 use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::AgentId;
@@ -387,4 +392,30 @@ async fn recording_after_shutdown_fails_rather_than_journaling_nowhere() {
     harness.shutdown().await;
     let result = cx.record(&checkpoint("late")).await;
     assert!(matches!(&result, Err(Error::Journal(m)) if m.contains("shut down")), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_record_asked_for_by_a_test_agent_is_written_though_its_cx_is_dropped() {
+    let journal = Arc::new(MemoryJournal::new());
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let faulty = FaultyJournal::new(&journal, move |append, _| {
+        (append == 1).then(|| Fault::Hold(hold.clone()))
+    });
+    let harness = Harness::builder(faulty).build();
+    let cx = Cx::for_test(&harness);
+    let id = cx.agent_id();
+    let [mut first, mut second] =
+        [cx.clone(), cx].map(|cx| async move { cx.record(&Phase { step: 1 }).await }.boxed());
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    gate.reached().await;
+    drop((first, second));
+    yields().await;
+    gate.open();
+    while !harness.live_agents().is_empty() {
+        yields().await;
+    }
+    assert_eq!(journaled(&journal, id).len(), 2, "it is there until its records are written");
+    harness.shutdown().await;
 }

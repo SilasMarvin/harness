@@ -140,6 +140,9 @@ impl Drop for PumpGuard {
                 inner.undone(work, after);
             }
             inner.settle(after);
+            if inner.left {
+                after.end(self.driver.clone());
+            }
         });
     }
 }
@@ -220,6 +223,7 @@ impl Driver {
             } else if let Some(work) = inner.work.pop_front() {
                 Next::Work(work)
             } else if inner.test && !inner.writing {
+                inner.over = inner.left;
                 Next::End
             } else {
                 Next::Wait

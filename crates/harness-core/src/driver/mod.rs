@@ -294,6 +294,8 @@ struct Inner {
     /// An agent that [`Cx::for_test`](crate::Cx::for_test) made. Its spawn is not journaled, and
     /// it does not finish.
     test: bool,
+    /// The last [`Cx`](crate::Cx) of such an agent is gone. It is over once its writes are made.
+    left: bool,
     held: Option<Held>,
     reserved: Option<LiveReservation>,
     running: Option<Running>,
@@ -360,6 +362,7 @@ impl Driver {
                 recovery: Arc::default(),
                 listed: false,
                 test: false,
+                left: false,
                 held: None,
                 reserved: None,
                 running: None,
@@ -653,13 +656,16 @@ impl Driver {
     }
 
     /// The same, for an agent that [`Cx::for_test`](crate::Cx::for_test) made. Its sub-agents are
-    /// told to stop.
+    /// told to stop. A write asked for is made first.
     pub(crate) fn end_test(self: &Arc<Self>) {
         self.with(|inner, after| {
             inner.hear(after);
             inner.scopes.stop(ROOT, Cause::ParentFinished, after);
+            inner.left = true;
+            if !inner.writing {
+                after.end(self.clone());
+            }
         });
-        self.end();
     }
 
     pub(crate) fn end_with(self: &Arc<Self>, after: &mut After) {
