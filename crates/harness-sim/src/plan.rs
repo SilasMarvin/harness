@@ -76,6 +76,9 @@ pub struct AgentPlan {
     /// What dropping its policy does, once that has run.
     #[serde(default)]
     pub dropped: Vec<Act>,
+    /// What dropping each of its tools does.
+    #[serde(default)]
+    pub tools_dropped: Vec<Act>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -161,6 +164,13 @@ pub enum To {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ending {
+    Cancelled,
+    Interrupted,
+    ShutDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Note {
     None,
     Text,
@@ -240,8 +250,12 @@ pub enum Act {
     Invoke(Vec<Act>),
     /// Hands the call's cancel token to work outside the call.
     HoldToken,
+    /// Waits this long for its cancel token, holding another as for a helper.
+    AwaitToken(Micros),
     /// Does these acts on a task of its own.
     Background(Vec<Act>),
+    /// Does these acts on a task that whoever wakes it polls on the spot. No time passes there.
+    Inline(Vec<Act>),
     Fail,
     Panic,
     Resume {
@@ -289,6 +303,8 @@ pub enum Act {
     },
     /// Fails with an error that does these acts when it is dropped.
     FailHolding(Vec<Act>),
+    /// Fails with the error of another agent that ended so.
+    FailAs(Ending),
     /// Reads the snapshot and the usage of this agent, and the turn of the one it acts for.
     Look(usize),
     /// Receives events from a subscription of its own for this long.
@@ -416,6 +432,8 @@ pub enum Fault {
     Error,
     /// A model call fails after some text.
     CutOff,
+    /// The same, on a stream that then stays open.
+    LeftOpen,
     /// A stream ends with no reply.
     NoReply,
     /// A reply whose tool uses all have one id.
@@ -466,7 +484,9 @@ impl Io {
                 Slow(5_000, 20),
             ],
             Io::Load => vec![Fail(Kept::None), Slow(100, 0), Slow(0, 100)],
-            Io::Reply => vec![Error, CutOff, NoReply, SameIds, TooDeep, Hang, Slow(100, 0)],
+            Io::Reply => {
+                vec![Error, CutOff, LeftOpen, NoReply, SameIds, TooDeep, Hang, Slow(100, 0)]
+            },
             Io::Model => vec![OtherRole, Slow(20, 0)],
             Io::Tool => vec![Panic, Error, TooDeep, Hang, Slow(100, 0)],
             Io::Recover => vec![Panic, Hang, Slow(100, 0)],
@@ -529,26 +549,36 @@ impl Plan {
     /// Whether every act names an agent there is.
     pub fn is_valid(&self) -> bool {
         let agents = self.agents.len();
-        let all = |acts: &[Act]| acts.iter().all(|act| act.is_valid(agents));
-        let agent = |agent: &AgentPlan| {
-            let moves = match &agent.policy {
-                PolicyPlan::Moves(moves) => &moves[..],
-                _ => &[],
-            };
-            let calls = agent.replies.iter().flat_map(|reply| &reply.calls);
-            all(&agent.in_context)
-                && all(&agent.in_model)
-                && all(&agent.dropped)
-                && calls.into_iter().all(|call| all(&call.acts))
-                && moves.iter().all(|made| match made {
-                    Move::Do(act) => act.is_valid(agents),
-                    Move::AppendReply(reply) => reply.calls.iter().all(|call| all(&call.acts)),
-                    _ => true,
-                })
-        };
-        self.clients.iter().all(|acts| all(acts))
-            && all(&self.journal_dropped)
-            && self.agents.iter().all(agent)
+        self.acts().into_iter().all(|act| act.is_valid(agents))
+    }
+
+    /// Whether a task is polled by whoever wakes it; see [`Act::Inline`].
+    pub fn polls_in_wakers(&self) -> bool {
+        let is = |act: &Act| matches!(act, Act::Inline(_));
+        self.acts().into_iter().any(|act| act.any(&is))
+    }
+
+    /// Everything it does, but for the acts inside others.
+    fn acts(&self) -> Vec<&Act> {
+        let mut acts: Vec<&Act> = self.clients.iter().flatten().collect();
+        acts.extend(&self.journal_dropped);
+        for agent in &self.agents {
+            for own in [&agent.in_context, &agent.in_model, &agent.dropped, &agent.tools_dropped] {
+                acts.extend(own);
+            }
+            acts.extend(agent.replies.iter().flat_map(|reply| &reply.calls).flat_map(|c| &c.acts));
+            let PolicyPlan::Moves(moves) = &agent.policy else { continue };
+            for made in moves {
+                match made {
+                    Move::Do(act) => acts.push(act),
+                    Move::AppendReply(reply) => {
+                        acts.extend(reply.calls.iter().flat_map(|call| &call.acts));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        acts
     }
 
     /// Whether some client does something in a second runtime.
@@ -585,6 +615,7 @@ impl Act {
         match self {
             Act::Invoke(acts)
             | Act::Background(acts)
+            | Act::Inline(acts)
             | Act::Park { acts, .. }
             | Act::FailHolding(acts)
             | Act::OnFinish { acts, .. }
@@ -799,13 +830,17 @@ impl Generator {
             in_model: self.maybe(12, Self::in_model).unwrap_or_default(),
             keeps_parked,
             dropped: self.maybe(20, Self::callback).unwrap_or_default(),
+            tools_dropped: self.maybe(30, Self::callback).unwrap_or_default(),
         }
     }
 
     fn in_model(&mut self) -> Vec<Act> {
         let mut acts = self.many(2, Self::tool_act);
         if self.rng.one_in(4) {
-            acts.push(Act::FailHolding(self.callback()));
+            acts.push(match self.rng.below(2) {
+                0 => Act::FailHolding(self.callback()),
+                _ => Act::FailAs(self.ending()),
+            });
         }
         acts
     }
@@ -961,10 +996,16 @@ impl Generator {
             30 => Act::AwaitDelivery(self.time()),
             31 => Act::Sleep(self.time()),
             32 if self.rng.one_in(4) => Act::RecordTooDeep,
+            32 if self.rng.one_in(4) => Act::AwaitToken(self.time()),
+            32 if self.rng.one_in(4) => Act::Inline(vec![Act::AwaitToken(5_000)]),
             // Refused, as the agent does not let its calls park.
             32 if self.rng.one_in(4) => Act::Park { acts: Vec::new(), give_up: None },
             _ => Act::Wait(self.time()),
         }
+    }
+
+    fn ending(&mut self) -> Ending {
+        [Ending::Cancelled, Ending::Interrupted, Ending::ShutDown][self.rng.below(3)]
     }
 
     fn interrupt_delivery(&mut self) -> Act {

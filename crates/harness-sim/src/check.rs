@@ -16,7 +16,9 @@ use harness_core::StopReason;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::plan::Act;
 use crate::plan::AgentPlan;
+use crate::plan::Ending;
 use crate::plan::Fault;
 use crate::plan::Io;
 use crate::plan::Micros;
@@ -1423,6 +1425,17 @@ impl Checker<'_> {
             || fired(Io::Model, &[Fault::OtherRole]);
         match error {
             Error::Cancelled | Error::ShutDown if stopped => None,
+            Error::ShutDown if self.fails_as(agent, Ending::ShutDown) => {
+                Some("shut-down-by-nobody".into())
+            }
+            Error::Failed(why)
+                if why.contains("not by a cancel or an interrupt of its agent")
+                    && self.fails_as(agent, Ending::Cancelled)
+                    || why.contains("another agent's interrupt")
+                        && self.fails_as(agent, Ending::Interrupted) =>
+            {
+                None
+            }
             Error::Interrupted => {
                 let interrupted = self.between(life.asked, at).any(|(_, what)| {
                     matches!(what, What::Stopping { stop: Stopping::Interrupt(a, ..), .. } if *a == agent)
@@ -1431,7 +1444,10 @@ impl Checker<'_> {
                     .then(|| "interrupted-by-nobody".into())
             }
             Error::Provider(_)
-                if fired(Io::Reply, &[Fault::Error, Fault::CutOff, Fault::NoReply]) =>
+                if fired(
+                    Io::Reply,
+                    &[Fault::Error, Fault::CutOff, Fault::LeftOpen, Fault::NoReply],
+                ) =>
             {
                 None
             }
@@ -1480,6 +1496,14 @@ impl Checker<'_> {
             }
             _ => Some("unexplained".into()),
         }
+    }
+
+    /// Whether middleware of `agent` fails with the error of another that ended so.
+    fn fails_as(&self, agent: AgentId, ending: Ending) -> bool {
+        self.entry(agent).is_some_and(|plan| {
+            let fails = |act: &Act| act.any(&|act| *act == Act::FailAs(ending));
+            plan.in_model.iter().chain(&plan.in_context).any(fails)
+        })
     }
 
     /// Whether `life` started with a history whose latest work an interrupt had ended, which a
@@ -1766,11 +1790,12 @@ impl Checker<'_> {
                     self.broke("livelock", "", "it runs on without end".into());
                 }
                 End::Deadlock { alone } => {
-                    let (tag, what) = match alone {
+                    let (lock, what) = match alone {
                         true => ("own-lock", "a poll waits for a lock it holds itself"),
                         false => ("cycle", "polls wait for each other's locks"),
                     };
-                    self.broke("deadlock", tag, what.into());
+                    let inline = if self.plan.polls_in_wakers() { "/inline" } else { "" };
+                    self.broke("deadlock", format!("{lock}{inline}"), what.into());
                 }
             }
         }

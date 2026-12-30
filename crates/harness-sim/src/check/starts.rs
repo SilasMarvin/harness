@@ -21,6 +21,7 @@ use super::texts;
 use crate::plan::Io;
 use crate::sched::End;
 use crate::world::Outcome;
+use crate::world::Seen;
 use crate::world::Stopping;
 use crate::world::What;
 
@@ -38,6 +39,7 @@ impl Checker<'_> {
         }
         self.refused_starts(&mut found);
         self.late_starts(&mut found);
+        self.live_counts(&mut found);
         self.test_agents(&mut found);
         self.shutdowns(&mut found);
         for (check, tag, detail) in found {
@@ -315,6 +317,44 @@ impl Checker<'_> {
         let mut lives = self.lives.iter();
         let ran = lives.find(|life| life.agent == parent && life.started == Some(run));
         ran.or_else(|| self.life_of(parent, asked))
+    }
+
+    /// A start is told how many agents live, itself included: at least those that surely do, and
+    /// none whose finish a subscriber had been given.
+    fn live_counts(&self, found: &mut Found) {
+        let dropped = |seen: &Seen| matches!(seen.what, What::TestAgentDropped { .. });
+        if !self.shared.is_empty() || self.w.seen.iter().any(dropped) {
+            return;
+        }
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let What::Counted { runtime, live } = seen.what else { continue };
+            let asked = self.between(0, i).filter(|(asked, what)| {
+                matches!(what, What::Spawning { runtime: r, .. } | What::Resuming { runtime: r, .. }
+                    if *r == runtime)
+                    && self.w.seen[*asked].phase == seen.phase
+            });
+            let asked: Vec<usize> = asked.map(|(asked, _)| asked).collect();
+            let is_open = |asked: &&usize| self.returned(**asked).is_none_or(|(at, _)| at > i);
+            // It was told that by the time the first of these was asked for.
+            let Some(from) = asked.iter().find(is_open).copied() else { continue };
+            let may_live = |asked: &&usize| {
+                let failed = matches!(self.returned(**asked), Some((at, "failed")) if at < from);
+                let life = self.lives.iter().find(|life| life.asked == **asked);
+                let noticed = life.and_then(|life| self.noticed(life));
+                !failed && noticed.is_none_or(|noticed| noticed > from)
+            };
+            let must_live = |life: &&Life| {
+                (life.runtime, life.phase) == (runtime, seen.phase)
+                    && life.started_by.is_some_and(|(at, how)| at < from && how == "returned")
+                    && life.finish.is_none_or(|finish| finish > i)
+            };
+            let most = asked.iter().filter(may_live).count();
+            let least = 1 + self.lives.iter().filter(must_live).count();
+            if !(least..=most).contains(&live) {
+                let detail = format!("#{i} is told that {live} live, of {least} to {most}");
+                found.push(("start", "live-count", detail));
+            }
+        }
     }
 
     /// A spawn, resume or abandon that fails says why.

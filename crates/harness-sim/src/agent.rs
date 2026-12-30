@@ -10,6 +10,7 @@ use futures::StreamExt;
 use futures::future::Either;
 use futures::stream::BoxStream;
 use harness_core::Agent;
+use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Block;
 use harness_core::Content;
@@ -42,6 +43,8 @@ use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
 use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_core::text_content;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
@@ -54,6 +57,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::act::Actor;
+use crate::act::OnDrop;
 use crate::act::Halt;
 use crate::act::took;
 use crate::plan::Act;
@@ -89,10 +93,14 @@ pub fn agent(
     let dropped = plan.dropped.clone();
     let policy = Watched { world: world.clone(), runtime, inner, dropped, held: Mutex::default() };
     let layer = Arc::new(Layer { world: world.clone(), runtime, entry });
+    let tool = |name| {
+        let dropped = OnDrop::alone(Actor::client(world.clone(), runtime), &plan.tools_dropped);
+        SimTool { _dropped: Some(dropped), ..SimTool::new(world.clone(), runtime, name) }
+    };
     let mut agent = Agent::new(Arc::new(provider), Arc::new(policy))
         .name(label)
-        .tool(Arc::new(SimTool::new(world.clone(), runtime, "act")))
-        .tool(Arc::new(SimTool::new(world.clone(), runtime, "finish")))
+        .tool(Arc::new(tool("act")))
+        .tool(Arc::new(tool("finish")))
         .layer_context(layer.clone())
         .layer_model(layer);
     if plan.keeps_parked {
@@ -215,6 +223,12 @@ impl SimProvider {
                 pieces.push(Piece::Event(ProviderEvent::Error(error)));
                 return pieces;
             }
+            Some(Fault::LeftOpen) => {
+                let error = ProviderError::stream("sim: cut off");
+                pieces.push(Piece::Event(ProviderEvent::Error(error)));
+                pieces.push(Piece::Never);
+                return pieces;
+            }
             Some(Fault::NoReply) => return pieces,
             Some(Fault::Hang) => {
                 pieces.push(Piece::Never);
@@ -303,6 +317,9 @@ impl Provider for SimProvider {
                                 (agent, &event)
                             {
                                 world.saw(What::Streamed { agent, text: text.clone() });
+                            }
+                            if let (Some(agent), ProviderEvent::Error(_)) = (agent, &event) {
+                                world.saw(What::StreamFailed { agent });
                             }
                             Some(event)
                         }
@@ -407,16 +424,32 @@ impl Middleware<ModelCall> for Layer {
     }
 }
 
+/// Notes how many agents a spawn is told are live.
+pub struct Counting {
+    pub world: Arc<World>,
+    pub runtime: usize,
+}
+
+#[async_trait]
+impl Middleware<Spawn> for Counting {
+    async fn handle(&self, input: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        let (runtime, live) = (self.runtime, input.live_agent_count());
+        self.world.saw(What::Counted { runtime, live });
+        next.run(input).await
+    }
+}
+
 /// A tool whose input is the acts to do.
 pub struct SimTool {
     world: Arc<World>,
     runtime: usize,
     name: &'static str,
+    _dropped: Option<OnDrop>,
 }
 
 impl SimTool {
     pub fn new(world: Arc<World>, runtime: usize, name: &'static str) -> Self {
-        Self { world, runtime, name }
+        Self { world, runtime, name, _dropped: None }
     }
 }
 

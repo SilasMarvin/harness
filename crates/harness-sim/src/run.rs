@@ -26,6 +26,7 @@ use harness_core::Session;
 use crate::act;
 use crate::act::Actor;
 use crate::act::OnDrop;
+use crate::agent::Counting;
 use crate::agent::race;
 use crate::check;
 use crate::check::Violation;
@@ -122,7 +123,10 @@ fn start(world: &Arc<World>, runtimes: usize) {
             OnDrop::new(Actor::client(world.clone(), runtime), &world.plan.journal_dropped);
         let journal = Arc::new(SimJournal { world: world.clone(), runtime, _dropped: dropped });
         let held = Arc::downgrade(&journal);
-        let harness = Harness::builder(journal).executor(Arc::new(world.sim())).build();
+        let harness = Harness::builder(journal)
+            .executor(Arc::new(world.sim()))
+            .layer_spawn(Arc::new(Counting { world: world.clone(), runtime }))
+            .build();
         let endpoint = Arc::new(harness.endpoint());
         let events = harness.subscribe(NonZeroUsize::new(100_000).expect("not 0"));
         let small = harness.subscribe(NonZeroUsize::new(SMALL).expect("not 0"));

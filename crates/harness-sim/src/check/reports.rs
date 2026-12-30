@@ -36,6 +36,7 @@ impl Checker<'_> {
         for life in self.sound() {
             self.waits_for_writes(life, &mut found);
             self.call_ends(life, &mut found);
+            self.failed_streams(life, &mut found);
             self.deltas(life, &mut found);
             self.attempts(life, &mut found);
             self.drop_reasons(life, &mut found);
@@ -258,6 +259,30 @@ impl Checker<'_> {
             What::Received { event: received, .. } => Arc::ptr_eq(received, event).then_some(i),
             _ => None,
         })
+    }
+
+    /// A model call ends as soon as its stream yields an error, whether or not the stream does.
+    fn failed_streams(&self, life: &Life, found: &mut Found) {
+        let ended = life.ended.unwrap_or(life.to).max(life.from);
+        for (i, what) in self.between(life.from, ended) {
+            if !matches!(what, What::StreamFailed { agent } if *agent == life.agent) {
+                continue;
+            }
+            let later = self.between(i, self.w.seen.len()).find(|(j, _)| self.at(*j) > self.at(i));
+            let Some((later, _)) = later else { continue };
+            let ends = |(_, what): (usize, &What)| {
+                matches!(what, What::LayerEnded { call, .. }
+                    if self.between(life.from, i).any(|(_, what)| {
+                        matches!(what, What::LayerStarted { agent, call: c }
+                            if (*agent, c) == (life.agent, call))
+                    }))
+            };
+            if self.w.seen[later].phase == life.phase && !self.between(i, later).any(ends) {
+                let detail =
+                    format!("{}: its stream failed at #{i}, and its call goes on", self.name(life.agent));
+                found.push(("model-call-ends", "late".into(), detail));
+            }
+        }
     }
 
     /// Each model call and tool call reported to start is reported to end, once.

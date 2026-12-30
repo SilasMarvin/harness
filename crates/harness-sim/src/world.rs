@@ -139,6 +139,10 @@ pub enum What {
         messages: Vec<Arc<Message>>,
         tools: Vec<String>,
     },
+    /// A stream yields a provider's error.
+    StreamFailed {
+        agent: AgentId,
+    },
     /// The provider streams a piece of text.
     Streamed {
         agent: AgentId,
@@ -260,6 +264,11 @@ pub enum What {
         seed: Vec<Arc<Message>>,
         /// The id of the reservation it is to take, if one was made under a number.
         into: Option<AgentId>,
+    },
+    /// What the spawn middleware is told: how many agents live, the one being started included.
+    Counted {
+        runtime: usize,
+        live: usize,
     },
     Spawned {
         spawn: usize,
@@ -1167,6 +1176,7 @@ impl What {
             What::LayerStarted { agent, call } => {
                 format!("layer   {} call {call}", name(agent))
             }
+            What::StreamFailed { agent } => format!("stream  {} yields an error", name(agent)),
             What::Streamed { agent, text } => format!("stream  {}: {text:?}", name(agent)),
             What::Invoked { agent, result, .. } => {
                 format!("invoke  by {}: {result:?}", name(agent))
@@ -1258,6 +1268,7 @@ impl What {
                 let call = call.map_or(String::new(), |c| format!(" in call {c}"));
                 format!("spawn   {label} by {by}{call}, lifetime {lifetime:?}")
             }
+            What::Counted { live, .. } => format!("a start is told that {live} agents live"),
             What::Spawned { spawn, result } => {
                 format!("spawn #{spawn} returned: {}", result.line(name))
             }

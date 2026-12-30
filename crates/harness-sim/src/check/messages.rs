@@ -580,7 +580,9 @@ impl Checker<'_> {
                         }
                         false => busy.is_idle() && !self.has_children(life, i),
                     };
-                    let waits = receives || peeking.values().any(polled);
+                    // A policy of harness-policies journals what it took before that is seen.
+                    let peeks = self.is_moves(life.agent) || busy.has_no_append();
+                    let waits = receives || peeks && peeking.values().any(polled);
                     let left = messages.iter().find(|(_, message)| {
                         (message.to, message.runtime) == (life.agent, life.runtime)
                             && message.begun > self.has_inbox_from(life)

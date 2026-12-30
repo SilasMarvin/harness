@@ -1,9 +1,11 @@
 //! Does the [`Act`]s of a plan: as a client, or with an agent's `Cx`.
 
+use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
+use std::sync::Mutex;
 use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
@@ -30,10 +32,12 @@ use crate::agent;
 use crate::agent::SimTool;
 use crate::agent::race;
 use crate::plan::Act;
+use crate::plan::Ending;
 use crate::plan::Call;
 use crate::plan::Micros;
 use crate::plan::To;
 use crate::rules;
+use crate::sched::Sim;
 use crate::world::Held;
 use crate::world::Outcome;
 use crate::world::Stopping;
@@ -86,10 +90,34 @@ pub enum Halt {
 struct Callback {
     actor: Actor,
     acts: Vec<Act>,
+    /// It panics where another panic unwinds too, which ends the process: core drops this value
+    /// beside others, and a panic of one is to be over before it drops the next.
+    alone: bool,
 }
+
+thread_local! {
+    /// How many callbacks run inside each other here.
+    static NESTED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One that drops, or wakes, what does the same again goes no deeper than this.
+const DEEPEST: usize = 3;
 
 impl Callback {
     fn run(&self) {
+        let nested = NESTED.get();
+        if nested == DEEPEST {
+            return;
+        }
+        NESTED.set(nested + 1);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.acts()));
+        NESTED.set(nested);
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn acts(&self) {
         let world = &self.actor.world;
         for act in &self.acts {
             // What a run leaves is dropped after its end.
@@ -98,7 +126,7 @@ impl Callback {
             }
             if !matches!(act, Act::Panic) {
                 let _ = self.actor.act(act).now_or_never();
-            } else if !std::thread::panicking() {
+            } else if self.alone || !std::thread::panicking() {
                 panic!("sim: a callback panicked");
             }
         }
@@ -110,7 +138,12 @@ pub struct OnDrop(Callback);
 
 impl OnDrop {
     pub fn new(actor: Actor, acts: &[Act]) -> Self {
-        Self(Callback { actor, acts: acts.to_vec() })
+        Self(Callback { actor, acts: acts.to_vec(), alone: false })
+    }
+
+    /// The same, for a value of which core holds several.
+    pub fn alone(actor: Actor, acts: &[Act]) -> Self {
+        Self(Callback { actor, acts: acts.to_vec(), alone: true })
     }
 }
 
@@ -147,6 +180,25 @@ struct Hostile {
 impl Wake for Hostile {
     fn wake(self: Arc<Self>) {
         self.woken.run();
+    }
+}
+
+/// A task that whoever wakes it polls on the spot.
+struct Inline {
+    sim: Sim,
+    /// Taken while it is polled.
+    acting: Mutex<Option<BoxFuture<'static, ()>>>,
+}
+
+impl Wake for Inline {
+    fn wake(self: Arc<Self>) {
+        let Some(mut acting) = self.acting.lock().unwrap().take() else { return };
+        let waker = Waker::from(self.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let polled = std::panic::AssertUnwindSafe(|| self.sim.hostile(|| acting.poll_unpin(&mut cx)));
+        if let Ok(Poll::Pending) = std::panic::catch_unwind(polled) {
+            *self.acting.lock().unwrap() = Some(acting);
+        }
     }
 }
 
@@ -335,6 +387,11 @@ impl Actor {
                     }
                 }
                 Act::HoldToken => self.hold_token(),
+                Act::AwaitToken(patience) => {
+                    let Some(cx) = &self.cx else { return Ok(()) };
+                    let (_helper, token) = (cx.cancel_token(), cx.cancel_token());
+                    race(token.cancelled(), self.world.sim().wait(*patience)).await;
+                }
                 Act::Background(acts) => {
                     let (actor, acts) = (Actor { apart: true, ..self.clone() }, acts.clone());
                     let caught = async move {
@@ -342,6 +399,12 @@ impl Actor {
                         let _ = acts.catch_unwind().await;
                     };
                     self.world.sim().spawn_task(caught);
+                }
+                Act::Inline(acts) => {
+                    let (actor, acts) = (Actor { apart: true, ..self.clone() }, acts.clone());
+                    let acting = async move { _ = actor.all(&acts).await };
+                    let sim = self.world.sim();
+                    Arc::new(Inline { sim, acting: Mutex::new(Some(acting.boxed())) }).wake();
                 }
                 Act::Fail => return Err(Halt::Failed),
                 Act::Panic if self.cx.is_some() => panic!("sim: an act panicked"),
@@ -392,7 +455,7 @@ impl Actor {
                     self.all(acts).await?;
                 }
                 Act::Hostile { act, woken, dropped, after } => {
-                    let woken = Callback { actor: self.clone(), acts: woken.clone() };
+                    let woken = Callback { actor: self.clone(), acts: woken.clone(), alone: false };
                     let hostile = Hostile { woken, _dropped: OnDrop::new(self.clone(), dropped) };
                     let hostile = Waker::from(Arc::new(hostile));
                     let begun = self.world.with(|w| w.seen.len());
@@ -413,6 +476,13 @@ impl Actor {
                 Act::FailHolding(acts) => {
                     let holding = Holding(OnDrop::new(self.clone(), acts));
                     return Err(Halt::With(std::io::Error::other(holding).into()));
+                }
+                Act::FailAs(ending) => {
+                    return Err(Halt::With(match ending {
+                        Ending::Cancelled => Error::Cancelled,
+                        Ending::Interrupted => Error::Interrupted,
+                        Ending::ShutDown => Error::ShutDown,
+                    }));
                 }
                 Act::Listen(patience) => {
                     let Some(harness) = self.world.harness(self.runtime) else { return Ok(()) };
@@ -453,7 +523,9 @@ impl Actor {
                         let name = format!("test{}", w.number());
                         w.names.insert(agent, name)
                     });
-                    let keeps = |act: &Act| matches!(act, Act::Background(_) | Act::Hostile { .. });
+                    let keeps = |act: &Act| {
+                        matches!(act, Act::Background(_) | Act::Inline(_) | Act::Hostile { .. })
+                    };
                     let gone = !acts.iter().any(|act| act.any(&keeps));
                     let actor = Actor::holding(self.world.clone(), self.runtime, cx);
                     // Dropped before the actor, whether or not its acts panic.

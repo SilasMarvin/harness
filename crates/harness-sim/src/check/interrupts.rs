@@ -74,6 +74,13 @@ enum Serves {
 
 type Found = Vec<(&'static str, String)>;
 
+/// Where an operation first ended that may have had the report of the interrupt journaled at
+/// `journaled`.
+fn reported(ops: &[Op<'_>], journaled: usize) -> Option<usize> {
+    let may = |op: &&Op<'_>| op.is_interrupted() || op.dropped || op.is_wait();
+    ops.iter().filter(may).filter_map(|op| op.ended).filter(|ended| *ended > journaled).min()
+}
+
 impl Checker<'_> {
     pub(super) fn reported_interrupts(&mut self) {
         let mut found = Found::new();
@@ -85,6 +92,7 @@ impl Checker<'_> {
             self.cut_off_replies(life, &ops, &mut found);
             if self.is_moves(life.agent) {
                 self.next_op_reports(life, &interrupts, &ops, &mut found);
+                self.interrupts_once(life, &interrupts, &ops, &mut found);
                 self.waits(life, &interrupts, &ops, &mut found);
                 self.stale(life, &interrupts, &ops, &mut found);
                 self.journaled_by_return(life, &ops, &mut found);
@@ -243,6 +251,13 @@ impl Checker<'_> {
     fn works(&self, life: &Life, ops: &[Op<'_>], at: usize) -> bool {
         let waits = ops.iter().filter(|op| op.is_wait() && op.begun < at);
         let Some(over) = waits.filter_map(|op| op.ended).max() else { return true };
+        // Nothing comes any more, so it does not wait.
+        let closed = |op: &Op<'_>| {
+            op.is_wait() && op.ended == Some(over) && matches!(op.error, Some(Error::Closed))
+        };
+        if ops.iter().any(closed) {
+            return true;
+        }
         let took = |op: &Op<'_>| {
             op.call == "recv" && op.ended == Some(over) && op.error.is_none() && !op.dropped
         };
@@ -262,6 +277,22 @@ impl Checker<'_> {
                 || self.between(op.begun, at).any(|(_, what)| shows(what));
             took(op) || begins && goes_on && begun
         })
+    }
+
+    /// The appends of `life` that journal an interrupt.
+    fn journaled_interrupts(&self, life: &Life) -> Vec<usize> {
+        let journaled = self.appends_of(life).filter(|(_, append)| {
+            append.events.iter().any(|e| matches!(&**e, Event::AgentInterrupted(_)))
+        });
+        journaled.map(|(at, _)| at).collect()
+    }
+
+    /// Whether `it` may have come while the interrupt before it was journaled and still to be
+    /// reported, when a further one does nothing.
+    fn comes_beside_a_report(&self, life: &Life, it: &Interrupt, ops: &[Op<'_>]) -> bool {
+        let journaled = self.journaled_interrupts(life);
+        let last = journaled.into_iter().filter(|at| *at < it.ended).max();
+        last.is_some_and(|last| reported(ops, last).is_none_or(|reported| reported > it.begun))
     }
 
     /// An operation begun after a write failed says that, whatever else ended it, and one begun
@@ -303,15 +334,36 @@ impl Checker<'_> {
         ops: &[Op<'_>],
         found: &mut Found,
     ) {
+        let journaled = |from, to| {
+            self.appends_of(life).any(|(at, append)| {
+                (from..to).contains(&at)
+                    && append.events.iter().any(|e| matches!(&**e, Event::AgentInterrupted(_)))
+            })
+        };
         for it in interrupts {
-            if !self.stops_work(life, it, ops, it.ended) {
+            if !self.stops_work(life, it, ops, it.ended)
+                || self.comes_beside_a_report(life, it, ops)
+            {
                 continue;
             }
+            let mut dropped = false;
             for op in ops {
                 let Some(ended) = op.ended else { break };
-                // It may have come before that report, of an interrupt it then did not add to, or
-                // have been for the operation that the policy dropped.
-                if (op.is_interrupted() || op.dropped) && ended > it.begun {
+                // It may have come before that report, of an interrupt it then did not add to.
+                if op.is_interrupted() && ended > it.begun {
+                    break;
+                }
+                // An operation that the policy dropped may have had the report.
+                if op.dropped && ended > it.begun {
+                    dropped = true;
+                }
+                if dropped && journaled(it.begun, ended) {
+                    break;
+                }
+                if op.dropped && !op.is_wait() {
+                    continue;
+                }
+                if op.dropped {
                     break;
                 }
                 if ended < it.ended {
@@ -347,6 +399,16 @@ impl Checker<'_> {
                     _ => false,
                 };
                 if op.begun > it.ended && must_report {
+                    let drained = |wait: &&Op<'_>| {
+                        wait.is_wait()
+                            && matches!(wait.error, Some(Error::Closed))
+                            && wait.ended.is_some_and(|ended| ended < it.begun)
+                    };
+                    let tag = match op.is_wait() {
+                        true => "ignored-by-wait",
+                        false if ops.iter().any(|op| drained(&op)) => "ignored-once-closed",
+                        false => "ignored",
+                    };
                     let detail = format!(
                         "{}: the interrupt at #{} is not reported by the {} at #{}",
                         self.name(life.agent),
@@ -354,9 +416,37 @@ impl Checker<'_> {
                         op.call,
                         op.begun
                     );
-                    found.push(("ignored", detail));
+                    found.push((tag, detail));
                     break;
                 }
+            }
+        }
+    }
+
+    /// An interrupt of work that is interrupted, and not yet reported to be, does nothing.
+    fn interrupts_once(
+        &self,
+        life: &Life,
+        interrupts: &[Interrupt],
+        ops: &[Op<'_>],
+        found: &mut Found,
+    ) {
+        for pair in self.journaled_interrupts(life).windows(2) {
+            let (first, second) = (pair[0], pair[1]);
+            let reported = reported(ops, first).filter(|reported| *reported < second);
+            let Some(reported) = reported else { continue };
+            let since = |it: &Interrupt| {
+                it.begun < second && !it.late && (it.ended > reported || !it.sure)
+            };
+            if !interrupts.iter().any(since) {
+                let detail = format!(
+                    "{}: append #{second} journals an interrupt, and all came before #{reported} \
+                     reported the one before",
+                    self.name(life.agent)
+                );
+                let last = interrupts.iter().filter(|it| it.begun < second);
+                let late = last.max_by_key(|it| it.begun).is_some_and(|it| it.late);
+                found.push((if late { "again-for-delivery" } else { "again" }, detail));
             }
         }
     }
@@ -644,6 +734,7 @@ impl Checker<'_> {
                         let first = interrupts.iter().find(|it| {
                             it.ended < of.begun
                                 && self.stops_work(life, it, ops, at)
+                                && !self.comes_beside_a_report(life, it, ops)
                                 && !journaled.iter().any(|journaled| *journaled > it.begun)
                         });
                         if let Some(first) = first {
