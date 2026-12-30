@@ -293,6 +293,10 @@ impl Cx {
     ///   as both are cancelled.
     /// - It must not panic: the other tokens of the call may then never be cancelled, and dropping
     ///   one of those may panic.
+    /// - It must not wait for a thread that may be stopping the agent or its work, by a cancel, an
+    ///   interrupt, a shutdown or the drop of one of core's futures, or using one of the tokens,
+    ///   since that thread may wait for the waker to return. So a lock held during any of those
+    ///   deadlocks if the waker takes it.
     pub fn cancel_token(&self) -> CancellationToken {
         self.stop.token()
     }

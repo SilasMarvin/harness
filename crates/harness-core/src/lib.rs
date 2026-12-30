@@ -15,6 +15,18 @@
 //! `docs/spec.md` in the repository states the layering, extension points, and guarantees, and
 //! `docs/architecture.md` defines the vocabulary and shows how the pieces fit.
 //!
+//! # Locks of your own
+//!
+//! Core holds none of its locks while it runs code of yours, so that code may call back into core:
+//! the wakers of tasks that wait on it, the drops of values it was given, the `Serialize` of a
+//! [`CustomEvent`](event::CustomEvent). Much of it runs on the thread that calls core, before the
+//! call returns, so it deadlocks if it takes a lock that the caller holds.
+//!
+//! A call into core waits for code of yours on another thread in one case. One that cancels tokens,
+//! as a cancel, an interrupt, a shutdown and the drop of one of core's futures may, or that gives
+//! one out, waits for the wakers that another thread runs as it cancels the same ones. See
+//! [`Cx::cancel_token`].
+//!
 //! # Where to start
 //!
 //! - Running agents: [`Harness`], [`Agent`], [`SpawnBuilder`], [`AgentHandle`], [`Lifetime`].
