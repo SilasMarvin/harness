@@ -95,6 +95,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -284,7 +285,7 @@ impl Owners {
         let path = self.owner_file(&id.to_string());
         let file = match File::options().write(true).open(&path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(error(e)),
         };
         match file.try_lock() {
@@ -449,7 +450,7 @@ fn still_at(file: &File, path: &Path) -> std::io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
         let (held, current) = match (file.metadata(), std::fs::metadata(path)) {
             (Ok(held), Ok(current)) => (held, current),
-            (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            (_, Err(e)) if e.kind() == ErrorKind::NotFound => return Ok(false),
             (Err(e), _) | (_, Err(e)) => return Err(e),
         };
         Ok((held.dev(), held.ino()) == (current.dev(), current.ino()))
@@ -520,6 +521,20 @@ async fn run<T: Send + 'static>(
     .await
     .map_err(error)?
     .map_err(error)?
+}
+
+/// Makes the names of the database's files durable. SQLite syncs the directory too, but ignores it
+/// when that fails.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    match File::open(dir)?.sync_all() {
+        // The file system does not sync directories.
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {}
+        synced => synced?,
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Puts `db` in WAL mode. Switching a database to it reports a lock another connection holds at
@@ -601,6 +616,7 @@ impl SqliteJournal {
             )
             .map_err(error)?;
             tx.commit().map_err(error)?;
+            sync_dir(path.parent().expect("a file is in a directory")).map_err(error)?;
             let (head, _) = watch::channel(Ok(head_of(&db)?));
             let owners =
                 Owners { path, file, held: Mutex::default(), released: Mutex::default(), turns };
