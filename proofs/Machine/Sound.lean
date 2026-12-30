@@ -35,6 +35,18 @@ theorem closes_append {ts : List Then} : Closes (ts ++ [.finished]) ↔ ∀ t �
   | nil => simp [Closes]
   | cons t ts ih => by_cases h : t = .finished <;> simp [Closes, h, ih, Then.isRecord]
 
+theorem Closes.starts {ts : List Then} (c : Closes ts) : ∀ t ∈ ts, t.isStart = false := by
+  induction ts with
+  | nil => simp
+  | cons t ts ih =>
+    unfold Closes at c
+    split at c
+    · subst t c; simp [Then.isStart]
+    · intro u hu
+      rcases List.mem_cons.mp hu with rfl | hu
+      · have := c.1; cases u <;> simp_all [Then.isRecord, Then.isStart]
+      · exact ih c.2 u hu
+
 /-- What holds in each phase. -/
 def InPhase (s : State) : Phase → Prop
   | .new => s.Idle ∧ s.thens = [] ∧ s.resume = none ∧ s.interrupt = none ∧ s.failed = false ∧

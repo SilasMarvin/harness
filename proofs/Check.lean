@@ -39,7 +39,9 @@ def exported : List Name := [
   -- 3. When the kernel writes.
   ``Machine.writes_orderly,
   -- 4. The finish.
-  ``Machine.stop_recorded, ``Machine.finish_closes]
+  ``Machine.stop_recorded, ``Machine.finish_closes,
+  -- 5. One reply for each ticket.
+  ``Machine.one_reply]
 
 def standard : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 

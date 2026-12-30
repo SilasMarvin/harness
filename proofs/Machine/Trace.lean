@@ -46,6 +46,20 @@ of a spawn, refused because the agent is journaled already. -/
 def Superseded (log : List Event) : Prop := ∃ es how, Answered log es how ∧
   (how ≠ .durable ∧ .spawned true ∈ es ∨ how = .refused ∧ .spawned false ∈ es)
 
+/-- The tickets the kernel took, oldest first. It refuses one that is not greater than all
+before it. -/
+def admitted (log : List Event) : List Nat := log.foldl (init := []) fun taken e =>
+  match e with
+  | .input i => match i.ticket with
+    | some op => if taken.getLastD 0 < op then taken ++ [op] else taken
+    | none => taken
+  | _ => taken
+
+/-- The tickets that were answered, oldest first. -/
+def replies (log : List Event) : List Nat := log.filterMap fun
+  | .effect (.reply op _) => some op
+  | _ => none
+
 /-- The cause of the stop that the kernel recorded, if it did. -/
 def recorded (log : List Event) : Option Cause := log.findSome? fun
   | .effect (.stopped cause) => some cause

@@ -48,18 +48,6 @@ theorem _root_.Machine.Act.stopping (a : Act i n m s h s' h') :
     | (refine ⟨_, by (try simp only [List.append_assoc]); rfl, ?_⟩
        grind [Event.isEffect, Event.isStopped])
 
-theorem Closes.starts {ts : List Then} (c : Closes ts) : ∀ t ∈ ts, t.isStart = false := by
-  induction ts with
-  | nil => simp
-  | cons t ts ih =>
-    unfold Closes at c
-    split at c
-    · subst t c; simp [Then.isStart]
-    · intro u hu
-      rcases List.mem_cons.mp hu with rfl | hu
-      · have := c.1; cases u <;> simp_all [Then.isRecord, Then.isStart]
-      · exact ih c.2 u hu
-
 theorem _root_.Machine.Act.ending (a : Act i n m s h s' h') (k : Sound s) (he : s.Ending) :
     s'.Ending := by
   have h1 := k.phase
@@ -87,12 +75,13 @@ structure Begun (s : State) : Prop where
   closed : s.childrenClosed = true → .input .childrenClosed ∈ s.log
   closing : s.phase = .closing → .input .childrenClosed ∈ s.log ∨ s.failed = true
   over : s.phase = .over → ∃ journaled, .effect (.over journaled) ∈ s.log
+  done : (∃ journaled, .effect (.over journaled) ∈ s.log) → s.phase = .over
 
-theorem Begun.act (b : Begun s) (a : Act i n m s h s' h') : Begun s' := by
-  obtain ⟨b1, b2, b3⟩ := b
+theorem Begun.act (b : Begun s) (k : Sound s) (a : Act i n m s h s' h') : Begun s' := by
+  obtain ⟨b1, b2, b3, b4⟩ := b
   obtain ⟨es, hl, -⟩ := a.returns
   have mem : ∀ e ∈ s.log, e ∈ s'.log := fun e he => by rw [hl]; simp [he]
-  refine ⟨fun hc => ?_, fun hp => ?_, fun hp => ?_⟩
+  refine ⟨fun hc => ?_, fun hp => ?_, fun hp => ?_, fun ⟨j, hj⟩ => ?_⟩
   · have : s.childrenClosed = true ∨ .input .childrenClosed ∈ s.log := by
       clear hl mem
       acts a <;> grind
@@ -111,6 +100,10 @@ theorem Begun.act (b : Begun s) (a : Act i n m s h s' h') : Begun s' := by
     rcases this with h1 | h1
     · obtain ⟨j, h1⟩ := b3 h1; exact ⟨j, mem _ h1⟩
     · exact h1
+  · by_cases ho : .effect (.over j) ∈ s.log
+    · exact a.over k (b4 ⟨j, ho⟩)
+    · clear hl mem b1 b2 b3 b4
+      acts a <;> grind
 
 /-- After any other input nothing records a stop. -/
 theorem _root_.Machine.Acts.unstopped (a : Acts i n m s h s' h') (hi : ∀ c, i ≠ .stop c) :
@@ -223,6 +216,7 @@ theorem Begun.input (b : Begun s) (i : Input) (ticket : Nat) :
   closed hc := List.mem_append_left _ (b.closed hc)
   closing hp := (b.closing hp).imp_left (List.mem_append_left _)
   over hp := (b.over hp).imp fun _ => List.mem_append_left _
+  done := fun ⟨j, hj⟩ => b.done ⟨j, by simpa using hj⟩
 
 theorem Begun.step (b : Begun s) (g : Good s) (c : i.Counted) :
     Begun (s.step i) ∧ (s.Ending → (s.step i).Ending) :=
@@ -230,8 +224,9 @@ theorem Begun.step (b : Begun s) (g : Good s) (c : i.Counted) :
     (fun ticket _ => ⟨b.input i ticket, id⟩)
     (fun hi _ a _ => by
       subst hi
-      exact ⟨(b.input _ _).act a, a.ending (g.sound.arrive _ _ : Sound (s.arrive _))⟩)
-    (fun g _ p a => ⟨p.1.act a, fun h => a.ending g.sound (p.2 h)⟩)
+      exact ⟨(b.input _ _).act (g.sound.arrive _ _) a,
+        a.ending (g.sound.arrive _ _ : Sound (s.arrive _))⟩)
+    (fun g _ p a => ⟨p.1.act g.sound a, fun h => a.ending g.sound (p.2 h)⟩)
 
 /-- What holds of the stops between two steps. -/
 structure Stops (s : State) : Prop where
@@ -247,7 +242,7 @@ structure Stops (s : State) : Prop where
       .input .childrenClosed ∈ past ∨ Failed past ∨ ∃ journaled, .effect (.over journaled) ∈ past
 
 theorem Stops.new (keepParked : Bool) : Stops (.new keepParked) := by
-  refine ⟨⟨?_, ?_, ?_⟩, rfl, ?_, ?_, ?_⟩ <;> simp [State.new]
+  refine ⟨⟨?_, ?_, ?_, ?_⟩, rfl, ?_, ?_, ?_⟩ <;> simp [State.new]
 
 /-- Where an event of a log that grew is. -/
 theorem split_append {log es past rest : List Event} {e : Event}

@@ -133,17 +133,22 @@ theorem Good.take_ind {P : State → Option Held → Prop} (k : Good s) (c : i.C
       exact first rfl hw a hu
 
 /-- And so does what follows it. -/
-theorem Good.settle_ind {P : State → Prop} (k : Good s) (p : P s)
-    (act : ∀ {n m : Nat} {t t' : State} {h h' : Option Held}, Good t → P t →
-      Act .deliver n m t h t' h' → P t') : P s.settle := by
-  have acts : ∀ {n m : Nat} {t t' : State} {h h' : Option Held}, Good t → P t →
-      Acts .deliver n m t h t' h' → P t' := by
+theorem Good.settle_held {P : State → Option Held → Prop} (k : Good s) (p : P s none)
+    (act : ∀ {n m : Nat} {t t' : State} {h h' : Option Held}, Good t → P t h →
+      Act .deliver n m t h t' h' → P t' h') : P s.settle none := by
+  have acts : ∀ {n m : Nat} {t t' : State} {h h' : Option Held}, Good t → P t h →
+      Acts .deliver n m t h t' h' → P t' h' := by
     intro n m t t' h h' g p a
     induction a with
     | refl => exact p
     | snoc a b ih => exact act (g.acts a) (ih g p) b
     | weaken _ _ _ ih => exact ih g p
   exact acts k p (walk_settle k)
+
+theorem Good.settle_ind {P : State → Prop} (k : Good s) (p : P s)
+    (act : ∀ {n m : Nat} {t t' : State} {h h' : Option Held}, Good t → P t →
+      Act .deliver n m t h t' h' → P t') : P s.settle :=
+  k.settle_held (P := fun t _ => P t) p act
 
 /-- To prove `P` of every state after a step, prove that each action keeps it. -/
 theorem Good.step_ind {P : State → Prop} (k : Good s) (c : i.Counted)

@@ -1,4 +1,5 @@
 import History.Theorems
+import Machine.Answers
 import Machine.Finishes
 import Machine.Refine.Step
 
@@ -220,5 +221,32 @@ theorem finish_closes (r : Run keepParked run g) (b : Bounded (View.log run)) :
   obtain ⟨base, j, w⟩ := (r.model (P := fun s => s.Ordered ∧ s.Finishes keepParked) b
     ⟨.new _, .new _⟩ fun _ _ k c p => ⟨p.1.step k.good c, p.2.step p.1 k.good c⟩).2.2.writes
   exact ⟨base, by simpa using j.continues, by simpa using w⟩
+
+/-! ## 5. One reply for each ticket -/
+
+/-- No ticket is answered twice, and none that was not taken. Once the agent is over, each that was
+taken is answered. -/
+theorem one_reply (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    (replies (View.log run)).Nodup ∧
+      (∀ op ∈ replies (View.log run), op ∈ admitted (View.log run)) ∧
+      ((∃ journaled, .effect (.over journaled) ∈ View.log run) →
+        ∀ op ∈ admitted (View.log run), op ∈ replies (View.log run)) := by
+  obtain ⟨k, -, h, a⟩ := r.model
+    (P := fun s => s.Ordered ∧ s.Stops ∧ s.Answers none) b ⟨.new _, .new _, .new _⟩
+    fun _ _ k c p => ⟨p.1.step k.good c, p.2.1.step p.1 k.good c, p.2.2.step k.good c⟩
+  have all := a.all
+  simp only [Refine.between_log] at all
+  have distinct := List.nodup_iff_count.mp (State.admitted_distinct (View.log run)).1
+  refine ⟨List.nodup_iff_count.mpr fun t => ?_, fun op hop => ?_, fun ho op hop => ?_⟩
+  · have h1 := all t
+    have h2 := distinct t
+    rw [List.count_append] at h1
+    omega
+  · have h1 := all op
+    rw [List.count_append] at h1
+    exact List.count_pos_iff.mp (by have := List.count_pos_iff.mpr hop; omega)
+  · have h1 := all op
+    rw [k.good.sound.owes_none (h.begun.done (by simpa using ho)), List.nil_append] at h1
+    exact List.count_pos_iff.mp (h1 ▸ List.count_pos_iff.mpr hop)
 
 end Machine
