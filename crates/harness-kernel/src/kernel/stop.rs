@@ -48,15 +48,15 @@ impl State {
             }
             _ => {}
         }
-        let interrupt = match &self.interrupt {
-            Some(interrupt) => Some(interrupt.op),
-            None => None,
-        };
+        let mut by = None;
+        if let Some(interrupt) = &self.interrupt {
+            by = Some(interrupt.op);
+        }
         let mut samples = Vec::new();
         for sample in self.samples.iter() {
             if !sample.cut && !sample.ended {
                 out.push(Effect::Abort { op: sample.op, cause });
-                samples.push(Sample { op: sample.op, cut: true, by: interrupt, ended: false });
+                samples.push(Sample { op: sample.op, cut: true, by, ended: false });
             } else {
                 samples.push(*sample);
             }
