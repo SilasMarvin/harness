@@ -184,7 +184,10 @@ cannot await. To hand out an agent's id before it exists, spawn it into an `Inbo
 ## After a crash
 
 The program resumes each agent it wants back with `Harness::resume(id, agent)`, and its policy
-runs again on its journaled history. Both journals' locks die with the process. Then:
+runs again on its journaled history. Both journals' locks die with the process. A resume is
+journaled only if the agent has no record newer than the ones it read; otherwise it fails with
+`StaleResume` and journals nothing, and resuming again reads the newer ones. So of several programs
+sharing a journal that resume one agent from the same records, one does. Then:
 
 - **A tool call may have run.** A call whose result was not journaled, and that its tool cannot
   recover (`Tool::recover`), is answered on resume with `unknown outcome: the process stopped while

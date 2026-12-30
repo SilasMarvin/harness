@@ -644,6 +644,7 @@ mod tests {
                 policy: "Chat".into(),
                 name: None,
                 resumed: false,
+                after: None,
                 tool_use: tool_use.map(Into::into),
                 lifetime: None,
             };

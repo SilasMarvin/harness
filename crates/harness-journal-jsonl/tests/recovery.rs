@@ -45,6 +45,7 @@ fn spawned(agent: AgentId) -> Arc<Event> {
         policy: "p".into(),
         name: None,
         resumed: false,
+        after: None,
         tool_use: None,
         lifetime: None,
     }))

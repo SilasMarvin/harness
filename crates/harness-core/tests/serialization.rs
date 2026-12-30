@@ -77,6 +77,7 @@ fn events_round_trip_with_stable_tags() {
                 policy: "Chat".into(),
                 name: None,
                 resumed: false,
+                after: None,
                 tool_use: None,
                 lifetime: None,
             }),
@@ -295,6 +296,7 @@ fn agent_spawned_round_trips_its_lineage() {
         policy: "p".into(),
         name: None,
         resumed: true,
+        after: None,
         tool_use: Some("toolu_1".into()),
         lifetime: None,
     });
@@ -316,6 +318,22 @@ fn agent_spawned_journaled_without_a_name_or_lifetime_loads_without_them() {
 }
 
 #[test]
+fn agent_spawned_says_what_a_resume_read_only_when_set() {
+    let agent = harness_core::AgentId::new();
+    let old = json!({"event": "agent_spawned", "agent": agent, "lineage": {"ancestors": []},
+        "policy": "p", "resumed": true});
+    let event: Event = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&event).unwrap(), old, "absent when not set");
+    let Event::AgentSpawned(mut event) = event else { panic!("{event:?}") };
+    assert_eq!(event.after, None);
+
+    event.after = Some(u64::MAX);
+    let json = serde_json::to_value(Event::from(event.clone())).unwrap();
+    assert_eq!(json["after"], u64::MAX);
+    assert_eq!(serde_json::from_value::<Event>(json).unwrap(), Event::from(event));
+}
+
+#[test]
 fn agent_spawned_round_trips_its_lifetime() {
     for (lifetime, text) in
         [(Lifetime::Call, "call"), (Lifetime::Agent, "agent"), (Lifetime::Detached, "detached")]
@@ -326,6 +344,7 @@ fn agent_spawned_round_trips_its_lifetime() {
             policy: "p".into(),
             name: None,
             resumed: false,
+            after: None,
             tool_use: None,
             lifetime: Some(lifetime),
         });

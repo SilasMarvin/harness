@@ -37,7 +37,6 @@ use crate::router::Owner;
 use crate::router::Router;
 use crate::session::HistorySnapshot;
 use crate::session::Session;
-use crate::spawn::check_unchanged;
 use crate::spawn::recovered_results;
 use crate::spawn::with_instructions;
 use crate::subscription::Event;
@@ -406,42 +405,23 @@ impl AgentHandle {
                 interrupted,
             }))
         });
-        let appended_events: Vec<Arc<Event>> = repair
+        let appended_events = repair
             .iter()
             .map(appended_event)
             .chain(checkpoint)
-            .chain(appended.iter().map(appended_event))
-            .collect();
+            .chain(appended.iter().map(appended_event));
         let spawned = Arc::new(Event::from(AgentSpawned {
             agent: child_id,
             lineage: req.lineage,
             policy: policy.name().into_owned(),
             name,
             resumed: is_resumed,
+            after: req.resumed_after,
             tool_use: req.tool_use,
             lifetime: Some(req.lifetime),
         }));
-        match req.resumed_read {
-            None => {
-                let events = std::iter::once(spawned).chain(appended_events).collect();
-                writer.record(&shared, events).await?;
-            }
-            // The resume's own messages are journaled only once its read is known to be current,
-            // so a stale resume adds nothing to the history but its spawn and finish.
-            Some(read) => {
-                writer.record(&shared, vec![spawned]).await?;
-                let messages = appended_events;
-                let journaled = match check_unchanged(&shared, child_id, read).await {
-                    Ok(()) if messages.is_empty() => Ok(()),
-                    Ok(()) => writer.record(&shared, messages).await,
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = journaled {
-                    let _ = writer.finish(&shared, child_id, None, Err(e.clone())).await;
-                    return Err(e);
-                }
-            }
-        }
+        let events = std::iter::once(spawned).chain(appended_events).collect();
+        writer.record(&shared, events).await?;
 
         shared.router.set_owner(child_id, Owner::Agent(child_cx.control()));
 

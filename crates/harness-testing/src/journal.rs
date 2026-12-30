@@ -52,7 +52,8 @@ impl Journal for MemoryJournal {
     /// Fails with [`Error::Journal`], storing nothing, for an event that is not durable, that
     /// belongs to no agent or that [`Event::to_json`] refuses, and with
     /// [`Error::AlreadyJournaled`] for a new agent's `AgentSpawned` when a record it holds, or an
-    /// earlier one of `events`, belongs to that agent.
+    /// earlier one of `events`, belongs to that agent, and with [`Error::StaleResume`] for a
+    /// resume's when the agent's newest record is not the one it was read up to.
     async fn append(&self, events: &[Arc<Event>]) -> harness_core::Result<()> {
         for event in events {
             let refuse = |why: &str| {
@@ -71,12 +72,16 @@ impl Journal for MemoryJournal {
         }
         let mut records = self.records.lock().unwrap();
         for (i, event) in events.iter().enumerate() {
-            if let Event::AgentSpawned(spawned) = &**event
-                && !spawned.resumed
-                && (records.iter().map(|r| &r.event).chain(&events[..i]))
-                    .any(|earlier| earlier.agent() == Some(spawned.agent))
-            {
-                return Err(Error::AlreadyJournaled(spawned.agent));
+            let Event::AgentSpawned(spawned) = &**event else { continue };
+            let agent = spawned.agent;
+            let first = events[..i].iter().all(|earlier| earlier.agent() != Some(agent));
+            let newest =
+                records.iter().rev().find(|r| r.event.agent() == Some(agent)).map(|r| r.seq);
+            if !spawned.resumed && (newest.is_some() || !first) {
+                return Err(Error::AlreadyJournaled(agent));
+            }
+            if spawned.after.is_some() && (spawned.after != newest || !first) {
+                return Err(Error::StaleResume(agent));
             }
         }
         if let Some(remaining) = self.remaining_appends.lock().unwrap().as_mut() {
