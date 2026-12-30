@@ -81,13 +81,26 @@ use crate::sched::quiet;
 use crate::world::What;
 use crate::world::World;
 
-/// The agent of entry `entry` of the plan, named `label`, with instructions of version
-/// `instructions`.
+/// The name that the start seen at `start` gives an agent labelled `label`, which the journal then
+/// has: two starts of one agent at once can append the same otherwise.
+fn started(label: &str, start: usize) -> String {
+    format!("{label}@{start}")
+}
+
+/// The label in a name an agent was given, and where the start that gave it was seen.
+pub fn start_of(name: &str) -> Option<(&str, usize)> {
+    let (label, start) = name.split_once('@')?;
+    Some((label, start.parse().ok()?))
+}
+
+/// The agent of entry `entry` of the plan, labelled `label`, for the start seen at `start`, with
+/// instructions of version `instructions`.
 pub fn agent(
     world: &Arc<World>,
     runtime: usize,
     entry: usize,
     label: &str,
+    start: usize,
     instructions: Option<u8>,
 ) -> Agent {
     let plan = &world.plan.agents[entry];
@@ -109,7 +122,7 @@ pub fn agent(
         SimTool { _dropped: Some(dropped), ..SimTool::new(world.clone(), runtime, name) }
     };
     let mut agent = Agent::new(provider, Arc::new(policy))
-        .name(label)
+        .name(started(label, start))
         .tool(Arc::new(tool("act")))
         .tool(Arc::new(tool("finish")))
         .layer_spawn(Arc::new(FailsAs(plan.spawn_fails)))
@@ -145,7 +158,7 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> 
         move |delivery: &Delivery| {
             quiet(|| {
                 if let Some(agent) = world.id(&label) {
-                    took(&world, agent, delivery);
+                    took(&world, agent, delivery, None);
                 }
                 delivery.content().clone()
             })
@@ -501,12 +514,19 @@ pub struct SimTool {
     world: Arc<World>,
     runtime: usize,
     name: &'static str,
+    /// See [`Actor::apart`]: a call through `Cx::invoke_tool` runs on its caller's task.
+    apart: bool,
     _dropped: Option<OnDrop>,
 }
 
 impl SimTool {
     pub fn new(world: Arc<World>, runtime: usize, name: &'static str) -> Self {
-        Self { world, runtime, name, _dropped: None }
+        Self { world, runtime, name, apart: false, _dropped: None }
+    }
+
+    /// The same tool, for calls that whoever makes them makes `apart` or not.
+    pub fn apart(self, apart: bool) -> Self {
+        Self { apart, ..self }
     }
 }
 
@@ -554,7 +574,8 @@ impl DynTool for SimTool {
         let mut calling = Calling { world, agent, call, cx: cx.clone(), result: None };
         let fault = world.start(Io::Tool, runtime, &world.name(agent), Some(agent)).await;
         let acts = serde_json::from_value::<Call>(input).unwrap_or_default().acts;
-        let actor = Actor { call: Some(call), ..Actor::holding(world.clone(), runtime, cx) };
+        let actor = Actor::holding(world.clone(), runtime, cx);
+        let actor = Actor { call: Some(call), apart: self.apart, ..actor };
         let done = match fault {
             Some(Fault::Panic) => panic!("sim: the tool panicked"),
             Some(Fault::Hang) => std::future::pending().await,

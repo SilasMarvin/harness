@@ -136,10 +136,7 @@ impl Checker<'_> {
                 {
                     wrong("resumed", format!("{spawned:?}, after {newest:?}"));
                 }
-                // Which of two resumes made the append is not sure if one was dropped.
-                let sure = !self.dropped_start(life.agent, life.from)
-                    && !self.shared.contains(&life.agent);
-                if !sure
+                if self.shared.contains(&life.agent)
                     || !life.kept
                     || append.kept.is_some_and(|(_, kept)| kept < append.events.len())
                 {
@@ -290,8 +287,11 @@ impl Checker<'_> {
                     && life.from < asked
             });
             let stops = parent.map_or_else(Vec::new, |life| self.stops(life, returned));
+            // One that began before that life may have stopped an earlier one of its agent.
+            let from = parent.map_or(0, |life| life.from);
             let stop = stops
                 .iter()
+                .filter(|(begun, ..)| *begun > from)
                 .filter_map(|(_, done, _)| *done)
                 .chain(self.shutting_down(runtime, phase))
                 .find(|stop| *stop > asked && self.at(*stop) < self.at(returned));
@@ -534,9 +534,13 @@ impl Checker<'_> {
     /// A sub-agent that belongs to a test agent is stopped with its last `Cx`.
     fn test_agents(&self, found: &mut Found) {
         for (dropped, what) in self.between(0, self.w.seen.len()) {
-            let What::TestAgentDropped { agent, gone: true } = what else { continue };
+            let What::TestAgentDropped { agent, last: true } = what else { continue };
+            let gone = self.gone(dropped);
+            if gone == usize::MAX {
+                continue;
+            }
             let left = self.sound().find(|life| {
-                let ran_on = life.ended.is_some_and(|ended| self.at(ended) > self.at(dropped));
+                let ran_on = life.ended.is_some_and(|ended| self.at(ended) > self.at(gone));
                 let stopped = self.cause_of(life).is_some_and(|(_, cause, _)| {
                     cause.is_some_and(|cause| cause != CancelCause::ShutDown)
                 });
@@ -544,12 +548,12 @@ impl Checker<'_> {
                     && life.lifetime != Lifetime::Detached
                     && life.asked < dropped
                     && life.finish.is_some();
-                let down = self.is_going_down(life.runtime, life.phase, dropped);
+                let down = self.is_going_down(life.runtime, life.phase, gone);
                 mine && ran_on && !stopped && !down
             });
             if let Some(life) = left {
                 let detail = format!(
-                    "{} runs on after #{dropped}, where its test agent was dropped",
+                    "{} runs on after #{gone}, where its test agent was gone",
                     self.name(life.agent)
                 );
                 found.push(("sub-agent-outlives-agent", "test", detail));
@@ -766,8 +770,9 @@ impl Checker<'_> {
         let from = self.has_inbox_from(life);
         let to_it = |token: &str| {
             self.between(from, at).any(|(_, what)| {
-                matches!(what, What::Sending { token: t, to, .. }
-                    | What::Requesting { token: t, to, .. } if t == token && *to == agent)
+                matches!(what, What::Sending { token: t, to, runtime: r, .. }
+                    | What::Requesting { token: t, to, runtime: r, .. }
+                    if t == token && (*to, *r) == (agent, runtime))
             })
         };
         let took = self.between(from, at).any(|(_, what)| match what {

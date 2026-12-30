@@ -12,9 +12,11 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
+use futures::channel::oneshot;
 use futures::future::AbortHandle;
 use futures::future::Abortable;
 use futures::future::Either;
@@ -125,6 +127,9 @@ pub enum What {
         error: Option<Error>,
         /// The number of the call.
         op: u64,
+        /// How much had been seen when the poll that returned it began. What it returns, and what
+        /// the session then shows, is of some moment since.
+        since: usize,
     },
     /// It dropped the call before it ended.
     SessionDropped {
@@ -132,6 +137,11 @@ pub enum What {
         call: &'static str,
         /// The number of the call.
         op: u64,
+    },
+    /// What was seen to be dropped at `dropped`, just before core learned of it, is gone. Others
+    /// may have run meanwhile.
+    Gone {
+        dropped: usize,
     },
     /// The agent asked its context middleware for a history to send.
     ContextUpdate {
@@ -212,6 +222,7 @@ pub enum What {
     },
     /// `Cx::record` of the mark `number` returned.
     Recorded {
+        runtime: usize,
         agent: AgentId,
         number: u64,
         ok: bool,
@@ -223,6 +234,7 @@ pub enum What {
     },
     /// `Cx::emit` of the mark `number` returned.
     Emitted {
+        runtime: usize,
         agent: AgentId,
         number: u64,
         error: Option<Error>,
@@ -412,6 +424,8 @@ pub enum What {
         request: bool,
         withdrawn: bool,
         id: DeliveryId,
+        /// How much had been seen when it was surely still queued, if that is known.
+        since: Option<usize>,
     },
     /// Whoever received this request drops it, and nobody answered it.
     LetGo {
@@ -454,10 +468,10 @@ pub enum What {
         history: Vec<Arc<Message>>,
         turn: u32,
     },
-    /// A test agent's `Cx` is dropped, the last one of it if it is `gone`.
+    /// A test agent's `Cx` is dropped, the `last` one of it or not.
     TestAgentDropped {
         agent: AgentId,
-        gone: bool,
+        last: bool,
     },
     /// The subscription yielded a telemetry event.
     Telemetry {
@@ -501,6 +515,14 @@ pub enum What {
 }
 
 impl What {
+    /// The call of a tool or of middleware that ended.
+    fn ended_call(&self) -> Option<u64> {
+        match self {
+            What::ToolEnded { call, .. } | What::LayerEnded { call, .. } => Some(*call),
+            _ => None,
+        }
+    }
+
     /// By how much it changes the number of tools that are recovering a call.
     pub fn recovering(&self) -> i32 {
         match self {
@@ -623,6 +645,34 @@ impl Drop for Owned {
     }
 }
 
+/// Notes when all that was declared after it in its scope is gone, if a drop of it was seen to
+/// begin.
+pub struct Gone<'a> {
+    world: &'a World,
+    /// Where that was seen, or `usize::MAX`.
+    dropped: AtomicUsize,
+}
+
+impl<'a> Gone<'a> {
+    pub fn new(world: &'a World) -> Self {
+        Self { world, dropped: AtomicUsize::new(usize::MAX) }
+    }
+
+    /// Notes `what`, the drop of something that is about to go.
+    pub fn begins(&self, what: What) {
+        self.dropped.store(self.world.saw(what), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        let dropped = *self.dropped.get_mut();
+        if dropped != usize::MAX {
+            self.world.saw(What::Gone { dropped });
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     sim: Option<Sim>,
@@ -647,6 +697,8 @@ pub struct State {
     pub handles: Vec<Held>,
     /// The inboxes reserved under a number; see [`Act::Spawn`](crate::plan::Act::Spawn).
     pub slots: BTreeMap<usize, Arc<InboxReservation>>,
+    /// Those told when the call of a tool or of middleware with that number ends.
+    watched: Vec<(u64, oneshot::Sender<()>)>,
     /// The deliveries accepted for each agent, and the token each holds, as their senders know.
     pub accepted: BTreeMap<AgentId, Vec<(DeliveryId, String)>>,
     /// A token of each agent that runs.
@@ -724,9 +776,31 @@ impl World {
         self.with(|w| w.name(id))
     }
 
+    /// How much has been seen.
+    pub fn so_far(&self) -> usize {
+        self.with(|w| w.seen.len())
+    }
+
     /// Where the policy of the running agent `id` was seen to start.
     pub fn run_of(&self, id: AgentId) -> usize {
         self.with(|w| w.runs.get(&id).copied().unwrap_or_default())
+    }
+
+    /// Completes once the call `call` of a tool or of middleware is seen to have ended.
+    pub fn call_ended(&self, call: u64) -> impl Future<Output = ()> + use<> {
+        let ended = self.with(|w| {
+            let ended = w.seen.iter().any(|seen| seen.what.ended_call() == Some(call));
+            (!ended).then(|| {
+                let (tell, told) = oneshot::channel();
+                w.watched.push((call, tell));
+                told
+            })
+        });
+        async move {
+            if let Some(ended) = ended {
+                let _ = ended.await;
+            }
+        }
     }
 
     /// The agent named `name`.
@@ -1034,6 +1108,11 @@ impl State {
     pub fn saw(&mut self, what: What) -> usize {
         let Some(sim) = &self.sim else { return 0 };
         if !sim.ended() {
+            if let Some(call) = what.ended_call() {
+                for (_, tell) in self.watched.extract_if(.., |(of, _)| *of == call) {
+                    let _ = tell.send(());
+                }
+            }
             self.seen.push(Seen { at: sim.now(), phase: self.phase, what });
         }
         self.seen.len().saturating_sub(1)
@@ -1090,9 +1169,9 @@ impl State {
         let agent = events[0].agent().expect("a journaled event belongs to an agent");
         for event in events {
             if let Event::AgentSpawned(spawned) = &**event
-                && let Some(name) = &spawned.name
+                && let Some((name, _)) = spawned.name.as_deref().and_then(agent::start_of)
             {
-                self.names.insert(agent, name.clone());
+                self.names.insert(agent, name.into());
                 let entry = name.trim_start_matches('a').split('.').next().unwrap_or_default();
                 if let Ok(entry) = entry.parse::<usize>()
                     && !spawned.resumed
@@ -1239,6 +1318,7 @@ impl What {
                 Some(error) => format!("session {} {call} failed: {error}", name(agent)),
                 None => format!("session {} {call} returned", name(agent)),
             },
+            What::Gone { dropped } => format!("dropped #{dropped} is gone"),
             What::SessionDropped { agent, call, .. } => {
                 format!("session {} {call} dropped by the policy", name(agent))
             }
@@ -1294,8 +1374,8 @@ impl What {
             What::Looked { agent, history, turn, .. } => {
                 format!("look    {} is at turn {turn} with {}", name(agent), brief(history))
             }
-            What::TestAgentDropped { agent, gone } => {
-                format!("the test agent {} is dropped, gone: {gone}", name(agent))
+            What::TestAgentDropped { agent, last } => {
+                format!("the test agent {} is dropped, the last of it: {last}", name(agent))
             }
             What::Discarded { agent, token } => format!("discard {token} by {}", name(agent)),
             What::Lagging { runtime, events } => {

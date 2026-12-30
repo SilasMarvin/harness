@@ -9,7 +9,9 @@ macro_rules! scenarios {
     };
 }
 
-const SCENARIOS: &[(&str, &str)] = scenarios![
+type Plans = &'static [(&'static str, &'static str)];
+
+const SCENARIOS: Plans = scenarios![
     "tools" "same-ids" "crash" "conversation" "sub-agents" "shutdown" "cancel" "steps"
     "dropped-step" "requests" "waiting" "layers" "compaction" "two-runtimes" "cycle" "interrupts"
     "deliveries" "invoked" "parked" "parked-stops" "interrupted-deliveries" "elsewhere" "drawn" "watching"
@@ -33,10 +35,32 @@ const SCENARIOS: &[(&str, &str)] = scenarios![
     "reasoning-over-a-parked-call" "call-ends-before-its-sub-agent" "reservation-in-a-shutdown"
     "resume-as-another-finishes" "close-between-starts" "close-in-another-runtime"
     "interrupt-after-dropped-sample" "request-before-a-note" "wait-seen-in-the-next-run"
-    "refused-push-after-dropped-step"
+    "refused-push-after-dropped-step" "resumes-around-a-failed-start" "resumes-at-once"
+    "invoked-apart-asks" "test-agent-in-a-shutdown-elsewhere" "abandon-as-its-agent-finishes"
+    "interrupt-answers-a-request" "interrupt-again-before-it-is-told" "waits-beside-a-dropped-step"
+    "wait-outlives-a-dropped-step" "interrupt-as-a-step-is-dropped" "interrupts-beside-a-wait"
+    "note-beside-checkpoints" "test-agent-as-the-harness-drops" "shutdown-as-calls-return"
+    "interrupt-of-what-was-reserved-for" "interrupt-for-a-later-delivery"
+    "request-answered-unpolled" "shutdown-as-a-calls-sub-agent-ends"
+    "interrupt-for-a-delivery-in-a-closed-inbox" "interrupt-after-a-failed-write"
+    "wait-beside-a-service" "request-reaches-a-dropped-resume" "cancel-overlaps-a-resume"
+    "interrupt-of-another-runtimes-delivery" "wait-as-another-takes"
 ];
+
+/// Programs that do too much to be run in every way: one with a history of thousands of messages,
+/// and one with many tasks that wait for calls nothing ends.
+const LONG: Plans = scenarios!["long/history" "long/waits"];
 
 /// Each scenario and its name.
 pub fn scenarios() -> impl Iterator<Item = (&'static str, Plan)> {
-    SCENARIOS.iter().map(|(name, plan)| (*name, serde_json::from_str(plan).expect("a plan")))
+    read(SCENARIOS)
+}
+
+/// Each program that is run once, as it is, and its name.
+pub fn long() -> impl Iterator<Item = (&'static str, Plan)> {
+    read(LONG)
+}
+
+fn read(plans: Plans) -> impl Iterator<Item = (&'static str, Plan)> {
+    plans.iter().map(|(name, plan)| (*name, serde_json::from_str(plan).expect("a plan")))
 }

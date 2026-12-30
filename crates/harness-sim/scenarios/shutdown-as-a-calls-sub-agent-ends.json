@@ -1,0 +1,68 @@
+{
+  "append_takes": 100,
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "StepFor": 450
+          }
+        ]
+      },
+      "keeps_parked": true,
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Park": {
+                    "acts": [
+                      {
+                        "Spawn": {
+                          "agent": 1,
+                          "lifetime": "call"
+                        }
+                      },
+                      {
+                        "Wait": 5000
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "policy": {
+        "Moves": [
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "wait": 5000
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 600
+      },
+      "Shutdown"
+    ]
+  ]
+}

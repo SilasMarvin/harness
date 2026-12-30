@@ -1,0 +1,45 @@
+{
+  "faults": {
+    "Listed": {
+      "load a0.1 0": {
+        "Shutdown": "Start"
+      }
+    }
+  },
+  "agents": [
+    {
+      "policy": {
+        "Moves": []
+      },
+      "tools_dropped": [
+        {
+          "TestAgent": [
+            "Emit"
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Resume": {
+          "agent": 0,
+          "elsewhere": true
+        }
+      }
+    ]
+  ]
+}

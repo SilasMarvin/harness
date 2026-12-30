@@ -1,0 +1,45 @@
+{
+  "agents": [
+    {
+      "policy": "Chat"
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Resume": {
+          "agent": 0,
+          "elsewhere": true
+        }
+      }
+    ],
+    [
+      {
+        "Hostile": {
+          "act": {
+            "Neglect": {
+              "act": {
+                "Abandon": {
+                  "agent": 0
+                }
+              }
+            }
+          },
+          "dropped": [
+            {
+              "Send": {
+                "Agent": 0
+              }
+            }
+          ]
+        }
+      }
+    ]
+  ]
+}

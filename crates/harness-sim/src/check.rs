@@ -19,6 +19,7 @@ use harness_core::without_bound_thinking;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::agent::start_of;
 use crate::plan::Act;
 use crate::plan::AgentPlan;
 use crate::plan::Ending;
@@ -94,11 +95,33 @@ struct Replayed {
     turn: u32,
     last: Option<(StopReason, Usage, bool)>,
     interrupted: bool,
-    /// The first rule its history ever broke, how that message came in, and the append it was in.
-    broken: Option<(String, usize)>,
 }
 
+/// The first rule a history ever broke, how the message that broke it came in, and the append it
+/// was in.
+type Broken = (String, usize);
+
 fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
+    replay_while(records, |_, _| true)
+}
+
+/// What `records` replay to, and the first rule the history broke on the way.
+fn judge<'a>(records: impl IntoIterator<Item = &'a Stored>) -> (Replayed, Option<Broken>) {
+    let records: Vec<&Stored> = records.into_iter().collect();
+    let mut broken = None;
+    replay_while(records.iter().copied(), |state, record| {
+        broken = state.breach(&record.event).map(|breach| (breach, record.append));
+        broken.is_none()
+    });
+    (replay(records), broken)
+}
+
+/// Replays `records` for as long as `goes_on` says so of the state after a change of the history
+/// and the record that made it.
+fn replay_while<'a>(
+    records: impl IntoIterator<Item = &'a Stored>,
+    mut goes_on: impl FnMut(&Replayed, &Stored) -> bool,
+) -> Replayed {
     let records: Vec<&Stored> = records.into_iter().collect();
     let mut state = Replayed::default();
     let mut spawned_in = None;
@@ -123,9 +146,6 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
                     }
                     _ => Source::Push,
                 };
-                if appended.stop.is_some() && message.role != Role::Assistant {
-                    state.broken.get_or_insert(("reply-role/reply".into(), record.append));
-                }
                 state.interrupted = false;
                 if message.role == Role::Assistant {
                     state.turn += 1;
@@ -138,7 +158,9 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
                 }
                 state.history.push(message.clone());
                 state.sources.push(source);
-                state.see_broken(record.append);
+                if !goes_on(&state, record) {
+                    return state;
+                }
             }
             Event::ContextCheckpoint(checkpoint) => {
                 state.turn = checkpoint.turn;
@@ -147,11 +169,8 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
                 state.interrupted = checkpoint.interrupted;
                 state.history = checkpoint.messages.clone();
                 state.sources = vec![Source::Checkpoint; state.history.len()];
-                state.see_broken(record.append);
-                let assistants = state.history.iter().filter(|m| m.role == Role::Assistant).count();
-                if assistants > state.turn as usize || rules::check(&state.history).1 > 0 {
-                    let broken = "open-or-overcounted/checkpoint".into();
-                    state.broken.get_or_insert((broken, record.append));
+                if !goes_on(&state, record) {
+                    return state;
                 }
             }
             Event::AgentInterrupted(_) => state.interrupted = true,
@@ -162,18 +181,28 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
 }
 
 impl Replayed {
-    fn see_broken(&mut self, append: usize) {
-        if self.broken.is_some() {
-            return;
+    /// The rule that its history breaks since `event` changed it, and how the message that breaks
+    /// it came in.
+    fn breach(&self, event: &Event) -> Option<String> {
+        if let Event::MessageAppended(appended) = event
+            && appended.stop.is_some()
+            && appended.message.role != Role::Assistant
+        {
+            return Some("reply-role/reply".into());
         }
-        if let (Some((at, breach)), _) = rules::check(&self.history) {
+        let (breach, open) = rules::check(&self.history);
+        if let Some((at, breach)) = breach {
             // A message before the results of a call is the fault of whoever left the call open.
             let source = match (breach, at.checked_sub(1)) {
                 (rules::Breach::BeforeResults, Some(before)) => self.sources[before],
                 _ => self.sources[at],
             };
-            self.broken = Some((format!("{}/{}", breach.name(), source.name()), append));
+            return Some(format!("{}/{}", breach.name(), source.name()));
         }
+        let assistants = || self.history.iter().filter(|m| m.role == Role::Assistant).count();
+        let is_checkpoint = matches!(event, Event::ContextCheckpoint(_));
+        (is_checkpoint && (open > 0 || assistants() > self.turn as usize))
+            .then(|| "open-or-overcounted/checkpoint".into())
     }
 }
 
@@ -275,7 +304,7 @@ struct Checker<'a> {
     ends: &'a [End],
     appends: BTreeMap<usize, Append>,
     lives: Vec<Life>,
-    replayed: BTreeMap<AgentId, Replayed>,
+    replayed: BTreeMap<AgentId, (Replayed, Option<Broken>)>,
     /// Agents that ran in two runtimes at once, which core does not promise to survive.
     shared: BTreeSet<AgentId>,
     found: Vec<Violation>,
@@ -300,7 +329,7 @@ pub fn all(
         found: Vec::new(),
     };
     for agent in w.agents() {
-        checker.replayed.insert(agent, replay(of(&w.records, agent)));
+        checker.replayed.insert(agent, judge(of(&w.records, agent)));
     }
     checker.lives = checker.find_lives();
     checker.find_shared();
@@ -388,24 +417,8 @@ impl Checker<'_> {
 
     /// The rule `agent`'s history broke first, if an append seen before `at` broke one.
     fn broken(&self, agent: AgentId, at: usize) -> Option<String> {
-        let broken = self.replayed.get(&agent)?.broken.as_ref();
+        let broken = self.replayed.get(&agent)?.1.as_ref();
         broken.filter(|(_, append)| *append < at).map(|(rule, _)| rule.clone())
-    }
-
-    /// Whether a spawn, resume or abandon of `agent` was dropped.
-    fn dropped_start(&self, agent: AgentId, at: usize) -> bool {
-        let mut before = self.w.seen[..at.min(self.w.seen.len())].iter();
-        before.any(|seen| match &seen.what {
-            What::Spawned { spawn, result: Outcome::Dropped } => {
-                matches!(&self.w.seen[*spawn].what, What::Spawning { label, .. }
-                    if *label == self.w.name(agent))
-            }
-            What::Resumed { resume, result: Outcome::Dropped } => {
-                matches!(&self.w.seen[*resume].what, What::Resuming { agent: a, .. } if *a == agent)
-            }
-            What::Abandoned { agent: a, result: Outcome::Dropped, .. } => *a == agent,
-            _ => false,
-        })
     }
 
     /// Whether `agent` is one that [`Cx::for_test`](harness_core::Cx::for_test) made, which has no
@@ -517,55 +530,13 @@ impl Checker<'_> {
         lives
     }
 
-    /// Where the spawn or resume that made `append` was seen.
+    /// Where the spawn or resume that made `append` was seen, if it starts an agent.
     fn asked(&self, append: &Append) -> Option<usize> {
-        let name = self.w.name(append.agent);
-        let in_phase = |(at, _): &(usize, &What)| self.w.seen[*at].phase == append.phase;
-        let call = self.between(0, append.seen).filter(in_phase).filter(|(_, what)| match what {
-            What::Spawning { label, .. } => *label == name,
-            What::Resuming { runtime, agent, .. } => {
-                *runtime == append.runtime && *agent == append.agent
-            }
-            _ => false,
-        });
-        let resumed = append.starts().is_some_and(|spawned| spawned.resumed);
-        let of_kind = call.filter(|(_, what)| matches!(what, What::Resuming { .. }) == resumed);
-        let calls: Vec<usize> = of_kind.map(|(call, _)| call).collect();
-        // One that a stop ended returns before its write, if it had read what it resumes.
-        let stopped = |call: usize, at: usize| {
-            matches!(
-                &self.w.seen[at].what,
-                What::Resumed { result: Outcome::Err(Error::ShutDown | Error::Cancelled), .. }
-            ) && self.loads(append.agent, call, at)
-        };
-        let is_open = |call: &&usize| match self.returned(**call) {
-            // One of an agent that is already being resumed appends nothing.
-            Some((at, _))
-                if matches!(
-                    &self.w.seen[at].what,
-                    What::Resumed { result: Outcome::Err(Error::DuplicateAgent(_)), .. }
-                ) =>
-            {
-                false
-            }
-            Some((at, how)) => at > append.seen || how == "dropped" || stopped(**call, at),
-            None => true,
-        };
-        // A resume reads the journal before it writes.
-        let reads = |call: &&usize| !resumed || self.loads(append.agent, **call, append.seen);
-        let writes = |call: &&usize| is_open(call) && reads(call);
-        calls.iter().rfind(writes).or(calls.iter().rfind(is_open)).or(calls.last()).copied()
+        start_of(append.starts()?.name.as_deref()?).map(|(_, start)| start)
     }
 
-    /// Whether something read the records of `agent` between `from` and `to`.
-    fn loads(&self, agent: AgentId, from: usize, to: usize) -> bool {
-        let kind = format!("{} {} ", Io::Load.name(), self.w.name(agent));
-        self.between(from, to)
-            .any(|(_, what)| matches!(what, What::Io { key, .. } if key.starts_with(&kind)))
-    }
-
-    /// Where the inbox of `life` was there at the latest: once whoever starts it had asked, and an
-    /// earlier start was over.
+    /// Where the inbox of `life` was there at the latest: once it was reserved or whoever starts it
+    /// had asked, and an earlier start was over.
     fn has_inbox_from(&self, life: &Life) -> usize {
         // The writes of what was there before include those of a start that failed, which had an
         // inbox and left no life.
@@ -574,7 +545,13 @@ impl Checker<'_> {
             (append.agent, append.phase, append.runtime) == (life.agent, life.phase, life.runtime)
         });
         let over = before.filter_map(|append| append.done.map(|(done, _)| done)).max();
-        over.map_or(life.asked, |over| over.max(life.asked))
+        let reserved = self.between(0, life.asked).find(|(at, what)| {
+            self.w.seen[*at].phase == life.phase
+                && matches!(what, What::Reserved { runtime, inbox }
+                    if (*runtime, *inbox) == (life.runtime, life.agent))
+        });
+        let asked = reserved.map_or(life.asked, |(reserved, _)| reserved);
+        over.map_or(asked, |over| over.max(life.asked))
     }
 
     /// Whether something that was begun at `begun` and ended at `ended` may have been over earlier,
@@ -847,6 +824,45 @@ impl Checker<'_> {
         records.iter().filter(told).copied().collect()
     }
 
+    /// Where core had surely learned that `append` returned, if it ever did. It returns to core,
+    /// which others may keep from going on: until its next write, or until a subscriber has what it
+    /// wrote, or time passes.
+    fn learned(&self, append: &Append) -> Option<usize> {
+        let (done, _) = append.done?;
+        self.between(done + 1, self.w.seen.len()).find_map(|(at, what)| {
+            let shows = match what {
+                What::Append { agent, runtime, .. } => {
+                    (*agent, *runtime) == (append.agent, append.runtime)
+                }
+                What::Received { event, .. } => append.events.iter().any(|e| Arc::ptr_eq(e, event)),
+                _ => false,
+            };
+            (shows || self.at(at) > self.at(done)).then_some(at)
+        })
+    }
+
+    /// The records of `agent` as it may have known them at some moment from `from` to `to`: those
+    /// it had surely been told of at the start, and then with each write that returned by the end.
+    fn told_between(&self, agent: AgentId, from: usize, to: usize) -> Vec<Vec<&Stored>> {
+        let told = self.told_of(&self.records_at(agent, to), to);
+        let known = |r: &&Stored| {
+            let append = self.appends.get(&r.append);
+            r.phase < self.w.seen[to].phase
+                || append.and_then(|a| self.learned(a)).is_some_and(|learned| learned < from)
+        };
+        let known = told.iter().take_while(|record| known(record)).count();
+        let ends =
+            |n: usize| told.get(n).is_none_or(|next| n == 0 || next.append != told[n - 1].append);
+        (known..=told.len()).filter(|n| ends(*n)).map(|n| told[..n].to_vec()).collect()
+    }
+
+    /// Where what was seen to be dropped at `dropped` was gone.
+    fn gone(&self, dropped: usize) -> usize {
+        let is_it =
+            |(_, what): &(usize, &What)| matches!(what, What::Gone { dropped: d } if *d == dropped);
+        self.between(dropped, self.w.seen.len()).find(is_it).map_or(usize::MAX, |(at, _)| at)
+    }
+
     /// What a session holds is what its journal replays to.
     fn live_states(&mut self) {
         let mut found = Vec::new();
@@ -859,24 +875,14 @@ impl Checker<'_> {
                 };
                 let shown = if Some(at) == life.ended { self.shown(life.agent, at) } else { None };
                 let shown = shown.unwrap_or(at);
-                let (records, latest) =
-                    (self.records_at(life.agent, shown), self.records_at(life.agent, at));
-                let told = self.told_of(&records, shown);
+                let latest = self.records_at(life.agent, at);
                 let name = self.name(life.agent);
                 let excused = life.failure.is_some_and(|failure| failure < at);
                 let excused = excused || self.waited_through_cx(life, at);
-                // Neither a receive nor a push that is refused for its content waits for a write.
-                // So what an operation before it left may be journaled as it returns, and not show
-                // yet.
-                let agrees = |told: &[&Stored]| differs(state, told, &latest, excused).is_none();
-                let received = self.begun(shown, &["recv", REFUSED_PUSH]).is_some_and(|from| {
-                    let before = (0..from).rfind(|seen| self.at(*seen) < self.at(from));
-                    (before.map_or(0, |before| before + 1)..=from)
-                        .any(|told| agrees(&self.told_of(&records, told)))
-                });
-                if let Some(difference) = differs(state, &records, &latest, excused)
-                    && !agrees(&told)
-                    && !received
+                let differs = |told: &Vec<&Stored>| differs(state, told, &latest, excused);
+                let told = self.told_between(life.agent, self.shows_from(shown), shown);
+                if !told.iter().any(|told| differs(told).is_none())
+                    && let Some(difference) = told.last().and_then(differs)
                 {
                     let detail = format!("{name} at #{at}: {difference}");
                     found.push(("live-state", String::new(), detail));
@@ -964,12 +970,15 @@ impl Checker<'_> {
                 .iter()
                 .rposition(|s| matches!(&s.what, What::Session { agent: a, .. } if a == agent));
             let shown = asked.and_then(|asked| self.shown(*agent, asked));
+            let shown = shown.map(|shown| self.shows_from(shown));
             let grew = self.appends.range(..at).any(|(_, append)| {
-                let done = append.done.is_some_and(|(done, _)| Some(done) > shown && done < at);
+                let returned = append.done.is_some_and(|(done, _)| done < at);
+                // The session may not have shown it.
+                let unseen = self.learned(append).is_none_or(|learned| Some(learned) >= shown);
                 let changes = append.events.iter().any(|e| {
                     matches!(&**e, Event::MessageAppended(_) | Event::ContextCheckpoint(_))
                 });
-                append.agent == *agent && done && changes
+                append.agent == *agent && returned && unseen && changes
             });
             if !grew {
                 let detail = format!(
@@ -985,45 +994,26 @@ impl Checker<'_> {
     }
 
     /// Whether the last thing that `life` journaled before `at` is an interrupt that a wait through
-    /// the policy's `Cx` can have reported, which only an operation of the session then shows. A
-    /// wait reports one if the inbox is closed. The waits of the simulator's own policy are seen:
-    /// one that reports it, or is dropped, may do so before an operation beside it is seen to
-    /// return.
+    /// the policy's `Cx` can have reported, which only an operation of the session then shows. Of a
+    /// policy that is not the simulator's own it is not seen which operation ended last.
     fn waited_through_cx(&self, life: &Life, at: usize) -> bool {
         let last = self.appends.range(life.from..at).rfind(|(_, a)| a.agent == life.agent);
-        let Some((&append, last)) = last else { return false };
-        let interrupts =
-            last.events.iter().any(|event| matches!(&**event, Event::AgentInterrupted(_)));
-        let closed = self.w.seen[..append].iter().any(|seen| {
-            matches!(&seen.what,
-                What::Stopping { stop: Stopping::CloseInbox(a), .. } if *a == life.agent)
-        });
-        let waited = || {
-            self.between(life.from, at).any(|(i, what)| {
-                matches!(what, What::Awaited {
-                    agent, result: Outcome::Dropped | Outcome::Err(Error::Interrupted), ..
-                } if *agent == life.agent && self.at(i) == self.at(append))
-            })
+        let interrupts = |append: &Append| {
+            append.events.iter().any(|event| matches!(&**event, Event::AgentInterrupted(_)))
         };
-        interrupts
-            && closed
-            && self.entry(life.agent).is_some_and(|plan| match plan.policy {
-                PolicyPlan::Collaborative { .. } => true,
-                PolicyPlan::Moves(_) => waited(),
-                _ => false,
-            })
+        let waits = |plan: &AgentPlan| matches!(plan.policy, PolicyPlan::Collaborative { .. });
+        last.is_some_and(|(_, last)| interrupts(last))
+            && self.closes(life.agent, (life.phase, life.runtime), at).next().is_some()
+            && self.entry(life.agent).is_some_and(waits)
     }
 
-    /// Where the operation that ended at `ended` began, if it is one of `calls`.
-    fn begun(&self, ended: usize, calls: &[&str]) -> Option<usize> {
-        let What::SessionEnded { agent, call, op, .. } = &self.w.seen[ended].what else {
-            return None;
-        };
-        if !calls.contains(call) {
-            return None;
+    /// The earliest moment that what a session shows once it was seen at `shown` to return, or its
+    /// policy to start, may be of.
+    fn shows_from(&self, shown: usize) -> usize {
+        match self.w.seen[shown].what {
+            What::SessionEnded { since, .. } => since,
+            _ => shown,
         }
-        let begins = |(_, what): &(usize, &What)| matches!(what, What::Session { agent: a, op: o, .. } if (a, o) == (agent, op));
-        self.between(0, ended).find(begins).map(|(at, _)| at)
     }
 
     /// When the session of `agent` last had to show the history as it was, before `at`. `None` if
@@ -1518,20 +1508,7 @@ impl Checker<'_> {
                 (!interrupted && !self.resumes_interrupted(life))
                     .then(|| "interrupted-by-nobody".into())
             }
-            Error::UnansweredToolUses(_)
-                if self.is_moves(agent) && {
-                    // They may have been answered since.
-                    let failed = self.w.seen[..at].iter().rposition(|seen| {
-                        matches!(&seen.what, What::SessionEnded {
-                            agent: a, error: Some(Error::UnansweredToolUses(_)), ..
-                        } if *a == agent)
-                    });
-                    let history = replay(self.records_at(agent, failed.unwrap_or(at))).history;
-                    rules::check(&history).1 > 0
-                } =>
-            {
-                None
-            }
+            Error::UnansweredToolUses(_) if self.is_moves(agent) && self.left_open(agent, at) => None,
             Error::Provider(_)
                 if fired(
                     Io::Reply,
@@ -1588,6 +1565,23 @@ impl Checker<'_> {
             }
             _ => Some("unexplained".into()),
         }
+    }
+
+    /// Whether a call of `agent` was open at some moment of the latest operation of its session
+    /// that had failed by `at` because one was. It may have been answered since.
+    fn left_open(&self, agent: AgentId, at: usize) -> bool {
+        let failed = self.w.seen[..=at].iter().rposition(|seen| {
+            matches!(&seen.what, What::SessionEnded {
+                agent: a, error: Some(Error::UnansweredToolUses(_)), ..
+            } if *a == agent)
+        });
+        let Some(failed) = failed else { return false };
+        let begun = self.w.seen[..failed].iter().rposition(|seen| {
+            matches!((&seen.what, &self.w.seen[failed].what),
+                (What::Session { op, .. }, What::SessionEnded { op: ended, .. }) if op == ended)
+        });
+        let told = self.told_between(agent, begun.unwrap_or(failed), failed);
+        told.into_iter().any(|told| rules::check(&replay(told).history).1 > 0)
     }
 
     /// Whether `why` says that middleware of `agent` failed with the error of another.
@@ -1951,7 +1945,7 @@ impl Checker<'_> {
         let mut found = Vec::new();
         for probe in probes.iter().filter(|probe| !self.shared.contains(&probe.agent)) {
             let name = self.name(probe.agent);
-            let expected = &self.replayed[&probe.agent];
+            let (expected, _) = &self.replayed[&probe.agent];
             let how = match probe.instructions {
                 None => "as it was".into(),
                 Some(new) => format!("with instructions `{new}`"),

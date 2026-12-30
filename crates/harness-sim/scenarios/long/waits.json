@@ -1,0 +1,76 @@
+{
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Reserve": 0
+      },
+      {
+        "Request": {
+          "to": {
+            "Agent": 0
+          }
+        }
+      }
+    ]
+  ],
+  "agents": [
+    {
+      "policy": {
+        "Service": {
+          "batch": false
+        }
+      },
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 0,
+                    "lifetime": "detached"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "acts": [
+                "HoldToken",
+                {
+                  "Request": {
+                    "to": "Parent"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Request": {
+                    "to": {
+                      "Slot": 0
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

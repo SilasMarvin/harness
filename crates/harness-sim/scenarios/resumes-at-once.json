@@ -1,0 +1,88 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "StepFor": 0
+          }
+        ]
+      },
+      "replies": [
+        {
+          "wait": 50
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Resume": {
+          "agent": 0,
+          "prompt": true
+        }
+      }
+    ],
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached",
+          "join": 20
+        }
+      },
+      {
+        "Wait": 1000
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "Text"
+        }
+      },
+      {
+        "Resume": {
+          "agent": 0
+        }
+      }
+    ],
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 10
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "append a0 0": "Panic",
+      "append a0 1": {
+        "Slow": [
+          5000,
+          20
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Service": {
+          "batch": false
+        }
+      },
+      "seed": "Empty"
+    },
+    {
+      "policy": {
+        "Moves": []
+      }
+    },
+    {
+      "policy": {
+        "Moves": []
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Resume": {
+          "agent": 0,
+          "elsewhere": true
+        }
+      },
+      {
+        "TestAgent": [
+          {
+            "Wait": 100
+          },
+          {
+            "Spawn": {
+              "agent": 2,
+              "lifetime": "agent",
+              "give_up": 0
+            }
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "Wait": 100
+      },
+      "DropHarnessOutside"
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "append a0 1": {
+        "Fail": "All"
+      },
+      "append a2 0": {
+        "Slow": [
+          0,
+          100
+        ]
+      }
+    }
+  }
+}

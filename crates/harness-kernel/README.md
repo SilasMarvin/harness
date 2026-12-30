@@ -117,8 +117,8 @@ Stops and interrupts:
   interrupt included.
 - Cancels and interrupts answer parked calls, and so does a dropped dispatch, whether its calls end
   before the policy returns or after. If the agent keeps parked calls, they stay open in two cases:
-  a shutdown is recorded before the calls of the dispatch have ended, dropped or not, or the policy
-  returns with no dispatch in progress or waiting to begin.
+  a shutdown is recorded before the calls of the dispatch, dropped or not, have ended and what they
+  returned is durable, or the policy returns with no dispatch in progress or waiting to begin.
 
 The end:
 

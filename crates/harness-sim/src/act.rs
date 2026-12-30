@@ -41,6 +41,7 @@ use crate::plan::Micros;
 use crate::plan::To;
 use crate::rules;
 use crate::sched::Sim;
+use crate::world::Gone;
 use crate::world::Held;
 use crate::world::Outcome;
 use crate::world::ROOM;
@@ -255,6 +256,8 @@ enum Inbox {
 struct Waiting<'a> {
     world: &'a World,
     dropped: Option<What>,
+    /// Declared before what is dropped after this.
+    gone: Option<&'a Gone<'a>>,
 }
 
 impl Waiting<'_> {
@@ -267,7 +270,10 @@ impl Waiting<'_> {
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         if let Some(what) = self.dropped.take() {
-            self.world.saw(what);
+            match self.gone {
+                Some(gone) => gone.begins(what),
+                None => _ = self.world.saw(what),
+            }
         }
     }
 }
@@ -299,10 +305,10 @@ impl Actor {
                 Act::Record | Act::Emit => {
                     let Some(cx) = &self.cx else { return Ok(()) };
                     let (agent, number) = (cx.agent_id(), self.world.number());
-                    let mark = Mark { number };
+                    let (runtime, mark) = (self.runtime, Mark { number });
                     if matches!(act, Act::Emit) {
                         let error = cx.emit(&mark).err();
-                        self.world.saw(What::Emitted { agent, number, error });
+                        self.world.saw(What::Emitted { runtime, agent, number, error });
                         return Ok(());
                     }
                     let mut recording = std::pin::pin!(cx.record(&mark));
@@ -315,7 +321,7 @@ impl Actor {
                     };
                     self.world.refused("record", &recorded);
                     let ok = recorded.is_ok();
-                    self.world.saw(What::Recorded { agent, number, ok });
+                    self.world.saw(What::Recorded { runtime, agent, number, ok });
                 }
                 Act::RecordTooDeep => {
                     let Some(cx) = &self.cx else { return Ok(()) };
@@ -330,7 +336,7 @@ impl Actor {
                     let sleep = self.world.number();
                     self.world.saw(What::Sleeping { sleep, micros: *micros });
                     let dropped = Some(What::Slept { sleep, over: false });
-                    let waiting = Waiting { world: &self.world, dropped };
+                    let waiting = Waiting { world: &self.world, dropped, gone: None };
                     cx.sleep(Duration::from_micros(*micros)).await;
                     waiting.ended(What::Slept { sleep, over: true });
                 }
@@ -410,7 +416,7 @@ impl Actor {
                         let _ = cx.turn();
                     }
                     if let Some(Held { start, handle }) = self.held(To::Agent(*agent)) {
-                        let since = self.world.with(|w| w.seen.len());
+                        let since = self.world.so_far();
                         let (snapshot, usage) = (handle.snapshot(), handle.usage());
                         self.world.saw(What::Looked {
                             agent: handle.id(),
@@ -433,7 +439,9 @@ impl Actor {
                 }
                 Act::Invoke(acts) => {
                     let Some(cx) = &self.cx else { return Ok(()) };
-                    let tool = Arc::new(SimTool::new(self.world.clone(), self.runtime, "act"));
+                    let tool = Arc::new(
+                        SimTool::new(self.world.clone(), self.runtime, "act").apart(self.apart),
+                    );
                     let tools = Arc::new(ToolSet::new(vec![tool]).expect("one tool"));
                     let call = Call { acts: acts.clone(), ..Call::default() };
                     let input = serde_json::to_value(call).expect("a call is JSON");
@@ -503,7 +511,7 @@ impl Actor {
                     self.world.until(*give_up, futures::future::join_all(each)).await;
                 }
                 Act::Neglect { act, after, then } => {
-                    let begun = self.world.with(|w| w.seen.len());
+                    let begun = self.world.so_far();
                     let patience = self.world.sim().wait(*after);
                     match futures::future::select(self.act(act), patience).await {
                         Either::Left((done, _)) => {
@@ -527,7 +535,7 @@ impl Actor {
                     let dropped =
                         Callback { actor: self.clone(), acts: dropped.clone(), alone: false };
                     let hostile = Arc::new(Hostile { woken, dropped });
-                    let begun = self.world.with(|w| w.seen.len());
+                    let begun = self.world.so_far();
                     let mut acting = self.act(act);
                     let sim = self.world.sim();
                     let polled = sim.hostile(|| {
@@ -593,12 +601,14 @@ impl Actor {
                     let keeps = |act: &Act| {
                         matches!(act, Act::Background(_) | Act::Inline(_) | Act::Hostile { .. })
                     };
-                    let gone = !acts.iter().any(|act| act.any(&keeps));
+                    let last = !acts.iter().any(|act| act.any(&keeps));
+                    let gone = Gone::new(&self.world);
                     let actor = Actor::holding(self.world.clone(), self.runtime, cx);
                     // Dropped before the actor, whether or not its acts panic.
                     let _dropped = Waiting {
                         world: &self.world,
-                        dropped: Some(What::TestAgentDropped { agent, gone }),
+                        dropped: Some(What::TestAgentDropped { agent, last }),
+                        gone: Some(&gone),
                     };
                     let _ = actor.all(acts).await;
                 }
@@ -660,7 +670,7 @@ impl Actor {
         let (world, park) = (&self.world, self.world.number());
         world.saw(What::Parking { agent: cx.agent_id(), call: self.call, park });
         let dropped = What::ParkEnded { park, result: Outcome::Dropped };
-        let waiting = Waiting { world, dropped: Some(dropped) };
+        let waiting = Waiting { world, dropped: Some(dropped), gone: None };
         let guarded = async {
             world.saw(What::ParkBegun { park });
             // What it does then makes no difference to the park.
@@ -685,7 +695,7 @@ impl Actor {
         let requesting = What::Requesting { runtime, token: token.clone(), to, from, wait, blocks };
         self.world.saw(requesting);
         let dropped = What::Answered { token: token.clone(), result: Outcome::Dropped };
-        let waiting = Waiting { world: &self.world, dropped: Some(dropped) };
+        let waiting = Waiting { world: &self.world, dropped: Some(dropped), gone: None };
         let request = async {
             match &self.cx {
                 Some(cx) => cx.request(to, content, timeout).await,
@@ -714,7 +724,6 @@ impl Actor {
         }
         let label = world.new_agent(entry)?;
         let plan = &world.plan.agents[entry];
-        let agent = agent::agent(world, self.runtime, entry, &label, plan.instructions);
         let parent = self.cx.as_ref().map(Cx::agent_id);
         let lifetime = if self.cx.is_some() { lifetime } else { Lifetime::Detached };
         let messages = agent::seed(world, plan.seed);
@@ -731,7 +740,7 @@ impl Actor {
         };
         let spawning = What::Spawning {
             runtime: self.runtime,
-            label,
+            label: label.clone(),
             parent,
             run: self.run,
             lifetime,
@@ -740,8 +749,9 @@ impl Actor {
             into: slot.as_ref().map(|inbox| inbox.id()),
         };
         let spawn = world.saw(spawning);
+        let agent = agent::agent(world, self.runtime, entry, &label, spawn, plan.instructions);
         let dropped = What::Spawned { spawn, result: Outcome::Dropped };
-        let waiting = Waiting { world, dropped: Some(dropped) };
+        let waiting = Waiting { world, dropped: Some(dropped), gone: None };
         let execute = async {
             let reservation = match inbox {
                 Inbox::Reserved => Some(reserved()),
@@ -786,12 +796,11 @@ impl Actor {
             return inbox;
         }
         let inbox = Arc::new(reserve());
-        let other = self.world.with(|w| {
-            w.names.insert(inbox.id(), format!("slot{slot}"));
-            w.slots.insert(slot, inbox.clone())
-        });
-        drop(other);
+        self.world.with(|w| w.names.insert(inbox.id(), format!("slot{slot}")));
         self.world.saw(What::Reserved { runtime: self.runtime, inbox: inbox.id() });
+        // From here on others may use it.
+        let other = self.world.with(|w| w.slots.insert(slot, inbox.clone()));
+        drop(other);
         inbox
     }
 
@@ -806,14 +815,14 @@ impl Actor {
         let world = &self.world;
         let (Some(harness), Some(entry)) = (world.harness(runtime), self.entry(id)) else { return };
         let label = world.name(id);
-        let instructions = instructions.or(world.plan.agents[entry].instructions);
-        let agent = agent::agent(world, runtime, entry, &label, instructions);
-        let instructions = instructions.map(|version| agent::instructions(version).text());
+        let version = instructions.or(world.plan.agents[entry].instructions);
+        let instructions = version.map(|version| agent::instructions(version).text());
         let prompt = prompt.then(|| format!("prompt {}", world.number()));
         let resuming = What::Resuming { runtime, agent: id, instructions, prompt: prompt.clone() };
         let resume = world.saw(resuming);
+        let agent = agent::agent(world, runtime, entry, &label, resume, version);
         let dropped = What::Resumed { resume, result: Outcome::Dropped };
-        let waiting = Waiting { world, dropped: Some(dropped) };
+        let waiting = Waiting { world, dropped: Some(dropped), gone: None };
         let mut builder = harness.resume(id, agent);
         if let Some(prompt) = prompt {
             builder = builder.prompt(prompt);
@@ -895,14 +904,9 @@ impl Actor {
     fn hold_token(&self) {
         let (Some(cx), Some(call)) = (&self.cx, self.call) else { return };
         let (world, agent, token) = (self.world.clone(), cx.agent_id(), cx.cancel_token());
-        let ended = move |what: &What| match what {
-            What::ToolEnded { call: c, .. } | What::LayerEnded { call: c, .. } => *c == call,
-            _ => false,
-        };
+        let ended = world.call_ended(call);
         self.world.sim().spawn_task(async move {
-            while !world.with(|w| w.seen.iter().any(|seen| ended(&seen.what))) {
-                world.wait(10).await;
-            }
+            ended.await;
             world.wait(10).await;
             let cancelled = token.is_cancelled();
             world.saw(What::Token { agent, call, cancelled });
@@ -920,8 +924,10 @@ pub async fn await_delivery(
     let (agent, wait) = (cx.agent_id(), world.number());
     world.saw(What::Awaiting { agent, run, own, wait });
     let dropped = What::Awaited { agent, run, wait, result: Outcome::Dropped };
-    let waiting = Waiting { world, dropped: Some(dropped) };
-    let waited = cx.wait_for_delivery().await;
+    let gone = Gone::new(world);
+    let waited = std::pin::pin!(cx.wait_for_delivery());
+    let waiting = Waiting { world, dropped: Some(dropped), gone: Some(&gone) };
+    let waited = waited.await;
     let result = match &waited {
         Ok(()) => Outcome::Ok(()),
         Err(error) => Outcome::Err(error.clone()),
@@ -930,8 +936,8 @@ pub async fn await_delivery(
     waited
 }
 
-/// Notes that `agent` received `delivery`.
-pub fn took(world: &World, agent: AgentId, delivery: &Delivery) {
+/// Notes that `agent` received `delivery`, which was still queued at `since`.
+pub fn took(world: &World, agent: AgentId, delivery: &Delivery, since: Option<usize>) {
     world.saw(What::Took {
         agent,
         token: delivery.text(),
@@ -939,6 +945,7 @@ pub fn took(world: &World, agent: AgentId, delivery: &Delivery) {
         request: delivery.is_request(),
         withdrawn: delivery.is_withdrawn(),
         id: delivery.id(),
+        since,
     });
 }
 
@@ -996,7 +1003,7 @@ pub async fn answer_requests(world: Arc<World>, runtime: usize, endpoint: Arc<En
             }
         };
         let token = delivery.text();
-        took(&world, endpoint.id(), &delivery);
+        took(&world, endpoint.id(), &delivery, None);
         let mut delivery = Taken::new(world.clone(), delivery);
         if !delivery.get().is_request() {
             continue;

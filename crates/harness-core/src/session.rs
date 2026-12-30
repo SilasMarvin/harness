@@ -563,7 +563,8 @@ impl Session {
     /// Dropping the future stops the calls as an interrupt does. The next operation waits until
     /// they and their sub-agents have finished and every call is answered. So does the agent's end
     /// if the policy returns instead. Parked calls are answered too, unless a shutdown begins
-    /// before the calls have finished.
+    /// before the calls and their sub-agents have finished and what the calls returned is
+    /// journaled.
     pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {
         let dispatched = self.answer_calls(max_concurrency).await;
         self.returns(dispatched)

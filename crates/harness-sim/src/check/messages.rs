@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Lifetime;
+use harness_policies::Serving;
 
 use super::Append;
 use super::Checker;
@@ -20,6 +22,7 @@ use crate::plan::Micros;
 use crate::policy::TRY;
 use crate::sched::End;
 use crate::world::Outcome;
+use crate::world::Seen;
 use crate::world::Stopping;
 use crate::world::What;
 
@@ -35,7 +38,10 @@ struct Message<'a> {
     /// Whether the recipient's inbox took it, if the sender could tell.
     queued: Option<bool>,
     request: Option<Request<'a>>,
+    /// Where whoever took it was seen to have it.
     taken: Option<usize>,
+    /// Where it may have been taken at the earliest.
+    since: Option<usize>,
     /// What the send returned.
     id: Option<DeliveryId>,
 }
@@ -56,7 +62,7 @@ impl Message<'_> {
             Some(_) => self.is_open(at) && self.queued != Some(false),
             None => self.queued == Some(true) && self.ended.is_some_and(|ended| ended < at),
         };
-        sent && self.taken.is_none_or(|taken| taken >= at)
+        sent && self.since.is_none_or(|since| since >= at)
     }
 
     /// Whether it is a request that had been made and was not over just before what was seen at
@@ -93,8 +99,24 @@ impl Checker<'_> {
         }
     }
 
+    /// Where the services of the run journaled first that they serve each delivery.
+    fn served(&self) -> HashMap<DeliveryId, usize> {
+        let mut served = HashMap::new();
+        for (at, append) in &self.appends {
+            for event in &append.events {
+                let Event::Custom(custom) = &**event else { continue };
+                let Some(Ok(serving)) = custom.parse::<Serving>() else { continue };
+                for id in serving.deliveries {
+                    served.entry(id).or_insert(*at);
+                }
+            }
+        }
+        served
+    }
+
     fn sent(&self) -> Messages<'_> {
         let mut messages = Messages::new();
+        let served = self.served();
         for (i, seen) in self.w.seen.iter().enumerate() {
             let phase = seen.phase;
             match &seen.what {
@@ -120,6 +142,7 @@ impl Checker<'_> {
                         queued: None,
                         request,
                         taken: None,
+                        since: None,
                         id: None,
                     };
                     messages.insert(token, message);
@@ -144,9 +167,17 @@ impl Checker<'_> {
                         request.result = Some(result);
                     }
                 }
-                What::Took { token, .. } => {
-                    if let Some(message) = messages.get_mut(token.as_str()) {
-                        message.taken.get_or_insert(i);
+                What::Took { token, id, since, .. } => {
+                    if let Some(message) = messages.get_mut(token.as_str())
+                        && message.taken.is_none()
+                    {
+                        // A service journals that it has it before it appends its message.
+                        let by = served.get(id).map_or(i, |served| i.min(*served));
+                        let earlier = |seen: &Seen| seen.at != self.at(by);
+                        let moment =
+                            || self.w.seen[..by].iter().rposition(earlier).map_or(0, |at| at + 1);
+                        message.taken = Some(i);
+                        message.since = Some(since.unwrap_or_else(moment));
                     }
                 }
                 _ => {}
@@ -160,7 +191,7 @@ impl Checker<'_> {
     fn takes(&self, messages: &Messages<'_>, found: &mut Vec<(String, String)>) {
         let mut taken = BTreeSet::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
-            let What::Took { agent, token, from, request, withdrawn, id } = &seen.what else {
+            let What::Took { agent, token, from, request, withdrawn, id, .. } = &seen.what else {
                 continue;
             };
             let name = self.name(*agent);
@@ -417,26 +448,9 @@ impl Checker<'_> {
                     {
                         continue;
                     }
-                    // What a `recv` took is seen to be taken a little later.
-                    let taking = |message: &Message<'_>| {
-                        message.taken.is_some_and(|taken| {
-                            let ends = |what: &What| {
-                                matches!(what, What::SessionEnded { agent: a, call: "recv", .. }
-                                    if a == agent)
-                            };
-                            let returned =
-                                self.between(life.from, taken).filter(|(_, what)| ends(what));
-                            returned.last().is_some_and(|(returned, _)| {
-                                self.at(returned) == self.at(taken)
-                                    && self.at(returned) <= self.at(i)
-                                    && self.begun(returned, &["recv"]).is_some_and(|from| from < i)
-                            })
-                        })
-                    };
                     left(&|message| {
                         (message.to, message.runtime) == (*agent, life.runtime)
                             && message.begun > self.has_inbox_from(life)
-                            && !taking(message)
                     })
                 }
                 _ => continue,
@@ -677,6 +691,25 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether a start of the recipient of `message` that was not over at `finished`, where the
+    /// recipient had finished, may have got it: it was still on its way then.
+    fn started_again(&self, message: &Message<'_>, finished: usize) -> bool {
+        let begun = self.at(message.begun);
+        self.between(0, self.w.seen.len()).any(|(asked, what)| {
+            let (What::Resuming { runtime, agent, .. } | What::Abandoning { runtime, agent, .. }) =
+                what
+            else {
+                return false;
+            };
+            (*agent, *runtime) == (message.to, message.runtime)
+                && self.w.seen[asked].phase == message.phase
+                && self.at(asked) <= begun
+                && self
+                    .returned(asked)
+                    .is_none_or(|(returned, _)| returned > finished && self.at(returned) >= begun)
+        })
+    }
+
     /// A request ends as its outcome says, and no later than its timeout and its recipient do.
     fn outcome(&self, token: &str, message: &Message<'_>) -> Option<(String, String)> {
         let request = message.request.as_ref()?;
@@ -706,14 +739,8 @@ impl Checker<'_> {
         if let Some(finish) = life.and_then(|life| life.finish)
             && let Some((finished, _)) = self.appends[&finish].done
             && self.at(finished) < over
-            // Whoever ran the agent next may have got one that was still on its way.
             && message.taken.is_none_or(|taken| taken < finished)
-            && !self.lives.iter().any(|next| {
-                (next.agent, next.phase, next.runtime)
-                    == (message.to, message.phase, message.runtime)
-                    && next.from > finished
-                    && self.at(next.from) == begun
-            })
+            && !self.started_again(message, finished)
             && polled
             && message.queued != Some(false)
             && (message.ended.is_some() || good)
@@ -822,6 +849,7 @@ impl Checker<'_> {
             messages.values().filter(move |message| {
                 message.is_open(at)
                     && message.phase == self.w.seen[at].phase
+                    && !self.polled_late(message.begun, message.ended)
                     && message.request.as_ref().is_some_and(|r| r.blocks)
             })
         };

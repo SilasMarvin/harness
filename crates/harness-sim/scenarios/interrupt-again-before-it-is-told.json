@@ -1,0 +1,68 @@
+{
+  "append_takes": 20,
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Beside": {
+              "op": "Call",
+              "each": [
+                [
+                  "Record"
+                ],
+                [
+                  {
+                    "CloseInbox": "Me"
+                  }
+                ],
+                [
+                  {
+                    "Interrupt": {
+                      "to": "Me",
+                      "note": "None"
+                    }
+                  }
+                ]
+              ]
+            }
+          },
+          {
+            "Beside": {
+              "op": "BuildRequest",
+              "first": true,
+              "each": [
+                [
+                  {
+                    "AwaitDelivery": 5000
+                  }
+                ],
+                [
+                  {
+                    "Wait": 15
+                  },
+                  {
+                    "Interrupt": {
+                      "to": "Me",
+                      "note": "Text"
+                    }
+                  }
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}
