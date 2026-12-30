@@ -81,6 +81,12 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// [`CustomBlock`](harness_core::CustomBlock) should, is none of the API's and is unsupported. A
 /// reply with citations fails the call as unsupported.
 ///
+/// Requests offer the model only the agent's own tools, and `extra` cannot add to `tools`. A model
+/// that has tools the API runs all the same, such as those of an `mcp_servers` entry in `extra` or
+/// of a gateway, may call one beside an agent's tool. The API then runs its tool after it has the
+/// agent's results, and refuses a request with anything after them. This provider does not hold
+/// back what follows, such as input that arrived meanwhile, so that call fails.
+///
 /// The system messages at the start of the history are sent in the request's `system` field. A
 /// later one is sent where it is, as a message with the role `system`, after the user and tool
 /// messages between the same two assistant messages: the API takes it only there. One with no such
