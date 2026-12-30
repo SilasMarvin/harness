@@ -304,7 +304,7 @@ impl Inner {
     fn finished(&mut self, cause: Option<Cause>, after: &mut After) -> AgentFinished {
         let shut_down = cause == Some(Cause::ShutDown);
         let result = match self.result.take() {
-            Some(Err(Failure { error: Error::Cancelled, .. })) if shut_down => {
+            Some(Err(failure)) if shut_down && matches!(*failure.error, Error::Cancelled) => {
                 Err(Failure::of_core(Error::ShutDown))
             }
             Some(result) => result,
@@ -315,7 +315,7 @@ impl Inner {
         let result = match (&self.failure, result) {
             (Some(failure), result) => {
                 let failed = match &result {
-                    Err(agent) if !matches!(agent.error, Error::Journal(_)) => {
+                    Err(agent) if !matches!(*agent.error, Error::Journal(_)) => {
                         let both =
                             format!("{} (the agent had failed: {})", failure.text, agent.text);
                         Failure::of_core(Error::Journal(both))
@@ -369,7 +369,14 @@ impl Inner {
         replaced
     }
 
-    /// Forget the ids that neither the history nor anything in progress uses.
+    /// Whether so many ids are new since the last [`forget_ids`](Self::forget_ids) that another
+    /// costs each of them a constant.
+    pub(super) fn has_unused_ids(&self) -> bool {
+        self.ids.added() > 64 + self.live.history.len()
+    }
+
+    /// Forget the ids that neither the history nor anything in progress uses. Not while a write is
+    /// in progress, whose changes are in neither.
     pub(super) fn forget_ids(&mut self) {
         let mut messages: Vec<&Arc<Message>> = self.live.history.iter().collect();
         for body in self.given.values().flatten() {
@@ -387,6 +394,8 @@ impl Inner {
 
     /// The write in progress failed with `error`.
     pub(super) fn lose_changes(&mut self, error: Failure, after: &mut After) {
+        // Until the start is journaled, `start` holds the policy.
+        self.given_up |= self.start.is_some();
         for change in std::mem::take(&mut self.changes) {
             if let Change::Completed { call: Some((call, turn)), .. } = change {
                 self.model_call_failed(call, turn, &error, after);
@@ -394,7 +403,7 @@ impl Inner {
         }
         if self.finishing {
             let result = self.result.take();
-            let lost = match (&result, &error.error) {
+            let lost = match (&result, &*error.error) {
                 (Some(Err(agent)), Error::Journal(journal)) => {
                     let both = format!("{journal} (the agent had failed: {})", agent.text);
                     Failure::of_core(Error::Journal(both))

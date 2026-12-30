@@ -1,3 +1,4 @@
+use std::mem::discriminant;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,6 +22,7 @@ use crate::event::TextDelta;
 use crate::event::ThinkingDelta;
 use crate::event::ToolInputDelta;
 use crate::foreign;
+use crate::foreign::Guarded;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
 use crate::middleware::ModelCall;
@@ -48,7 +50,10 @@ pub(crate) struct SpawnTerminal;
 #[async_trait]
 impl Terminal<Spawn> for SpawnTerminal {
     async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
-        crate::spawn::start(req).await
+        let failed = req.failed.clone();
+        crate::spawn::start(req).await.inspect_err(|error| {
+            let _ = failed.set(discriminant(error));
+        })
     }
 }
 
@@ -125,43 +130,30 @@ impl Drop for FailedAttempt {
     }
 }
 
+/// Read a call's reply. The first [`ProviderEvent::Done`] or [`ProviderEvent::Error`] ends it.
 async fn run_provider_stream(
     provider: Arc<dyn Provider>,
     request: ModelRequest,
     stop: &Stop,
     mut on_delta: impl FnMut(Delta) + Send,
 ) -> Result<(Content, StopReason, crate::provider::Usage)> {
-    let mut stream = provider.complete(request);
-    let mut final_content: Option<Content> = None;
-    let mut final_stop: Option<StopReason> = None;
-    let mut final_usage = crate::provider::Usage::default();
-    let mut errored: Option<ProviderError> = None;
-
+    let provider = Guarded::new(provider);
+    let mut stream = Guarded::new(provider.complete(request));
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
             () = stop.signal().wait() => return Err(Error::Cancelled),
-            next = stream.next() => {
-                let Some(ev) = next else { break };
-                match ev {
-                    ProviderEvent::Delta(delta) => on_delta(delta),
-                    ProviderEvent::Done { content, stop, usage } => {
-                        final_content = Some(content);
-                        final_stop = Some(stop);
-                        final_usage = usage;
-                    }
-                    ProviderEvent::Error(e) => errored = Some(e),
-                }
+            event = stream.next() => event,
+        };
+        match event {
+            Some(ProviderEvent::Delta(delta)) => on_delta(delta),
+            Some(ProviderEvent::Done { content, stop, usage }) => {
+                return Ok((content, stop, usage));
             }
+            Some(ProviderEvent::Error(error)) => return Err(Error::Provider(error)),
+            None => return Err(ProviderError::stream("stream ended without Done").into()),
         }
     }
-
-    if let Some(err) = errored {
-        return Err(Error::Provider(err));
-    }
-    let content = final_content.unwrap_or_default();
-    let stop = final_stop.ok_or_else(|| ProviderError::stream("stream ended without Done"))?;
-    Ok((content, stop, final_usage))
 }
 
 /// Run a tool call through `chain` until `stop`, turning a panic into a failed call.

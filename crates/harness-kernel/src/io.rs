@@ -311,7 +311,8 @@ pub enum Outcome {
     /// The interrupt stopped work, and is journaled.
     Reported,
     /// The interrupt found no work to stop, or work already interrupted or stopped, or work that
-    /// ended before any operation could report it.
+    /// ended before any operation could report it. Or a write failed while it was pending or being
+    /// reported: if that was its report, the journal may hold it nevertheless.
     Ignored,
 }
 

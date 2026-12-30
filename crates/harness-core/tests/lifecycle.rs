@@ -428,8 +428,8 @@ async fn finishing_cancels_an_agents_children_but_not_the_agent() {
     harness.shutdown().await;
 }
 
-/// Takes one delivery and finishes without replying.
-struct TakeOne;
+/// Takes one delivery, leaves it where it can still be answered, and finishes without replying.
+struct TakeOne(Arc<std::sync::Mutex<Option<harness_core::Delivery>>>);
 
 #[async_trait]
 impl Policy for TakeOne {
@@ -438,7 +438,7 @@ impl Policy for TakeOne {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        session.recv().await?;
+        *self.0.lock().unwrap() = Some(session.recv().await?);
         Ok(Arc::new(Message::assistant("")))
     }
 }
@@ -447,10 +447,13 @@ impl Policy for TakeOne {
 async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(TakeOne));
+    let taken = Arc::default();
+    let policy = Arc::new(TakeOne(Arc::clone(&taken)));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), policy);
     let handle = harness.spawn(agent).execute().await.unwrap();
     let main = harness.endpoint();
     let result = main.request(handle.id(), harness_core::text_content("q"), Duration::MAX).await;
+    assert!(taken.lock().unwrap().is_some(), "it could still be answered");
     assert!(matches!(result, Err(Error::NoReply(_))), "{result:?}");
     let finished = journal
         .events_of(handle.id())

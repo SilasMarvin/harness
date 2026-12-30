@@ -16,6 +16,8 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::event_json::on_deep_stack;
 use crate::event_json::serializes_within;
+use crate::provider::ModelParams;
+use crate::provider::ModelRequest;
 use crate::tool::Part;
 use crate::tool::ToolValue;
 
@@ -185,6 +187,38 @@ pub(crate) fn checked_messages(
         Some(error) => Err(error),
         None => Ok(checked),
     }
+}
+
+/// `request`, unless JSON it brings nests too deep.
+pub(crate) fn checked_request(mut request: ModelRequest) -> Result<ModelRequest> {
+    let messages = checked_messages(std::mem::take(&mut request.messages), "the request");
+    let schemas = request.tools.iter_mut().map(|tool| &mut tool.input_schema);
+    let tools = keep_fitting(schemas, MAX_DEPTH, "the request");
+    let params = checked_params(request.params, "the request")?;
+    tools?;
+    Ok(ModelRequest { messages: messages?, params, ..request })
+}
+
+/// `params`, unless JSON it holds nests too deep.
+pub(crate) fn checked_params(mut params: ModelParams, what: &str) -> Result<ModelParams> {
+    keep_fitting(params.extra.values_mut(), MAX_DEPTH - 1, what)?;
+    Ok(params)
+}
+
+/// Dismantle each of `values` that nests more than `levels` deep, leaving `null`. Fails if one did.
+pub(crate) fn keep_fitting<'a>(
+    values: impl IntoIterator<Item = &'a mut Value>,
+    levels: usize,
+    what: &str,
+) -> Result<()> {
+    let mut kept = Ok(());
+    for value in values {
+        if !fits(value, levels) {
+            dismantle(value.take());
+            kept = Err(too_deep(what));
+        }
+    }
+    kept
 }
 
 /// The error for `what`, which nests too deep.

@@ -148,7 +148,7 @@ pub trait JournalRead: Journal {
             let mut next = from_seq;
             loop {
                 let observed = head.borrow_and_update().clone();
-                observed?;
+                let observed = observed?;
                 let mut scan = self.scan(next);
                 loop {
                     let record = tokio::select! {
@@ -164,6 +164,11 @@ pub trait JournalRead: Journal {
                     let following = record.seq.checked_add(1);
                     yield record;
                     next = following.ok_or_else(|| Error::Journal("journal sequence exhausted".into()))?;
+                }
+                // The scan has passed all that was committed before it, also where the newest of it
+                // was removed.
+                if let Some(observed) = observed {
+                    next = next.max(observed.saturating_add(1));
                 }
                 loop {
                     let committed = head.borrow_and_update().clone();

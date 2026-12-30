@@ -69,6 +69,7 @@ use crate::event::DropReason;
 use crate::event::ModelCallFailed;
 use crate::foreign;
 use crate::foreign::Guarded;
+use crate::foreign::Shared;
 use crate::harness::LiveAgent;
 use crate::harness::LiveReservation;
 use crate::harness::Running;
@@ -104,7 +105,7 @@ pub(crate) struct Driver {
     /// Fires once nothing more happens to the agent, or its reservation is dropped.
     pub(crate) over: Signal,
     /// The agent's result, once it has finished.
-    finished: Watched<Option<Result<Arc<Message>>>>,
+    finished: Watched<Option<Guarded<Result<Arc<Message>>>>>,
     told: Arc<Told>,
     inner: Mutex<Inner>,
 }
@@ -126,7 +127,7 @@ pub(crate) struct Facts {
 
 /// What a start needs once the agent is journaled.
 pub(crate) struct Start {
-    pub(crate) policy: Guarded<Arc<dyn Policy>>,
+    pub(crate) policy: Shared<dyn Policy>,
     pub(crate) session: Guarded<Session>,
     /// How many messages of the history the start brings.
     pub(crate) brought: usize,
@@ -183,13 +184,13 @@ impl Live {
 /// own type.
 #[derive(Clone)]
 struct Failure {
-    error: Error,
+    error: Guarded<Error>,
     text: String,
 }
 
 impl Failure {
     fn new(error: Error) -> Self {
-        Self { text: foreign::text(&error), error }
+        Self { text: foreign::text(&error), error: Guarded::new(error) }
     }
 
     /// The same for an error that core made, which may be under the lock.
@@ -266,6 +267,9 @@ struct Inner {
     arriving: Option<Delivery>,
     inbox_id: Uuid,
     inbox: VecDeque<Delivery>,
+    /// Those it ended without taking. Dropping one fails the request it carries, so they are kept
+    /// until the agent is over: its requester may then resume it.
+    untaken: Vec<Delivery>,
 
     live: Live,
     /// What the write in progress changes, once it is durable.
@@ -280,7 +284,7 @@ struct Inner {
     start_op: Ticket,
     /// The start's write has been asked for.
     start_written: bool,
-    /// The start was dropped before that.
+    /// The start was dropped before that, or its write failed.
     given_up: bool,
     spawned: Option<AgentSpawned>,
     instructions: Option<Arc<Message>>,
@@ -341,6 +345,7 @@ impl Driver {
                 arriving: None,
                 inbox_id,
                 inbox: VecDeque::new(),
+                untaken: Vec::new(),
                 live: Live::default(),
                 changes: Vec::new(),
                 facts: None,
@@ -576,7 +581,7 @@ impl Driver {
 
     /// The agent's result, once it has finished.
     pub(crate) async fn finished(&self) -> Result<Arc<Message>> {
-        self.finished.until(|result| result.clone()).await
+        self.finished.until(|result| result.as_deref().cloned()).await
     }
 
     /// The operation's middleware chain ended with `end`, which brings `bodies`, or with `error`.
@@ -622,7 +627,8 @@ impl Driver {
         });
     }
 
-    /// Whether its start was given up before anything of it was to be journaled.
+    /// Whether its start was given up before anything of it was to be journaled, or was not
+    /// journaled. It is then over as soon as it is cleared away.
     pub(crate) fn is_given_up(&self) -> bool {
         self.inner.lock().given_up
     }
@@ -670,17 +676,21 @@ impl Driver {
             inner.model_call_failed(call, turn, &dropped_call(), after);
         }
         let result = inner.result.clone().unwrap_or_else(|| Err(ended_without_result()));
-        let (reserved, held) = (inner.reserved.take(), inner.held.take());
+        let (held, untaken) = (inner.held.take(), std::mem::take(&mut inner.untaken));
+        // Before anyone learns of the end, as is its id below.
+        drop(inner.reserved.take());
         after.release(inner.start.take());
         after.release_running(inner.running.take());
         drop(inner);
-        // Before anyone learns of the end, so that they can resume it.
+        // So that they can resume it.
         after.release(self.rt.router.retire(self, || {}));
-        drop(reserved);
         after.release_held(held);
         self.over.fire(after);
+        after.release(untaken);
         self.finished.change(after, |finished| {
-            finished.get_or_insert(result.map_err(|failure| failure.error));
+            finished.get_or_insert_with(|| {
+                Guarded::new(result.map_err(|failure| failure.error.into_inner()))
+            });
         });
     }
 
@@ -774,6 +784,10 @@ impl Inner {
     ) -> Ticket {
         // First, so that the request's ticket is still the next one when the kernel sees it.
         self.hear(after);
+        // What was refused left its ids without a write.
+        if !self.writing && self.has_unused_ids() {
+            self.forget_ids();
+        }
         self.ticket += 1;
         let op = self.ticket;
         self.waiting.insert(op, Waiter::new(asked));
@@ -945,7 +959,7 @@ impl Inner {
             self.forget(op, &ended, after);
         }
         if let Some(waiter) = self.waiting.get_mut(&op) {
-            waiter.reply = Some(reply.map_err(|failure| failure.error));
+            waiter.reply = Some(reply.map_err(|failure| failure.error.into_inner()));
             after.wake(waiter.waker.take());
         }
     }
@@ -1027,7 +1041,7 @@ impl Inner {
             if !self.test {
                 self.emit(dropped, after);
             }
-            after.release(delivery);
+            self.untaken.push(delivery);
         }
     }
 

@@ -18,14 +18,17 @@ use std::task::Waker;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::Gate;
 use common::ONE;
 use common::SOON;
 use common::calls;
 use common::cap;
+use common::in_own_process;
 use common::looping;
 use common::on_a_thread;
 use common::policy;
 use common::provider;
+use common::run_inline;
 use common::tool;
 use common::waiting;
 use futures::FutureExt;
@@ -44,17 +47,23 @@ use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::Policy;
+use harness_core::Provider;
+use harness_core::ProviderEvent;
 use harness_core::Record;
 use harness_core::Session;
+use harness_core::StopReason;
 use harness_core::ToolValue;
+use harness_core::Usage;
 use harness_core::event::CustomEvent;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
 use harness_core::middleware::Next;
+use harness_core::middleware::Operation;
 use harness_core::text_content;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
@@ -719,4 +728,192 @@ async fn a_policy_that_panics_before_it_returns_its_future_fails_its_agent() {
     let joined = harness.spawn(agent).execute().await.unwrap().join().await;
     let Err(Error::AgentTaskFailed(error)) = joined else { panic!("{joined:?}") };
     assert_eq!(error, "policy panicked: at once");
+}
+
+/// The tokens of an agent are cancelled under a lock they share. `Cx::cancel_token` promises that a
+/// task its waker runs may use its own token there, drop it, and take a new one.
+#[test]
+fn a_task_run_by_its_waker_may_drop_its_cancel_token_and_take_another() {
+    on_a_thread("cancelling", || {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let harness = Harness::builder(Arc::new(NoopJournal)).build();
+            let started = Gate::new();
+            let ran = Arc::new(AtomicBool::new(false));
+            let (starts, runs_inline) = (started.clone(), ran.clone());
+            let runs = policy(move |session| {
+                let (starts, ran) = (starts.clone(), runs_inline.clone());
+                async move {
+                    let cx = session.cx().clone();
+                    let task = async move {
+                        let token = cx.cancel_token();
+                        token.cancelled().await;
+                        assert!(token.is_cancelled() && token.clone().child_token().is_cancelled());
+                        drop(token);
+                        let another = cx.cancel_token();
+                        another.cancelled().await;
+                        // The agent may have finished since.
+                        let _ = cx.send(cx.agent_id(), text_content("from the waker"));
+                        ran.store(true, SeqCst);
+                    };
+                    run_inline(task);
+                    starts.hold().await;
+                    session.recv().await.map(|_| unreachable!("nobody sends"))
+                }
+                .boxed()
+            });
+            let handle = harness.spawn(Agent::new(provider([]), runs)).execute().await.unwrap();
+            started.reached().await;
+            started.open();
+            handle.cancel();
+            let joined = tokio::time::timeout(SOON, handle.join()).await.unwrap();
+            assert!(matches!(joined, Err(Error::Cancelled)));
+            assert!(ran.load(SeqCst), "it ran to its end as it was woken");
+        });
+    });
+}
+
+/// "User code fails alone. [...] the drops of users' values run with no lock of core's held [...].
+/// A panic in one fails at most the call or agent it belongs to: every other waits, stops and
+/// finishes as it would have."
+#[test]
+fn two_tools_whose_drops_panic_end_no_other_agent() {
+    if !in_own_process("two_tools_whose_drops_panic_end_no_other_agent") {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let echo = policy(|session| {
+            async move { Ok(Arc::new(Message::assistant(session.recv().await?.text()))) }.boxed()
+        });
+        let other = harness.spawn(Agent::new(provider([]), echo.clone())).execute().await.unwrap();
+        let tool = |name: &'static str| {
+            let held = PanicsOnDrop;
+            tool(name, move |_, _| {
+                let _ = &held;
+                async { unreachable!("it is never called") }.boxed()
+            })
+        };
+        let mut agent = Agent::new(provider([]), echo);
+        for name in ["a", "b"] {
+            agent = agent.tool(tool(name));
+        }
+        let id = harness.spawn(agent).execute().await.unwrap().id();
+        // Only core holds the tools by the time the agent ends.
+        harness.endpoint().send(id, text_content("finish")).unwrap();
+        while harness.live_agents().len() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        harness.endpoint().send(other.id(), text_content("still here")).unwrap();
+        assert_eq!(other.join().await.unwrap().text(), "still here");
+        harness.shutdown().await;
+    });
+}
+
+/// A layer around anything, and a provider, whose drop panics.
+struct Panicking(#[allow(dead_code, reason = "for its drop")] PanicsOnDrop);
+
+impl Panicking {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(PanicsOnDrop))
+    }
+}
+
+#[async_trait]
+impl<Op: Operation> Middleware<Op> for Panicking {
+    async fn handle(&self, input: Op::In, next: Next<Op>) -> Result<Op::Out, Op::Error> {
+        next.run(input).await
+    }
+}
+
+impl Provider for Panicking {
+    fn model(&self) -> &str {
+        "panicking"
+    }
+    fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        let held = PanicsOnDrop;
+        let done = ProviderEvent::Done {
+            content: text_content("done"),
+            stop: StopReason::EndTurn,
+            usage: Usage::default(),
+        };
+        futures::stream::iter([done])
+            .chain(futures::stream::poll_fn(move |_| {
+                let _ = &held;
+                Poll::Pending
+            }))
+            .boxed()
+    }
+}
+
+#[async_trait]
+impl Policy for Panicking {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Panicking".into()
+    }
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        common::ToolLoop.run(session).await
+    }
+}
+
+/// Two of each thing an agent and a harness are given, so that a second would panic while the first
+/// unwinds. An agent given up unspawned, one refused, one that ran and the harness are dropped.
+#[test]
+fn nothing_an_agent_or_a_harness_was_given_ends_the_process_as_it_is_dropped() {
+    let name = "nothing_an_agent_or_a_harness_was_given_ends_the_process_as_it_is_dropped";
+    if !in_own_process(name) {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let layered = || {
+            let mut builder = Harness::builder(Arc::new(MemoryJournal::new()));
+            for _ in 0..2 {
+                builder = builder
+                    .layer_spawn(Panicking::new())
+                    .layer_model(Panicking::new())
+                    .layer_context(Panicking::new())
+                    .layer_tool(Panicking::new());
+            }
+            builder
+        };
+        drop(layered());
+        let harness = layered().build();
+        let given = || {
+            let mut agent = Agent::new(Panicking::new(), Panicking::new());
+            for name in ["a", "b"] {
+                let held = PanicsOnDrop;
+                agent = agent
+                    .layer_spawn(Panicking::new())
+                    .layer_model(Panicking::new())
+                    .layer_context(Panicking::new())
+                    .layer_tool(Panicking::new())
+                    .tool(tool(name, move |_, _| {
+                        let _ = &held;
+                        async { unreachable!("it is never called") }.boxed()
+                    }));
+            }
+            agent
+        };
+        drop(given());
+        let twice = given().tool(tool("a", |_, _| async { unreachable!() }.boxed()));
+        assert!(matches!(harness.spawn(twice).execute().await, Err(Error::InvalidTools(_))));
+        let handle = harness.spawn(given()).prompt("go").execute().await.unwrap();
+        assert_eq!(handle.join().await.unwrap().text(), "done");
+        harness.shutdown().await;
+    });
+}
+
+/// Nobody joined the agent, so its handle is the last to hold its result.
+#[tokio::test]
+async fn an_unread_result_that_panics_when_dropped_fails_nothing() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let fails = policy(|_| {
+        async { Err(std::io::Error::other(ErrorPanicsOnDrop(PanicsOnDrop)).into()) }.boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), fails)).execute().await.unwrap();
+    harness.shutdown().await;
+    drop(harness);
+    drop(handle);
 }

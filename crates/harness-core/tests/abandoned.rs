@@ -3,10 +3,12 @@
 
 mod common;
 
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,6 +16,7 @@ use common::Fault;
 use common::FaultyJournal;
 use common::Gate;
 use common::ONE;
+use common::SOON;
 use common::brief;
 use common::brief_history;
 use common::calls;
@@ -24,6 +27,7 @@ use common::looping;
 use common::ok_tool;
 use common::policy;
 use common::provider;
+use common::run_inline;
 use common::starts;
 use common::tool;
 use futures::FutureExt;
@@ -341,6 +345,54 @@ async fn a_refused_resume_leaves_the_agent_running_elsewhere_open() {
     endpoint.send(handle.id(), harness_core::text_content("go on")).unwrap();
     handle.join().await.unwrap();
     check_settled(&here, &memory).await;
+}
+
+/// The first is dropped as it is told that it was refused, while it still has the id.
+#[tokio::test]
+async fn a_refused_resume_that_is_dropped_is_not_in_the_way_of_the_next() {
+    let memory = Arc::new(MemoryJournal::new());
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let here = Harness::builder(memory.clone()).build();
+    let journal = FaultyJournal::new(&memory, move |number, _| {
+        (number == 1).then(|| Fault::Hold(hold.clone()))
+    });
+    let elsewhere = Arc::new(Harness::builder(journal).build());
+    let records = policy(|session| {
+        async move {
+            let next = session.recv().await?;
+            session.push(Message::user(next.text())).await?;
+            session.recv().await.map(|_| unreachable!("nobody sends"))
+        }
+        .boxed()
+    });
+    let handle = here.spawn(Agent::new(provider([]), records)).prompt("go").execute().await;
+    let handle = handle.unwrap();
+    let id = handle.id();
+    let refused = Arc::new(AtomicBool::new(false));
+    let (dropping, resuming) = (refused.clone(), elsewhere.clone());
+    let (told, second) = tokio::sync::oneshot::channel();
+    run_inline(async move {
+        let mut first = resuming.resume(id, looping([])).execute().boxed();
+        poll_fn(|cx| match first.poll_unpin(cx) {
+            Poll::Ready(first) => panic!("it returned before the id was free: {:?}", first.err()),
+            Poll::Pending if dropping.load(SeqCst) => Poll::Ready(()),
+            Poll::Pending => Poll::Pending,
+        })
+        .await;
+        drop(first);
+        let second = resuming.resume(id, looping([Step::text("resumed")])).execute().await;
+        assert!(told.send(second).is_ok());
+    });
+    gate.reached().await;
+    here.endpoint().send(id, text_content("news")).unwrap();
+    while handle.snapshot().history.len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    refused.store(true, SeqCst);
+    gate.open();
+    let second = tokio::time::timeout(SOON, second).await.unwrap().unwrap();
+    assert_eq!(second.unwrap().join().await.unwrap().text(), "resumed");
 }
 
 #[tokio::test]

@@ -114,7 +114,7 @@ pub enum Delta {
     },
 }
 
-/// One item of a [`Provider::complete`] stream. A successful stream ends with `Done`.
+/// One item of a [`Provider::complete`] stream. The first `Done` or `Error` ends the call.
 #[derive(Clone, Debug)]
 pub enum ProviderEvent {
     /// Streaming progress.
@@ -471,8 +471,9 @@ pub trait Provider: Send + Sync {
     /// The model every request is sent to.
     fn model(&self) -> &str;
 
-    /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
-    /// yields a [`ProviderEvent::Error`]. Dropping it abandons the call.
+    /// Stream the model's reply to `request`, until a [`ProviderEvent::Done`] or a
+    /// [`ProviderEvent::Error`]. Core reads nothing after the first of either: it drops the stream,
+    /// so one that stays open holds nothing up. Dropping it before then abandons the call.
     fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent>;
 }
 

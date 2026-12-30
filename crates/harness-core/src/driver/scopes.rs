@@ -435,6 +435,7 @@ mod tests {
     use crate::driver::Start;
     use crate::event::AgentSpawned;
     use crate::foreign::Guarded;
+    use crate::foreign::Shared;
     use crate::middleware::Next;
     use crate::terminal::ContextUpdateTerminal;
     use crate::terminal::ModelCallTerminal;
@@ -465,7 +466,7 @@ mod tests {
     fn launch(rt: &Arc<RuntimeShared>, child: &Arc<Driver>, cx: &Cx) -> Launch {
         let session = Session::new(
             Cx::for_agent(child, cx.facts()),
-            Arc::new(Nothing),
+            Shared::new(Arc::new(Nothing)),
             ModelParams::default(),
             Next::new(Arc::new([]), Arc::new(ContextUpdateTerminal)),
             Next::new(Arc::new([]), Arc::new(ModelCallTerminal)),
@@ -483,7 +484,7 @@ mod tests {
         Launch {
             facts: cx.facts().clone(),
             start: Start {
-                policy: Guarded::new(Arc::new(Nothing)),
+                policy: Shared::new(Arc::new(Nothing)),
                 session: Guarded::new(session),
                 brought: 0,
             },

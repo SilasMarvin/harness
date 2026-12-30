@@ -125,7 +125,8 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
         next.push(Input::Record { op });
     }
     if menu.drops {
-        // The operation begun last, too, whose reply may have been sent and not seen.
+        // The operation begun last and the waits told of a delivery, too, whose reply may have been
+        // sent and not seen.
         let dropped = world
             .asked
             .iter()
@@ -133,6 +134,7 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
             .map(|(op, _)| *op);
         let mut dropped: Vec<u64> = dropped.collect();
         dropped.extend(world.last_begun().filter(|op| !world.asked.contains_key(op)));
+        dropped.extend(&world.ready);
         next.extend(dropped.into_iter().map(Input::Drop));
     }
     if menu.inbox {

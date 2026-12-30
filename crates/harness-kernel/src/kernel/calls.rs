@@ -47,21 +47,22 @@ impl State {
 
     pub(super) fn start_calls(&mut self, dispatch: Ticket, max: usize, out: &mut Vec<Effect>) {
         let mut running = 0;
-        let mut begun = Vec::new();
         for call in self.calls.iter() {
-            begun.push(call.id);
             if !call.ended {
                 running += 1;
             }
         }
-        for id in self.history.open().to_vec() {
-            if (running < max || running == 0) && !has(&begun, id) {
-                running += 1;
-                let parked = has(self.history.parked(), id);
-                let call = Call { id, cut: false, ended: false, parked, waiting: false, writes: 0 };
-                self.calls.push(call);
-                out.push(Effect::StartCall { dispatch, call: id });
-            }
+        // Calls start in the order they are open in. Until the dispatch is halted, one leaves
+        // `calls` only as its result closes it, so those started are the first of the open ones.
+        let mut at = self.calls.len();
+        while at < self.history.open().len() && (running < max || running == 0) {
+            let id = self.history.open()[at];
+            let parked = has(self.history.parked(), id);
+            let call = Call { id, cut: false, ended: false, parked, waiting: false, writes: 0 };
+            self.calls.push(call);
+            out.push(Effect::StartCall { dispatch, call: id });
+            running += 1;
+            at += 1;
         }
     }
 
