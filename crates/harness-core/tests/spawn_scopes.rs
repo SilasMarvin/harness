@@ -664,3 +664,14 @@ async fn every_sub_agent_admitted_before_a_call_closes_finishes_before_its_resul
         }
     }
 }
+
+#[tokio::test]
+async fn a_test_agents_call_sub_agents_end_with_it() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let cx = Cx::for_test(&harness);
+    let agent = Agent::new(common::provider([]), common::waiting());
+    let child = cx.spawn(agent, Lifetime::Call).execute().await.unwrap();
+    drop(cx);
+    let joined = tokio::time::timeout(Duration::from_millis(500), child.join()).await;
+    assert!(joined.is_ok(), "the sub-agent outlives the call and the agent it belongs to");
+}

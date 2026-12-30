@@ -58,6 +58,7 @@ use crate::subscription::Event;
 use crate::terminal::run_tool_chain;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
+use crate::watched::Stop;
 
 /// An agent's view of the runtime, shared by its policy, middleware, and tools: its identity,
 /// cancellation, messaging, events, timers, and sub-agent spawning. Cheap to clone.
@@ -77,8 +78,8 @@ pub struct Cx {
     answers: Option<(Ticket, CallId)>,
     /// The scope of the call this `Cx` was handed to, or the agent's own.
     scope: ScopeId,
-    /// Cancelled when that scope stops.
-    stop: CancellationToken,
+    /// Fires when that scope stops.
+    stop: Arc<Stop>,
     /// How deeply the tool call this `Cx` was handed to is nested (see [`Cx::tool_depth`]); 0
     /// outside one.
     tool_depth: u32,
@@ -87,15 +88,16 @@ pub struct Cx {
 struct CxInner {
     driver: Arc<Driver>,
     facts: Arc<Facts>,
-    /// The registration of a [`for_test`](Cx::for_test) agent, released with its last `Cx`.
+    /// Dropped with the last `Cx` of a [`for_test`](Cx::for_test) agent.
     _test: Option<TestAgent>,
 }
 
+/// Ends a [`for_test`](Cx::for_test) agent when it is dropped.
 struct TestAgent(Arc<Driver>);
 
 impl Drop for TestAgent {
     fn drop(&mut self) {
-        self.0.end();
+        self.0.end_test();
     }
 }
 
@@ -160,7 +162,7 @@ impl Cx {
         id: &str,
         answers: (Ticket, CallId),
         scope: ScopeId,
-        stop: CancellationToken,
+        stop: Arc<Stop>,
     ) -> Self {
         let id: Arc<str> = id.into();
         Self {
@@ -175,7 +177,7 @@ impl Cx {
     }
 
     /// This `Cx`, the agent's own, for a middleware chain in `scope`, which `stop` stops.
-    pub(crate) fn for_chain(&self, scope: ScopeId, stop: CancellationToken) -> Self {
+    pub(crate) fn for_chain(&self, scope: ScopeId, stop: Arc<Stop>) -> Self {
         Self { own: false, scope, stop, ..self.clone() }
     }
 
@@ -208,6 +210,11 @@ impl Cx {
     /// The scope of the call this `Cx` was handed to, or the agent's own.
     pub(crate) fn scope(&self) -> ScopeId {
         self.scope
+    }
+
+    /// What tells the call this `Cx` was handed to, or the agent, to stop.
+    pub(crate) fn stop(&self) -> &Arc<Stop> {
+        &self.stop
     }
 
     /// The id of the model call this `Cx` belongs to, as reported by its events, and its next
@@ -274,8 +281,12 @@ impl Cx {
     /// ([`interrupt`](Self::interrupt)). Each call returns a new child token: cancelling it stops
     /// only work derived from it, never the agent or the call. Cancel an agent with
     /// [`cancel`](Self::cancel).
+    ///
+    /// Tokio's tasks and the combinators of `futures` wait on it safely. A hand-written waker must
+    /// not panic when a token wakes it: the other tokens of the same call may then never be
+    /// cancelled, and dropping one of those may panic.
     pub fn cancel_token(&self) -> CancellationToken {
-        self.stop.child_token()
+        self.stop.token()
     }
 
     /// Cancel agent `to`, which may be this agent, and its descendants, as
@@ -521,8 +532,8 @@ impl Cx {
             )));
         }
         let driver = &self.inner.driver;
-        let Ok(held) = driver.hold(self.scope) else { return Err(Error::Cancelled.into()) };
-        let (scope, stop) = driver.open_scope(&held);
+        let Ok(_held) = driver.hold(self.scope) else { return Err(Error::Cancelled.into()) };
+        let (scope, stop) = driver.open_scope(self.scope);
         let id = format!("invoke-{}", uuid::Uuid::new_v4());
         let cx = Cx {
             own: false,
@@ -555,11 +566,7 @@ impl Cx {
             }),
         };
         let req = ToolCallReq { id, name: name.to_string(), input, tools, cx };
-        let result = tokio::select! {
-            biased;
-            () = stop.cancelled() => Err(Error::Cancelled.into()),
-            result = run_tool_chain(self.inner.facts.tool_chain.clone(), req) => result,
-        };
+        let result = run_tool_chain(&stop, self.inner.facts.tool_chain.clone(), req).await;
         scope.close().await;
         let result = checked_value(result);
         completed.finish(&result);
@@ -589,9 +596,10 @@ impl Cx {
     /// The test agent is a root agent. Sub-agents spawned from this `Cx` have it as their parent.
     /// The `Cx` stands for a tool call that lasts as long as the test agent, so a sub-agent
     /// spawned with [`Lifetime::Call`](crate::Lifetime::Call) or
-    /// [`Lifetime::Agent`](crate::Lifetime::Agent) ends when the test agent is cancelled. The
-    /// test agent does not appear in the event log unless a tool emits or records events on its
-    /// behalf.
+    /// [`Lifetime::Agent`](crate::Lifetime::Agent) is cancelled when the test agent is, or when the
+    /// last clone drops. That does not wait for the sub-agent to finish:
+    /// [`join`](crate::AgentHandle::join) it, or shut the harness down. The test agent does not
+    /// appear in the event log unless a tool emits or records events on its behalf.
     /// To exchange deliveries with agents from outside any agent, use
     /// [`Harness::endpoint`](crate::Harness::endpoint).
     pub fn for_test(harness: &Harness) -> Self {

@@ -30,6 +30,7 @@ use futures::FutureExt;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -37,8 +38,10 @@ use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::Role;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
+use harness_core::ToolUse;
 use harness_core::ToolValue;
 use harness_core::UnansweredCall;
 use harness_core::event::CustomEvent;
@@ -421,6 +424,7 @@ async fn a_wait_during_a_step_does_not_take_the_steps_interrupt() {
 }
 
 /// A tool whose recovery never ends.
+#[derive(Default)]
 struct HangingRecovery(Arc<AtomicBool>);
 
 #[async_trait]
@@ -476,7 +480,19 @@ async fn a_recovery_that_never_ends_ends_with_a_shutdown_or_its_resume() {
         assert_eq!(memory.records().len(), before, "nothing of the resume is journaled");
         let harness = if shutdown { Harness::builder(memory.clone()).build() } else { harness };
         let agent = || looping([Step::text("done")]).tool(ok_tool());
-        assert_eq!(resume_soon(&harness, id, agent).await.join().await.unwrap().text(), "done");
+        assert_eq!(
+            harness
+                .resume(id, agent())
+                .prompt("again")
+                .execute()
+                .await
+                .unwrap()
+                .join()
+                .await
+                .unwrap()
+                .text(),
+            "done"
+        );
     }
 }
 
@@ -502,6 +518,72 @@ async fn a_push_after_a_dropped_push_appends_after_it() {
     let events = brief(&journal.events_of(handle.id()));
     assert_eq!(events[1..4], [r#"user "go""#, r#"user "late""#, r#"user "next""#]);
     check_settled(&harness, &journal).await;
+}
+
+/// The push waits behind a checkpoint whose future is dropped, so its write is under way as the
+/// checkpoint takes effect.
+#[tokio::test]
+async fn a_tool_use_pushed_after_a_dropped_checkpoint_can_be_answered() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, journal) =
+        faulty(move |append, _| (append == 2).then(|| Fault::Hold(hold.clone())));
+    let policy = policy(move |session| {
+        let gate = gate.clone();
+        async move {
+            let summary = vec![Arc::new(Message::user("summary"))];
+            assert!(drop_after(3, session.checkpoint_context(summary)).await.is_none());
+            gate.open();
+            let tool_use = ToolUse { id: "a".into(), name: "ok".into(), input: json!({}) };
+            let content = vec![Block::ToolUse(tool_use)];
+            session.push(Message { role: Role::Assistant, content }).await?;
+            session.dispatch(ONE).await?;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([]), policy).tool(ok_tool());
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    let history = brief_history(&handle.snapshot().history);
+    assert_eq!(history, [r#"user "summary""#, "assistant calls a", r#"tool a="ok""#]);
+    check_settled(&harness, &journal).await;
+}
+
+/// The policy drops the sample as its reply waits behind another write, and returns.
+#[tokio::test]
+async fn a_sample_dropped_with_its_reply_completes_before_the_finish() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, journal) =
+        faulty(move |append, _| (append == 2).then(|| Fault::Hold(hold.clone())));
+    let mut events = harness.subscribe(common::cap(100));
+    let policy = policy(move |session| {
+        let gate = gate.clone();
+        async move {
+            let request = session.build_request().await?;
+            let cx = session.cx().clone();
+            let record = tokio::spawn(async move { cx.record(&Mark).await });
+            gate.reached().await;
+            assert!(drop_after(20, session.sample(request)).await.is_none());
+            tokio::spawn(async move {
+                common::yields().await;
+                gate.open();
+            });
+            drop(record);
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([Step::text("sampled")]), policy);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    check_settled(&harness, &journal).await;
+    let mut tags = Vec::new();
+    while let Ok(event) = events.recv().await {
+        tags.push(event.tag().to_string());
+    }
+    assert_eq!(tags[tags.len() - 2..], ["model_call_completed", "agent_finished"], "{tags:?}");
 }
 
 /// Panics when dropped.
@@ -595,4 +677,55 @@ async fn a_spawn_held_in_middleware_ends_with_what_would_end_its_agent() {
     assert!(matches!(late.err(), Some(Error::ShutDown)));
     assert!(gate.reached().now_or_never().is_none(), "no middleware sees a spawn after it");
     check_settled(&harness, &journal).await;
+}
+
+#[tokio::test]
+async fn a_resume_dropped_before_its_write_can_be_made_again() {
+    let (journal, id) = crashed().await;
+    let harness = Harness::builder(journal.clone()).build();
+    let agent = || looping([Step::text("done")]).tool(Arc::new(HangingRecovery::default()));
+    let resumed = drop_after(8, harness.resume(id, agent()).execute()).await;
+    assert!(resumed.is_none(), "its tool is still recovering");
+    let again = harness.resume(id, agent()).execute();
+    let again = tokio::time::timeout(Duration::from_millis(500), again).await;
+    let refused = matches!(again, Ok(Err(Error::DuplicateAgent(_))));
+    assert!(!refused, "the dropped resume still holds the id");
+}
+
+/// The start that was given up is still being cleared away when the next asks for its id. The next
+/// waits, whether it resumes the agent or abandons it.
+#[tokio::test]
+async fn what_follows_a_resume_given_up_early_waits_for_it_to_clear() {
+    for resumes in [true, false] {
+        let (journal, id) = crashed().await;
+        let harness = Harness::builder(journal.clone()).build();
+        let agent = || looping([Step::text("done")]).tool(Arc::new(HangingRecovery::default()));
+        let given_up = drop_after(8, harness.resume(id, agent()).execute()).await;
+        assert!(given_up.is_none(), "its tool is still recovering");
+        assert!(matches!(harness.reserve_inbox_at(id), Err(Error::DuplicateAgent(_))));
+        if resumes {
+            let next = Agent::new(provider([]), common::waiting());
+            let handle = harness.resume(id, next).execute().await.unwrap();
+            let refused = harness.resume(id, agent()).execute().await;
+            assert!(matches!(refused, Err(Error::DuplicateAgent(_))), "it runs");
+            handle.cancel();
+            assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+            check_settled_after(1, &harness, &journal).await;
+        } else {
+            harness.abandon(id).await.unwrap();
+            assert!(brief(&journal.events_of(id)).last().unwrap().starts_with("finished"));
+        }
+    }
+}
+
+/// An inbox somebody holds is refused at once, though no agent runs there.
+#[tokio::test]
+async fn a_resume_does_not_wait_for_a_reservation() {
+    let (journal, id) = crashed().await;
+    let harness = Harness::builder(journal).build();
+    let _held = harness.reserve_inbox_at(id).unwrap();
+    let refused = harness.resume(id, looping([])).execute().now_or_never();
+    assert!(matches!(refused, Some(Err(Error::DuplicateAgent(_)))));
+    let refused = harness.abandon(id).now_or_never();
+    assert!(matches!(refused, Some(Err(Error::DuplicateAgent(_)))));
 }

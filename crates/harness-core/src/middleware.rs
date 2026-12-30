@@ -40,13 +40,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::agent::Agent;
 use crate::agent::AgentHandle;
 use crate::content::Message;
 use crate::cx::Cx;
-use crate::driver::Held;
+use crate::driver::Under;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
@@ -157,11 +156,10 @@ pub struct SpawnReq {
     pub(crate) parent_usage: Option<Arc<UsageMeter>>,
     pub(crate) live_agent_count: usize,
     pub(crate) inbox: Option<InboxReservation>,
-    /// Its place in the scope that ends it, `None` under the runtime.
-    pub(crate) held: Option<Held>,
+    /// The scope that ends it, `None` under the runtime.
+    pub(crate) under: Option<Under>,
     pub(crate) runtime: Arc<RuntimeShared>,
     pub(crate) live: LiveReservation,
-    pub(crate) running: TaskTrackerToken,
 }
 
 impl SpawnReq {

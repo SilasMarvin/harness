@@ -8,13 +8,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
-use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::after::After;
 use crate::ask::Ask;
 use crate::ask::Requester;
 use crate::ask::reply;
@@ -28,6 +26,8 @@ use crate::harness::RuntimeShared;
 use crate::id::AgentId;
 use crate::router::Route;
 use crate::router::Router;
+use crate::watched::Signal;
+use crate::watched::Watched;
 
 /// Names a delivery that an inbox accepted. No two deliveries share one, also across restarts, so
 /// it can be journaled in a [`CustomEvent`](crate::event::CustomEvent). Sending gives it to the
@@ -141,10 +141,9 @@ impl Delivery {
 /// The inbox of an [`Endpoint`].
 pub(crate) struct EndpointInbox {
     pub(crate) id: AgentId,
-    state: Mutex<InboxState>,
-    notify: Notify,
-    /// Cancelled when the endpoint is dropped, so requests it holds fail rather than wait.
-    pub(crate) over: CancellationToken,
+    state: Watched<InboxState>,
+    /// Fires when the endpoint is dropped, so requests it holds fail rather than wait.
+    pub(crate) over: Signal,
 }
 
 #[derive(Default)]
@@ -156,50 +155,61 @@ struct InboxState {
     closed: bool,
 }
 
+impl InboxState {
+    fn take(&mut self) -> Result<Option<Delivery>> {
+        match self.queue.pop_front() {
+            Some(delivery) => Ok(Some(delivery)),
+            None if self.closed => Err(Error::Closed),
+            None => Ok(None),
+        }
+    }
+}
+
 impl EndpointInbox {
     /// Queue `delivery`. Fails with [`Error::Closed`] once the inbox is closed.
     pub(crate) fn deliver(&self, mut delivery: Delivery) -> Result<DeliveryId> {
-        let id = {
-            let mut state = self.state.lock();
+        let mut after = After::default();
+        let queued = self.state.change(&mut after, |state| {
             if state.closed {
-                return Err(Error::Closed);
+                return Err(delivery);
             }
             state.accepted += 1;
             let id = DeliveryId::new(self.id.uuid(), state.accepted);
             delivery.queued_as(id);
             state.queue.push_back(delivery);
-            id
-        };
-        self.notify.notify_waiters();
-        Ok(id)
+            Ok(id)
+        });
+        after.run();
+        queued.map_err(|_| Error::Closed)
     }
 
     /// Accept no more deliveries. Those queued are still received.
     pub(crate) fn close(&self) {
-        self.state.lock().closed = true;
-        self.notify.notify_waiters();
+        let mut after = After::default();
+        self.state.change(&mut after, |state| state.closed = true);
+        after.run();
+    }
+
+    /// The endpoint is gone: drop what is queued, and fail the requests made to it.
+    fn end(&self) {
+        let mut after = After::default();
+        let queued = self.state.change(&mut after, |state| {
+            state.closed = true;
+            std::mem::take(&mut state.queue)
+        });
+        self.over.fire(&mut after);
+        for delivery in queued {
+            after.release(delivery);
+        }
+        after.run();
     }
 
     fn try_recv(&self) -> Result<Option<Delivery>> {
-        let mut state = self.state.lock();
-        match state.queue.pop_front() {
-            Some(delivery) => Ok(Some(delivery)),
-            None if state.closed => Err(Error::Closed),
-            None => Ok(None),
-        }
+        self.state.with(InboxState::take)
     }
 
     async fn recv(&self) -> Result<Delivery> {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            // Before looking, so that a delivery queued in between wakes this.
-            notified.as_mut().enable();
-            if let Some(delivery) = self.try_recv()? {
-                return Ok(delivery);
-            }
-            notified.await;
-        }
+        self.state.until(|state| state.take().transpose()).await
     }
 }
 
@@ -213,13 +223,15 @@ impl EndpointInbox {
 /// deliveries queued for it.
 ///
 /// A spawn that fails before the agent takes the inbox, in spawn middleware or while the agent
-/// is being validated, leaves it reserved, so the spawn can be retried. A spawn that fails while
-/// journaling the agent's spawn, as when the journal refuses it with
-/// [`Error::AlreadyJournaled`], consumes it. Once an agent has taken it, spawning into it again
-/// fails with [`Error::InvalidSpawn`]. Dropping the reservation before an agent takes it, or
-/// shutting the harness down before then, closes it, unregisters the id, fails requests sent to it
-/// with [`Error::NoReply`], and reports each delivery still queued in it as a
-/// [`DeliveryDropped`](crate::event::DeliveryDropped); after that, dropping it does nothing.
+/// is being validated, leaves the reservation as it was, so the spawn can be retried. A spawn that
+/// fails while journaling the agent's spawn, as when the journal refuses it with
+/// [`Error::AlreadyJournaled`], consumes it, and so does one dropped once the agent has taken it.
+/// Once an agent has taken it, the spawning agent itself included, spawning into it again fails
+/// with [`Error::InvalidSpawn`], as does spawning into one reserved in another harness. Dropping
+/// the reservation before an agent takes it, or shutting the harness down before then, closes it,
+/// unregisters the id, fails requests sent to it with [`Error::NoReply`], and reports each delivery
+/// still queued in it as a [`DeliveryDropped`](crate::event::DeliveryDropped); after that, dropping
+/// it does nothing.
 pub struct InboxReservation {
     reservation: Arc<Reservation>,
 }
@@ -238,7 +250,7 @@ impl InboxReservation {
         rt.router.register(id, Route::Agent(driver.clone()))?;
         // After registering, so that a shutdown either sees it there or is seen here.
         if rt.is_shutting_down() {
-            driver.end();
+            driver.end_unstarted();
         }
         Ok(Self { reservation: Arc::new(Reservation { driver }) })
     }
@@ -260,9 +272,7 @@ impl InboxReservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if !self.driver.is_started() {
-            self.driver.end();
-        }
+        self.driver.end_unstarted();
     }
 }
 
@@ -292,9 +302,8 @@ impl Endpoint {
     pub(crate) fn new(router: Arc<Router>) -> Self {
         let inbox = Arc::new(EndpointInbox {
             id: AgentId::new(),
-            state: Mutex::default(),
-            notify: Notify::new(),
-            over: CancellationToken::new(),
+            state: Watched::default(),
+            over: Signal::default(),
         });
         let route = Route::Endpoint(inbox.clone());
         router.register(inbox.id, route).expect("a fresh id is never registered");
@@ -400,10 +409,7 @@ impl Endpoint {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.router.unregister(self.id());
-        self.inbox.close();
-        let queued = std::mem::take(&mut self.inbox.state.lock().queue);
-        self.inbox.over.cancel();
-        drop(queued);
+        self.inbox.end();
     }
 }
 

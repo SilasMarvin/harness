@@ -8,7 +8,6 @@ use harness_kernel::ContextEnd;
 use harness_kernel::Input;
 use harness_kernel::Receive;
 use harness_kernel::Request;
-use tokio_util::sync::CancellationToken;
 
 use crate::ask::reply;
 use crate::content::Block;
@@ -44,6 +43,7 @@ use crate::provider::StopReason;
 use crate::provider::ToolChoice;
 use crate::provider::Usage;
 use crate::tool::ToolSet;
+use crate::watched::Stop;
 
 /// An agent's running state, driven by its [`Policy`](crate::Policy): its history, model and tool
 /// chains, and inbox.
@@ -611,13 +611,34 @@ impl View {
         &at.live
     }
 
-    /// Show `now`, unless something later is shown.
+    /// Show `now`, unless it or something later is shown.
     fn show(&self, now: Live) {
         let version = now.version;
-        let mut now = Some(Box::new(View::of(now)));
+        let mut now = Some(now);
         let mut at = self;
         while at.live.version < version {
-            at = at.next.get_or_init(|| now.take().expect("it is as late, so it ends the search"));
+            if let Some(next) = at.next.get() {
+                at = next;
+                continue;
+            }
+            // Of writes that change nothing shown, there may be any number while the session is
+            // borrowed.
+            if now.as_ref().is_none_or(|now| at.live.shows(now)) {
+                return;
+            }
+            at = at.next.get_or_init(|| {
+                Box::new(View::of(now.take().expect("it is as late, so it ends the search")))
+            });
+        }
+    }
+}
+
+impl Drop for View {
+    /// In a loop, since dropping each in the last would take stack in their number.
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(mut view) = next {
+            next = view.next.take();
         }
     }
 }
@@ -625,13 +646,10 @@ impl View {
 /// Runs `chain` until `stop` is cancelled. A cancel or an interrupt that `chain` fails with is not
 /// this agent's, which the kernel reports itself, so it is an [`Error::Failed`]: it comes from a
 /// sub-agent the chain joined, or from a token the chain cancelled.
-async fn until_stopped<T>(
-    stop: &CancellationToken,
-    chain: impl Future<Output = Result<T>>,
-) -> Result<T> {
+async fn until_stopped<T>(stop: &Stop, chain: impl Future<Output = Result<T>>) -> Result<T> {
     let result = tokio::select! {
         biased;
-        () = stop.cancelled() => Err(Error::Cancelled),
+        () = stop.signal().wait() => Err(Error::Cancelled),
         result = chain => result,
     };
     match result {
@@ -725,4 +743,30 @@ fn holds_history(request: &ModelRequest, history: &[Arc<Message>]) -> bool {
         }
     }
     remaining.peek().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_shows_the_latest_change() {
+        let view = View::default();
+        for version in 1..=3 {
+            view.show(Live { version, interrupted: version % 2 == 1, ..Live::default() });
+        }
+        assert_eq!(view.latest().version, 3);
+        view.show(Live { version: 2, ..Live::default() });
+        view.show(Live { version: 4, ..view.latest().clone() });
+        assert_eq!(view.latest().version, 3, "nothing later, or nothing else to see");
+    }
+
+    #[test]
+    fn dropping_a_long_view_takes_no_stack() {
+        let mut view = View::default();
+        for _ in 0..200_000 {
+            view = View { live: Live::default(), next: OnceLock::from(Box::new(view)) };
+        }
+        drop(view);
+    }
 }

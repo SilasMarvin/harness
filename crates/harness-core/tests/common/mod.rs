@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
+use std::sync::mpsc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -436,6 +437,24 @@ pub async fn drop_after<T>(polls: usize, future: impl Future<Output = T>) -> Opt
         tokio::task::yield_now().await;
     }
     None
+}
+
+/// Far longer than anything here takes that does not wait forever.
+pub const SOON: Duration = Duration::from_secs(5);
+
+/// What `run` returns, or a failure if it takes too long, as when its thread is deadlocked.
+pub fn on_a_thread<T: Send + 'static>(what: &str, run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(run()));
+    match rx.recv_timeout(SOON * 3) {
+        Ok(output) => output,
+        Err(error) => panic!("{what}: {error}"),
+    }
+}
+
+/// The capacity of a subscription.
+pub fn cap(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).unwrap()
 }
 
 /// Suspend a few times.

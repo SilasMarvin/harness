@@ -525,10 +525,6 @@ impl harness_core::Executor for Sim {
         let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
         Box::pin(self.wait(micros))
     }
-
-    fn can_spawn(&self) -> bool {
-        !self.ended() && !is_marked(|polling| &polling.outside)
-    }
 }
 
 /// A wait in virtual time; see [`Sim::wait`].
