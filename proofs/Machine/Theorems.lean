@@ -8,6 +8,7 @@ import Machine.Ends
 import Machine.Finishes
 import Machine.Limit
 import Machine.Over
+import Machine.Prompt
 import Machine.Refine.Step
 import Machine.Reports
 import Machine.Rests
@@ -290,6 +291,17 @@ theorem interrupt_reported (r : Run keepParked run g) (b : Bounded (View.log run
     have h6 := State.reported_owed (Refine.between (View.log run) g) op
     simp only [Refine.between_log, List.count_append] at h3 h4
     omega
+
+/-- When the write that reports the interrupt `op` is acknowledged as durable, the same step answers
+the interrupt `Reported`, first of all. -/
+theorem report_answered (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {items : List Item} {op : Nat} {note : Bool}
+    (e : View.log run = past ++ .input (.written .durable) :: rest)
+    (f : inFlight past = some items) (h : ⟨.interrupted note, .interrupt op⟩ ∈ items) :
+    ∃ more, rest = .effect (.reply op (.ok .reported)) :: more := by
+  have k := (r.model (P := fun s => s.Reported ∧ s.Prompt) b ⟨.new _, .new _⟩
+    fun _ _ k c p => ⟨p.1.step k.good c, p.2.step p.1 k.good c⟩).2.2
+  exact k.prompt past rest items op (by simpa using e) f ⟨_, h, by simp [Item.reports]⟩
 
 /-- An operation is told `Interrupted` only after the report of an interrupt is durable. It learns
 of the interrupt that cut it, or else of the one whose report was acknowledged just now. -/

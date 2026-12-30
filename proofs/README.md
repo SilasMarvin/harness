@@ -61,6 +61,7 @@ the model, which is in [`Machine/Drops.lean`](Machine/Drops.lean).
 | The first `Stop` is the one that is recorded, unless the finish was due by then, and `Finished` names it. Without a failed write, the calls left open are parked, and the agent keeps parked calls and was at most shut down | `stop_recorded`, `finish_closes` |
 | No ticket is answered twice, and once the agent is over each one it took is answered | `one_reply` |
 | An interrupt answered `Reported` is in the write acknowledged right before, with an answer to every open call, and is reported once | `interrupt_reported` |
+| When the write of a report is acknowledged as durable, the same step answers the interrupt `Reported` | `report_answered` |
 | An operation is told `Interrupted` only once the report of an interrupt is durable: of the one that cut it, or else of the one acknowledged just now | `interrupted_learns` |
 | From the time an interrupt is accepted until somebody is told of it, no second one is, but for one of a delivery taken since | `one_interrupt` |
 | An accepted interrupt is answered `Reported`. It is answered `Ignored` only if the policy returned, a stop was recorded, a write failed, or the policy came to rest with the inbox open | `interrupt_answered` |
@@ -135,6 +136,7 @@ reaches it.
 | `Machine/Stops.lean`, `Machine/Finishes.lean` | What becomes of a stop, and what the finish says |
 | `Machine/Owed.lean`, `Machine/Answers.lean` | The tickets the kernel has yet to answer, and why each is answered once |
 | `Machine/Reports.lean` | The interrupts the kernel has yet to report, and what is written with a report |
+| `Machine/Prompt.lean` | Why an interrupt is answered as soon as its report is durable |
 | `Machine/Calls.lean` | Which calls run, and where their results come from |
 | `Machine/Limit.lean` | How many calls run at a time, and in which order they start |
 | `Machine/Deliveries.lean` | How deliveries are numbered and taken |

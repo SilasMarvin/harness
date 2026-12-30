@@ -43,8 +43,8 @@ def exported : List Name := [
   -- 5. One reply for each ticket.
   ``Machine.one_reply,
   -- 6. Interrupts.
-  ``Machine.interrupt_reported, ``Machine.interrupted_learns, ``Machine.one_interrupt,
-  ``Machine.interrupt_answered, ``Machine.wait_answered,
+  ``Machine.interrupt_reported, ``Machine.report_answered, ``Machine.interrupted_learns,
+  ``Machine.one_interrupt, ``Machine.interrupt_answered, ``Machine.wait_answered,
   -- 7. Calls.
   ``Machine.call_starts, ``Machine.call_results, ``Machine.calls_limited,
   ``Machine.calls_in_order, ``Machine.dropped_answers, ``Machine.dropped_reply_answers,
