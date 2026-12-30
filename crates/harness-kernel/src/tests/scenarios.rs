@@ -197,6 +197,21 @@ fn a_shutdown_leaves_a_parked_call_open_whatever_it_then_returns() {
     assert_eq!(state.history().open(), [1]);
 }
 
+/// The policy goes on, or it returns or a shutdown comes before the calls have ended.
+#[test]
+fn a_dropped_dispatch_answers_a_parked_call_unless_the_run_ends() {
+    let shut = Input::Stop(Cause::ShutDown);
+    let goes_on = begin(4, Request::Push(vec![user()]));
+    for (then, kept) in [(goes_on, false), (Input::Returned, true), (shut, true)] {
+        let mut state = dispatching(true);
+        let park = Input::Park { op: 3, dispatch: 2, call: 1 };
+        feed(&mut state, [park, DURABLE, Input::Drop(2), then.clone(), stopped(2, 1)]);
+        feed(&mut state, [stopped(2, 2), DURABLE, DURABLE]);
+        let open: &[CallId] = if kept { &[1] } else { &[] };
+        assert_eq!(state.history().open(), open, "{then:?}");
+    }
+}
+
 #[test]
 fn a_failed_write_stops_the_calls_and_leaves_only_the_finish() {
     let mut state = dispatching(false);

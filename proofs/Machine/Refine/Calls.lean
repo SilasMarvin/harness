@@ -175,25 +175,23 @@ theorem answers_loop (s : Slice U64) (hist : rules.History) (keep : Bool) (sourc
 theorem answers (f : Small g out n) : ∃ w, kernel.calls.State.answers g = ok w ∧
     View.items w = (View.state past g out).answers := by
   have h2 := f.opened
-  have key : ∃ keep source, (match g.stop with
-      | none => ok (g.keep_parked, io.Source.Cancelled)
-      | some c => match c with
-        | .Cancelled => ok (false, io.Source.Cancelled)
-        | .ParentFinished => ok (false, io.Source.Cancelled)
-        | .ShutDown => ok (g.keep_parked, io.Source.Unknown)) = ok (keep, source) ∧
-      keep = (View.state past g out).keeps ∧
-      View.source source = (View.state past g out).answerSource := by
-    rcases hs : g.stop with _ | _ | _ | _ <;>
-      exact ⟨_, _, rfl, by simp [State.keeps, View.state, hs, History.View.cause],
-        by simp [State.answerSource, View.state, hs, History.View.cause]⟩
-  obtain ⟨keep, source, h3, h4, h5⟩ := key
-  obtain ⟨w, h6, h7⟩ := answers_loop g.history.open.deref g.history keep source
-    (by rw [deref_val]; omega)
-  refine ⟨w, ?_, ?_⟩
-  · rcases hs : g.stop with _ | _ | _ | _ <;> simp only [hs, ok.injEq, Prod.mk.injEq] at h3 <;>
-      obtain ⟨rfl, rfl⟩ := h3 <;>
-      simp [kernel.calls.State.answers, hs, rules.History.impl.open, h6]
-  · rw [h7, h4, h5, deref_val]; rfl
+  have key : ∀ keep source, keep = (View.state past g out).keeps →
+      View.source source = (View.state past g out).answerSource →
+      ∃ w, kernel.calls.State.answers_loop ⟨g.history.open.deref, 0⟩ g.history keep source
+        (alloc.vec.Vec.new io.Item) = ok w ∧ View.items w = (View.state past g out).answers := by
+    intro keep source h4 h5
+    obtain ⟨w, h6, h7⟩ := answers_loop g.history.open.deref g.history keep source
+      (by rw [deref_val]; omega)
+    exact ⟨w, h6, by rw [h7, h4, h5, deref_val]; rfl⟩
+  have stop : (View.state past g out).stop = g.stop.map History.View.cause := rfl
+  simp only [State.keeps, State.answerSource, stop] at key
+  unfold kernel.calls.State.answers
+  rcases hs : g.stop with _ | _ | _ | _ <;> simp only [hs] at key
+  case none =>
+    cases hk : g.keep_parked <;>
+      simpa [View.state, hk, rules.History.impl.open] using key _ io.Source.Cancelled rfl rfl
+  all_goals
+    simpa [View.state, rules.History.impl.open, History.View.cause] using key _ _ rfl rfl
 
 theorem answer_open (op : U64) (r : core.result.Result io.Outcome io.Error) (f : Small g out 1) :
     Gives past (kernel.calls.State.answer_open g op r out)

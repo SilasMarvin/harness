@@ -51,6 +51,14 @@ impl CustomEvent for Checkpoint {
     const KIND: &'static str = "record_test.checkpoint";
 }
 
+/// An event that wraps another type.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Wrapped(Checkpoint);
+
+impl CustomEvent for Wrapped {
+    const KIND: &'static str = "record_test.wrapped";
+}
+
 fn checkpoint(label: &str) -> Checkpoint {
     Checkpoint { label: label.into() }
 }
@@ -418,4 +426,13 @@ async fn a_record_asked_for_by_a_test_agent_is_written_though_its_cx_is_dropped(
     }
     assert_eq!(journaled(&journal, id).len(), 2, "it is there until its records are written");
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_event_that_wraps_another_type_parses_back() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    Cx::for_test(&harness).record(&Wrapped(checkpoint("inner"))).await.unwrap();
+    let read = journal.records()[0].custom::<Wrapped>().unwrap().unwrap();
+    assert_eq!(read, Wrapped(checkpoint("inner")));
 }

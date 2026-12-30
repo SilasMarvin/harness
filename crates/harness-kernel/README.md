@@ -73,9 +73,9 @@ Operations:
 - One runs at a time, in the order they began, but for samples, which run together.
 - When several things end an operation, its reply names the first of these that applies: the failed
   journal, the stop, the interrupt, its own result.
-- When a dispatch is dropped, its calls are stopped and every open call that is not parked is
-  answered before the next operation begins. The same follows a dropped call to the model whose
-  reply held tool uses.
+- When a dispatch is dropped, its calls are stopped and every open call, parked or not, is answered
+  before the next operation begins. The same follows a dropped call to the model whose reply held
+  tool uses.
 - A dropped push, checkpoint or model reply whose write was already asked for takes effect.
 
 Stops and interrupts:
@@ -102,8 +102,8 @@ Stops and interrupts:
 - A sample learns of the interrupt that cut it, and of no other.
 - A stop, a failed write or the return of the policy answers at once every interrupt whose report is
   not already queued.
-- Cancels and interrupts answer parked calls. A shutdown, a finish and a dropped dispatch leave them
-  open, if the agent keeps parked calls.
+- Cancels and interrupts answer parked calls, and so does a dropped dispatch. A shutdown and the
+  return of the policy leave open those not answered by then, if the agent keeps parked calls.
 
 The end:
 

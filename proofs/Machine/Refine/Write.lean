@@ -265,7 +265,6 @@ theorem advance (f : Fit past (View.state past g out) none 5)
           have := f5.free (Act.one (Act.rest (i := .deliver) hp he hk))
           rw [← h13] at this
           exact this.small.le (by omega)
-  obtain ⟨g7, h14, h15⟩ := finish (past := past) f6
   unfold kernel.write.State.advance State.advance
   simp only [← h11, ← h13]
   refine Gives.of_bind h1 (Gives.of_bind h3 (Gives.of_bind h5 (Gives.of_bind h7 (Gives.of_bind h9
@@ -273,6 +272,7 @@ theorem advance (f : Fit past (View.state past g out) none 5)
   by_cases hp : View.phase g6.phase = .finishing
   swap
   · exact ⟨g6, o6, by simp [hp], by simp [hp]⟩
+  obtain ⟨g7, h14, h15⟩ := finish (past := past) (by simp [hp]) f6
   cases hc : g6.children_closed with
   | false => exact ⟨g6, o6, by simp [hp, hc], by simp [hc]⟩
   | true =>

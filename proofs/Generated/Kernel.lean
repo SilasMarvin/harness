@@ -866,6 +866,25 @@ def rules.History.impl.parked
   (self : rules.History) : Result (Slice Std.U64) := do
   ok (alloc.vec.Vec.deref self.parked)
 
+/-- [harness_kernel::kernel::{impl core::cmp::PartialEq<harness_kernel::kernel::Phase> for harness_kernel::kernel::Phase}::eq]:
+    Source: 'crates/harness-kernel/src/kernel.rs'
+    Visibility: public -/
+def kernel.Phase.Insts.CoreCmpPartialEqPhase.eq
+  (self : kernel.Phase) (other : kernel.Phase) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [harness_kernel::kernel::{impl core::cmp::PartialEq<harness_kernel::kernel::Phase> for harness_kernel::kernel::Phase}]
+    Source: 'crates/harness-kernel/src/kernel.rs' -/
+@[reducible]
+impl_def kernel.Phase.Insts.CoreCmpPartialEqPhase : core.cmp.PartialEq
+  kernel.Phase kernel.Phase := {
+  eq := kernel.Phase.Insts.CoreCmpPartialEqPhase.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    kernel.Phase.Insts.CoreCmpPartialEqPhase
+}
+
 /-- [harness_kernel::kernel::calls::{harness_kernel::kernel::State}::answers]: loop body 0:
     Source: 'crates/harness-kernel/src/kernel/calls.rs' -/
 @[rust_loop_body]
@@ -917,7 +936,16 @@ def kernel.calls.State.answers
   (self : kernel.State) : Result (alloc.vec.Vec io.Item) := do
   let (keep, source) ←
     match self.stop with
-    | none => ok (self.keep_parked, io.Source.Cancelled)
+    | none =>
+      do
+      let b ←
+        if self.keep_parked
+        then
+          core.cmp.PartialEq.ne.trait_default
+            kernel.Phase.Insts.CoreCmpPartialEqPhase self.phase
+            kernel.Phase.Running
+        else ok false
+      ok (b, io.Source.Cancelled)
     | some c =>
       match c with
       | rules.Cause.Cancelled => ok (false, io.Source.Cancelled)
@@ -1998,25 +2026,6 @@ def kernel.inbox.State.end_work
     else
       let (self1, out1) ← kernel.inbox.State.rest self out
       ok (false, self1, out1)
-
-/-- [harness_kernel::kernel::{impl core::cmp::PartialEq<harness_kernel::kernel::Phase> for harness_kernel::kernel::Phase}::eq]:
-    Source: 'crates/harness-kernel/src/kernel.rs'
-    Visibility: public -/
-def kernel.Phase.Insts.CoreCmpPartialEqPhase.eq
-  (self : kernel.Phase) (other : kernel.Phase) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [harness_kernel::kernel::{impl core::cmp::PartialEq<harness_kernel::kernel::Phase> for harness_kernel::kernel::Phase}]
-    Source: 'crates/harness-kernel/src/kernel.rs' -/
-@[reducible]
-impl_def kernel.Phase.Insts.CoreCmpPartialEqPhase : core.cmp.PartialEq
-  kernel.Phase kernel.Phase := {
-  eq := kernel.Phase.Insts.CoreCmpPartialEqPhase.eq
-  ne := core.cmp.PartialEq.ne.trait_default
-    kernel.Phase.Insts.CoreCmpPartialEqPhase
-}
 
 /-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::refuses]:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/

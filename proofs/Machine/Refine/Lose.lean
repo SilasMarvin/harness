@@ -37,7 +37,7 @@ theorem record (op : U64) (f : Small g out 1) :
       | simpa using lost
       | simpa using go
 
-theorem finish (f : Small g out 1) :
+theorem finish (hp : View.phase g.phase ≠ .running) (f : Small g out 1) :
     GivesState past out (kernel.write.State.finish g) (View.state past g out).finish := by
   have hl := f.lists
   have ho := f.opened
@@ -46,7 +46,15 @@ theorem finish (f : Small g out 1) :
       View.items v = if g.failed then [] else (View.state past g out).answers := by
     cases hf : g.failed with
     | true => exact ⟨_, rfl, by simp [View.items]⟩
-    | false => exact answers (past := past) (g := { g with phase := .Closing }) (n := 1) f.fields
+    | false =>
+      obtain ⟨v, h1, h2⟩ := answers (past := past) (g := { g with phase := .Closing }) (n := 1)
+        f.fields
+      have keeps : (View.state past { g with phase := .Closing } out).keeps =
+          (View.state past g out).keeps := by
+        simp [State.keeps, View.state, hp]
+      refine ⟨v, h1, h2.trans ?_⟩
+      simp only [State.answers, keeps]
+      rfl
   have h3 : v.val.length ≤ g.history.open.val.length := by
     have := congrArg List.length h2
     simp only [View.items, List.length_map] at this
@@ -210,7 +218,6 @@ theorem lose_rest (hf : g.failed = true) (hw : g.writing = none)
     (by have := f3.small.lists; omega)
   have f4 := f3.free (Act.endWaits (i := .deliver) .journal (by rw [h6]; exact c2) rfl).one
   rw [show Error.journal = View.error .Journal from rfl, ← h8] at f4
-  obtain ⟨g5, h9, h10⟩ := finish (past := past) (f4.small.le (by omega))
   have hm : ((((View.state past g out).queue.foldl (fun (s : State) w => s.unwritten w.next)
       { View.state past g out with queue := [] }).abort .cancelled).forgetInterrupts).endWaits
         .journal = View.state past g4 o4 := by
@@ -218,7 +225,8 @@ theorem lose_rest (hf : g.failed = true) (hw : g.writing = none)
   unfold State.loseRest
   simp only [hm]
   by_cases hp : View.phase g4.phase = .closing
-  · exact ⟨g5, o4, by simp [kernel.drain, core.mem.replace, h1, h3, h5, h7, hp, h9],
+  · obtain ⟨g5, h9, h10⟩ := finish (past := past) (by simp [hp]) (f4.small.le (by omega))
+    exact ⟨g5, o4, by simp [kernel.drain, core.mem.replace, h1, h3, h5, h7, hp, h9],
       by simp [hp, h10]⟩
   · exact ⟨g4, o4, by simp [kernel.drain, core.mem.replace, h1, h3, h5, h7, hp], by simp [hp]⟩
 

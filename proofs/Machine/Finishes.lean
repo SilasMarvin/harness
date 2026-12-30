@@ -78,7 +78,9 @@ theorem Closing.act (k : Closing s) (q : Queued s) (k2 : Sound s) (hd : s.histor
         rw [ite_eq_right (by simp [hf]), List.map_append, all_append, ha]
         rfl
       cases Chain.unique hc (chain_snoc u ha')
-      exact fun c hc => ⟨(ht c hc).1, (ht c hc).2.2⟩
+      have hk : s.keeps = true → ({ s with phase := .closing } : State).keeps = true := by
+        simp only [keeps]; grind
+      exact fun c hc => ⟨hk (ht c hc).1, (ht c hc).2.2⟩
     all_goals first
       | exact k1 hp hf last hc
       | simp at hp; done

@@ -268,11 +268,13 @@ def startEach (dispatch max : Nat) : List Nat → Nat → State → State
 def startCalls (s : State) (dispatch max : Nat) : State :=
   startEach dispatch max (s.history.opened.drop s.calls.length) (s.calls.countP (!·.ended)) s
 
-/-- An answer leaves the parked calls open. -/
+/-- An answer leaves the parked calls open, which outlive this run. While the policy goes on it does
+not, as an open call would be in the way of the next operation. -/
 def keeps (s : State) : Bool :=
   match s.stop with
   | some .cancelled | some .parentFinished => false
-  | some .shutDown | none => s.keepParked
+  | some .shutDown => s.keepParked
+  | none => s.keepParked && decide (s.phase ≠ .running)
 
 def answerSource (s : State) : Source :=
   match s.stop with

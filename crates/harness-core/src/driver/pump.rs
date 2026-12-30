@@ -281,10 +281,11 @@ impl Driver {
                     Written::Durable
                 }
                 Err(error) => {
+                    // Only a start is refused.
                     let refused =
                         matches!(error, Error::AlreadyJournaled(_) | Error::StaleResume(_));
                     inner.lose_changes(Failure::of_core(error), after);
-                    if refused && batch.starts { Written::Refused } else { Written::Failed }
+                    if refused { Written::Refused } else { Written::Failed }
                 }
             };
             inner.input(Input::Written(written), after);

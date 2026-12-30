@@ -137,6 +137,37 @@ async fn arguments_that_do_not_deserialize_fail_before_the_tool_runs() {
     harness.shutdown().await;
 }
 
+/// Takes and returns types that wrap others.
+struct WrappingTool;
+
+#[derive(Deserialize, JsonSchema)]
+struct WrappedSearch(Search);
+
+#[derive(Serialize, JsonSchema)]
+struct WrappedHits(Hits);
+
+impl Tool for WrappingTool {
+    type Input = WrappedSearch;
+    type Output = WrappedHits;
+    fn name(&self) -> &str {
+        "wrapping"
+    }
+    fn description(&self) -> &str {
+        "Search."
+    }
+    async fn call(&self, input: WrappedSearch, _cx: Cx) -> Result<WrappedHits, ToolError> {
+        Ok(WrappedHits(Hits { titles: vec![input.0.query] }))
+    }
+}
+
+#[tokio::test]
+async fn an_input_and_an_output_that_wrap_other_types_read_as_those() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let input = json!({"query": "q", "filter": {"language": "rust"}});
+    let value = WrappingTool.invoke(input, Cx::for_test(&harness)).await.unwrap();
+    assert_eq!(value.to_json(), json!({"titles": ["q"]}));
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct Nothing {}
 
