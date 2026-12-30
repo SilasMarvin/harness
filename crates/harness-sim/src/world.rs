@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -25,6 +26,7 @@ use harness_core::DeliveryId;
 use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::Event;
+use harness_core::Events;
 use harness_core::Harness;
 use harness_core::InboxReservation;
 use harness_core::Lifetime;
@@ -57,6 +59,9 @@ const MOST_AGENTS: u32 = 12;
 
 /// The capacity of a subscription that cannot hold what a run emits.
 pub const SMALL: usize = 4;
+
+/// The queue of a subscription that is to miss nothing.
+pub const ROOM: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
 
 /// Something seen, when, and since which start of the process.
 #[derive(Clone, Debug)]
@@ -348,6 +353,13 @@ pub enum What {
         settled: bool,
         agents: Vec<AgentId>,
     },
+    /// The model's tool uses whose calls the cancelled agent was reported to start after the
+    /// cancel seen at `stop` had returned.
+    StartedAfter {
+        stop: usize,
+        agent: AgentId,
+        tool_uses: Vec<String>,
+    },
     Sending {
         runtime: usize,
         token: String,
@@ -544,12 +556,14 @@ pub struct Runtime {
     pub endpoint: Arc<Endpoint>,
     pub journal: Weak<SimJournal>,
     down: bool,
+    /// For each cancel, where it was seen, the agent and a subscription made when it returned.
+    pub cancelled: Vec<(usize, AgentId, Events)>,
 }
 
 impl Runtime {
     pub fn new(harness: Arc<Owned>, endpoint: Arc<Endpoint>, journal: Weak<SimJournal>) -> Self {
         let used = Arc::downgrade(&harness);
-        Self { harness: Some(harness), used, endpoint, journal, down: false }
+        Self { harness: Some(harness), used, endpoint, journal, down: false, cancelled: Vec::new() }
     }
 }
 
@@ -846,6 +860,10 @@ impl World {
         let (stop, ok) = self.stop(runtime, Stopping::Cancel(agent), || endpoint.cancel(agent));
         if !ok {
             return;
+        }
+        if let Some(harness) = self.harness(runtime) {
+            let events = quiet(|| harness.subscribe(ROOM));
+            self.with(|w| w.runtimes[runtime].cancelled.push((stop, agent, events)));
         }
         let tokens = self.with(|w| w.tokens.clone());
         let left = self.uncancelled(stop, false, tokens);
@@ -1224,6 +1242,9 @@ impl What {
                 let agents: Vec<_> = agents.iter().map(name).collect();
                 let when = if *settled { "leaves" } else { "left" };
                 format!("cancel #{stop} {when} running: {agents:?}")
+            }
+            What::StartedAfter { stop, agent, tool_uses } => {
+                format!("after cancel #{stop}, {} started {tool_uses:?}", name(agent))
             }
             What::Joined { agent, result, .. } => match result {
                 Ok(answer) => format!("joined  {}: {}", name(agent), message(answer)),

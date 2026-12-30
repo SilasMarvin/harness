@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -44,6 +43,7 @@ use crate::rules;
 use crate::sched::Sim;
 use crate::world::Held;
 use crate::world::Outcome;
+use crate::world::ROOM;
 use crate::world::Stopping;
 use crate::world::What;
 use crate::world::World;
@@ -250,9 +250,6 @@ enum Inbox {
     /// See [`Act::Spawn`].
     Slot(usize),
 }
-
-/// Room in a subscription for all that a run emits.
-const ROOM: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
 
 /// Notes on drop that whoever waited for something stopped waiting.
 struct Waiting<'a> {

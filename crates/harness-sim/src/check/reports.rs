@@ -853,6 +853,21 @@ impl Checker<'_> {
     pub(super) fn cancels(&mut self) {
         let mut found = Vec::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
+            if let What::StartedAfter { stop, agent, tool_uses } = &seen.what {
+                let returned = |(_, what): &(usize, &What)| matches!(what, What::Stopped { stop: s, .. } if s == stop);
+                let returned = self.between(*stop, i).find(returned).map_or(i, |(at, _)| at);
+                // It may have been resumed since, and the cancel was of the run before.
+                let next =
+                    |life: &Life| life.agent == *agent && (*stop..returned).contains(&life.from);
+                if self.lives.iter().any(next) {
+                    continue;
+                }
+                let detail = format!(
+                    "{} was reported to start {tool_uses:?} after the cancel at #{stop} returned",
+                    self.name(*agent)
+                );
+                found.push(("starts-calls", detail));
+            }
             let What::Uncancelled { stop, settled, agents } = &seen.what else { continue };
             let What::Stopping { runtime, stop: Stopping::Cancel(cancelled) } =
                 &self.w.seen[*stop].what
