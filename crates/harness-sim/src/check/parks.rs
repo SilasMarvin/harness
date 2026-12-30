@@ -203,7 +203,7 @@ impl Checker<'_> {
     }
 
     /// A parked call that has not returned stays open unless its agent is cancelled or interrupted,
-    /// or drops its work.
+    /// or drops its work. In these cases it does not.
     fn parked_calls(&self, life: &Life, found: &mut Found) {
         let name = self.name(life.agent);
         let mut open = self.kept_parked(life.agent, life.from);
@@ -248,10 +248,35 @@ impl Checker<'_> {
                     {
                         wrong("left-open", format!("it was cancelled, and leaves {open:?} open"));
                     }
+                    Event::AgentFinished(_)
+                        if !open.is_empty()
+                            && life.failure.is_none()
+                            && self.drops_since_reply(life, at)
+                            && !self.stopped_with_calls(life, at) =>
+                    {
+                        let detail = format!("its dispatch was dropped, and leaves {open:?} open");
+                        wrong("left-open", detail);
+                    }
                     _ => {}
                 }
             }
         }
+    }
+
+    /// Whether a stop of `life` before `at` may have come before the last of its calls ended, which
+    /// one does once what it had written of its parks is durable.
+    fn stopped_with_calls(&self, life: &Life, at: usize) -> bool {
+        let ended = self.between(life.from, at).filter(
+            |(_, what)| matches!(what, What::ToolEnded { agent, .. } if *agent == life.agent),
+        );
+        let parks = self.appends_of(life).filter(|(_, append)| {
+            append.events.iter().any(|event| {
+                matches!(&**event, Event::ToolCallParked(_) | Event::ToolCallUnparked(_))
+            })
+        });
+        let durable = parks.filter_map(|(_, append)| append.done.map(|(done, _)| done));
+        let ended = ended.map(|(i, _)| i).chain(durable).map(|i| self.at(i)).max();
+        self.stops(life, at).iter().any(|(begun, ..)| Some(self.at(*begun)) <= ended)
     }
 
     /// A timer ends once its time has passed, whatever became of its agent.
