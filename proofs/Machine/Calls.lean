@@ -674,34 +674,36 @@ theorem Tracked.ended_call (k : Tracked s none) (g : Good s) {dispatch id : Nat}
           · exact .cancelled
     · exact key _ _ rfl rfl fun w hw => .inl hw
 
+theorem Tracked.take (k : Tracked s none) (g : Good s) (c : i.Counted) (fresh : ¬ s.Stale i) :
+    Tracked ((s.arrive i).take i) none := by
+  cases he : i.endsCall with
+  | true =>
+    cases i <;> simp only [Input.endsCall, Bool.false_eq_true] at he
+    exact k.ended_call g rfl
+  | false =>
+    have ka : Tracked (s.arrive i) i.held := k.input i _ he (held_brought i s.log _)
+    have grow : ∀ {n m : Nat} {t t' : State} {h h' : Option Held}, Act i n m t h t' h' →
+        .input i ∈ t.log → .input i ∈ t'.log := fun a h => by
+      obtain ⟨es, hl, -⟩ := a.returns
+      exact hl ▸ List.mem_append_left _ h
+    have hl : .input i ∈ (s.arrive i).log := by simp [arrive]
+    refine (g.take_ind (P := fun t h => Tracked t h ∧ .input i ∈ t.log) c fresh
+      (fun _ => ⟨ka, hl⟩) ?_
+      fun g _ p a => ⟨p.1.act g.sound g.queued (fun _ => p.2) he a, grow a p.2⟩).1
+    intro d w n m t h hi _ a _
+    subst hi
+    exact ⟨ka.act (g.sound.arrive _ _) (g.queued.arrive _ _) (fun _ => hl) he a, grow a hl⟩
+
 theorem Tracked.step (k : Tracked s none) (g : Good s) (c : i.Counted) :
     Tracked (s.step i) none := by
-  have settled : ∀ {t : State}, Good t → Tracked t none → Tracked t.settle none := fun gt p =>
-    gt.settle_held p fun g p a => p.act g.sound g.queued (by simp) rfl a
   rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨fresh, h⟩ <;> rw [h]
   · have he : i.endsCall = false := by cases i <;> simp_all [Input.ticket, Input.endsCall]
     have hi : ∀ d, i ≠ .written d := by rintro d rfl; simp [Input.ticket] at ht
     have g' := g.input c s.ticket (.inr hi) (Nat.le_refl _)
     exact (k.input i s.ticket he (by simp)).act (i := i) g'.sound g'.queued (by simp) he
       (.refused .usedTicket)
-  · refine settled (g.take c fresh) ?_
-    cases he : i.endsCall with
-    | true =>
-      cases i <;> simp only [Input.endsCall, Bool.false_eq_true] at he
-      exact k.ended_call g rfl
-    | false =>
-      have ka : Tracked (s.arrive i) i.held := k.input i _ he (held_brought i s.log _)
-      have grow : ∀ {n m : Nat} {t t' : State} {h h' : Option Held}, Act i n m t h t' h' →
-          .input i ∈ t.log → .input i ∈ t'.log := fun a h => by
-        obtain ⟨es, hl, -⟩ := a.returns
-        exact hl ▸ List.mem_append_left _ h
-      have hl : .input i ∈ (s.arrive i).log := by simp [arrive]
-      refine (g.take_ind (P := fun t h => Tracked t h ∧ .input i ∈ t.log) c fresh
-        (fun _ => ⟨ka, hl⟩) ?_
-        fun g _ p a => ⟨p.1.act g.sound g.queued (fun _ => p.2) he a, grow a p.2⟩).1
-      intro d w n m t h hi _ a _
-      subst hi
-      exact ⟨ka.act (g.sound.arrive _ _) (g.queued.arrive _ _) (fun _ => hl) he a, grow a hl⟩
+  · exact (g.take c fresh).settle_held (k.take g c fresh) fun g p a =>
+      p.act g.sound g.queued (by simp) rfl a
 
 theorem Tracked.new (keepParked : Bool) : Tracked (.new keepParked) none where
   sourced := by constructor <;> simp [State.new]

@@ -60,7 +60,10 @@ kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean).
 | An interrupt answered `Reported` is in the write acknowledged right before, with an answer to every open call, and is reported once | `interrupt_reported` |
 | A call is started when the durable journal leaves it open, and while it does not run | `call_starts` |
 | A result written for a call is what it returned after `StartCall`, or the kernel's own, or in a message the agent pushed or was seeded with, and the call does not run then. The journal holds at most one for each tool use | `call_results` |
+| The calls that run at any time are of one dispatch, and no more than its `max`, or one if that is 0. Parked calls count. They start in the order of their tool uses, with none left out and none twice | `calls_limited`, `calls_in_order` |
+| Deliveries are numbered from 1 as they are queued and are taken in that order, each once. `Ready` is said only while one is there to take | `deliveries_in_order` |
 | Once the driver has answered all it was asked for and the policy has returned, the agent never wrote anything or is over. While the policy runs, only one that waits for input and interrupts not yet reported lack an answer, and after a stop none | `nothing_stalls` |
+| After a stop or a failed write no chain and no call starts | `nothing_starts` |
 | After a stop the kernel asks for a bounded number of things: at most 26 for each input before it, one for each call that runs, and one for each operation or record that is requested later | `asks_bounded` |
 
 `nothing_stalls` and `asks_bounded` together are the progress of a stopped agent. Each thing the
@@ -122,7 +125,10 @@ reaches it.
 | `Machine/Owed.lean`, `Machine/Answers.lean` | The tickets the kernel has yet to answer, and why each is answered once |
 | `Machine/Reports.lean` | The interrupts the kernel has yet to report, and what is written with a report |
 | `Machine/Calls.lean` | Which calls run, and where their results come from |
+| `Machine/Limit.lean` | How many calls run at a time, and in which order they start |
+| `Machine/Deliveries.lean` | How deliveries are numbered and taken |
 | `Machine/Settled.lean`, `Machine/Chains.lean`, `Machine/Due.lean`, `Machine/Rests.lean` | What a step leaves waiting, and why the driver was asked for each of these |
+| `Machine/Starts.lean` | Why nothing starts after a stop or a failed write |
 | `Machine/Winds.lean`, `Machine/Ends.lean` | How much the kernel may still ask for after a stop |
 | `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |

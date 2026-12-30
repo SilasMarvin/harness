@@ -218,15 +218,17 @@ theorem closed_act (o : InOrder s) (k : Sound s) (a : Act i n m s h s' h')
        change ∀ c ∈ s.calls, _
        simp [hc]; done)
 
-/-- A write for call `id` is durable, and the calls started are still the first open ones. -/
-theorem InOrder.called (o : InOrder s) (q : Queued s) (k : Sound s)
+/-- A write for call `id` is durable. The calls started are still the first open ones, and those
+that have yet to start are the same. -/
+theorem InOrder.called (o : InOrder s) (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     (hp : ∀ c ∈ s.history.parked, c ∈ s.history.opened) {after : St} {id : Nat} {op : Option Nat}
     (hw : s.writing = some ⟨after, .call id op⟩) (hh : s.halted = false) :
     (∀ c ∈ lessWrite s.calls id, c.cut = false) ∧
-      (lessWrite s.calls id).map (·.id) <+: after.opened := by
+      ∀ rest, s.calls.map (·.id) ++ rest = s.history.opened →
+        (lessWrite s.calls id).map (·.id) ++ rest = after.opened := by
   have hf : s.failed = false := by simp [halted] at hh; exact hh.1.1.1
-  obtain ⟨h1, rest, h2⟩ := o.first hh
-  refine ⟨fun c hc => ?_, ?_⟩
+  obtain ⟨h1, -⟩ := o.first hh
+  refine ⟨fun c hc => ?_, fun rest h2 => ?_⟩
   · obtain ⟨d, hd, rfl, -⟩ := mem_lessWrite.mp hc
     have := h1 d hd
     split <;> exact this
@@ -291,12 +293,17 @@ theorem InOrder.called (o : InOrder s) (q : Queued s) (k : Sound s)
   · have h6 : after.opened = s.history.opened := h6
     rw [ids (fun _ => true) (by simp [h6, h5]), h6,
       List.filter_eq_self.mpr fun _ _ => rfl]
-    exact ⟨rest, h2⟩
+    exact h2
   · have h6 : after.opened = St.without s.history.opened id := h6
+    have h13 := k.writesCalled id op (by simp [thens, hw])
+    have h14 : id ∉ rest := fun h => by
+      rw [← h2, List.nodup_append] at hn
+      exact hn.2.2 _ h13 _ h rfl
     rw [ids (· ≠ id) (by simp [h6, mem_without]), h6, ← h2]
-    simp [St.without]
+    simp only [St.without, List.filter_append]
+    rw [List.filter_eq_self (l := rest) |>.mpr fun x hx => by simp; rintro rfl; exact h14 hx]
 
-theorem first_act (o : InOrder s) (q : Queued s) (k : Sound s)
+theorem first_act (o : InOrder s) (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     (hp : ∀ c ∈ s.history.parked, c ∈ s.history.opened) (a : Act i n m s h s' h')
     (hh : s'.halted = false) :
     (∀ c ∈ s'.calls, c.cut = false) ∧ s'.calls.map (·.id) <+: s'.history.opened := by
@@ -320,7 +327,9 @@ theorem first_act (o : InOrder s) (q : Queued s) (k : Sound s)
   have k4 := k.recording
   have k5 := k.callEnded
   acts a
-  case called => exact o.called q k hp ‹s.writing = some _› hh
+  case called =>
+    obtain ⟨h1, h2⟩ := o.called q k hn hp ‹s.writing = some _› hh
+    exact ⟨h1, (k1 hh).2.imp fun rest => h2 rest⟩
   case startOne =>
     have hr := ‹s.history.opened = _›
     obtain ⟨h1, -⟩ := k1 hh
@@ -358,9 +367,9 @@ theorem first_act (o : InOrder s) (q : Queued s) (k : Sound s)
     | (exfalso; simp_all [Then.isStart]; done)
     | grind [isEngaged, canBeInterrupted, Then.inDispatch, Then.isRecord, Halts]
 
-theorem InOrder.act (o : InOrder s) (q : Queued s) (k : Sound s)
+theorem InOrder.act (o : InOrder s) (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     (hp : ∀ c ∈ s.history.parked, c ∈ s.history.opened) (a : Act i n m s h s' h') : InOrder s' :=
-  ⟨closed_act o k a, first_act o q k hp a⟩
+  ⟨closed_act o k a, first_act o q k hn hp a⟩
 
 end State
 end Machine

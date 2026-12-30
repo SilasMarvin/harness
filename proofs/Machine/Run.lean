@@ -79,7 +79,7 @@ theorem Good.answer (k : Good s) {d : Written} {u : State} {n m : Nat} {h h' : O
         (k.given_arrive c).act a ks.new_writing, ?_,
         Queued.act (s := s.arrive (.written d)) (k.queued.arrive _ _) ks k.distinct a,
         InOrder.act (s := s.arrive (.written d)) (k.inOrder.arrive _ _) (k.queued.arrive _ _) ks
-          k.parkedOpen a,
+          k.distinct k.parkedOpen a,
         Apart.act (s := s.arrive (.written d)) (k.apart.arrive _ (Stale.grows hs)) ks a⟩
     exact k.journaled.imp fun _ j => (j.answer hw d _).act a ks.new_writing hu
 

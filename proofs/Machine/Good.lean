@@ -54,7 +54,7 @@ theorem Fair.act (k : Fair s) (a : Act i n m s h s' h') : Fair s' where
   journaled := k.journaled.elim fun _ j =>
     (j.act k.counted k.given a k.sound).imp fun _ h => h.1
   queued := k.queued.act k.sound k.distinct a
-  inOrder := k.inOrder.act k.queued k.sound k.parkedOpen a
+  inOrder := k.inOrder.act k.queued k.sound k.distinct k.parkedOpen a
   apart := k.apart.act k.sound a
 
 theorem Fair.acts (k : Fair s) (a : Acts i n m s h s' h') : Fair s' := by

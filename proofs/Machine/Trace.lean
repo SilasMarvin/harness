@@ -147,6 +147,21 @@ def running (log : List Event) : List (Nat × Nat) := log.foldl (init := []) fun
   | .input (.callEnded dispatch call _) => calls.filter (· ≠ (dispatch, call))
   | _ => calls
 
+/-- The calls that `dispatch` started, oldest first. -/
+def started (dispatch : Nat) (log : List Event) : List Nat := log.filterMap fun
+  | .effect (.startCall other call) => if other = dispatch then some call else none
+  | _ => none
+
+/-- How many deliveries were queued. -/
+def queued (log : List Event) : Nat := log.countP fun
+  | .effect (.queued _) => true
+  | _ => false
+
+/-- How many deliveries were taken. -/
+def taken (log : List Event) : Nat := log.countP fun
+  | .effect (.reply _ (.ok (.took _))) => true
+  | _ => false
+
 /-- The input brings the message `m` under the ticket `op`: with a request, or as what its chain
 returned. -/
 inductive Input.Brings (op : Nat) (m : Msg) : Input → Prop

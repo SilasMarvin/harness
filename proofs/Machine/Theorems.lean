@@ -1,11 +1,14 @@
 import History.Theorems
 import Machine.Answers
 import Machine.Calls
+import Machine.Deliveries
 import Machine.Ends
 import Machine.Finishes
+import Machine.Limit
 import Machine.Refine.Step
 import Machine.Reports
 import Machine.Rests
+import Machine.Starts
 
 /-!
 # The state machine keeps its promises
@@ -313,7 +316,52 @@ theorem call_results (r : Run keepParked run g) (b : Bounded (View.log run)) :
   rw [e] at h
   exact History.one_result (past := later base ++ past) (by simpa [Extends] using h) h1 h2
 
-/-! ## 8. Progress -/
+/-- The calls that run at any time are those of one dispatch, and no more than it allows, which is
+one at least. A parked call counts. -/
+theorem calls_limited (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} (e : View.log run = past ++ rest) : running past = [] ∨ ∃ dispatch max,
+      asked past dispatch = some (.dispatch max) ∧ (∀ x ∈ running past, x.1 = dispatch) ∧
+        (running past).length ≤ Nat.max 1 max := by
+  obtain ⟨-, -, -, -, -, base, -, l⟩ := (r.model (P := fun s => s.Listing) b (.new _)
+    fun _ _ k c p => p.step k.good c)
+  exact l.within past rest (by simpa using e)
+
+/-- The calls of a dispatch start once each, in the order of their tool uses and with none left out:
+they are the first of those that were open when the dispatch started one. -/
+theorem calls_in_order (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧ ∀ dispatch, started dispatch (View.log run) = [] ∨
+      ∃ before call rest, View.log run = before ++ .effect (.startCall dispatch call) :: rest ∧
+        started dispatch before = [] ∧ (started dispatch (View.log run)).Nodup ∧
+          started dispatch (View.log run) <+:
+            History.openCalls (origin base) (later base ++ durable before) := by
+  obtain ⟨-, -, -, -, -, base, j, l⟩ := (r.model (P := fun s => s.Listing) b (.new _)
+    fun _ _ k c p => p.step k.good c)
+  refine ⟨base, by simpa using j.continues, fun d => ?_⟩
+  by_cases h : started d (View.log run) = []
+  · exact .inl h
+  · obtain ⟨calls, ⟨before, call, rest, h1, h2, rfl, h4⟩, h3⟩ := l.lists d (by simpa using h)
+    exact .inr ⟨before, call, rest, by simpa using h1, h2, by simpa using h3.sublist.nodup h4,
+      by simpa using h3⟩
+
+/-! ## 8. Deliveries -/
+
+/-- The deliveries queued are numbered 1, 2, 3 and so on. They are taken in that order, each once
+and after it was queued. A wait is told that input is ready only while one is there to take. -/
+theorem deliveries_in_order (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    (∀ past delivery rest, View.log run = past ++ .effect (.queued delivery) :: rest →
+      delivery = queued past + 1) ∧
+    (∀ past op delivery rest,
+      View.log run = past ++ .effect (.reply op (.ok (.took delivery))) :: rest →
+        delivery = taken past + 1 ∧ delivery ≤ queued past) ∧
+    ∀ past op rest, View.log run = past ++ .effect (.reply op (.ok .ready)) :: rest →
+      taken past < queued past := by
+  have k := ((r.model (P := fun s => s.Numbered) b (.new _)
+    fun _ _ k c p => p.step k.good c)).2.delivered
+  simp only [Refine.between_log] at k
+  exact ⟨fun past _ rest e => k past _ rest e, fun past _ _ rest e => k past _ rest e,
+    fun past _ rest e => k past _ rest e⟩
+
+/-! ## 9. Progress -/
 
 /-- Once the driver has answered all it was asked for, the kernel waits for nothing but the policy.
 If the policy does not run either, the agent never began to, or is over. And an unanswered ticket is
@@ -359,6 +407,16 @@ theorem nothing_stalls (r : Run keepParked run g) (b : Bounded (View.log run))
         exact ⟨_, by simpa using h, .inl ⟨how, rfl⟩⟩
       · obtain ⟨i, h, h'⟩ := o.interrupts op hi
         exact ⟨i, by simpa using h, .inr h'⟩
+
+/-- No chain and no call starts once a stop is recorded or a write has failed. -/
+theorem nothing_starts (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {effect : Effect} (e : View.log run = past ++ .effect effect :: rest)
+    (h : (∃ op, effect = .run op) ∨ ∃ dispatch call, effect = .startCall dispatch call) :
+    recorded past = none ∧ ¬ Failed past := by
+  have k := (r.model (P := fun s => s.Ordered ∧ s.Begins) b ⟨.new _, .new _⟩
+    fun _ _ k c p => ⟨p.1.step k.good c, p.2.step p.1 k.good c⟩).2.2
+  refine k.begins past _ rest (by simpa using e) ?_
+  rcases h with ⟨op, rfl⟩ | ⟨d, c, rfl⟩ <;> rfl
 
 /-- After a stop is recorded the kernel asks the driver for no more than this: a constant for each
 input before the stop, one thing for each call that runs, and one for each operation or record that
