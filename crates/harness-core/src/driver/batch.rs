@@ -537,6 +537,10 @@ mod tests {
             (Entry::Unparked(9), Source::Agent),
             (Entry::Spawned { resumed: false }, Source::Agent),
         ];
+        let reply = Arc::new(Message::assistant("sampled"));
+        let sample = Body::Sample(Outcome::new(reply, StopReason::EndTurn, Usage::default()));
+        cx.driver().inner.lock().given.insert(8, [sample].into());
+        let missing = missing.into_iter().chain([(Entry::Record, Source::Given(8))]);
         for (entry, source) in missing {
             let item = Item { entry, source };
             let made = cx.driver().with(|inner, after| inner.batch(vec![item.clone()], after));

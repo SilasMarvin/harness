@@ -101,9 +101,10 @@ impl Journal for FailsMarks {
     }
 }
 
-/// The write of a dropped sample's reply is never made, as the one before it fails.
+/// The writes of the dropped samples' replies are never made, as the one before them fails once the
+/// policy has returned.
 #[tokio::test]
-async fn a_sample_whose_record_is_lost_fails_before_the_finish() {
+async fn samples_whose_records_are_lost_fail_in_order_before_the_finish() {
     let (memory, gate) = (Arc::new(MemoryJournal::new()), Gate::new());
     let journal = FailsMarks { memory: memory.clone(), gate: gate.clone() };
     let harness = Harness::builder(Arc::new(journal)).build();
@@ -115,19 +116,31 @@ async fn a_sample_whose_record_is_lost_fails_before_the_finish() {
             let cx = session.cx().clone();
             let record = tokio::spawn(async move { cx.record(&Mark).await });
             gate.reached().await;
-            assert!(common::drop_after(20, session.sample(request)).await.is_none());
-            gate.open();
-            assert!(record.await.unwrap().is_err());
+            for _ in 0..4 {
+                assert!(common::drop_after(20, session.sample(request.clone())).await.is_none());
+            }
+            tokio::spawn(async move {
+                common::yields().await;
+                gate.open();
+                assert!(record.await.unwrap().is_err());
+            });
             done()
         }
         .boxed()
     });
-    let agent = Agent::new(provider([Step::text("sampled")]), policy);
+    let agent = Agent::new(provider((0..4).map(|_| Step::text("sampled"))), policy);
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert!(matches!(handle.join().await, Err(Error::Journal(_))));
     harness.shutdown().await;
-    let seen = tags(&mut events).await;
-    assert_eq!(seen[seen.len() - 2..], ["model_call_failed", "agent_finished"], "{seen:?}");
+    let (mut failed, mut last) = (Vec::new(), None);
+    while let Ok(event) = events.recv().await {
+        if let Event::ModelCallFailed(call) = &*event {
+            failed.push(call.call);
+        }
+        last = Some(event);
+    }
+    assert_eq!(failed, [1, 2, 3, 4]);
+    assert_eq!(last.unwrap().tag(), "agent_finished");
 }
 
 /// A policy that drops an interrupted call while its report waits behind another write and lets the
