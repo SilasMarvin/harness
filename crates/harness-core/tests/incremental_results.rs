@@ -757,7 +757,10 @@ async fn a_dispatch_dropped_between_results_keeps_them_and_answers_the_rest() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     harness.shutdown().await;
-    assert_eq!(*gated.calls.lock().unwrap(), ["fast", "slow"]);
+    let mut calls = gated.calls.lock().unwrap().clone();
+    // They start at the same time.
+    calls.sort_unstable();
+    assert_eq!(calls, ["fast", "slow"]);
     let history = &provider.requests()[1].messages;
     check_tool_pairing(history).unwrap();
     assert_eq!(

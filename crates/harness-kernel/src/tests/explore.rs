@@ -106,6 +106,22 @@ fn a_dispatch_with_parks() {
     explore("parks", &dispatching(true, 2), menu, 6);
 }
 
+/// Whatever the policy does after it drops a dispatch finds every call answered.
+#[test]
+fn operations_after_a_dropped_dispatch_with_parks() {
+    let menu = Menu {
+        ops: true,
+        samples: true,
+        overlap: true,
+        dispatch: &[1],
+        stops: &[Cause::ShutDown],
+        ..Menu::default()
+    };
+    let mut world = dispatching(true, 2);
+    play(&mut world, [Input::Park { op: 3, dispatch: 2, call: 1 }, DURABLE, Input::Drop(2)]);
+    explore("after a dropped dispatch", &world, menu, 5);
+}
+
 #[test]
 fn a_dispatch_whose_calls_record() {
     let menu = Menu {
