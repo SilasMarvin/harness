@@ -15,8 +15,8 @@ past, by what applied then, and `A` holds of what passed since. -/
 def Reasoned (A : List Event → Prop) (log : List Event) (t : Nat) (q : Request) (r : Reply) :
     Prop :=
   q.isWrite = true ∧ r.isOwn = true ∨ q.isWrite = false ∧ ∃ before after, log = before ++ after ∧
-    (ChainEnded before t ∨ (CallsEnded before t ∨ TurnCame before t) ∧ RecordAloft before ∧
-      A after) ∧ Names before t r
+    (ChainEnded before t ∨ (CallsEnded before t ∨ TurnCame before t ∧ r ≠ .ok .completed) ∧
+      RecordAloft before ∧ A after) ∧ Names before t r
 
 theorem Reasoned.append {A B : List Event → Prop} {log es : List Event} {t : Nat} {q : Request}
     {r : Reply} (k : Reasoned A log t q r) (f : ∀ after, A after → B (after ++ es)) :
@@ -55,7 +55,8 @@ def Verdict (past : List Event) (t : Nat) (q : Request) (r : Reply) : Prop :=
     r = .error .closed ∧ (JustAsked past t q ∨ .input .returned ∈ past) ∨
     r = .error .journal ∧ Failed past ∨
     ¬ Failed past ∧ (Reasoned (Concludes t) past t q r ∨
-      (∃ max, q = .dispatch max) ∧ (∀ call, .effect (.startCall t call) ∉ past) ∧ r.isOwn = true)
+      (∃ max, q = .dispatch max) ∧ (∀ call, .effect (.startCall t call) ∉ past) ∧
+        r = .ok .completed)
 
 namespace State
 
@@ -69,11 +70,15 @@ def AskedFor (b : Nat → Option Input) (t : Nat) (P : Request → Prop) : Prop 
 def Due (i : Input) (s : State) (x : Held) (q : Request) : Prop :=
   s.phase ≠ .over ∧ (i.ends x.op ∧ ChainEnded s.log x.op ∧ q.isWrite = false ∧ x.request = none ∨
     i.goesOn = true ∧ s.op = .none ∧ x.by_ = none ∧ RecordAloft s.log ∧
-      (x.request = none ∧ q.isWrite = false ∧ (CallsEnded s.log x.op ∨ TurnCame s.log x.op) ∨
+      (x.request = none ∧ q.isWrite = false ∧ (CallsEnded s.log x.op ∨
+        TurnCame s.log x.op ∧ (s.failed = true ∨ s.stop ≠ none ∨ s.interrupt ≠ none)) ∨
         x.request = some q ∧ TurnCame s.log x.op))
 
 /-- What was decided, and what the log says of each reply. -/
 structure Decides (i : Input) (s : State) (h : Option Held) : Prop where
+  still : ∀ w, s.writing = some w → w.next.isRecord = true → w.after.opened = s.history.opened
+  found : ∀ t max, s.op = .dispatch t max → s.dropped = false →
+    (∃ call, .effect (.startCall t call) ∈ s.log) ∨ s.calls = [] ∧ s.history.opened ≠ []
   fallen : Failed s.log → i.fails = true ∨ s.failed = true ∨ s.phase = .over
   lost : s.failed = true → ∀ w, s.writing = some w → w.next = .finished
   op : ∀ t, s.op.ticket = some t → s.op ≠ .writing t → s.dropped = false →
@@ -116,19 +121,28 @@ theorem Due.reports {x : Held} {q : Request} (d : s.Due i x q) : i.reports = tru
 
 theorem Due.reasoned {A : List Event → Prop} {x : Held} {q : Request} {r : Reply}
     (d : s.Due i x q) (hA : s.op = .none → A []) (hq : q.isWrite = false)
-    (hn : Names s.log x.op r) : Reasoned A s.log x.op q r := by
+    (hn : Names s.log x.op r) (hc : r = .ok .completed → i.goesOn = false ∨
+      s.failed = false ∧ s.stop = none ∧ s.interrupt = none ∧ x.request = none) :
+    Reasoned A s.log x.op q r := by
   refine .inr ⟨hq, s.log, [], by simp, ?_, hn⟩
-  rcases d.2 with ⟨-, h, -⟩ | ⟨-, h1, -, h2, ⟨-, -, h3⟩ | ⟨-, h3⟩⟩
+  rcases d.2 with ⟨-, h, -⟩ | ⟨hg, h1, -, h2, ⟨-, -, h3⟩ | ⟨h4, h3⟩⟩
   · exact .inl h
-  · exact .inr ⟨h3, h2, hA h1⟩
-  · exact .inr ⟨.inr h3, h2, hA h1⟩
+  · refine .inr ⟨h3.imp id fun h => ⟨h.1, fun hr => ?_⟩, h2, hA h1⟩
+    rcases hc hr with h5 | ⟨h5, h6, h7, -⟩
+    · simp [hg] at h5
+    · simp [h5, h6, h7] at h
+  · refine .inr ⟨.inr ⟨h3, fun hr => ?_⟩, h2, hA h1⟩
+    rcases hc hr with h5 | ⟨-, -, -, h5⟩
+    · simp [hg] at h5
+    · simp [h4] at h5
 
 theorem concludes_nil (t : Nat) : Concludes t [] := .inl (by simp)
 
 /-- What is told of an operation whose end is decided now. -/
 theorem Due.verdict {x : Held} {q : Request} {r : Reply} (d : s.Due i x q) (w : Within i s h)
     (k : Decides i s h) (hb : brought s.log x.op = some (.begin x.op q))
-    (hj : s.Judges x.request r) : Verdict s.log x.op q r := by
+    (hj : s.Judges x.request r) (ht : r = .ok .completed → s.Through i x) :
+    Verdict s.log x.op q r := by
   have hr := d.reports
   rcases hj with ⟨hf, rfl⟩ | ⟨hf, hj⟩
   · exact .inr (.inr (.inl ⟨rfl, w.failure hf⟩))
@@ -144,18 +158,35 @@ theorem Due.verdict {x : Held} {q : Request} {r : Reply} (d : s.Due i x q) (w : 
     · exact h1
     · exact h1
     · rw [h1] at h; cases q <;> simp [Request.isAside, Request.isWrite] at h ⊢
-  rcases hj with ⟨cause, hs, rfl, ha⟩ | ⟨ho, ha | ⟨hs, hi, hop⟩⟩
-  · exact .inl (now (kind ha) (.stop (w.placing.stop ▸ hs)))
+  have found : ∀ max, x.request = some (.dispatch max) → r = .ok .completed →
+      (∃ max, q = .dispatch max) ∧ (∀ call, .effect (.startCall x.op call) ∉ s.log) ∧
+        r = .ok .completed := fun max ha hr => by
+    rcases d.2 with ⟨-, -, -, h1⟩ | ⟨-, -, -, -, ⟨h1, -, -⟩ | ⟨h1, h2⟩⟩
+    · simp [h1] at ha
+    · simp [h1] at ha
+    · exact ⟨⟨max, Option.some.inj (h1.symm.trans ha)⟩, h2.2.1, hr⟩
+  rcases hj with ⟨cause, hs, rfl, ha⟩ | ⟨ho, ha | ⟨⟨max, ha⟩, rfl⟩ | ⟨-, hs, hi, hop⟩⟩
+  · exact .inl (now (kind ha) (.stop (w.placing.stop ▸ hs)) (by simp))
   · rcases d.2 with ⟨-, -, -, h1⟩ | ⟨-, -, -, -, ⟨h1, -, -⟩ | ⟨h1, h2⟩⟩
     · simp [h1] at ha
     · simp [h1] at ha
     · rw [h1] at ha
-      cases q <;> simp [Request.isAside] at ha
-      · exact .inl (.inl ⟨rfl, ho⟩)
-      · exact .inl (.inl ⟨rfl, ho⟩)
-      · exact .inr ⟨⟨_, rfl⟩, h2.2.1, ho⟩
+      exact .inl (.inl ⟨by simpa using ha, ho⟩)
+  · exact .inr (found max ha rfl)
   · cases hq : q.isWrite
-    · exact .inl (now hq (.own (w.placing.stop ▸ hs) (w.accepted_none hr hop hi) ho))
+    · by_cases hx : (∃ max, x.request = some (.dispatch max)) ∧ r = .ok .completed
+      · exact .inr (found _ hx.1.choose_spec hx.2)
+      refine .inl (now hq (.own (w.placing.stop ▸ hs) (w.accepted_none hr hop hi) ho)
+        fun h => ?_)
+      cases ht h with
+      | started h2 | context h2 => rw [h2]; exact .inl rfl
+      | calls _ h2 => exact .inr ⟨hf, hs, hi, h2⟩
+      | dispatch _ h2 => exact absurd ⟨⟨_, h2⟩, h⟩ hx
+      | push _ h2 =>
+        rcases d.2 with ⟨-, -, -, h1⟩ | ⟨-, -, -, -, ⟨h1, -, -⟩ | ⟨h1, -⟩⟩
+        · simp [h1] at h2
+        · simp [h1] at h2
+        · cases h1.symm.trans h2; cases hq
     · exact .inl (.inl ⟨hq, ho⟩)
 
 theorem Verdict.append {past es : List Event} {t : Nat} {q : Request} {r : Reply}
@@ -244,9 +275,9 @@ theorem Puts.reasoned {A : List Event → Prop} {t : Nat} {r : Reply} (u : s.Put
     subst ht
     refine (held _ hx hr).imp id fun ⟨q, hq, d⟩ => ⟨q, hq, ?_⟩
     cases hw : q.isWrite
-    · refine d.reasoned (fun _ => hA (by simp [ho])) hw ?_
-      rcases hc with ⟨h1, h2⟩ | hc
-      · exact .own (w.placing.stop ▸ h1) (w.accepted_none hr ho h2) rfl
+    · rcases hc with ⟨h1, h2, h3⟩ | hc
+      · exact d.reasoned (fun _ => hA (by simp [ho])) hw
+          (.own (w.placing.stop ▸ h1) (w.accepted_none hr ho h2) rfl) fun _ => .inl h3
       · obtain ⟨q', h1, h2⟩ := (Option.any_eq_true _ _).mp hc
         rw [w.request hx hq h1, hw] at h2; cases h2
     · exact .inl ⟨hw, rfl⟩
@@ -259,6 +290,7 @@ theorem Puts.reasoned {A : List Event → Prop} {t : Nat} {r : Reply} (u : s.Put
         exact ⟨_, w.known.accepts w.ledger (.inl (by rw [h1]; rfl))⟩
       · exact ⟨y, w.known.accepts w.ledger (.inr (w.sound.reports h1))⟩
     refine d.reasoned (fun h => hA (by simp [h])) ?_ (.interrupt (w.placing.stop ▸ hs) (.inl ha))
+      (by simp)
     rcases d.2 with ⟨-, -, h1, -⟩ | ⟨-, h2, -, -, ⟨-, h1, -⟩ | ⟨h1, -⟩⟩
     · exact h1
     · exact h1
@@ -269,7 +301,8 @@ theorem Puts.reasoned {A : List Event → Prop} {t : Nat} {r : Reply} (u : s.Put
     obtain ⟨q, h1, h2⟩ := k.op t (by simp [ho, Op.ticket]) (by simp [ho]) hd
     obtain ⟨tu, tr⟩ := more hg
     obtain ⟨h3, h4⟩ := w.dispatched tu tr ho hd hc
-    exact .inr ⟨q, h1, .inr ⟨h2, s.log, [], by simp, .inr ⟨h3, h4, hA (by simp [ho])⟩,
+    exact .inr ⟨q, h1, .inr ⟨h2, s.log, [], by simp,
+      .inr ⟨h3.imp id fun h => ⟨h, by simp⟩, h4, hA (by simp [ho])⟩,
       .stop (w.placing.stop ▸ hs)⟩⟩
 
 theorem Answers.replied (k : Answers s h) {t : Nat} (ht : t ∈ replies s.log) :
@@ -334,7 +367,7 @@ theorem Decides.log_act (k : Decides i s h) (w : Within i s h) (w' : Within i s'
       · rcases h3 with rfl | rfl <;> cases h2
     · obtain rfl : q' = q := by simpa using h3.symm.trans hj
       rcases h2 with h2 | ⟨rfl, h4, h5, h6, h7⟩
-      · exact d.verdict w k hj (h2.judged (d.2.symm.imp (·.1) (·.1)))
+      · exact d.verdict w k hj (h2.judged (d.2.symm.imp (·.1) (·.1))) h2.through
       · obtain ⟨a, h7⟩ := Option.isSome_iff_exists.mp h7
         have hq : q'.isWrite = false := by
           rcases d.2 with ⟨-, -, h1, -⟩ | ⟨-, -, h1, -⟩
@@ -347,7 +380,7 @@ theorem Decides.log_act (k : Decides i s h) (w : Within i s h) (w' : Within i s'
           · exact d.1 h
         exact .inr (.inr (.inr ⟨nf, .inl (d.reasoned (fun _ => concludes_nil _) hq
           (.interrupt (w.placing.stop ▸ h6)
-            (.inr ((w.ledger.linked.held ⟨h6, h5⟩ x hx).1 a h7))))⟩))
+            (.inr ((w.ledger.linked.held ⟨h6, h5⟩ x hx).1 a h7))) (by simp))⟩))
   · have nf : ¬ Failed s.log := fun h => by
       rcases k.fallen h with h | h | h
       · cases h

@@ -175,7 +175,7 @@ theorem Decides.last_act (k : Decides i s h) (a : Act i n m s h s' h') :
   case writeLast c =>
     refine snoc fun _ => ?_
     cases c with
-    | push h1 => exact isLast_give h1
+    | push _ h1 => exact isLast_give h1
     | checkpoint => constructor <;> simp [carryOn]
     | reply => constructor <;> simp
   case report => exact snoc fun _ => isLast_report
@@ -286,13 +286,25 @@ theorem Decides.held_act (k : Decides i s h) (w : Within i s h)
     split at hx <;> cases hx
     exact .inr (.inr (.inl hi))
   case dropRunning hi _ _ => cases hx; exact .inr (.inr (.inl (.inl hi)))
-  case dispatched op max hg ho hc hd =>
+  case dispatched op max hg ho hc hd hh =>
     cases hx
     obtain ⟨tu, tr, -⟩ := more hg
     obtain ⟨h1, h2⟩ := w.dispatched tu tr ho hd hc
     obtain ⟨q, h3, h4⟩ := k.op op (by simp [ho, Op.ticket]) (by simp [ho]) hd
-    exact .inr (.inr (.inr ⟨q, h3, over (.inl (by simp [ho])),
-      .inr ⟨hg, rfl, rfl, h2, .inl ⟨rfl, h4, h1⟩⟩⟩))
+    refine .inr (.inr (.inr ⟨q, h3, over (.inl (by simp [ho])),
+      .inr ⟨hg, rfl, rfl, h2, .inl ⟨rfl, h4, h1.imp id fun h1 => ⟨h1, ?_⟩⟩⟩⟩))
+    show s.failed = true ∨ s.stop ≠ none ∨ s.interrupt ≠ none
+    cases hf : s.halted with
+    | false =>
+      rcases k.found op max ho hd with ⟨c, h⟩ | ⟨-, h⟩
+      · exact absurd h (h1.2.1 c)
+      · exact absurd (hh hf) h
+    | true =>
+      simp only [halted, hd, Bool.or_false, Bool.or_eq_true, Option.isSome_iff_ne_none] at hf
+      rcases hf with (h | h) | h
+      · exact .inl h
+      · exact .inr (.inl h)
+      · exact .inr (.inr h)
   case started op next _ hn _ hw =>
     cases hx
     refine .inl (w.placed.thens next (by simp [thens, hw]) op ?_).noBegin
@@ -307,6 +319,54 @@ theorem _root_.Machine.Act.loses (a : Act i n m s h s' h') (d : i.fails = false 
   acts a
   all_goals first | exact k | grind [Input.fails]
 
+theorem Decides.still_act (k : Decides i s h) (g : Sound s) (a : Act i n m s h s' h') :
+    ∀ w, s'.writing = some w → w.next.isRecord = true → w.after.opened = s'.history.opened := by
+  have k1 := k.still
+  have k2 := g.records
+  have k3 : ∀ w, s.writing = some w → s.phase = .new → False := fun w hw hp => by
+    have := g.phase
+    rw [hp] at this
+    simpa [thens, hw] using this.2.1
+  clear k g
+  acts a
+  case write hw hq ha =>
+    intro w h1 h2
+    cases h1
+    obtain ⟨source, h3⟩ := k2 _ (by rw [hq]; exact List.mem_cons_self ..) h2
+    simp only [afterAll, h3, List.map_cons, List.map_nil, St.all, St.next] at ha
+    cases ha; rfl
+  all_goals first | exact k1 | grind
+
+theorem Decides.found_act (k : Decides i s h) (g : Sound s) (a : Act i n m s h s' h') :
+    ∀ t max, s'.op = .dispatch t max → s'.dropped = false →
+      (∃ call, .effect (.startCall t call) ∈ s'.log) ∨ s'.calls = [] ∧ s'.history.opened ≠ [] := by
+  have k1 : ∀ t max, s.op = .dispatch t max → s.dropped = false →
+      (∃ call, .effect (.startCall t call) ∈ s'.log) ∨ s.calls = [] ∧ s.history.opened ≠ [] := by
+    obtain ⟨es, hl, -⟩ := a.returns
+    exact fun t max h1 h2 => (k.found t max h1 h2).imp
+      (fun ⟨c, h⟩ => ⟨c, hl ▸ List.mem_append_left _ h⟩) id
+  have k2 := k.still
+  have k6 : ∀ t max, s.op = .dispatch t max → s.phase = .running ∨ s.phase = .finishing :=
+    fun t max h => g.phase_of (by simp [h])
+  have k3 : ∀ t max, s.op = .dispatch t max → s.calls = [] → ∀ w, s.writing = some w →
+      w.next.isRecord = true := fun t max ho hc w hw =>
+    g.records_only (g.phase_of (by simp [ho])) (by simp [ho, ending]) hc _ (by simp [thens, hw])
+  have k4 : s.op = .none → s.calls = [] := fun h => g.no_calls (by simp [h])
+  have k5 : ∀ w, s.writing = some w → (∀ op r l, w.next = .done op r l → s.op = .writing op) ∧
+      ∀ op, w.next = .reported op → s.op = .reporting op := fun w hw =>
+    ⟨fun op r l h => g.done op r l (by simp [thens, hw, h]),
+      fun op h => g.reported op (by simp [thens, hw, h])⟩
+  clear k g
+  intro t max ho hd
+  acts a
+  case startOne hop _ _ _ _ =>
+    cases ho.symm.trans hop
+    exact .inl ⟨_, List.mem_append_right _ (List.mem_singleton.mpr rfl)⟩
+  all_goals first
+    | exact k1 t max ho hd
+    | grind [Free, Then.isRecord, lessWrite]
+    | exact .inl ((k1 t max ho hd).resolve_right (by simp [*]))
+
 theorem Decides.act (k : Decides i s h) (w : Within i s h) (w' : Within i s' h')
     (more : i.goesOn = true → Turns s h ∧ Tracked s h ∧ Turns s' h')
     (hi : i ≠ .deliver → ∃ past rest, s.log = past ++ .input i :: rest ∧ ∀ e ∈ rest, e.isEffect)
@@ -314,9 +374,9 @@ theorem Decides.act (k : Decides i s h) (w : Within i s h) (w' : Within i s' h')
   obtain ⟨es, hl, he⟩ := a.returns
   have hb : brought s'.log = brought s.log := by rw [hl]; exact funext (brought_effects he)
   have more' := fun h => And.intro (more h).1 (more h).2.1
-  refine ⟨fun hf => ?_, ?_, hb ▸ k.op_act w.placed a, hb ▸ k.samples_act w.placed a,
-    fun t ht hc => ?_, k.held_act w more a, k.last_act a, k.sampled_act w a,
-    k.queue_act w more' a, k.writing_act w more' a, k.log_act w w' hi a⟩
+  refine ⟨k.still_act w.sound a, k.found_act w.sound a, fun hf => ?_, ?_, hb ▸ k.op_act w.placed a,
+    hb ▸ k.samples_act w.placed a, fun t ht hc => ?_, k.held_act w more a, k.last_act a,
+    k.sampled_act w a, k.queue_act w more' a, k.writing_act w more' a, k.log_act w w' hi a⟩
   · rw [hl, failed_effects he] at hf
     exact (k.fallen hf).imp id (.imp a.fails (a.over w.sound))
   · exact a.loses w.drained k.lost

@@ -55,10 +55,36 @@ def RecordAloft (log : List Event) : Prop :=
 
 /-- What the reply to `op` says was decided once `before` had passed, and `after` is what passed
 from then on until the reply: the chain of `op` ended, or its calls did and what they returned is
-durable, or its turn came and it started nothing. -/
-def Decided (before after : List Event) (op : Nat) : Prop :=
-  ChainEnded before op ∨ (CallsEnded before op ∨ TurnCame before op) ∧
-    RecordAloft before ∧ Concludes op after
+durable, or its turn came and it started nothing. In the last case it is not told `Completed`. -/
+def Decided (before after : List Event) (op : Nat) (reply : Reply) : Prop :=
+  ChainEnded before op ∨
+    (CallsEnded before op ∨ TurnCame before op ∧ reply ≠ .ok .completed) ∧
+      RecordAloft before ∧ Concludes op after
+
+/-- A call was open in the journal when the turn of `op` came. `base` is the journal the agent
+continues. -/
+def FoundOpen (base : List Entry) (log : List Event) (op : Nat) : Prop := ∃ before after,
+  log = before ++ after ∧ TurnCame before op ∧
+    openCalls (origin base) (later base ++ durable before) ≠ []
+
+/-- An operation before `op` was dropped, and none but samples has begun since, so what it left may
+still be written. -/
+def Leaving (log : List Event) (op : Nat) : Prop := ∃ earlier < op,
+  .input (.drop earlier) ∈ log ∧ ∀ next, earlier < next → ∀ request, Operation log next request →
+    request ≠ .sample → ∀ event ∈ log, ¬ event.Begins next
+
+/-- The write of `items` after `before` answers no call for `op`: it answers none, or it is the
+report of an interrupt, or an operation before `op` left it. -/
+def Spares (before : List Event) (items : List Item) (op : Nat) : Prop :=
+  (∀ item ∈ items, ∀ call, ¬ item.entry.answers call) ∨
+    (∃ item ∈ items, ∃ note, item.entry = .interrupted note) ∨ Leaving before op
+
+/-- No call is open in the journal, nor was one when the turn of `op` came: what was written since
+then answered none for `op`. -/
+structure FoundNone (base : List Entry) (log : List Event) (op : Nat) : Prop where
+  closed : openCalls (origin base) (later base ++ durable log) = []
+  since : ∀ before items rest, log = before ++ .effect (.write items) :: rest →
+    IsOperation before op → TurnCame before op → Spares before items op
 
 /-- The operation `op` was asked for with the last input of `log`. -/
 def JustAsked (log : List Event) (op : Nat) (request : Request) : Prop := ∃ past rest,

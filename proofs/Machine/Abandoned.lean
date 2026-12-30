@@ -121,9 +121,9 @@ theorem Shuts.writing_act (k : Shuts D s h) (q : Queued s) (g : Sound s)
     cases h1
     have hm := kh _ rfl h2
     cases hx with
-    | push h7 => exact absurd hm h7
+    | push _ h7 => exact absurd hm h7
     | checkpoint => exact checkpoint_shuts (all_one h6)
-    | reply h7 => simp [hm] at h7
+    | reply _ h7 => simp [hm] at h7
   case answerOpen op max r _ ho hc' hf hs _ =>
     intro d h1 h2 h3 h4 last hc
     obtain ⟨u, h5, h6⟩ := chain_append hc

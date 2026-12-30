@@ -96,7 +96,7 @@ theorem note_results {msg : Msg} (h : checkNote (some msg) = .ok ()) : msg.resul
 
 /-- What the kernel answers itself, or was given. -/
 theorem sourced_checked {x : Held} {items : List Item} {landed : Bool}
-    (c : Checked s x items landed) (b : s.Brought x) : ∀ y ∈ items, ∀ call,
+    (c : Checked i s x items landed) (b : s.Brought x) : ∀ y ∈ items, ∀ call,
       y.entry.answers call → ResultFrom s.log call y.source := by
   have given : ∀ m ∈ x.messages, ∀ call ∈ m.results, ResultFrom s.log call (.given x.op) :=
     fun m hm call hc => (b m hm).elim fun _ k => .given k.1 k.2 hc
@@ -106,7 +106,7 @@ theorem sourced_checked {x : Held} {items : List Item} {landed : Bool}
     obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hy
     exact given m hm call hc
   | checkpoint => intro y hy call hc; cases List.mem_singleton.mp hy; exact hc.elim
-  | reply hm => intro y hy call hc; cases List.mem_singleton.mp hy; exact given _ hm call hc
+  | reply _ hm => intro y hy call hc; cases List.mem_singleton.mp hy; exact given _ hm call hc
 
 theorem sourced_give {x : Held} (b : s.Brought x) : ∀ y ∈ give x.op x.messages, ∀ call,
     y.entry.answers call → ResultFrom s.log call y.source := by

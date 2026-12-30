@@ -9,9 +9,6 @@ namespace Machine
 
 open History
 
-/-- The ticket was brought for an operation, and the kernel took it. -/
-def IsOperation (log : List Event) (t : Nat) : Prop := ∃ request, Operation log t request
-
 /-- Both are samples, and the chain of `a` was started, or `a` was answered. -/
 def Beneath (log past : List Event) (a t : Nat) : Prop :=
   Operation log a .sample ∧ Operation log t .sample ∧

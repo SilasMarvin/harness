@@ -31,7 +31,9 @@ theorem Decides.extend (k : Decides .deliver s none) {es : List Event} (hl : u.l
     (hr : ∀ t r, .effect (.reply t r) ∈ es → NoBegin (brought s.log) t)
     (queue : u.queue = s.queue) (writing : u.writing = s.writing)
     (dropped : u.dropped = s.dropped) (telling : u.telling = s.telling)
-    (failed : u.failed = s.failed) (phase : u.phase = s.phase)
+    (failed : u.failed = s.failed) (phase : u.phase = s.phase) (history : u.history = s.history)
+    (calls : s.calls = [] → u.calls = [])
+    (dispatch : ∀ t max, u.op = .dispatch t max → s.op = .dispatch t max)
     (op : ∀ t, u.op.ticket = some t → u.op ≠ .writing t →
       s.op.ticket = some t ∧ s.op ≠ .writing t)
     (samples : ∀ x ∈ u.samples, ∃ y ∈ s.samples, y.op = x.op)
@@ -42,9 +44,13 @@ theorem Decides.extend (k : Decides .deliver s none) {es : List Event} (hl : u.l
   have said : ∀ {v t r}, u.Says v t r → s.Says v t r := by
     unfold Says; rw [dropped, telling]; exact fun h => h
   have thens : u.thens = s.thens := by simp only [State.thens, queue, writing]
-  refine ⟨fun h => ?_, ?_, fun t h1 h2 h3 => ?_, fun x hx => ?_, ended,
+  refine ⟨by rw [writing, history]; exact k.still, fun t max h1 h2 => ?_, fun h => ?_, ?_,
+    fun t h1 h2 h3 => ?_, fun x hx => ?_, ended,
     fun x hx => (held x hx).imp id .inl, queue ▸ k.last, fun t ht => ?_, fun v hv t r hs => ?_,
     fun v hv t r hs => ?_, fun past t r rest hs => ?_⟩
+  · rw [hl, history]
+    exact (k.found t max (dispatch t max h1) (dropped ▸ h2)).imp
+      (fun ⟨c, h⟩ => ⟨c, List.mem_append_left _ h⟩) fun h => ⟨calls h.1, h.2⟩
   · rw [failed, phase]
     exact (fallen h).imp id fun h => (k.fallen h).resolve_left (by simp [Input.fails])
   · rw [failed, writing]; exact k.lost
@@ -78,8 +84,8 @@ theorem failed_snoc {log : List Event} {i : Input} (h : Failed (log ++ [.input i
 theorem Decides.arrive (k : Decides .deliver s none) (o : Outside s) (c : Chained s)
     (hs : ¬ s.Stale i) : Decides i (s.arrive i) i.held := by
   refine k.extend (es := [.input i]) rfl (by simp [Event.isMute]) (by simp) rfl rfl rfl rfl rfl rfl
-    (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩) failed_snoc (fun t ht hc => ?_)
-    fun x hx => ?_
+    rfl id (fun _ _ h => h) (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩) failed_snoc
+    (fun t ht hc => ?_) fun x hx => ?_
   · rcases hc with hc | ⟨x, hx, -⟩
     · exact ⟨s.log, i, [], rfl, by simp, c.chains t hc, ht⟩
     · cases i <;> first | exact ht.elim | cases hx
@@ -143,8 +149,8 @@ theorem Decides.meet (k : Decides .deliver s none) (o : Outside s) (hs : ¬ s.St
   have hf : i.fails = false := by cases i <;> first | rfl | cases hi
   have ka : Decides .deliver (s.arrive i) none := by
     refine k.extend (es := [.input i]) rfl (by simp [Event.isMute]) (by simp) rfl rfl rfl rfl rfl
-      rfl (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩) (fun h => .inr ?_)
-      (fun t ht => ht.elim) (by simp)
+      rfl rfl id (fun _ _ h => h) (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩)
+      (fun h => .inr ?_) (fun t ht => ht.elim) (by simp)
     exact (failed_snoc h).resolve_left (by simp [hf])
   have back : ∀ {es : List Event}, (∀ e ∈ es, e.isEffect) → Failed ((s.arrive i).log ++ es) →
       Input.deliver.fails = true ∨ Failed (s.arrive i).log := fun he h =>
@@ -152,39 +158,47 @@ theorem Decides.meet (k : Decides .deliver s none) (o : Outside s) (hs : ¬ s.St
   cases a with
   | @told op r ht hr =>
     refine ka.extend (es := [.effect (.reply op r)]) rfl (by simp [Event.isMute]) ?_ rfl rfl rfl
-      rfl rfl rfl (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩)
+      rfl rfl rfl rfl id (fun _ _ h => h) (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩)
       (back (by simp [Event.isEffect])) (fun t ht => ht.elim) (by simp)
     intro t r' h
     obtain ⟨rfl, rfl⟩ : t = op ∧ r' = r := by simpa using h
     exact ⟨i, own t ht, by rintro q rfl; cases hi⟩
   | noted =>
     exact ka.extend (es := []) (by simp) (by simp) (by simp) rfl rfl rfl rfl rfl rfl
-      (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩) (fun h => .inr h)
+      rfl id (fun _ _ h => h) (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩) (fun h => .inr h)
       (fun t ht => ht.elim) (by simp)
   | accepted =>
     simp only [abort, abortSamples, abortOp, abortCalls_eq, sayAll, List.append_assoc]
-    refine ka.extend rfl ?_ ?_ rfl rfl rfl rfl rfl rfl ?_ ?_ (back ?_) (fun t ht => ht.elim)
-      (by simp)
+    refine ka.extend rfl ?_ ?_ rfl rfl rfl rfl rfl rfl rfl ?_ ?_ ?_ ?_ (back ?_)
+      (fun t ht => ht.elim) (by simp)
     · grind [Event.isMute]
+    · grind
+    · intro h; grind
     · grind
     · grind [Op.ticket]
     · grind
     · grind [Event.isEffect]
 
-theorem Concluding.take (k : Concluding s) (g : Good s) (c : i.Counted) (hs : ¬ s.Stale i) :
-    Decides .deliver ((s.arrive i).take i) none := by
+theorem Concluding.arrive (k : Concluding s) (hs : ¬ s.Stale i) :
+    Weighs i (s.arrive i) i.held := by
   have o := k.turning.outside
-  by_cases hi : i.isInterrupt = true
-  · exact k.decides.meet o hs hi (take_met _ hi)
-  simp only [Bool.not_eq_true] at hi
-  refine ((o.take_ind (P := Weighs i) g c hs hi ⟨fun _ => ⟨s.log, [], rfl, by simp⟩, fun hg => ?_,
-    k.decides.arrive o k.chained hs⟩ fun w w' _ p a => p.act w w' a).2.decides).turn
-      (o.ordered.take g c hs).disciplined.failed
+  refine ⟨fun _ => ⟨s.log, [], rfl, by simp⟩, fun hg => ?_, k.decides.arrive o k.chained hs⟩
   have hh : i.held = none := by cases i <;> first | rfl | cases hg
   rw [hh]
   exact ⟨fun x hx => (k.turning.samples x hx).append _,
     k.turning.turns.input o.ledger.answers i (Stale.grows hs),
     k.tracked.input i _ (by cases i <;> first | rfl | cases hg) (by simp)⟩
+
+theorem Concluding.take (k : Concluding s) (g : Good s) (c : i.Counted) (hs : ¬ s.Stale i) :
+    Weighs .deliver ((s.arrive i).take i) none := by
+  have o := k.turning.outside
+  refine ⟨by simp, fun _ => ⟨k.turning.samples.take o g c hs, k.turning.take g c hs,
+    k.tracked.take g c hs⟩, ?_⟩
+  by_cases hi : i.isInterrupt = true
+  · exact k.decides.meet o hs hi (take_met _ hi)
+  simp only [Bool.not_eq_true] at hi
+  exact ((o.take_ind (P := Weighs i) g c hs hi (k.arrive hs) fun w w' _ p a =>
+    p.act w w' a).2.decides).turn (o.ordered.take g c hs).disciplined.failed
 
 theorem Concluding.step (k : Concluding s) (g : Good s) (c : i.Counted) :
     Concluding (s.step i) := by
@@ -193,16 +207,13 @@ theorem Concluding.step (k : Concluding s) (g : Good s) (c : i.Counted) :
   rcases step_eq s i with ⟨⟨op, ht, hop⟩, h⟩ | ⟨hs, h⟩ <;> rw [h]
   · refine k.decides.extend (es := [.input i, .effect (.refused .usedTicket)])
       (by simp [say]) (by simp [Event.isMute]) (by simp) rfl rfl rfl rfl rfl rfl
-      (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩) (fun h => .inr ?_)
-      (fun t ht => ht.elim) (by simp)
+      rfl id (fun _ _ h => h) (fun t h1 h2 => ⟨h1, h2⟩) (fun x hx => ⟨x, hx, rfl⟩)
+      (fun h => .inr ?_) (fun t ht => ht.elim) (by simp)
     have h : Failed ((s.log ++ [.input i]) ++ [.effect (.refused .usedTicket)]) := h
     refine (failed_snoc ((failed_effects (by simp [Event.isEffect])).mp h)).resolve_left ?_
     cases i <;> simp [Input.ticket, Input.fails] at ht ⊢
-  · have hd := k.take g c hs
-    have ht : Tracked ((s.arrive i).take i) none := k.tracked.take g c hs
-    exact (((o.take g c hs).settle_ind (P := Weighs .deliver) (g.take c hs)
-      (o.ordered.take g c hs) ⟨by simp, fun _ => ⟨k.turning.samples.take o g c hs,
-        k.turning.take g c hs, ht⟩, hd⟩ fun w w' p a => p.act w w' a).2).decides
+  · exact (((o.take g c hs).settle_ind (P := Weighs .deliver) (g.take c hs)
+      (o.ordered.take g c hs) (k.take g c hs) fun w w' p a => p.act w w' a).2).decides
 
 end State
 end Machine

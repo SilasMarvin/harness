@@ -4,7 +4,7 @@ import Machine.Before
 import Machine.Calls
 import Machine.Carried
 import Machine.Cleared
-import Machine.Concluding
+import Machine.Founded
 import Machine.Deliveries
 import Machine.Ends
 import Machine.Finishes
@@ -797,29 +797,39 @@ theorem dropped_reply_answers_first (r : Run keepParked run g) (b : Bounded (Vie
       fun k => k past items mid call rfl ⟨reply, h, hc⟩
   · exact absurd ⟨_, h, by simp, rfl⟩ (h1.2 (.effect (.write items)) (h2 ▸ by simp))
 
-/-- What the reply to an operation says. It is one of these:
+/-- What the reply to an operation says. `base` is the journal the agent continues. The reply is
+one of these:
 
 - `Dropped`, once the policy dropped the operation or returned.
 - `Closed`, if it is refused as it is asked for, or the policy returned.
 - `Journal`, if a write failed, and then none of the following.
-- Its own result, if it is a push, a checkpoint, or a dispatch that started no call.
-- Of the stop, the interrupt and its own result the first that applied when its end was decided.
-  Nothing that came after that changes the reply, but for a failed write. -/
-theorem reply_names (r : Run keepParked run g) (b : Bounded (View.log run))
-    {past rest : List Event} {op : Nat} {reply : Reply} {request : Request}
-    (e : View.log run = past ++ .effect (.reply op reply) :: rest)
-    (o : Operation (View.log run) op request) :
-    reply = .error .dropped ∧ (.input (.drop op) ∈ past ∨ .input .returned ∈ past) ∨
-    reply = .error .closed ∧ (JustAsked past op request ∨ .input .returned ∈ past) ∨
-    reply = .error .journal ∧ Failed past ∨
-    ¬ Failed past ∧
-      (request.isWrite = true ∧ reply.isOwn = true ∨
-      (∃ max, request = .dispatch max) ∧ (∀ call, .effect (.startCall op call) ∉ past) ∧
-        reply.isOwn = true ∨
-      ∃ before after, past = before ++ after ∧ Decided before after op ∧
-        Names before op reply) := by
-  have k := (r.model (P := State.Concluding) b (.new _) fun _ _ k c p => p.step k.good c).2
-  have h := k.decides.log past op reply rest (by simpa using e)
+- Its own result, if it is a push or a checkpoint.
+- `Completed`, if it is a dispatch that found no call open.
+- Of the stop, the interrupt and its own result the first that applied when its end was decided. A
+  dispatch gets this only if a call was open in the journal when its turn came, whether or not it
+  started one.
+
+So a push, a checkpoint, and a dispatch that found no call open are never told `Stopped` or
+`Interrupted`. Nothing that came after the end was decided changes the reply, but for a failed
+write. -/
+theorem reply_names (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧ ∀ (past rest : List Event) (op : Nat) (reply : Reply)
+      (request : Request), View.log run = past ++ .effect (.reply op reply) :: rest →
+      Operation (View.log run) op request →
+      reply = .error .dropped ∧ (.input (.drop op) ∈ past ∨ .input .returned ∈ past) ∨
+      reply = .error .closed ∧ (JustAsked past op request ∨ .input .returned ∈ past) ∨
+      reply = .error .journal ∧ Failed past ∨
+      ¬ Failed past ∧
+        (request.isWrite = true ∧ reply.isOwn = true ∨
+        (∃ max, request = .dispatch max) ∧ reply = .ok .completed ∧
+          (∀ call, .effect (.startCall op call) ∉ past) ∧ FoundNone base past op ∨
+        request.isWrite = false ∧ (∀ max, request = .dispatch max → FoundOpen base past op) ∧
+          ∃ before after, past = before ++ after ∧ Decided before after op reply ∧
+            Names before op reply) := by
+  have k := (r.model (P := State.Founding) b (.new _) fun _ _ k c p => p.step k.good c).2
+  obtain ⟨base, j, f⟩ := k.founds
+  refine ⟨base, by simpa using j.continues, fun past rest op reply request e o => ?_⟩
+  have h := k.concluding.decides.log past op reply rest (by simpa using e)
   have back : ∀ {j : Input}, brought past op = some j → j = .begin op request := fun h => by
     have := o.1
     rw [e, brought_more h] at this
@@ -827,12 +837,44 @@ theorem reply_names (r : Run keepParked run g) (b : Bounded (View.log run))
   rcases h with ⟨j, h1, h2⟩ | ⟨q, h1, h⟩
   · exact absurd (back h1) (h2 request)
   obtain rfl : q = request := by simpa using back h1
-  rcases h with h | h | h | ⟨nf, h | h⟩
+  rcases h with h | h | h | ⟨nf, h⟩
   · exact .inl h
   · exact .inr (.inl h)
   · exact .inr (.inr (.inl h))
-  · refine .inr (.inr (.inr ⟨nf, ?_⟩))
-    exact h.imp id fun h => .inr h.2
-  · exact .inr (.inr (.inr ⟨nf, .inr (.inl h)⟩))
+  refine .inr (.inr (.inr ⟨nf, ?_⟩))
+  have found := fun max (hq : q = .dispatch max) =>
+    f.log past op reply rest max (by simpa using e) (hq ▸ h1)
+  have unrun : ∀ max, q = .dispatch max → .effect (.run op) ∉ past := fun max hq hr => by
+    have := f.unrun (t := op) (max := max) (by simpa [e] using .inl hr)
+    exact this (by simpa [hq] using o.1)
+  have named : ∀ {log : List Event} {t : Nat} {r : Reply}, Names log t r →
+      r ≠ .error .dropped ∧ r ≠ .error .closed ∧ r ≠ .error .journal := fun h => by
+    cases h with
+    | own _ _ h => refine ⟨?_, ?_, ?_⟩ <;> rintro rfl <;> cases h
+    | _ => simp
+  have started : ∀ {before after : List Event} {t : Nat}, past = before ++ after →
+      CallsEnded before t → ∃ call, .effect (.startCall t call) ∈ past := fun h k =>
+    k.1.imp fun _ hc => h ▸ List.mem_append_left _ hc
+  rcases h with (⟨h1, h2⟩ | ⟨h1, before, after, h2, h3, h4⟩) | ⟨⟨max, hq⟩, h1, rfl⟩
+  · exact .inl ⟨h1, h2⟩
+  · by_cases hq : ∃ max, q = .dispatch max
+    · obtain ⟨max, hq⟩ := hq
+      rcases found max hq with h | h | h | ⟨h5, -⟩ | ⟨h, h5, -⟩
+      · exact absurd h (named h4).1
+      · exact absurd h (named h4).2.1
+      · exact absurd h (named h4).2.2
+      · exact .inr (.inr ⟨h1, fun max' h => h5, before, after, h2, h3, h4⟩)
+      · exfalso
+        rcases h3 with h3 | ⟨h3 | ⟨-, h3⟩, -⟩
+        · exact unrun max hq (h2 ▸ List.mem_append_left _ h3.ran)
+        · obtain ⟨c, hc⟩ := started h2 h3; exact h5 c hc
+        · exact h3 h
+    · exact .inr (.inr ⟨h1, fun max h => absurd ⟨max, h⟩ hq, before, after, h2, h3, h4⟩)
+  · rcases found max hq with h | h | h | ⟨-, h2⟩ | ⟨-, h2, h3⟩
+    · cases h
+    · cases h
+    · cases h
+    · obtain ⟨c, hc⟩ := h2 rfl; exact absurd hc (h1 c)
+    · exact .inr (.inl ⟨⟨max, hq⟩, rfl, h2, h3⟩)
 
 end Machine

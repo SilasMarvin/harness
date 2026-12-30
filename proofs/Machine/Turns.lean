@@ -12,6 +12,8 @@ open History
 def Operation (log : List Event) (op : Nat) (request : Request) : Prop :=
   brought log op = some (.begin op request) ∧ op ∈ admitted log
 
+def IsOperation (log : List Event) (op : Nat) : Prop := ∃ request, Operation log op request
+
 /-- The item is written for the operation `op`: a message it brought or returned, what it had said
 when it was cut, or what one of its calls returned. A record is not: that of a sample's usage may be
 written long after the sample. -/

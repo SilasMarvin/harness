@@ -103,7 +103,8 @@ theorem _root_.Machine.Act.speaks (a : Act i n m s h s' h') (p : Placed (brought
 /-- The write that an action queues, or that it lets another wait for, will answer `t` with `r`. -/
 inductive Puts (i : Input) (s : State) (h : Option Held) (t : Nat) : Reply → Prop
   | own {x : Held} : h = some x → x.op = t → i.reports = true → s.op = .none →
-    s.stop = none ∧ s.interrupt = none ∨ x.request.any Request.isWrite = true →
+    s.stop = none ∧ s.interrupt = none ∧ i.goesOn = false ∨
+      x.request.any Request.isWrite = true →
     Puts i s h t (.ok .completed)
   | interrupt {x : Held} : h = some x → x.op = t → i.reports = true → s.stop = none →
     s.op = .none ∧ s.interrupt.isSome ∧ x.request.any Request.isAside = false ∨
@@ -149,8 +150,17 @@ theorem _root_.Machine.Act.defers (a : Act i n m s h s' h') (g : Sound s) {u : T
     cases i <;> first | rfl | exact h.elim
   unfold Says at *
   acts a
-  case writeLast hi _ hs' _ _ ho _ _ _ =>
+  case writeLast x _ _ hi _ hs' _ _ ho _ _ c =>
     have hd : s.dropped = false := by grind
+    have hc : s.stop = none ∧ s.interrupt = none ∧ i.goesOn = false ∨
+        x.request.any Request.isWrite = true := by
+      rcases hs' with ⟨h1, h2⟩ | h
+      · cases c with
+        | push h3 => exact .inr (by rw [h3]; rfl)
+        | checkpoint h3 =>
+          exact h3.symm.imp (fun h => ⟨h1, h2, by rw [h]; rfl⟩) fun h => by rw [h]; rfl
+        | reply h3 => exact .inl ⟨h1, h2, by rw [h3]; rfl⟩
+      · exact .inr h.1
     have hr : i.reports = true := hi.elim (fun h => reports h.2) (ends _)
     refine ⟨fun h => ?_, fun h => .inl ⟨h, hs⟩⟩
     rw [List.map_append, List.mem_append] at h
@@ -159,7 +169,7 @@ theorem _root_.Machine.Act.defers (a : Act i n m s h s' h') (g : Sound s) {u : T
     subst h
     rcases hs with ⟨⟨l, h⟩, -⟩ | ⟨⟨_, h⟩, -⟩
     · cases h
-      exact ⟨.own rfl rfl hr ho (hs'.imp id (·.1)), trivial⟩
+      exact ⟨.own rfl rfl hr ho hc, trivial⟩
     · cases h
   case report hr hb _ _ hs' ho hd hx _ =>
     have ht : s.telling = [] := by

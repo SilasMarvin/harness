@@ -132,9 +132,9 @@ theorem shape_finish (s : State) (cause : Option Cause) : Shape .finished
   · exact plain_answers s
 
 theorem shape_checked {held : Held} {items : List Item} {landed : Bool} {op : Nat} {r : Reply}
-    (c : Checked s held items landed) : Shape (.done op r landed) (items.map (·.entry)) := by
+    (c : Checked i s held items landed) : Shape (.done op r landed) (items.map (·.entry)) := by
   cases c with
-  | push h1 => exact ⟨by simpa [give] using h1, plain_give _ _⟩
+  | push _ h1 => exact ⟨by simpa [give] using h1, plain_give _ _⟩
   | checkpoint => exact ⟨by simp, by simp [carryOn, Plain]⟩
   | reply => exact ⟨by simp, by simp [Plain]⟩
 
@@ -311,9 +311,9 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     have ho : s.op = .none := ‹_›
     refine q.adds k hf (quiet (.inl hp) (by simp [ho, ending]) (none_of ho)) (none_of ho) ?_
     cases c with
-    | push _ hc => exact ⟨_, all_give hc⟩
-    | checkpoint hc => exact ⟨_, by simp only [Write.entries, List.map_cons, St.all, hc]; rfl⟩
-    | reply _ hc => exact ⟨_, by simp only [Write.entries, List.map_cons, St.all, hc]; rfl⟩
+    | push _ _ hc => exact ⟨_, all_give hc⟩
+    | checkpoint _ hc => exact ⟨_, by simp only [Write.entries, List.map_cons, St.all, hc]; rfl⟩
+    | reply _ _ hc => exact ⟨_, by simp only [Write.entries, List.map_cons, St.all, hc]; rfl⟩
   case report x text _ _ hp hf _ ho _ hx ht =>
     refine q.adds k hf (quiet (.inl hp) (by simp [ho, ending]) (none_of ho)) (none_of ho) ?_
     exact (report_legal x _ text hn (q.noted x hx) ht).imp fun _ h => h.1

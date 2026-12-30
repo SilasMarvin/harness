@@ -71,7 +71,7 @@ theorem report_isOf {t : Nat} {x : Interrupt} {text : Bool} {item : Item}
     subst hi; exact absurd h.2 id
 
 theorem checked_isOf {t : Nat} {x : Held} {items : List Item} {landed : Bool} {item : Item}
-    (c : Checked s x items landed) (hi : item ∈ items) (h : item.IsOf t) : x.op = t := by
+    (c : Checked i s x items landed) (hi : item ∈ items) (h : item.IsOf t) : x.op = t := by
   cases c
   · exact give_isOf hi h
   · simp at hi; subst hi; exact h.2

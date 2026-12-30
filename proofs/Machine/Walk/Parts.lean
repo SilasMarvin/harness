@@ -66,27 +66,30 @@ theorem walk_dropped {op : Nat} {ms : List Msg} {b : Option Nat} (hi : i.drops =
 /-- The turn of the operation came, or it is over. -/
 theorem walk_judged {op : Nat} {ms : List Msg} {b : Option Nat} {r : Reply} (hr : r.plain = true)
     (hi : i.goesOn = true ∨ i.ends op)
-    (hp : r = .ok .completed → s.phase ≠ .new ∧ s.phase ≠ .starting) (hj : s.Judges q r) :
+    (hp : r = .ok .completed → s.phase ≠ .new ∧ s.phase ≠ .starting)
+    (ht : r = .ok .completed → s.Through i ⟨op, ms, q, b⟩) (hj : s.Judges q r) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op r) none :=
-  (Act.tell r hr (.judge hi hp hj)).one
+  (Act.tell r hr (.judge hi hp ht hj)).one
 
 /-- `Closed` answers what the input asks for, but no wait for input that would miss an interrupt. -/
 theorem walk_closed {op : Nat} {ms : List Msg} {b : Option Nat} (hi : i.ticket = some op)
     (hc : ¬ s.Missed i op) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.error .closed)) none :=
-  (Act.tell _ rfl (.of (fun _ => ⟨hi, hc⟩) (by simp) (by simp) (.inr ⟨rfl, by simp [hi]⟩))).one
+  (Act.tell _ rfl (.of (fun _ => ⟨hi, hc⟩) (by simp) (by simp) (by simp)
+    (.inr ⟨rfl, by simp [hi]⟩))).one
 
-/-- `Completed` is said once the agent runs. -/
+/-- `Completed` is said of a start once the agent runs. -/
 theorem walk_completed {op : Nat} {ms : List Msg} {b : Option Nat}
-    (hp : s.phase ≠ .new ∧ s.phase ≠ .starting) (hi : i.decides op = false) :
-    Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.ok .completed)) none :=
-  (Act.tell _ rfl (.of (by simp) (fun _ => hp) (by simp) (.inl hi))).one
+    (hp : s.phase ≠ .new ∧ s.phase ≠ .starting) (hi : i = .written .durable) :
+    Acts i 0 0 s (some ⟨op, ms, none, b⟩) (s.tell op (.ok .completed)) none :=
+  (Act.tell _ rfl (.of (by simp) (fun _ => hp) (fun _ => .started hi rfl) (by simp)
+    (.inl (by rw [hi]; rfl)))).one
 
 /-- `Ignored` answers the interrupt that the input brought. -/
 theorem walk_ignored {op : Nat} {ms : List Msg} {b : Option Nat} (hi : i.isInterrupt = true)
     (ht : i.ticket = some op) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.ok .ignored)) none :=
-  (Act.tell _ rfl (.of (by simp) (by simp) (fun _ => ⟨hi, ht⟩)
+  (Act.tell _ rfl (.of (by simp) (by simp) (by simp) (fun _ => ⟨hi, ht⟩)
     (.inl (by cases i <;> simp [Input.isInterrupt] at hi; all_goals rfl)))).one
 
 theorem walk_abort {cause : Cause} (hc : s.Halts cause) : Acts i 0 0 s none (s.abort cause) none :=
