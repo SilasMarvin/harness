@@ -12,8 +12,8 @@ categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
 harness-core         = { workspace = true }
+harness-provider-http = { workspace = true }
 futures              = { workspace = true }
-async-stream         = { workspace = true }
 serde                = { workspace = true, features = ["derive"] }
 serde_json           = { workspace = true }
 reqwest              = { workspace = true }
@@ -24,4 +24,4 @@ harness-testing      = { workspace = true }
 anyhow               = { workspace = true }
 hegel                = { workspace = true }
 serde_json           = { workspace = true, features = ["preserve_order"] }
-tokio                = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio                = { workspace = true, features = ["macros", "net", "rt"] }

@@ -1,0 +1,23 @@
+[package]
+name = "harness-provider-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "The HTTP half of a harness-core provider: sends a request and reads the reply the server streams back."
+readme = "README.md"
+keywords = ["llm", "agent", "ai", "sse", "streaming"]
+categories = ["asynchronous", "web-programming::http-client"]
+
+[dependencies]
+harness-core = { workspace = true }
+futures      = { workspace = true }
+async-stream = { workspace = true }
+httpdate     = { workspace = true }
+reqwest      = { workspace = true }
+serde_json   = { workspace = true }
+
+[dev-dependencies]
+hegel = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }

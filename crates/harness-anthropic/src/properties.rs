@@ -22,15 +22,13 @@ use harness_core::StopReason;
 use harness_core::Thinking;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
+use harness_provider_http::Reader;
 use hegel::TestCase;
 use hegel::generators as gs;
 use serde_json::Value;
 use serde_json::json;
 
 use crate::Anthropic;
-use crate::reader::Reader;
-use crate::reader::Reply as _;
-use crate::reader::Room;
 use crate::streaming::Reply;
 
 const STOP_REASONS: [&str; 8] = [
@@ -226,7 +224,10 @@ fn check(events: Vec<ProviderEvent>) -> Option<(Message, StopReason)> {
     for tool_use in message.tool_uses() {
         assert!(!tool_use.id.is_empty() && !tool_use.name.is_empty(), "{tool_use:?}");
         assert!(ids.insert(&tool_use.id), "two tool uses have the id {}", tool_use.id);
-        assert!(tool_use.input.is_object(), "{tool_use:?}");
+        // An input that is not an object is text that does not hold one.
+        let raw = tool_use.input.as_str().map(serde_json::from_str::<Value>);
+        let text = raw.is_some_and(|json| !json.is_ok_and(|json| json.is_object()));
+        assert!(tool_use.input.is_object() || text, "{tool_use:?}");
     }
     assert!(finished(&stop) || ids.is_empty(), "{stop} with {ids:?}");
     Some((message, stop))
@@ -305,8 +306,12 @@ fn events_in_any_order_give_what_they_say_or_an_error(tc: TestCase) {
     }
     let uses: Vec<Value> = of("tool_use")
         .map(|(block, json)| match json.as_str() {
-            "" => block["input"].clone(),
-            json => serde_json::from_str(json).unwrap(),
+            "" if block["input"].is_object() => block["input"].clone(),
+            "" => json!(block["input"].to_string()),
+            json => match serde_json::from_str(json) {
+                Ok(input @ Value::Object(_)) => input,
+                _ => json!(json),
+            },
         })
         .collect();
     let got: Vec<Value> = message.tool_uses().iter().map(|t| t.input.clone()).collect();
@@ -328,39 +333,6 @@ fn damaged_bytes_never_panic(tc: TestCase) {
     }
     let cuts = draw_cuts(&tc, bytes.len());
     check(read(&bytes, &cuts));
-}
-
-#[test]
-fn a_reply_that_never_ends_runs_out_of_room() {
-    let start = |i: usize, block: Value| {
-        json!({"type": "content_block_start", "index": i, "content_block": block}).to_string()
-    };
-    let delta = |delta: Value| {
-        json!({"type": "content_block_delta", "index": 0, "delta": delta}).to_string()
-    };
-    let tool = json!({"type": "tool_use", "id": "a", "name": "f", "input": {}});
-    let other = json!({"type": "server_tool_use", "id": "a", "name": "f"});
-    let input = delta(json!({"type": "input_json_delta", "partial_json": " "}));
-    for (block, endless) in [
-        (json!({"type": "text", "text": ""}), delta(json!({"type": "text_delta", "text": "x"}))),
-        (
-            json!({"type": "thinking", "thinking": ""}),
-            delta(json!({"type": "thinking_delta", "thinking": "x"})),
-        ),
-        (tool, input.clone()),
-        (other, input),
-    ] {
-        let mut reply = Reply::with_room(Room::of(1000));
-        let mut read = |event: &str| reply.read(event, &mut Vec::new());
-        read(r#"{"type":"message_start","message":{}}"#).unwrap();
-        read(&start(0, block)).unwrap();
-        assert!((0..1000).any(|_| read(&endless).is_err()), "{endless}");
-    }
-    let mut reply = Reply::with_room(Room::of(1000));
-    let mut read = |event: &str| reply.read(event, &mut Vec::new());
-    read(r#"{"type":"message_start","message":{}}"#).unwrap();
-    let text = json!({"type": "text", "text": ""});
-    assert!((0..1000).any(|i| read(&start(i, text.clone())).is_err()));
 }
 
 /// Any block, holding `mark` once.

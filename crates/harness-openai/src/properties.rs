@@ -21,15 +21,13 @@ use harness_core::StopReason;
 use harness_core::Thinking;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
+use harness_provider_http::Reader;
 use hegel::TestCase;
 use hegel::generators as gs;
 use serde_json::Value;
 use serde_json::json;
 
 use crate::OpenAI;
-use crate::reader::Reader;
-use crate::reader::Reply as _;
-use crate::reader::Room;
 use crate::streaming::Reply;
 
 fn below(tc: &TestCase, end: usize) -> usize {
@@ -168,7 +166,10 @@ fn check(events: Vec<ProviderEvent>) -> Option<(Message, StopReason)> {
     for tool_use in message.tool_uses() {
         assert!(!tool_use.id.is_empty() && !tool_use.name.is_empty(), "{tool_use:?}");
         assert!(ids.insert(&tool_use.id), "two tool uses have the id {}", tool_use.id);
-        assert!(tool_use.input.is_object(), "{tool_use:?}");
+        // An input that is not an object is text that does not hold one.
+        let raw = tool_use.input.as_str().map(serde_json::from_str::<Value>);
+        let text = raw.is_some_and(|json| !json.is_ok_and(|json| json.is_object()));
+        assert!(tool_use.input.is_object() || text, "{tool_use:?}");
     }
     let finished = matches!(stop, StopReason::EndTurn | StopReason::ToolUse);
     assert!(finished || ids.is_empty(), "{stop} with {ids:?}");
@@ -248,27 +249,6 @@ fn damaged_bytes_never_panic(tc: TestCase) {
     }
     let cuts = draw_cuts(&tc, bytes.len());
     check(read(&bytes, &cuts));
-}
-
-#[test]
-fn a_reply_that_never_ends_runs_out_of_room() {
-    let call = |fields: Value| json!({"tool_calls": [fields]});
-    let endless: [&dyn Fn(u64) -> Value; 6] = [
-        &|_| json!({"content": "x"}),
-        &|_| json!({"refusal": "x"}),
-        &|_| json!({"reasoning_content": "x"}),
-        &|_| call(json!({"index": 0, "function": {"arguments": " "}})),
-        &|_| call(json!({"index": 0, "function": {"name": "f"}})),
-        &|i| call(json!({"index": i})),
-    ];
-    for delta in endless {
-        let mut reply = Reply::with_room(Room::of(1000));
-        let mut read = |i| {
-            let chunk = json!({"choices": [{"index": 0, "delta": delta(i)}]});
-            reply.read(&chunk.to_string(), &mut Vec::new())
-        };
-        assert!((0..1001).any(|i| read(i).is_err()), "{}", delta(0));
-    }
 }
 
 /// Any block, holding `mark` once.

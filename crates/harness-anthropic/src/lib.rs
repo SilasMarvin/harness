@@ -16,8 +16,6 @@
 //! # }
 //! ```
 
-mod http;
-mod reader;
 mod streaming;
 mod wire;
 
@@ -35,6 +33,8 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Role;
 use harness_core::ToolChoice;
+use harness_provider_http::stream_reply;
+use harness_provider_http::tool_input_object;
 use reqwest::Client;
 use serde_json::Map;
 use serde_json::Value;
@@ -80,9 +80,9 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 ///
 /// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
 /// for any reason but `EndTurn`, `ToolUse` or `Pause`, such as the output token limit, has none,
-/// since its last call may lack arguments. A finished reply whose tool input is not a JSON object
-/// fails the call with a retryable error. So does a response that ends before the API's
-/// `message_stop` event.
+/// since its last call may lack arguments. Finished tool input that is not a JSON object is kept as
+/// a string of the text the model wrote, and sent back as `{"raw_arguments": "<text>"}`. A response
+/// that ends before the API's `message_stop` event fails the call with a retryable error.
 #[derive(Clone, Debug)]
 pub struct Anthropic {
     client: Client,
@@ -305,9 +305,12 @@ impl AnthropicBuilder {
         self
     }
 
-    /// Send requests with `client` instead of the default one. The default client sets no
-    /// connect, read or total timeout, so a stalled connection or stream waits indefinitely; pass
-    /// a client with timeouts to bound it.
+    /// Send requests with `client` instead of the default one, which follows no redirects and sets
+    /// no connect, read or total timeout, so a stalled connection or stream waits indefinitely.
+    ///
+    /// How `client` behaves is the caller's to configure. Unless it is built with
+    /// [`Policy::none`](reqwest::redirect::Policy::none), it follows redirects, which can send
+    /// the prompt and, in `x-api-key`, the API key to another host.
     pub fn http_client(mut self, client: Client) -> Self {
         self.http_client = Some(client);
         self
@@ -321,7 +324,7 @@ impl AnthropicBuilder {
         let max_tokens = self.max_tokens.ok_or(BuildError::MissingMaxTokens)?;
         let client = match self.http_client {
             Some(client) => client,
-            None => Client::builder().build().map_err(BuildError::HttpClient)?,
+            None => harness_provider_http::client().map_err(BuildError::HttpClient)?,
         };
         Ok(Anthropic {
             client,
@@ -421,7 +424,7 @@ fn block_to_wire(b: &Block, place: &str) -> Result<ContentBlock, ProviderError> 
         Block::ToolUse(tu) => Ok(ContentBlock::ToolUse {
             id: tu.id.clone(),
             name: tu.name.clone(),
-            input: tool_input_to_wire(&tu.input),
+            input: tool_input_object(&tu.input),
         }),
         Block::Thinking(th) => Ok(ContentBlock::Thinking {
             thinking: th.text.clone(),
@@ -435,16 +438,6 @@ fn block_to_wire(b: &Block, place: &str) -> Result<ContentBlock, ProviderError> 
             data.extend(custom.data().iter().map(|(k, v)| (k.clone(), v.clone())));
             Ok(ContentBlock::Other(data))
         }
-    }
-}
-
-/// The API requires `input` to be an object, so a non-object input (raw, unparseable arguments)
-/// is sent wrapped as `{"raw_arguments": "<raw>"}`.
-fn tool_input_to_wire(input: &Value) -> Value {
-    match input {
-        Value::Object(_) => input.clone(),
-        Value::String(raw) => json!({ "raw_arguments": raw }),
-        other => json!({ "raw_arguments": other.to_string() }),
     }
 }
 
@@ -501,7 +494,7 @@ impl Provider for Anthropic {
             Credential::ApiKey(key) => req_builder.header("x-api-key", key),
             Credential::AuthToken(token) => req_builder.bearer_auth(token),
         };
-        http::stream(req_builder, Reply::default(), classify)
+        stream_reply(req_builder, Reply::default(), classify)
     }
 }
 

@@ -24,10 +24,10 @@ use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
+use harness_provider_http::Reader;
 use serde_json::json;
 
 use crate::OpenAI;
-use crate::reader::Reader;
 use crate::streaming::Reply;
 use crate::wire::AssistantContent;
 use crate::wire::ContentPart;
@@ -1069,12 +1069,36 @@ async fn assembled_tool_input(
 }
 
 #[tokio::test]
-async fn finished_arguments_that_are_not_an_object_are_a_retryable_error() {
+async fn finished_arguments_that_are_not_an_object_are_kept_as_their_text() {
     for raw in [r#"{"text": "unterminated"#, "[1, 2]", "\"just a string\""] {
-        let err = assembled_tool_input(tool_call_chunks(Some("c1"), raw)).await.unwrap_err();
-        assert!(err.is_retryable(), "{err}");
-        assert!(err.message.contains("`echo`") && err.message.contains(raw), "{err}");
+        let input = assembled_tool_input(tool_call_chunks(Some("c1"), raw)).await.unwrap();
+        assert_eq!(input, json!(raw));
+
+        let tu = ToolUse { id: "c1".into(), name: "echo".into(), input };
+        let req = request(vec![message(Role::Assistant, vec![Block::ToolUse(tu)])]);
+        let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+        let sent = v["messages"][0]["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
+        let sent: serde_json::Value = serde_json::from_str(sent).unwrap();
+        assert_eq!(sent, json!({"raw_arguments": raw}));
     }
+}
+
+#[tokio::test]
+async fn the_default_client_follows_no_redirect() {
+    use harness_core::Provider;
+
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("http://{}", other.local_addr().unwrap());
+    let (url, server) =
+        harness_testing::serve_once(&format!("307 Moved\r\nlocation: {to}/v2"), "").await;
+    let req = request(vec![Arc::new(Message::user("hi"))]);
+    let events: Vec<_> = tokio::select! {
+        events = provider_at(&url).complete(req).collect() => events,
+        _ = other.accept() => panic!("the other host was sent the request"),
+    };
+    server.await.unwrap();
+    let [ProviderEvent::Error(err)] = events.as_slice() else { panic!("{events:?}") };
+    assert!(!err.is_retryable() && err.message.contains(&to), "{err}");
 }
 
 /// A stream of the deltas in `deltas`, then `finish_reason`.
@@ -1208,7 +1232,8 @@ fn missing_arguments_are_empty_only_when_the_model_finished_calling() {
     let calls = calls_of(std::slice::from_ref(&piece), "tool_calls").unwrap();
     assert_eq!(calls, [("a".into(), "now".into(), json!({}))]);
     // `stop` is also what a reply cut off by a stop sequence reports.
-    assert!(calls_of(&[piece], "stop").unwrap_err().is_retryable());
+    let calls = calls_of(&[piece], "stop").unwrap();
+    assert_eq!(calls, [("a".into(), "now".into(), json!(""))]);
 }
 
 #[tokio::test]
@@ -1277,20 +1302,6 @@ fn a_temperature_json_cannot_hold_is_unsupported() {
     assert_eq!(err.kind, ProviderErrorKind::Unsupported);
 }
 
-/// The modules that hold no protocol are the same file in both provider crates.
-#[test]
-fn the_shared_modules_match_the_anthropic_crates() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let other = root.join("../harness-anthropic/src");
-    if !other.exists() {
-        return;
-    }
-    for file in ["reader.rs", "http.rs"] {
-        let read = |dir: &std::path::Path| std::fs::read_to_string(dir.join(file)).unwrap();
-        assert!(read(&root.join("src")) == read(&other), "{file} differs");
-    }
-}
-
 #[tokio::test]
 async fn assembler_reads_empty_arguments_as_an_empty_object() {
     let input = assembled_tool_input(tool_call_chunks(Some("c1"), "")).await.unwrap();
@@ -1304,18 +1315,6 @@ async fn assembler_errors_on_a_tool_call_without_an_id() {
         assert_eq!(err.kind, ProviderErrorKind::Stream, "{id:?}");
         assert!(err.message.contains("no id"), "{err}");
     }
-}
-
-#[test]
-fn raw_tool_arguments_are_sent_back_verbatim() {
-    let raw = r#"{"text": "unterminated"#;
-    let tu = ToolUse { id: "c1".into(), name: "echo".into(), input: json!(raw) };
-    let req = request(vec![Arc::new(Message {
-        role: Role::Assistant,
-        content: vec![Block::ToolUse(tu)],
-    })]);
-    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["messages"][0]["tool_calls"][0]["function"]["arguments"], raw);
 }
 
 #[test]

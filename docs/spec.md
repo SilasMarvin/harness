@@ -7,7 +7,7 @@ A general-purpose Rust library for building LLM agents. It supplies the building
 | Layer | Crates | Contains |
 |---|---|---|
 | Core | `harness-core` | Mechanism: primitives, traits, the runtime, guarantees. No opinions. |
-| Reference | every other `harness-*` crate except `harness-testing` (the [README](../README.md#crates) lists them) | Opinionated implementations of core traits that many users will want. Optional. `harness-codemode` embeds a WebAssembly guest built from `crates/harness-codemode/guest`, a workspace of its own. |
+| Reference | every other `harness-*` crate except `harness-testing` (the [README](../README.md#crates) lists them) | Opinionated implementations of core traits that many users will want, and `harness-provider-http`, which providers build on. Optional. `harness-codemode` embeds a WebAssembly guest built from `crates/harness-codemode/guest`, a workspace of its own. |
 | Test support | `harness-testing` | A scripted provider, an in-memory journal, and helpers for testing code built on core. |
 | Examples | `examples/*`, `showcase/*`, and the `examples/` of a crate (the provider smoke tests, the code mode composition) | Consumers of the library. No core or reference crate depends on them. |
 

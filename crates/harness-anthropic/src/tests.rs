@@ -24,10 +24,10 @@ use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
+use harness_provider_http::Reader;
 use serde_json::json;
 
 use crate::Anthropic;
-use crate::reader::Reader;
 use crate::streaming::Reply;
 use crate::wire::ContentBlock;
 use crate::wire::ContentDelta;
@@ -1221,13 +1221,43 @@ async fn tool_input_deltas_skip_keepalives_and_empty_fragments() {
 }
 
 #[tokio::test]
-async fn finished_input_that_is_not_an_object_is_a_retryable_error() {
-    for raw in [r#"{"text": "unterminated"#, "[1, 2]"] {
+async fn finished_input_that_is_not_an_object_is_kept_as_its_text() {
+    for raw in [r#"{"text": "unterminated"#, "[1, 2]", " "] {
         let start = json!({"type": "tool_use", "id": "t", "name": "echo", "input": {}});
-        let err = stream_error(assemble(tool_use_events(start, raw))).await;
-        assert!(err.is_retryable(), "{err}");
-        assert!(err.message.contains("`echo`") && err.message.contains(raw), "{err}");
+        let (content, stop, _) = done(assemble(tool_use_events(start, raw))).await;
+        let tu = content[0].as_tool_use().expect("tool_use");
+        assert_eq!((&*tu.id, &*tu.name, &tu.input), ("t", "echo", &json!(raw)));
+        assert_eq!(stop, harness_core::StopReason::ToolUse);
+
+        let req = request(vec![Arc::new(Message::new(Role::Assistant, content))]);
+        let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+        assert_eq!(v["messages"][0]["content"][0]["input"], json!({"raw_arguments": raw}));
     }
+}
+
+#[tokio::test]
+async fn a_server_tools_input_that_is_not_an_object_is_a_retryable_error() {
+    let start = json!({"type": "server_tool_use", "id": "s", "name": "web_search", "input": {}});
+    let err = stream_error(assemble(tool_use_events(start, "{\"query\""))).await;
+    assert!(err.is_retryable(), "{err}");
+}
+
+#[tokio::test]
+async fn the_default_client_follows_no_redirect() {
+    use harness_core::Provider;
+
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("http://{}", other.local_addr().unwrap());
+    let (url, server) =
+        harness_testing::serve_once(&format!("307 Moved\r\nlocation: {to}/v2"), "").await;
+    let req = request(vec![Arc::new(Message::user("hi"))]);
+    let events: Vec<_> = tokio::select! {
+        events = provider_at(&url).complete(req).collect() => events,
+        _ = other.accept() => panic!("the other host was sent the request"),
+    };
+    server.await.unwrap();
+    let [ProviderEvent::Error(err)] = events.as_slice() else { panic!("{events:?}") };
+    assert!(!err.is_retryable() && err.message.contains(&to), "{err}");
 }
 
 #[tokio::test]
@@ -1240,18 +1270,6 @@ async fn assembler_errors_on_a_tool_use_without_an_id() {
         let err = stream_error(assemble(tool_use_events(start.clone(), "{}"))).await;
         assert_eq!(err.kind, ProviderErrorKind::Stream, "{start}");
     }
-}
-
-#[test]
-fn raw_tool_input_is_sent_wrapped_in_an_object() {
-    let raw = r#"{"text": "unterminated"#;
-    let tu = ToolUse { id: "t".into(), name: "echo".into(), input: json!(raw) };
-    let req = request(vec![Arc::new(Message {
-        role: Role::Assistant,
-        content: vec![Block::ToolUse(tu)],
-    })]);
-    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["messages"][0]["content"][0]["input"], json!({"raw_arguments": raw}));
 }
 
 #[test]
