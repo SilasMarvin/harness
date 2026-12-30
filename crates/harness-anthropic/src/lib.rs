@@ -59,6 +59,11 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// request field. An `extra` key naming a field the provider already sets fails the call as
 /// unsupported.
 ///
+/// The API answers a setting its model does not take with a 400, which fails the call. Newer models
+/// refuse `disable_thinking`, any `temperature` but 1, and a `tool_choice` that forces a tool
+/// ([`Required`](ToolChoice::Required) or [`Named`](ToolChoice::Named)); Anthropic's documentation
+/// of each setting names them.
+///
 /// [`Thinking`](Block::Thinking) blocks are sent as given. The Anthropic API rejects one without a
 /// signature with a 400, so for history from another provider, drop or convert unsigned `Thinking`
 /// blocks in requests with `harness_middleware::LowerBlocks`.
