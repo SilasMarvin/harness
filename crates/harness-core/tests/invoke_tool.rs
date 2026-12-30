@@ -612,3 +612,24 @@ async fn a_policys_call_has_no_parent() {
         (false, "echoed: policy".into())
     );
 }
+
+#[tokio::test]
+async fn an_invoked_call_returns_once_its_sub_agents_have_finished() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let spawned = Arc::new(Mutex::new(None));
+    let tools = Arc::new(ToolSet::new(vec![Arc::new(SpawnWaiting(spawned.clone()))]).unwrap());
+    let policy = common::policy(move |session| {
+        let tools = tools.clone();
+        let cx = session.cx().clone();
+        Box::pin(async move {
+            cx.invoke_tool(tools, "spawn", json!({})).await.unwrap();
+            let live: Vec<AgentId> = cx.live_agents().iter().map(|agent| agent.id).collect();
+            Ok(Arc::new(Message::assistant(format!("{}", live == [cx.agent_id()]))))
+        })
+    });
+    let agent = Agent::new(Arc::new(ScriptedProvider::new([])), policy);
+    let answer = harness.spawn(agent).execute().await.unwrap().join().await.unwrap();
+    harness.shutdown().await;
+    assert!(spawned.lock().unwrap().is_some());
+    assert_eq!(answer.text(), "true");
+}

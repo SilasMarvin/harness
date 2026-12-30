@@ -13,6 +13,11 @@ use harness_core::DynTool;
 use harness_core::Result;
 use harness_core::ToolError;
 use harness_core::ToolValue;
+use harness_core::depth::MAX_DEPTH;
+use harness_core::depth::dismantle;
+use harness_core::depth::dismantle_tool_value;
+use harness_core::depth::fits;
+use harness_core::depth::tool_value_fits;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::Next;
 use harness_core::middleware::ToolCall;
@@ -23,10 +28,6 @@ use jsonschema::error::ValidationErrorKind;
 use parking_lot::RwLock;
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
-
-use crate::depth::MAX_DEPTH;
-use crate::depth::fits;
-use crate::depth::tool_value_fits;
 
 /// Validates each tool call's input against the input schema its [`ToolSet`] shows the model, and
 /// its result against the tool's output schema. It is for a [`DynTool`] whose schemas are known
@@ -278,8 +279,7 @@ impl Middleware<ToolCall> for SchemaValidation {
         };
         let name = req.name.clone();
         if !fits(&req.input, MAX_DEPTH) {
-            // Dropping it recurses as deep as it nests.
-            std::mem::forget(req.input);
+            dismantle(req.input);
             return Err(ToolError::message(format!(
                 "invalid input for tool `{name}`:\n- /: it nests more than {MAX_DEPTH} levels deep"
             )));
@@ -294,19 +294,13 @@ impl Middleware<ToolCall> for SchemaValidation {
         let value = next.run(req).await?;
         // The tool has already run, so these are its faults, not the caller's to retry.
         if !tool_value_fits(&value, MAX_DEPTH) {
-            std::mem::forget(value);
+            dismantle_tool_value(value);
             return Err(ToolError::message(format!(
                 "tool `{name}` ran, but its result nests more than {MAX_DEPTH} levels deep; this \
                  is a bug in the tool"
             )));
         }
-        let json = value.to_json().map_err(|e| {
-            ToolError::message(format!(
-                "tool `{name}` ran, but its result cannot be serialized: {e}; this is a bug in \
-                 the tool"
-            ))
-        })?;
-        if let Some(errors) = violations(&output, &json) {
+        if let Some(errors) = violations(&output, &value.to_json()) {
             return Err(ToolError::message(format!(
                 "tool `{name}` ran, but its result does not match its output schema; this is a \
                  bug in the tool:\n{errors}"

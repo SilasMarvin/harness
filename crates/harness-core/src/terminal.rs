@@ -4,11 +4,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::AgentHandle;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
+use crate::cx::CallState;
+use crate::depth::MAX_DEPTH;
+use crate::depth::dismantle;
+use crate::depth::fits;
+use crate::driver::checked_value;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
@@ -44,7 +50,7 @@ pub(crate) struct SpawnTerminal;
 #[async_trait]
 impl Terminal<Spawn> for SpawnTerminal {
     async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
-        AgentHandle::start(req).await
+        crate::spawn::start(req).await
     }
 }
 
@@ -53,13 +59,15 @@ pub(crate) struct ModelCallTerminal;
 #[async_trait]
 impl Terminal<ModelCall> for ModelCallTerminal {
     async fn run(&self, req: ModelCallReq) -> Result<Outcome> {
-        let ModelCallReq { request, provider, cx } = req;
+        let ModelCallReq { request, provider, turn: _, cx } = req;
         let agent = cx.agent_id();
         let (call, attempt) = cx.next_attempt();
         let model = provider.model().to_string();
         cx.telemetry(ModelAttemptStarted { agent, call, attempt, model });
-        let events = cx.inner.events.clone();
+        let rt = cx.runtime().clone();
         let state = cx.call_state().cloned();
+        let stop = cx.cancel_token();
+        let failed = FailedAttempt { state: state.clone(), attempt, stop: Some(stop.clone()) };
         let on_delta = move |delta: Delta| {
             let event = match delta {
                 Delta::Text(text) => {
@@ -73,27 +81,56 @@ impl Terminal<ModelCall> for ModelCallTerminal {
                     Event::from(ToolInputDelta { agent, call, tool_use, name, json })
                 }
             };
-            events.emit(Arc::new(event));
+            rt.events.emit(Arc::new(event));
         };
 
-        let streamed = run_provider_stream(provider, request, cx.cancel_token(), on_delta).await;
+        let streamed = run_provider_stream(provider, request, stop, on_delta).await;
         let (content, stop, usage) = match streamed {
             Err(e) if !matches!(e, Error::Cancelled) => {
                 let error = e.to_string();
+                if let Some(state) = cx.call_state() {
+                    state.forget(attempt);
+                }
                 cx.telemetry(ModelAttemptFailed { agent, call, attempt, error });
                 return Err(e);
             }
             other => other?,
         };
+        failed.replied();
         let message = Arc::new(Message { role: Role::Assistant, content });
         Ok(Outcome::new(message, stop, usage))
+    }
+}
+
+/// Forgets what an attempt streamed when it is dropped, because the attempt failed or a middleware
+/// gave it up, unless the call was stopped: then it is what an interrupt keeps.
+struct FailedAttempt {
+    state: Option<Arc<CallState>>,
+    attempt: u32,
+    /// Stops the call. `None` once the attempt has its reply.
+    stop: Option<CancellationToken>,
+}
+
+impl FailedAttempt {
+    fn replied(mut self) {
+        self.stop = None;
+    }
+}
+
+impl Drop for FailedAttempt {
+    fn drop(&mut self) {
+        if let (Some(state), Some(stop)) = (&self.state, &self.stop)
+            && !stop.is_cancelled()
+        {
+            state.forget(self.attempt);
+        }
     }
 }
 
 async fn run_provider_stream(
     provider: Arc<dyn Provider>,
     request: ModelRequest,
-    cancel: tokio_util::sync::CancellationToken,
+    cancel: CancellationToken,
     mut on_delta: impl FnMut(Delta) + Send,
 ) -> Result<(Content, StopReason, crate::provider::Usage)> {
     let mut stream = provider.complete(request);
@@ -145,9 +182,15 @@ pub(crate) struct ToolCallTerminal;
 #[async_trait]
 impl Terminal<ToolCall> for ToolCallTerminal {
     async fn run(&self, req: ToolCallReq) -> Result<ToolValue, ToolError> {
+        if !fits(&req.input, MAX_DEPTH) {
+            dismantle(req.input);
+            return Err(ToolError::message(format!(
+                "invalid arguments: they nest more than {MAX_DEPTH} levels deep"
+            )));
+        }
         if !req.input.is_object() {
             return Err(ToolError::message(format!(
-                "invalid tool arguments: expected a JSON object, got: {}",
+                "invalid arguments: expected a JSON object, got: {}",
                 truncated_raw(&req.input)
             )));
         }
@@ -155,7 +198,7 @@ impl Terminal<ToolCall> for ToolCallTerminal {
             .tools
             .get(&req.name)
             .ok_or_else(|| ToolError::message(unknown_tool(&req.name, &req.tools)))?;
-        tool.invoke(req.input, req.cx).await
+        checked_value(tool.invoke(req.input, req.cx).await)
     }
 }
 

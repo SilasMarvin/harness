@@ -52,9 +52,10 @@ use crate::start;
 /// inbox, then interrupt, to finish it now. The deliveries still queued are dropped as at any
 /// finish, and their requesters fail with [`Error::NoReply`]. The errors it serves past are
 /// [`Error::Provider`], [`Error::UnexpectedStop`], [`Error::BudgetExceeded`], [`Error::Failed`],
-/// [`Error::UnansweredToolUses`] and [`Error::Interrupted`]. It ends once its inbox is closed and
-/// drained, or on any other error, such as cancellation, shutdown, or a journal failure. Its result
-/// is the last answer it gave. Cancelled while idle, it fails with [`Error::Cancelled`].
+/// [`Error::UnansweredToolUses`], [`Error::StaleCheckpoint`] and [`Error::Interrupted`]. It ends
+/// once its inbox is closed and drained, or on any other error, such as cancellation, shutdown, or
+/// a journal failure. Its result is the last answer it gave. Cancelled while idle, it fails with
+/// [`Error::Cancelled`].
 pub struct Service {
     inner: Arc<dyn Policy>,
     delivery_content: DeliveryContent,
@@ -229,6 +230,7 @@ fn can_serve_past(e: &Error) -> bool {
             | Error::BudgetExceeded { .. }
             | Error::Failed(_)
             | Error::UnansweredToolUses(_)
+            | Error::StaleCheckpoint
             | Error::Interrupted
     )
 }

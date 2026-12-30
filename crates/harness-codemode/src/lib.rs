@@ -234,7 +234,6 @@
 
 mod bounded;
 mod declarations;
-mod depth;
 mod error;
 mod limits;
 mod output;
@@ -254,6 +253,9 @@ use harness_core::ToolError;
 use harness_core::ToolOutput;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
+use harness_core::depth::MAX_DEPTH;
+use harness_core::depth::dismantle;
+use harness_core::depth::fits;
 use harness_core::input_schema_for;
 pub use limits::VmLimits;
 use schemars::JsonSchema;
@@ -327,9 +329,8 @@ impl CodeToolBuilder {
             check_name(&spec.name)?;
             let schemas = [("input", spec.input_schema), ("output", tool.output_schema())];
             for (which, schema) in schemas {
-                if !depth::fits(&schema, depth::MAX_DEPTH) {
-                    // Dropping it recurses as deep as it nests.
-                    std::mem::forget(schema);
+                if !fits(&schema, MAX_DEPTH) {
+                    dismantle(schema);
                     return Err(BuildError::DeepSchema(spec.name, which));
                 }
             }

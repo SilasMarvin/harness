@@ -34,6 +34,7 @@ pub struct Watched {
     pub inner: Arc<dyn Policy>,
 }
 
+/// What `session` shows.
 pub fn live(session: &Session) -> Live {
     let history = session.history().to_vec();
     let last = session.last_reply().map(|reply| {
@@ -74,6 +75,12 @@ impl Policy for Watched {
         }
     }
 }
+
+/// What a run calls the push of a message that no history may hold.
+pub const REFUSED_PUSH: &str = "refused push";
+
+/// What a run calls a wait through the agent's `Cx`, which is no operation of its session.
+pub const WAIT: &str = "wait";
 
 /// Makes the moves of a plan.
 pub struct Moves {
@@ -127,6 +134,12 @@ impl Moves {
     async fn push(&self, session: &mut Session, message: Message) -> Result<()> {
         let agent = session.cx().agent_id();
         self.call(agent, "push", session.push(message)).await
+    }
+
+    /// Push `message`, which no history may hold.
+    async fn push_refused(&self, session: &mut Session, message: Message) {
+        let agent = session.cx().agent_id();
+        let _ = self.call(agent, REFUSED_PUSH, session.push(message)).await;
     }
 
     async fn receive(&self, session: &mut Session, patience: Micros) -> Result<()> {
@@ -195,15 +208,23 @@ impl Moves {
             Move::PushOrphanResult => {
                 let content = text_content("orphan");
                 let result = ToolResult { id: "orphan".into(), content, is_error: false };
-                let _ = self.push(session, Message::tool_results(vec![result])).await;
+                self.push_refused(session, Message::tool_results(vec![result])).await;
             }
             Move::PushEmptyResults => {
-                let _ = self.push(session, Message::new(Role::Tool, Vec::new())).await;
+                self.push_refused(session, Message::new(Role::Tool, Vec::new())).await;
             }
-            Move::Compact => {
-                if let Some(kept) = rules::compact(session.history()) {
-                    self.call(agent, "checkpoint", session.checkpoint_context(kept)).await?;
+            Move::WaitThroughCx(patience) => {
+                let cx = session.cx().clone();
+                let waited = self.call(agent, WAIT, cx.wait_for_delivery());
+                if let Some(waited) = race(waited, world.sim().wait(*patience)).await {
+                    waited?;
                 }
+            }
+            Move::Compact => self.compact(session).await?,
+            Move::CompactAndWatch(wait) => {
+                let cx = session.cx().clone();
+                let watch = race(cx.wait_for_delivery(), world.wait(*wait));
+                futures::join!(self.compact(session), watch).0?;
             }
             Move::IgnoreInterrupts => {}
             Move::Do(act) => {
@@ -213,6 +234,19 @@ impl Moves {
             Move::Panic => panic!("sim: the policy panicked"),
         }
         Ok(())
+    }
+
+    /// Checkpoint the latest part of the history. If that is refused, as the session did not show
+    /// all of it, do so with what it then shows.
+    async fn compact(&self, session: &mut Session) -> Result<()> {
+        let agent = session.cx().agent_id();
+        let Some(kept) = rules::compact(session.history()) else { return Ok(()) };
+        let made = self.call(agent, "checkpoint", session.checkpoint_context(kept)).await;
+        if !matches!(made, Err(Error::StaleCheckpoint)) {
+            return made;
+        }
+        let Some(kept) = rules::compact(session.history()) else { return Ok(()) };
+        self.call(agent, "checkpoint", session.checkpoint_context(kept)).await
     }
 }
 

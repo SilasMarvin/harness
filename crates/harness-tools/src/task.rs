@@ -408,7 +408,7 @@ mod tests {
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let out = tool.invoke(json!({ "prompt": "do the thing" }), cx).await.expect("task call");
-        assert_eq!(out.to_json().unwrap()["reply"], "sub-agent reply");
+        assert_eq!(out.to_json()["reply"], "sub-agent reply");
         harness.shutdown().await;
     }
 
@@ -527,10 +527,7 @@ mod tests {
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let out = tool.invoke(json!({ "prompt": "x" }), Cx::for_test(&harness)).await.unwrap();
         let id = reports.0.lock().unwrap().expect("the sub-agent ran").to_string();
-        assert_eq!(
-            out.to_json().unwrap(),
-            json!({"agent_id": id, "reply": "done\n{\"passed\":3}"})
-        );
+        assert_eq!(out.to_json(), json!({"agent_id": id, "reply": "done\n{\"passed\":3}"}));
         harness.shutdown().await;
     }
 

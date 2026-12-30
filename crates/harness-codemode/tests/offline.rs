@@ -948,11 +948,7 @@ async fn json_nested_too_deep_is_an_error_the_program_can_catch() -> Result<()> 
             "return typeof await tools.nests({levels: N});",
             "result nests more than 127 levels deep",
         ),
-        (
-            128,
-            "return await tools.nests({levels: N, fail: true});",
-            "failure value nests more than 127",
-        ),
+        (128, "return await tools.nests({levels: N, fail: true});", "error nests more than 127"),
         (126, "return typeof await tools.nests({deep: nest(N)});", "object"),
         (127, "return typeof await tools.nests({deep: nest(N)});", "arguments are not valid JSON"),
         (5000, "return typeof await tools.nests({deep: nest(N)});", "call stack exhausted"),

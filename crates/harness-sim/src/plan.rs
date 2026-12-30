@@ -230,11 +230,15 @@ pub enum Move {
     StepAndWatch(Micros),
     /// Take a delivery if one comes in time, and append it.
     Receive(Micros),
+    /// Wait this long for a delivery through the agent's `Cx`, taking none.
+    WaitThroughCx(Micros),
     PushUser,
     PushOrphanResult,
     PushEmptyResults,
     /// Checkpoint the latest part of the history.
     Compact,
+    /// Do that, and at the same time wait this long for a delivery.
+    CompactAndWatch(Micros),
     /// Go on after `Error::Interrupted` rather than fail; a policy fails by default.
     IgnoreInterrupts,
     /// Something any code with the agent's `Cx` can do.
@@ -649,7 +653,9 @@ impl Generator {
             16 | 17 => Move::PushUser,
             18 if self.rng.one_in(4) => Move::PushOrphanResult,
             19 if self.rng.one_in(4) => Move::PushEmptyResults,
+            20 if self.rng.one_in(3) => Move::CompactAndWatch(self.time()),
             20 => Move::Compact,
+            21 if self.rng.one_in(3) => Move::WaitThroughCx(self.time()),
             21 => Move::IgnoreInterrupts,
             23 if self.rng.one_in(2) => Move::Do(Act::Record),
             22 if self.rng.one_in(6) => Move::Panic,

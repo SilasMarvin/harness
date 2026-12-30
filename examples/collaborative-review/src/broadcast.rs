@@ -56,7 +56,7 @@ impl BroadcastTool {
         let mut closed = 0usize;
         for &peer in &self.peers {
             match cx.send(peer, text_content(content)) {
-                Ok(()) => sent += 1,
+                Ok(_) => sent += 1,
                 Err(_) => closed += 1,
             }
         }

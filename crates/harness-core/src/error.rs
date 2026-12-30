@@ -18,9 +18,9 @@ pub enum Error {
     Cancelled,
 
     /// The agent was interrupted ([`AgentHandle::interrupt`](crate::AgentHandle::interrupt)):
-    /// the session call that failed with it ended without finishing its work, and the session
-    /// journals the interrupt ([`AgentInterrupted`](crate::event::AgentInterrupted)). What the
-    /// agent does next is up to its policy.
+    /// the session call or wait that failed with it ended without finishing its work. The interrupt
+    /// is journaled ([`AgentInterrupted`](crate::event::AgentInterrupted)) by then. What the agent
+    /// does next is up to its policy.
     #[error("interrupted by request")]
     Interrupted,
 
@@ -63,8 +63,16 @@ pub enum Error {
     #[error("the harness is shut down")]
     ShutDown,
 
-    /// The history ends with tool uses that have no results, so it is not valid provider input.
-    /// Holds their ids. Answer them with [`Session::dispatch`](crate::Session::dispatch).
+    /// The history that [`Session::checkpoint_context`](crate::Session::checkpoint_context) was to
+    /// replace has changed since the session showed it: an operation dropped earlier can still
+    /// append to it, and so can an interrupt that a wait through a [`Cx`](crate::Cx) reports.
+    /// Nothing was journaled, and [`Session::history`](crate::Session::history) shows the change.
+    #[error("the history has changed since the replacement was made from it; make it again")]
+    StaleCheckpoint,
+
+    /// The history, or one that was to replace it, ends with tool uses that have no results, so it
+    /// is not valid provider input. Holds their ids. Answer those of the history with
+    /// [`Session::dispatch`](crate::Session::dispatch).
     #[error("tool uses {0:?} have no results; dispatch them first")]
     UnansweredToolUses(Vec<String>),
 
