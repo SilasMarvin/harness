@@ -45,7 +45,9 @@ def exported : List Name := [
   -- 6. Interrupts.
   ``Machine.interrupt_reported,
   -- 7. Calls.
-  ``Machine.call_starts, ``Machine.call_results]
+  ``Machine.call_starts, ``Machine.call_results,
+  -- 8. Progress.
+  ``Machine.nothing_stalls, ``Machine.asks_bounded]
 
 def standard : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 

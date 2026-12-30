@@ -18,6 +18,11 @@ namespace Machine
 
 open History
 
+/-- The journal did not take a write. -/
+def Input.fails : Input → Bool
+  | .written .failed | .written .refused => true
+  | _ => false
+
 /-- A write of a start. -/
 def Then.isStart : Then → Bool
   | .spawned _ | .resumed _ => true
@@ -186,10 +191,11 @@ end State
 
 open State
 
-/-- A ticket in hand, with the messages it brought. -/
+/-- A ticket in hand, with the messages it brought, and what it asks for if it was pending. -/
 structure Held where
   op : Nat
   messages : List Msg
+  request : Option Request
 
 /-- What a pending operation holds. -/
 def Pending.held (p : Pending) : Held where
@@ -197,6 +203,7 @@ def Pending.held (p : Pending) : Held where
   messages := match p.request with
     | .push messages | .checkpoint messages => messages
     | _ => []
+  request := some p.request
 
 /-- What the operation with ticket `held.op` may write, given the messages in hand. The third index:
 it is a model reply. -/
@@ -224,7 +231,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     Act i 0 0 s (some h) (s.tell h.op r) none
   | refused {s : State} (e : Error) : Act i 1 0 s none (s.say (.refused e)) none
   -- Starts
-  | spawn {s : State} {h : Held} {after : St} : s.phase = .new → s.stop = none →
+  | spawn {s : State} {h : Held} {after : St} : i = .spawn h.op h.messages →
+    s.phase = .new → s.stop = none →
     checkAll s.history h.messages = .ok after →
     Act i 0 0 s (some h) (({ s with phase := .starting } : State).enqueue
       (agent (.spawned false) :: give h.op h.messages) (.spawned h.op)) none
@@ -245,7 +253,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     Act i 1 0 s none ((({ s with queued := s.queued + 1, waits := [] } : State).say
       (.queued (s.queued + 1))).sayAll (s.waits.map fun w => .reply w.op (.ok .ready))) none
   | closeInbox {s : State} : Act i 0 0 s none s.closeInbox none
-  | wait {s : State} {h : Held} (how : Receive) : s.phase = .running → s.failed = false →
+  | wait {s : State} {h : Held} (how : Receive) : i = .receive h.op how →
+    s.phase = .running → s.failed = false →
     s.stop = none → ¬ s.taken < s.queued → s.inboxClosed = false → how ≠ .take →
     Act i 0 0 s (some h) { s with waits := s.waits ++ [⟨h.op, how⟩] } none
   | rest {s : State} {h : Option Held} : s.phase = .running → s.isEngaged = false →
@@ -254,11 +263,14 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     Act i 0 0 s (some h) (({ s with taken := s.taken + 1, resting := false } : State).tell h.op
       (.ok (.took (s.taken + 1)))) none
   -- Interrupts
-  | interrupt {s : State} {h : Held} {note : Option Msg} : s.interrupt = none →
+  | interrupt {s : State} {h : Held} {note : Option Msg} :
+    i = .interrupt h.op note ∨ (∃ delivery, i = .interruptDelivery h.op delivery note) →
+    s.interrupt = none →
     s.canBeInterrupted = true → s.resting = false → s.phase ≠ .new → checkNote note = .ok () →
     h.messages = note.toList →
     Act i 0 0 s (some h) { s with interrupt := some ⟨h.op, note⟩ } none
-  | mark {s : State} {h : Held} {delivery : Nat} {note : Option Msg} : s.canBeInterrupted = true →
+  | mark {s : State} {h : Held} {delivery : Nat} {note : Option Msg} :
+    i = .interruptDelivery h.op delivery note → s.canBeInterrupted = true →
     s.taken < delivery → delivery ≤ s.queued → (∀ m ∈ s.marks, m.delivery ≠ delivery) →
     checkNote note = .ok () → h.messages = note.toList →
     Act i 0 0 s (some h) { s with marks := s.marks ++ [⟨delivery, ⟨h.op, note⟩⟩] } none
@@ -296,18 +308,22 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   | nextForgotten {s : State} {p : Pending} {rest : List Pending} : s.pending = p :: rest →
     p.dropped = true → s.Free p.request → s.failed = true →
     Act i 0 0 s none { s with pending := rest } none
-  | startContext {s : State} {h : Held} : s.phase = .running → s.failed = false → s.stop = none →
+  | startContext {s : State} {h : Held} : h.request = some .context →
+      s.phase = .running → s.failed = false → s.stop = none →
       s.interrupt = none →
     s.Free .context → s.landed = none → s.history.opened = [] →
     Act i 0 0 s (some h) (({ s with op := .context h.op false } : State).say (.run h.op)) none
-  | startCall {s : State} {h : Held} : s.phase = .running → s.failed = false → s.stop = none →
+  | startCall {s : State} {h : Held} : h.request = some .call →
+      s.phase = .running → s.failed = false → s.stop = none →
       s.interrupt = none →
     s.Free .call → s.landed = none → s.history.opened = [] → s.history.turns ≠ maxTurns →
     Act i 0 0 s (some h) (({ s with op := .call h.op false } : State).say (.run h.op)) none
-  | startSample {s : State} {h : Held} : s.phase = .running → s.failed = false → s.stop = none →
+  | startSample {s : State} {h : Held} : h.request = some .sample →
+      s.phase = .running → s.failed = false → s.stop = none →
       s.interrupt = none →
     s.Free .sample → s.landed = none → Act i 0 0 s (some h) (s.startSample h.op) none
-  | startDispatch {s : State} {h : Held} (max : Nat) : s.phase = .running → s.failed = false →
+  | startDispatch {s : State} {h : Held} (max : Nat) : h.request = some (.dispatch max) →
+      s.phase = .running → s.failed = false →
     s.Free (.dispatch max) → s.landed = none → s.history.opened ≠ [] →
     Act i 0 0 s (some h) { s with op := .dispatch h.op max } none
   /-- The chain in progress ended. -/
@@ -315,8 +331,10 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     s.op = .context op cut ∨ s.op = .call op cut → s.dropped = false →
     (∀ m ∈ messages, (∃ ms, i = .contextEnded op (.replace ms) ∧ m ∈ ms) ∨
       ∃ text, i = .modelEnded op (some m) text) →
-    Act i 2 0 s none { s with op := .none } (some ⟨op, messages⟩)
-  | writeLast {s : State} {h : Held} {items : List Item} {landed : Bool} : s.phase = .running →
+    Act i 2 0 s none { s with op := .none } (some ⟨op, messages, none⟩)
+  /-- After a stop, only what was still pending writes. -/
+  | writeLast {s : State} {h : Held} {items : List Item} {landed : Bool} :
+      s.stop = none ∨ h.request.isSome ∧ landed = false → s.phase = .running →
       s.failed = false →
     s.op = .none → s.samples = [] → s.landed = none → Checked s h items landed →
     Act i 0 0 s (some h) (s.writeLast h.op items (.ok .completed) landed) none
@@ -333,7 +351,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   -- Samples
   | takeSample {s : State} {x : Sample} (messages : List Msg) : x ∈ s.samples → x.ended = false →
     (∀ m ∈ messages, ∃ text, i = .modelEnded x.op (some m) text) →
-    Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ x.op) } (some ⟨x.op, messages⟩)
+    Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ x.op) }
+      (some ⟨x.op, messages, none⟩)
   | tellSample {s : State} {h : Held} : s.phase = .running → s.failed = false → s.stop = none →
       s.op = .reporting →
     Act i 0 0 s (some h) { s with telling := s.telling ++ [h.op] } none
@@ -344,18 +363,18 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   -- Drops
   | dropSample {s : State} {op : Nat} : i = .drop op ∨ i = .returned →
       (∃ x ∈ s.samples, x.op = op) →
-    Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ op) } (some ⟨op, []⟩)
+    Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ op) } (some ⟨op, [], none⟩)
   | dropTold {s : State} {op : Nat} : op ∈ s.telling →
-    Act i 2 0 s none { s with telling := St.without s.telling op } (some ⟨op, []⟩)
+    Act i 2 0 s none { s with telling := St.without s.telling op } (some ⟨op, [], none⟩)
   | dropWaiting {s : State} {op : Nat} : (∀ x ∈ s.samples, x.op ≠ op) → op ∉ s.telling →
     Act i 3 0 s none { s with
       waits := s.waits.filter (·.op ≠ op)
       pending := (s.pending.map (Pending.drop op)).filter
         fun p => !p.dropped || isDispatch p.request }
       (if s.waits.any (·.op = op) || s.pending.any (fun p => p.op = op ∧ ¬ p.dropped) then
-        some ⟨op, []⟩ else none)
+        some ⟨op, [], none⟩ else none)
   | dropRunning {s : State} {op : Nat} : (∃ max, s.op = .dispatch op max) ∨ s.op = .writing op →
-    s.dropped = false → Act i 3 0 s none { s with dropped := true } (some ⟨op, []⟩)
+    s.dropped = false → Act i 3 0 s none { s with dropped := true } (some ⟨op, [], none⟩)
   | dropLanded {s : State} {op : Nat} : s.op = .none → s.landed = some op →
     Act i 3 0 s none (s.abandon op) none
   -- Calls
@@ -405,7 +424,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       State).enqueue [agent (.unparked id)] (.call id (some h.op))) none
   /-- The calls of the dispatch are done, and its reply is due. -/
   | dispatched {s : State} {op max : Nat} : s.op = .dispatch op max → s.calls = [] →
-    s.dropped = false → Act i 0 0 s none { s with op := .none } (some ⟨op, []⟩)
+    s.dropped = false → Act i 0 0 s none { s with op := .none } (some ⟨op, [], none⟩)
   | dispatchedUnheard {s : State} {op max : Nat} : s.op = .dispatch op max → s.calls = [] →
     s.dropped = true → s.failed = true ∨ s.answers = [] →
     Act i 0 0 s none { s with op := .none, dropped := false } none
@@ -413,7 +432,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     s.failed = false → s.stop.isSome ∨ s.dropped = true → s.answers ≠ [] → r ≠ .ok .reported →
     Act i 0 0 s none (s.writeLast op s.answers r false) none
   -- Records
-  | record {s : State} {h : Held} : s.phase = .running ∨ s.phase = .finishing → s.failed = false →
+  | record {s : State} {h : Held} : i = .record h.op →
+    s.phase = .running ∨ s.phase = .finishing → s.failed = false →
     Act i 0 0 s (some h) (s.enqueue [⟨.record, .given h.op⟩] (.recorded h.op)) none
   -- Writes
   | write {s : State} {w : Write} {rest : List Write} {after : St} : i = .deliver →
@@ -423,7 +443,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       (.write w.items)) none
   | started {s : State} {after : St} {op : Nat} {next : Then} : i = .written .durable → s.Fresh i →
     s.writing = some ⟨after, next⟩ → next = .spawned op ∨ next = .resumed op →
-    Act i 2 after.opened.length s none { s.landWrite after with phase := .running } (some ⟨op, []⟩)
+    Act i 2 after.opened.length s none { s.landWrite after with phase := .running }
+      (some ⟨op, [], none⟩)
   | done {s : State} {after : St} {op : Nat} {r : Reply} {landed : Bool} : i = .written .durable →
       s.Fresh i →
     s.writing = some ⟨after, .done op r landed⟩ →
@@ -460,7 +481,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   -- Failed writes
   | lost {s t : State} {next : Then} : Lost i s next t → next.isStart = false → next ≠ .finished →
     Act i 0 0 s none (({ t with failed := true } : State).unwritten next) none
-  | lostQueued {s : State} {w : Write} {rest : List Write} : s.failed = true → s.writing = none →
+  | lostQueued {s : State} {w : Write} {rest : List Write} : i.fails = true ∨ i = .deliver →
+    s.failed = true → s.writing = none →
     s.queue = w :: rest →
     Act i 0 0 s none (({ s with queue := rest } : State).unwritten w.next) none
   | spawnLost {s t : State} {op : Nat} : Lost i s (.spawned op) t → i ≠ .written .refused →

@@ -129,13 +129,13 @@ theorem end_work (op : U64) (f : Small g out 4) :
 /-! ### Receiving -/
 
 theorem take_delivery (op : U64) (hp : g.phase = .Running) (ht : g.taken.val < g.queued.val)
-    {ms : List Msg} (f : Fit past (View.state past g out) (some ⟨op.val, ms⟩) 2) :
+    {ms : List Msg} (f : Fit past (View.state past g out) (some ⟨op.val, ms, none⟩) 2) :
     Gives past (kernel.inbox.State.take_delivery g op out)
       ((View.state past g out).takeDelivery op.val) := by
   have hl := f.small.lists
   obtain ⟨t, h1, h2⟩ := ok_of_spec (U64.add_spec (x := g.taken) (y := 1#u64) (by scalar_tac))
   obtain ⟨w, h3, -, h4⟩ := tell (past := past) (out := out) op (.Ok (.Took t)) (by omega)
-  have f0 := f.free (Act.takeDelivery (i := .deliver) (h := ⟨op.val, ms⟩)
+  have f0 := f.free (Act.takeDelivery (i := .deliver) (h := ⟨op.val, ms, none⟩)
     (by simp [hp]) (by simpa using ht)).one
   obtain ⟨⟨g', w'⟩, h5, u, kept, f1, h6, -, -, h7, h8⟩ := over_vec
     (fun it (st : kernel.State × alloc.vec.Vec io.Effect) => (it, st.1, st.2)) id
@@ -191,7 +191,7 @@ theorem take_delivery (op : U64) (hp : g.phase = .Running) (ht : g.taken.val < g
     h8⟩
 
 theorem receive_queued (op : U64) (how : io.Receive) (hp : g.phase = .Running)
-    {ms : List Msg} (f : Fit past (View.state past g out) (some ⟨op.val, ms⟩) 2) :
+    {ms : List Msg} (f : Fit past (View.state past g out) (some ⟨op.val, ms, none⟩) 2) :
     Gives past (kernel.inbox.State.receive_queued g op how out)
       ((View.state past g out).receiveQueued op.val (View.receive how)) := by
   have hl := f.small.lists
@@ -224,7 +224,7 @@ theorem walk_endWork {i : Input} {s t : State} {op : Nat} (hp : s.phase = .runni
       · obtain rfl := (Prod.mk.inj he).2; exact ⟨.refl, hp⟩
 
 theorem receive (op : U64) (how : io.Receive)
-    (f : Fit past (View.state past g out) (some ⟨op.val, []⟩) 4) :
+    (f : Fit past (View.state past g out) (some ⟨op.val, [], none⟩) 4) :
     Gives past (kernel.inbox.State.receive g op how out)
       ((View.state past g out).receive op.val (View.receive how)) := by
   unfold kernel.inbox.State.receive State.receive
@@ -242,7 +242,8 @@ theorem receive (op : U64) (how : io.Receive)
       cases b with
       | true => exact ⟨g', w, by simp, by simp⟩
       | false =>
-        obtain ⟨a, hr⟩ := walk_endWork (i := .deliver) (h := some ⟨op.val, []⟩) (by simp [hp]) h5
+        obtain ⟨a, hr⟩ := walk_endWork (i := .deliver) (h := some ⟨op.val, [], none⟩)
+          (by simp [hp]) h5
         have f' := f.free a
         have hp' : g'.phase = .Running := by
           rw [state_phase] at hr

@@ -258,7 +258,7 @@ theorem owed_act (a : Act i n m s h s' h') (k : Sound s) (all : ∀ t, (s.owed h
     fun h => k.reported _ (by simp only [thens, h]; exact List.mem_cons_self ..)
   cases a
   case lost h7 _ l => exact owed_loses l h7 k t one
-  case lostQueued hf hw hq => exact owed_loses' hf hw hq k t one
+  case lostQueued _ hf hw hq => exact owed_loses' hf hw hq k t one
   all_goals (try cases ‹Lost _ _ _ _›) <;> (try forms)
   case resume hr => have := planned_op hr; simp only at this; tally
   case chainEnded hd ho _ => rcases ho with ho | ho <;> tally

@@ -1,16 +1,18 @@
 import History.Theorems
 import Machine.Answers
 import Machine.Calls
+import Machine.Ends
 import Machine.Finishes
 import Machine.Refine.Step
 import Machine.Reports
+import Machine.Rests
 
 /-!
 # The state machine keeps its promises
 
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
-`Io`, `Trace`, `View` and this file.
+`Io`, `Trace`, `Asks`, `View` and this file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -294,9 +296,9 @@ theorem call_starts (r : Run keepParked run g) (b : Bounded (View.log run)) :
   exact ⟨base, by simpa using j.continues, fun past d c rest e =>
     ⟨o past d c rest (by simpa using e), t.starts past d c rest (by simpa using e)⟩⟩
 
-/-- A result that is written for a call is what the call returned after `StartCall`, or in a message
-that the agent gave, or an answer of the kernel's own; and the call does not run then. The journal
-holds one result at most for each use of a tool. -/
+/-- A result that is written for a call is what the call returned after `StartCall`, or an answer of
+the kernel's own, or in a message that the agent itself pushed or was seeded with; and the call does
+not run then. The journal holds one result at most for each use of a tool. -/
 theorem call_results (r : Run keepParked run g) (b : Bounded (View.log run)) :
     EachWrite (fun past items => ∀ item ∈ items, ∀ call, item.entry.answers call →
         ResultFrom past call item.source ∧ ∀ dispatch, (dispatch, call) ∉ running past)
@@ -310,5 +312,72 @@ theorem call_results (r : Run keepParked run g) (b : Bounded (View.log run)) :
   refine ⟨by simpa using t.writes, fun past first mid second rest call e h1 h2 => ?_⟩
   rw [e] at h
   exact History.one_result (past := later base ++ past) (by simpa [Extends] using h) h1 h2
+
+/-! ## 8. Progress -/
+
+/-- Once the driver has answered all it was asked for, the kernel waits for nothing but the policy.
+If the policy does not run either, the agent never began to, or is over. And an unanswered ticket is
+that of a policy that waits for input or of an interrupt no operation has reported yet; after a stop
+or a failed write there is none. -/
+theorem nothing_stalls (r : Run keepParked run g) (b : Bounded (View.log run))
+    (a : Answered.All (View.log run)) :
+    ((∀ items, .effect (.write items) ∉ View.log run) ∨ PolicyRuns (View.log run) ∨
+      ∃ journaled, .effect (.over journaled) ∈ View.log run) ∧
+    ∀ op ∈ admitted (View.log run), op ∉ replies (View.log run) →
+      recorded (View.log run) = none ∧ ¬ Failed (View.log run) ∧
+        ∃ i, .input i ∈ View.log run ∧ ((∃ how, i = .receive op how) ∨ i.Interrupts op) := by
+  obtain ⟨k, o, f⟩ := r.model (P := fun s => s.Owing ∧ s.Finishes keepParked) b
+    ⟨.new _, .new _⟩ fun _ _ k c p => ⟨p.1.step k.good c, p.2.step p.1.ordered k.good c⟩
+  have h := o.rests k.good (by simpa using a)
+  refine ⟨?_, fun op h1 h2 => ?_⟩
+  · rcases h.phase with hp | hp | hp
+    · obtain ⟨base, j⟩ := k.good.journaled
+      exact .inl (by simpa using (j.new hp).2.2)
+    · exact .inr (.inl (by simpa using o.runs hp))
+    · exact .inr (.inr (by simpa using o.said.over hp))
+  · have h3 : op ∈ State.owed (Refine.between (View.log run) g) none := by
+      have h4 := o.answers.all op
+      rw [Refine.between_log, List.count_append, List.count_eq_zero.mpr h2] at h4
+      exact List.count_pos_iff.mp (by have := List.count_pos_iff.mpr h1; omega)
+    have waiting := h.owed h3
+    have quiet : ¬ _ := fun h => by
+      obtain ⟨q1, q2, q3⟩ := o.quieted h
+      rcases waiting with ⟨w, hw, -⟩ | ⟨x, hx, -⟩ | ⟨x, hx, -⟩
+      · simp [q1] at hw
+      · simp [q2] at hx
+      · simp [q3] at hx
+    simp only [not_or, Option.not_isSome_iff_eq_none] at quiet
+    refine ⟨?_, fun hf => ?_, ?_⟩
+    · have := f.closing.stop
+      rw [quiet.1] at this
+      simpa using this.symm
+    · rcases o.ordered.disciplined.failed (by simpa using hf) with hf | hf
+      · exact quiet.2.1 hf
+      · exact quiet.2.2.2.2 hf
+    · rcases waiting with hw | hi
+      · obtain ⟨how, h⟩ := o.waits op hw
+        exact ⟨_, by simpa using h, .inl ⟨how, rfl⟩⟩
+      · obtain ⟨i, h, h'⟩ := o.interrupts op hi
+        exact ⟨i, by simpa using h, .inr h'⟩
+
+/-- After a stop is recorded the kernel asks the driver for no more than this: a constant for each
+input before the stop, one thing for each call that runs, and one for each operation or record that
+is requested after it. Nothing else adds to it, so a driver that answers what it is asked soon has
+nothing left to answer, and `nothing_stalls` says what the agent is then. -/
+theorem asks_bounded (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {cause : History.Cause}
+    (e : View.log run = past ++ .effect (.stopped cause) :: rest) :
+    asks rest ≤ 26 * steps past + (running past).length + requests rest := by
+  obtain ⟨k, o, f, w⟩ := r.model
+    (P := fun s => s.Owing ∧ s.Finishes keepParked ∧ s.Winding) b ⟨.new _, .new _, .new _⟩
+    fun _ _ k c p => ⟨p.1.step k.good c, p.2.1.step p.1.ordered k.good c,
+      p.2.2.step k p.1.tracked p.2.1.closing c⟩
+  have hs : (Refine.between (View.log run) g).stop.isSome := by
+    rw [f.closing.stop, Refine.between_log, e, recorded_append]
+    cases recorded past <;> simp [recorded]
+  obtain ⟨past', cause', rest', h1, h2, h3, -, h4⟩ := w hs
+  rw [Refine.between_log, e] at h1
+  obtain ⟨rfl, -, rfl⟩ := split_unique (p := (·.isStopped)) h1.symm rfl h2 h3
+  omega
 
 end Machine

@@ -8,11 +8,6 @@ namespace Machine
 
 open History
 
-/-- The journal did not take a write. -/
-def Input.fails : Input → Bool
-  | .written .failed | .written .refused => true
-  | _ => false
-
 namespace State
 
 /-- After a failure the only write that waits is the finish, and every call was told to stop. -/
@@ -81,7 +76,7 @@ theorem drained_over (hq : s.queue = []) (hc : s.calls = []) : Drained s := by
 
 theorem drained_loseRest (k : Sound s) (hf : s.failed = true) (hw : s.writing = none) :
     Drained s.loseRest := by
-  obtain ⟨t, he, a, h1, h2, -⟩ := walk_loseQueue (i := .deliver) s.queue rfl hf hw
+  obtain ⟨t, he, a, h1, h2, -⟩ := walk_loseQueue (i := .deliver) (.inr rfl) s.queue rfl hf hw
   have hc := (k.acts a).calls
   unfold loseRest
   rw [he]

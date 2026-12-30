@@ -9,6 +9,7 @@ namespace Machine.State
 open History
 
 variable {i : Input} {n m : Nat} {s s' : State} {h h' : Option Held}
+  {q : Option Request}
 
 /-! ### Calls -/
 
@@ -162,7 +163,7 @@ theorem walk_callEnded {dispatch id : Nat} {how : CallEnd} (hi : i = .callEnded 
   · exact (Act.callEnded hi ho hc hid he (.inl ‹_›)).one.weaken (by omega) (by omega)
 
 theorem walk_park {op dispatch id : Nat} {ms : List Msg} :
-    Acts i 0 0 s (some ⟨op, ms⟩) (s.park op dispatch id) none := by
+    Acts i 0 0 s (some ⟨op, ms, q⟩) (s.park op dispatch id) none := by
   unfold park
   split
   · exact walk_tell (by simp)
@@ -176,13 +177,13 @@ theorem walk_park {op dispatch id : Nat} {ms : List Msg} :
   split
   · exact walk_tell (by simp)
   split
-  · exact (Act.parkAgain (h := ⟨op, ms⟩) (by simpa using hk) ho hc hid he (by simp_all)
+  · exact (Act.parkAgain (h := ⟨op, ms, q⟩) (by simpa using hk) ho hc hid he (by simp_all)
       (by simp_all) ‹_›).one
-  · exact (Act.park (h := ⟨op, ms⟩) (by simpa using hk) ho hc hid he (by simp_all)
+  · exact (Act.park (h := ⟨op, ms, q⟩) (by simpa using hk) ho hc hid he (by simp_all)
       (by simp_all) (by simp_all)).one
 
 theorem walk_unpark {op dispatch id : Nat} {ms : List Msg} :
-    Acts i 0 0 s (some ⟨op, ms⟩) (s.unpark op dispatch id) none := by
+    Acts i 0 0 s (some ⟨op, ms, q⟩) (s.unpark op dispatch id) none := by
   unfold unpark
   split
   · exact walk_tell (by simp)
@@ -191,19 +192,21 @@ theorem walk_unpark {op dispatch id : Nat} {ms : List Msg} :
   split
   · exact walk_tell (by simp)
   split
-  · exact (Act.unpark (h := ⟨op, ms⟩) ho hc hid he (by simp_all) ‹_›).one
+  · exact (Act.unpark (h := ⟨op, ms, q⟩) ho hc hid he (by simp_all) ‹_›).one
   · exact walk_tell (by simp)
 
 /-! ### Beginning an operation -/
 
 theorem walk_checkpoint {op : Nat} {ms : List Msg} (hp : s.phase = .running)
     (hf : s.failed = false) (ho : s.op = .none) (hd : s.dropped = false) (hs : s.samples = [])
-    (hl : s.landed = none) : Acts i 0 0 s (some ⟨op, ms⟩) (s.checkpoint op ms) none := by
+    (hl : s.landed = none) (hr : s.stop = none ∨ q.isSome) :
+    Acts i 0 0 s (some ⟨op, ms, q⟩) (s.checkpoint op ms) none := by
   unfold checkpoint
   split
   · rw [endOp_idle ho hd]
     exact walk_tell (by simp [invalid])
-  · exact (Act.writeLast (h := ⟨op, ms⟩) hp hf ho hs hl (.checkpoint ‹_›)).one
+  · exact (Act.writeLast (h := ⟨op, ms, q⟩) (by simpa using hr) hp hf ho hs hl
+      (.checkpoint ‹_›)).one
 
 theorem walk_begin (k : Good s) {op : Nat} {request : Request} {dropped : Bool}
     (hp : s.phase = .running) (hl : s.landed = none) (free : s.Free request) :
@@ -218,8 +221,9 @@ theorem walk_begin (k : Good s) {op : Nat} {request : Request} {dropped : Bool}
   rename_i hf
   simp only [Bool.not_eq_true] at hf
   have chain : ∀ start : State → State,
-      (s.stop = none → s.interrupt = none → Acts i 0 0 s (some ⟨op, []⟩) (start s) none) →
-      Acts i 0 0 s (some ⟨op, []⟩) (s.startChain op start) none := by
+      (s.stop = none → s.interrupt = none →
+        Acts i 0 0 s (some ⟨op, [], some request⟩) (start s) none) →
+      Acts i 0 0 s (some ⟨op, [], some request⟩) (s.startChain op start) none := by
     intro start hstart
     unfold startChain
     split
@@ -235,12 +239,14 @@ theorem walk_begin (k : Good s) {op : Nat} {request : Request} {dropped : Bool}
     · exact walk_tell (by simp)
     split
     · exact walk_tell (by simp)
-    · exact (Act.writeLast (h := ⟨op, messages⟩) hp hf ho hs hl (.push ‹_› ‹_›)).one
-  · exact walk_checkpoint hp hf ho hd (by simpa using free.2) hl
+    · exact (Act.writeLast (h := ⟨op, messages, _⟩) (.inr ⟨rfl, rfl⟩) hp hf ho hs hl
+        (.push ‹_› ‹_›)).one
+  · exact walk_checkpoint hp hf ho hd (by simpa using free.2) hl (.inr rfl)
   · rename_i max
     split
     · exact walk_tell (by simp)
-    · have a := Act.startDispatch (i := i) (h := ⟨op, []⟩) max hp hf free hl ‹_›
+    · have a := Act.startDispatch (i := i) (h := ⟨op, [], some (.dispatch max)⟩) max rfl hp hf free
+        hl ‹_›
       have := a.one.then (walk_dispatch (k.sound.act a) k.distinct)
       simp only [hl] at this ⊢
       exact this
@@ -248,15 +254,15 @@ theorem walk_begin (k : Good s) {op : Nat} {request : Request} {dropped : Bool}
     unfold startContext
     split
     · exact walk_tell (by simp [invalid])
-    · exact (Act.startContext (h := ⟨op, []⟩) hp hf h1 h2 free hl (by simp_all)).one
+    · exact (Act.startContext (h := ⟨op, [], _⟩) rfl hp hf h1 h2 free hl (by simp_all)).one
   · refine chain _ fun h1 h2 => ?_
     unfold startCall
     split
     · exact walk_tell (by simp [invalid])
     split
     · exact walk_tell (by simp [invalid])
-    · exact (Act.startCall (h := ⟨op, []⟩) hp hf h1 h2 free hl (by simp_all) ‹_›).one
-  · exact chain _ fun h1 h2 => (Act.startSample (h := ⟨op, []⟩) hp hf h1 h2 free hl).one
+    · exact (Act.startCall (h := ⟨op, [], _⟩) rfl hp hf h1 h2 free hl (by simp_all) ‹_›).one
+  · exact chain _ fun h1 h2 => (Act.startSample (h := ⟨op, [], _⟩) rfl hp hf h1 h2 free hl).one
 
 /-! ### Ending one -/
 
@@ -304,8 +310,8 @@ theorem walk_contextEnded (k : Sound s) {op : Nat} {how : ContextEnd}
   · rename_i messages
     have a := start messages fun m hm => .inl ⟨messages, hi, hm⟩
     refine Acts.trans (n' := 0) (m' := 0) a ?_
-    have := walk_checkpoint (i := i) (op := running) (ms := messages)
-      (s := { s with op := .none }) hp hf rfl hd hu.1 hu.2
+    have := walk_checkpoint (i := i) (q := none) (op := running) (ms := messages)
+      (s := { s with op := .none }) hp hf rfl hd hu.1 hu.2 (.inl ‹_›)
     refine cast ?_ this
     congr 1
   · exact told _ (by simp)
@@ -355,7 +361,8 @@ theorem walk_sampleEnded (k : Sound s) {op : Nat} {reply : Option Msg} {text : B
   rename_i hst
   split
   · exact (a.trans (Act.tellSample
-      (s := { s with samples := s.samples.filter (·.op ≠ x.op) }) (h := ⟨x.op, reply.toList⟩) hp hf
+      (s := { s with samples := s.samples.filter (·.op ≠ x.op) }) (h := ⟨x.op, reply.toList, none⟩)
+      hp hf
           hst ‹_›).one).weaken
       (by omega) (by omega)
   rename_i hor
@@ -373,7 +380,8 @@ theorem walk_sampleEnded (k : Sound s) {op : Nat} {reply : Option Msg} {text : B
   · simp only [Bool.not_eq_true] at hcut
     rw [hcut]
     exact a.trans (Act.recordSample
-      (s := { s with samples := s.samples.filter (·.op ≠ x.op) }) (h := ⟨x.op, _⟩) hp hf hst ho hl
+      (s := { s with samples := s.samples.filter (·.op ≠ x.op) }) (h := ⟨x.op, _, none⟩) hp hf hst
+      ho hl
           (by simpa using hin)).one
 
 theorem walk_modelEnded (k : Sound s) {op : Nat} {reply : Option Msg} {text : Bool}
@@ -422,7 +430,9 @@ theorem walk_modelEnded (k : Sound s) {op : Nat} {reply : Option Msg} {text : Bo
     refine Acts.trans (n' := 0) (m' := 0)
       (start [m] fun x hx => .inr ⟨text, by simp at hx; simp [hi, hx]⟩) ?_
     rw [← writeLast_op (op' := .none)]
-    exact (Act.writeLast (s := { s with op := .none }) (h := ⟨running, [m]⟩) hp hf rfl hu.1 hu.2
+    exact (Act.writeLast (s := { s with op := .none }) (h := ⟨running, [m], none⟩) (.inl ‹_›)
+      hp hf rfl
+        hu.1 hu.2
         (.reply (by simp) hm)).one
 
 /-! ### Dropping one -/
@@ -438,7 +448,7 @@ theorem removeSample_none {op : Nat} (hn : ∀ x ∈ s.samples, x.op ≠ op) : s
 /-- Take `op` from where it waits. -/
 theorem walk_dropWaiting {op : Nat} (hi : i = .drop op ∨ i = .returned) :
     Acts i 3 0 s none (s.dropWaiting op).2
-      (if (s.dropWaiting op).1 then some ⟨op, []⟩ else none) := by
+      (if (s.dropWaiting op).1 then some ⟨op, [], none⟩ else none) := by
   by_cases h1 : ∃ x ∈ s.samples, x.op = op
   · have : (s.removeSample op).1.isSome = true := by
       simp only [removeSample, found_isSome]; simpa using h1

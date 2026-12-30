@@ -72,7 +72,7 @@ def Brought (s : State) (h : Held) : Prop :=
 structure Sourced (s : State) (h : Option Held) : Prop where
   held : ∀ x, h = some x → s.Brought x
   pending : ∀ p ∈ s.pending, s.Brought p.held
-  seed : ∀ r, s.resume = some r → s.Brought ⟨r.op, r.seed⟩
+  seed : ∀ r, s.resume = some r → s.Brought ⟨r.op, r.seed, none⟩
   results : ∀ w ∈ s.queue, ∀ x ∈ w.items, ∀ call, x.entry.answers call →
     ResultFrom s.log call x.source
 
@@ -114,7 +114,8 @@ theorem sourced_give {x : Held} (b : s.Brought x) : ∀ y ∈ give x.op x.messag
   obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hy
   exact (b m hm).elim fun _ k => .given k.1 k.2 hc
 
-theorem sourced_resume {r : Resume} (b : s.Brought ⟨r.op, r.seed⟩) : ∀ y ∈ resumeItems r, ∀ call,
+theorem sourced_resume {r : Resume} (b : s.Brought ⟨r.op, r.seed, none⟩) :
+    ∀ y ∈ resumeItems r, ∀ call,
     y.entry.answers call → ResultFrom s.log call y.source := by
   intro y hy call hc
   simp only [resumeItems, List.mem_append, List.mem_cons] at hy
@@ -167,22 +168,23 @@ theorem Sourced.act (k : Sourced s h) (q : Queued s) (hi : i ≠ .deliver → .i
     (he : i.endsCall = false) (a : Act i n m s h s' h') : Sourced s' h' := by
   obtain ⟨es, hl, -⟩ := a.returns
   have up : ∀ x, s.Brought x → s'.Brought x := fun x b => b.append hl
-  have none : ∀ op, s'.Brought ⟨op, []⟩ := by simp [Brought]
+  have empty : ∀ op, s'.Brought ⟨op, [], none⟩ := by simp [Brought]
   have h1 : ∀ x, h = some x → s'.Brought x := fun x hx => up x (k.held x hx)
   have h2 : ∀ p ∈ s.pending, s'.Brought p.held := fun p hp => up _ (k.pending p hp)
-  have h3 : ∀ r, s.resume = some r → s'.Brought ⟨r.op, r.seed⟩ := fun r hr => up _ (k.seed r hr)
+  have h3 : ∀ r, s.resume = some r → s'.Brought ⟨r.op, r.seed, none⟩ :=
+    fun r hr => up _ (k.seed r hr)
   refine ⟨?_, ?_, ?_, ?_⟩
   · clear h3
     have ends : ∀ op cut messages, s.op = .context op cut ∨ s.op = .call op cut →
         (∀ m ∈ messages, (∃ ms, i = .contextEnded op (.replace ms) ∧ m ∈ ms) ∨
-          ∃ text, i = .modelEnded op (some m) text) → s'.Brought ⟨op, messages⟩ := by
+          ∃ text, i = .modelEnded op (some m) text) → s'.Brought ⟨op, messages, none⟩ := by
       intro op cut messages _ hm
       refine up _ fun m h => ?_
       rcases hm m h with ⟨ms, rfl, h⟩ | ⟨text, rfl⟩
       · exact ⟨_, hi (by simp), .context h⟩
       · exact ⟨_, hi (by simp), .reply⟩
     have samples : ∀ op messages, (∀ m ∈ messages, ∃ text, i = .modelEnded op (some m) text) →
-        s'.Brought ⟨op, messages⟩ := by
+        s'.Brought ⟨op, messages, none⟩ := by
       intro op messages hm
       refine up _ fun m h => ?_
       obtain ⟨text, rfl⟩ := hm m h
@@ -192,11 +194,11 @@ theorem Sourced.act (k : Sourced s h) (q : Queued s) (hi : i ≠ .deliver → .i
     case chainEnded => intro x hx; cases hx; exact ends _ _ _ ‹_› ‹_›
     case takeSample => intro x hx; cases hx; exact samples _ _ ‹_›
     case next => intro x hx; cases hx; exact h2 _ (by simp [*])
-    case dropWaiting => intro x hx; split at hx <;> cases hx; exact none _
+    case dropWaiting => intro x hx; split at hx <;> cases hx; exact empty _
     all_goals first
       | exact h1
       | (intro x hx; cases hx; done)
-      | (intro x hx; cases hx; exact none _)
+      | (intro x hx; cases hx; exact empty _)
   · clear h1 h3
     have h1 : ∀ x, h = some x → s'.Brought x := fun x hx => up x (k.held x hx)
     have h4 : ∀ p ∈ s.pending, ∀ op, s'.Brought (p.drop op).held := fun p hp op =>
@@ -213,7 +215,7 @@ theorem Sourced.act (k : Sourced s h) (q : Queued s) (hi : i ≠ .deliver → .i
       | (intro p hp; exact absurd hp (by simp))
       | (intro p hp; exact h2 p (by simp [*]))
   · clear h1 h2
-    have h4 : ∀ op journal seed, i = .resume op journal seed → s'.Brought ⟨op, seed⟩ := by
+    have h4 : ∀ op journal seed, i = .resume op journal seed → s'.Brought ⟨op, seed, none⟩ := by
       rintro op journal seed rfl
       exact up _ fun m h => ⟨_, hi (by simp), .resume h⟩
     clear up
@@ -251,7 +253,7 @@ theorem Sourced.act (k : Sourced s h) (q : Queued s) (hi : i ≠ .deliver → .i
     have noted := q.noted
     have brought := k.held
     have seeded := k.seed
-    clear h1 h3 none up hi hl k
+    clear h1 h3 empty up hi hl k
     acts a
     case callEnded hi _ _ _ _ _ => simp [hi, Input.endsCall] at he
     case callReturned hi _ _ _ _ _ _ => simp [hi, Input.endsCall] at he
@@ -472,7 +474,8 @@ theorem starts_append {log es : List Event} (h : ∀ e ∈ es, e.isStart = false
     simp [Event.isStart] at this
 
 theorem Tracked.act (k : Tracked s h) (q : Sound s) (g : Queued s)
-    (hi : i ≠ .deliver → .input i ∈ s.log) (he : i.endsCall = false) (a : Act i n m s h s' h') : Tracked s' h' := by
+    (hi : i ≠ .deliver → .input i ∈ s.log) (he : i.endsCall = false) (a : Act i n m s h s' h') :
+    Tracked s' h' := by
   have started : ∀ {op max id}, s.op = .dispatch op max → id ∉ s.calls.map (·.id) →
       ∀ other, (other, id) ∉ running s.log := by
     intro op max id _ hn other hm

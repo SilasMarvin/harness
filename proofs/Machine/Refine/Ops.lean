@@ -155,7 +155,8 @@ theorem begin_eq {s : State} (hl : s.landed = none) (op : Nat) (request : Reques
   cases request <;> rfl
 
 theorem begin_landed (op : U64) (request : io.Request) {messages : List Msg}
-    (f : Fits past g out (some ⟨op.val, messages⟩) 4) (hl : g.landed = none)
+    (f : Fits past g out (some ⟨op.val, messages, some (View.request request)⟩) 4)
+    (hl : g.landed = none)
     (hp : g.phase = .Running) (free : (View.state past g out).Free (View.request request)) :
     Gives past (kernel.ops.State.begin g op request out)
       ((View.state past g out).begin op.val (View.request request)) := by
@@ -182,7 +183,8 @@ theorem begin_landed (op : U64) (request : io.Request) {messages : List Msg}
       · have := told (past := past) op (.Ok .Completed) small1
         simpa [rules.History.impl.open, h2, History.View.history] using this
       · obtain ⟨ps, hl, f⟩ := f
-        have a := Act.startDispatch (i := .deliver) (h := ⟨op.val, messages⟩) max.val
+        have a := Act.startDispatch (i := .deliver) 
+          (h := ⟨op.val, messages, some (.dispatch max.val)⟩) max.val rfl
           (s := { View.state past g out with pending := ps })
           (by simp [View.state, hp]) (by simpa using h1) free (by simp [View.state, ‹g.landed =
               none›])
@@ -198,7 +200,8 @@ theorem begin_landed (op : U64) (request : io.Request) {messages : List Msg}
         exact ⟨g', o', by simpa [rules.History.impl.open, h2, hg] using h4, h5⟩
 
 theorem begin (op : U64) (request : io.Request) {messages : List Msg}
-    (f : Fits past { g with landed := none } out (some ⟨op.val, messages⟩) 4)
+    (f : Fits past { g with landed := none } out
+      (some ⟨op.val, messages, some (View.request request)⟩) 4)
     (hp : g.phase = .Running) (free : (View.state past g out).Free (View.request request)) :
     Gives past (kernel.ops.State.begin g op request out)
       ((View.state past g out).begin op.val (View.request request)) :=

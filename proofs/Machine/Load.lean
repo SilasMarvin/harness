@@ -304,7 +304,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     rcases hκ with rfl | rfl <;> omega
   cases a
   case lost => have := load_lost κ hκ hn ‹Lost _ _ _ _›; omega
-  case lostQueued w rest _ _ _ =>
+  case lostQueued w rest _ _ _ _ =>
     have hq := ‹s.queue = _›
     have := load_unwritten (s := { s with queue := rest }) κ hκ hn w.next
     simp only [load, hq] at this ⊢

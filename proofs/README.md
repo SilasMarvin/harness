@@ -46,7 +46,8 @@ What the theorems do not say:
 [`Machine/Theorems.lean`](Machine/Theorems.lean) states the theorems about runs. A run starts from
 `State::new` and gives `step` any inputs whatsoever, one after the other. The theorems name only the
 inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean) and
-[`Machine/Trace.lean`](Machine/Trace.lean) describe over plain lists and numbers.
+[`Machine/Trace.lean`](Machine/Trace.lean) describe over plain lists and numbers, and what the
+kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean).
 
 | | Theorems |
 |---|---|
@@ -58,7 +59,16 @@ inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean
 | No ticket is answered twice, and once the agent is over each one it took is answered | `one_reply` |
 | An interrupt answered `Reported` is in the write acknowledged right before, with an answer to every open call, and is reported once | `interrupt_reported` |
 | A call is started when the durable journal leaves it open, and while it does not run | `call_starts` |
-| A result written for a call is what it returned after `StartCall`, or in a message the agent gave, or the kernel's own, and the call does not run then. The journal holds at most one for each tool use | `call_results` |
+| A result written for a call is what it returned after `StartCall`, or the kernel's own, or in a message the agent pushed or was seeded with, and the call does not run then. The journal holds at most one for each tool use | `call_results` |
+| Once the driver has answered all it was asked for and the policy has returned, the agent never wrote anything or is over. While the policy runs, only one that waits for input and interrupts not yet reported lack an answer, and after a stop none | `nothing_stalls` |
+| After a stop the kernel asks for a bounded number of things: at most 26 for each input before it, one for each call that runs, and one for each operation or record that is requested later | `asks_bounded` |
+
+`nothing_stalls` and `asks_bounded` together are the progress of a stopped agent. Each thing the
+kernel asks for ends with one input: a write with `Written`, a chain with `ContextEnded`,
+`ModelEnded` or `Drop`, a call with `CallEnded`, a recovery with `Recovered`, and closing the
+children with `ChildrenClosed`. So under a driver that gives these, and a policy that returns, there
+is a last one, and then the agent is over. The bound is far above what a run needs. An agent that is
+stopped before it is started stays as it is, and refuses to start.
 
 The code has one more limit here: a list holds at most `usize::MAX` items. The theorems are about
 runs whose inputs are together no larger than a 32nd of that. The size counts each input, each
@@ -97,7 +107,7 @@ reaches it.
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |
-| `Machine/Io.lean`, `Machine/Trace.lean` | The inputs and effects of a run, and what a log of them says |
+| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean` | The inputs and effects of a run, and what a log of them says |
 | `Machine/View.lean` | How a value of the translated types reads as one of the model's |
 | `Machine/Theorems.lean` | The theorems about the code |
 | `Machine/Model.lean` | The state machine over plain lists, with a log of what passed |
@@ -111,6 +121,8 @@ reaches it.
 | `Machine/Owed.lean`, `Machine/Answers.lean` | The tickets the kernel has yet to answer, and why each is answered once |
 | `Machine/Reports.lean` | The interrupts the kernel has yet to report, and what is written with a report |
 | `Machine/Calls.lean` | Which calls run, and where their results come from |
+| `Machine/Settled.lean`, `Machine/Chains.lean`, `Machine/Due.lean`, `Machine/Rests.lean` | What a step leaves waiting, and why the driver was asked for each of these |
+| `Machine/Winds.lean`, `Machine/Ends.lean` | How much the kernel may still ask for after a stop |
 | `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |

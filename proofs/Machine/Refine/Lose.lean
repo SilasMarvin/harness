@@ -157,7 +157,7 @@ theorem lose_loop (ws : alloc.vec.Vec kernel.Write) (hq : g.queue.val = [])
       dsimp only at h1 h2 h3 h4 f ⊢
       obtain ⟨g', o', h5, h6⟩ := unwritten (past := past) x.then
         ((Fit.queued h1 f).le (by simp; omega))
-      have a := f.free (Act.lostQueued (i := .deliver)
+      have a := f.free (Act.lostQueued (i := .deliver) (.inr rfl)
         (s := { View.state past g out with queue := (x :: xs).map View.write })
         (w := View.write x) (rest := xs.map View.write) h2 (by simp [h3]) rfl).one
       refine ⟨(g', o'), by simp [kernel.write.State.lose_loop1.body, hn, h5], ?_, ?_, ?_, ?_, ?_⟩

@@ -9,11 +9,12 @@ namespace Machine.State
 open History
 
 variable {i : Input} {n m : Nat} {s s' : State} {h h' : Option Held}
+  {q : Option Request}
 
 /-! ### Starting -/
 
-theorem walk_spawn {op : Nat} {seed : List Msg} :
-    Acts i 0 0 s (some ⟨op, seed⟩) (s.spawn op seed) none := by
+theorem walk_spawn {op : Nat} {seed : List Msg} (hi : i = .spawn op seed) :
+    Acts i 0 0 s (some ⟨op, seed, q⟩) (s.spawn op seed) none := by
   unfold spawn
   split
   · exact walk_tell (by simp)
@@ -21,7 +22,7 @@ theorem walk_spawn {op : Nat} {seed : List Msg} :
   · exact walk_tell (by simp)
   split
   · exact walk_tell (by simp)
-  · exact (Act.spawn (h := ⟨op, seed⟩) (by simp_all) ‹_› ‹_›).one
+  · exact (Act.spawn (h := ⟨op, seed, q⟩) hi (by simp_all) ‹_› ‹_›).one
 
 /-- The calls that a resume may recover. -/
 def resuming (s : State) (journal : List Entry) : Nat :=
@@ -31,9 +32,9 @@ def resuming (s : State) (journal : List Entry) : Nat :=
 
 theorem walk_startResume {op : Nat} {journal : List Entry} {seed : List Msg}
     (hi : i = .resume op journal seed) (hl : .input i ∈ s.log) :
-    Acts i 0 (s.resuming journal) s (some ⟨op, seed⟩) (s.startResume op journal seed) none := by
+    Acts i 0 (s.resuming journal) s (some ⟨op, seed, q⟩) (s.startResume op journal seed) none := by
   have told : ∀ r, r ≠ .ok .reported →
-      Acts i 0 (s.resuming journal) s (some ⟨op, seed⟩) (s.tell op r) none :=
+      Acts i 0 (s.resuming journal) s (some ⟨op, seed, q⟩) (s.tell op r) none :=
     fun r hr => (walk_tell hr).weaken (by omega) (by omega)
   unfold startResume
   split
@@ -48,7 +49,7 @@ theorem walk_startResume {op : Nat} {journal : List Entry} {seed : List Msg}
     have : s.resuming journal = history.opened.length := by
       simp [resuming, planResume_replay hr, hp]
     rw [this]
-    exact (Act.resume (h := ⟨op, seed⟩) hi hl hp ‹_› hr).one
+    exact (Act.resume (h := ⟨op, seed, q⟩) hi hl hp ‹_› hr).one
 
 theorem walk_recovered {call : Nat} : Acts i 0 0 s none (s.recovered call) none := by
   unfold recovered
@@ -64,14 +65,14 @@ theorem walk_finishResume : Acts i 0 0 s none s.finishResume none := by
   · exact .refl
   · exact (Act.resumeWrite ‹_› (by simp_all)).one
 
-theorem walk_record {op : Nat} {ms : List Msg} :
-    Acts i 0 0 s (some ⟨op, ms⟩) (s.record op) none := by
+theorem walk_record {op : Nat} {ms : List Msg} (hi : i = .record op) :
+    Acts i 0 0 s (some ⟨op, ms, q⟩) (s.record op) none := by
   unfold record
   split
   · exact walk_tell (by simp)
   split
   · exact walk_tell (by simp)
-  · exact (Act.record (h := ⟨op, ms⟩) (by grind) (by simp_all)).one
+  · exact (Act.record (h := ⟨op, ms, q⟩) hi (by grind) (by simp_all)).one
 
 /-! ### Writing -/
 
@@ -80,8 +81,8 @@ theorem unwritten_queue (ws : List Write) (next : Then) :
   simp only [unwritten_eq]
 
 /-- Losing what is queued. -/
-theorem walk_loseQueue (ws : List Write) {t : State} (hq : t.queue = ws) (hf : t.failed = true)
-    (hw : t.writing = none) :
+theorem walk_loseQueue (hi : i.fails = true ∨ i = .deliver) (ws : List Write) {t : State}
+    (hq : t.queue = ws) (hf : t.failed = true) (hw : t.writing = none) :
     ∃ u : State, ws.foldl (fun (s : State) w => s.unwritten w.next) { t with queue := [] } = u ∧
       Acts i 0 0 t none u none ∧ u.queue = [] ∧ u.failed = true ∧ u.writing = none := by
   induction ws generalizing t with
@@ -89,16 +90,17 @@ theorem walk_loseQueue (ws : List Write) {t : State} (hq : t.queue = ws) (hf : t
     have : ({ t with queue := [] } : State) = t := by rw [← hq]
     exact ⟨t, this, .refl, hq, hf, hw⟩
   | cons w ws ih =>
-    have a := (Act.lostQueued (i := i) hf hw hq).one
+    have a := (Act.lostQueued hi hf hw hq).one
     obtain ⟨u, h1, b, h2⟩ := ih (t := ({ t with queue := ws } : State).unwritten w.next)
       (by simp [unwritten_eq]) (by simp [unwritten_eq, hf]) (by simp [unwritten_eq, hw])
     refine ⟨u, ?_, a.then b, h2⟩
     rw [← h1, List.foldl_cons]
     simp only [unwritten_queue]
 
-theorem walk_loseRest (hf : s.failed = true) (hw : s.writing = none) :
+theorem walk_loseRest (hi : i.fails = true ∨ i = .deliver) (hf : s.failed = true)
+    (hw : s.writing = none) :
     Acts i 2 0 s none s.loseRest none := by
-  obtain ⟨t, he, a, h1, h2, h3⟩ := walk_loseQueue (i := i) s.queue rfl hf hw
+  obtain ⟨t, he, a, h1, h2, h3⟩ := walk_loseQueue hi s.queue rfl hf hw
   unfold loseRest
   rw [he]
   have b := ((a.then (walk_abort .cancelled)).then Act.forgetInterrupts.one).then
@@ -119,10 +121,14 @@ theorem walk_lose {t : State} {next : Then} (l : Lost i s next t) (hw : t.writin
     (hr : ∀ op, next = .spawned op → i ≠ .written .refused) :
     ∃ u n, Act i n 0 s none u none ∧ n ≤ 1 ∧ u.writing = none ∧
       Acts i 2 0 u none (t.lose next) none := by
+  have hi : i.fails = true ∨ i = .deliver := by
+    cases l with
+    | journal h => rcases h with rfl | rfl <;> exact .inl rfl
+    | illegal h => exact .inr h
   have rest : ∀ u, Act i 0 0 s none u none → u.failed = true → u.writing = none →
       ∃ v n, Act i n 0 s none v none ∧ n ≤ 1 ∧ v.writing = none ∧
         Acts i 2 0 v none u.loseRest none :=
-    fun u a h1 h2 => ⟨u, 0, a, by omega, h2, walk_loseRest h1 h2⟩
+    fun u a h1 h2 => ⟨u, 0, a, by omega, h2, walk_loseRest hi h1 h2⟩
   have whole : ∀ u n, Act i n 0 s none u none → n ≤ 1 → u.writing = none →
       ∃ v n, Act i n 0 s none v none ∧ n ≤ 1 ∧ v.writing = none ∧ Acts i 2 0 v none u none :=
     fun u n a h1 h2 => ⟨u, n, a, h1, h2, Acts.refl.weaken (by omega) (by omega)⟩
@@ -497,10 +503,10 @@ theorem walk_writeFailed {refused : Bool}
 
 /-- The ticket an input brings, with its messages. -/
 def _root_.Machine.Input.held : Input → Option Held
-  | .spawn op seed | .resume op _ seed => some ⟨op, seed⟩
+  | .spawn op seed | .resume op _ seed => some ⟨op, seed, none⟩
   | .begin op request => some (Pending.held ⟨op, request, false⟩)
-  | .record op | .park op _ _ | .unpark op _ _ | .receive op _ => some ⟨op, []⟩
-  | .interrupt op note | .interruptDelivery op _ note => some ⟨op, note.toList⟩
+  | .record op | .park op _ _ | .unpark op _ _ | .receive op _ => some ⟨op, [], none⟩
+  | .interrupt op note | .interruptDelivery op _ note => some ⟨op, note.toList, none⟩
   | _ => none
 
 theorem walk_take (k : Sound s) (hf : s.Fresh i) :
@@ -516,7 +522,7 @@ theorem walk_take (k : Sound s) (hf : s.Fresh i) :
     · exact .inl ⟨h, a.weaken (by omega) (by omega)⟩
     · exact .inr ⟨u, k, n', m', a, h2, h3, by omega, b.weaken (by omega) (by omega)⟩
   cases i with
-  | spawn op seed => exact free walk_spawn (by omega) (by simp)
+  | spawn op seed => exact free (walk_spawn rfl) (by omega) (by simp)
   | resume op journal seed =>
     exact .inl ⟨.inr (by simp), (walk_startResume rfl hl).weaken (by omega) (Nat.le_refl _)⟩
   | recovered call => exact free walk_recovered (by omega) (by simp)
@@ -530,12 +536,12 @@ theorem walk_take (k : Sound s) (hf : s.Fresh i) :
   | contextEnded op how => exact free (walk_contextEnded k rfl) (by omega) (by simp)
   | modelEnded op reply text => exact free (walk_modelEnded k rfl) (by omega) (by simp)
   | callEnded dispatch call how => exact free (walk_callEnded rfl) (by omega) (by simp)
-  | record op => exact free walk_record (by omega) (by simp)
+  | record op => exact free (walk_record rfl) (by omega) (by simp)
   | park op dispatch call => exact free walk_park (by omega) (by simp)
   | unpark op dispatch call => exact free walk_unpark (by omega) (by simp)
   | deliver => exact free walk_deliver (by omega) (by simp)
   | closeInbox => exact free Act.closeInbox.one (by omega) (by simp)
-  | receive op how => exact free (walk_receive k) (by omega) (by simp)
+  | receive op how => exact free (walk_receive k rfl) (by omega) (by simp)
   | interrupt op note =>
     refine free (n := 0) ?_ (by omega) (by simp)
     simp only [take, Input.held]
@@ -545,9 +551,9 @@ theorem walk_take (k : Sound s) (hf : s.Fresh i) :
     · exact walk_tell (by simp)
     · rename_i h
       simp only [not_or, Decidable.not_not] at h
-      exact walk_interruptWork h.2.2 (by simpa using h.1) h.2.1 ‹_›
+      exact walk_interruptWork (.inl rfl) h.2.2 (by simpa using h.1) h.2.1 ‹_›
   | interruptDelivery op delivery note =>
-    exact free (walk_interruptDelivery k) (by omega) (by simp)
+    exact free (walk_interruptDelivery k rfl) (by omega) (by simp)
   | stop cause => exact free (walk_stopped rfl hf) (by omega) (by simp)
   | written how =>
     cases how with

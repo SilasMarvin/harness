@@ -110,7 +110,7 @@ theorem writesCalled_act (a : Act i n m s h s' h') (k : Sound s) :
     intro id op h
     have := k4 id op (by grind)
     cases next <;> simp only [lessWrite_has] <;> grind [Then.isFor]
-  case lostQueued w _ _ _ _ =>
+  case lostQueued w _ _ _ _ _ =>
     obtain ⟨items, next⟩ := w
     intro id op h
     have := k4 id op (by grind)
