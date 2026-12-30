@@ -162,14 +162,7 @@ impl Checker<'_> {
                 || life.phase != phase
                 || self.is_sound(life) && life.finish.is_some()
         };
-        // One a test agent was asked for once the harness was shut down.
-        let late = self.is_test_agent(agent) && self.is_going_down(0, phase, i);
-        if !written
-            && !late
-            && self.done(phase)
-            && !returned()
-            && !failed()
-            && self.lives.iter().all(sound)
+        if !written && self.done(phase) && !returned() && !failed() && self.lives.iter().all(sound)
         {
             let detail = format!(
                 "{}: mark {number}, asked to be recorded at #{i}, is not in the journal",
