@@ -64,9 +64,11 @@ pub enum Message {
     },
     Assistant {
         content: AssistantContent,
-        /// Text of the message's `Thinking` blocks, in the field compatible servers stream it in.
+        /// Text of the message's `Thinking` blocks, in this field or in `reasoning`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
     },
@@ -227,6 +229,9 @@ pub struct StreamDelta {
     /// Reasoning text, sent by compatible servers (not by OpenAI itself).
     #[serde(default)]
     pub reasoning_content: Option<String>,
+    /// The same, as vLLM, OpenRouter and Ollama name it. A server may send both.
+    #[serde(default)]
+    pub reasoning: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub tool_calls: Vec<ToolCallDelta>,
     /// The deprecated form of a tool call.

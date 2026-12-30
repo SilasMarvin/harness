@@ -109,7 +109,8 @@
 //! [`Agent::instructions`](harness_core::Agent::instructions): a resumed agent whose history
 //! starts with a different system message gets this one, durably, so it sees the current
 //! descriptions. Instructions held in any other message are the application's to migrate, with a
-//! context update layer that replaces that message.
+//! context update layer that replaces that message and takes the
+//! [reasoning bound](harness_core::without_bound_thinking) to it out of the ones after.
 
 #![warn(missing_docs)]
 

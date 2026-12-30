@@ -19,6 +19,7 @@ The types first, then the words the docs use for what they do.
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time. |
 | Middleware | A layer around one of four operations: spawning an agent, updating its history before a model call, calling the model, or calling a tool. |
 | `Journal` | Durable storage of each agent's durable events, from which agents are resumed. `harness-journal-jsonl` keeps one file that one process holds at a time; `harness-journal-sqlite` keeps a database several processes can share and [consumers](./journal-consumers.md) can follow. |
+| `Executor` | What runs the runtime's tasks and times its waits: `TokioExecutor`, unless `HarnessBuilder::executor` chose another. `harness-sim` has one that decides the order of everything and keeps a clock of its own. |
 | `Delivery`, inbox | A delivery is what `send`, `request` and `reply` put in an agent's inbox. Inboxes are in memory and not journaled; a policy turns a delivery into a history message. |
 | `Endpoint`, `InboxReservation` | An endpoint is an inbox with an id but no agent, for code such as `main`. A reservation holds an inbox and its id for an agent not yet spawned. |
 | `Events` | A subscription to the events emitted after it was made, from `Harness::subscribe`. It never slows an agent; one that falls behind misses events and is told how many. |
@@ -106,16 +107,19 @@ flowchart LR
         tools["harness-tools<br/>ReadFileTool, WriteFileTool,<br/>EditTool, BashTool, TaskTool"]
         codemode["harness-codemode<br/>CodeTool; embeds guest.wasm,<br/>built from its guest/"]
         skills["harness-skills<br/>Skills: read_skill"]
-        mw["harness-middleware<br/>Budget, TurnLimit, Retry, Summarize,<br/>LowerBlocks, SchemaValidation"]
+        mw["harness-middleware<br/>Budget, TurnLimit, TurnWarning, Retry,<br/>Summarize, LowerBlocks, SchemaValidation"]
         journals["harness-journal-jsonl, harness-journal-sqlite<br/>Journals"]
     end
     testing["harness-testing<br/>scripted provider, memory journal,<br/>test tools and helpers"]
+    sim["harness-sim<br/>simulated executor, journal and<br/>faults; checks the guarantees"]
     core["harness-core<br/>runtime, traits, guarantees"]
     kernel["harness-kernel<br/>one agent's rules, without IO;<br/>internal to core"]
     providers --> providerhttp
     examples --> reference
     reference --> core
     testing --> core
+    sim --> policies
+    sim --> core
     core --> kernel
 ```
 
@@ -167,7 +171,7 @@ runtime and an agent.
 | Chain | Runs when | Terminal does | Reference middleware |
 |---|---|---|---|
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live agents) |
-| Context update | `Session::build_request` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
+| Context update | `Session::build_request` | Returns the history unchanged; the session checkpoints a changed result | `Summarize`, `TurnWarning` |
 | Model call | `Session::call`, and so `step` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `LowerBlocks` |
 | Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | Looks the tool up and calls it | `SchemaValidation` |
 

@@ -1,0 +1,13 @@
+{
+  "agents": [
+    {"policy": {"Moves": [{"Do": {"Wait": 10}}, {"Do": {"Request": {"to": {"Agent": 1}, "wait": null}}}]}},
+    {"policy": {"Moves": [{"Do": {"Wait": 10}}, "Step"]},
+     "replies": [{"calls": [{"acts": [{"Request": {"to": {"Agent": 2}, "wait": null}}]}]}]},
+    {"policy": {"Moves": [{"Do": {"Wait": 20}}, {"Do": {"Request": {"to": {"Agent": 0}, "wait": 50}}}]}}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}},
+     {"Spawn": {"agent": 1, "lifetime": "detached"}},
+     {"Spawn": {"agent": 2, "lifetime": "detached"}}]
+  ]
+}

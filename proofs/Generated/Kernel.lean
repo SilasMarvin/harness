@@ -866,25 +866,6 @@ def rules.History.impl.parked
   (self : rules.History) : Result (Slice Std.U64) := do
   ok (alloc.vec.Vec.deref self.parked)
 
-/-- [harness_kernel::kernel::{impl core::cmp::PartialEq<harness_kernel::kernel::Phase> for harness_kernel::kernel::Phase}::eq]:
-    Source: 'crates/harness-kernel/src/kernel.rs'
-    Visibility: public -/
-def kernel.Phase.Insts.CoreCmpPartialEqPhase.eq
-  (self : kernel.Phase) (other : kernel.Phase) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [harness_kernel::kernel::{impl core::cmp::PartialEq<harness_kernel::kernel::Phase> for harness_kernel::kernel::Phase}]
-    Source: 'crates/harness-kernel/src/kernel.rs' -/
-@[reducible]
-impl_def kernel.Phase.Insts.CoreCmpPartialEqPhase : core.cmp.PartialEq
-  kernel.Phase kernel.Phase := {
-  eq := kernel.Phase.Insts.CoreCmpPartialEqPhase.eq
-  ne := core.cmp.PartialEq.ne.trait_default
-    kernel.Phase.Insts.CoreCmpPartialEqPhase
-}
-
 /-- [harness_kernel::kernel::calls::{harness_kernel::kernel::State}::answers]: loop body 0:
     Source: 'crates/harness-kernel/src/kernel/calls.rs' -/
 @[rust_loop_body]
@@ -938,13 +919,9 @@ def kernel.calls.State.answers
     match self.stop with
     | none =>
       do
-      let b ←
-        if self.keep_parked
-        then
-          core.cmp.PartialEq.ne.trait_default
-            kernel.Phase.Insts.CoreCmpPartialEqPhase self.phase
-            kernel.Phase.Running
-        else ok false
+      let b ← if self.keep_parked
+                then ok (¬ self.dropped)
+                else ok false
       ok (b, io.Source.Cancelled)
     | some c =>
       match c with
@@ -2026,6 +2003,25 @@ def kernel.inbox.State.end_work
     else
       let (self1, out1) ← kernel.inbox.State.rest self out
       ok (false, self1, out1)
+
+/-- [harness_kernel::kernel::{impl core::cmp::PartialEq<harness_kernel::kernel::Phase> for harness_kernel::kernel::Phase}::eq]:
+    Source: 'crates/harness-kernel/src/kernel.rs'
+    Visibility: public -/
+def kernel.Phase.Insts.CoreCmpPartialEqPhase.eq
+  (self : kernel.Phase) (other : kernel.Phase) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [harness_kernel::kernel::{impl core::cmp::PartialEq<harness_kernel::kernel::Phase> for harness_kernel::kernel::Phase}]
+    Source: 'crates/harness-kernel/src/kernel.rs' -/
+@[reducible]
+impl_def kernel.Phase.Insts.CoreCmpPartialEqPhase : core.cmp.PartialEq
+  kernel.Phase kernel.Phase := {
+  eq := kernel.Phase.Insts.CoreCmpPartialEqPhase.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    kernel.Phase.Insts.CoreCmpPartialEqPhase
+}
 
 /-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::refuses]:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
@@ -5373,32 +5369,51 @@ def kernel.write.State.write_failed
 @[rust_loop_body]
 def kernel.write.State.returned_loop0.body
   (iter : alloc.vec.into_iter.IntoIter kernel.Pending)
-  (out : alloc.vec.Vec io.Effect) :
+  (v : alloc.vec.Vec kernel.Pending) (out : alloc.vec.Vec io.Effect) :
   Result (ControlFlow ((alloc.vec.into_iter.IntoIter kernel.Pending) ×
-    (alloc.vec.Vec io.Effect)) (alloc.vec.Vec io.Effect))
+    (alloc.vec.Vec kernel.Pending) × (alloc.vec.Vec io.Effect))
+    ((alloc.vec.Vec kernel.Pending) × (alloc.vec.Vec io.Effect)))
   := do
   let (o, iter1) ← alloc.vec.into_iter.IteratorIntoIter.next iter
   match o with
-  | none => ok (done out)
+  | none => ok (done (v, out))
   | some waiting =>
-    if waiting.dropped
-    then ok (cont (iter1, out))
-    else
-      let out1 ←
-        kernel.tell out waiting.op (core.result.Result.Err io.Error.Dropped)
-      ok (cont (iter1, out1))
+    let (out1, b) ←
+      if waiting.dropped
+      then ok (out, waiting.dropped)
+      else
+        do
+        let out2 ←
+          kernel.tell out waiting.op (core.result.Result.Err io.Error.Dropped)
+        ok (out2, true)
+    let (r, b1) ←
+      match waiting.request with
+      | io.Request.Push _ => ok (waiting.request, false)
+      | io.Request.Checkpoint _ => ok (waiting.request, false)
+      | io.Request.Context => ok (io.Request.Context, false)
+      | io.Request.Call => ok (io.Request.Call, false)
+      | io.Request.Step => ok (io.Request.Step, false)
+      | io.Request.Sample => ok (io.Request.Sample, false)
+      | io.Request.Dispatch _ => ok (waiting.request, true)
+    if b1
+    then
+      let v1 ←
+        alloc.vec.Vec.push v { waiting with request := r, dropped := b }
+      ok (cont (iter1, v1, out1))
+    else ok (cont (iter1, v, out1))
 
 /-- [harness_kernel::kernel::write::{harness_kernel::kernel::State}::returned]: loop 0:
     Source: 'crates/harness-kernel/src/kernel/write.rs' -/
 @[rust_loop]
 def kernel.write.State.returned_loop0
   (iter : alloc.vec.into_iter.IntoIter kernel.Pending)
-  (out : alloc.vec.Vec io.Effect) :
-  Result (alloc.vec.Vec io.Effect)
+  (v : alloc.vec.Vec kernel.Pending) (out : alloc.vec.Vec io.Effect) :
+  Result ((alloc.vec.Vec kernel.Pending) × (alloc.vec.Vec io.Effect))
   := do
   loop
-    (fun (iter1, out1) => kernel.write.State.returned_loop0.body iter1 out1)
-    (iter, out)
+    (fun (iter1, v1, out1) => kernel.write.State.returned_loop0.body iter1 v1
+      out1)
+    (iter, v, out)
 
 /-- [harness_kernel::kernel::write::{harness_kernel::kernel::State}::returned]: loop body 1:
     Source: 'crates/harness-kernel/src/kernel/write.rs' -/
@@ -5480,31 +5495,31 @@ def kernel.write.State.returned
         } io.Error.Closed out
     let (v, v1) ← kernel.drain self1.pending
     let iter ← alloc.vec.IntoIteratorVec.into_iter v
-    let out2 ← kernel.write.State.returned_loop0 iter out1
-    let (v2, v3) ← kernel.drain self1.samples
-    let iter1 ← alloc.vec.IntoIteratorVec.into_iter v2
+    let (v2, out2) ← kernel.write.State.returned_loop0 iter v1 out1
+    let (v3, v4) ← kernel.drain self1.samples
+    let iter1 ← alloc.vec.IntoIteratorVec.into_iter v3
     let out3 ← kernel.write.State.returned_loop1 iter1 out2
-    let (v4, v5) ← kernel.drain self1.telling
-    let iter2 ← alloc.vec.IntoIteratorVec.into_iter v4
+    let (v5, v6) ← kernel.drain self1.telling
+    let iter2 ← alloc.vec.IntoIteratorVec.into_iter v5
     let out4 ← kernel.write.State.returned_loop2 iter2 out3
     let (self2, out5) ←
       match self1.op with
       | kernel.Op.None =>
-        ok ({ self1 with pending := v1, samples := v3, telling := v5 }, out4)
+        ok ({ self1 with pending := v2, samples := v4, telling := v6 }, out4)
       | kernel.Op.Context op _ =>
         kernel.ops.State.drop_op
-          { self1 with pending := v1, samples := v3, telling := v5 } op out4
+          { self1 with pending := v2, samples := v4, telling := v6 } op out4
       | kernel.Op.Call op _ =>
         kernel.ops.State.drop_op
-          { self1 with pending := v1, samples := v3, telling := v5 } op out4
+          { self1 with pending := v2, samples := v4, telling := v6 } op out4
       | kernel.Op.Dispatch op _ =>
         kernel.ops.State.drop_op
-          { self1 with pending := v1, samples := v3, telling := v5 } op out4
+          { self1 with pending := v2, samples := v4, telling := v6 } op out4
       | kernel.Op.Writing op =>
         kernel.ops.State.drop_op
-          { self1 with pending := v1, samples := v3, telling := v5 } op out4
+          { self1 with pending := v2, samples := v4, telling := v6 } op out4
       | kernel.Op.Reporting _ =>
-        ok ({ self1 with pending := v1, samples := v3, telling := v5 }, out4)
+        ok ({ self1 with pending := v2, samples := v4, telling := v6 }, out4)
     let (self3, out6) ← kernel.stop.State.forget_interrupts self2 out5
     let (o, cause) ←
       match self3.stop with

@@ -183,6 +183,7 @@ pub use content::ToolUse;
 pub use content::json_content;
 pub use content::render_text;
 pub use content::text_content;
+pub use content::without_bound_thinking;
 pub use cx::Cx;
 pub use error::CancelCause;
 pub use error::Error;

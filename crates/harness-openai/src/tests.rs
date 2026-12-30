@@ -28,6 +28,7 @@ use harness_provider_http::Reader;
 use serde_json::json;
 
 use crate::OpenAI;
+use crate::ReasoningField;
 use crate::streaming::Reply;
 use crate::wire::AssistantContent;
 use crate::wire::ContentPart;
@@ -167,6 +168,7 @@ fn message_assistant_with_tool_calls_emits_null_content() {
     let m = wire::Message::Assistant {
         content: AssistantContent::Null,
         reasoning_content: None,
+        reasoning: None,
         tool_calls: vec![ToolCall {
             id: "c1".into(),
             kind: ToolCallKind::Function,
@@ -402,6 +404,30 @@ fn assistant_thinking_is_sent_as_reasoning_content() {
 }
 
 #[test]
+fn reasoning_is_sent_in_the_one_field_that_is_set() {
+    let builder = || OpenAI::builder().api_key("test-key").model("test-model");
+    let thinking = Block::Thinking(Thinking { text: "hm".into(), signature: None });
+    let req = request(vec![message(Role::Assistant, vec![thinking, Block::text("Yes.")])]);
+    for (provider, field, other) in [
+        (builder(), "reasoning_content", "reasoning"),
+        (builder().reasoning_field(ReasoningField::Reasoning), "reasoning", "reasoning_content"),
+    ] {
+        let sent = serde_json::to_value(provider.build().unwrap().build_wire(&req).unwrap());
+        let message = &sent.unwrap()["messages"][0];
+        assert_eq!(message[field], "hm");
+        assert!(message.get(other).is_none(), "{message}");
+    }
+}
+
+/// The API's content parts for an assistant message are `text` and `refusal`.
+#[test]
+fn an_image_in_an_assistant_message_is_unsupported() {
+    let image = Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() });
+    let drew = message(Role::Assistant, vec![Block::text("Drawn."), image]);
+    assert_unsupported(vec![drew], "`image` block in a assistant message");
+}
+
+#[test]
 fn assistant_without_thinking_omits_reasoning_content() {
     let req = request(vec![Arc::new(Message::assistant("hello"))]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
@@ -510,6 +536,19 @@ fn tool_choice_required_serializes_as_required() {
     assert_eq!(v["tool_choice"], "required");
 }
 
+/// The API answers a `tool_choice` in a request without tools with a 400: "'tool_choice' is only
+/// allowed when 'tools' are specified".
+#[test]
+fn a_tool_choice_of_none_is_sent_only_with_tools() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    req.params = ModelParams::new().tool_choice(ToolChoice::None);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["tool_choice"], "none");
+    req.tools.clear();
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert!(v.get("tool_choice").is_none() && v.get("tools").is_none(), "{v}");
+}
+
 #[test]
 fn tool_choice_named_serializes_as_object() {
     let p = provider();
@@ -588,6 +627,31 @@ async fn assembler_accepts_null_fields() {
     let tool_use = content[1].as_tool_use().expect("tool_use block");
     assert_eq!(tool_use.name, "echo");
     assert_eq!((usage.input_tokens, usage.output_tokens), (5, 0));
+}
+
+/// Servers name it one way or the other, or send both while they move to the other.
+#[tokio::test]
+async fn reasoning_is_read_once_under_either_name() {
+    for delta in [
+        json!({"reasoning": "hm"}),
+        json!({"reasoning_content": "hm"}),
+        json!({"reasoning_content": "hm", "reasoning": "hm"}),
+        json!({"reasoning_content": "", "reasoning": "hm"}),
+        json!({"reasoning_content": null, "reasoning": "hm"}),
+    ] {
+        let chunk = |delta, finish| {
+            let choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
+            sse(&json!({"id": "x", "choices": [choice]}).to_string())
+        };
+        let done = chunk(json!({"content": "a"}), json!("stop"));
+        let events = assemble(vec![chunk(delta.clone(), json!(null)), done, sse("[DONE]")]);
+        let Some(ProviderEvent::Done { content, .. }) = events.collect::<Vec<_>>().await.pop()
+        else {
+            panic!("no reply for {delta}");
+        };
+        let thinking = Block::Thinking(Thinking { text: "hm".into(), signature: None });
+        assert_eq!(content, [thinking, Block::text("a")], "{delta}");
+    }
 }
 
 #[tokio::test]

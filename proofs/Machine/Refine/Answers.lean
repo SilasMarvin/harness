@@ -128,35 +128,46 @@ theorem write_failed (refused : Bool) (f : Small g out 2)
       | simpa [hw, core.option.Option.take, View.writing] using stay _ .AlreadyJournaled
       | simpa [hw, core.option.Option.take, View.writing] using stay _ .Stale
 
+/-- Those that wait are answered, and the dispatches among them stay, dropped. -/
 theorem reply_pending (v : alloc.vec.Vec kernel.Pending)
     (hl : out.val.length + v.val.length ≤ Usize.max) :
-    ∃ w, kernel.write.State.returned_loop0 v out = ok w ∧
-      w.val.length ≤ out.val.length + v.val.length ∧ w.val = out.val ++
-        (v.val.filter (!·.dropped)).map fun x => .Reply x.op (.Err .Dropped) := by
-  obtain ⟨w, h1, h2, h3⟩ := over_vec (fun it w => (it, w)) id
-    (body := fun (it, w) => kernel.write.State.returned_loop0.body it w)
-    (P := fun w l => w.val.length + l.length ≤ out.val.length + v.val.length ∧
-      w.val ++ (l.filter (!·.dropped)).map (fun x => .Reply x.op (.Err .Dropped)) =
-        out.val ++ (v.val.filter (!·.dropped)).map fun x => .Reply x.op (.Err .Dropped))
-    (by intro it w hn _; simp [kernel.write.State.returned_loop0.body, hn])
+    ∃ ps w, kernel.write.State.returned_loop0 v (alloc.vec.Vec.new kernel.Pending) out =
+        ok (ps, w) ∧ w.val.length ≤ out.val.length + v.val.length ∧ w.val = out.val ++
+          (v.val.filter (!·.dropped)).map (fun x => .Reply x.op (.Err .Dropped)) ∧
+      ps.val.map View.pending = dropAll (v.val.map View.pending) := by
+  obtain ⟨⟨ps, w⟩, h1, h2, h3, h4, -⟩ := over_vec
+    (fun it (st : alloc.vec.Vec kernel.Pending × alloc.vec.Vec io.Effect) => (it, st.1, st.2)) id
+    (body := fun (it, ps, w) => kernel.write.State.returned_loop0.body it ps w)
+    (P := fun st l => st.2.val.length + l.length ≤ out.val.length + v.val.length ∧
+      st.2.val ++ (l.filter (!·.dropped)).map (fun x => .Reply x.op (.Err .Dropped)) =
+        out.val ++ (v.val.filter (!·.dropped)).map (fun x => .Reply x.op (.Err .Dropped)) ∧
+      st.1.val.map View.pending ++ dropAll (l.map View.pending) =
+        dropAll (v.val.map View.pending) ∧
+      st.1.val.length + l.length ≤ v.val.length)
+    (by intro it st hn _; simp [kernel.write.State.returned_loop0.body, hn])
     (by
-      intro it it' w x xs hn ⟨h1, h2⟩
-      simp only [List.length_cons] at h1
-      obtain ⟨w', h3, h4⟩ := push w (.Reply x.op (.Err .Dropped)) (by omega)
-      cases hd : x.dropped with
-      | true => exact ⟨w, by simp [kernel.write.State.returned_loop0.body, hn, hd], by omega,
-          by rw [← h2]; simp [hd]⟩
-      | false =>
-        exact ⟨w', by simp [kernel.write.State.returned_loop0.body, hn, hd, kernel.tell, h3],
-          by simp [h4]; omega, by rw [← h2]; simp [hd, h4]⟩)
-    (v := v) (st := out) ⟨Nat.le_refl _, rfl⟩
-  exact ⟨w, h1, by simpa using h2, by simpa using h3⟩
+      rintro it it' ⟨ps, w⟩ ⟨op, request, gone⟩ xs hn ⟨h1, h2, h3, h4⟩
+      simp only [List.length_cons] at h1 h2 h3 h4
+      obtain ⟨w', h5, h6⟩ := push w (.Reply op (.Err .Dropped)) (by omega)
+      obtain ⟨ps', h7, h8⟩ := push ps ⟨op, request, true⟩ (by omega)
+      refine ⟨(match request with | .Dispatch _ => ps' | _ => ps, if gone then w else w'), ?_,
+        ?_, ?_, ?_, ?_⟩
+      · cases gone <;> cases request <;>
+          simp [kernel.write.State.returned_loop0.body, hn, kernel.tell, h5, h7]
+      · cases gone <;> simp [h6] <;> omega
+      · refine Eq.trans ?_ h2; cases gone <;> simp [h6]
+      · refine Eq.trans ?_ h3
+        cases request <;> simp [h8, dropAll, View.pending, View.request, isDispatch]
+      · cases request <;> simp [h8] <;> omega)
+    (v := v) (st := (alloc.vec.Vec.new kernel.Pending, out))
+    ⟨Nat.le_refl _, rfl, by simp, by simp⟩
+  exact ⟨ps, w, h1, by simpa using h2, by simpa using h3, by simpa [dropAll] using h4⟩
 
 theorem bind_of {α β : Type} {x : Result α} {a : α} {k : α → Result β} {r : Result β}
     (h1 : x = ok a) (h2 : k a = r) : (do let a ← x; k a) = r := by rwa [h1, bind_ok]
 
 theorem alone_load (s : State) {h : Option Held} : s.alone.load 1 h ≤ s.load 1 h := by
-  have h1 := List.length_filter_le (fun p : Pending => !p.dropped) s.pending
+  have h1 := dropAll_load s.pending
   have h2 := length_le_sum s.samples (·.load) (by intro x; unfold Sample.load; split <;> omega)
   cases h3 : s.waitsForInput <;> have h4 := h3 <;> unfold waitsForInput at h4 <;>
     simp [alone, endWaits_eq, waitsForInput, h4, sayAll, load, logLoad_one] <;> omega
@@ -181,7 +192,7 @@ theorem returned (f : Fit past (View.state past g out) none 3) :
     have e4 := congrArg (·.telling.length) h2
     simp [endWaits_eq, View.effects] at e1 e2 e3 e4
     omega
-  obtain ⟨o2, h3, l3, h4⟩ := reply_pending g1.pending (out := o1) (by omega)
+  obtain ⟨ps, o2, h3, l3, h4, hps⟩ := reply_pending g1.pending (out := o1) (by omega)
   obtain ⟨o3, h5, h6⟩ := push_vec (fun x : kernel.Sample => .Reply x.op (.Err .Dropped))
     (body := fun (it, w) => kernel.write.State.returned_loop1.body it w)
     (by intro it w hn; simp [kernel.write.State.returned_loop1.body, hn])
@@ -199,7 +210,7 @@ theorem returned (f : Fit past (View.state past g out) none 3) :
   have h5 : kernel.write.State.returned_loop1 g1.samples o2 = ok o3 := h5
   have h7 : kernel.write.State.returned_loop2 g1.telling o3 = ok o4 := h7
   obtain ⟨g2, hg2⟩ : ∃ g2, ({ g1 with
-    pending := alloc.vec.Vec.new kernel.Pending
+    pending := ps
     samples := alloc.vec.Vec.new kernel.Sample
     telling := alloc.vec.Vec.new U64 } : kernel.State) = g2 := ⟨_, rfl⟩
   have ha : View.state past g2 o4 = (View.state past g out).alone := by
@@ -208,7 +219,7 @@ theorem returned (f : Fit past (View.state past g out) none 3) :
         phase := .Finishing, landed := none, inbox_closed := true } out =
       { View.state past g out with phase := .finishing, landed := none, inboxClosed := true } from
         rfl, show Error.closed = View.error .Closed from rfl, ← h2, ← hg2]
-    simp [View.state, sayAll, View.effects, h4, h6, h8, History.View.ids, Function.comp_def,
+    simp [View.state, sayAll, View.effects, h4, h6, h8, hps, History.View.ids, Function.comp_def,
       View.pending, View.sample, List.filter_map]
   have m2 : Small g2 o4 3 := by
     refine Room.small (past := past) (h := none) ?_ ?_

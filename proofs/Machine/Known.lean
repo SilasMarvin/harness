@@ -343,6 +343,10 @@ theorem Known.act_rest (k : s.Known K h) (a : Act i n m s h s' h') (hi : ∀ id 
       | (intro p hp; simp at hp; done)
       | skip
     all_goals have hk := k.pending
+    case returned =>
+      intro p hp
+      obtain ⟨q, hq, -, rfl⟩ := mem_dropAll hp
+      exact hk q hq
     case dropWaiting =>
       intro p hp
       obtain ⟨q, hq, rfl⟩ := List.mem_map.mp (List.mem_filter.mp hp).1

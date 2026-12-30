@@ -61,13 +61,20 @@ theorem Apart.pending_act (p : Apart s) (a : Act i n m s h s' h') :
     ∀ p ∈ s'.pending, p.op ≤ s'.ticket ∧ ∀ x ∈ s'.samples, x.op ≠ p.op := by
   have k1 := p.pending
   have k3 := p.samples
-  acts a <;> grind [Pending.drop, Unnamed, Unasked]
+  acts a
+  case returned =>
+    intro p hp
+    obtain ⟨q, hq, -, rfl⟩ := mem_dropAll hp
+    exact ⟨(k1 q hq).1, by simp⟩
+  all_goals grind [Pending.drop, Unnamed, Unasked]
 
 theorem Apart.pendingDistinct_act (p : Apart s) (a : Act i n m s h s' h') :
     (s'.pending.map (·.op)).Nodup := by
   have k1 := p.pending
   have k2 := p.pendingDistinct
-  acts a <;> grind [Pending.drop, Unnamed, Unasked]
+  acts a
+  case returned => exact k2.sublist (dropAll_ops _)
+  all_goals grind [Pending.drop, Unnamed, Unasked]
 
 theorem Apart.samples_act (p : Apart s) (a : Act i n m s h s' h') : ∀ x ∈ s'.samples,
     x.op ≤ s'.ticket ∧ ∀ n, x.by_ = some n → n ≤ s'.ticket := by

@@ -196,6 +196,10 @@ theorem _root_.Machine.Act.waits (a : Act i n m s h s' h') : ∀ p ∈ s'.pendin
     intro p hp
     obtain ⟨q, hq, rfl⟩ := List.mem_map.mp (List.mem_filter.mp hp).1
     exact .inl ⟨q, hq, by unfold Pending.drop; split <;> rfl⟩
+  case returned =>
+    intro p hp
+    obtain ⟨q, hq, -, rfl⟩ := mem_dropAll hp
+    exact .inl ⟨q, hq, rfl⟩
   all_goals first
     | exact fun p hp => .inl ⟨p, hp, rfl⟩
     | grind [Pending.held]

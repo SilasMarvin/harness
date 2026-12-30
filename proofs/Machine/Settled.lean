@@ -89,47 +89,24 @@ theorem begin_dispatching (ho : s.op = .none) (op : Nat) (request : Request) :
       repeat' split
       all_goals exact .of_not (by simp [tell, say, ho])
 
-/-- What waits to begin waits for an operation. -/
-def Blocked (s : State) : Prop := s.pending ≠ [] → s.op ≠ .none ∨ s.samples ≠ []
-
-theorem beginNext_settles (d : s.Dispatching) (b : s.Blocked) (p : Pending) :
-    (s.beginNext p).Dispatching ∧ (s.beginNext p).Blocked := by
+theorem beginNext_settles (d : s.Dispatching) (p : Pending) : (s.beginNext p).Dispatching := by
   unfold beginNext
   split
   · rename_i h
-    obtain ⟨⟨ho, -⟩, hp⟩ := h
-    have none : ∀ t : State, t.pending = [] → t.Blocked := fun t h1 h2 => absurd h1 h2
     split
-    · refine ⟨begin_dispatching ho _ _, none _ ?_⟩
-      have := begin_pending (s := s) [] p.op p.request
-      rw [show ({ s with pending := [] } : State) = s by rw [← hp]] at this
-      rw [this]
+    · exact begin_dispatching h.1.1 _ _
     split
-    · refine ⟨dispatch_ends, none _ ?_⟩
-      have := dispatch_pending (s := s.abandon p.op) []
-      rw [show ({ s.abandon p.op with pending := [] } : State) = s.abandon p.op by
-        simp [abandon, hp]] at this
-      rw [this]
-    · exact ⟨d, b⟩
-  · rename_i h
-    refine ⟨d, fun _ => ?_⟩
-    by_cases ho : s.op = .none
-    · by_cases hs : s.samples = []
-      · have : s.pending ≠ [] := fun hp => h ⟨⟨ho, .inl hs⟩, hp⟩
-        exact b this
-      · exact .inr hs
-    · exact .inl ho
+    · exact dispatch_ends
+    · exact d
+  · exact d
 
-theorem beginPending_settles (d : s.Dispatching) :
-    s.beginPending.Dispatching ∧ s.beginPending.Blocked := by
-  have : ∀ (ps : List Pending) (t : State), t.Dispatching → t.Blocked →
-      (ps.foldl beginNext t).Dispatching ∧ (ps.foldl beginNext t).Blocked := by
+theorem beginPending_settles (d : s.Dispatching) : s.beginPending.Dispatching := by
+  have : ∀ (ps : List Pending) (t : State), t.Dispatching → (ps.foldl beginNext t).Dispatching := by
     intro ps
     induction ps with
-    | nil => exact fun _ d b => ⟨d, b⟩
-    | cons p ps ih =>
-      exact fun t d b => ih _ (beginNext_settles d b p).1 (beginNext_settles d b p).2
-  exact this _ _ d (by simp [Blocked])
+    | nil => exact fun _ d => d
+    | cons p ps ih => exact fun t d => ih _ (beginNext_settles d p)
+  exact this _ _ d
 
 /-- What the settling itself does to the start and the end of the agent. -/
 theorem _root_.Machine.Act.settling (a : Act .deliver n m s h s' h') :
@@ -277,7 +254,8 @@ theorem advance_settles (g : Good s) (hc : s.phase = .closing → .finished ∈ 
   have b := (b.then Act.forgetUntold.one).then (walk_reportToWaits gd)
   have c := walk_begins (i := .deliver) rfl
     s.finishResume.dispatch.forgetUntold.reportToWaits.pending [] (gr.toFair.acts b) (by simp)
-  obtain ⟨h1, h2⟩ := beginPending_settles
+  have h2 := beginPending_blocked (s := s.finishResume.dispatch.forgetUntold.reportToWaits)
+  have h1 := beginPending_settles
     (s := s.finishResume.dispatch.forgetUntold.reportToWaits)
     (reportToWaits_dispatching (s := s.finishResume.dispatch.forgetUntold) dispatch_ends)
   have a : Acts .deliver 0 0 s.finishResume none s.begun none := b.then c

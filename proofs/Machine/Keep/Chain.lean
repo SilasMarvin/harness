@@ -52,7 +52,7 @@ theorem idles_act (a : Act i n m s h s' h') (k : Sound s) :
   case returned =>
     intro h
     have h : s.resting = true := lastRest_resting h
-    refine ⟨?_, trivial, by simp, (k1 h).2.2.2⟩
+    refine ⟨?_, trivial, dropAll_dropped, (k1 h).2.2.2⟩
     cases s.op <;> simp [Op.ticket]
   all_goals grind [Op.ticket, Pending.drop]
 

@@ -37,7 +37,7 @@ theorem record (op : U64) (f : Small g out 1) :
       | simpa using lost
       | simpa using go
 
-theorem finish (hp : View.phase g.phase ≠ .running) (f : Small g out 1) :
+theorem finish (f : Small g out 1) :
     GivesState past out (kernel.write.State.finish g) (View.state past g out).finish := by
   have hl := f.lists
   have ho := f.opened
@@ -51,7 +51,7 @@ theorem finish (hp : View.phase g.phase ≠ .running) (f : Small g out 1) :
         f.fields
       have keeps : (View.state past { g with phase := .Closing } out).keeps =
           (View.state past g out).keeps := by
-        simp [State.keeps, View.state, hp]
+        rfl
       refine ⟨v, h1, h2.trans ?_⟩
       simp only [State.answers, keeps]
       rfl
@@ -225,7 +225,7 @@ theorem lose_rest (hf : g.failed = true) (hw : g.writing = none)
   unfold State.loseRest
   simp only [hm]
   by_cases hp : View.phase g4.phase = .closing
-  · obtain ⟨g5, h9, h10⟩ := finish (past := past) (by simp [hp]) (f4.small.le (by omega))
+  · obtain ⟨g5, h9, h10⟩ := finish (past := past) (f4.small.le (by omega))
     exact ⟨g5, o4, by simp [kernel.drain, core.mem.replace, h1, h3, h5, h7, hp, h9],
       by simp [hp, h10]⟩
   · exact ⟨g4, o4, by simp [kernel.drain, core.mem.replace, h1, h3, h5, h7, hp], by simp [hp]⟩

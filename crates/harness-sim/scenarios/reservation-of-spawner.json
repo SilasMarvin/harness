@@ -1,0 +1,7 @@
+{
+  "agents": [
+    {"policy": {"Moves": [{"Do": {"Spawn": {"agent": 1, "lifetime": "agent", "into": 0}}}]}},
+    {"policy": {"Service": {"batch": false}}, "seed": "Empty"}
+  ],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached", "into": 0}}]]
+}

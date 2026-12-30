@@ -381,39 +381,111 @@ fn draw_history(tc: &TestCase) -> (Vec<Arc<Message>>, Vec<Marks>) {
     (messages, marks)
 }
 
-/// Built once, since building an HTTP client loads the system's certificates.
-static PROVIDER: LazyLock<Anthropic> =
-    LazyLock::new(|| Anthropic::builder().api_key("k").model("m").max_tokens(1).build().unwrap());
+/// Built once each, since building an HTTP client loads the system's certificates. The first sends
+/// later system messages in place.
+static PROVIDERS: LazyLock<[Anthropic; 2]> = LazyLock::new(|| {
+    [true, false].map(|in_place| {
+        let builder = Anthropic::builder().api_key("k").model("m").max_tokens(1);
+        builder.system_messages_in_place(in_place).build().unwrap()
+    })
+});
+
+/// What `provider` sends for `messages`, or `None` if it refuses them.
+fn sent(provider: &Anthropic, messages: &[Arc<Message>]) -> Option<Value> {
+    let request =
+        ModelRequest { messages: messages.to_vec(), tools: Vec::new(), params: ModelParams::new() };
+    match provider.build_wire(&request) {
+        Ok(wire) => Some(serde_json::to_value(wire).unwrap()),
+        Err(e) => {
+            assert_eq!(e.kind, ProviderErrorKind::Unsupported);
+            None
+        }
+    }
+}
 
 #[hegel::test(test_cases = 3000)]
 fn a_history_is_sent_whole_or_refused(tc: TestCase) {
     let (messages, marks) = draw_history(&tc);
-    let request = ModelRequest { messages, tools: Vec::new(), params: ModelParams::new() };
-    let wire = match PROVIDER.build_wire(&request) {
-        Ok(wire) => serde_json::to_value(wire).unwrap(),
-        Err(e) => return assert_eq!(e.kind, ProviderErrorKind::Unsupported),
-    };
-    let mut sent = wire["messages"].as_array().unwrap().iter();
-    let mut system = wire["system"].as_str().unwrap_or_default();
+    let in_place = tc.draw(gs::booleans());
+    let provider = &PROVIDERS[usize::from(!in_place)];
+    let Some(wire) = sent(provider, &messages) else { return };
+    // Between two assistant messages, the system messages come last.
+    let mut expected: Vec<Marks> = Vec::new();
+    let mut held: Vec<Marks> = Vec::new();
+    let mut system: Vec<Marks> = Vec::new();
     for (role, marks) in marks {
-        let role = match role {
-            Role::System => {
-                for mark in marks {
-                    system = system.split_once(&mark).expect("in order").1;
-                }
-                continue;
+        match role {
+            _ if marks.is_empty() => {}
+            Role::System if in_place && !expected.is_empty() => held.push((role, marks)),
+            Role::System => system.push((role, marks)),
+            Role::Assistant => {
+                expected.append(&mut held);
+                expected.push((role, marks));
             }
-            _ if marks.is_empty() => continue,
-            Role::Assistant => "assistant",
-            Role::User | Role::Tool => "user",
-        };
-        let message = sent.next().expect("a message for each");
-        assert_eq!(message["role"], role);
-        let content = message["content"].to_string();
-        for mark in &marks {
-            assert_eq!(content.matches(mark).count(), 1, "{mark} in {content}");
+            Role::User | Role::Tool => expected.push((role, marks)),
         }
-        assert!(marks.iter().map(|mark| content.find(mark)).is_sorted(), "{content}");
     }
-    assert!(sent.next().is_none());
+    expected.append(&mut held);
+    let holds_in_order = |text: &str, marks: &[String]| {
+        for mark in marks {
+            assert_eq!(text.matches(mark).count(), 1, "{mark} in {text}");
+        }
+        assert!(marks.iter().map(|mark| text.find(mark)).is_sorted(), "{text}");
+    };
+    let system: Vec<String> = system.into_iter().flat_map(|(_, marks)| marks).collect();
+    holds_in_order(wire["system"].as_str().unwrap_or_default(), &system);
+    let messages = wire["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), expected.len());
+    let mut follows_assistant = false;
+    for (message, (role, marks)) in messages.iter().zip(expected) {
+        let sent_as = match role {
+            Role::Assistant => "assistant",
+            Role::System if !follows_assistant => "system",
+            Role::System | Role::User | Role::Tool => "user",
+        };
+        follows_assistant = role == Role::Assistant || (follows_assistant && role == Role::System);
+        assert_eq!(message["role"], sent_as);
+        holds_in_order(&unescaped(&message["content"].to_string()), &marks);
+    }
+}
+
+/// `text` with the marks the provider sent as tool use ids as they were.
+fn unescaped(text: &str) -> String {
+    text.replace("_3c_", "<").replace("_2e_", ".").replace("_3e_", ">")
+}
+
+/// A model with preserved thinking refuses a request in which anything it saw before a thinking
+/// block has changed.
+#[hegel::test(test_cases = 3000)]
+fn what_came_before_a_thinking_block_is_sent_unchanged(tc: TestCase) {
+    let mut messages = Vec::new();
+    for m in 0..below(&tc, 9) {
+        let role = pick(&tc, &[Role::System, Role::User, Role::Assistant, Role::Assistant]);
+        let content = (0..below(&tc, 4)).map(|b| match below(&tc, 3) {
+            0 => Block::text(" "),
+            1 if role == Role::Assistant => {
+                Thinking { text: format!("<{m}.{b}>"), signature: Some("sig".into()) }.into()
+            }
+            _ => Block::text(format!("<{m}.{b}>")),
+        });
+        messages.push(Arc::new(Message::new(role, content.collect())));
+    }
+    let provider = &PROVIDERS[0];
+    let Some(all) = sent(provider, &messages) else { return };
+    for (i, message) in messages.iter().enumerate() {
+        for (b, block) in message.content.iter().enumerate() {
+            let Block::Thinking(thinking) = block else { continue };
+            let position = all["messages"].as_array().unwrap().iter().position(|m| {
+                let mut content = m["content"].as_array().unwrap().iter();
+                content.any(|sent| sent["thinking"] == thinking.text.as_str())
+            });
+            let Some(position) = position else { continue };
+            // Nothing before it in its own message was left out.
+            assert_eq!(all["messages"][position]["content"][b]["thinking"], thinking.text);
+            let Some(before) = sent(provider, &messages[..i]) else { continue };
+            assert_eq!(before["system"], all["system"]);
+            let before = before["messages"].as_array().unwrap();
+            assert_eq!(before[..], all["messages"].as_array().unwrap()[..position]);
+        }
+    }
 }

@@ -1,0 +1,12 @@
+{
+  "agents": [{"policy": {"Moves": [{"Receive": 50}, "Step"]}}],
+  "clients": [
+    [
+      {"Reserve": 0},
+      {"Send": {"Slot": 0}},
+      {"CloseInbox": {"Slot": 0}},
+      {"Spawn": {"agent": 0, "lifetime": "detached", "into": 0}},
+      {"Send": {"Agent": 0}}
+    ]
+  ]
+}

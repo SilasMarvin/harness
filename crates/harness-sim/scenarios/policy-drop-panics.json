@@ -1,0 +1,4 @@
+{
+  "agents": [{"policy": "Chat", "dropped": ["Panic"]}],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Join": {"agent": 0, "wait": 100}}]]
+}

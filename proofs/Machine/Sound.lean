@@ -55,7 +55,8 @@ def InPhase (s : State) : Phase → Prop
       (s.resume.isSome ∧ s.thens = [] ∨ s.resume = none ∧ ∃ t, s.thens = [t] ∧ t.isStart)
   | .running => s.resume = none ∧ ∀ t ∈ s.thens, t.isStart = false ∧ t ≠ .finished
   | .finishing => s.resume = none ∧ (∀ t ∈ s.thens, t.isStart = false ∧ t ≠ .finished) ∧
-      s.pending = [] ∧ s.samples = [] ∧ s.telling = [] ∧ s.waits = [] ∧ s.landed = none ∧
+      (∀ p ∈ s.pending, p.dropped = true) ∧ s.samples = [] ∧ s.telling = [] ∧ s.waits = [] ∧
+      s.landed = none ∧
       s.inboxClosed = true ∧ (s.op = .none ∨ (∃ x, s.op = .reporting x) ∨ s.dropped = true)
   | .closing => s.Idle ∧ s.resume = none ∧
       (Closes s.thens ∨ s.failed = true ∧ ∀ t ∈ s.thens, t.isRecord)

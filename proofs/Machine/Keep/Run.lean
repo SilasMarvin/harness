@@ -23,7 +23,7 @@ theorem phase_running (a : Act i n m s h s' h') (k : Sound s) (hp : s.phase = .r
   acts a
   case returned =>
     simp only [InPhase]
-    refine ⟨k1.1, k1.2, trivial, trivial, trivial, trivial, trivial, trivial, ?_⟩
+    refine ⟨k1.1, k1.2, dropAll_dropped, trivial, trivial, trivial, trivial, trivial, ?_⟩
     cases s.op <;> simp
   all_goals (try simp only [hp, InPhase, idle_iff, thens])
   all_goals first

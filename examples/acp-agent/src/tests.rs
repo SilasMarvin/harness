@@ -47,6 +47,7 @@ use harness_policies::Served;
 use harness_policies::Service;
 use harness_policies::Turns;
 use harness_testing::EchoTool;
+use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::json;
@@ -174,8 +175,10 @@ where
             cx.send_request(wire::InitializeRequest::new(version)).block_task().await?;
             act(cx).await
         });
-    let result = tokio::time::timeout(Duration::from_secs(20), client).await;
-    tokio::time::timeout(Duration::from_secs(10), agent).await.unwrap().unwrap().unwrap();
+    // Far longer than a busy disk takes to sync what they write.
+    let hang = Duration::from_secs(120);
+    let result = tokio::time::timeout(hang, client).await;
+    tokio::time::timeout(hang, agent).await.unwrap().unwrap().unwrap();
     result.expect("the client waits for something that never comes").unwrap()
 }
 
@@ -191,6 +194,7 @@ fn agent(provider: Arc<dyn Provider>) -> Agent {
         max_turns: NonZeroU32::new(2),
         max_tool_concurrency: NonZeroUsize::new(4).unwrap(),
     };
+    let provider = Arc::new(PreservedThinking::new(provider));
     Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns)))))
         .instructions("Be brief.")
         .tool(Arc::new(EchoTool))

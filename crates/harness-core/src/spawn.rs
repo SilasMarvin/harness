@@ -474,6 +474,10 @@ impl<'a> SpawnBuilder<'a> {
 /// applied with a context checkpoint, and the seed, if any, follows. Its lifetime turn counter is
 /// restored independently of the number of messages retained in checkpoint context. It reads the
 /// journal with `Journal::load_resume`, and runs under the runtime, whatever its lineage.
+///
+/// Give it the tools it had, in the same order. A provider that
+/// [binds reasoning](crate::without_bound_thinking) to what came before it, the tools included,
+/// refuses a request in which they differ, unless it is told to drop that reasoning.
 pub struct ResumeBuilder<'a> {
     harness: &'a Harness,
     id: AgentId,

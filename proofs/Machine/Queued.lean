@@ -323,7 +323,7 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     have ho : s.op = .dispatch op max := ‹_›
     refine q.adds k hf (quiet (k.phase_of (by simp [ho])) (by simp [ho, ending]) hc) hc ?_
     exact (answers_legal hn).imp fun _ h => h.1
-  case finish hp _ ho =>
+  case finish hp _ ho _ =>
     refine q.adds k hf' (quiet (.inr hp) (by simp [ho, ending]) (none_of ho)) (none_of ho) ?_
     obtain ⟨t, h1, -⟩ := answers_legal (s := s) hn
     have hf : s.failed = false := hf'

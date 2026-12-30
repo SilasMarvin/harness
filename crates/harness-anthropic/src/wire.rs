@@ -52,10 +52,11 @@ pub struct Message {
     pub content: Vec<ContentBlock>,
 }
 
-/// The Messages API accepts only these two roles in `messages`.
+/// The roles the Messages API accepts in `messages`. Only some models take `system`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    System,
     User,
     Assistant,
 }

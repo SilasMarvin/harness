@@ -120,6 +120,11 @@ theorem Sampled.act (k : Sampled s h) (a : Act i n m s h s' h') : Sampled s' h' 
       · exact (k2 o ho).2 p hp
       · cases List.mem_singleton.mp hp
         exact k3 o ho _ rfl rfl
+    case returned =>
+      intro o ho
+      refine ⟨(k2 o ho).1, fun p hp => ?_⟩
+      obtain ⟨q, hq, -, rfl⟩ := mem_dropAll hp
+      exact (k2 o ho).2 q hq
     all_goals grind [Unasked, Pending.drop]
   · clear k1
     acts a <;> grind [Unasked, Pending.held]

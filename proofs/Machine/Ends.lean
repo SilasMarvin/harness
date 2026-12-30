@@ -64,6 +64,7 @@ theorem returned_winds (k : Cut s) (q : Sound s) :
       | exact k.calls
       | exact calls _ k.calls
       | (simp only [toAsk, thens, hp, ho]
+         have := dropAll_length s.pending
          weigh
          simp only [List.countP_map, Function.comp_def, Event.isAsk, ite_true]
          omega)
@@ -154,6 +155,7 @@ theorem asks_stopped {cause : Cause} (h1 : s.stop = none) (h2 : ¬ s.Ending) (q 
 /-- There is no more to ask for than the state weighs. -/
 theorem toAsk_le (q : Sound s) : s.toAsk none ≤ s.load 0 none + s.live.length + 3 := by
   have h1 : s.thens.countP (·.lands) ≤ s.thens.length := List.countP_le_length
+  have h0 := pending_load s.pending
   have h2 : s.thens.length = s.writing.toList.length + s.queue.length := by
     simp [thens]; cases s.writing <;> rfl
   have h3 : endDue (s.thens.count .finished) s.phase ≤ 2 := by

@@ -12,8 +12,9 @@
 //! where they disagree. `--preset code` engineers each change the code in a git worktree; the
 //! lead ranks the best two, and the one you pick lands on the target. `--instructions` replaces
 //! the engineers' role, `--lead` the lead's instructions, and `--models mix|pro|fast` picks
-//! `HARNESS_MODEL` (pro) or `HARNESS_FAST_MODEL` (fast) for them. `examples/README.md` lists the
-//! environment variables.
+//! `HARNESS_MODEL` (pro) or `HARNESS_FAST_MODEL` (fast) for them. `--temperatures` spreads them
+//! over temperatures from 0.2 to 1.0 with thinking off, which newer Claude models refuse.
+//! `examples/README.md` lists the environment variables.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -58,6 +59,12 @@ const ASK_LEAD: &str = "You lead several engineers. Every message the user sends
                         replies, and say which is right when the replies' evidence settles it. \
                         Drop what is wrong. Be brief.";
 
+const USAGE: &str = "\
+usage: fan-out [--preset ask|code] [--n N] [--target DIR] [--test CMD] [--task TEXT]
+               [--instructions TEXT] [--lead TEXT] [--models mix|pro|fast] [--temperatures]
+--temperatures spreads the engineers over temperatures from 0.2 to 1.0 with thinking off; newer
+Claude models refuse both, and every call then fails";
+
 struct Args {
     code: bool,
     n: usize,
@@ -67,6 +74,7 @@ struct Args {
     role: Option<String>,
     lead: Option<String>,
     models: String,
+    temperatures: bool,
 }
 
 fn args() -> anyhow::Result<Args> {
@@ -79,6 +87,7 @@ fn args() -> anyhow::Result<Args> {
         role: None,
         lead: None,
         models: "mix".into(),
+        temperatures: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -96,7 +105,8 @@ fn args() -> anyhow::Result<Args> {
             "--instructions" => args.role = Some(value()?),
             "--lead" => args.lead = Some(value()?),
             "--models" => args.models = value()?,
-            other => anyhow::bail!("unknown argument {other}"),
+            "--temperatures" => args.temperatures = true,
+            other => anyhow::bail!("unknown argument {other}\n{USAGE}"),
         }
     }
     anyhow::ensure!(args.n > 0, "--n must be at least 1");
@@ -123,21 +133,30 @@ async fn main() -> anyhow::Result<()> {
     })
 }
 
-/// Sub-agent `i` of `n`: alternately on the pro and the fast model (or all on one), at a
-/// temperature spread from 0.2 to 1.0, with thinking off so the temperature applies.
-fn seats(n: usize, models: &str) -> anyhow::Result<Vec<Seat>> {
+/// The settings of sub-agent `i` of `n`: the provider's defaults or, if `temperatures`, one of a
+/// spread from 0.2 to 1.0, with thinking off so that it applies.
+fn params(i: usize, n: usize, temperatures: bool) -> ModelParams {
+    if !temperatures {
+        return ModelParams::new();
+    }
+    let t = if n == 1 { 0.5 } else { 0.2 + 0.8 * i as f32 / (n - 1) as f32 };
+    ModelParams::new().temperature(t).disable_thinking()
+}
+
+/// Sub-agent `i` of `n`: alternately on the pro and the fast model (or all on one), with its
+/// [`params`].
+fn seats(n: usize, models: &str, temperatures: bool) -> anyhow::Result<Vec<Seat>> {
     let (pro, fast) = (term::provider(16_000)?, term::fast_provider(16_000)?);
     let seat = |i: usize| {
         let is_fast = models == "fast" || (models == "mix" && i % 2 == 1);
-        let t = if n == 1 { 0.5 } else { 0.2 + 0.8 * i as f32 / (n - 1) as f32 };
-        let params = ModelParams::new().temperature(t).disable_thinking();
-        Seat { provider: if is_fast { fast.clone() } else { pro.clone() }, params }
+        let provider = if is_fast { fast.clone() } else { pro.clone() };
+        Seat { provider, params: params(i, n, temperatures) }
     };
     Ok((0..n).map(seat).collect())
 }
 
 async fn session(args: Args, repo: PathBuf, trees: Arc<Worktrees>) -> anyhow::Result<()> {
-    let seats = seats(args.n, &args.models)?;
+    let seats = seats(args.n, &args.models, args.temperatures)?;
     let fan_out: Arc<dyn Policy> = if args.code {
         let role = args.role.unwrap_or(code::ROLE.into());
         let subagent = code::subagent(trees.clone(), args.test.clone(), role, seats);
@@ -273,4 +292,16 @@ fn clock(time: Duration) -> String {
 
 fn kilo(n: u64) -> String {
     if n < 1000 { n.to_string() } else { format!("{:.1}k", n as f64 / 1000.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_agents_run_on_the_providers_defaults_unless_asked_for_temperatures() {
+        assert!((0..3).all(|i| params(i, 3, false) == ModelParams::new()));
+        let spread = [0.2, 0.6, 1.0].map(|t| ModelParams::new().temperature(t).disable_thinking());
+        assert_eq!([0, 1, 2].map(|i| params(i, 3, true)), spread);
+    }
 }

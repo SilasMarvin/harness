@@ -1,0 +1,15 @@
+{
+  "agents": [
+    {"policy": {"Moves": ["Step"]}, "seed": "OrphanResult", "keeps_parked": true},
+    {
+      "policy": {"Moves": ["Step"]},
+      "replies": [{"calls": [{"acts": [{"Park": {"acts": []}}]}]}]
+    }
+  ],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached", "into": 0}},
+      {"Spawn": {"agent": 1, "lifetime": "detached", "into": 0}}
+    ]
+  ]
+}

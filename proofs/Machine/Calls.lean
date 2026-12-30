@@ -206,6 +206,10 @@ theorem Sourced.act (k : Sourced s h) (q : Queued s) (hi : i ≠ .deliver → .i
     clear up
     acts a
     case ask => simpa [or_imp, forall_and] using ⟨h2, h1 _ rfl⟩
+    case returned =>
+      intro p hp
+      obtain ⟨q, hq, -, rfl⟩ := mem_dropAll hp
+      exact h2 q hq
     case dropWaiting op _ _ =>
       intro p hp
       obtain ⟨p, hp', rfl⟩ := List.mem_map.mp (List.mem_filter.mp hp).1

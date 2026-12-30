@@ -1,0 +1,14 @@
+{
+  "agents": [{"policy": {"Service": {"batch": false}}, "seed": "Empty"}],
+  "clients": [
+    [
+      {
+        "Neglect": {
+          "act": {"Spawn": {"agent": 0, "lifetime": "detached"}},
+          "after": 0,
+          "then": ["Shutdown"]
+        }
+      }
+    ]
+  ]
+}

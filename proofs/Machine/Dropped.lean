@@ -59,6 +59,9 @@ theorem _root_.Machine.Act.undropped (a : Act i n m s h s' h') : ∀ p ∈ s'.pe
     refine .inl ⟨q, hq, ?_⟩
     unfold Pending.drop at hd ⊢
     split <;> simp_all
+  case returned =>
+    intro p hp hd
+    simp [dropAll_dropped p hp] at hd
   all_goals grind [Pending.held]
 
 theorem _root_.Machine.Act.takes (a : Act i n m s h s' h') : ∀ x, h' = some x →

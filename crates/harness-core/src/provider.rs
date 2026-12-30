@@ -351,11 +351,12 @@ pub enum ToolChoice {
     /// Nothing is sent, so the provider's default applies.
     #[default]
     Auto,
-    /// The model must call at least one tool.
+    /// The model must call at least one tool. Some models refuse this, and the call then fails.
     Required,
     /// The model must not call tools.
     None,
-    /// The model must call the named tool.
+    /// The model must call the named tool. Models that refuse [`Required`](Self::Required) refuse
+    /// this too.
     Named(String),
 }
 
@@ -371,14 +372,15 @@ pub enum ToolChoice {
 /// ```
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelParams {
-    /// Sampling temperature.
+    /// Sampling temperature. Some models refuse any but their default, and the call then fails.
     pub temperature: Option<f32>,
     /// Stop sequences.
     pub stop_sequences: Vec<String>,
     /// Tool choice.
     pub tool_choice: ToolChoice,
     /// Turn the model's thinking (reasoning) off. Each provider sends it as its own request field,
-    /// and fails the call as unsupported when it cannot, or when `extra` sets that field too.
+    /// and fails the call as unsupported when it cannot, or when `extra` sets that field too. Some
+    /// models refuse to have it turned off, and the call then fails.
     pub disable_thinking: bool,
     /// Provider-specific request fields, merged into the request body. They belong to the agent,
     /// not to a provider: a middleware that sends the request to a different provider (a
@@ -392,7 +394,7 @@ impl ModelParams {
         Self::default()
     }
 
-    /// Sample at `temperature`.
+    /// Sample at `temperature`; see [`temperature`](Self#structfield.temperature).
     pub fn temperature(mut self, temperature: f32) -> Self {
         self.temperature = Some(temperature);
         self

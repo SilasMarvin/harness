@@ -79,6 +79,11 @@ def pendingOwed (l : List Pending) : List Nat := (l.filter (!·.dropped)).map (�
 @[simp] theorem pendingOwed_append (a b : List Pending) :
     pendingOwed (a ++ b) = pendingOwed a ++ pendingOwed b := by simp [pendingOwed]
 
+@[simp] theorem pendingOwed_dropAll (l : List Pending) : pendingOwed (State.dropAll l) = [] := by
+  rw [pendingOwed, List.map_eq_nil_iff, List.filter_eq_nil_iff]
+  intro p hp
+  simp [State.dropAll_dropped p hp]
+
 theorem count_without {α : Type} (l : List α) (f : α → Nat) (op t : Nat) :
     ((l.filter fun x => decide (f x ≠ op)).map f).count t =
       if t = op then 0 else (l.map f).count t := by

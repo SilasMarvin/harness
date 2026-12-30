@@ -274,7 +274,7 @@ def keeps (s : State) : Bool :=
   match s.stop with
   | some .cancelled | some .parentFinished => false
   | some .shutDown => s.keepParked
-  | none => s.keepParked && decide (s.phase ≠ .running)
+  | none => s.keepParked && !s.dropped
 
 def answerSource (s : State) : Source :=
   match s.stop with
@@ -864,12 +864,16 @@ def writeFailed (s : State) (refused : Bool) : State :=
     | true, .resumed op => (s.tell op (.error .stale)).over false
     | _, next => s.lose next
 
+/-- What waits to begin once all of it is dropped: the dispatches, which still answer the calls. -/
+def dropAll (l : List Pending) : List Pending :=
+  (l.filter fun p => isDispatch p.request).map fun p => { p with dropped := true }
+
 def returned (s : State) : State :=
   if s.phase ≠ .running then s
   else
     let s := ({ s with phase := .finishing, landed := none, inboxClosed := true } :
       State).endWaits .closed
-    let s := ({ s with pending := [], samples := [], telling := [] } : State).sayAll
+    let s := ({ s with pending := dropAll s.pending, samples := [], telling := [] } : State).sayAll
       ((s.pending.filter (!·.dropped)).map (fun p => .reply p.op (.error .dropped)) ++
         s.samples.map (fun x => .reply x.op (.error .dropped)) ++
         s.telling.map fun op => .reply op (.error .dropped))

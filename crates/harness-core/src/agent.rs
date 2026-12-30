@@ -70,7 +70,8 @@ impl Agent {
     /// Give the agent instructions, a system message. A spawn puts it at the head of the agent's
     /// history, as a [`Message::system`] journaled with the rest of the seed. A resume whose
     /// restored history does not start with this message replaces its leading system message
-    /// with it, or inserts it when there is none, and journals the result as a
+    /// with it, or inserts it when there is none, takes out the reasoning
+    /// [bound](crate::without_bound_thinking) to what was there, and journals the result as a
     /// [`ContextCheckpoint`](crate::event::ContextCheckpoint) before the seed; while calls it left
     /// [parked](crate::Cx::parked) are open, that waits for the first
     /// [`Session::build_request`](crate::Session::build_request) after they are answered. An agent
@@ -118,10 +119,14 @@ impl Agent {
     }
 
     /// Let the agent's tool calls park while they wait for something outside it
-    /// ([`Cx::parked`](crate::Cx::parked)), and keep the calls that are parked open when its run
-    /// ends other than by a cancel. A resume with an agent that keeps them leaves them open too,
-    /// for its policy to [`dispatch`](crate::Session::dispatch) again; one with an agent that does
-    /// not answers them like any other call left unanswered.
+    /// ([`Cx::parked`](crate::Cx::parked)), and keep the calls that are parked open when a shutdown
+    /// or the end of the process ends its run, or when its policy returns without having dispatched
+    /// them. A cancel, an interrupt and a dropped [`dispatch`](crate::Session::dispatch) answer
+    /// them `cancelled` like any other call, the last also when the policy returns right after
+    /// it. A resume with an agent that keeps them leaves them open too, for its policy to
+    /// dispatch again; one with an agent that does not answers them like any other call left
+    /// unanswered. A call that runs again must park again before it acts; see
+    /// [`Cx::parked`](crate::Cx::parked).
     ///
     /// The policy must start by dispatching the tool uses it finds unanswered
     /// ([`Session::unanswered_tool_uses`](crate::Session::unanswered_tool_uses)), as

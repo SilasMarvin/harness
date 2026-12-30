@@ -10,6 +10,7 @@ use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
 use harness_core::Role;
+use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use navigator::Pairing;
@@ -70,8 +71,8 @@ async fn pair(repo: &Path, driver: Arc<dyn Provider>, navigator: Arc<dyn Provide
         repo: repo.to_path_buf(),
         task: "Document Money.".into(),
         rules: "Say things once.".into(),
-        driver,
-        navigator,
+        driver: Arc::new(PreservedThinking::new(driver)),
+        navigator: Arc::new(PreservedThinking::new(navigator)),
     };
     tokio::time::timeout(Duration::from_secs(20), navigator::run(pairing))
         .await

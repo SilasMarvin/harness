@@ -26,6 +26,18 @@ theorem phase_finishing (a : Act i n m s h s' h') (k : Sound s) (hp : s.phase = 
       List.map_nil, closes_append]
     refine ⟨by grind, by grind, .inl fun t ht => ?_⟩
     cases t <;> grind [Then.isRecord, Then.isStart, Then.isEnd, ending, List.countP_eq_zero]
+  case dropWaiting op _ _ =>
+    have h1 : ∀ p ∈ (s.pending.map (Pending.drop op)).filter
+        (fun p => !p.dropped || isDispatch p.request), p.dropped = true := by
+      intro p hp
+      obtain ⟨q, hq, rfl⟩ := List.mem_map.mp (List.mem_filter.mp hp).1
+      unfold Pending.drop
+      split
+      · rfl
+      · exact k1.2.2.1 q hq
+    obtain ⟨p1, p2, -, p4, p5, p6, p7⟩ := k1
+    simp only [hp, InPhase]
+    exact ⟨p1, by simpa [thens] using p2, h1, p4, p5, by simp [p6], p7⟩
   all_goals (try simp only [hp, InPhase, idle_iff, thens])
   all_goals first
     | grind [Then.isRecord, Then.isStart, canBeInterrupted, Then.isEnd, ending,

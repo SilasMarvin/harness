@@ -63,12 +63,22 @@ theorem Closing.act (k : Closing s) (q : Queued s) (k2 : Sound s) (hd : s.histor
       have := k2.phase
       rw [hp] at this
       exact ⟨this.1.op, this.2.1⟩
+    have h4 : s.phase = .closing → s.pending = [] ∧ s.landed = none := fun hp => by
+      have := k2.phase
+      rw [hp] at this
+      exact ⟨this.1.pending, this.1.landed⟩
+    have h5 : s.phase = .closing → ∀ w, s.writing = some w → ∀ op r l, w.next ≠ .done op r l :=
+      fun hp w hw op r l h => by
+        have := k2.done op r l (by simp [thens, hw, h])
+        simp [(h1 hp).1] at this
+    have h0 : s.phase = .closing → s.dropped = false := fun hp => Bool.eq_false_iff.mpr fun hd => by
+      rcases k2.dropped hd with ⟨_, _, h⟩ | ⟨_, h⟩ <;> simp [(h1 hp).1] at h
     have h2 : ∀ w, s.writing = some w → s.now = w.after := fun w hw => by simp [now, hw]
     have h3 : s.writing = none → s.now = s.history := fun hw => by simp [now, hw]
     acts a
     case write w rest after _ hw hq ha =>
       exact k1 hp hf last (by rw [h3 hw, hq]; exact ⟨after, ha, hc⟩)
-    case finish hp' _ ho =>
+    case finish hp' _ ho _ =>
       have hf : s.failed = false := hf
       have u := q.unchanged k2 hf (k2.records_only (.inr hp') (by simp [ho, ending])
         (k2.no_calls (by simp [ho])))

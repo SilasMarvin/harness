@@ -1,0 +1,16 @@
+{
+  "agents": [
+    {"policy": {"Moves": ["Step"]}, "replies": [{"wait": 50}]},
+    {"policy": {"Service": {"batch": false}}, "seed": "Empty", "replies": [{"wait": 50}]}
+  ],
+  "clients": [
+    [
+      {"Hostile": {"act": {"Spawn": {"agent": 0, "lifetime": "detached"}}, "after": 10}},
+      {"Hostile": {"act": {"Join": {"agent": 0, "wait": 1000}}, "after": 10}},
+      {"Spawn": {"agent": 1, "lifetime": "detached"}},
+      {"Hostile": {"act": {"Request": {"to": {"Agent": 1}, "wait": null}}, "after": 10}},
+      {"Neglect": {"act": {"Hostile": {"act": "Shutdown", "after": 10}}, "then": []}}
+    ]
+  ],
+  "faults": {"Listed": {"append a0 0": {"Slow": [50, 0]}}}
+}

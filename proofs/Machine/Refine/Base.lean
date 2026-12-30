@@ -328,17 +328,17 @@ theorem _root_.Machine.Fit.small (f : Fit past (View.state past g out) h n) : Sm
 takes them from the state. -/
 def Fits (past : List Event) (g : kernel.State) (out : alloc.vec.Vec io.Effect) (h : Option Held)
     (n : Nat) : Prop :=
-  ∃ ps, g.pending.val.length ≤ ps.length ∧
+  ∃ ps, ((View.state past g out).pending.map (·.load)).sum ≤ (ps.map (·.load)).sum ∧
     Fit past { View.state past g out with pending := ps } h n
 
 theorem _root_.Machine.Fit.fits (f : Fit past (View.state past g out) h n) : Fits past g out h n :=
-  ⟨_, by simp, f⟩
+  ⟨_, Nat.le_refl _, f⟩
 
 theorem Fits.small (f : Fits past g out h n) : Small g out n := by
   obtain ⟨ps, hl, f⟩ := f
   refine Room.small (past := past) (h := h) ?_ f.good.distinct
   have := f.room
-  simp only [Room, State.load, state_pending, List.length_map] at this ⊢
+  simp only [Room, State.load] at this ⊢
   omega
 
 /-- What else changes does not matter. -/

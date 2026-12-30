@@ -29,6 +29,9 @@ def Sample.load (x : Sample) : Nat := if x.cut || x.ended then 1 else 2
 
 def Call.load (c : Call) : Nat := if c.ended then 7 else if c.cut then 5 else 6
 
+/-- A dropped operation has its answer. -/
+def Pending.load (p : Pending) : Nat := if p.dropped then 3 else 4
+
 /-- The open calls that no call in progress stands for. -/
 def unstarted (opened : List Nat) (calls : List Call) : Nat :=
   opened.countP (· ∉ calls.map (·.id))
@@ -43,7 +46,7 @@ def held (h : Option Held) : Nat := if h.isSome then 3 else 0
 
 def load (κ : Nat) (s : State) (h : Option Held) : Nat :=
   logLoad κ s.log + 2 * s.queue.length + s.writing.toList.length + s.op.load +
-    3 * s.pending.length + (s.samples.map (·.load)).sum + 3 * s.waits.length +
+    (s.pending.map (·.load)).sum + (s.samples.map (·.load)).sum + 3 * s.waits.length +
     s.roused.length + s.marks.length + s.untold.length + s.telling.length +
     s.interrupt.toList.length + 2 * s.resume.toList.length +
     (s.calls.map (·.writes)).sum + κ * callsLoad s.history.opened s.calls + held h
@@ -113,6 +116,33 @@ theorem length_le_sum {α : Type} (l : List α) (f : α → Nat) (h : ∀ x, 1 �
   induction l with
   | nil => simp
   | cons x xs ih => have := h x; simp; omega
+
+theorem Pending.load_le (p : Pending) : 3 ≤ p.load ∧ p.load ≤ 4 := by
+  unfold Pending.load; split <;> omega
+
+theorem pending_load (l : List Pending) : 3 * l.length ≤ (l.map (·.load)).sum := by
+  induction l with
+  | nil => simp
+  | cons p ps ih =>
+    have := p.load_le
+    simp only [List.map_cons, List.sum_cons, List.length_cons]
+    omega
+
+theorem dropAll_load (l : List Pending) :
+    ((State.dropAll l).map (·.load)).sum + (l.filter (!·.dropped)).length ≤
+      (l.map (·.load)).sum := by
+  induction l with
+  | nil => simp [State.dropAll]
+  | cons p ps ih =>
+    unfold State.dropAll at ih ⊢
+    simp only [List.filter_cons, List.map_cons, List.sum_cons]
+    have : ∀ x : Pending, x.dropped = true → x.load = 3 := fun x h => by simp [Pending.load, h]
+    have h1 := this { p with dropped := true } rfl
+    have h2 : p.dropped = false → p.load = 4 := fun h => by simp [Pending.load, h]
+    have h3 := p.load_le
+    cases hd : p.dropped <;> have h2 := h2 <;> simp only [hd] at h2 <;> split <;>
+      simp only [Bool.not_true, Bool.not_false, Bool.false_eq_true, ite_true, ite_false,
+        List.map_cons, List.sum_cons, List.length_cons, h1] <;> grind
 
 /-- Telling each of some to stop turns its weight into an effect. -/
 theorem abort_load (κ w : Nat) {α : Type} (l : List α) (p : α → Bool) (f g : α → Nat)
@@ -375,9 +405,11 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     simp; omega
   case dropWaiting op _ _ =>
     have h1 := List.length_filter_le (fun x : Wait => decide (x.op ≠ op)) s.waits
-    have h2 := List.length_filter_le (fun p => !p.dropped || isDispatch p.request)
-      (s.pending.map (Pending.drop op))
-    rw [List.length_map] at h2
+    have h2 := sum_filter_le (s.pending.map (Pending.drop op))
+      (fun p => !p.dropped || isDispatch p.request) (·.load)
+    have h2' := sum_map_le s.pending (fun p => (Pending.drop op p).load) (·.load) (by
+      intro p _; unfold Pending.drop Pending.load; split <;> simp <;> split <;> omega)
+    simp only [List.map_map, Function.comp_def] at h2 h2'
     have h3 : ∀ o : Option Held, (if o.isSome = true then 3 else 0) ≤ 3 := by
       intro o; split <;> omega
     refine Nat.le_trans (Nat.add_le_add_left (h3 _) _) ?_
@@ -506,7 +538,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     simp only [k5 ‹_›, h2]
     rcases hκ with rfl | rfl <;> simp at h3 ⊢ <;> omega
   case returned =>
-    have h1 := List.length_filter_le (fun p : Pending => !p.dropped) s.pending
+    have h1 := dropAll_load s.pending
     have h2 := length_le_sum s.samples (·.load) (by intro x; unfold Sample.load; split <;> omega)
     have h5 := logLoad_map κ s.samples (fun x => Event.effect (.reply x.op (.error .dropped)))
       (fun _ => rfl)
@@ -524,6 +556,13 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     have h5 : op.toList.length ≤ 1 := by cases op <;> simp
     simp only [‹s.writing = _›, Option.toList_some, List.length_cons, List.length_nil]
     rcases hκ with rfl | rfl <;> simp only [Bool.false_eq_true, ite_false] <;> omega
+  case ask op request _ _ _ =>
+    have := Pending.load_le ⟨op, request, false⟩
+    simp; omega
+  case next p _ _ _ _ | nextDropped p _ _ _ _ _ | nextForgotten p _ _ _ _ _ =>
+    have := p.load_le
+    simp only [‹s.pending = _›, List.map_cons, List.sum_cons]
+    simp_all [Op.load] <;> omega
   all_goals first
     | (simp [Op.load, Event.load, Sample.load]; done)
     | (simp [Op.load, Event.load, Sample.load]; omega)

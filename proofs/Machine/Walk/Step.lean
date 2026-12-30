@@ -256,9 +256,51 @@ theorem Sound.waited (k : Sound s) (h : s.waits ≠ []) : s.phase = .running := 
   have := k.phase
   cases hp : s.phase <;> rw [hp] at this <;> simp only [InPhase, idle_iff] at this <;> simp_all
 
-theorem Sound.waiting (k : Sound s) (h : s.pending ≠ []) : s.phase = .running := by
+theorem Sound.waiting (k : Sound s) {p : Pending} (h : p ∈ s.pending)
+    (hd : p.dropped = false) : s.phase = .running := by
   have := k.phase
-  cases hp : s.phase <;> rw [hp] at this <;> simp only [InPhase, idle_iff] at this <;> simp_all
+  have some := List.ne_nil_of_mem h
+  cases hp : s.phase <;> rw [hp] at this <;> simp only [InPhase, idle_iff] at this
+  case finishing => simp [this.2.2.1 p h] at hd
+  all_goals simp_all
+
+/-- What waits to begin waits for an operation. -/
+def Blocked (s : State) : Prop := s.pending ≠ [] → s.op ≠ .none ∨ s.samples ≠ []
+
+theorem beginNext_blocked (b : s.Blocked) (p : Pending) : (s.beginNext p).Blocked := by
+  unfold beginNext
+  split
+  · rename_i h
+    obtain ⟨-, hp⟩ := h
+    have none : ∀ t : State, t.pending = [] → t.Blocked := fun t h1 h2 => absurd h1 h2
+    split
+    · refine none _ ?_
+      have := begin_pending (s := s) [] p.op p.request
+      rw [show ({ s with pending := [] } : State) = s by rw [← hp]] at this
+      rw [this]
+    split
+    · refine none _ ?_
+      have := dispatch_pending (s := s.abandon p.op) []
+      rw [show ({ s.abandon p.op with pending := [] } : State) = s.abandon p.op by
+        simp [abandon, hp]] at this
+      rw [this]
+    · exact b
+  · rename_i h
+    refine fun _ => ?_
+    by_cases ho : s.op = .none
+    · by_cases hs : s.samples = []
+      · have : s.pending ≠ [] := fun hp => h ⟨⟨ho, .inl hs⟩, hp⟩
+        exact b this
+      · exact .inr hs
+    · exact .inl ho
+
+theorem beginPending_blocked : s.beginPending.Blocked := by
+  have : ∀ (ps : List Pending) (t : State), t.Blocked → (ps.foldl beginNext t).Blocked := by
+    intro ps
+    induction ps with
+    | nil => exact fun _ b => b
+    | cons p ps ih => exact fun t b => ih _ (beginNext_blocked b p)
+  exact this _ _ (by simp [Blocked])
 
 /-- One pending operation: `p` is the next to look at, `kept` go on waiting, and `ps` follow. -/
 theorem walk_beginNext (hi : i.goesOn = true) (p : Pending) (ps kept : List Pending) {t : State}
@@ -266,7 +308,6 @@ theorem walk_beginNext (hi : i.goesOn = true) (p : Pending) (ps kept : List Pend
     (hq : t.pending = kept ++ p :: ps) :
     Acts i 0 0 t none { ({ t with pending := kept } : State).beginNext p with
       pending := (({ t with pending := kept } : State).beginNext p).pending ++ ps } none := by
-  have hp : t.phase = .running := k.sound.waiting (by simp [hq])
   unfold beginNext
   split
   · rename_i hc
@@ -276,6 +317,7 @@ theorem walk_beginNext (hi : i.goesOn = true) (p : Pending) (ps kept : List Pend
     simp only [List.nil_append] at hq
     split
     · rename_i hd
+      have hp : t.phase = .running := k.sound.waiting (p := p) (by simp [hq]) (by simpa using hd)
       have a := Act.next (i := i) hq (by simpa using hd) free
       have b := walk_begin hi (op := p.op) (dropped := p.dropped) (k.act a) hp rfl free rfl
         ⟨(k.apart.pending p (by simp [hq])).1, fun x hx e => by
@@ -415,7 +457,12 @@ theorem walk_advance (hi : i.goesOn = true) (k : Good s) : Acts i 2 0 s none s.a
   have hd : u.beginPending = u.pending.foldl beginNext { u with pending := [] } := rfl
   rw [← hd] at d
   have kd := k.toFair.acts d
-  generalize u.beginPending = t at d kd
+  have free := beginPending_blocked (s := u)
+  generalize u.beginPending = t at d kd free
+  have empty : t.phase = .finishing → t.op = .none → t.pending = [] := fun hp ho => by
+    have := kd.sound.phase
+    rw [hp] at this
+    exact Classical.byContradiction fun h => (free h).elim (· ho) (· this.2.2.2.1)
   simp only
   have e : Acts i 0 0 s none
       (if ¬ t.isEngaged ∧ t.waitsForInput ∧ ¬ t.keepsInterrupt then t.rest else t) none := by
@@ -425,11 +472,16 @@ theorem walk_advance (hi : i.goesOn = true) (k : Good s) : Acts i 2 0 s none s.a
         (by simpa using h.2.2)).one
       simp [waitsForInput, hw] at h
     · exact d
+  replace empty : ∀ v, v = (if ¬ t.isEngaged ∧ t.waitsForInput ∧ ¬ t.keepsInterrupt then t.rest
+      else t) → v.phase = .finishing → v.op = .none → v.pending = [] := by
+    intro v hv
+    split at hv <;> exact hv ▸ empty
+  replace empty := empty _ rfl
   generalize (if ¬ t.isEngaged ∧ t.waitsForInput ∧ ¬ t.keepsInterrupt then t.rest else t) = u
-    at e ⊢
+    at e empty ⊢
   split
   · rename_i h
-    exact e.trans (Act.finish h.1 h.2.1 h.2.2).one
+    exact e.trans (Act.finish h.1 h.2.1 h.2.2 (empty h.1 h.2.2)).one
   · exact e.weaken (by omega) (by omega)
 
 theorem forgetInterrupts_calm {t : State} (h1 : t.interrupt = none) (h2 : t.marks = []) :
@@ -509,9 +561,27 @@ theorem walk_stopped {cause : Cause} (hi : i = .stop cause) (hf : s.Fresh i) :
   · refine (a.trans (Act.stopResume ‹_› ?_).one).weaken (by omega) (by omega)
     simp [endWaits_eq, forgetInterrupts, forgetInterrupt, sayAll, say, (abort_same cause).2.2.2]
 
+/-- All that waits is dropped, and answers calls. -/
+def Spent (l : List Pending) : Prop := ∀ p ∈ l, p.dropped = true ∧ isDispatch p.request = true
+
+theorem dropAll_spent (l : List Pending) : Spent (dropAll l) := by
+  intro p hp
+  obtain ⟨q, -, h, rfl⟩ := mem_dropAll hp
+  exact ⟨rfl, h⟩
+
 theorem dropOp_alone (op : Nat) (h1 : s.samples = []) (h2 : s.telling = []) (h3 : s.waits = [])
-    (h4 : s.pending = []) : s.dropWaiting op = (false, s) := by
+    (h4 : Spent s.pending) : s.dropWaiting op = (false, s) := by
   rw [dropWaiting_eq (by simp [h1]) (by simp [h2])]
+  have h5 : s.pending.map (Pending.drop op) = s.pending := by
+    refine (List.map_congr_left (g := id) fun p hp => ?_).trans (List.map_id _)
+    have := (h4 p hp).1
+    cases p
+    simp_all [Pending.drop]
+  have h6 : s.pending.any (fun p => p.op = op ∧ ¬ p.dropped) = false := by
+    rw [List.any_eq_false]; intro p hp; simp [(h4 p hp).1]
+  have h7 : s.pending.filter (fun p => !p.dropped || isDispatch p.request) = s.pending :=
+    List.filter_eq_self.mpr fun p hp => by simp [(h4 p hp).2]
+  rw [h5, h6, h7, h3]
   cases s
   simp_all
 
@@ -519,7 +589,7 @@ theorem dropOp_alone (op : Nat) (h1 : s.samples = []) (h2 : s.telling = []) (h3 
 def alone (s : State) : State :=
   let s := ({ s with phase := .finishing, landed := none, inboxClosed := true } :
     State).endWaits .closed
-  ({ s with pending := [], samples := [], telling := [] } : State).sayAll
+  ({ s with pending := dropAll s.pending, samples := [], telling := [] } : State).sayAll
     ((s.pending.filter (!·.dropped)).map (fun p => .reply p.op (.error .dropped)) ++
       s.samples.map (fun x => .reply x.op (.error .dropped)) ++
       s.telling.map fun op => .reply op (.error .dropped))
@@ -550,11 +620,13 @@ theorem returned_drop (k : Sound s) (_ : s.phase = .running) :
           Op.ticket, Function.comp_def]
          done)
       | (have h1 := hr _ (by rw [ho]; rfl) hd
-         simp [ho, hd, hw, hw', h1, alone, dropOp, dropOp_alone, endWaits_eq, waitsForInput,
-          sayAll, leave, endOp, tell, say, Op.ticket, abortCalls, Function.comp_def, lastRest]
+         simp [ho, hd, hw, hw', h1, alone, dropOp, dropOp_alone, dropAll_spent, endWaits_eq,
+          waitsForInput, sayAll, leave, endOp, tell, say, Op.ticket, abortCalls, Function.comp_def,
+          lastRest]
          done)
-      | (simp [ho, hd, hw, hw', alone, dropOp, dropOp_alone, endWaits_eq, waitsForInput, sayAll,
-          leave, Op.ticket, lastRest, wakeIfNoneWaits, wake, Function.comp_def]
+      | (simp [ho, hd, hw, hw', alone, dropOp, dropOp_alone, dropAll_spent, endWaits_eq,
+          waitsForInput, sayAll, leave, Op.ticket, lastRest, wakeIfNoneWaits, wake,
+          Function.comp_def]
          try (repeat' split
               all_goals rfl))
 
@@ -716,11 +788,11 @@ theorem walk_take (k : Sound s) (p : Apart s) (hf : s.Fresh i)
     exact .inl ⟨.inr (by simp), (walk_startResume rfl hl).weaken (by omega) (Nat.le_refl _)⟩
   | recovered call => exact free walk_recovered (by omega) (by simp)
   | begin op request =>
-    refine free (n := 0) ?_ (by omega) (by simp)
+    refine free (n := 1) ?_ (by omega) (by simp)
     simp only [take, Input.held]
     split
     · exact (Act.ask rfl ‹_› (hn op rfl)).one
-    · exact walk_closed (by rintro ⟨h, -⟩; simp at h)
+    · exact (walk_closed (by rintro ⟨h, -⟩; simp at h)).weaken (by omega) (by omega)
   | drop op => exact free (walk_dropOp k rfl) (by omega) (by simp)
   | contextEnded op how => exact free (walk_contextEnded k rfl) (by omega) (by simp)
   | modelEnded op reply text => exact free (walk_modelEnded k p rfl) (by omega) (by simp)

@@ -61,10 +61,11 @@ theorem Room.lists {g : kernel.State} {out : alloc.vec.Vec io.Effect}
     | cons c cs ih =>
       have : 5 ≤ (View.call c).load := by unfold Call.load; split <;> (try split) <;> omega
       simp only [List.length_cons, List.map_cons, List.sum_cons]; omega
+  have h4 := pending_load (g.pending.val.map View.pending)
   have h3 : ((g.calls.val.map View.call).map (·.writes)).sum =
       (g.calls.val.map (·.writes.val)).sum := by rw [List.map_map]; rfl
   simp only [View.state, View.effects, List.length_append, List.length_map,
-    History.View.ids] at r h1 h3 ⊢
+    History.View.ids] at r h1 h3 h4 ⊢
   omega
 
 /-- There are no more open calls than the load says either. -/

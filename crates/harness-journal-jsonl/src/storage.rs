@@ -24,6 +24,14 @@ pub(crate) struct Faults {
     pub(crate) truncations: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The directories this thread has synced.
+    pub(crate) static SYNCED_DIRS: std::cell::RefCell<Vec<std::path::PathBuf>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
 impl Storage {
     /// Opens the file at `path`, creating it and its parent directories if needed, and locks it.
     /// `None` when another handle holds the lock. The file is empty or as it was: opening changes
@@ -46,12 +54,18 @@ impl Storage {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
-        // Syncing a file does not make its name durable. A file with content had its name synced
-        // when it was empty.
+        // Syncing a file does not make its name durable, nor the names of the directories it is
+        // in. An open that stopped before this left an empty file, in directories it may have
+        // created, so every directory above an empty file is synced; one above those created here
+        // that this process may not open is one it cannot have finished. A file with content had
+        // its names synced when it was empty.
         if metadata.len() == 0 {
             let path = std::fs::canonicalize(path)?;
-            for dir in path.ancestors().skip(1).take(1 + created_dirs) {
-                sync_dir(dir)?;
+            for (i, dir) in path.ancestors().skip(1).enumerate() {
+                match sync_dir(dir) {
+                    Err(e) if i > created_dirs && e.kind() == io::ErrorKind::PermissionDenied => {}
+                    synced => synced?,
+                }
             }
         }
         Ok(Some(Self {
@@ -162,6 +176,8 @@ impl Storage {
 
 /// Makes the names in `dir` durable, where the platform and file system can.
 fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCED_DIRS.with_borrow_mut(|dirs| dirs.push(dir.to_path_buf()));
     #[cfg(unix)]
     match File::open(dir)?.sync_all() {
         Err(e) if !matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => {

@@ -39,6 +39,7 @@ use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
+use harness_core::Thinking;
 use harness_core::ToolError;
 use harness_core::ToolValue;
 use harness_core::middleware::Middleware;
@@ -229,6 +230,27 @@ async fn unchanged_instructions_journal_nothing_on_resume() {
     resumed.join().await.unwrap();
     assert_eq!(resumed.snapshot().history.len(), 5);
     assert!(checkpoints(&journal, first.id()).is_empty());
+    harness.shutdown().await;
+}
+
+/// A provider binds its reasoning to all that came before it, the instructions first.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_instructions_on_resume_take_out_the_reasoning_bound_to_the_earlier_ones() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let thinking = Thinking { text: "hm".into(), signature: Some("sig".into()) };
+    let reply = Message::new(Role::Assistant, vec![thinking.into(), Block::text("one")]);
+    let seed = vec![Arc::new(Message::user("go")), Arc::new(reply)];
+    let first = harness.spawn(instructed("two", Some("be brief"))).seed(seed).prompt("again");
+    let first = first.execute().await.unwrap();
+    first.join().await.unwrap();
+    let content = |handle: &AgentHandle| handle.snapshot().history[2].content.clone();
+    for (instructions, blocks) in [("be brief", 2), ("be verbose", 1)] {
+        let agent = instructed("more", Some(instructions));
+        let resumed = harness.resume(first.id(), agent).prompt("again").execute().await.unwrap();
+        resumed.join().await.unwrap();
+        assert_eq!(content(&resumed).len(), blocks, "{instructions}");
+    }
     harness.shutdown().await;
 }
 

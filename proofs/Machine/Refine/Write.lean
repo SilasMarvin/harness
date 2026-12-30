@@ -115,10 +115,6 @@ theorem begin_next {x : kernel.Pending} {ps : List Pending}
       View.state past g' o' = (View.state past g out).beginNext (View.pending x) := by
   have small := Fits.small ⟨_, by simp, f⟩
   have hl := small.lists
-  have hp : g.phase = .Running := by
-    have := f.good.sound.waiting (by simp)
-    simp only [state_phase] at this
-    cases h : g.phase <;> simp [h] at this ⊢
   obtain ⟨op, request, gone⟩ := x
   obtain ⟨v, h1, h2⟩ := push g.pending ⟨op, request, gone⟩ (by omega)
   have keep : View.state past { g with pending := v } out =
@@ -155,6 +151,10 @@ theorem begin_next {x : kernel.Pending} {ps : List Pending}
   simp only [hf1, hq', and_self, ite_true]
   cases gone with
   | false =>
+    have hp : g.phase = .Running := by
+      have := f.good.sound.waiting (p := View.pending ⟨op, request, false⟩) (by simp) rfl
+      simp only [state_phase] at this
+      cases h : g.phase <;> simp [h] at this ⊢
     have f1 := f.free (Act.one (Act.next (i := .deliver) (p := View.pending ⟨op, request, false⟩)
       (rest := ps) (by simp [hq]) rfl free))
     obtain ⟨g', o', h3, h4⟩ := begin (past := past) (g := g) (out := out) op request
@@ -273,7 +273,7 @@ theorem advance (f : Fit past (View.state past g out) none 5)
   by_cases hp : View.phase g6.phase = .finishing
   swap
   · exact ⟨g6, o6, by simp [hp], by simp [hp]⟩
-  obtain ⟨g7, h14, h15⟩ := finish (past := past) (by simp [hp]) f6
+  obtain ⟨g7, h14, h15⟩ := finish (past := past) f6
   cases hc : g6.children_closed with
   | false => exact ⟨g6, o6, by simp [hp, hc], by simp [hc]⟩
   | true =>

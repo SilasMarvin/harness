@@ -351,9 +351,7 @@ theorem dispatch (f : Fits past g out none 4) :
         · obtain ⟨calls, log, e⟩ := State.startEach_eq op.val max.val
             ((View.state past g out).history.opened.drop (View.state past g out).calls.length)
             ((View.state past g out).calls.countP (!·.ended)) (View.state past g out)
-          have := congrArg (·.pending.length) (h2.trans e)
-          simp only [state_pending, List.length_map] at this
-          omega
+          exact Nat.le_trans (Nat.le_of_eq (by rw [h2.trans e])) hl
         · rw [h2]
           exact State.startEach_pending _ _ _ _ _ ps ▸ f1
     simp only [← h2]

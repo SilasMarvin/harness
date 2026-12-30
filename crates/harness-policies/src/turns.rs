@@ -49,9 +49,15 @@ pub const CONTINUE_PROMPT: &str =
 /// Step the session until the model answers, reading each outcome with a [`TurnLoop`] under
 /// `turns`, and return the final reply. It goes on from where the history was left, as
 /// [`TurnLoop::resume`] does, so a history that ends with a finished reply returns that reply
-/// without calling the model. Each request is passed to `shape` before it is sent, as to add a
-/// message or narrow its tools; only the request changes, not the history. Pass `|_| {}` to send
-/// requests as built.
+/// without calling the model. Each request is passed to `shape` before it is sent; only the request
+/// changes, not the history. Pass `|_| {}` to send requests as built.
+///
+/// `shape` may set the request's params as it likes, such as a
+/// [`tool_choice`](harness_core::ModelParams::tool_choice) of none to have the model answer without
+/// its tools. What it does to the messages and tools it must do alike to every request of the
+/// conversation, at the same place, such as a system message after the instructions: a provider
+/// that [binds reasoning](harness_core::without_bound_thinking) to what came before it refuses a
+/// later request in which that has changed. [`Session::push`] what is new.
 pub async fn run_until_end_turn(
     session: &mut Session,
     turns: &Turns,
@@ -163,11 +169,13 @@ fn last_message_reply(session: &Session) -> Option<&Outcome> {
 /// How many cut-off replies in a row, each followed by `prompt`, the history ends with, apart from
 /// a last message that is a reply itself.
 fn continued(session: &Session, prompt: &str, ends_in_reply: bool) -> u32 {
-    let history = session.history();
+    // Without system messages, which a context layer may have put after a prompt.
+    let history = session.history().iter().filter(|m| m.role != Role::System);
+    let history: Vec<&Arc<Message>> = history.collect();
     let mut rest = &history[..history.len() - usize::from(ends_in_reply)];
-    let finished = |message: &Arc<Message>| {
+    let finished = |message: &&Arc<Message>| {
         session.last_reply().is_some_and(|reply| {
-            Arc::ptr_eq(&reply.outcome.message, message)
+            Arc::ptr_eq(&reply.outcome.message, *message)
                 && reply.outcome.stop != StopReason::MaxTokens
         })
     };

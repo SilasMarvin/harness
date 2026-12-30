@@ -35,9 +35,11 @@ use harness_core::Result;
 use harness_core::Session;
 use harness_core::ToolResult;
 use harness_core::event::AgentSpawned;
+use harness_core::event::ContextCheckpoint;
 use harness_core::event::MessageAppended;
 use harness_core::is_open;
 use harness_core::render_text;
+use harness_core::text_content;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -1432,6 +1434,129 @@ async fn a_resume_answers_unanswered_calls_with_what_their_tools_recover() {
     assert!(repaired[2].1.starts_with("tool panicked while recovering: boom"), "{}", repaired[2].1);
     assert!(repaired[2].2);
     harness.shutdown().await;
+}
+
+/// A tool named `delegate` that spawns a sub-agent and recovers the ids of those its call spawned.
+struct Delegate;
+
+impl harness_core::Tool for Delegate {
+    type Input = harness_core::Empty;
+    type Output = String;
+
+    fn name(&self) -> &str {
+        "delegate"
+    }
+    fn description(&self) -> &str {
+        "Delegate to a sub-agent."
+    }
+    async fn call(
+        &self,
+        _input: harness_core::Empty,
+        cx: harness_core::Cx,
+    ) -> Result<String, harness_core::ToolError> {
+        let provider = Arc::new(ScriptedProvider::new(vec![Step::text("delegated")]));
+        let agent = Agent::new(provider, Arc::new(ToolLoop));
+        Ok(cx.spawn(agent, Lifetime::Call).prompt("task").execute().await?.join().await?.text())
+    }
+    async fn recover(
+        &self,
+        call: harness_core::UnansweredCall,
+    ) -> Option<Result<String, harness_core::ToolError>> {
+        let spawned: Vec<AgentId> = call.sub_agents().try_collect().await.ok()?;
+        Some(Ok(format!("spawned {spawned:?}")))
+    }
+}
+
+/// A provider may use the id of an answered call again. The journal ends with the second call, as
+/// if the process had stopped before its tool ran.
+#[tokio::test]
+async fn a_call_recovers_no_sub_agent_of_an_earlier_call_with_its_id() {
+    let call = || common::calls("delegate", &["a"]);
+    let whole = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(whole.clone()).build();
+    let spawn = harness.spawn(delegating([call(), call(), Step::text("done")])).prompt("go");
+    let handle = spawn.execute().await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+
+    let calls_tool = |event: &Event| match event {
+        Event::MessageAppended(m) => !m.message.tool_uses().is_empty(),
+        _ => false,
+    };
+    let events: Vec<_> = whole.records().iter().map(|r| r.event.clone()).collect();
+    let second = events.iter().rposition(|event| calls_tool(event)).unwrap();
+    let journal = Arc::new(MemoryJournal::new());
+    journal.append(&events[..=second]).await.unwrap();
+
+    assert_eq!(resumed_results(journal, handle.id()).await, ["delegated", "spawned []"]);
+}
+
+/// The call ran in two runs of its agent, after a checkpoint and an answered call with its id. Of
+/// both calls a sub-agent was resumed since.
+#[tokio::test]
+async fn a_call_recovers_its_sub_agents_of_every_run() {
+    let journal = Arc::new(MemoryJournal::new());
+    let result = ToolResult { id: "a".into(), content: text_content("ok"), is_error: false };
+    let answered = vec![Message::user("go"), calls(&[("a", "delegate")])];
+    let parent = crashed_run(&journal, answered).await;
+    let spawned = |agent: AgentId, lineage: &Lineage, resumed| {
+        Arc::new(Event::from(AgentSpawned {
+            agent,
+            lineage: lineage.clone(),
+            policy: "p".into(),
+            name: None,
+            resumed,
+            after: None,
+            tool_use: (agent != parent).then(|| "a".into()),
+            lifetime: None,
+        }))
+    };
+    let appended = |message| {
+        let message = Arc::new(message);
+        Arc::new(Event::from(MessageAppended { agent: parent, message, usage: None, stop: None }))
+    };
+    let checkpoint = ContextCheckpoint {
+        agent: parent,
+        version: ContextCheckpoint::VERSION,
+        lineage: Lineage::root(),
+        messages: vec![Arc::new(Message::user("summary"))],
+        turn: 1,
+        last_stop: None,
+        last_usage: None,
+        interrupted: false,
+    };
+    let (earlier, first, second) = (AgentId::new(), AgentId::new(), AgentId::new());
+    let (root, below) = (Lineage::root(), Lineage::root().child(parent));
+    let events = [
+        spawned(earlier, &below, false),
+        appended(Message::tool_results(vec![result])),
+        Arc::new(Event::from(checkpoint)),
+        appended(calls(&[("a", "delegate")])),
+        spawned(first, &below, false),
+        spawned(earlier, &below, true),
+        spawned(parent, &root, true),
+        spawned(first, &below, true),
+        spawned(second, &below, false),
+    ];
+    journal.append(&events).await.unwrap();
+    let recovered = format!("spawned {:?}", [first, second]);
+    assert_eq!(resumed_results(journal, parent).await, [recovered]);
+}
+
+fn delegating(steps: impl IntoIterator<Item = Step>) -> Agent {
+    let provider = Arc::new(ScriptedProvider::new(steps));
+    Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(Delegate))
+}
+
+/// Resume `id`, which calls `delegate`, and return the tool results in its history.
+async fn resumed_results(journal: Arc<MemoryJournal>, id: AgentId) -> Vec<String> {
+    let harness = Harness::builder(journal).build();
+    let handle = harness.resume(id, delegating([Step::text("done")])).execute().await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+    let history = handle.snapshot().history.clone();
+    let results = history.iter().flat_map(|m| &m.content).filter_map(Block::as_tool_result);
+    results.map(|result| render_text(&result.content)).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -223,6 +223,25 @@ theorem lastRest_roused {s : State} (h : s.lastRest.2 ≠ []) :
   · exact absurd rfl h
   · simp at h
 
+theorem mem_dropAll {l : List Pending} {p : Pending} (h : p ∈ dropAll l) :
+    ∃ q ∈ l, isDispatch q.request ∧ p = { q with dropped := true } := by
+  obtain ⟨q, hq, rfl⟩ := List.mem_map.mp h
+  exact ⟨q, (List.mem_filter.mp hq).1, (List.mem_filter.mp hq).2, rfl⟩
+
+theorem dropAll_dropped {l : List Pending} : ∀ p ∈ dropAll l, p.dropped = true := by
+  intro p hp
+  obtain ⟨q, -, -, rfl⟩ := mem_dropAll hp
+  rfl
+
+theorem dropAll_ops (l : List Pending) :
+    ((dropAll l).map (·.op)).Sublist (l.map (·.op)) := by
+  rw [dropAll, List.map_map]
+  exact List.filter_sublist.map _
+
+theorem dropAll_length (l : List Pending) : (dropAll l).length ≤ l.length := by
+  rw [dropAll, List.length_map]
+  exact List.length_filter_le _ _
+
 /-- The policy returned, and all it waited for is dropped. -/
 def leave (s : State) : State :=
   { s with
@@ -232,7 +251,7 @@ def leave (s : State) : State :=
     resting := s.lastRest.1
     roused := s.lastRest.2
     waits := []
-    pending := []
+    pending := dropAll s.pending
     samples := []
     telling := []
     op := match s.op with
@@ -439,7 +458,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   -- Operations
   | ask {s : State} {op : Nat} {request : Request} : i = .begin op request → s.phase = .running →
     s.Unnamed op →
-    Act i 0 0 s (some (Pending.held ⟨op, request, false⟩))
+    Act i 1 0 s (some (Pending.held ⟨op, request, false⟩))
       { s.wake with pending := s.pending ++ [⟨op, request, false⟩] } none
   /-- The oldest pending operation begins. -/
   | next {s : State} {p : Pending} {rest : List Pending} : s.pending = p :: rest →
@@ -673,7 +692,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   | closeChildren {s : State} : i = .returned → s.phase = .finishing →
     Act i 1 0 s none (s.say (.closeChildren (s.stop.getD .parentFinished))) none
   | finish {s : State} : s.phase = .finishing → s.childrenClosed = true → s.op = .none →
-    Act i 2 0 s none s.finish none
+    s.pending = [] → Act i 2 0 s none s.finish none
   | finishAgain {s : State} : s.phase = .closing → s.failed = true → s.writing = none →
     s.queue = [] → Act i 2 0 s none s.finish none
 

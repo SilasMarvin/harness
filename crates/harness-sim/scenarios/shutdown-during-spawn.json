@@ -1,0 +1,8 @@
+{
+  "agents": [
+    {"policy": {"Moves": [{"Do": {"Spawn": {"agent": 1, "lifetime": "agent"}}}]}},
+    {"policy": {"Moves": []}}
+  ],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 10}, "Shutdown"]],
+  "faults": {"Listed": {"append a1 0": {"Slow": [500, 0]}}}
+}

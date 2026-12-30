@@ -1,0 +1,16 @@
+{
+  "agents": [
+    {"policy": {"Moves": [{"Receive": 50}, {"Receive": 50}, "Step"]}},
+    {"policy": {"Moves": [{"Receive": 50}, {"Do": {"Wait": 100}}, "Step"]}}
+  ],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"Spawn": {"agent": 1, "lifetime": "detached"}},
+      {"Send": {"Agent": 0}},
+      {"Send": {"Agent": 1}},
+      {"Wait": 10},
+      {"InterruptDelivery": {"to": {"Agent": 1}, "back": 0, "note": "Text", "of": {"Agent": 0}}}
+    ]
+  ]
+}

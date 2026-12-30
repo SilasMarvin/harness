@@ -92,6 +92,10 @@ theorem Kinds.act (k : Kinds s h) (a : Act i n m s h s' h') : Kinds s' h' := by
   · clear h3 h4 h5
     acts a
     case ask => simpa [or_imp, forall_and] using ⟨h2, h1 _ rfl _ rfl⟩
+    case returned =>
+      intro p hp
+      obtain ⟨q, hq, -, rfl⟩ := mem_dropAll hp
+      exact h2 q hq
     case dropWaiting op _ _ =>
       intro p hp
       obtain ⟨p, hp', rfl⟩ := List.mem_map.mp (List.mem_filter.mp hp).1
@@ -99,7 +103,6 @@ theorem Kinds.act (k : Kinds s h) (a : Act i n m s h s' h') : Kinds s' h' := by
       split <;> exact h2 p hp'
     all_goals first
       | exact h2
-      | (intro p hp; simp at hp; done)
       | (intro p hp; exact h2 p (by simp [*]))
   · clear h2 h4 h5
     acts a <;> grind

@@ -1,0 +1,97 @@
+{
+  "schedule": {
+    "seed": 23,
+    "order": "Uniform",
+    "preempt": 0.1,
+    "preempt_hot": 0.2,
+    "at": []
+  },
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Spawn": {
+                "agent": 1,
+                "lifetime": "agent"
+              }
+            }
+          },
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "wait": 5000
+        }
+      ]
+    },
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Spawn": {
+                "agent": 2,
+                "lifetime": "agent"
+              }
+            }
+          },
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            },
+            {
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "tools_at_once": 3
+    },
+    {
+      "policy": {
+        "Moves": [
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "wait": 10
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 10
+      },
+      {
+        "Cancel": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

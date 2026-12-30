@@ -89,7 +89,12 @@ theorem ends_act (a : Act i n m s h s' h') (k : Sound s) :
 theorem kept_act (a : Act i n m s h s' h') (k : Sound s) :
     ∀ p ∈ s'.pending, p.dropped = true → isDispatch p.request := by
   have k1 := k.kept
-  acts a <;> grind [isDispatch, Pending.drop]
+  acts a
+  case returned =>
+    intro p hp _
+    obtain ⟨q, -, h, rfl⟩ := mem_dropAll hp
+    exact h
+  all_goals grind [isDispatch, Pending.drop]
 
 theorem done_act (a : Act i n m s h s' h') (k : Sound s) :
     ∀ op r l, .done op r l ∈ s'.thens → s'.op = .writing op := by

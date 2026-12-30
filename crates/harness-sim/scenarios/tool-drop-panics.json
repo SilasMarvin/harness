@@ -1,0 +1,29 @@
+{
+  "agents": [
+    {
+      "policy": {"Moves": ["IgnoreInterrupts", "Step", "Step"]},
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Guarded": {
+                    "acts": [
+                      {"Spawn": {"agent": 1, "lifetime": "call"}},
+                      {"Interrupt": {"to": "Me", "note": "None"}},
+                      {"Wait": 1000}
+                    ],
+                    "dropped": ["Panic"]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {"policy": {"Moves": [{"Do": {"Wait": 300}}]}}
+  ],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}]]
+}

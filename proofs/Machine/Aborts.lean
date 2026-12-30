@@ -533,8 +533,10 @@ theorem returned_drops (g : Sound s) (w : Told s) (r : s.stop = recorded s.log) 
     exact ⟨⟨.refl, fun _ => .refl⟩, w⟩
   rw [returned_eq g hp]
   have f : Fades s s.leave := by
-    refine ⟨⟨_, rfl, ?_⟩, ?_, List.nil_sublist _, .refl _,
-      by simp [leave], rfl⟩
+    refine ⟨⟨_, rfl, ?_⟩, ?_, List.nil_sublist _, .refl _, fun p hp => ?_, rfl⟩
+    rotate_left 2
+    · obtain ⟨q, hq, -, rfl⟩ := mem_dropAll hp
+      exact ⟨q, hq, rfl⟩
     · simp only [List.mem_append]
       rintro e ((((he | he) | he) | he) | he)
       · exact idle_replies _ _ _ _ he

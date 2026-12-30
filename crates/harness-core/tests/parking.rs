@@ -7,12 +7,15 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
 
+use async_trait::async_trait;
 use common::Fault;
 use common::FaultyJournal;
+use common::Gate;
 use common::ONE;
 use common::brief;
 use common::calls;
 use common::check_settled;
+use common::drop_after;
 use common::policy;
 use common::provider;
 use common::tool;
@@ -20,13 +23,24 @@ use futures::FutureExt;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::Outcome;
 use harness_core::Policy;
+use harness_core::Result;
+use harness_core::Role;
+use harness_core::StopReason;
+use harness_core::Thinking;
 use harness_core::ToolValue;
+use harness_core::Usage;
+use harness_core::middleware::ContextUpdate;
+use harness_core::middleware::ContextUpdateReq;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
 use tokio::sync::Semaphore;
@@ -262,4 +276,180 @@ async fn dropping_a_park_unparks_its_call() {
     assert!(parks.eq([pair, pair, pair].as_flattened()), "{events:?}");
     assert!(events.contains(&r#"tool a="waited""#.to_string()), "{events:?}");
     check_settled(&harness, &journal).await;
+}
+
+/// Resume the agent of `run` to follow `policy` with the instructions `be brief`, its call
+/// approved. The journal holds the first context checkpoint at `gate`. Returns how many were made.
+async fn reinstructed(run: &Parked, gate: &Arc<Gate>, policy: Arc<dyn Policy>) -> usize {
+    run.harness.shutdown().await;
+    let (held, first) = (gate.clone(), AtomicBool::new(true));
+    let faulty = FaultyJournal::new(&run.journal, move |_, events: &[Arc<Event>]| {
+        let holds = events[0].tag() == "context_checkpoint" && first.swap(false, SeqCst);
+        holds.then(|| Fault::Hold(held.clone()))
+    });
+    let harness = Harness::builder(faulty).build();
+    run.approved.add_permits(1);
+    let agent = Agent::new(provider([]), policy)
+        .tool(guarded(&run.state, &run.approved))
+        .layer_context(Arc::new(FailsOnDemand))
+        .instructions("be brief")
+        .keep_parked_calls();
+    let id = run.handle.id();
+    let handle = harness.resume(id, agent).execute().await.unwrap();
+    handle.join().await.unwrap();
+    check_settled(&harness, &run.journal).await;
+    let events = brief(&run.journal.events_of(id));
+    events.iter().filter(|event| *event == "context_checkpoint").count()
+}
+
+/// Fails a context update while the history ends in the message `fail`.
+struct FailsOnDemand;
+
+#[async_trait]
+impl Middleware<ContextUpdate> for FailsOnDemand {
+    async fn handle(
+        &self,
+        input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        if input.history.last().is_some_and(|message| message.text() == "fail") {
+            return Err(Error::Failed("asked to".into()));
+        }
+        next.run(input).await
+    }
+}
+
+/// The request that applies the instructions is dropped while the journal holds its checkpoint,
+/// which still takes effect. The reply appended after it keeps its reasoning.
+#[tokio::test]
+async fn instructions_that_waited_for_a_parked_call_are_applied_once() {
+    let (run, gate) = (parked(true).await, Gate::new());
+    let opens = gate.clone();
+    let goes_on = policy(move |session| {
+        let gate = opens.clone();
+        async move {
+            session.dispatch(ONE).await?;
+            assert!(drop_after(20, session.build_request()).await.is_none());
+            gate.open();
+            let thinking = Thinking { text: "hm".into(), signature: Some("sig".into()) };
+            let content = vec![thinking.into(), Block::text("one")];
+            let reply = Arc::new(Message::new(Role::Assistant, content));
+            let outcome = Outcome::new(reply.clone(), StopReason::EndTurn, Usage::default());
+            session.append_reply(outcome).await?;
+            assert_eq!(session.history()[0].text(), "be brief");
+            session.build_request().await?;
+            assert_eq!(session.history().last(), Some(&reply), "it lost its reasoning");
+            Ok(reply)
+        }
+        .boxed()
+    });
+    assert_eq!(reinstructed(&run, &gate, goes_on).await, 1);
+}
+
+#[tokio::test]
+async fn a_policys_own_instructions_outlast_those_a_dropped_request_applied() {
+    let (run, gate) = (parked(true).await, Gate::new());
+    let opens = gate.clone();
+    let goes_on = policy(move |session| {
+        let gate = opens.clone();
+        async move {
+            session.dispatch(ONE).await?;
+            assert!(drop_after(20, session.build_request()).await.is_none());
+            gate.open();
+            session.push(Message::user("more")).await?;
+            let mut history = session.history().to_vec();
+            assert_eq!(history[0].text(), "be brief");
+            history[0] = Arc::new(Message::system("the policy's own"));
+            session.checkpoint_context(history).await?;
+            let request = session.build_request().await?;
+            assert_eq!(request.messages[0].text(), "the policy's own");
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    assert_eq!(reinstructed(&run, &gate, goes_on).await, 2);
+}
+
+#[tokio::test]
+async fn instructions_that_waited_for_a_parked_call_outlast_a_failed_request() {
+    let (run, gate) = (parked(true).await, Gate::new());
+    gate.open();
+    let goes_on = policy(|session| {
+        async move {
+            session.dispatch(ONE).await?;
+            session.push(Message::user("fail")).await?;
+            assert!(matches!(session.build_request().await, Err(Error::Failed(_))));
+            assert_eq!(session.history()[0].text(), "go");
+            session.push(Message::user("more")).await?;
+            assert_eq!(session.build_request().await?.messages[0].text(), "be brief");
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    assert_eq!(reinstructed(&run, &gate, goes_on).await, 1);
+}
+
+/// The policy drops its dispatch, and returns before the call has ended or after it.
+#[tokio::test]
+async fn a_dropped_dispatch_answers_a_parked_call_whenever_the_policy_returns() {
+    for yields in [0, 1, 20] {
+        let journal = Arc::new(MemoryJournal::new());
+        let harness = Harness::builder(journal.clone()).build();
+        let gives_up = policy(move |session| {
+            async move {
+                let request = session.build_request().await?;
+                session.call(request).await?;
+                assert!(drop_after(20, session.dispatch(ONE)).await.is_none());
+                for _ in 0..yields {
+                    tokio::task::yield_now().await;
+                }
+                Ok(Arc::new(Message::assistant("gave up")))
+            }
+            .boxed()
+        });
+        let agent = Agent::new(provider([calls("guarded", &["a"])]), gives_up)
+            .tool(guarded(&Arc::default(), &Arc::new(Semaphore::new(0))))
+            .keep_parked_calls();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        handle.join().await.unwrap();
+        let events = brief(&journal.events_of(handle.id()));
+        assert!(events.contains(&"tool_call_parked".into()), "{events:?}");
+        assert!(events.contains(&r#"tool a="cancelled""#.into()), "{yields}: {events:?}");
+        check_settled(&harness, &journal).await;
+    }
+}
+
+/// One operation is dropped, after any number of polls, and the policy goes on to the next rather
+/// than ask again. Only a reply from before the instructions were applied loses its reasoning.
+#[tokio::test]
+async fn instructions_are_applied_once_whichever_operation_is_dropped() {
+    for (dropped, polls) in (0..6).flat_map(|dropped| (0..8).map(move |polls| (dropped, polls))) {
+        let (run, gate) = (parked(true).await, Gate::new());
+        gate.open();
+        let goes_on = policy(move |session| {
+            async move {
+                let polls = |at| if at == dropped { polls } else { usize::MAX };
+                session.dispatch(ONE).await?;
+                for turn in 0..3 {
+                    let request = session.build_request();
+                    drop_after(polls(2 * turn), request).await.transpose()?;
+                    let thinking = Thinking { text: "hm".into(), signature: Some("sig".into()) };
+                    let content = vec![thinking.into(), Block::text("reply")];
+                    let reply = Arc::new(Message::new(Role::Assistant, content));
+                    let outcome = Outcome::new(reply, StopReason::EndTurn, Usage::default());
+                    let append = session.append_reply(outcome);
+                    drop_after(polls(2 * turn + 1), append).await.transpose()?;
+                }
+                session.build_request().await?;
+                let history = session.history();
+                assert_eq!(history[0].text(), "be brief");
+                let bare = history.iter().filter(|m| m.text() == "reply" && m.content.len() == 1);
+                assert!(bare.count() <= usize::from(dropped == 0), "{history:?}");
+                Ok(Arc::new(Message::assistant("done")))
+            }
+            .boxed()
+        });
+        let checkpoints = reinstructed(&run, &gate, goes_on).await;
+        assert_eq!(checkpoints, 1, "operation {dropped} dropped after {polls} polls");
+    }
 }

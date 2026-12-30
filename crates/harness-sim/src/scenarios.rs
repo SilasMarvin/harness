@@ -9,8 +9,24 @@ macro_rules! scenarios {
     };
 }
 
-const SCENARIOS: &[(&str, &str)] = scenarios!["tools" "same-ids" "crash" "conversation" "sub-agents" "shutdown" "cancel" "steps"
-               "dropped-step" "requests" "waiting" "layers" "compaction" "two-runtimes"];
+const SCENARIOS: &[(&str, &str)] = scenarios![
+    "tools" "same-ids" "crash" "conversation" "sub-agents" "shutdown" "cancel" "steps"
+    "dropped-step" "requests" "waiting" "layers" "compaction" "two-runtimes" "cycle" "interrupts"
+    "deliveries" "invoked" "parked" "parked-stops" "interrupted-deliveries" "elsewhere" "watching"
+    "after-errors" "two-sub-agents" "asked-back" "asked-apart" "dropped-write" "invoked-apart"
+    "delivery-of-another" "spawn-unpolled" "resume-unpolled" "abandon-unpolled"
+    "dropped-outside-runtime" "waker-panics-at-spawn" "waker-panics-at-unreserve"
+    "reservation-of-spawner" "reservation-of-ancestor" "reservation-after-failure"
+    "reservation-elsewhere" "waker-calls-back" "error-calls-back" "journal-drop-panics"
+    "journal-drop-panics-at-drop" "tool-drop-panics" "policy-drop-panics" "resume-again"
+    "resume-on-finish" "test-agent" "spawn-after-call" "reservation-of-stopped" "repolled"
+    "closed-reservation" "to-clients" "resume-after-failure" "abandon-and-resume"
+    "abandon-dropped" "shutdown-during-load" "shutdown-during-spawn" "cancel-and-shutdown"
+    "token-at-cancel" "interrupt-twice" "interrupt-delivery-twice" "interrupt-once-closed"
+    "interrupt-after-dropped-step" "stream-left-open" "spawn-on-finish" "tools-drop-panic"
+    "errors-of-others" "too-deep" "resume-twice-at-once" "compact-in-two-runtimes" "dropped-call" "step-beside-wait"
+    "append-then-sample" "dropped-sample" "test-record" "dropped-parked"
+];
 
 /// Each scenario and its name.
 pub fn scenarios() -> impl Iterator<Item = (&'static str, Plan)> {
