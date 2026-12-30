@@ -84,7 +84,7 @@ impl Tool for Search {
 
     fn description(&self) -> &str {
         "List the files under a path, or, with `pattern`, the lines containing it as \
-         `file:line: text`. Skips hidden directories."
+         `file:line: text`. Skips hidden files and directories, and symbolic links."
     }
 
     async fn call(&self, input: SearchInput, _cx: Cx) -> Result<String, ToolError> {
@@ -94,8 +94,14 @@ impl Tool for Search {
         if !path.components().all(normal) {
             return Err(ToolError::message("path must be under the repository, without `..`"));
         }
+        let path = self.0.join(path);
+        // A link in the path leads out as `..` does.
+        let inside = path.canonicalize().ok().zip(self.0.canonicalize().ok());
+        if inside.is_some_and(|(path, root)| !path.starts_with(root)) {
+            return Err(ToolError::message("path is a link to a place outside the repository"));
+        }
         let mut files = Vec::new();
-        walk(&self.0.join(path), &mut files);
+        walk(&path, &mut files);
         files.sort();
         let mut out = String::new();
         for file in files {
@@ -117,7 +123,8 @@ impl Tool for Search {
     }
 }
 
-/// Every file under `path`, or `path` itself when it is a file, skipping hidden entries.
+/// Every file under `path`, or `path` itself when it is a file, skipping hidden entries and the
+/// symbolic links under `path`, which may lead out of it or back into it.
 fn walk(path: &Path, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(path) else {
         if path.is_file() {
@@ -127,8 +134,46 @@ fn walk(path: &Path, files: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with('.') && !SKIP.contains(&name.as_str()) {
+        let link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+        if !link && !name.starts_with('.') && !SKIP.contains(&name.as_str()) {
             walk(&entry.path(), files);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use harness_core::Harness;
+    use harness_core::NoopJournal;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn search_stays_in_the_repository_and_ends_where_links_lead_out_or_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, outside) = (dir.path().join("repo"), dir.path().join("outside"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("src/a.txt"), "found\n").unwrap();
+        std::fs::write(outside.join("b.txt"), "found\n").unwrap();
+        symlink(&outside, root.join("out")).unwrap();
+        symlink(outside.join("b.txt"), root.join("b.txt")).unwrap();
+        symlink(&root, root.join("src/back")).unwrap();
+
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let search = |pattern: Option<&str>, path: Option<&str>| {
+            let [pattern, path] = [pattern, path].map(|s| s.map(str::to_string));
+            let (search, cx) = (Search(root.clone()), Cx::for_test(&harness));
+            async move { search.call(SearchInput { pattern, path }, cx).await }
+        };
+        assert_eq!(search(None, None).await.unwrap(), "src/a.txt\n");
+        assert_eq!(search(Some("found"), None).await.unwrap(), "src/a.txt:1: found\n");
+        for link in ["out", "out/b.txt", "b.txt"] {
+            let error = search(None, Some(link)).await.unwrap_err();
+            assert!(error.to_string().contains("outside"), "{error}");
+        }
+        harness.shutdown().await;
     }
 }
