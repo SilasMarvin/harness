@@ -27,6 +27,7 @@ use harness_core::AgentId;
 use harness_core::Block;
 use harness_core::CancelCause;
 use harness_core::Cx;
+use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Executor;
@@ -199,7 +200,28 @@ async fn an_interrupt_of_a_delivery_the_agent_never_accepted_fails() {
     let one = harness.spawn(serving()).execute().await.unwrap();
     let other = harness.spawn(serving()).execute().await.unwrap();
     let delivery = harness.endpoint().send(one.id(), text_content("one")).unwrap();
+    // Each has accepted one, so only what names the inbox tells the two apart.
+    harness.endpoint().send(other.id(), text_content("one")).unwrap();
     assert!(matches!(other.interrupt_delivery(delivery, None), Err(Error::Failed(_))));
+}
+
+#[tokio::test]
+async fn a_delivery_id_outlives_the_run_it_was_sent_to_and_names_none_of_the_next() {
+    let (harness, _) = harness();
+    let first = harness.spawn(serving()).execute().await.unwrap();
+    let id = first.id();
+    let sent = harness.endpoint().send(id, text_content("one")).unwrap();
+    let kept = serde_json::to_string(&sent).unwrap();
+    first.close_inbox();
+    first.join().await.unwrap();
+
+    let resumed = harness.resume(id, serving()).execute().await.unwrap();
+    let next = harness.endpoint().send(id, text_content("two")).unwrap();
+    let kept: DeliveryId = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept, sent);
+    assert_ne!(kept, next);
+    assert!(matches!(resumed.interrupt_delivery(kept, None), Err(Error::Failed(_))));
+    resumed.interrupt_delivery(next, None).unwrap();
 }
 
 /// Counts the timers it is asked for, each of which ends at once.

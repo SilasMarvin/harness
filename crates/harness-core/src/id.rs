@@ -21,6 +21,10 @@ impl AgentId {
     pub fn new() -> Self {
         AgentId(Uuid::now_v7())
     }
+
+    pub(crate) fn uuid(self) -> Uuid {
+        self.0
+    }
 }
 
 impl From<Uuid> for AgentId {
