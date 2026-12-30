@@ -112,7 +112,7 @@ theorem resume_unreported (r : Resume) (t : Nat) :
   split <;> simp [agent, results, Item.reports, List.countP_cons]
 
 theorem checked_unreported {held : Held} {items : List Item} {landed : Bool}
-    (c : Checked s held items landed) (t : Nat) : items.countP (·.reports t) = 0 := by
+    (c : Checked i s held items landed) (t : Nat) : items.countP (·.reports t) = 0 := by
   cases c with
   | push => exact give_unreported ..
   | checkpoint => simp [carryOn, Item.reports, List.countP_cons]

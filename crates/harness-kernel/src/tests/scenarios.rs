@@ -478,6 +478,53 @@ fn an_operation_reports_the_interrupt_that_a_wait_beside_it_finds() {
     expect(&mut state, script);
 }
 
+#[test]
+fn a_stop_during_the_report_of_an_interrupt_leaves_the_reply_as_it_was_decided() {
+    let mut state = running(false, vec![user()]);
+    let cause = Cause::ShutDown;
+    let script = [
+        (begin(2, Request::Call), vec![Effect::Run(2)]),
+        (interrupt(3), vec![CUT_OFF]),
+        (Input::ModelEnded { op: 2, reply: None, text: false }, vec![report(3)]),
+        (Input::Stop(cause), vec![Effect::Stopped(cause)]),
+        (DURABLE, vec![reply(3, REPORTED), reply(2, INTERRUPTED)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn a_stop_while_a_model_reply_waits_to_be_written_leaves_the_call_completed() {
+    let mut state = running(false, vec![user()]);
+    let cause = Cause::Cancelled;
+    let usage = Item { entry: Entry::Record, source: Source::Given(3) };
+    let said = Entry::Message { message: assistant(&[]), reply: true };
+    let answer = Item { entry: said, source: Source::Given(2) };
+    let ended = Input::ModelEnded { op: 2, reply: Some(assistant(&[])), text: true };
+    let script = [
+        (begin(2, Request::Call), vec![Effect::Run(2)]),
+        (Input::Record { op: 3 }, vec![Effect::Write(vec![usage])]),
+        (ended, vec![]),
+        (Input::Stop(cause), vec![Effect::Stopped(cause)]),
+        (DURABLE, vec![reply(3, DONE), Effect::Write(vec![answer])]),
+        (DURABLE, vec![reply(2, DONE)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn a_push_after_a_stop_is_written_and_completed() {
+    let mut state = running(false, vec![user()]);
+    let cause = Cause::Cancelled;
+    let given = Entry::Message { message: user(), reply: false };
+    let pushed = vec![Item { entry: given, source: Source::Given(2) }];
+    let script = [
+        (Input::Stop(cause), vec![Effect::Stopped(cause)]),
+        (begin(2, Request::Push(vec![user()])), vec![Effect::Write(pushed)]),
+        (DURABLE, vec![reply(2, DONE)]),
+    ];
+    expect(&mut state, script);
+}
+
 /// An agent whose policy waits for a delivery beside `request`, ticket 2, which has replied with
 /// call 1 open.
 fn landed(request: Request) -> State {

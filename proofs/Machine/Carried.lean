@@ -384,11 +384,8 @@ theorem Dismissed.input {k : Nat} (d : Dismissed op k s) (i : Input) (ticket : N
   ⟨by simp only [replies_append]; exact List.mem_append_left _ d.replied, d.landed,
     d.upheld.input id i ticket, d.closing.append (by simp)⟩
 
-theorem Dismissed.step {k : Nat} (d : Dismissed op k s) (o : Outside s) (g : Good s)
-    (c : i.Counted) : Dismissed op k (s.step i) := by
-  rcases step_eq s i with ⟨-, h⟩ | ⟨hs, h⟩ <;> rw [h]
-  · exact (d.input i s.ticket).still (.of rfl rfl rfl rfl id rfl (by simp [Event.quiet])) rfl id
-  refine Dismissed.settle ?_ (o.take g c hs) (g.take c hs) (o.ordered.take g c hs)
+theorem Dismissed.take {k : Nat} (d : Dismissed op k s) (o : Outside s) (g : Good s)
+    (c : i.Counted) (hs : ¬ s.Stale i) : Dismissed op k ((s.arrive i).take i) := by
   cases hi : i.isInterrupt with
   | true =>
     have m := take_met (s.arrive i) hi
@@ -397,9 +394,15 @@ theorem Dismissed.step {k : Nat} (d : Dismissed op k s) (o : Outside s) (g : Goo
     exact (o.take_ind (P := fun t _ => Dismissed op k t) g c hs hi (d.input i _)
       fun w w' _ p a => p.act w w' a).2
 
-theorem _root_.Machine.AbandonsCall.dismissed (d : AbandonsCall s.log op i) (k : Keeping s)
+theorem Dismissed.step {k : Nat} (d : Dismissed op k s) (o : Outside s) (g : Good s)
+    (c : i.Counted) : Dismissed op k (s.step i) := by
+  rcases step_eq s i with ⟨-, h⟩ | ⟨hs, h⟩ <;> rw [h]
+  · exact (d.input i s.ticket).still (.of rfl rfl rfl rfl id rfl (by simp [Event.quiet])) rfl id
+  exact (d.take o g c hs).settle (o.take g c hs) (g.take c hs) (o.ordered.take g c hs)
+
+theorem _root_.Machine.AbandonsCall.taking (d : AbandonsCall s.log op i) (k : Keeping s)
     (o : Outside s) (g : Good s) (st : Settled s) :
-    Dismissed op (s.log.length + 1) (s.step i) := by
+    Dismissed op (s.log.length + 1) ((s.arrive i).take i) := by
   obtain ⟨h1, h2, h3, h4⟩ := d
   obtain ⟨request, hb⟩ : ∃ request, brought s.log op = some (.begin op request) :=
     h1.elim (⟨_, ·⟩) (⟨_, ·⟩)
@@ -421,9 +424,7 @@ theorem _root_.Machine.AbandonsCall.dismissed (d : AbandonsCall s.log op i) (k :
     · exact still_drop _ _
     · exact still_returned ga
   obtain ⟨es, hl, he⟩ := still.log
-  rw [step_fresh ht]
-  refine Dismissed.settle ⟨?_, ?_, ?_, ?_⟩ (o.take g hc hs) (g.take hc hs)
-    (o.ordered.take g hc hs)
+  refine ⟨?_, ?_, ?_, ?_⟩
   · by_cases hr : op ∈ replies s.log
     · rw [hl, replies_append, State.arrive, replies_append]
       exact List.mem_append_left _ (List.mem_append_left _ hr)
@@ -444,6 +445,15 @@ theorem _root_.Machine.AbandonsCall.dismissed (d : AbandonsCall s.log op i) (k :
     have := congrArg List.length h
     simp at this
     omega
+
+theorem _root_.Machine.AbandonsCall.dismissed (d : AbandonsCall s.log op i) (k : Keeping s)
+    (o : Outside s) (g : Good s) (st : Settled s) :
+    Dismissed op (s.log.length + 1) (s.step i) := by
+  have ht : i.ticket = none := by rcases d.drops with rfl | rfl <;> rfl
+  have hc : i.Counted := by rcases d.drops with rfl | rfl <;> exact trivial
+  have hs := fresh_of (s := s) ht
+  rw [step_fresh ht]
+  exact (d.taking k o g st).settle (o.take g hc hs) (g.take hc hs) (o.ordered.take g hc hs)
 
 /-! ### Between two steps -/
 

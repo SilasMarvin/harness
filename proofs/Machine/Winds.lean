@@ -167,7 +167,8 @@ theorem Act.winds (a : Act i n m s h s' h') (k : Cut s) (q : Sound s)
   unfold toAsk
   acts a
   case writeLast hs _ _ _ _ _ _ =>
-    obtain ⟨hr, rfl⟩ := hs.resolve_left stopped
+    obtain ⟨hr, rfl⟩ := hs.resolve_left fun h => stopped h.1
+    replace hr := Option.isSome_of_any hr
     weigh
     simp only [hr, ite_true, opDue_eq]
     omega

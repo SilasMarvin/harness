@@ -223,7 +223,7 @@ theorem Placed.ended_act (k : Placed b i s h) (hi : i.isInterrupt = false)
     rcases ho with h | h
     · simp [k4 _ _ h] at hs
     · exact k3 _ _ h hs
-  case dispatched ho _ hd' =>
+  case dispatched ho _ hd' _ =>
     intro x hx _
     cases hx
     exact ⟨k2 _ (by simp [ho, Op.ticket]), fun hs => by simp [kd _ _ ho hd'] at hs⟩
@@ -242,7 +242,7 @@ theorem Placed.learns_act (k : Placed b i s h) (hi : i.isInterrupt = false)
     intro x hx _
     cases hx
     exact .inl (k2 _ (by rcases ho with h | h <;> simp [h, Op.ticket]))
-  case dispatched ho _ _ =>
+  case dispatched ho _ _ _ =>
     intro x hx _
     cases hx
     exact .inl (k2 _ (by simp [ho, Op.ticket]))

@@ -1,17 +1,22 @@
 import History.Theorems
 import Machine.Answers
+import Machine.Before
 import Machine.Calls
 import Machine.Carried
 import Machine.Cleared
 import Machine.Deliveries
+import Machine.Ended
 import Machine.Ends
 import Machine.Finishes
+import Machine.Founded
 import Machine.Limit
 import Machine.Over
 import Machine.Prompt
 import Machine.Refine.Step
 import Machine.Reports
 import Machine.Rests
+import Machine.Sequence
+import Machine.Settling
 import Machine.Starts
 import Machine.Unreported
 import Machine.Wakes
@@ -22,7 +27,8 @@ import Machine.Window
 
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
-`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `View` and this file.
+`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `Turns`, `Verdicts`, `Enacts`,
+`Endings`, `View` and this file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -723,5 +729,188 @@ theorem told_once (r : Run keepParked run g) (b : Bounded (View.log run)) :
   have k := (Refine.telling r b).2.2.1.once.right
   simp only [Refine.between_log] at k
   exact ⟨fun past _ _ rest e => k past _ rest e, fun past _ _ _ rest e => k past _ rest e⟩
+
+/-! ## 11. Operations -/
+
+/-- Operations run one at a time, in the order in which the policy began them, but for samples. When
+an operation shows that it has begun, each one before it was answered, and nothing more is done for
+that one: no chain or call of it is started or told to stop, nothing is written for it, and it gets
+no second reply. Two samples may run together: there the earlier one was started at least, or
+answered. The usage of a sample, a record in the journal, may be written later. -/
+theorem one_at_a_time (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {e : Event} (h : View.log run = past ++ e :: rest)
+    {first next : Nat} {request request' : Request} (h1 : Operation (View.log run) first request)
+    (h2 : Operation (View.log run) next request') (hlt : first < next) (hb : e.Begins next) :
+    first ∈ replies past ∧ (∀ later ∈ e :: rest, ¬ later.IsOf first) ∨
+      (request = .sample ∧ request' = .sample) ∧
+        (first ∈ replies past ∨ .effect (.run first) ∈ past) := by
+  obtain ⟨-, k⟩ := r.model (P := State.Turning) b (.new _) fun _ _ k c p => p.step k.good c
+  have k := k.turns.log
+  rw [Refine.between_log] at k
+  refine (k past e rest h next ⟨_, h2⟩ hb first hlt ⟨_, h1⟩).imp id fun ⟨h3, h4, h5⟩ => ?_
+  have h6 := h1.1.symm.trans h3.1
+  have h7 := h2.1.symm.trans h4.1
+  simp only [Option.some.injEq, Input.begin.injEq, true_and] at h6 h7
+  exact ⟨⟨h6, h7⟩, h5⟩
+
+/-- When a dispatch is dropped, or the policy returns from it, each call that is open by then is
+answered before an operation begins that was asked for later. The answer is durable by the time that
+operation shows it has begun, so `dropped_answers` says which entry it is. There are two exceptions:
+a write failed before, or the agent was shut down, which leaves parked calls open. -/
+theorem dropped_answers_first (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧ ∀ before i more op,
+      View.log run = before ++ .input i :: more → Abandons before op i →
+        ∀ call ∈ History.openCalls (origin base) (later base ++ durable before),
+          ∀ past e rest next request, View.log run = past ++ e :: rest →
+            Operation (View.log run) next request → op < next → e.Begins next →
+              Failed past ∨ recorded past = some .shutDown ∨
+                AnsweredSince (durable before) call (durable past) := by
+  obtain ⟨-, -, -, base, j, d⟩ := r.model (P := State.Preceding) b (.new _)
+    fun _ _ k c p => p.step k.good c
+  refine ⟨base, by simpa using j.continues, ?_⟩
+  intro before i more op h1 h2 call hc past e rest next request h3 h4 hlt hb
+  exact ((d before i more op (by simpa using h1) h2).2 call hc).2.2.log past e rest
+    (by simpa using h3) next hlt ⟨request, by simpa using h4⟩ hb
+
+/-- The same of the calls that a reply of the model asks for, when the call to the model is dropped
+or the policy returns from it: they are answered before an operation begins that was asked for
+later. The reply was given to the journal before that. Here a failed write is the only
+exception. -/
+theorem dropped_reply_answers_first (r : Run keepParked run g) (b : Bounded (View.log run))
+    {before more : List Event} {i : Input} {op : Nat}
+    (e : View.log run = before ++ .input i :: more) (d : AbandonsCall before op i)
+    {past rest : List Event} {items : List Item} {reply : History.Msg} {call : Nat}
+    (w : View.log run = past ++ .effect (.write items) :: rest)
+    (h : ⟨.message reply true, .given op⟩ ∈ items) (hc : call ∈ reply.uses)
+    {past' rest' : List Event} {event : Event} {next : Nat} {request : Request}
+    (w' : View.log run = past' ++ event :: rest') (o : Operation (View.log run) next request)
+    (hlt : op < next) (hb : event.Begins next) :
+    past.length < past'.length ∧ (Failed past' ∨
+      AnsweredSince (durable past ++ items.map (·.entry)) call (durable past')) := by
+  obtain ⟨-, k⟩ := r.model (P := State.Forestalling) b (.new _) fun _ _ k c p => p.step k.good c
+  obtain ⟨al, l⟩ := k.drops before i more op (by simpa using e) d
+  have o' : IsOperation (Refine.between (View.log run) g).log next :=
+    ⟨request, by simpa using o⟩
+  have h1 := (k.turning.turns.log past' event rest' (by simpa using w') next o' hb op hlt
+    (al.imp fun _ h => h.1)).resolve_right al.over
+  rcases State.split_append (w'.symm.trans w) with ⟨mid, rfl, -⟩ | ⟨mid, -, h2⟩
+  · refine ⟨by simp, ?_⟩
+    exact (l.log _ event rest' (by simpa using w') next hlt o' hb).imp id
+      fun k => k past items mid call rfl ⟨reply, h, hc⟩
+  · exact absurd ⟨_, h, by simp, rfl⟩ (h1.2 (.effect (.write items)) (h2 ▸ by simp))
+
+/-- What the reply to an operation says. `base` is the journal the agent continues. The reply is
+one of these:
+
+- `Dropped`, once the policy dropped the operation or returned.
+- `Closed`, if it is refused as it is asked for, or the policy returned.
+- `Journal`, if a write failed, and then none of the following.
+- Its own result, if it is a push or a checkpoint.
+- `Completed`, if it is a dispatch that found no call open.
+- Of the stop, the interrupt and its own result the first that applied when its end was decided. A
+  dispatch gets this only if a call was open in the journal when its turn came, whether or not it
+  started one.
+
+So a push, a checkpoint, and a dispatch that found no call open are never told `Stopped` or
+`Interrupted`. Nothing that came after the end was decided changes the reply, but for a failed
+write. -/
+theorem reply_names (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧ ∀ (past rest : List Event) (op : Nat) (reply : Reply)
+      (request : Request), View.log run = past ++ .effect (.reply op reply) :: rest →
+      Operation (View.log run) op request →
+      reply = .error .dropped ∧ (.input (.drop op) ∈ past ∨ .input .returned ∈ past) ∨
+      reply = .error .closed ∧ (JustAsked past op request ∨ .input .returned ∈ past) ∨
+      reply = .error .journal ∧ Failed past ∨
+      ¬ Failed past ∧
+        (request.isWrite = true ∧ reply.isOwn = true ∨
+        (∃ max, request = .dispatch max) ∧ reply = .ok .completed ∧
+          (∀ call, .effect (.startCall op call) ∉ past) ∧ FoundNone base past op ∨
+        request.isWrite = false ∧ (∀ max, request = .dispatch max → FoundOpen base past op) ∧
+          ∃ before after, past = before ++ after ∧ Decided before after op reply ∧
+            Names before op reply) := by
+  have k := (r.model (P := State.Founding) b (.new _) fun _ _ k c p => p.step k.good c).2
+  obtain ⟨base, j, f⟩ := k.founds
+  refine ⟨base, by simpa using j.continues, fun past rest op reply request e o => ?_⟩
+  have h := k.concluding.decides.log past op reply rest (by simpa using e)
+  have back : ∀ {j : Input}, brought past op = some j → j = .begin op request := fun h => by
+    have := o.1
+    rw [e, brought_more h] at this
+    simpa using this
+  rcases h with ⟨j, h1, h2⟩ | ⟨q, h1, h⟩
+  · exact absurd (back h1) (h2 request)
+  obtain rfl : q = request := by simpa using back h1
+  rcases h with h | h | h | ⟨nf, h⟩
+  · exact .inl h
+  · exact .inr (.inl h)
+  · exact .inr (.inr (.inl h))
+  refine .inr (.inr (.inr ⟨nf, ?_⟩))
+  have found := fun max (hq : q = .dispatch max) =>
+    f.log past op reply rest max (by simpa using e) (hq ▸ h1)
+  have unrun : ∀ max, q = .dispatch max → .effect (.run op) ∉ past := fun max hq hr => by
+    have := f.unrun (t := op) (max := max) (by simpa [e] using .inl hr)
+    exact this (by simpa [hq] using o.1)
+  have named : ∀ {log : List Event} {t : Nat} {r : Reply}, Names log t r →
+      r ≠ .error .dropped ∧ r ≠ .error .closed ∧ r ≠ .error .journal := fun h => by
+    cases h with
+    | own _ _ h => refine ⟨?_, ?_, ?_⟩ <;> rintro rfl <;> cases h
+    | _ => simp
+  have started : ∀ {before after : List Event} {t : Nat}, past = before ++ after →
+      CallsEnded before t → ∃ call, .effect (.startCall t call) ∈ past := fun h k =>
+    k.1.imp fun _ hc => h ▸ List.mem_append_left _ hc
+  rcases h with (⟨h1, h2⟩ | ⟨h1, before, after, h2, h3, h4⟩) | ⟨⟨max, hq⟩, h1, rfl⟩
+  · exact .inl ⟨h1, h2⟩
+  · by_cases hq : ∃ max, q = .dispatch max
+    · obtain ⟨max, hq⟩ := hq
+      rcases found max hq with h | h | h | ⟨h5, -⟩ | ⟨h, h5, -⟩
+      · exact absurd h (named h4).1
+      · exact absurd h (named h4).2.1
+      · exact absurd h (named h4).2.2
+      · exact .inr (.inr ⟨h1, fun max' h => h5, before, after, h2, h3, h4⟩)
+      · exfalso
+        rcases h3 with h3 | ⟨h3 | ⟨-, h3⟩, -⟩
+        · exact unrun max hq (h2 ▸ List.mem_append_left _ h3.ran)
+        · obtain ⟨c, hc⟩ := started h2 h3; exact h5 c hc
+        · exact h3 h
+    · exact .inr (.inr ⟨h1, fun max h => absurd ⟨max, h⟩ hq, before, after, h2, h3, h4⟩)
+  · rcases found max hq with h | h | h | ⟨-, h2⟩ | ⟨-, h2, h3⟩
+    · cases h
+    · cases h
+    · cases h
+    · obtain ⟨c, hc⟩ := h2 rfl; exact absurd hc (h1 c)
+    · exact .inr (.inl ⟨⟨max, hq⟩, rfl, h2, h3⟩)
+
+/-! ### 12. What is done, and the end -/
+
+/-- `Completed` is said only of what is done: the entries that enact the request became durable with
+the write that the journal acknowledged right before, in the same step. It is said without a write
+only where the request needs none: `Stands` lists the four cases. `base` is the journal the agent
+continues. -/
+theorem completed_durable (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧ ∀ (past rest : List Event) (op : Nat),
+      View.log run = past ++ .effect (.reply op (.ok .completed)) :: rest →
+        ∃ input, brought past op = some input ∧
+          ((∃ items, JustDurable past items ∧ Enacts past op items input) ∨
+            Stands base past op input) := by
+  have k := (r.model (P := State.Settling) b (.new _) fun _ _ k c p => p.step k.good c).2
+  obtain ⟨base, j, p⟩ := k.pledged
+  exact ⟨base, by simpa using j.continues, fun past rest op e => p past op rest (by simpa using e)⟩
+
+/-- When the kernel writes `Finished`, all else has ended: the policy returned, the kernel asked
+after that to close the children, and they closed; no chain and no call runs. Only if the journal
+failed the write of the spawn did no policy run, and no child. -/
+theorem finished_last (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    EachWrite (fun past items => ∀ cause, .finished cause ∈ items.map (·.entry) → AllEnded past)
+      (View.log run) := by
+  have k := (r.model (P := State.Ended) b (.new _) fun _ _ k c p => p.step k.good c).2
+  simpa [State.FinishesLast] using k.finishes
+
+/-- The kernel says `Over` with `journaled` once `Finished` is durable. It says it without only for
+the reasons that `Unfinished` lists. -/
+theorem over_finished (r : Run keepParked run g) (b : Bounded (View.log run))
+    (past rest : List Event) (journaled : Bool)
+    (h : View.log run = past ++ .effect (.over journaled) :: rest) :
+    Overs past journaled := by
+  have k := (r.model (P := State.Ended) b (.new _) fun _ _ k c p => p.step k.good c).2
+  exact k.ending.overs past journaled rest (by simpa using h)
 
 end Machine

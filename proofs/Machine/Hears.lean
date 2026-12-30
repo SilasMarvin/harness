@@ -233,6 +233,43 @@ theorem Since.act {j : Input} {t t' : State} (k : Since s i j t h) (g : Sound t)
       exact ⟨hq, (a.chaining g k1 k2 hc).resolve_right (Input.goesOn_ends hq)⟩
     · exact h5 op hm
 
+/-- A chain that runs after the input `i` ran before it, or was started since. -/
+theorem Hears.before (k : Hears s) {op : Nat} {es : List Event}
+    (h : ChainRuns (s.log ++ .input i :: es) op) :
+    s.Chains op ∧ ¬ (Event.input i).EndsChain s.log op ∨ .effect (.run op) ∈ es := by
+  obtain ⟨past, e, rest, hl, rfl, hr⟩ := h
+  rcases split_append hl with ⟨more, h1, rfl⟩ | ⟨mid, rfl, h2⟩
+  · left
+    have hn : ∀ x ∈ more ++ .input i :: es, ¬ x.EndsChain s.log op := fun x hx he =>
+      hr x hx (ends_more _ he)
+    exact ⟨k.runs op ⟨past, _, more, h1, rfl, fun x hx => hn x (by simp [hx])⟩,
+      hn _ (by simp)⟩
+  · right
+    have : .effect (.run op) ∈ Event.input i :: es := h2 ▸ by simp
+    simpa using this
+
+theorem Since.runs {j : Input} {t : State} {h : Option Held} (w : Since s i j t h) (k : Hears s) :
+    ∀ op, ChainRuns t.log op → t.Chains op := by
+  obtain ⟨-, -, es, h1, -, h3⟩ := w
+  intro op hr
+  rw [h1] at hr
+  rcases k.before hr with ⟨h4, h5⟩ | h4
+  · exact (h3 op).1 h4 h5
+  · exact ((h3 op).2 h4).2
+
+theorem Hears.take (k : Hears s) (g : Good s) (ch : Chained s) (c : i.Counted)
+    (hs : ¬ s.Stale i) : Since s i .deliver ((s.arrive i).take i) none := by
+  have ka : Since s i i (s.arrive i) i.held := ⟨ch.kinds.arrive ch.dated hs,
+    k.sampled.arrive g hs, [], rfl, by simp, fun op => ⟨fun h _ => h, by simp⟩⟩
+  have kt : Since s i i ((s.arrive i).take i) none := by
+    refine g.take_ind (P := Since s i i) c hs (fun _ => ka) ?_ fun g _ p a =>
+      p.act g.sound ch.kinds (.inl rfl) a
+    intro d w n m t h hi _ a _
+    subst hi
+    exact ka.act (g.sound.arrive _ _) ch.kinds (.inl rfl) a
+  obtain ⟨h1, h2, es, h3, h4, h5⟩ := kt
+  exact ⟨h1, h2, es, h3, h4, fun op => ⟨(h5 op).1, fun h => ⟨rfl, ((h5 op).2 h).2⟩⟩⟩
+
 theorem Hears.step (k : Hears s) (g : Good s) (ch : Chained s) (c : i.Counted) :
     Hears (s.step i) := by
   have heard : Heard (s.step i) := by
@@ -247,47 +284,19 @@ theorem Hears.step (k : Hears s) (g : Good s) (ch : Chained s) (c : i.Counted) :
         fun x hx he hc => (k.heard.samples x hx he hc).imp fun _ => List.mem_append_left _,
         fun d max h c hm he hc => (k.heard.calls d max h c hm he hc).imp fun _ =>
           List.mem_append_left _⟩
-  have before : ∀ {op es}, ChainRuns (s.log ++ .input i :: es) op →
-      (s.Chains op ∧ ¬ (Event.input i).EndsChain s.log op) ∨ .effect (.run op) ∈ es := by
-    rintro op es ⟨past, e, rest, hl, rfl, hr⟩
-    rcases split_append hl with ⟨more, h1, rfl⟩ | ⟨mid, rfl, h2⟩
-    · left
-      have hn : ∀ x ∈ more ++ .input i :: es, ¬ x.EndsChain s.log op := fun x hx he =>
-        hr x hx (ends_more _ he)
-      exact ⟨k.runs op ⟨past, _, more, h1, rfl, fun x hx => hn x (by simp [hx])⟩,
-        hn _ (by simp)⟩
-    · right
-      have : .effect (.run op) ∈ Event.input i :: es := h2 ▸ by simp
-      simpa using this
-  have done : ∀ {j t}, Since s i j t none → ∀ op, ChainRuns t.log op → t.Chains op := by
-    rintro j t ⟨-, -, es, h1, -, h3⟩ op hr
-    rw [h1] at hr
-    rcases before hr with ⟨h4, h5⟩ | h4
-    · exact (h3 op).1 h4 h5
-    · exact ((h3 op).2 h4).2
   rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨hs, h⟩
   · rw [h] at heard ⊢
     refine ⟨heard, ⟨k.sampled.ended, k.sampled.pending, by simp⟩, fun op hr => ?_⟩
     have hl : (({ s with log := s.log ++ [.input i] } : State).say (.refused .usedTicket)).log =
         s.log ++ .input i :: [.effect (.refused .usedTicket)] := by simp [say]
     rw [hl] at hr
-    rcases before hr with h | h
+    rcases k.before hr with h | h
     · exact h.1
     · simp at h
   · rw [h] at heard ⊢
-    have ka : Since s i i (s.arrive i) i.held := ⟨ch.kinds.arrive ch.dated hs,
-      k.sampled.arrive g hs, [], rfl, by simp, fun op => ⟨fun h _ => h, by simp⟩⟩
-    have kt : Since s i i ((s.arrive i).take i) none := by
-      refine g.take_ind (P := Since s i i) c hs (fun _ => ka) ?_ fun g _ p a =>
-        p.act g.sound ch.kinds (.inl rfl) a
-      intro d w n m t h hi _ a _
-      subst hi
-      exact ka.act (g.sound.arrive _ _) ch.kinds (.inl rfl) a
-    have ks := (g.take c hs).settle_held (P := Since s i .deliver) (by
-      obtain ⟨h1, h2, es, h3, h4, h5⟩ := kt
-      exact ⟨h1, h2, es, h3, h4, fun op => ⟨(h5 op).1, fun h => ⟨rfl, ((h5 op).2 h).2⟩⟩⟩)
+    have ks := (g.take c hs).settle_held (P := Since s i .deliver) (k.take g ch c hs)
       fun g p a => p.act g.sound ch.kinds (.inr rfl) a
-    exact ⟨heard, ks.2.1, done ks⟩
+    exact ⟨heard, ks.2.1, ks.runs k⟩
 
 end State
 end Machine
