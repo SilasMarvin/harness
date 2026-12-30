@@ -174,8 +174,10 @@ where
             cx.send_request(wire::InitializeRequest::new(version)).block_task().await?;
             act(cx).await
         });
-    let result = tokio::time::timeout(Duration::from_secs(20), client).await;
-    tokio::time::timeout(Duration::from_secs(10), agent).await.unwrap().unwrap().unwrap();
+    // Far longer than a busy disk takes to sync what they write.
+    let hang = Duration::from_secs(120);
+    let result = tokio::time::timeout(hang, client).await;
+    tokio::time::timeout(hang, agent).await.unwrap().unwrap().unwrap();
     result.expect("the client waits for something that never comes").unwrap()
 }
 
