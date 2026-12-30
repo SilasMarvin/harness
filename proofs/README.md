@@ -27,6 +27,7 @@ any size a `Vec` can hold.
 | Replaying a legal journal, whole or from its newest checkpoint, gives the state that wrote it | `replay_legal`, `replay_legal_suffix` |
 | What precedes the newest checkpoint does not affect a resume | `replay_ignores_before` |
 | Which journals `replay` accepts, and which entry it names when it refuses | `replay_exact_without`, `replay_exact`, `replay_accepts_an_end`, `replay_refuses_at`, `replay_refuses_from` |
+| A checkpoint of the same history under new instructions is accepted where no call is open, and changes nothing about the journal, whatever follows | `instructed_accepted`, `instructed_replays` |
 | A tool use has at most one result, and only tool messages come between | `one_result`, `result_has_use`, `only_tools_between` |
 | A model reply never follows an open call | `reply_after_answers` |
 
@@ -72,6 +73,12 @@ reaches it.
   left out of the translation. The kernel's logic does not use them.
 - The driver gives the kernel the messages that are really journaled, whole and in order, and equal
   ids for equal tool-use strings only.
+- It journals what the kernel hands out, and one entry of its own: when a resume brings other
+  instructions, a checkpoint of the history under them. It writes that where the history has messages
+  and no open call, with the messages of the journal up to there, and the turns, the reply and the
+  interrupt that `History` gives. `Instructed` in [`History/Theorems.lean`](History/Theorems.lean)
+  says this exactly, and `instructed_replays` that the theorems about the journal then hold with the
+  entry as they do without.
 
 ## Layout
 
@@ -81,6 +88,7 @@ reaches it.
 | `History/Rules.lean` | The rules |
 | `History/View.lean` | How a value of the translated types reads as one of the rules' |
 | `History/Theorems.lean`, `History/Consequences.lean` | The theorems about the code, and what the rules alone imply |
+| `History/Instruct.lean` | A history under new instructions, and why the rules allow a checkpoint of it |
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |

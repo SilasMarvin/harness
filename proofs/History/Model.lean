@@ -18,7 +18,7 @@ inductive Rule where
 deriving DecidableEq, Repr
 
 /-- `History`'s fields. -/
-structure St where
+@[ext] structure St where
   opened : List Nat
   parked : List Nat
   turns : Nat

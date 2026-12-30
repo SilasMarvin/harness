@@ -1,4 +1,5 @@
 import History.Consequences
+import History.Instruct
 import History.Replay
 
 /-!
@@ -6,8 +7,8 @@ import History.Replay
 
 The theorems about the translated Rust, `harness_kernel.rules`, in terms of `History.Rules`. The
 other files of this directory hold the proofs; to know what is proved, read `Rules`, `View` and
-this file. A Rust function `f` returns `x` if `f = ok x`; a panic, an overflow and a loop that does
-not end are other values of Lean's `Result`.
+this file, and for new instructions the start of `Instruct`. A Rust function `f` returns `x` if
+`f = ok x`; a panic, an overflow and a loop that does not end are other values of Lean's `Result`.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -484,5 +485,218 @@ theorem replay_refuses_from {all : Slice rules.Entry} {before after : List rules
     rw [← hv] at hr
     obtain ⟨b, x, a, heq, hp, hl, hn⟩ := hr
     exact .inr ⟨b, x, a, heq, hp, hl, hn⟩
+
+/-! ## 5. New instructions -/
+
+/-- `c` is the history `h` under new instructions: `ms`, the messages of `h`, with `system` at their
+head or in place of the system message there, and all else as `h` has it. `h` has messages and no
+open call. -/
+structure Instructed (h : rules.History) (ms : List Msg) (system : Msg) (c : rules.Checkpoint) :
+    Prop where
+  instructs : system.Instructs
+  messages : (View.checkpoint c).messages = instruct system ms
+  nonempty : rules.History.is_empty h = ok false
+  closed : ∃ s, rules.History.impl.open h = ok s ∧ s.val = []
+  turns : rules.History.impl.turns h = ok c.turns
+  reply : rules.History.ends_in_reply h = ok c.reply
+  interrupted : rules.History.is_interrupted h = ok c.interrupted
+
+/-- A history takes such a checkpoint and stays as it was. -/
+theorem instructed_accepted {start : Ckpt} {past : List Entry} {h : rules.History} {system : Msg}
+    {c : rules.Checkpoint} (r : Reached start past h)
+    (i : Instructed h (messages start past) system c) :
+    rules.History.check h (.Checkpoint c) = ok (.Ok ()) ∧
+      rules.History.apply h (.Checkpoint c) = ok (.Ok (), h) := by
+  obtain ⟨m, l, s⟩ := reached_facts r
+  obtain ⟨_, ho, hs⟩ := i.closed
+  have ho : h.open.val = [] := by
+    simp only [rules.History.impl.open, ok.injEq] at ho
+    subst ho
+    simpa using hs
+  have hne : h.empty = false := by simpa [rules.History.is_empty] using i.nonempty
+  have ht : h.turns = c.turns := by simpa [rules.History.impl.turns] using i.turns
+  have hr : h.reply = c.reply := by simpa [rules.History.ends_in_reply] using i.reply
+  have hi : h.interrupted = c.interrupted := by
+    simpa [rules.History.is_interrupted] using i.interrupted
+  have ho' : (View.history h).opened = [] := by simp [View.history, ho]
+  have a : Allowed start past (View.entry (.Checkpoint c)) :=
+    allowed_instruct i.instructs l s (m.opened ▸ ho')
+      (fun he => absurd (m.empty.mpr he) (by simp [View.history, hne]))
+      (m.turns ▸ m.turnsBound) i.messages
+      (by rw [← m.turns]; simp [View.history, View.checkpoint, ht])
+      (by rw [← m.reply]; simp [View.history, View.checkpoint, hr])
+      (by rw [← m.interrupted]; simp [View.history, View.checkpoint, hi])
+  refine ⟨(check_exact r _).mpr a, ?_⟩
+  rcases Refine.apply m (.Checkpoint c) with ⟨h', ha, -, -, m'⟩ | ⟨rule, -, -, hn⟩
+  · have closed : ∀ {es x}, Means start es x → x.opened = [] → x.parked = [] := fun k hx =>
+      List.eq_nil_iff_forall_not_mem.mpr fun call hc => by simpa [hx] using k.parkedOpen call hc
+    have ho2 : (View.history h').opened = [] := m'.opened.trans (by
+      simp only [openCalls, messages_snoc]; exact a.2.1.answered)
+    have same : View.history h' = View.history h := by
+      have e1 := (closed m' ho2).trans (closed m ho').symm
+      have e2 := m'.turns.trans ((turns_snoc ..).trans m.turns.symm)
+      have e3 : (View.history h').empty = false := by
+        refine Bool.eq_false_iff.mpr fun he => ?_
+        have := m'.empty.mp he
+        rw [messages_snoc] at this
+        exact instruct_ne_nil (i.messages.symm.trans this)
+      have e4 := m'.reply.trans ((endsInReply_snoc ..).trans (by
+        simp [View.entry, Entry.isMessage])) |>.trans m.reply.symm
+      have e5 := m'.interrupted.trans ((isInterrupted_snoc ..).trans (by
+        simp [View.entry, Entry.isMessage])) |>.trans m.interrupted.symm
+      exact St.ext (ho2.trans ho'.symm) e1 e2 (e3.trans hne.symm) (Bool.eq_iff_iff.mpr e4)
+        (Bool.eq_iff_iff.mpr e5)
+    rw [ha, history_ext same]
+  · exact absurd a hn
+
+theorem same_ok {α ε : Type} {a b : α} :
+    (ok (.Ok a) : Result (core.result.Result α ε)) = ok (.Ok b) ↔ a = b := by simp
+
+theorem applyAll_append {start : Ckpt} {past : List Entry} {h h' : rules.History}
+    (r : Reached start past h) (a b : List rules.Entry) (ha : applyAll h a = ok (.Ok h')) :
+    applyAll h (a ++ b) = applyAll h' b := by
+  induction a generalizing past h with
+  | nil => rw [same_ok.mp ha]; rfl
+  | cons e a ih =>
+    obtain ⟨⟨x, h''⟩, hx⟩ := apply_total r e
+    rw [List.cons_append]
+    simp only [applyAll, hx, bind_ok] at ha ⊢
+    cases x with
+    | Ok _ => exact ih (r.applied hx) ha
+    | Err _ => simp at ha
+
+theorem reached_all {start : Ckpt} {past : List Entry} {h h' : rules.History}
+    (r : Reached start past h) (es : List rules.Entry) (ha : applyAll h es = ok (.Ok h')) :
+    Reached start (past ++ es.map View.entry) h' := by
+  induction es generalizing past h with
+  | nil => rw [← same_ok.mp ha]; simpa using r
+  | cons e es ih =>
+    obtain ⟨⟨x, h''⟩, hx⟩ := apply_total r e
+    simp only [applyAll, hx, bind_ok] at ha
+    cases x with
+    | Ok _ => simpa using ih (r.applied hx) ha
+    | Err _ => simp at ha
+
+theorem messages_newest (start : Ckpt) (before after : List Entry) (c : Ckpt) :
+    messages start (before ++ .checkpoint c :: after) = messages c after := by
+  simp [messages]
+
+/-- Without a checkpoint `replay` applies every entry to a new history. -/
+theorem replay_iff_none {all : Slice rules.Entry} {h₀ : rules.History}
+    (new : rules.History.new = ok h₀) (none : ∀ e ∈ all.val, Refine.isCheckpoint e = false)
+    (h : rules.History) :
+    rules.replay all = ok (.Ok h) ↔ applyAll h₀ all.val = ok (.Ok h) := by
+  refine ⟨fun r => ?_, replay_legal new⟩
+  obtain ⟨h', ha⟩ := (applyAll_exact new _).mpr ((replay_exact_without none).mp ⟨h, r⟩)
+  exact same_ok.mp ((replay_legal new ha).symm.trans r) ▸ ha
+
+/-- With one it applies what follows the newest to that. -/
+theorem replay_iff_some {all : Slice rules.Entry} {before after : List rules.Entry}
+    {c : rules.Checkpoint} (split : all.val = before ++ .Checkpoint c :: after)
+    (newest : ∀ e ∈ after, Refine.isCheckpoint e = false) (h : rules.History) :
+    rules.replay all = ok (.Ok h) ↔
+      ∃ h₁, rules.History.restore c = ok (.Ok h₁) ∧ applyAll h₁ after = ok (.Ok h) := by
+  rcases replay_suffix split newest with ⟨h', h1, h₁, h2, h3⟩ | ⟨⟨e, h1⟩, h2⟩
+  · rw [h1]
+    constructor
+    · intro e; exact ⟨h₁, h2, same_ok.mp e ▸ h3⟩
+    · rintro ⟨x, g1, g2⟩
+      rw [h2, same_ok] at g1
+      rw [← g1, h3, same_ok] at g2
+      rw [g2]
+  · rw [h1]
+    constructor
+    · intro e; simp at e
+    · rintro ⟨x, g1, g2⟩
+      rcases h2 with ⟨rule, h2⟩ | ⟨h₁, rule, h2, h3⟩
+      · simp [h2] at g1
+      · rw [h2, same_ok] at g1
+        simp [← g1, h3] at g2
+
+/-- What `replay` gives for a journal is a history that was reached, and what follows it is applied
+to that. -/
+theorem replay_continues {before : Slice rules.Entry} {p : rules.History}
+    (r : rules.replay before = ok (.Ok p)) :
+    (∃ start past, Reached start past p ∧
+        messages start past = messages .empty (before.val.map View.entry)) ∧
+      ∀ (all : Slice rules.Entry) (after : List rules.Entry), all.val = before.val ++ after →
+        (∀ e ∈ after, Refine.isCheckpoint e = false) → ∀ h,
+        (rules.replay all = ok (.Ok h) ↔ applyAll p after = ok (.Ok h)) := by
+  rcases newest_split before.val with none | ⟨b, c, a, split, newest⟩
+  · obtain ⟨h₀, new, -⟩ := Refine.new
+    have ha := (replay_iff_none new none p).mp r
+    refine ⟨⟨_, _, reached_all (.new new) _ ha, rfl⟩, fun all after e none' h => ?_⟩
+    rw [replay_iff_none new (by simpa [e, or_imp, forall_and] using ⟨none, none'⟩), e,
+      applyAll_append (.new new) _ _ ha]
+  · obtain ⟨h₁, hr, ha⟩ := (replay_iff_some split newest p).mp r
+    refine ⟨⟨_, _, reached_all (.restored hr) _ ha, ?_⟩, fun all after e newest' h => ?_⟩
+    · rw [split, List.map_append, List.map_cons]
+      exact (messages_newest ..).symm
+    · rw [replay_iff_some (before := b) (c := c) (after := a ++ after) (by simp [e, split])
+        (by simpa [or_imp, forall_and] using ⟨newest, newest'⟩)]
+      constructor
+      · rintro ⟨x, g1, g2⟩
+        rw [hr, same_ok] at g1
+        rwa [← g1, applyAll_append (.restored hr) _ _ ha] at g2
+      · intro g
+        exact ⟨h₁, hr, by rwa [applyAll_append (.restored hr) _ _ ha]⟩
+
+/-- Such a checkpoint changes nothing about a journal, whatever follows. `before` is the journal up
+to it, and `p` what `replay` gives for that. With the checkpoint `replay` gives what it gives
+without, and one is legal if the other is. -/
+theorem instructed_replays {before all all' : Slice rules.Entry} {after : List rules.Entry}
+    {p : rules.History} {system : Msg} {c : rules.Checkpoint}
+    (without : all.val = before.val ++ after)
+    (inserted : all'.val = before.val ++ .Checkpoint c :: after)
+    (r : rules.replay before = ok (.Ok p))
+    (i : Instructed p (messages .empty (before.val.map View.entry)) system c) :
+    (∀ h, rules.replay all = ok (.Ok h) ↔ rules.replay all' = ok (.Ok h)) ∧
+      (Legal (all.val.map View.entry) ↔ Legal (all'.val.map View.entry)) := by
+  obtain ⟨⟨start, past, reached, hm⟩, continues⟩ := replay_continues r
+  obtain ⟨-, taken⟩ := instructed_accepted reached (hm.symm ▸ i)
+  have restored : rules.History.restore c = ok (.Ok p) := by
+    rcases Refine.apply (reached_facts reached).1 (.Checkpoint c) with ⟨p', ha, hn, -⟩ | ⟨_, ha, -⟩
+    · simp only [taken, ok.injEq, Prod.mk.injEq, true_and] at ha
+      subst ha
+      obtain ⟨x, hx, hv⟩ := Refine.restore c
+      rw [St.restore_of_replace hn] at hv
+      cases x with
+      | Ok p' => rw [hx, history_ext (Except.ok.inj hv)]
+      | Err e => cases hv
+    · simp [taken] at ha
+  constructor
+  · intro h
+    rcases newest_split after with none | ⟨b, c', a, rfl, newest⟩
+    · rw [continues all after without none, replay_iff_some inserted none]
+      exact ⟨fun g => ⟨p, restored, g⟩, fun ⟨x, g1, g2⟩ => by
+        rw [restored, same_ok] at g1; rwa [g1]⟩
+    · exact replay_ignores_before (c := c') (before := before.val ++ b)
+        (before' := before.val ++ .Checkpoint c :: b) (by simp [without]) (by simp [inserted])
+        newest h
+  · obtain ⟨h₀, new, -⟩ := Refine.new
+    have key : Legal (before.val.map View.entry) → applyAll h₀ before.val = ok (.Ok p) := by
+      intro l
+      obtain ⟨p', ha⟩ := (applyAll_exact new _).mpr l
+      exact same_ok.mp ((replay_legal new ha).symm.trans r) ▸ ha
+    have same : Legal (before.val.map View.entry) →
+        applyAll h₀ all'.val = applyAll h₀ all.val := by
+      intro l
+      rw [without, inserted, applyAll_append (.new new) _ _ (key l),
+        applyAll_append (.new new) _ _ (key l)]
+      simp only [applyAll, taken, bind_ok]
+      rfl
+    constructor
+    · intro l
+      have l' : Legal (before.val.map View.entry) := by
+        rw [without, List.map_append] at l
+        exact l.prefix
+      rw [← applyAll_exact new, same l', applyAll_exact new]
+      exact l
+    · intro l
+      have l' : Legal (before.val.map View.entry) := by
+        rw [inserted, List.map_append] at l
+        exact l.prefix
+      rw [← applyAll_exact new, ← same l', applyAll_exact new]
+      exact l
 
 end History
