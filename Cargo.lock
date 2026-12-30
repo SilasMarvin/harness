@@ -912,6 +912,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-kernel"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "harness-middleware"
 version = "0.1.0"
 dependencies = [

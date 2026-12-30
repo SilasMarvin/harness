@@ -1,0 +1,17 @@
+[package]
+name = "harness-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Internal to harness-core: one agent's history and ordering rules as a synchronous state machine."
+readme = "README.md"
+keywords = ["llm", "agent", "state-machine"]
+categories = ["data-structures"]
+
+[dependencies]
+
+[dev-dependencies]
+tokio      = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio-util = { workspace = true }

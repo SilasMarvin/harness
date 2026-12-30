@@ -1,0 +1,102 @@
+# harness-kernel
+
+One LLM agent as a synchronous state machine: which messages may follow which, and what happens
+when, whatever order the world reports things in. It is internal to `harness-core`, which drives
+it, and its API is not stable.
+
+It has no dependencies and performs no IO. It knows no clock, task, string or message body: a
+message is its role, the ids of its tool uses and the ids its results answer.
+
+## Driving it
+
+Hold one `State` per agent in a mutex. To tell it something, lock, call `step`, and carry out the
+effects in order before unlocking. Carrying out an effect must not wait or step the same agent
+again: hand a write to a writer task, start a tool call as a task, answer a ticket through a
+channel, stop something by its token. `tests/driver/agent.rs` is a complete driver.
+
+Every request carries a ticket, a number greater than all before it, and gets exactly one
+`Effect::Reply`. When a future that waits for one is dropped before it has returned the reply, it
+sends `Input::Drop`.
+
+| To implement | The driver |
+|---|---|
+| Spawn | sends `Spawn` from a task the runtime owns, and starts the policy on the reply |
+| Resume | reads the journal and sends `Resume`; answers `Reread` with a second read, and each `Recover` once the tool has recovered or given up |
+| `push`, `checkpoint_context` | sends `Begin` and awaits the reply |
+| `build_request`, `call`, `sample` | sends `Begin`; on `Run`, runs the middleware chain in the same future until it ends or `Abort` stops it; sends `ContextEnded` or `ModelEnded` and awaits the reply |
+| `dispatch` | sends `Begin` and awaits the reply, while each `StartCall` runs as a task and ends with `CallEnded` |
+| `recv` | sends `Receive` with `Ready`, awaits the reply, then sends `Take` in the same poll |
+| `try_recv` | sends `Receive` with `Take`, which replies at once |
+| `wait_for_delivery` | sends `Receive` with `Ready` for the policy, with `Peek` for a tool |
+| `record` | sends `Record` and awaits the reply |
+| `parked` | sends `Park`, awaits the reply, awaits what it guards, sends `Unpark` and awaits the reply; if dropped in between, sends `Unpark` |
+| A handle's `send`, `close_inbox`, `cancel`, `interrupt` | sends `Deliver`, `CloseInbox`, `Stop`, `Interrupt` or `InterruptDelivery` |
+| `join` | waits for `Over` |
+| The policy's end | sends `Returned`, also after a panic |
+| Sub-agents | stops them on `Stopped`, `Abort`, `AbortCall` and `CloseChildren`, each with the cause given; ends a call only after its sub-agents, and answers `CloseChildren` only after all of them |
+
+What stays with the driver is what the kernel cannot see: that every `Write` reaches the journal
+whole and in order, that whatever it is told to stop ends, that ids are unique among agents and to
+one runtime, and the replies to requests between agents.
+
+## What always holds
+
+The history:
+
+- Every write is checked against the history it will follow, by the rules `History::check` states,
+  before the journal sees it. Seeds, notes, replies, checkpoints and resumed journals obey the same
+  ones.
+- `State::history` is what `replay` gives for the agent's durable entries, whether from the first
+  or from the newest checkpoint. It changes only when a write becomes durable.
+- A call gets one result. It is given a result it did not return only once it has ended.
+
+Writes:
+
+- At most one is unacknowledged, and they are made in the order they were asked for.
+- After a failed one, nothing is written but the finish. After a finish, nothing is.
+- A reply that says something is done comes after the write that makes it durable.
+
+Operations:
+
+- One runs at a time, in the order they began, but for samples, which run together.
+- When several things end an operation, its reply names the first of these that applies: the failed
+  journal, the stop, the interrupt, its own result.
+- When a dispatch is dropped, its calls are stopped and every open call that is not parked is
+  answered before the next operation begins. The same follows a dropped call to the model whose
+  reply held tool uses.
+- A dropped push, checkpoint or model reply whose write was already asked for takes effect.
+
+Stops and interrupts:
+
+- The first cause is recorded before anything is told to stop, and everything is told that one.
+- Work begins when the policy takes a delivery or starts an operation after waiting for input, and
+  ends when it next waits for input with no operation in progress. An interrupt belongs to the work
+  it finds, or to the one that will serve its delivery.
+- An interrupt is answered once. `Reported`: every open call is answered, and the note and the
+  interrupt are journaled, in one write, and only then does an operation report it. `Ignored`: there
+  was no work, it was already interrupted, or it ended first.
+- Cancels and interrupts answer parked calls. A shutdown, a finish and a dropped dispatch leave them
+  open, if the agent keeps parked calls.
+
+The end:
+
+- An agent whose spawn was asked for ends with `Finished`, unless the journal already held one with
+  its id or refuses the write. A resume does once it has seen that nobody else wrote to the journal.
+- `Finished` follows the end of the policy, of its calls and of its sub-agents, and carries the
+  recorded cause.
+- Nothing waits for more than the acknowledgements the kernel asked for: once they arrive, every
+  operation is answered, and after the policy has returned, so is every ticket.
+
+## Translation
+
+Aeneas translates `step`, `replay` and all they use to Lean, without axioms or opaque definitions.
+The derived `Debug`, `Hash` and `Eq`, and `PartialEq` and `Clone` where the kernel does not use
+them, are outside what it accepts and are left out with Charon's `--exclude`.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0][apache] or the [MIT license][mit], at
+your option.
+
+[apache]: https://github.com/SilasMarvin/harness/blob/main/LICENSE-APACHE
+[mit]: https://github.com/SilasMarvin/harness/blob/main/LICENSE-MIT
