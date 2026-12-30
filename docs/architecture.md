@@ -101,6 +101,7 @@ flowchart LR
     end
     testing["harness-testing<br/>scripted provider, memory journal,<br/>test tools and helpers"]
     core["harness-core<br/>runtime, traits, guarantees"]
+    kernel["harness-kernel<br/>one agent's rules, without IO;<br/>internal to core"]
     providers --> providerhttp
     examples --> reference
     reference --> core
