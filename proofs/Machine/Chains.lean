@@ -96,7 +96,7 @@ theorem Kinds.act (k : Kinds s h) (a : Act i n m s h s' h') : Kinds s' h' := by
       intro p hp
       obtain ⟨q, hq, -, rfl⟩ := mem_dropAll hp
       exact h2 q hq
-    case dropWaiting op _ _ =>
+    case dropWaiting op _ _ _ =>
       intro p hp
       obtain ⟨p, hp', rfl⟩ := List.mem_map.mp (List.mem_filter.mp hp).1
       unfold Pending.drop

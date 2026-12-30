@@ -47,7 +47,8 @@ What the theorems do not say:
 `State::new` and gives `step` any inputs whatsoever, one after the other. The theorems name only the
 inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean) and
 [`Machine/Trace.lean`](Machine/Trace.lean) describe over plain lists and numbers, and what the
-kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean).
+kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean), and of interrupts,
+which is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean).
 
 | | Theorems |
 |---|---|
@@ -58,13 +59,15 @@ kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean).
 | The first `Stop` is the one that is recorded, unless the finish was due by then, and `Finished` names it. Without a failed write, the calls left open are parked, and the agent keeps parked calls and was at most shut down | `stop_recorded`, `finish_closes` |
 | No ticket is answered twice, and once the agent is over each one it took is answered | `one_reply` |
 | An interrupt answered `Reported` is in the write acknowledged right before, with an answer to every open call, and is reported once | `interrupt_reported` |
+| An operation is told `Interrupted` only once the report of an interrupt is durable: of the one that cut it, or else of the one acknowledged just now | `interrupted_learns` |
+| From the time an interrupt is accepted until somebody is told of it, no second one is, but for one of a delivery taken since | `one_interrupt` |
 | A call is started when the durable journal leaves it open, and while it does not run | `call_starts` |
 | A result written for a call is what it returned after `StartCall`, or the kernel's own, or in a message the agent pushed or was seeded with, and the call does not run then. The journal holds at most one for each tool use | `call_results` |
 | The calls that run at any time are of one dispatch, and no more than its `max`, or one if that is 0. Parked calls count. They start in the order of their tool uses, with none left out and none twice | `calls_limited`, `calls_in_order` |
 | Deliveries are numbered from 1 as they are queued and are taken in that order, each once. `Ready` is said only while one is there to take | `deliveries_in_order` |
 | Once the driver has answered all it was asked for and the policy has returned, the agent never wrote anything or is over. While the policy runs, only one that waits for input and interrupts not yet reported lack an answer, and after a stop none | `nothing_stalls` |
 | After a stop or a failed write no chain and no call starts | `nothing_starts` |
-| After a stop or a failed write every chain and call that runs has been told to stop, and so has every call of a dropped dispatch and of a policy that has returned. Each is told once, while it runs, with the cause that is recorded if one is | `told_to_stop`, `dropped_told`, `told_once` |
+| After a stop or a failed write every chain and call that runs has been told to stop, and so has every call of a dropped dispatch and of a policy that has returned. The same holds while an accepted interrupt has no answer. Each is told once, while it runs, with the cause that is recorded if one is | `told_to_stop`, `interrupt_stops`, `dropped_told`, `told_once` |
 | After a stop the kernel asks for a bounded number of things: at most 26 for each input before it, one for each call that runs, and one for each operation or record that is requested later | `asks_bounded` |
 
 `nothing_stalls` and `asks_bounded` together are the progress of a stopped agent. Each thing the
@@ -111,7 +114,7 @@ reaches it.
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |
-| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean` | The inputs and effects of a run, and what a log of them says |
+| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Interrupts.lean` | The inputs and effects of a run, and what a log of them says |
 | `Machine/View.lean` | How a value of the translated types reads as one of the model's |
 | `Machine/Theorems.lean` | The theorems about the code |
 | `Machine/Model.lean` | The state machine over plain lists, with a log of what passed |
@@ -134,6 +137,8 @@ reaches it.
 | `Machine/Heard.lean`, `Machine/Hears.lean`, `Machine/Dropped.lean` | What the log says of what runs, was told to stop or was dropped |
 | `Machine/Winds.lean`, `Machine/Ends.lean` | How much the kernel may still ask for after a stop |
 | `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
+| `Machine/Accepted.lean`, `Machine/Cuts.lean`, `Machine/Learns.lean` | Which interrupts were accepted, what each cut, and who is told of it |
+| `Machine/Ledger.lean`, `Machine/Window.lean` | What a step keeps of that, and that one interrupt is accepted at a time |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 

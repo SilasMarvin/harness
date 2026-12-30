@@ -251,7 +251,7 @@ theorem advance_settles (g : Good s) (hc : s.phase = .closing → .finished ∈ 
   have b := walk_dispatch (i := .deliver) rfl gr.toFair
   have gd := (gr.acts (i := .childrenClosed) rfl (walk_dispatch rfl gr.toFair)).acts
     (i := .childrenClosed) rfl Act.forgetUntold.one
-  have b := (b.then Act.forgetUntold.one).then (walk_reportToWaits gd)
+  have b := (b.then Act.forgetUntold.one).then (walk_reportToWaits rfl gd)
   have c := walk_begins (i := .deliver) rfl
     s.finishResume.dispatch.forgetUntold.reportToWaits.pending [] (gr.toFair.acts b) (by simp)
   have h2 := beginPending_blocked (s := s.finishResume.dispatch.forgetUntold.reportToWaits)

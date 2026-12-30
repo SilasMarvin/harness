@@ -190,7 +190,7 @@ theorem closed_act (o : InOrder s) (k : Sound s) (a : Act i n m s h s' h')
     grind
   case recordSample => exact fun last c => k1 hf' last (record c)
   case record => exact fun last c => k1 hf' last (record c)
-  case refusedStart after op next _ _ hn _ hw =>
+  case refusedStart after op next _ _ hn _ _ hw =>
     have hc := (k.idle_of (t := next) (by simp [thens, hw])
       (.inl (by rcases hn with h | h <;> rw [h] <;> rfl))).calls
     intro last _

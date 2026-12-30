@@ -189,7 +189,7 @@ theorem Act.winds (a : Act i n m s h s' h') (k : Cut s) (q : Sound s)
   case abortCalls =>
     cases s.op <;> simp only [asks_nil, asks_abortCalls, List.countP_map, Function.comp_def,
       Nat.add_zero] <;> exact Nat.le_refl _
-  case dropWaiting op _ _ =>
+  case dropWaiting op _ _ _ =>
     have h1 := List.length_filter_le (fun p => !p.dropped || isDispatch p.request)
       (s.pending.map (Pending.drop op))
     rw [List.length_map] at h1

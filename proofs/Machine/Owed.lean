@@ -277,7 +277,7 @@ theorem owed_act (a : Act i n m s h s' h') (k : Sound s) (all : ∀ t, (s.owed h
   case dropRunning ho hd => rcases ho with ⟨m, ho⟩ | ho <;> tally
   case answerOpen ho _ _ _ _ _ => cases hd : s.dropped <;> tally
   case started ho _ _ => rcases ho with rfl | rfl <;> tally
-  case refusedStart ho _ _ => rcases ho with rfl | rfl <;> tally
+  case refusedStart ho _ _ _ => rcases ho with rfl | rfl <;> tally
   case done => have ho := h5 ‹_›; rcases Bool.eq_false_or_eq_true s.dropped with hd | hd <;> tally
   case landed => have ho := h5 ‹_›; tally
   case returned => cases ho : s.op <;> cases hd : s.dropped <;> tally
@@ -296,12 +296,12 @@ theorem owed_act (a : Act i n m s h s' h') (k : Sound s) (all : ∀ t, (s.owed h
     by_cases ht : t = op
     · subst ht; tally
     · have := Ne.symm ht; tally
-  case dropTold op ho =>
+  case dropTold op _ ho =>
     have : 0 < s.telling.count op := List.count_pos_iff.mpr ho
     by_cases ht : t = op
     · subst ht; tally
     · have := Ne.symm ht; tally
-  case dropWaiting op h7 h8 =>
+  case dropWaiting op _ h7 h8 =>
     have hc := count_waiting s op
     cases hb : (s.waits.any (·.op = op) || s.pending.any (fun p => p.op = op ∧ ¬ p.dropped)) with
     | true =>

@@ -419,7 +419,7 @@ theorem stopped (cause : rules.Cause) (f : Fit past (View.state past g out) none
     obtain ⟨g3, o3, h7, h8⟩ := end_waits (past := past) (g := g2) (out := o2) (.Stopped cause)
       (by omega)
     have f3 := f2.free (Act.endWaits (i := .deliver) (.stopped (History.View.cause cause))
-      (by rw [h6]; exact c1) rfl).one
+      (by rw [h6]; exact c1) rfl rfl).one
     rw [View.error.eq_2] at h8
     rw [← h8] at f3
     have hm : (((({ View.state past g out with stop := some (History.View.cause cause) } :

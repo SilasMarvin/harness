@@ -352,6 +352,14 @@ def Input.goesOn : Input → Bool
   | .deliver | .childrenClosed => true
   | _ => false
 
+/-- The policy no longer waits for an operation, or for any. -/
+def Input.drops : Input → Bool
+  | .drop _ | .returned => true
+  | _ => false
+
+theorem Input.goesOn_drops {i : Input} (h : i.goesOn = true) : i.drops = false := by
+  cases i <;> simp [Input.goesOn, Input.drops] at h ⊢
+
 inductive Act (i : Input) : Nat → Nat → State → Option Held → State → Option Held → Prop
   -- Answers
   | tell {s : State} {h : Held} (r : Reply) : r.plain = true →
@@ -398,7 +406,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     Act i 0 0 s (some h) (({ s with roused := (if how = .ready then [] else s.roused) ++
       if s.resting ∧ how = .ready then [h.op] else [] } : State).tell h.op (.ok .ready)) none
   | rest {s : State} {h : Option Held} : s.phase = .running → s.isEngaged = false →
-    s.keepsInterrupt = false →
+    s.keepsInterrupt = false → (∀ x, h = some x → i = .receive x.op .ready) →
     Act i 0 0 s h s.rest h
   | wake {s : State} {h : Option Held} : Act i 0 0 s h s.wake h
   /-- A wait for input is to learn of an interrupt. -/
@@ -406,7 +414,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     s.phase = .running → s.inboxClosed = true →
     s.interrupt.isSome ∧ s.op = .none ∨ (∃ x, s.op = .reporting x) →
     Act i 0 0 s none { s with waits := rest } (some ⟨w.op, [], none, none⟩)
-  | takeDelivery {s : State} {h : Held} : s.phase = .running → s.taken < s.queued →
+  | takeDelivery {s : State} {h : Held} : i = .receive h.op .take → s.phase = .running →
+    s.taken < s.queued →
     Act i 0 0 s (some h) (({ s.wake with taken := s.taken + 1 } : State).tell h.op
       (.ok (.took (s.taken + 1)))) none
   -- Interrupts
@@ -451,6 +460,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     s.Halts cause ∨ cause = .cancelled ∧ s.dropped = true →
     Act i 0 0 s none (s.abortCalls cause) none
   | endWaits {s : State} (e : Error) : s.canBeInterrupted = false → e.isClosed = false →
+    (Reply.error e).plain = true →
     Act i 0 0 s none (s.endWaits e) none
   | stopResume {s : State} {r : Resume} {cause : Cause} : s.resume = some r → s.stop = some cause →
     Act i 1 0 s none ((((({ s with resume := none } : State).say .stopRecovery).tell r.op
@@ -505,7 +515,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       s.failed = false →
     s.op = .none → s.samples = [] → s.landed = none → Checked s h items landed →
     Act i 0 0 s (some h) (s.writeLast h.op items (.ok .completed) landed) none
-  | report {s : State} {h : Held} {interrupt : Interrupt} (text : Bool) : s.phase = .running →
+  | report {s : State} {h : Held} {interrupt : Interrupt} (text : Bool) : i.drops = false →
+    s.phase = .running →
     s.failed = false → s.stop = none → s.op = .none → s.dropped = false →
     s.interrupt = some interrupt →
     (text = true → s.history.opened = [] ∧ s.history.turns ≠ maxTurns) →
@@ -525,11 +536,14 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ x.op) }
       (some ⟨x.op, messages, none, x.by_⟩)
   /-- One more is to learn of the interrupt that is being reported. -/
-  | tellAlso {s : State} {h : Held} {x : Nat} : s.phase = .running → s.failed = false →
-    s.stop = none → s.op = .reporting x → h.by_ = none ∨ h.by_ = some x →
+  | tellAlso {s : State} {h : Held} {x : Nat} : i.drops = false → s.phase = .running →
+    s.failed = false →
+    s.stop = none → s.op = .reporting x →
+    h.by_ = none ∧ s.interrupt = none ∧ s.telling ≠ [] ∨ h.by_ = some x →
     Act i 0 0 s (some h) { s with telling := s.telling ++ [h.op] } none
   /-- The interrupt that cut the sample was reported before. -/
-  | tellLate {s : State} {h : Held} {x : Nat} : s.phase = .running → s.failed = false →
+  | tellLate {s : State} {h : Held} {x : Nat} : i.drops = false → s.phase = .running →
+    s.failed = false →
     s.stop = none → h.by_ = some x → s.interrupt.map (·.op) ≠ some x → s.op ≠ .reporting x →
     Act i 0 0 s (some h) (({ s with untold := St.without s.untold x } : State).tell h.op
       (.error .interrupted)) none
@@ -543,9 +557,10 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   | dropSample {s : State} {op : Nat} : i = .drop op ∨ i = .returned →
       (∃ x ∈ s.samples, x.op = op) →
     Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ op) } (some ⟨op, [], none, none⟩)
-  | dropTold {s : State} {op : Nat} : op ∈ s.telling →
+  | dropTold {s : State} {op : Nat} : i.drops = true → op ∈ s.telling →
     Act i 2 0 s none { s with telling := St.without s.telling op } (some ⟨op, [], none, none⟩)
-  | dropWaiting {s : State} {op : Nat} : (∀ x ∈ s.samples, x.op ≠ op) → op ∉ s.telling →
+  | dropWaiting {s : State} {op : Nat} : i.drops = true → (∀ x ∈ s.samples, x.op ≠ op) →
+    op ∉ s.telling →
     Act i 3 0 s none { s with
       waits := s.waits.filter (·.op ≠ op)
       pending := (s.pending.map (Pending.drop op)).filter
@@ -681,7 +696,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       none
   | refusedStart {s : State} {after : St} {op : Nat} {next : Then} (e : Error) :
     i = .written .refused → s.Fresh i → s.writing = some ⟨after, next⟩ →
-    next = .spawned op ∨ next = .resumed op →
+    next = .spawned op ∨ next = .resumed op → (Reply.error e).plain = true →
     Act i 1 0 s none ((({ s with writing := none } : State).tell op (.error e)).over false) none
   | finishLost {s t : State} : Lost i s .finished t →
     Act i 0 0 s none (({ t with failed := true } : State).over false) none

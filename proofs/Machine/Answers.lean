@@ -79,6 +79,45 @@ theorem Answers.act (k : Answers s h) (q : Sound s) (a : Act i n m s h s' h') :
 theorem input_held (i : Input) : i.held.toList.map Held.op = i.ticket.toList := by
   cases i <;> rfl
 
+theorem Answers.arrive (k : Answers s none) (hs : ¬ s.Stale i) : Answers (s.arrive i) i.held := by
+  have ho : ∀ t, ((s.arrive i).owed i.held).count t =
+      i.ticket.toList.count t + (s.owed none).count t := by
+    intro t
+    rw [← input_held]
+    unfold owed
+    simp only [List.count_append, Nat.add_assoc, Option.toList_none, List.map_nil,
+      List.count_nil, Nat.zero_add]
+    rfl
+  have hr : replies (s.arrive i).log = replies s.log := by simp [State.arrive, replies]
+  have ha : admitted (s.arrive i).log = admitted s.log ++ i.ticket.toList := by
+    show admitted (s.log ++ [.input i]) = _
+    rw [admitted_snoc]
+    cases ht : i.ticket with
+    | none => simp [ht]
+    | some op =>
+      simp only [ht]
+      rw [ite_eq_left (by
+        rw [← k.ticket]; exact Nat.lt_of_not_le fun hc => hs ⟨op, ht, hc⟩)]
+      rfl
+  refine ⟨?_, fun t => ?_⟩
+  · show i.ticket.getD s.ticket = _
+    rw [ha]
+    cases ht : i.ticket with
+    | none => simpa using k.ticket
+    | some op => simp
+  · have := k.all t
+    rw [ha, List.count_append, List.count_append, ho, hr, ← this, List.count_append]
+    omega
+
+/-- What holds once an input has been taken. -/
+theorem Answers.take (k : Answers s none) (g : Good s) (c : i.Counted) (hs : ¬ s.Stale i) :
+    Answers ((s.arrive i).take i) none := by
+  have ka := k.arrive hs
+  refine g.take_ind (P := Answers) c hs (fun _ => ka) ?_ fun g _ p a => p.act g.sound a
+  intro d w n m t h hi _ a _
+  subst hi
+  exact ka.act (g.sound.arrive _ _) a
+
 /-- What holds between two steps. -/
 theorem Answers.step (k : Answers s none) (g : Good s) (c : i.Counted) :
     Answers (s.step i) none := by
@@ -94,41 +133,7 @@ theorem Answers.step (k : Answers s none) (g : Good s) (c : i.Counted) :
         simp [replies]
         rfl⟩
     exact k'.act (i := i) (g.sound.arrive _ s.ticket) (.refused .usedTicket)
-  · have ka : Answers (s.arrive i) i.held := by
-      have ho : ∀ t, ((s.arrive i).owed i.held).count t =
-          i.ticket.toList.count t + (s.owed none).count t := by
-        intro t
-        rw [← input_held]
-        unfold owed
-        simp only [List.count_append, Nat.add_assoc, Option.toList_none, List.map_nil,
-          List.count_nil, Nat.zero_add]
-        rfl
-      have hr : replies (s.arrive i).log = replies s.log := by simp [arrive, replies]
-      have ha : admitted (s.arrive i).log = admitted s.log ++ i.ticket.toList := by
-        show admitted (s.log ++ [.input i]) = _
-        rw [admitted_snoc]
-        cases ht : i.ticket with
-        | none => simp [ht]
-        | some op =>
-          simp only [ht]
-          rw [ite_eq_left (by
-            rw [← k.ticket]; exact Nat.lt_of_not_le fun hc => hs ⟨op, ht, hc⟩)]
-          rfl
-      refine ⟨?_, fun t => ?_⟩
-      · show i.ticket.getD s.ticket = _
-        rw [ha]
-        cases ht : i.ticket with
-        | none => simpa using k.ticket
-        | some op => simp
-      · have := k.all t
-        rw [ha, List.count_append, List.count_append, ho, hr, ← this, List.count_append]
-        omega
-    have kt : Answers ((s.arrive i).take i) none := by
-      refine g.take_ind (P := Answers) c hs (fun _ => ka) ?_ fun g _ p a => p.act g.sound a
-      intro d w n m t h hi _ a _
-      subst hi
-      exact ka.act (g.sound.arrive _ _) a
-    exact (g.take c hs).settle_held (P := Answers) kt fun g p a => p.act g.sound a
+  · exact (g.take c hs).settle_held (P := Answers) (k.take g c hs) fun g p a => p.act g.sound a
 
 theorem Answers.new (keepParked : Bool) : Answers (.new keepParked) none :=
   ⟨rfl, fun _ => rfl⟩

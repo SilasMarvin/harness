@@ -43,7 +43,7 @@ def exported : List Name := [
   -- 5. One reply for each ticket.
   ``Machine.one_reply,
   -- 6. Interrupts.
-  ``Machine.interrupt_reported,
+  ``Machine.interrupt_reported, ``Machine.interrupted_learns, ``Machine.one_interrupt,
   -- 7. Calls.
   ``Machine.call_starts, ``Machine.call_results, ``Machine.calls_limited,
   ``Machine.calls_in_order,
@@ -51,7 +51,7 @@ def exported : List Name := [
   ``Machine.deliveries_in_order,
   -- 9. Progress.
   ``Machine.nothing_stalls, ``Machine.nothing_starts, ``Machine.asks_bounded,
-  ``Machine.told_to_stop, ``Machine.dropped_told, ``Machine.told_once]
+  ``Machine.told_to_stop, ``Machine.interrupt_stops, ``Machine.dropped_told, ``Machine.told_once]
 
 def standard : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 

@@ -172,7 +172,7 @@ theorem walk_marks (hi : ∃ op, i = .receive op .take) (ms kept : List Mark) {t
 theorem walk_takeDelivery {op : Nat} {ms : List Msg} {b : Option Nat}
     (hi : i = .receive op .take) (hp : s.phase = .running) (ht : s.taken < s.queued) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.takeDelivery op) none :=
-  (Act.takeDelivery (h := ⟨op, ms, q, b⟩) hp ht).one.then
+  (Act.takeDelivery (h := ⟨op, ms, q, b⟩) hi hp ht).one.then
     (walk_marks ⟨op, hi⟩ s.marks [] (t := ({ s.wake with taken := s.taken + 1 } : State).tell op
       (.ok (.took (s.taken + 1)))) rfl hp rfl)
 
@@ -203,19 +203,20 @@ theorem walk_receiveQueued {op : Nat} {ms : List Msg} {b : Option Nat} {how : Re
       (.inl ⟨h1, by simpa using h2, h3⟩)).one
 
 theorem walk_report (k : Sound s) {op : Nat} {ms : List Msg} {b : Option Nat} {text : Bool}
-    (hp : s.phase = .running) (hf : s.failed = false) (hs : s.stop = none) (ho : s.op = .none)
+    (hd : i.drops = false) (hp : s.phase = .running) (hf : s.failed = false)
+    (hs : s.stop = none) (ho : s.op = .none)
     (hi : s.interrupt.isSome) (ht : text = true → s.history.opened = [] ∧
         s.history.turns ≠ maxTurns)
     (hb : b = none ∨ b = s.interrupt.map (·.op)) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.report op text) none := by
   obtain ⟨interrupt, hi⟩ := Option.isSome_iff_exists.mp hi
   rw [report_some hi]
-  exact (Act.report (h := ⟨op, ms, q, b⟩) text hp hf hs ho (k.undropped ho) hi ht
+  exact (Act.report (h := ⟨op, ms, q, b⟩) text hd hp hf hs ho (k.undropped ho) hi ht
     (by simpa [hi] using hb)).one
 
-theorem walk_receive {op : Nat} {ms : List Msg} {b : Option Nat} {how : Receive}
+theorem walk_receive {op : Nat} {ms : List Msg} {how : Receive}
     (hi : i = .receive op how) :
-    Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.receive op how) none := by
+    Acts i 0 0 s (some ⟨op, ms, q, none⟩) (s.receive op how) none := by
   unfold receive
   have hr : s.refuses how = none →
       s.phase = .running ∧ (how ≠ .take → s.failed = false ∧ s.stop = none) := by
@@ -254,10 +255,11 @@ theorem walk_receive {op : Nat} {ms : List Msg} {b : Option Nat} {how : Receive}
           simp [hm.2.2.1] at h1
     by_cases h2 : s.keepsInterrupt = true
     · simp only [h1, h2, ite_true, Bool.false_eq_true, ite_false]
-      exact (Act.wait (h := ⟨op, ms, q, b⟩) .ready (hw ▸ hi) hp hf.1 hf.2
+      exact (Act.wait (h := ⟨op, ms, q, none⟩) .ready (hw ▸ hi) hp hf.1 hf.2
         (.inr ⟨rfl, by simpa using h1, h2⟩)).one
     · simp only [h1, h2, ite_true, Bool.false_eq_true, ite_false]
-      exact (Act.rest hp (by simpa using h1) (by simpa using h2)).one.then
+      exact (Act.rest hp (by simpa using h1) (by simpa using h2)
+        (by rintro x ⟨⟩; exact hw ▸ hi)).one.then
         (walk_receiveQueued hi hp (fun _ => hf) fun hm => by
           have := hm.2.2.2
           simp [rest, forgetInterrupt, keepsInterrupt] at this)

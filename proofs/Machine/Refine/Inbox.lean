@@ -178,7 +178,7 @@ theorem report_to_waits (f : Fit past (View.state past g out) none 4)
     (by intro it st hn _; simp [kernel.inbox.State.report_to_waits_loop.body, hn])
     (by
       rintro it it' g1 x xs hn ⟨t, f1, h1, h2, h3, h4⟩
-      obtain ⟨a, c'⟩ := State.walk_reportToWait (i := .deliver) f1.good h1 (h2 (by simp))
+      obtain ⟨a, c'⟩ := State.walk_reportToWait (i := .deliver) rfl f1.good h1 (h2 (by simp))
       have small : Small g1 out 4 := by
         refine Room.small (past := past) (h := none) ?_ ?_
         · have := f1.room
@@ -228,8 +228,8 @@ theorem take_delivery (op : U64) (hp : g.phase = .Running) (ht : g.taken.val < g
   have hl := f.small.lists
   obtain ⟨t, h1, h2⟩ := ok_of_spec (U64.add_spec (x := g.taken) (y := 1#u64) (by scalar_tac))
   obtain ⟨w, h3, -, h4⟩ := tell (past := past) (out := out) op (.Ok (.Took t)) (by omega)
-  have f0 := f.free (Act.takeDelivery (i := .deliver) (h := ⟨op.val, ms, none, none⟩)
-    (by simp [hp]) (by simpa using ht)).one
+  have f0 := f.free (Act.takeDelivery (i := .receive op.val .take) (h := ⟨op.val, ms, none, none⟩)
+    rfl (by simp [hp]) (by simpa using ht)).one
   obtain ⟨⟨g', w'⟩, h5, u, kept, f1, h6, -, -, h7, h8⟩ := over_vec
     (fun it (st : kernel.State × alloc.vec.Vec io.Effect) => (it, st.1, st.2)) id
     (body := fun (it, g, w) => kernel.inbox.State.take_delivery_loop.body it g w)
@@ -324,7 +324,8 @@ theorem receive_queued (op : U64) (how : io.Receive) (hp : g.phase = .Running)
 
 /-- Work that ends without a report is at rest, or goes on. -/
 theorem walk_endWork {i : Input} {s t : State} {op : Nat} (hp : s.phase = .running)
-    (he : s.endWork op = (false, t)) : Acts i 0 0 s h t h ∧ t.phase = .running := by
+    (hh : ∀ x, h = some x → i = .receive x.op .ready) (he : s.endWork op = (false, t)) :
+    Acts i 0 0 s h t h ∧ t.phase = .running := by
   unfold State.endWork at he
   split at he
   · obtain rfl := (Prod.mk.inj he).2; exact ⟨.refl, hp⟩
@@ -332,7 +333,7 @@ theorem walk_endWork {i : Input} {s t : State} {op : Nat} (hp : s.phase = .runni
     · simp at he
     · obtain rfl := (Prod.mk.inj he).2
       exact ⟨(Act.rest hp (by simpa using ‹¬ s.isEngaged = true›)
-        (by simpa using ‹¬ s.keepsInterrupt = true›)).one, hp⟩
+        (by simpa using ‹¬ s.keepsInterrupt = true›) hh).one, hp⟩
 
 theorem receive (op : U64) (how : io.Receive)
     (f : Fit past (View.state past g out) (some ⟨op.val, [], none, none⟩) 4) :
@@ -353,8 +354,8 @@ theorem receive (op : U64) (how : io.Receive)
       cases b with
       | true => exact ⟨g', w, by simp, by simp⟩
       | false =>
-        obtain ⟨a, hr⟩ := walk_endWork (i := .deliver) (h := some ⟨op.val, [], none, none⟩)
-          (by simp [hp]) h5
+        obtain ⟨a, hr⟩ := walk_endWork (i := .receive op.val .ready)
+          (h := some ⟨op.val, [], none, none⟩) (by simp [hp]) (by rintro x ⟨⟩; rfl) h5
         have f' := f.free a
         have hp' : g'.phase = .Running := by
           rw [state_phase] at hr

@@ -228,7 +228,7 @@ theorem advance (f : Fit past (View.state past g out) none 5)
   have k3 := k2.acts (i := .childrenClosed) rfl Act.forgetUntold.one
   rw [← h6] at f3 k3
   obtain ⟨g4, h7, h8⟩ := report_to_waits (f3.le (by omega : 4 ≤ 5)) k3.calm
-  have f4 := f3.free (walk_reportToWaits (i := .deliver) k3)
+  have f4 := f3.free (walk_reportToWaits (i := .deliver) rfl k3)
   rw [← h8] at f4
   obtain ⟨g5, o5, h9, h10⟩ := begin_pending (f4.le (by omega : 4 ≤ 5))
   have f5 := f4.free (walk_begins (i := .deliver) rfl (View.state past g4 o2).pending [] f4.good
@@ -263,7 +263,7 @@ theorem advance (f : Fit past (View.state past g out) none 5)
           obtain ⟨g6, o6, h12, h13⟩ := rest (past := past) (f5.small.le (by omega))
           refine ⟨g6, o6, by simp [h12], by simp [h13], ?_⟩
           have hp := f5.good.sound.waited fun h => by rw [waitsForInput, h] at hw; simp at hw
-          have := f5.free (Act.one (Act.rest (i := .deliver) hp he hk))
+          have := f5.free (Act.one (Act.rest (i := .deliver) hp he hk (by simp)))
           rw [← h13] at this
           exact this.small.le (by omega)
   unfold kernel.write.State.advance State.advance

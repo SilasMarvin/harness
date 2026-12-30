@@ -314,7 +314,7 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     | push _ hc => exact ⟨_, all_give hc⟩
     | checkpoint hc => exact ⟨_, by simp only [Write.entries, List.map_cons, St.all, hc]; rfl⟩
     | reply _ hc => exact ⟨_, by simp only [Write.entries, List.map_cons, St.all, hc]; rfl⟩
-  case report x text _ hp hf _ ho _ hx ht =>
+  case report x text _ _ hp hf _ ho _ hx ht =>
     refine q.adds k hf (quiet (.inl hp) (by simp [ho, ending]) (none_of ho)) (none_of ho) ?_
     exact (report_legal x _ text hn (q.noted x hx) ht).imp fun _ h => h.1
   case answerOpen op max _ _ _ _ _ _ _ =>
@@ -367,7 +367,7 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     refine ⟨last, c, r.sub ?_⟩
     simp only [mem_lessWrite]
     grind
-  case refusedStart after op next e _ _ _ _ =>
+  case refusedStart after op next e _ _ _ _ _ =>
     have hw : s.writing = some ⟨after, next⟩ := ‹_›
     have hx : next = .spawned op ∨ next = .resumed op := ‹_›
     have hs : next.isStart = true := by rcases hx with h | h <;> rw [h] <;> rfl

@@ -119,7 +119,7 @@ theorem walk_loseRest (hi : i.fails = true ∨ i = .deliver) (hf : s.failed = tr
   have hc : (t.abort .cancelled).canBeInterrupted = false := by
     simp [canBeInterrupted, (abort_same (s := t) .cancelled).2.1, h2]
   have b := ((a.then (walk_abort (.inr ⟨rfl, .inl h2⟩))).then (Act.forgetInterrupts hc).one).then
-    (Act.endWaits (s := (t.abort .cancelled).forgetInterrupts) .journal hc rfl).one
+    (Act.endWaits (s := (t.abort .cancelled).forgetInterrupts) .journal hc rfl rfl).one
   have keep : ((((t.abort .cancelled).forgetInterrupts).endWaits .journal).queue = [] ∧
       (((t.abort .cancelled).forgetInterrupts).endWaits .journal).failed = true ∧
       (((t.abort .cancelled).forgetInterrupts).endWaits .journal).writing = none) := by
@@ -386,7 +386,8 @@ structure Tells (s : State) : Prop where
   closed : s.inboxClosed = true
   failed : s.failed = false
   stop : s.stop = none
-  op : s.interrupt.isSome ∧ s.op = .none ∨ s.interrupt = none ∧ ∃ x, s.op = .reporting x
+  op : s.interrupt.isSome ∧ s.op = .none ∨
+    s.interrupt = none ∧ s.telling ≠ [] ∧ ∃ x, s.op = .reporting x
 
 theorem Good.tells (k : Good s) (hw : s.waits ≠ []) (h1 : s.keepsInterrupt = true)
     (h2 : s.op = .none) : Tells s := by
@@ -400,30 +401,33 @@ theorem Good.tells (k : Good s) (hw : s.waits ≠ []) (h1 : s.keepsInterrupt = t
     hp, and_true] at hc
   exact ⟨hp, h1.1, hc.2, hc.1, .inl ⟨h1.2, h2⟩⟩
 
-theorem walk_reportToWait {w : Wait} {ws : List Wait} {t : State} (k : Fair t)
+theorem walk_reportToWait (hd : i.drops = false) {w : Wait} {ws : List Wait} {t : State}
+    (k : Fair t)
     (hw : t.waits = w :: ws) (c : Tells t) :
     Acts i 0 0 t none { t.reportToWait w with waits := ws } none ∧
       Tells { t.reportToWait w with waits := ws } := by
   obtain ⟨hp, hi, hf, hs, ho⟩ := c
   constructor
-  · have a := Act.takeWait (i := i) hw hp hi (ho.imp_right (·.2))
+  · have a := Act.takeWait (i := i) hw hp hi (ho.imp_right (·.2.2))
     have ka := k.act a
     rw [← reportToWait_waits]
     refine a.one.then ?_
     unfold reportToWait
-    rcases ho with ⟨h1, h2⟩ | ⟨h1, x, h2⟩
+    rcases ho with ⟨h1, h2⟩ | ⟨h1, ht, x, h2⟩
     · rw [ite_eq_left h1]
-      exact walk_report ka.sound hp hf hs h2 h1 (by simp) (.inl rfl)
+      exact walk_report ka.sound hd hp hf hs h2 h1 (by simp) (.inl rfl)
     · rw [ite_eq_right (by simp [h1])]
-      exact (Act.tellAlso (s := { t with waits := ws }) (h := ⟨w.op, [], none, none⟩) hp hf hs h2
-        (.inl rfl)).one
-  · rcases ho with ⟨h1, h2⟩ | ⟨h1, x, h2⟩
+      exact (Act.tellAlso (s := { t with waits := ws }) (h := ⟨w.op, [], none, none⟩) hd hp hf hs
+        h2
+        (.inl ⟨rfl, h1, ht⟩)).one
+  · rcases ho with ⟨h1, h2⟩ | ⟨h1, ht, x, h2⟩
     · obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp h1
       constructor <;> simp [reportToWait, report, hx, enqueue, hp, hi, hf, hs]
     · constructor <;> simp [reportToWait, h1, h2, hp, hi, hf, hs]
 
 /-- The waits learn of the interrupt one by one. -/
-theorem walk_reportToEach (ws : List Wait) {t : State} (k : Fair t) (hw : t.waits = ws)
+theorem walk_reportToEach (hd : i.drops = false) (ws : List Wait) {t : State}
+    (k : Fair t) (hw : t.waits = ws)
     (c : ws ≠ [] → Tells t) :
     Acts i 0 0 t none (ws.foldl reportToWait { t with waits := [] }) none := by
   induction ws generalizing t with
@@ -432,15 +436,16 @@ theorem walk_reportToEach (ws : List Wait) {t : State} (k : Fair t) (hw : t.wait
     rw [List.foldl_nil, this]
     exact .refl
   | cons w ws ih =>
-    obtain ⟨a, c'⟩ := walk_reportToWait (i := i) k hw (c (by simp))
+    obtain ⟨a, c'⟩ := walk_reportToWait hd k hw (c (by simp))
     rw [List.foldl_cons, reportToWait_waits]
     exact a.then (ih (k.acts a) rfl fun _ => c')
 
-theorem walk_reportToWaits (k : Good s) : Acts i 0 0 s none s.reportToWaits none := by
+theorem walk_reportToWaits (hd : i.drops = false) (k : Good s) :
+    Acts i 0 0 s none s.reportToWaits none := by
   unfold reportToWaits
   split
   · rename_i h
-    exact walk_reportToEach s.waits k.toFair rfl fun hw => k.tells hw h.1 h.2
+    exact walk_reportToEach hd s.waits k.toFair rfl fun hw => k.tells hw h.1 h.2
   · exact .refl
 
 theorem walk_advance (hi : i.goesOn = true) (k : Good s) : Acts i 2 0 s none s.advance none := by
@@ -448,7 +453,7 @@ theorem walk_advance (hi : i.goesOn = true) (k : Good s) : Acts i 2 0 s none s.a
   have k2 := k1.acts (i := .childrenClosed) rfl (walk_dispatch rfl k1.toFair)
   have k3 := k2.acts (i := .childrenClosed) rfl Act.forgetUntold.one
   have a := (((walk_finishResume (i := i) (s := s)).then (walk_dispatch hi k1.toFair)).then
-    Act.forgetUntold.one).then (walk_reportToWaits k3)
+    Act.forgetUntold.one).then (walk_reportToWaits (Input.goesOn_drops hi) k3)
   have d := a.then (walk_begins hi
     s.finishResume.dispatch.forgetUntold.reportToWaits.pending [] (k.toFair.acts a) (by simp))
   unfold advance
@@ -469,7 +474,7 @@ theorem walk_advance (hi : i.goesOn = true) (k : Good s) : Acts i 2 0 s none s.a
     split
     · rename_i h
       refine d.then (Act.rest (kd.sound.waited fun hw => ?_) (by simpa using h.1)
-        (by simpa using h.2.2)).one
+        (by simpa using h.2.2) (by simp)).one
       simp [waitsForInput, hw] at h
     · exact d
   replace empty : ∀ v, v = (if ¬ t.isEngaged ∧ t.waitsForInput ∧ ¬ t.keepsInterrupt then t.rest
@@ -545,7 +550,7 @@ theorem walk_halt {cause : Cause} (h : s.stop = some cause) : Acts i 0 0 s none
   have hs : (s.abort cause).canBeInterrupted = false := by
     simp [canBeInterrupted, (abort_same cause).2.2.2, h]
   exact ((walk_abort (.inl h)).then (Act.forgetInterrupts hs).one).then
-    (Act.endWaits (s := (s.abort cause).forgetInterrupts) (.stopped cause) hs rfl).one
+    (Act.endWaits (s := (s.abort cause).forgetInterrupts) (.stopped cause) hs rfl rfl).one
 
 theorem walk_stopped {cause : Cause} (hi : i = .stop cause) (hf : s.Fresh i) :
     Acts i 2 0 s none (s.stopped cause) none := by
@@ -741,17 +746,18 @@ theorem walk_writeFailed {refused : Bool}
   rename_i w hw
   obtain ⟨after, next⟩ := w
   right
-  have stay : ∀ op e, refused = true → (next = .spawned op ∨ next = .resumed op) →
+  have stay : ∀ op e, (Reply.error e).plain = true → refused = true →
+      (next = .spawned op ∨ next = .resumed op) →
       ∃ v k n' m', Act i n' m' s none v k ∧ m' ≤ s.gives i ∧ v.writing = none ∧
         n' ≤ 2 ∧ Acts i 2 0 v k ((({ s with writing := none } : State).tell op (.error e)).over
           false) none := by
-    intro op e hr hn
-    exact ⟨_, none, 1, 0, .refusedStart e (by simp [hi, hr]) hf hw hn, by omega, rfl, by omega,
+    intro op e he hr hn
+    exact ⟨_, none, 1, 0, .refusedStart e (by simp [hi, hr]) hf hw hn he, by omega, rfl, by omega,
       Acts.refl.weaken (by omega) (by omega)⟩
   simp only
   split
-  · exact stay _ _ rfl (.inl rfl)
-  · exact stay _ _ rfl (.inr rfl)
+  · exact stay _ _ rfl rfl (.inl rfl)
+  · exact stay _ _ rfl rfl (.inr rfl)
   · rename_i h1 h2
     have l : Lost i s next { s with writing := none } :=
       .journal (by cases refused <;> simp [hi]) hf hw

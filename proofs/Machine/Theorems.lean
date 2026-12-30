@@ -10,13 +10,14 @@ import Machine.Refine.Step
 import Machine.Reports
 import Machine.Rests
 import Machine.Starts
+import Machine.Window
 
 /-!
 # The state machine keeps its promises
 
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
-`Io`, `Trace`, `Asks`, `View` and this file.
+`Io`, `Trace`, `Asks`, `Interrupts`, `View` and this file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -286,6 +287,32 @@ theorem interrupt_reported (r : Run keepParked run g) (b : Bounded (View.log run
     simp only [Refine.between_log, List.count_append] at h3 h4
     omega
 
+/-- An operation is told `Interrupted` only after the report of an interrupt is durable. It learns
+of the interrupt that cut it, or else of the one whose report was acknowledged just now. -/
+theorem interrupted_learns (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {op : Nat}
+    (e : View.log run = past ++ .effect (.reply op (.error .interrupted)) :: rest) :
+    ∃ by_, Learns past op by_ := by
+  have k := (r.model (P := State.Interrupting) b (.new _) fun _ _ k c p => p.step k.good c).2
+  exact k.ledger.spread.learnt past op rest (by simpa using e)
+
+/-- From the step that accepts the interrupt `a` until somebody is told of it, no second one is
+accepted. An interrupt of a delivery is no second one if that was taken after `a` was accepted: it
+belongs to the work that follows. The time ends too when all who were to be told were dropped; then
+nobody is told of `a` later. -/
+theorem one_interrupt (r : Run keepParked run g) (b : Bounded (View.log run))
+    {first more : List Event} {a other : Nat} (hf : Before first (View.log run))
+    (hm : Before (first ++ more) (View.log run)) (ha : NewlyAccepted first a)
+    (ho : Accepted (first ++ more) other) (untold : ¬ ToldOf (first ++ more) a)
+    (told : ToldOf (View.log run) a) :
+    other = a ∨ Accepted first other ∨ ∃ delivery note,
+      brought (View.log run) other = some (.interruptDelivery other delivery note) ∧
+        taken first < delivery := by
+  have k := (r.model (P := State.Interrupting) b (.new _) fun _ _ k c p => p.step k.good c).2
+  have h := k.exclusive.lone first more a other (by simpa using hm) (by simpa using hf) ha ho
+  simp only [Refine.between_log] at h
+  exact h.resolve_right fun h => h.elim untold fun h => h.2 told
+
 /-! ## 7. Calls -/
 
 /-- A call is started when the durable entries leave it open, and while it does not run. -/
@@ -480,6 +507,21 @@ theorem told_to_stop (r : Run keepParked run g) (b : Bounded (View.log run))
         (State.chains_none (by simp [idle.op]) (by simp [idle.op]) (by simp [idle.samples]) op)
     · obtain ⟨_, h⟩ := State.live_op (d := x.1) (id := x.2) (live ▸ hx)
       simp [idle.op] at h
+
+/-- After a step that leaves an interrupt accepted and unanswered, every chain and every call that
+runs was told to stop. -/
+theorem interrupt_stops (r : Run keepParked run g) (b : Bounded (View.log run)) {interrupt : Nat}
+    (h : Accepted (View.log run) interrupt) :
+    (∀ op, ChainRuns (View.log run) op → op ∈ aborted (View.log run)) ∧
+      ∀ x ∈ running (View.log run), x ∈ abortedCalls (View.log run) := by
+  obtain ⟨-, o, q, t, -⟩ := Refine.telling r b
+  obtain ⟨k, p⟩ := r.model (P := State.Interrupting) b (.new _) fun _ _ k c p => p.step k.good c
+  have hh := p.halting k.good (a := interrupt) (by simpa using h)
+  have live := o.tracked.live
+  rw [Refine.between_log] at live
+  refine ⟨fun op hr => ?_, fun x hx => ?_⟩
+  · simpa using t.aborted q.told hh (op := op) (by simpa using hr)
+  · simpa using t.abortedCalls q.told (d := x.1) (id := x.2) (live ▸ hx) (.inl hh)
 
 /-- Every call that runs for a dispatch that was dropped was told to stop, and every call that runs
 once the policy does not. -/

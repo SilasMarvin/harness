@@ -395,7 +395,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     have := sum_filter_lt hx (·.op ≠ x.op) (·.load) (by simp)
     have : 1 ≤ x.load := by unfold Sample.load; split <;> omega
     simp at *; omega
-  case dropTold op _ =>
+  case dropTold op _ _ =>
     have := length_filter_lt ‹op ∈ _›
     simp [St.without] at this ⊢; omega
   case chainEnded =>
@@ -403,7 +403,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
       rcases ‹_ ∨ _› with h | h <;> simp only [h, Op.load] <;> split <;> omega
     simp only [show Op.none.load = 0 from rfl]
     simp; omega
-  case dropWaiting op _ _ =>
+  case dropWaiting op _ _ _ =>
     have h1 := List.length_filter_le (fun x : Wait => decide (x.op ≠ op)) s.waits
     have h2 := sum_filter_le (s.pending.map (Pending.drop op))
       (fun p => !p.dropped || isDispatch p.request) (·.load)
@@ -471,7 +471,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     have := List.length_filter_le (fun x => decide (x ≠ op)) s.roused
     simp only [St.without]
     omega
-  case tellLate x _ _ _ _ _ _ =>
+  case tellLate x _ _ _ _ _ _ _ =>
     have := List.length_filter_le (fun y => decide (y ≠ x)) s.untold
     simp only [St.without, Bool.false_eq_true, ite_false, ite_true, Event.load]
     omega

@@ -26,7 +26,7 @@ theorem phase_finishing (a : Act i n m s h s' h') (k : Sound s) (hp : s.phase = 
       List.map_nil, closes_append]
     refine ⟨by grind, by grind, .inl fun t ht => ?_⟩
     cases t <;> grind [Then.isRecord, Then.isStart, Then.isEnd, ending, List.countP_eq_zero]
-  case dropWaiting op _ _ =>
+  case dropWaiting op _ _ _ =>
     have h1 : ∀ p ∈ (s.pending.map (Pending.drop op)).filter
         (fun p => !p.dropped || isDispatch p.request), p.dropped = true := by
       intro p hp

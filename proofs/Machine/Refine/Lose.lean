@@ -216,7 +216,7 @@ theorem lose_rest (hf : g.failed = true) (hw : g.writing = none)
   rw [← h6] at f3
   obtain ⟨g4, o4, h7, h8⟩ := end_waits (past := past) (g := g3) (out := o3) .Journal
     (by have := f3.small.lists; omega)
-  have f4 := f3.free (Act.endWaits (i := .deliver) .journal (by rw [h6]; exact c2) rfl).one
+  have f4 := f3.free (Act.endWaits (i := .deliver) .journal (by rw [h6]; exact c2) rfl rfl).one
   rw [show Error.journal = View.error .Journal from rfl, ← h8] at f4
   have hm : ((((View.state past g out).queue.foldl (fun (s : State) w => s.unwritten w.next)
       { View.state past g out with queue := [] }).abort .cancelled).forgetInterrupts).endWaits
