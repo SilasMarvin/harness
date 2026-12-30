@@ -11,6 +11,7 @@ import Machine.Reports
 import Machine.Rests
 import Machine.Starts
 import Machine.Unreported
+import Machine.Wakes
 import Machine.Window
 
 /-!
@@ -480,6 +481,25 @@ theorem nothing_stalls (r : Run keepParked run g) (b : Bounded (View.log run))
         exact ⟨_, by simpa using h, .inl ⟨how, rfl⟩⟩
       · obtain ⟨i, h, h'⟩ := o.interrupts op hi
         exact ⟨i, by simpa using h, .inr h'⟩
+
+/-- No wakeup is lost. A `Receive` that has no answer after a step is a wait, `Ready` or `Peek`, and
+waits for one of two reasons:
+
+- the inbox is open, and everything that was queued was taken, or
+- the inbox is closed, an interrupt is accepted, and the driver still owes something: the wait is
+  told of the interrupt once a dropped operation has settled, or once the report is durable.
+
+So once the driver has answered all it was asked for, only the first is left. -/
+theorem no_lost_wakeup (r : Run keepParked run g) (b : Bounded (View.log run)) {op : Nat}
+    {how : Receive} (hb : brought (View.log run) op = some (.receive op how))
+    (ha : op ∈ admitted (View.log run)) (hr : op ∉ replies (View.log run)) :
+    how ≠ .take ∧
+      ((.input .closeInbox ∉ View.log run ∧ taken (View.log run) = queued (View.log run)) ∨
+        how = .ready ∧ .input .closeInbox ∈ View.log run ∧
+          (∃ interrupt, Accepted (View.log run) interrupt) ∧ ¬ Answered.All (View.log run)) := by
+  obtain ⟨k, p⟩ := r.model (P := State.Wakes) b (.new _) fun _ _ k c p => p.step k.good c
+  simpa using p.waits k.good (op := op) (how := how) (by simpa using hb) (by simpa using ha)
+    (by simpa using hr)
 
 /-- No chain and no call starts once a stop is recorded or a write has failed. -/
 theorem nothing_starts (r : Run keepParked run g) (b : Bounded (View.log run))

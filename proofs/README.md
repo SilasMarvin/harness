@@ -68,6 +68,7 @@ which is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean).
 | The calls that run at any time are of one dispatch, and no more than its `max`, or one if that is 0. Parked calls count. They start in the order of their tool uses, with none left out and none twice | `calls_limited`, `calls_in_order` |
 | Deliveries are numbered from 1 as they are queued and are taken in that order, each once. `Ready` is said only while one is there to take | `deliveries_in_order` |
 | Once the driver has answered all it was asked for and the policy has returned, the agent never wrote anything or is over. While the policy runs, only one that waits for input and interrupts not yet reported lack an answer, and after a stop none | `nothing_stalls` |
+| No wakeup is lost. A `Receive` without an answer waits on an open inbox, and all that was queued was taken, or it is a `Ready` that is to be told of an accepted interrupt, and the driver still owes something | `no_lost_wakeup` |
 | After a stop or a failed write no chain and no call starts | `nothing_starts` |
 | After a stop or a failed write every chain and call that runs has been told to stop, and so has every call of a dropped dispatch and of a policy that has returned. The same holds while an accepted interrupt has no answer. Each is told once, while it runs, with the cause that is recorded if one is | `told_to_stop`, `interrupt_stops`, `dropped_told`, `told_once` |
 | After a stop the kernel asks for a bounded number of things: at most 26 for each input before it, one for each call that runs, and one for each operation or record that is requested later | `asks_bounded` |
@@ -143,6 +144,7 @@ reaches it.
 | `Machine/Ledger.lean`, `Machine/Window.lean` | What a step keeps of that, and that one interrupt is accepted at a time |
 | `Machine/Placed.lean`, `Machine/Excused.lean`, `Machine/Ignored.lean` | Which input brought each ticket that the state holds, and why an accepted interrupt is answered `Ignored` |
 | `Machine/Landed.lean`, `Machine/Unreported.lean` | Why the policy is between the two operations of a step, and what a wait for input is told while an interrupt is accepted |
+| `Machine/Wakes.lean` | Why a wait has no answer yet |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 
