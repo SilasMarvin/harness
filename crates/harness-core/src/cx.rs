@@ -576,7 +576,7 @@ impl Cx {
             answers: None,
             scope: scope.id(),
             stop: stop.clone(),
-            tool_depth: if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 },
+            tool_depth: if self.call_id.is_some() { self.tool_depth + 1 } else { 0 },
             ..self.clone()
         };
         let origin =

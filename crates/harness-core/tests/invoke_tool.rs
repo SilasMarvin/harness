@@ -634,6 +634,35 @@ async fn an_invoked_call_returns_once_its_sub_agents_have_finished() {
     assert_eq!(answer.text(), "true");
 }
 
+/// Runs `program`, which calls `relay`, which calls `echo`.
+fn nested_programs() -> (Arc<ToolSet>, Value) {
+    let echo = Arc::new(ToolSet::new(vec![Arc::new(EchoTool)]).unwrap());
+    let relay = Arc::new(ToolSet::new(vec![Arc::new(Relay(echo))]).unwrap());
+    let program = Arc::new(ToolSet::new(vec![Arc::new(Program(relay))]).unwrap());
+    (program, json!({"tool": "relay", "input": {"text": "x"}}))
+}
+
+#[tokio::test]
+async fn a_tool_a_policy_calls_makes_calls_one_deeper_than_its_own() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let calls = Arc::new(Calls::default());
+    let runs_program = common::policy(|session| {
+        let cx = session.cx().clone();
+        Box::pin(async move {
+            let (tools, input) = nested_programs();
+            let value = cx.invoke_tool(tools, "program", input).await;
+            Ok(Arc::new(Message::assistant(value.expect("the calls succeed").to_string())))
+        })
+    });
+    let agent =
+        Agent::new(Arc::new(ScriptedProvider::new([])), runs_program).layer_tool(calls.clone());
+    harness.spawn(agent).execute().await.unwrap().join().await.unwrap();
+    harness.shutdown().await;
+    let calls = calls.0.lock().unwrap().clone();
+    let depths: Vec<_> = calls.iter().map(|call| (call.name.as_str(), call.depth)).collect();
+    assert_eq!(depths, [("program", 0), ("relay", 1), ("echo", 2)]);
+}
+
 /// What a layer did in a call of one kind: the depth and the tool use that the tool it called saw,
 /// and the answer to its request.
 #[derive(Clone, Debug, PartialEq)]
