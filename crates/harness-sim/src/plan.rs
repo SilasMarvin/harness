@@ -230,6 +230,8 @@ pub enum Move {
     StepAndWatch(Micros),
     /// Take a delivery if one comes in time, and append it.
     Receive(Micros),
+    /// Take a delivery if one comes in time, and discard it.
+    Discard(Micros),
     PushUser,
     PushOrphanResult,
     PushEmptyResults,
@@ -645,6 +647,7 @@ impl Generator {
             10 => Move::CallSampleDispatch,
             11 => Move::Sample(1 + self.rng.below(2)),
             12 => Move::StepAndWatch(self.time()),
+            13 if self.rng.one_in(3) => Move::Discard(self.time()),
             13..=15 => Move::Receive(self.time()),
             16 | 17 => Move::PushUser,
             18 if self.rng.one_in(4) => Move::PushOrphanResult,

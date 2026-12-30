@@ -7,6 +7,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use harness_core::AgentId;
 use harness_core::Cx;
+use harness_core::Delivery;
 use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::InboxReservation;
@@ -24,6 +25,7 @@ use crate::plan::Act;
 use crate::plan::Call;
 use crate::plan::Micros;
 use crate::plan::To;
+use crate::world::Held;
 use crate::world::Outcome;
 use crate::world::Stopping;
 use crate::world::What;
@@ -48,6 +50,8 @@ pub struct Actor {
     pub cx: Option<Cx>,
     /// The call of a tool or of middleware it acts in.
     pub call: Option<u64>,
+    /// It acts on a task of its own.
+    pub apart: bool,
 }
 
 /// Why an actor stops before its last act.
@@ -79,11 +83,11 @@ impl Drop for Waiting<'_> {
 
 impl Actor {
     pub fn client(world: Arc<World>, runtime: usize) -> Self {
-        Self { world, runtime, cx: None, call: None }
+        Self { world, runtime, cx: None, call: None, apart: false }
     }
 
     pub fn holding(world: Arc<World>, runtime: usize, cx: Cx) -> Self {
-        Self { world, runtime, cx: Some(cx), call: None }
+        Self { world, runtime, cx: Some(cx), call: None, apart: false }
     }
 
     pub async fn all(&self, acts: &[Act]) -> Result<(), Halt> {
@@ -102,13 +106,15 @@ impl Actor {
                 Act::Wait(micros) => self.world.wait(*micros).await,
                 Act::Record | Act::Emit => {
                     let Some(cx) = &self.cx else { return Ok(()) };
-                    let mark = Mark { number: self.world.number() };
+                    let (agent, number) = (cx.agent_id(), self.world.number());
+                    let mark = Mark { number };
                     if matches!(act, Act::Emit) {
                         let _ = cx.emit(&mark);
+                        self.world.saw(What::Emitted { agent, number });
                         return Ok(());
                     }
                     let ok = cx.record(&mark).await.is_ok();
-                    self.world.saw(What::Recorded { agent: cx.agent_id(), ok });
+                    self.world.saw(What::Recorded { agent, number, ok });
                 }
                 Act::Send(to) => self.send(*to),
                 Act::Request { to, wait } => self.request(*to, *wait).await,
@@ -146,11 +152,15 @@ impl Actor {
                     let tools = Arc::new(ToolSet::new(vec![tool]).expect("one tool"));
                     let call = Call { acts: acts.clone(), ..Call::default() };
                     let input = serde_json::to_value(call).expect("a call is JSON");
-                    let _ = self.world.until(None, cx.invoke_tool(tools, "act", input)).await;
+                    let invoked = cx.invoke_tool(tools, "act", input);
+                    if let Some(result) = self.world.until(None, invoked).await {
+                        let result = result.map(|v| v.to_string()).map_err(|e| e.to_string());
+                        self.world.saw(What::Invoked { agent: cx.agent_id(), result });
+                    }
                 }
                 Act::HoldToken => self.hold_token(),
                 Act::Background(acts) => {
-                    let (actor, acts) = (self.clone(), acts.clone());
+                    let (actor, acts) = (Actor { apart: true, ..self.clone() }, acts.clone());
                     let caught = async move {
                         let acts = std::panic::AssertUnwindSafe(actor.all(&acts));
                         let _ = acts.catch_unwind().await;
@@ -199,21 +209,30 @@ impl Actor {
         }
     }
 
+    /// The id it sends as.
+    fn id(&self) -> AgentId {
+        self.cx.as_ref().map_or_else(|| self.endpoint().id(), Cx::agent_id)
+    }
+
     fn token(&self) -> String {
         format!("m{}", self.world.number())
     }
 
     fn send(&self, to: To) {
-        let Some(to) = self.agent(to) else { return };
-        let token = self.token();
-        let (content, endpoint) = (text_content(token.clone()), self.endpoint());
-        let (sent, from) = match &self.cx {
-            Some(cx) => (cx.send(to, content), cx.agent_id()),
-            None => (self.world.sim().hot(|| endpoint.send(to, content)), endpoint.id()),
-        };
-        if sent.is_ok() {
-            self.world.saw(What::Sent { token, to, from });
+        if let Some(to) = self.agent(to) {
+            self.send_to(to);
         }
+    }
+
+    fn send_to(&self, to: AgentId) {
+        let (runtime, token) = (self.runtime, self.token());
+        let (content, endpoint) = (text_content(token.clone()), self.endpoint());
+        self.world.saw(What::Sending { runtime, token: token.clone(), to, from: self.id() });
+        let sent = match &self.cx {
+            Some(cx) => cx.send(to, content),
+            None => self.world.sim().hot(|| endpoint.send(to, content)),
+        };
+        self.world.saw(What::Sent { token, ok: sent.is_ok() });
     }
 
     async fn request(&self, to: To, wait: Option<Micros>) {
@@ -221,7 +240,10 @@ impl Actor {
         let token = self.token();
         let (content, endpoint) = (text_content(token.clone()), self.endpoint());
         let timeout = wait.map_or(Duration::MAX, Duration::from_micros);
-        self.world.saw(What::Requesting { token: token.clone(), to });
+        let blocks = self.cx.is_some() && !self.apart;
+        let (runtime, from) = (self.runtime, self.id());
+        let requesting = What::Requesting { runtime, token: token.clone(), to, from, wait, blocks };
+        self.world.saw(requesting);
         let dropped = What::Answered { token: token.clone(), result: Outcome::Dropped };
         let waiting = Waiting { world: &self.world, dropped: Some(dropped) };
         let request = async {
@@ -255,7 +277,10 @@ impl Actor {
         let agent = agent::agent(world, self.runtime, entry, &label, plan.instructions);
         let parent = self.cx.as_ref().map(Cx::agent_id);
         let lifetime = if self.cx.is_some() { lifetime } else { Lifetime::Detached };
-        let spawn = world.saw(What::Spawning { label, parent, lifetime, call: self.call });
+        let messages = agent::seed(world, plan.seed);
+        let instructions = plan.instructions.map(agent::instructions);
+        let seed = instructions.into_iter().chain(messages.clone()).collect();
+        let spawn = world.saw(What::Spawning { label, parent, lifetime, call: self.call, seed });
         let dropped = What::Spawned { spawn, result: Outcome::Dropped };
         let waiting = Waiting { world, dropped: Some(dropped) };
         let execute = async {
@@ -270,8 +295,9 @@ impl Actor {
                 (None, Some(harness)) => harness.spawn(agent),
                 (None, None) => unreachable!("a client spawns through a harness"),
             };
-            builder = builder.seed(agent::seed(world, plan.seed));
+            builder = builder.seed(messages);
             if let Some(reservation) = &reservation {
+                self.send_to(reservation.id());
                 builder = builder.inbox(reservation);
             }
             builder.execute().await
@@ -285,7 +311,7 @@ impl Actor {
         };
         let id = handle.id();
         waiting.ended(What::Spawned { spawn, result: Outcome::Ok(id) });
-        world.with(|w| w.handles.push((self.runtime, handle)));
+        world.with(|w| w.handles.push(Held { start: spawn, handle }));
         self.reach(self.runtime, id);
         Some(id)
     }
@@ -303,17 +329,20 @@ impl Actor {
         let label = world.name(id);
         let instructions = instructions.or(world.plan.agents[entry].instructions);
         let agent = agent::agent(world, runtime, entry, &label, instructions);
-        let resume = world.saw(What::Resuming { runtime, agent: id });
+        let instructions = instructions.map(|version| agent::instructions(version).text());
+        let prompt = prompt.then(|| format!("prompt {}", world.number()));
+        let resuming = What::Resuming { runtime, agent: id, instructions, prompt: prompt.clone() };
+        let resume = world.saw(resuming);
         let dropped = What::Resumed { resume, result: Outcome::Dropped };
         let waiting = Waiting { world, dropped: Some(dropped) };
         let mut builder = harness.resume(id, agent);
-        if prompt {
-            builder = builder.prompt(format!("prompt {}", world.number()));
+        if let Some(prompt) = prompt {
+            builder = builder.prompt(prompt);
         }
         let result = match world.until(give_up, builder.execute()).await {
             None => return,
             Some(Ok(handle)) => {
-                world.with(|w| w.handles.push((runtime, handle)));
+                world.with(|w| w.handles.push(Held { start: resume, handle }));
                 Outcome::Ok(())
             }
             Some(Err(error)) => Outcome::Err(error),
@@ -354,26 +383,27 @@ impl Actor {
 
     async fn abandon(&self, id: AgentId) {
         let Some(harness) = self.world.harness(self.runtime) else { return };
+        let runtime = self.runtime;
+        let abandon = self.world.saw(What::Abandoning { runtime, agent: id });
         let result = match self.world.until(None, harness.abandon(id)).await {
             None => Outcome::Dropped,
             Some(Ok(_)) => Outcome::Ok(()),
             Some(Err(error)) => Outcome::Err(error),
         };
-        self.world.saw(What::Abandoned { agent: id, result });
+        self.world.saw(What::Abandoned { abandon, agent: id, result });
     }
 
     async fn join(&self, id: AgentId, wait: Micros) {
-        let handle = self.world.with(|w| {
-            w.handles.iter().rev().find(|(_, handle)| handle.id() == id).map(|(_, h)| h.clone())
-        });
-        let Some(handle) = handle else { return };
-        let joined = self.world.until(Some(wait), handle.join()).await;
-        let name = self.world.name(id);
-        self.world.note(|| match joined {
-            None => format!("join of {name} given up"),
-            Some(Ok(_)) => format!("joined {name}"),
-            Some(Err(error)) => format!("joined {name}: {error}"),
-        });
+        let handle = self
+            .world
+            .with(|w| w.handles.iter().rev().find(|held| held.handle.id() == id).cloned());
+        let Some(Held { start, handle }) = handle else { return };
+        match self.world.until(Some(wait), handle.join()).await {
+            Some(result) => {
+                self.world.saw(What::Joined { agent: id, start, result });
+            }
+            None => self.world.note(|| format!("join of {} given up", self.world.name(id))),
+        }
     }
 
     /// Hands the call's token to a task that looks at it once the call has ended.
@@ -395,22 +425,37 @@ impl Actor {
     }
 }
 
+/// Notes that `agent` received `delivery`.
+pub fn took(world: &World, agent: AgentId, delivery: &Delivery) {
+    world.saw(What::Took {
+        agent,
+        token: delivery.text(),
+        from: delivery.from(),
+        request: delivery.is_request(),
+        withdrawn: delivery.is_withdrawn(),
+    });
+}
+
 /// Answers the requests that come to `endpoint` until its inbox closes: some at once, some after
 /// a time a request may also give up after, and some never.
-pub async fn answer_requests(world: Arc<World>, endpoint: Arc<Endpoint>) {
+pub async fn answer_requests(world: Arc<World>, runtime: usize, endpoint: Arc<Endpoint>) {
     loop {
         let delivery = match endpoint.recv().await {
             Ok(delivery) => delivery,
-            Err(Error::Closed) => return,
+            Err(Error::Closed) => {
+                world.saw(What::EndpointClosed { runtime });
+                return;
+            }
             Err(error) => {
                 world.note(|| format!("the clients' endpoint failed: {error}"));
                 return;
             }
         };
+        let token = delivery.text();
+        took(&world, endpoint.id(), &delivery);
         if !delivery.is_request() {
             continue;
         }
-        let token = delivery.text();
         let wait = match crate::rng::hash_str(&token) % 5 {
             0 => 0,
             1 | 2 => 10,

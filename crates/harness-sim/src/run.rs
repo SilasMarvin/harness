@@ -37,9 +37,11 @@ use crate::sched::End;
 use crate::sched::Schedule;
 use crate::sched::Sim;
 use crate::sched::quiet;
+use crate::world::Held;
 use crate::world::Live;
 use crate::world::Owned;
 use crate::world::Runtime;
+use crate::world::SMALL;
 use crate::world::What;
 use crate::world::World;
 
@@ -93,6 +95,8 @@ pub fn run(plan: &Plan) -> Run {
         Some(End::Done | End::Crashed) => probe(&world, now),
         _ => Vec::new(),
     };
+    // A panic from here on is a bug of the checks, and says where.
+    let _ = std::panic::take_hook();
     let violations = world.with(|w| check::all(plan, w, &ends, &panics, &probes));
     Run { world, violations, points }
 }
@@ -106,17 +110,19 @@ fn leave(world: &World) {
 /// Starts `runtimes` runtimes that share the journal.
 fn start(world: &Arc<World>, runtimes: usize) {
     for runtime in 0..runtimes {
-        let journal = SimJournal { world: world.clone(), runtime };
-        let harness = Harness::builder(Arc::new(journal)).executor(Arc::new(world.sim())).build();
+        let journal = Arc::new(SimJournal { world: world.clone(), runtime });
+        let held = Arc::downgrade(&journal);
+        let harness = Harness::builder(journal).executor(Arc::new(world.sim())).build();
         let endpoint = Arc::new(harness.endpoint());
         let events = harness.subscribe(NonZeroUsize::new(100_000).expect("not 0"));
+        let small = harness.subscribe(NonZeroUsize::new(SMALL).expect("not 0"));
         let harness = Some(Owned::new(harness, world.clone(), runtime));
         world.with(|w| {
             w.names.insert(endpoint.id(), "clients".into());
-            w.runtimes.push(Runtime::new(harness, endpoint.clone()));
+            w.runtimes.push(Runtime::new(harness, endpoint.clone(), held));
         });
-        world.sim().spawn_task(act::answer_requests(world.clone(), endpoint));
-        world.sim().spawn_task(receive(world.clone(), runtime, events));
+        world.sim().spawn_task(act::answer_requests(world.clone(), runtime, endpoint));
+        world.sim().spawn_task(receive(world.clone(), runtime, events, small));
     }
 }
 
@@ -162,23 +168,46 @@ async fn process(world: Arc<World>, phase: usize) {
     for runtime in 0..runtimes {
         let harness = world.harness(runtime);
         let live = harness.map_or(0, |h| quiet(|| h.live_agents().len()));
-        world.saw(What::Quiet { runtime, unfinished: sim.unfinished(), live });
+        let journal = world.with(|w| w.runtimes[runtime].journal.strong_count() > 0);
+        world.saw(What::Quiet { runtime, unfinished: sim.unfinished(), live, journal });
     }
     let handles = world.with(|w| w.handles.clone());
-    for (_, handle) in handles {
-        let usage = quiet(|| handle.usage());
-        let (model_calls, input_tokens) = (usage.model_calls, usage.tokens.input_tokens);
-        world.saw(What::Used { agent: handle.id(), model_calls, input_tokens });
+    for Held { start, handle } in handles {
+        let agent = handle.id();
+        world.saw(match quiet(|| handle.join().now_or_never()) {
+            Some(result) => What::Joined { agent, start, result },
+            None => What::Unjoined { agent },
+        });
+        let (usage, tree) = quiet(|| (handle.usage(), handle.usage_with_descendants()));
+        let snapshot = quiet(|| handle.snapshot());
+        world.saw(What::Used {
+            agent,
+            start,
+            model_calls: usage.model_calls,
+            input_tokens: usage.tokens.input_tokens,
+            with_descendants: tree.model_calls,
+            history: snapshot.history.clone(),
+            turn: snapshot.turn,
+        });
     }
 }
 
-/// Notes the durable events a subscription yields.
-async fn receive(world: Arc<World>, runtime: usize, mut events: harness_core::Events) {
+/// Notes the events a subscription yields, and then those that are left in a `small` one, which
+/// nothing has read before.
+async fn receive(
+    world: Arc<World>,
+    runtime: usize,
+    mut events: harness_core::Events,
+    mut small: harness_core::Events,
+) {
     while let Ok(event) = quiet_next(&mut events).await {
-        if event.is_durable() {
-            world.saw(What::Received { runtime, event });
-        }
+        world.saw(match event.is_durable() {
+            true => What::Received { runtime, event },
+            false => What::Telemetry { runtime, event },
+        });
     }
+    let events = std::iter::from_fn(|| quiet(|| small.try_recv()).ok().flatten()).collect();
+    world.saw(What::Lagging { runtime, events });
     world.saw(What::SubscriptionEnded { runtime });
 }
 

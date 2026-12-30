@@ -27,7 +27,9 @@ a debug and a release build of one commit can differ.
 - Every operation of the journal, the model, tools and `recover` has a name, such as `append a0 3`,
   and can fail, half fail, take long, hang, or have the process stop or someone stop the agent
   there. After a crash the program resumes from what the journal kept.
-- The checks are in `src/check.rs`. Each violation has a kind, such as `left-open/spawn-dropped`.
+- The checks are in `src/check.rs` and `src/check/`, by whom the promise is made to. They read what
+  was seen and the journal, so they hold for any implementation of core's API. Each violation has a
+  kind, such as `left-open/spawn-dropped`.
 
 Two modes make plans. Random seeds vary all of it at once. The scenarios (`scenarios/`) are small
 programs, each run once for every way one operation can go wrong and once for every point at which

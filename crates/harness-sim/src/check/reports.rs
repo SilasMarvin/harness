@@ -1,0 +1,668 @@
+//! What the journal, a subscription and a handle say of a run.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use harness_core::AgentId;
+use harness_core::Event;
+use harness_core::event::DropReason;
+use harness_core::event::ToolCallOrigin;
+use serde_json::Value;
+
+use super::Append;
+use super::Checker;
+use super::Life;
+use super::replay;
+use super::texts;
+use crate::plan::Fault;
+use crate::plan::Io;
+use crate::sched::End;
+use crate::world::SMALL;
+use crate::world::Stopping;
+use crate::world::What;
+
+type Found = Vec<(&'static str, String, String)>;
+
+impl Checker<'_> {
+    pub(super) fn reports(&mut self) {
+        let mut found = Found::new();
+        self.emissions(&mut found);
+        self.marks(&mut found);
+        self.lags(&mut found);
+        for life in self.sound() {
+            self.waits_for_writes(life, &mut found);
+            self.call_ends(life, &mut found);
+            self.deltas(life, &mut found);
+            self.attempts(life, &mut found);
+            self.drop_reasons(life, &mut found);
+        }
+        self.handles(&mut found);
+        for (check, tag, detail) in found {
+            self.broke(check, tag, detail);
+        }
+    }
+
+    fn done(&self, phase: usize) -> bool {
+        self.ends.get(phase) == Some(&End::Done)
+    }
+
+    /// An event is sent to subscribers once its append has returned, and not if it failed.
+    fn emissions(&self, found: &mut Found) {
+        let mut appends: BTreeMap<*const Event, &Append> = BTreeMap::new();
+        for append in self.appends.values() {
+            for event in &append.events {
+                appends.insert(Arc::as_ptr(event), append);
+            }
+        }
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let What::Received { event, .. } = &seen.what else { continue };
+            let Some(append) = appends.get(&Arc::as_ptr(event)) else {
+                let detail = format!("the subscription yielded {event:?}, which nothing appended");
+                found.push(("emitted", "unknown".into(), detail));
+                continue;
+            };
+            if !matches!(append.done, Some((done, true)) if done < i) {
+                let name = self.name(append.agent);
+                let detail = format!(
+                    "{name}: the subscription yielded an event of append #{} at #{i}, and the \
+                     append returned {:?}",
+                    append.seen, append.done
+                );
+                found.push(("emitted", "early".into(), detail));
+            }
+        }
+    }
+
+    /// An event `Cx::record` recorded is in the journal when it returns, and one `Cx::emit` sent
+    /// reaches the subscription and no journal.
+    fn marks(&self, found: &mut Found) {
+        let number = |event: &Event| match event {
+            Event::Custom(custom) => custom.data.get("number").and_then(Value::as_u64),
+            _ => None,
+        };
+        let mut journaled = BTreeMap::new();
+        for append in self.appends.values() {
+            for number in append.events.iter().filter_map(|event| number(event)) {
+                journaled.insert(number, append.done);
+            }
+        }
+        let telemetry = self.w.seen.iter().filter_map(|seen| match &seen.what {
+            What::Telemetry { event, .. } => number(event),
+            _ => None,
+        });
+        let telemetry: BTreeSet<u64> = telemetry.collect();
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            match &seen.what {
+                What::Recorded { agent, number, ok } => {
+                    let written = journaled.get(number).copied().flatten();
+                    let good = match ok {
+                        true => matches!(written, Some((done, true)) if done < i),
+                        // Maybe one that an earlier life of the agent left in the background.
+                        false => {
+                            self.lives.iter().filter(|life| life.agent == *agent).any(|life| {
+                                life.failure.is_some_and(|failure| failure < i)
+                                    || life.finish.is_some_and(|finish| finish < i)
+                                    || !self.is_sound(life)
+                            })
+                        }
+                    };
+                    if !good {
+                        let detail = format!(
+                            "{}: recording mark {number} returned {ok} at #{i}, and its append \
+                             {written:?}",
+                            self.name(*agent)
+                        );
+                        found.push(("record", String::new(), detail));
+                    }
+                }
+                What::Emitted { agent, number } => {
+                    // Which of its runtimes the agent ran in is not known.
+                    let shut_down = self.lives.iter().any(|life| {
+                        (life.agent, life.phase) == (*agent, seen.phase)
+                            && self.is_going_down(life.runtime, life.phase, i)
+                    });
+                    let subscribed = !shut_down && self.done(seen.phase);
+                    if subscribed && !telemetry.contains(number) || journaled.contains_key(number) {
+                        let detail = format!(
+                            "{}: mark {number}, emitted at #{i}, was received: {}, journaled: {}",
+                            self.name(*agent),
+                            telemetry.contains(number),
+                            journaled.contains_key(number)
+                        );
+                        found.push(("emit", String::new(), detail));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A subscription that nothing reads holds the latest events it has room for, durable ones
+    /// rather than telemetry, and says how many it dropped.
+    fn lags(&self, found: &mut Found) {
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let What::Lagging { runtime, events } = &seen.what else { continue };
+            let emitted = self.w.seen[..i].iter().filter(|s| s.phase == seen.phase);
+            let emitted = emitted.filter_map(|s| match &s.what {
+                What::Received { runtime: r, event } | What::Telemetry { runtime: r, event }
+                    if r == runtime =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            });
+            let mut held: VecDeque<&Arc<Event>> = VecDeque::new();
+            let mut dropped = 0;
+            for event in emitted {
+                held.push_back(event);
+                if held.len() > SMALL {
+                    let oldest = held.iter().position(|event| !event.is_durable());
+                    held.remove(oldest.unwrap_or(0));
+                    dropped += 1;
+                }
+            }
+            let mut events = &events[..];
+            let mut told = 0;
+            if let Some(Event::Lagged(lagged)) = events.first().map(|event| &**event) {
+                told = lagged.dropped;
+                events = &events[1..];
+            }
+            let same = events.len() == held.len()
+                && events.iter().zip(held).all(|(yielded, held)| Arc::ptr_eq(yielded, held));
+            if told != dropped || !same {
+                let detail = format!(
+                    "a subscription with room for {SMALL} was told it missed {told} of the \
+                     {dropped} events it did, and the rest are the right ones: {same}"
+                );
+                found.push(("lag", String::new(), detail));
+            }
+        }
+    }
+
+    /// An agent goes on only once the message it appended is journaled.
+    fn waits_for_writes(&self, life: &Life, found: &mut Found) {
+        let messages = |append: &Append| {
+            append.events.iter().any(|event| matches!(&**event, Event::MessageAppended(_)))
+        };
+        let open = |at: usize| {
+            self.appends_of(life).find(|(begun, append)| {
+                *begun < at && messages(append) && append.done.is_none_or(|(done, _)| done > at)
+            })
+        };
+        // A dropped call leaves its write under way.
+        let end = life.ended.unwrap_or(life.to).min(self.refuses(life).unwrap_or(usize::MAX));
+        for (i, what) in self.between(life.from, end) {
+            let goes_on = match what {
+                // It runs beside another session call.
+                What::SessionEnded { call: "watch", .. } => false,
+                What::ContextUpdate { agent }
+                | What::ModelCall { agent, .. }
+                | What::SessionEnded { agent, error: None, .. } => *agent == life.agent,
+                _ => false,
+            };
+            if goes_on && let Some((at, _)) = open(i) {
+                let detail = format!(
+                    "{} went on at #{i}, and append #{at} had not returned",
+                    self.name(life.agent)
+                );
+                found.push(("unjournaled", String::new(), detail));
+                return;
+            }
+        }
+    }
+
+    /// Everything of `life` the subscription yielded, and where.
+    fn yielded(&self, life: &Life) -> impl Iterator<Item = (usize, &Event)> {
+        let (agent, runtime, phase) = (life.agent, life.runtime, life.phase);
+        // What a life emits may be received only once the next one has begun.
+        let later = self.lives.iter().filter(|later| {
+            (later.agent, later.runtime, later.phase) == (agent, runtime, phase)
+                && later.from > life.from
+        });
+        let next = later.filter_map(|later| self.received_by(later.from)).min();
+        let end = next.unwrap_or(self.end_of(phase));
+        let from = self.received_by(life.from).unwrap_or(life.from).min(end);
+        self.between(from, end).filter_map(move |(i, what)| match what {
+            What::Received { runtime: r, event } | What::Telemetry { runtime: r, event }
+                if *r == runtime
+                    && event.agent() == Some(agent)
+                    && self.w.seen[i].phase == phase =>
+            {
+                Some((i, &**event))
+            }
+            _ => None,
+        })
+    }
+
+    /// Where the event that starts the life appended at `append` was received.
+    fn received_by(&self, append: usize) -> Option<usize> {
+        let event = self.appends.get(&append)?.events.first()?;
+        self.between(append, self.w.seen.len()).find_map(|(i, what)| match what {
+            What::Received { event: received, .. } => Arc::ptr_eq(received, event).then_some(i),
+            _ => None,
+        })
+    }
+
+    /// Each model call and tool call reported to start is reported to end, once.
+    fn call_ends(&self, life: &Life, found: &mut Found) {
+        // A resume its caller dropped may still journal, and be reported, in a later life.
+        let dropped = self.dropped_start(life.agent, usize::MAX);
+        if !self.done(life.phase) || life.finish.is_none() || dropped {
+            return;
+        }
+        let name = self.name(life.agent);
+        let mut models: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        let mut tools: BTreeMap<&str, (usize, usize, bool)> = BTreeMap::new();
+        for (_, event) in self.yielded(life) {
+            match event {
+                Event::ModelCallStarted(started) => models.entry(started.call).or_default().0 += 1,
+                Event::ModelCallCompleted(ended) => models.entry(ended.call).or_default().1 += 1,
+                Event::ModelCallFailed(ended) => models.entry(ended.call).or_default().1 += 1,
+                Event::ToolCallStarted(started) => {
+                    let tool = tools.entry(&started.tool_use).or_default();
+                    tool.0 += 1;
+                    tool.2 |= started.origin != ToolCallOrigin::Model;
+                }
+                Event::ToolCallCompleted(ended) => {
+                    let tool = tools.entry(&ended.tool_use).or_default();
+                    tool.1 += 1;
+                }
+                _ => {}
+            }
+        }
+        let panicked = life.ended.is_some_and(|ended| {
+            matches!(self.w.seen[ended].what, What::PolicyEnded { panicked: true, .. })
+        });
+        let how = |starts: usize, ends: usize| match () {
+            () if ends >= starts => "",
+            () if life.dropped.is_some() => "dropped",
+            () if panicked => "panicked",
+            () if life.failure.is_some() => "journal-failed",
+            () => "",
+        };
+        for (call, (starts, ends)) in models {
+            if starts != 1 || ends != 1 {
+                let detail =
+                    format!("{name}: model call {call} starts {starts} times and ends {ends}");
+                found.push(("model-call-ends", how(starts, ends).into(), detail));
+            }
+        }
+        for (id, (starts, ends, invoked)) in tools {
+            // A call stopped before it starts is only reported to end.
+            if ends < starts || invoked && ends > starts {
+                let detail =
+                    format!("{name}: tool call {id} starts {starts} times and ends {ends}");
+                let tag = if invoked { "" } else { how(starts, ends) };
+                found.push(("tool-call-ends", tag.into(), detail));
+            }
+        }
+    }
+
+    /// Each call of the provider is reported as an attempt, and one the provider fails as failed.
+    fn attempts(&self, life: &Life, found: &mut Found) {
+        let dropped = self.dropped_start(life.agent, usize::MAX);
+        if !self.done(life.phase) || life.finish.is_none() || dropped {
+            return;
+        }
+        let end = life.ended.unwrap_or(life.to).max(life.from);
+        let asked = self.between(life.from, end).filter(
+            |(_, what)| matches!(what, What::ModelCall { agent, .. } if *agent == life.agent),
+        );
+        let asked = asked.count();
+        let faults = [Fault::Error, Fault::CutOff, Fault::NoReply];
+        let failing = self.count_of(life.agent, Io::Reply, &faults, life.from..end);
+        let (mut started, mut failed) = (0, 0);
+        for (_, event) in self.yielded(life) {
+            match event {
+                Event::ModelAttemptStarted(_) => started += 1,
+                Event::ModelAttemptFailed(_) => failed += 1,
+                _ => {}
+            }
+        }
+        // One that is stopped may not get to the provider, or to its failure.
+        let stopped = self.may_stop(life, end);
+        let good = match stopped {
+            true => started >= asked && failed <= failing,
+            false => started == asked && failed == failing,
+        };
+        if !good {
+            let detail = format!(
+                "{}: the provider was called {asked} times and failed {failing}, reported were \
+                 {started} attempts and {failed} failures",
+                self.name(life.agent)
+            );
+            found.push(("model-attempts", String::new(), detail));
+        }
+    }
+
+    /// A delivery the policy discards is reported as withdrawn if its sender had stopped waiting,
+    /// and as discarded otherwise.
+    fn drop_reasons(&self, life: &Life, found: &mut Found) {
+        if !self.done(life.phase) || life.finish.is_none() || !self.is_moves(life.agent) {
+            return;
+        }
+        let reasons = self.yielded(life).filter_map(|(_, event)| match event {
+            Event::DeliveryDropped(dropped) if dropped.reason != DropReason::Finished => {
+                Some(dropped.reason)
+            }
+            _ => None,
+        });
+        let reasons: Vec<DropReason> = reasons.collect();
+        let end = life.ended.unwrap_or(life.to).max(life.from);
+        let discards: Vec<(usize, &str)> = self
+            .between(life.from, end)
+            .filter_map(|(i, what)| match what {
+                What::Discarded { agent, token } if *agent == life.agent => Some((i, &**token)),
+                _ => None,
+            })
+            .collect();
+        let good = |at: usize, token: &str, reason: DropReason| {
+            let ended = self.between(0, self.w.seen.len()).find_map(|(i, what)| match what {
+                What::Answered { token: t, .. } if t == token => Some(i),
+                _ => None,
+            });
+            let requested = self
+                .between(0, at)
+                .any(|(_, what)| matches!(what, What::Requesting { token: t, .. } if t == token));
+            // Both can happen at once.
+            let over = ended.is_some_and(|ended| self.at(ended) <= self.at(at));
+            let open = ended.is_none_or(|ended| self.at(ended) >= self.at(at));
+            match reason {
+                DropReason::Withdrawn => requested && over,
+                _ => !requested || open,
+            }
+        };
+        let same = reasons.len() == discards.len()
+            && reasons.iter().zip(&discards).all(|(reason, (at, token))| good(*at, token, *reason));
+        if !same {
+            let detail = format!(
+                "{}: its policy discarded {discards:?}, reported as {reasons:?}",
+                self.name(life.agent)
+            );
+            found.push(("drop-reason", String::new(), detail));
+        }
+    }
+
+    /// The subscription yields the text a model streams, in order, but maybe the last piece a
+    /// stop kept from being read.
+    fn deltas(&self, life: &Life, found: &mut Found) {
+        if !self.done(life.phase) || life.finish.is_none() {
+            return;
+        }
+        let answer = |text: &str| text.split('.').next().map(str::to_string);
+        let mut streamed: BTreeMap<_, Vec<&str>> = BTreeMap::new();
+        for (_, what) in self.between(life.from, life.ended.unwrap_or(life.to).max(life.from)) {
+            if let What::Streamed { agent, text } = what
+                && *agent == life.agent
+            {
+                streamed.entry(answer(text)).or_default().push(text);
+            }
+        }
+        let mut yielded: BTreeMap<_, Vec<&str>> = BTreeMap::new();
+        for (_, event) in self.yielded(life) {
+            if let Event::TextDelta(delta) = event {
+                yielded.entry(answer(&delta.text)).or_default().push(&delta.text);
+            }
+        }
+        for (answer, streamed) in streamed {
+            let yielded = yielded.remove(&answer).unwrap_or_default();
+            let but_last = &streamed[..streamed.len() - 1];
+            let cut = self
+                .w
+                .seen
+                .iter()
+                .any(|seen| matches!(&seen.what, What::LayerEnded { returned: false, .. }));
+            if yielded != streamed && !(cut && yielded == but_last) {
+                let detail = format!(
+                    "{}: the model streamed {streamed:?}, and the subscription yielded {yielded:?}",
+                    self.name(life.agent)
+                );
+                found.push(("deltas", String::new(), detail));
+            }
+        }
+    }
+
+    /// What a handle says of its agent: its history, its usage and its result.
+    fn handles(&self, found: &mut Found) {
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let start = match &seen.what {
+                What::Joined { start, .. } | What::Used { start, .. } => *start,
+                What::Unjoined { agent } => {
+                    if self.done(seen.phase) {
+                        let detail = format!("{} finished, and no join returns", self.name(*agent));
+                        found.push(("join", "never".into(), detail));
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let Some(life) = self.lives.iter().rfind(|life| life.asked == start && life.kept)
+            else {
+                continue;
+            };
+            if !self.is_sound(life) {
+                continue;
+            }
+            match &seen.what {
+                What::Joined { result, .. } => {
+                    if let Some(wrong) = self.joined(life, i, result) {
+                        let detail = format!("{}: {wrong}", self.name(life.agent));
+                        found.push(("join", String::new(), detail));
+                    }
+                }
+                What::Used { history, turn, .. } => {
+                    let Some(finish) = life.finish.filter(|_| self.refuses(life).is_none()) else {
+                        continue;
+                    };
+                    let state = replay(self.records_at(life.agent, finish));
+                    if texts(&state.history) != texts(history) || state.turn != *turn {
+                        let detail = format!(
+                            "{}: its handle says turn {turn} and {:?}, its journal turn {} and {:?}",
+                            self.name(life.agent),
+                            texts(history),
+                            state.turn,
+                            texts(&state.history)
+                        );
+                        found.push(("snapshot", self.tag(life.agent, i), detail));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// What is wrong with a join of `life` that returned `result` at `at`.
+    fn joined(
+        &self,
+        life: &Life,
+        at: usize,
+        result: &Result<Arc<harness_core::Message>, harness_core::Error>,
+    ) -> Option<String> {
+        let Some((finish, done)) = life.finish.and_then(|f| Some((f, self.appends[&f].done?)))
+        else {
+            return Some(format!("a join returned at #{at}, before its finish was journaled"));
+        };
+        if done.0 > at {
+            return Some(format!("a join returned at #{at}, before append #{finish} did"));
+        }
+        let Some(Event::AgentFinished(finished)) =
+            self.appends[&finish].events.last().map(|e| &**e)
+        else {
+            return None;
+        };
+        let same = match result {
+            _ if !done.1 => matches!(result, Err(harness_core::Error::Journal(_))),
+            Ok(answer) => finished.message.as_ref() == Some(answer),
+            Err(error) => finished.error.as_ref() == Some(&error.to_string()),
+        };
+        (!same).then(|| format!("a join returned {result:?}, and its finish says {finished:?}"))
+    }
+
+    /// The finish of an agent says what its policy returned and why it was cancelled, and that it
+    /// failed if a write did.
+    pub(super) fn results_of_policies(&mut self) {
+        let mut found = Found::new();
+        for life in self.sound() {
+            let (Some(finish), Some(ended)) = (life.finish, life.ended) else { continue };
+            let Some(Event::AgentFinished(finished)) =
+                self.appends[&finish].events.last().map(|event| &**event)
+            else {
+                continue;
+            };
+            let What::PolicyEnded { result, cause, panicked, .. } = &self.w.seen[ended].what else {
+                continue;
+            };
+            let name = self.name(life.agent);
+            let failed = life.failure.filter(|failure| *failure < finish);
+            let good = match (failed, result) {
+                (Some(_), _) => finished.message.is_none() && finished.error.is_some(),
+                (None, _) if *panicked => finished.error.is_some(),
+                (None, Ok(answer)) => {
+                    finished.message.as_ref() == Some(answer) && finished.error.is_none()
+                }
+                (None, Err(harness_core::Error::Cancelled)) => finished.error.is_some(),
+                (None, Err(error)) => finished.error.as_ref() == Some(&error.to_string()),
+            };
+            if !good {
+                let detail = format!(
+                    "{name}: its policy returned {result:?}, append {failed:?} had failed, and it \
+                     finished with {finished:?}"
+                );
+                found.push(("finish", "result".into(), detail));
+            }
+            if cause.is_some() && finished.cancel_cause != *cause {
+                let detail = format!(
+                    "{name}: its policy saw the cause {cause:?}, and its finish says {:?}",
+                    finished.cancel_cause
+                );
+                found.push(("finish", "cause".into(), detail));
+            }
+        }
+        for (check, tag, detail) in found {
+            self.broke(check, tag, detail);
+        }
+    }
+
+    /// Whether any runtime of `phase` had been told to shut down before `at`.
+    pub(super) fn is_going_down(&self, runtime: usize, phase: usize, at: usize) -> bool {
+        self.shutting_down(runtime, phase).is_some_and(|down| down < at)
+    }
+
+    /// The usage a handle reports with its descendants' is that of every model call journaled by
+    /// them and it.
+    pub(super) fn usage_of_trees(&mut self) {
+        let mut found = Vec::new();
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let What::Used { agent, start, with_descendants, .. } = seen.what else { continue };
+            let Some(root) = self.lives.iter().rposition(|life| life.asked == start && life.kept)
+            else {
+                continue;
+            };
+            let mut tree = vec![root];
+            let mut next = 0;
+            while let Some(&at) = tree.get(next) {
+                let over = &self.lives[at];
+                let children = self.lives.iter().enumerate().filter(|(_, life)| {
+                    life.parent == Some(over.agent)
+                        && life.phase == over.phase
+                        && life.from > over.from
+                        && self.life_at(over.agent, life.from).is_some_and(|l| l.from == over.from)
+                });
+                tree.extend(children.map(|(at, _)| at));
+                next += 1;
+            }
+            // A sub-agent of an agent that was resumed may be that of its earlier life.
+            let unsure = |life: &Life| {
+                let is = |l: &&Life| (l.agent, l.phase) == (life.agent, life.phase);
+                self.lives.iter().filter(is).count() > 1
+                    && self.lives.iter().any(|l| l.parent == Some(life.agent))
+            };
+            if tree.iter().any(|at| unsure(&self.lives[*at])) {
+                continue;
+            }
+            let tree: Vec<&Life> = tree.into_iter().map(|at| &self.lives[at]).collect();
+            if tree.iter().any(|life| !self.is_sound(life)) {
+                continue;
+            }
+            let calls: usize = tree.iter().map(|life| self.completed(life, i).count()).sum();
+            let calls = calls as u64;
+            // A call dropped while it is journaled counts for nobody.
+            let uncounted: u64 = tree.iter().map(|life| self.drops(life)).sum();
+            if !(calls.saturating_sub(uncounted)..=calls).contains(&with_descendants) {
+                let detail = format!(
+                    "{} reports {with_descendants} model calls with its descendants', and they \
+                     journaled {calls}",
+                    self.name(agent)
+                );
+                found.push(detail);
+            }
+        }
+        for detail in found {
+            self.broke("usage", "descendants", detail);
+        }
+    }
+
+    /// The completions of model calls `life` was told by `at` that it had journaled.
+    pub(super) fn completed(
+        &self,
+        life: &Life,
+        at: usize,
+    ) -> impl Iterator<Item = &harness_core::event::ModelCallCompleted> {
+        let told = move |(_, append): &(usize, &Append)| matches!(append.done, Some((done, true)) if done < at);
+        self.appends_of(life).filter(told).flat_map(|(_, append)| {
+            append.events.iter().filter_map(|event| match &**event {
+                Event::ModelCallCompleted(completed) => Some(completed),
+                _ => None,
+            })
+        })
+    }
+
+    /// The agents a cancel leaves running although they belong to the one it cancels.
+    pub(super) fn cancels(&mut self) {
+        let mut found = Vec::new();
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let What::Uncancelled { stop, agents } = &seen.what else { continue };
+            let What::Stopping { runtime, stop: Stopping::Cancel(cancelled) } =
+                &self.w.seen[*stop].what
+            else {
+                continue;
+            };
+            for agent in agents {
+                let Some(life) = self.life_of(*agent, *stop) else { continue };
+                let over = self.belonging_to(life);
+                // One that another stop is reaching is not cancelled again.
+                let other = self.stops(life, i).iter().any(|(begun, ended, _)| {
+                    begun != stop && ended.is_none_or(|ended| ended > *stop)
+                });
+                let ending = over.iter().any(|life| life.ended.is_some_and(|ended| ended < i))
+                    || over.iter().any(|life| self.call_ended(life, i));
+                if over.iter().any(|life| life.agent == *cancelled)
+                    && life.runtime == *runtime
+                    && life.started.is_some_and(|started| started < *stop)
+                    && !other
+                    && !ending
+                    && self.is_sound(life)
+                {
+                    let detail = format!(
+                        "the cancel of {} at #{stop} returned before it reached {}",
+                        self.name(*cancelled),
+                        self.name(*agent)
+                    );
+                    found.push(detail);
+                }
+            }
+        }
+        for detail in found {
+            self.broke("cancel", "missed", detail);
+        }
+    }
+
+    pub(super) fn name_of_all<'b>(
+        &self,
+        agents: impl IntoIterator<Item = &'b AgentId>,
+    ) -> Vec<String> {
+        agents.into_iter().map(|agent| self.name(*agent)).collect()
+    }
+}

@@ -12,7 +12,7 @@ pub struct Known {
     /// Its name, and that of the file in `known` that holds a plan which shows it.
     pub id: &'static str,
     pub what: &'static str,
-    /// The kinds of violation it causes. `*/tag` stands for every check with that tag.
+    /// The kinds of violation it causes.
     pub kinds: &'static [&'static str],
     plan: &'static str,
 }
@@ -33,11 +33,11 @@ pub const KNOWN: &[Known] = known! {
     "cancel-as-interrupt"
     "A session call that a cancel or a shutdown stops can fail with `Interrupted`, and an interrupt \
      nobody made is journaled."
-    ["error/interrupted-by-nobody" "interrupt/twice"]
+    ["error/interrupted-by-nobody" "interrupt/twice" "interrupt/by-nobody"]
 
     "recv-cancel-as-interrupt"
     "The same for a wait for input."
-    ["error/recv-interrupted-by-nobody" "interrupt/twice"]
+    ["error/recv-interrupted-by-nobody" "interrupt/twice" "interrupt/by-nobody"]
 
     "shutdown-as-parent-finished"
     "A sub-agent that a shutdown stops can report that its parent finished."
@@ -50,7 +50,8 @@ pub const KNOWN: &[Known] = known! {
     "shutdown-as-cancel"
     "A sub-agent of a model call or context update can report that it was cancelled, when a shutdown \
      or the end of its agent's parent stopped them all."
-    ["cause/cancelled-by-shutdown" "cause/cancelled-by-parent-finished"]
+    ["cause/cancelled-by-shutdown" "cause/cancelled-by-parent-finished"
+     "tool/answer-to-shutdown-as-cancel"]
 
     "stop-as-failure"
     "A model call or context update that a stop ends can fail with `Failed`, so the agent reports a \
@@ -58,7 +59,8 @@ pub const KNOWN: &[Known] = known! {
     ["error/stop-reported-as-failure"]
 
     "reply-lost"
-    "`Cx::reply` can succeed although the request it answers has timed out."
+    "`Cx::reply` can succeed although the request it answers fails, as it timed out, its recipient \
+     finished or its sender was cancelled at the same moment."
     ["reply-lost"]
 
     "same-ids"
@@ -77,19 +79,29 @@ pub const KNOWN: &[Known] = known! {
 
     "seed"
     "A seed that is not a valid history is accepted, and the agent cannot be resumed."
-    ["*/message-before-results/seed" "*/orphan-result/seed"]
+    ["history/message-before-results/seed" "unresumable/message-before-results/seed"
+     "request/message-before-results/seed" "open-calls/message-before-results/seed"
+     "error/message-before-results/seed" "history/orphan-result/seed"
+     "unresumable/orphan-result/seed" "request/orphan-result/seed" "open-calls/orphan-result/seed"
+     "error/orphan-result/seed"]
 
     "push"
     "`Session::push` accepts a tool message with no result, or one that answers no call."
-    ["*/orphan-result/push" "*/no-results/push"]
+    ["history/orphan-result/push" "unresumable/orphan-result/push" "request/orphan-result/push"
+     "open-calls/orphan-result/push" "error/orphan-result/push" "history/no-results/push"
+     "unresumable/no-results/push" "request/no-results/push" "open-calls/no-results/push"
+     "error/no-results/push"]
 
     "note"
     "An interrupt's note may hold a tool use, and the agent cannot be resumed."
-    ["*/call-outside-assistant/note"]
+    ["history/call-outside-assistant/note" "unresumable/call-outside-assistant/note"
+     "request/call-outside-assistant/note" "open-calls/call-outside-assistant/note"
+     "error/call-outside-assistant/note" "live-state/call-outside-assistant/note"]
 
     "reply-role"
     "A reply that middleware turned into a user message is journaled as the reply."
-    ["*/reply-role/reply"]
+    ["history/reply-role/reply" "unresumable/reply-role/reply" "request/reply-role/reply"
+     "open-calls/reply-role/reply" "error/reply-role/reply"]
 
     "stop-before-dispatch"
     "An agent whose policy is stopped, fails or panics between `call` and `dispatch` finishes with \
@@ -101,8 +113,8 @@ pub const KNOWN: &[Known] = known! {
     ["open-calls/session-call-dropped"]
 
     "dropped-step-token"
-    "The token a tool handed out is not cancelled when the session call that ran the tool is \
-     dropped."
+    "The token a tool or middleware handed out is not cancelled when the session call that ran it \
+     is dropped, or its policy panics."
     ["token"]
 
     "dropped-spawn"
@@ -131,6 +143,20 @@ pub const KNOWN: &[Known] = known! {
     "A tool whose `recover` never returns keeps `shutdown` from returning."
     ["stuck/recovering" "left-running/recovering"]
 
+    "resume-after-shutdown"
+    "A resume after `shutdown` has returned can fail with `Journal` rather than `ShutDown`."
+    ["start/shutdown-as-journal-error"]
+
+    "model-call-unended"
+    "A model call that is dropped with its session call, or whose middleware panics, is reported to \
+     start and never to end."
+    ["model-call-ends/dropped" "model-call-ends/panicked"]
+
+    "tool-call-unended"
+    "The same for a tool call that is dropped with its session call, or whose result could not be \
+     journaled."
+    ["tool-call-ends/dropped" "tool-call-ends/journal-failed"]
+
     "interrupt-lost"
     "An interrupt a session call reported is not journaled if the policy also waits for input."
     ["interrupt/lost"]
@@ -142,10 +168,7 @@ impl Known {
     }
 
     pub fn explains(&self, kind: &str) -> bool {
-        self.kinds.iter().any(|known| match known.strip_prefix('*') {
-            Some(tag) => kind.ends_with(tag),
-            None => *known == kind,
-        })
+        self.kinds.contains(&kind)
     }
 
     /// Whether the bug still shows: in its plan, or, as a change of core moves the scheduling

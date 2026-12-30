@@ -12,6 +12,7 @@ use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Block;
 use harness_core::Cx;
+use harness_core::Delivery;
 use harness_core::Delta;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -50,6 +51,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::act::Actor;
+use crate::act::took;
 use crate::plan::Act;
 use crate::plan::AgentPlan;
 use crate::plan::Call;
@@ -78,7 +80,8 @@ pub fn agent(
 ) -> Agent {
     let plan = &world.plan.agents[entry];
     let provider = SimProvider { world: world.clone(), runtime, entry, label: label.into() };
-    let policy = Watched { world: world.clone(), runtime, inner: policy(world, runtime, plan) };
+    let inner = policy(world, runtime, plan, label);
+    let policy = Watched { world: world.clone(), runtime, inner };
     let layer = Arc::new(Layer { world: world.clone(), runtime, entry });
     let mut agent = Agent::new(Arc::new(provider), Arc::new(policy))
         .name(label)
@@ -87,12 +90,17 @@ pub fn agent(
         .layer_context(layer.clone())
         .layer_model(layer);
     if let Some(version) = instructions {
-        agent = agent.instructions(format!("instructions {version}"));
+        agent = agent.instructions(self::instructions(version).text());
     }
     agent
 }
 
-fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan) -> Arc<dyn Policy> {
+/// The system message of version `version`.
+pub fn instructions(version: u8) -> Arc<Message> {
+    Arc::new(Message::system(format!("instructions {version}")))
+}
+
+fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> Arc<dyn Policy> {
     let at_once = NonZeroUsize::new(plan.tools_at_once).unwrap_or(NonZeroUsize::MIN);
     let turns = Turns {
         on_max_tokens: OnMaxTokens::Continue {
@@ -102,6 +110,18 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan) -> Arc<dyn Polic
         max_turns: plan.max_turns.and_then(NonZeroU32::new),
         max_tool_concurrency: at_once,
     };
+    // Notes each delivery as the policy appends it, holding what it holds by default.
+    let content = {
+        let (world, label) = (world.clone(), label.to_string());
+        move |delivery: &Delivery| {
+            quiet(|| {
+                if let Some(agent) = world.id(&label) {
+                    took(&world, agent, delivery);
+                }
+                delivery.content().clone()
+            })
+        }
+    };
     match &plan.policy {
         PolicyPlan::Chat => Arc::new(Chat::new(turns)),
         PolicyPlan::Structured => Arc::new(StructuredOutput::<u64>::described_by_prompt(
@@ -109,11 +129,11 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan) -> Arc<dyn Polic
             NonZeroU32::new(2).expect("2 is not 0"),
         )),
         PolicyPlan::Service { batch } => {
-            let service = Service::new(Arc::new(Chat::new(turns)));
+            let service = Service::new(Arc::new(Chat::new(turns))).delivery_content(content);
             Arc::new(if *batch { service.batch_deliveries() } else { service })
         }
         PolicyPlan::Collaborative { finish } => {
-            let policy = Collaborative::new(turns);
+            let policy = Collaborative::new(turns).delivery_content(content);
             Arc::new(if *finish { policy.finish_on_tool("finish") } else { policy })
         }
         PolicyPlan::Moves(moves) => {
@@ -228,10 +248,10 @@ impl Provider for SimProvider {
         let this = Self { world: self.world.clone(), label: self.label.clone(), ..*self };
         let stream = async move {
             let world = this.world.clone();
-            let agent = world
-                .with(|w| w.names.iter().find(|(_, name)| **name == this.label).map(|(id, _)| *id));
+            let agent = world.id(&this.label);
             if let Some(agent) = agent {
-                world.saw(What::ModelCall { agent, messages: request.messages });
+                let tools = request.tools.iter().map(|tool| tool.name.clone()).collect();
+                world.saw(What::ModelCall { agent, messages: request.messages, tools });
             }
             let number = world.with(|w| w.model_call(&this.label));
             let fault = world.start(Io::Reply, this.runtime, &this.label, agent).await;
@@ -248,7 +268,14 @@ impl Provider for SimProvider {
                             world.wait(micros).await;
                             None
                         }
-                        Piece::Event(event) => Some(event),
+                        Piece::Event(event) => {
+                            if let (Some(agent), ProviderEvent::Delta(Delta::Text(text))) =
+                                (agent, &event)
+                            {
+                                world.saw(What::Streamed { agent, text: text.clone() });
+                            }
+                            Some(event)
+                        }
                         Piece::Never => std::future::pending().await,
                     }
                 }
@@ -273,8 +300,10 @@ impl Layer {
         actor.all(acts).await.map_err(|_| Error::Failed("sim: middleware failed".into()))
     }
 
-    fn call(&self) -> LayerCall<'_> {
-        LayerCall { world: &self.world, number: self.world.number(), returned: false }
+    fn call(&self, agent: AgentId) -> LayerCall<'_> {
+        let number = self.world.number();
+        self.world.saw(What::LayerStarted { agent, call: number });
+        LayerCall { world: &self.world, number, returned: false }
     }
 }
 
@@ -307,8 +336,9 @@ impl Middleware<ContextUpdate> for Layer {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         let plan = &self.world.plan.agents[self.entry];
-        self.world.saw(What::ContextUpdate { agent: input.cx.agent_id() });
-        let call = self.call();
+        let agent = input.cx.agent_id();
+        self.world.saw(What::ContextUpdate { agent });
+        let call = self.call(agent);
         let update = async {
             self.act(&plan.in_context, &input.cx, &call).await?;
             let history = next.run(input).await?;
@@ -327,7 +357,7 @@ impl Middleware<ModelCall> for Layer {
     async fn handle(&self, input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
         let (world, runtime) = (&self.world, self.runtime);
         let agent = input.cx.agent_id();
-        let call = self.call();
+        let call = self.call(agent);
         let model_call = async {
             self.act(&world.plan.agents[self.entry].in_model, &input.cx, &call).await?;
             let fault = world.start(Io::Model, runtime, &world.name(agent), Some(agent)).await;
@@ -396,7 +426,8 @@ impl DynTool for SimTool {
         let call = world.number();
         let tool_use = cx.tool_use_id().map(str::to_string);
         let invoked = cx.tool_depth() > 0 || tool_use.is_none();
-        world.saw(What::ToolStarted { agent, call, tool_use, invoked });
+        let given = Arc::new(input.clone());
+        world.saw(What::ToolStarted { agent, call, tool_use, invoked, input: given });
         let mut calling = Calling { world, agent, call, cx: cx.clone(), result: None };
         let fault = world.start(Io::Tool, runtime, &world.name(agent), Some(agent)).await;
         let acts = serde_json::from_value::<Call>(input).unwrap_or_default().acts;

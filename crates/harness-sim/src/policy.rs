@@ -8,6 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::FutureExt;
 use harness_core::AgentId;
+use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Message;
 use harness_core::Policy;
@@ -18,6 +19,7 @@ use harness_core::ToolResult;
 use harness_core::text_content;
 
 use crate::act::Actor;
+use crate::act::took;
 use crate::agent::race;
 use crate::agent::user;
 use crate::plan::Micros;
@@ -57,6 +59,8 @@ impl Policy for Watched {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let (runtime, agent) = (self.runtime, session.cx().agent_id());
+        let token = session.cx().cancel_token();
+        self.world.with(|w| w.tokens.insert(agent, token));
         self.world.saw(What::PolicyStarted { runtime, agent, state: live(session) });
         let run = AssertUnwindSafe(self.inner.run(session)).catch_unwind().await;
         let state = live(session);
@@ -67,6 +71,7 @@ impl Policy for Watched {
         };
         let panicked = panic.is_some();
         let seen = result.clone();
+        self.world.with(|w| w.tokens.remove(&agent));
         self.world.saw(What::PolicyEnded { runtime, agent, state, result: seen, cause, panicked });
         match panic {
             Some(panic) => std::panic::resume_unwind(panic),
@@ -129,15 +134,20 @@ impl Moves {
         self.call(agent, "push", session.push(message)).await
     }
 
-    async fn receive(&self, session: &mut Session, patience: Micros) -> Result<()> {
+    /// The next delivery, if one comes in time.
+    async fn delivery(&self, session: &mut Session, patience: Micros) -> Result<Option<Delivery>> {
         let agent = session.cx().agent_id();
         let received = self.call(agent, "recv", session.recv());
-        let delivery = match race(received, self.world.sim().wait(patience)).await {
-            Some(delivery) => delivery?,
-            None => return Ok(()),
-        };
+        let delivery = race(received, self.world.sim().wait(patience)).await.transpose()?;
+        if let Some(delivery) = &delivery {
+            took(&self.world, agent, delivery);
+        }
+        Ok(delivery)
+    }
+
+    async fn receive(&self, session: &mut Session, patience: Micros) -> Result<()> {
+        let Some(delivery) = self.delivery(session, patience).await? else { return Ok(()) };
         let token = delivery.text();
-        self.world.saw(What::Took { agent, token: token.clone() });
         if delivery.is_request() && !crate::rng::hash_str(&token).is_multiple_of(3) {
             let ok = session.cx().reply(&delivery, text_content(format!("re {token}"))).is_ok();
             self.world.saw(What::Replied { token: token.clone(), ok });
@@ -183,11 +193,19 @@ impl Moves {
             Move::StepAndWatch(wait) => {
                 let request = self.call(agent, "build_request", session.build_request()).await?;
                 let cx = session.cx().clone();
-                let watch = race(cx.wait_for_delivery(), world.wait(*wait));
+                let watch = self.call(agent, "watch", cx.wait_for_delivery());
+                let watch = race(watch, world.wait(*wait));
                 let step = self.call(agent, "step", session.step(request, self.at_once));
                 futures::join!(step, watch).0?;
             }
             Move::Receive(patience) => self.receive(session, *patience).await?,
+            Move::Discard(patience) => {
+                if let Some(delivery) = self.delivery(session, *patience).await? {
+                    let token = delivery.text();
+                    session.discard(delivery);
+                    world.saw(What::Discarded { agent, token });
+                }
+            }
             Move::PushUser => {
                 let text = format!("prompt {}", world.number());
                 self.push(session, user(text)).await?;

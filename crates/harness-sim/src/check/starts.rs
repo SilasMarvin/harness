@@ -1,0 +1,493 @@
+//! What whoever starts, resumes or abandons an agent, or shuts its runtime down, is promised.
+
+use std::sync::Arc;
+
+use harness_core::AgentId;
+use harness_core::Error;
+use harness_core::Event;
+use harness_core::Lifetime;
+use harness_core::Message;
+use harness_core::Role;
+
+use super::Append;
+use super::Checker;
+use super::Life;
+use super::of;
+use super::replay;
+use super::rules;
+use super::texts;
+use crate::plan::Io;
+use crate::world::Outcome;
+use crate::world::Stopping;
+use crate::world::What;
+
+type Found = Vec<(&'static str, &'static str, String)>;
+
+impl Checker<'_> {
+    pub(super) fn starts(&mut self) {
+        let mut found = Found::new();
+        for life in &self.lives {
+            self.start(life, &mut found);
+            self.runs_alone(life, &mut found);
+        }
+        for append in self.appends.values() {
+            self.writes_nothing_after_refusal(append, &mut found);
+        }
+        self.refused_starts(&mut found);
+        self.shutdowns(&mut found);
+        for (check, tag, detail) in found {
+            self.broke(check, tag, detail);
+        }
+    }
+
+    /// The append that starts an agent says where it belongs, and holds what it starts with.
+    fn start(&self, life: &Life, found: &mut Found) {
+        let append = &self.appends[&life.from];
+        let Some(spawned) = append.starts() else { return };
+        let name = self.name(life.agent);
+        let history: Vec<Arc<Message>> = append
+            .events
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::MessageAppended(m) => Some(m.message.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut wrong = |tag, detail| found.push(("start", tag, format!("{name}: {detail}")));
+        match &self.w.seen[life.asked].what {
+            What::Spawning { parent, lifetime, call, seed, .. } => {
+                if texts(&history) != texts(seed) {
+                    let detail =
+                        format!("it starts with {:?}, not {:?}", texts(&history), texts(seed));
+                    wrong("seed", detail);
+                }
+                let ancestors = match parent.map(|parent| (parent, self.lineage(parent))) {
+                    Some((parent, Some(mut lineage))) => {
+                        lineage.insert(0, parent);
+                        lineage
+                    }
+                    Some((parent, None)) => vec![parent],
+                    None => Vec::new(),
+                };
+                if spawned.lineage.ancestors() != ancestors {
+                    let detail = format!(
+                        "its ancestors are {:?}, not {:?}",
+                        self.name_of_all(spawned.lineage.ancestors()),
+                        self.name_of_all(&ancestors)
+                    );
+                    wrong("lineage", detail);
+                }
+                let tool_use = call.and_then(|call| {
+                    self.w.seen.iter().find_map(|seen| match &seen.what {
+                        What::ToolStarted { call: c, tool_use, .. } if *c == call => {
+                            tool_use.clone()
+                        }
+                        _ => None,
+                    })
+                });
+                if spawned.lifetime != Some(*lifetime)
+                    || spawned.tool_use != tool_use
+                    || spawned.resumed
+                {
+                    let detail = format!(
+                        "{spawned:?}, asked for with {lifetime:?} by tool use {tool_use:?}"
+                    );
+                    wrong("spawned", detail);
+                }
+                if *lifetime == Lifetime::Call && call.is_none() && parent.is_some() {
+                    wrong(
+                        "call",
+                        "it belongs to a call, and its agent spawned it outside one".into(),
+                    );
+                }
+            }
+            What::Resuming { instructions, prompt, .. } => {
+                let earlier: Vec<_> = of(&self.w.records, life.agent)
+                    .filter(|record| record.append < life.from)
+                    .collect();
+                let newest = earlier.last().map(|record| record.seq);
+                let lineage = self.lineage(life.agent).unwrap_or_default();
+                if !spawned.resumed
+                    || spawned.lifetime != Some(Lifetime::Detached)
+                    || spawned.after != newest && !self.shared.contains(&life.agent)
+                    || spawned.lineage.ancestors() != lineage
+                {
+                    wrong("resumed", format!("{spawned:?}, after {newest:?}"));
+                }
+                // Which of two resumes made the append is not sure if one was dropped.
+                let sure = !self.dropped_start(life.agent, life.from)
+                    && !self.shared.contains(&life.agent)
+                    && self.broken(life.agent, life.from).is_none();
+                if !sure
+                    || !life.kept
+                    || append.kept.is_some_and(|(_, kept)| kept < append.events.len())
+                {
+                    return;
+                }
+                let before = replay(earlier);
+                let after = replay(self.records_to(life.agent, life.from));
+                let first = after.history.first().filter(|first| first.role == Role::System);
+                if instructions.is_some() && first.map(|first| first.text()) != *instructions {
+                    let detail = format!("resumed with {instructions:?}, it starts with {first:?}");
+                    wrong("instructions", detail);
+                }
+                let repairs = rules::check(&before.history).1 > 0;
+                let last = history.last().map(|last| last.text());
+                if prompt.is_some() && last != *prompt
+                    || history.len() != usize::from(prompt.is_some()) + usize::from(repairs)
+                {
+                    let detail =
+                        format!("resumed with {prompt:?}, it appends {:?}", texts(&history));
+                    wrong("prompt", detail);
+                }
+                let first = before.history.first().filter(|first| first.role == Role::System);
+                let changes =
+                    instructions.is_some() && first.map(|first| first.text()) != *instructions;
+                let checkpoints = append
+                    .events
+                    .iter()
+                    .any(|event| matches!(&**event, Event::ContextCheckpoint(_)));
+                if checkpoints != changes {
+                    let detail = format!(
+                        "resumed with {instructions:?}, its history starting with {first:?}, it \
+                         writes a checkpoint: {checkpoints}"
+                    );
+                    wrong("checkpoint", detail);
+                }
+                if let Some(What::PolicyStarted { state, .. }) =
+                    life.started.map(|started| &self.w.seen[started].what)
+                {
+                    let restored = state.history.len() - usize::from(prompt.is_some());
+                    if state.restored != restored {
+                        let detail = format!(
+                            "resumed with {prompt:?}, {} of its {} messages count as restored",
+                            state.restored,
+                            state.history.len()
+                        );
+                        wrong("restored", detail);
+                    }
+                }
+                self.recovered(life, &before.history, found);
+            }
+            _ => {}
+        }
+    }
+
+    /// Nothing is written of an agent whose start failed until another start, or an abandon of it.
+    fn writes_nothing_after_refusal(&self, append: &Append, found: &mut Found) {
+        if append.starts().is_none() || !append.failed() || self.shared.contains(&append.agent) {
+            return;
+        }
+        let next = self.appends.range(append.seen + 1..).map(|(_, next)| next).find(|next| {
+            (next.agent, next.phase, next.runtime) == (append.agent, append.phase, append.runtime)
+        });
+        if let Some(next) = next
+            && next.starts().is_none()
+            && !next.abandons()
+            && !self.dropped_start(append.agent, next.seen)
+        {
+            let detail = format!(
+                "{}: append #{} follows its start #{}, which failed",
+                self.name(append.agent),
+                next.seen,
+                append.seen
+            );
+            found.push(("start", "writes-after-refusal", detail));
+        }
+    }
+
+    /// The records of `agent` up to those of the append seen at `append`.
+    fn records_to(
+        &self,
+        agent: AgentId,
+        append: usize,
+    ) -> impl Iterator<Item = &crate::world::Stored> {
+        of(&self.w.records, agent).filter(move |record| record.append <= append)
+    }
+
+    /// The ancestors `agent` was first spawned with.
+    fn lineage(&self, agent: AgentId) -> Option<Vec<AgentId>> {
+        self.appends
+            .values()
+            .filter(|append| append.agent == agent)
+            .find_map(|append| append.starts().map(|spawned| spawned.lineage.ancestors().to_vec()))
+    }
+
+    /// An agent runs once at a time in a runtime.
+    fn runs_alone(&self, life: &Life, found: &mut Found) {
+        let Some(started) = life.started else { return };
+        let earlier = self.lives.iter().find(|other| {
+            (other.agent, other.phase, other.runtime) == (life.agent, life.phase, life.runtime)
+                && other.from < life.from
+                && other.started.is_some()
+                && other.ended.is_none_or(|ended| ended > started)
+        });
+        if let Some(earlier) = earlier {
+            let detail = format!(
+                "{} runs from #{started} on, and its policy started at #{} still ran",
+                self.name(life.agent),
+                earlier.started.unwrap_or_default()
+            );
+            found.push(("start", "runs-twice", detail));
+        }
+    }
+
+    /// A spawn, resume or abandon that fails says why.
+    fn refused_starts(&self, found: &mut Found) {
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let (asked, agent, runtime, error) = match &seen.what {
+                What::Spawned { spawn, result: Outcome::Err(error) } => {
+                    let What::Spawning { parent, .. } = &self.w.seen[*spawn].what else { continue };
+                    if parent.is_some_and(|parent| self.shared.contains(&parent)) {
+                        continue;
+                    }
+                    let runtime = parent
+                        .and_then(|parent| self.life_of(parent, *spawn))
+                        .map_or(0, |l| l.runtime);
+                    (*spawn, None, runtime, error)
+                }
+                What::Resumed { resume, result: Outcome::Err(error) } => {
+                    let What::Resuming { runtime, agent, .. } = &self.w.seen[*resume].what else {
+                        continue;
+                    };
+                    (*resume, Some(*agent), *runtime, error)
+                }
+                What::Abandoned { agent, result: Outcome::Ok(()), .. } => {
+                    self.abandoned(*agent, i, found);
+                    continue;
+                }
+                What::Abandoned { abandon, agent, result: Outcome::Err(error) } => {
+                    let What::Abandoning { runtime, .. } = self.w.seen[*abandon].what else {
+                        continue;
+                    };
+                    (*abandon, Some(*agent), runtime, error)
+                }
+                _ => continue,
+            };
+            let journal = || {
+                self.appends.range(asked..i).any(|(_, append)| append.failed())
+                    || agent.is_some_and(|agent| self.fired(agent, Io::Load, &[], asked..i))
+            };
+            let good = match error {
+                Error::ShutDown => self.is_going_down(runtime, seen.phase, i),
+                Error::Cancelled => match &self.w.seen[asked].what {
+                    What::Spawning { parent: Some(parent), .. } => {
+                        self.life_of(*parent, asked).is_none_or(|life| {
+                            self.may_stop(life, i)
+                                || self.call_over(life, i)
+                                || life.ended.is_some_and(|ended| ended < i)
+                        })
+                    }
+                    _ => self.is_going_down(runtime, seen.phase, i),
+                },
+                Error::AlreadyFinished(finished) => {
+                    let is_open = |at| {
+                        let records = self.records_at(*finished, at);
+                        let is_start = |record: &&crate::world::Stored| match &*record.event {
+                            Event::AgentSpawned(_) => Some(true),
+                            Event::AgentFinished(_) => Some(false),
+                            _ => None,
+                        };
+                        records.iter().rev().find_map(is_start) == Some(true)
+                    };
+                    Some(*finished) == agent
+                        && (self.shared.contains(finished) || !is_open(asked) || !is_open(i))
+                }
+                Error::Journal(_) => {
+                    journal() || agent.is_some_and(|agent| self.broken(agent, i).is_some())
+                }
+                Error::InvalidSpawn(_) => match &self.w.seen[asked].what {
+                    What::Spawning { lifetime, call, parent, .. } => {
+                        *lifetime == Lifetime::Call && call.is_none() && parent.is_some()
+                    }
+                    _ => false,
+                },
+                Error::DuplicateAgent(duplicate) => {
+                    Some(*duplicate) == agent && self.is_registered(*duplicate, runtime, asked, i)
+                }
+                Error::StaleResume(stale) => {
+                    Some(*stale) == agent
+                        && (self.shared.contains(stale)
+                            || self.appends.range(asked..i).any(|(_, a)| a.agent == *stale)
+                            || self.dropped_start(*stale, i))
+                }
+                Error::NotJournaled(id) => {
+                    // An append that was still under way may not have been there to load.
+                    let journaled = |append: &Append| {
+                        append.agent == *id
+                            && append.done.is_some_and(|(done, _)| done < asked)
+                            && append.kept.is_some_and(|(_, kept)| kept > 0)
+                    };
+                    Some(*id) == agent && !self.appends.values().any(journaled)
+                }
+                _ => agent.is_some_and(|agent| self.broken(agent, i).is_some()),
+            };
+            if !good {
+                let detail = format!("#{asked} failed at #{i}, and nothing explains `{error}`");
+                let shut_down = Error::Journal(Error::ShutDown.to_string()).to_string();
+                let tag = match error.to_string() == shut_down {
+                    true => "shutdown-as-journal-error",
+                    false => "refused",
+                };
+                found.push(("start", tag, detail));
+            }
+        }
+    }
+
+    /// Whether something in `runtime` may have held the id of `agent` between `from` and `to`: a
+    /// run of it, or an earlier attempt to start or abandon it.
+    fn is_registered(&self, agent: AgentId, runtime: usize, from: usize, to: usize) -> bool {
+        let phase = self.w.seen[from].phase;
+        let runs = self.lives.iter().any(|life| {
+            (life.agent, life.runtime, life.phase) == (agent, runtime, phase)
+                && life.asked < to
+                && life.finish.and_then(|finish| self.appends[&finish].done).is_none_or(|(d, _)| {
+                    // Its id is let go some time after that.
+                    d > from || self.at(d) == self.at(from)
+                })
+        });
+        let starting = self.between(0, to).any(|(i, what)| {
+            let asks = match what {
+                What::Resuming { agent: a, runtime: r, .. } => *a == agent && *r == runtime,
+                What::Abandoning { agent: a, runtime: r } => *a == agent && *r == runtime,
+                What::Spawning { label, .. } => *label == self.w.name(agent),
+                _ => false,
+            };
+            asks && i != from
+                && self.w.seen[i].phase == phase
+                && self.returned(i).is_none_or(|(returned, _)| {
+                    returned > from || self.at(returned) == self.at(from)
+                })
+        });
+        runs || starting
+    }
+
+    /// Whoever cancels or interrupts an agent, or closes its inbox, is told whether it reached a
+    /// running agent, and the list of agents holds those that run.
+    pub(super) fn controls(&mut self) {
+        let mut found = Found::new();
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let (stop, ok, listed) = match &seen.what {
+                What::Stopped { stop, ok } => (*stop, Some(*ok), None),
+                What::Interrupted { stop, listed, .. } => (*stop, None, *listed),
+                _ => continue,
+            };
+            let What::Stopping { runtime, stop: of } = &self.w.seen[stop].what else { continue };
+            let (Stopping::Cancel(agent)
+            | Stopping::Interrupt(agent, _)
+            | Stopping::CloseInbox(agent)) = of
+            else {
+                continue;
+            };
+            let name = self.name(*agent);
+            if name == "clients" {
+                continue;
+            }
+            let runs = self.lives.iter().any(|life| {
+                (life.agent, life.runtime, life.phase) == (*agent, *runtime, seen.phase)
+                    && life.started.is_some_and(|started| started < stop)
+                    && life.ended.is_none_or(|ended| ended > i)
+            });
+            let may_run = || self.is_registered(*agent, *runtime, stop, i);
+            let tag = match (ok, listed) {
+                (Some(false), _) if runs => "refused",
+                (Some(true), _) if !may_run() => "accepted",
+                (_, Some(false)) if runs => "unlisted",
+                (_, Some(true)) if !may_run() => "listed",
+                _ => continue,
+            };
+            let detail = format!("{of:?} at #{stop} was {tag}, and {name} runs: {runs}");
+            found.push(("control", tag, detail));
+        }
+        for (check, tag, detail) in found {
+            self.broke(check, tag, detail);
+        }
+    }
+
+    /// Only an agent that is open in the journal and does not run is abandoned.
+    fn abandoned(&self, agent: AgentId, at: usize, found: &mut Found) {
+        if self.shared.contains(&agent) {
+            return;
+        }
+        let ended = self
+            .appends
+            .range(..at)
+            .rfind(|(_, append)| append.agent == agent && append.abandons());
+        let name = self.name(agent);
+        let Some((&append, _)) = ended else {
+            let detail = format!("{name} was abandoned at #{at}, and nothing journaled that");
+            found.push(("abandon", "", detail));
+            return;
+        };
+        let before = of(&self.w.records, agent).filter(|record| record.append < append);
+        let open = before
+            .filter_map(|record| match &*record.event {
+                Event::AgentSpawned(_) => Some(true),
+                Event::AgentFinished(_) => Some(false),
+                _ => None,
+            })
+            .last();
+        let runs = self.life_of(agent, append).is_some_and(|life| {
+            life.started.is_some_and(|started| started < append)
+                && life.ended.is_none_or(|ended| ended > append)
+        });
+        if open != Some(true) || runs {
+            let detail =
+                format!("{name} was abandoned at #{append}, open: {open:?}, running: {runs}");
+            found.push(("abandon", "", detail));
+        }
+    }
+
+    /// A shutdown closes every endpoint and ends every subscription. When it returns every agent
+    /// has finished, and none starts any more.
+    fn shutdowns(&self, found: &mut Found) {
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let What::Quiet { runtime, unfinished, journal, .. } = seen.what else { continue };
+            if journal && unfinished == 0 {
+                let detail = format!("runtime {runtime} is down, and still holds its journal");
+                found.push(("shutdown", "holds-journal", detail));
+            }
+            let mut before = self.w.seen[..i].iter().filter(|s| s.phase == seen.phase);
+            let closed = before
+                .clone()
+                .any(|s| matches!(s.what, What::EndpointClosed { runtime: r } if r == runtime));
+            let ended = before
+                .any(|s| matches!(s.what, What::SubscriptionEnded { runtime: r } if r == runtime));
+            if !closed || !ended {
+                let detail = format!(
+                    "runtime {runtime} is down, its endpoint closed: {closed}, its subscription \
+                     ended: {ended}"
+                );
+                found.push(("shutdown", "leaves-open", detail));
+            }
+        }
+        for (i, what) in self.between(0, self.w.seen.len()) {
+            let What::Stopping { runtime, stop: Stopping::Shutdown } = what else { continue };
+            let Some(returned) = self.stopped_at(i) else { continue };
+            let phase = self.w.seen[i].phase;
+            let mine = |life: &&Life| (life.phase, life.runtime) == (phase, *runtime);
+            let left = self.lives.iter().filter(mine).find(|life| {
+                let done = life.finish.and_then(|finish| self.appends[&finish].done);
+                life.started.is_some() && done.is_none_or(|(done, _)| done > returned)
+            });
+            if let Some(life) = left {
+                let detail = format!(
+                    "the shutdown at #{i} returned at #{returned} before {} finished",
+                    self.name(life.agent)
+                );
+                found.push(("shutdown", "early", detail));
+            }
+            let later = self
+                .appends
+                .range(returned..)
+                .find(|(_, append)| append.phase == phase && append.runtime == *runtime);
+            if let Some((at, append)) = later {
+                let detail = format!(
+                    "append #{at} of {} is after the shutdown that returned at #{returned}",
+                    self.name(append.agent)
+                );
+                found.push(("shutdown", "append", detail));
+            }
+        }
+    }
+}

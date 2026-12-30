@@ -1,0 +1,13 @@
+{
+  "agents": [
+    {"policy": {"Moves": ["IgnoreInterrupts", "Step", "Step", {"Receive": 20}, "Step"]},
+     "replies": [{"wait": 10}, {"calls": [{"acts": [{"Wait": 10}]}]}, {"wait": 10}]}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 5},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}}, {"Wait": 5},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "None"}}, {"Wait": 5},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}}, {"Wait": 20},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}}]
+  ]
+}
