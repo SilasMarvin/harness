@@ -1,0 +1,77 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Service": {
+          "batch": false
+        }
+      }
+    },
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Beside": {
+              "op": "Checkpoint",
+              "each": [
+                [
+                  {
+                    "Interrupt": {
+                      "to": "Me",
+                      "note": "Text"
+                    }
+                  }
+                ],
+                [
+                  {
+                    "CloseInbox": "Me"
+                  }
+                ],
+                [
+                  {
+                    "AwaitDelivery": 0
+                  }
+                ]
+              ]
+            }
+          },
+          {
+            "Beside": {
+              "op": "Checkpoint",
+              "each": []
+            }
+          }
+        ]
+      },
+      "seed": "Exchange"
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 5000
+      },
+      {
+        "Spawn": {
+          "agent": 1,
+          "lifetime": "detached",
+          "elsewhere": true
+        }
+      },
+      {
+        "Wait": 1000
+      }
+    ],
+    [
+      {
+        "Wait": 10
+      }
+    ]
+  ]
+}

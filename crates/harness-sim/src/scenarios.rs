@@ -36,8 +36,10 @@ const SCENARIOS: Plans = scenarios![
     "resume-as-another-finishes" "close-between-starts" "close-in-another-runtime"
     "interrupt-after-dropped-sample" "request-before-a-note" "wait-seen-in-the-next-run"
     "refused-push-after-dropped-step" "resumes-around-a-failed-start" "resumes-at-once"
-    "invoked-apart-asks" "test-agent-in-a-shutdown-elsewhere" "shutdown-as-calls-return"
-    "abandon-as-its-agent-finishes"
+    "invoked-apart-asks" "test-agent-in-a-shutdown-elsewhere" "abandon-as-its-agent-finishes"
+    "interrupt-answers-a-request" "interrupt-again-before-it-is-told" "waits-beside-a-dropped-step"
+    "wait-outlives-a-dropped-step" "interrupt-as-a-step-is-dropped" "interrupts-beside-a-wait"
+    "note-beside-checkpoints" "test-agent-as-the-harness-drops" "shutdown-as-calls-return"
 ];
 
 /// Programs that do too much to be run in every way: one with a history of thousands of messages,

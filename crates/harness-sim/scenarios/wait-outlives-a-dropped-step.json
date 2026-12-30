@@ -1,0 +1,101 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Background": [
+                {
+                  "AwaitDelivery": 5000
+                },
+                {
+                  "Interrupt": {
+                    "to": "Me",
+                    "note": "Text"
+                  }
+                },
+                {
+                  "AwaitDelivery": 5000
+                }
+              ]
+            }
+          },
+          {
+            "Do": "Record"
+          },
+          {
+            "TryReceive": 1
+          },
+          {
+            "Beside": {
+              "op": "Step",
+              "give_up": 0,
+              "each": [
+                [
+                  {
+                    "CloseInbox": "Me"
+                  }
+                ],
+                [
+                  {
+                    "AwaitDelivery": 5000
+                  }
+                ]
+              ],
+              "first": true
+            }
+          },
+          {
+            "StepAndWatch": 20
+          },
+          "IgnoreInterrupts"
+        ]
+      },
+      "keeps_parked": true,
+      "tools_at_once": 2,
+      "replies": [
+        {
+          "wait": 5000
+        }
+      ],
+      "ids_per_reply": true
+    },
+    {
+      "policy": "Chat",
+      "seed": "OpenCall",
+      "ids_per_reply": true,
+      "tools_at_once": 1
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ],
+    [
+      {
+        "Request": {
+          "to": {
+            "Agent": 1
+          },
+          "wait": 10
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ],
+  "journal_dropped": [
+    "Panic"
+  ],
+  "append_takes": 100
+}

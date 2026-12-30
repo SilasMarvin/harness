@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
@@ -126,6 +127,9 @@ pub enum What {
         error: Option<Error>,
         /// The number of the call.
         op: u64,
+        /// How much had been seen when the poll that returned it began. What it returns, and what
+        /// the session then shows, is of some moment since.
+        since: usize,
     },
     /// It dropped the call before it ended.
     SessionDropped {
@@ -133,6 +137,11 @@ pub enum What {
         call: &'static str,
         /// The number of the call.
         op: u64,
+    },
+    /// What was seen to be dropped at `dropped`, just before core learned of it, is gone. Others
+    /// may have run meanwhile.
+    Gone {
+        dropped: usize,
     },
     /// The agent asked its context middleware for a history to send.
     ContextUpdate {
@@ -457,10 +466,10 @@ pub enum What {
         history: Vec<Arc<Message>>,
         turn: u32,
     },
-    /// A test agent's `Cx` is dropped, the last one of it if it is `gone`.
+    /// A test agent's `Cx` is dropped, the `last` one of it or not.
     TestAgentDropped {
         agent: AgentId,
-        gone: bool,
+        last: bool,
     },
     /// The subscription yielded a telemetry event.
     Telemetry {
@@ -634,6 +643,34 @@ impl Drop for Owned {
     }
 }
 
+/// Notes when all that was declared after it in its scope is gone, if a drop of it was seen to
+/// begin.
+pub struct Gone<'a> {
+    world: &'a World,
+    /// Where that was seen, or `usize::MAX`.
+    dropped: AtomicUsize,
+}
+
+impl<'a> Gone<'a> {
+    pub fn new(world: &'a World) -> Self {
+        Self { world, dropped: AtomicUsize::new(usize::MAX) }
+    }
+
+    /// Notes `what`, the drop of something that is about to go.
+    pub fn begins(&self, what: What) {
+        self.dropped.store(self.world.saw(what), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        let dropped = *self.dropped.get_mut();
+        if dropped != usize::MAX {
+            self.world.saw(What::Gone { dropped });
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     sim: Option<Sim>,
@@ -735,6 +772,11 @@ impl World {
 
     pub fn name(&self, id: AgentId) -> String {
         self.with(|w| w.name(id))
+    }
+
+    /// How much has been seen.
+    pub fn so_far(&self) -> usize {
+        self.with(|w| w.seen.len())
     }
 
     /// Where the policy of the running agent `id` was seen to start.
@@ -1274,6 +1316,7 @@ impl What {
                 Some(error) => format!("session {} {call} failed: {error}", name(agent)),
                 None => format!("session {} {call} returned", name(agent)),
             },
+            What::Gone { dropped } => format!("dropped #{dropped} is gone"),
             What::SessionDropped { agent, call, .. } => {
                 format!("session {} {call} dropped by the policy", name(agent))
             }
@@ -1329,8 +1372,8 @@ impl What {
             What::Looked { agent, history, turn, .. } => {
                 format!("look    {} is at turn {turn} with {}", name(agent), brief(history))
             }
-            What::TestAgentDropped { agent, gone } => {
-                format!("the test agent {} is dropped, gone: {gone}", name(agent))
+            What::TestAgentDropped { agent, last } => {
+                format!("the test agent {} is dropped, the last of it: {last}", name(agent))
             }
             What::Discarded { agent, token } => format!("discard {token} by {}", name(agent)),
             What::Lagging { runtime, events } => {

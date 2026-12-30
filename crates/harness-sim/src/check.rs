@@ -818,6 +818,45 @@ impl Checker<'_> {
         records.iter().filter(told).copied().collect()
     }
 
+    /// Where core had surely learned that `append` returned, if it ever did. It returns to core,
+    /// which others may keep from going on: until its next write, or until a subscriber has what it
+    /// wrote, or time passes.
+    fn learned(&self, append: &Append) -> Option<usize> {
+        let (done, _) = append.done?;
+        self.between(done + 1, self.w.seen.len()).find_map(|(at, what)| {
+            let shows = match what {
+                What::Append { agent, runtime, .. } => {
+                    (*agent, *runtime) == (append.agent, append.runtime)
+                }
+                What::Received { event, .. } => append.events.iter().any(|e| Arc::ptr_eq(e, event)),
+                _ => false,
+            };
+            (shows || self.at(at) > self.at(done)).then_some(at)
+        })
+    }
+
+    /// The records of `agent` as it may have known them at some moment from `from` to `to`: those
+    /// it had surely been told of at the start, and then with each write that returned by the end.
+    fn told_between(&self, agent: AgentId, from: usize, to: usize) -> Vec<Vec<&Stored>> {
+        let told = self.told_of(&self.records_at(agent, to), to);
+        let known = |r: &&Stored| {
+            let append = self.appends.get(&r.append);
+            r.phase < self.w.seen[to].phase
+                || append.and_then(|a| self.learned(a)).is_some_and(|learned| learned < from)
+        };
+        let known = told.iter().take_while(|record| known(record)).count();
+        let ends =
+            |n: usize| told.get(n).is_none_or(|next| n == 0 || next.append != told[n - 1].append);
+        (known..=told.len()).filter(|n| ends(*n)).map(|n| told[..n].to_vec()).collect()
+    }
+
+    /// Where what was seen to be dropped at `dropped` was gone.
+    fn gone(&self, dropped: usize) -> usize {
+        let is_it =
+            |(_, what): &(usize, &What)| matches!(what, What::Gone { dropped: d } if *d == dropped);
+        self.between(dropped, self.w.seen.len()).find(is_it).map_or(usize::MAX, |(at, _)| at)
+    }
+
     /// What a session holds is what its journal replays to.
     fn live_states(&mut self) {
         let mut found = Vec::new();
@@ -830,24 +869,14 @@ impl Checker<'_> {
                 };
                 let shown = if Some(at) == life.ended { self.shown(life.agent, at) } else { None };
                 let shown = shown.unwrap_or(at);
-                let (records, latest) =
-                    (self.records_at(life.agent, shown), self.records_at(life.agent, at));
-                let told = self.told_of(&records, shown);
+                let latest = self.records_at(life.agent, at);
                 let name = self.name(life.agent);
                 let excused = life.failure.is_some_and(|failure| failure < at);
                 let excused = excused || self.waited_through_cx(life, at);
-                // Neither a receive nor a push that is refused for its content waits for a write.
-                // So what an operation before it left may be journaled as it returns, and not show
-                // yet.
-                let agrees = |told: &[&Stored]| differs(state, told, &latest, excused).is_none();
-                let received = self.begun(shown, &["recv", REFUSED_PUSH]).is_some_and(|from| {
-                    let before = (0..from).rfind(|seen| self.at(*seen) < self.at(from));
-                    (before.map_or(0, |before| before + 1)..=from)
-                        .any(|told| agrees(&self.told_of(&records, told)))
-                });
-                if let Some(difference) = differs(state, &records, &latest, excused)
-                    && !agrees(&told)
-                    && !received
+                let differs = |told: &Vec<&Stored>| differs(state, told, &latest, excused);
+                let told = self.told_between(life.agent, self.shows_from(shown), shown);
+                if !told.iter().any(|told| differs(told).is_none())
+                    && let Some(difference) = told.last().and_then(differs)
                 {
                     let detail = format!("{name} at #{at}: {difference}");
                     found.push(("live-state", String::new(), detail));
@@ -935,12 +964,15 @@ impl Checker<'_> {
                 .iter()
                 .rposition(|s| matches!(&s.what, What::Session { agent: a, .. } if a == agent));
             let shown = asked.and_then(|asked| self.shown(*agent, asked));
+            let shown = shown.map(|shown| self.shows_from(shown));
             let grew = self.appends.range(..at).any(|(_, append)| {
-                let done = append.done.is_some_and(|(done, _)| Some(done) > shown && done < at);
+                let returned = append.done.is_some_and(|(done, _)| done < at);
+                // The session may not have shown it.
+                let unseen = self.learned(append).is_none_or(|learned| Some(learned) >= shown);
                 let changes = append.events.iter().any(|e| {
                     matches!(&**e, Event::MessageAppended(_) | Event::ContextCheckpoint(_))
                 });
-                append.agent == *agent && done && changes
+                append.agent == *agent && returned && unseen && changes
             });
             if !grew {
                 let detail = format!(
@@ -956,33 +988,17 @@ impl Checker<'_> {
     }
 
     /// Whether the last thing that `life` journaled before `at` is an interrupt that a wait through
-    /// the policy's `Cx` can have reported, which only an operation of the session then shows. A
-    /// wait reports one if the inbox is closed. The waits of the simulator's own policy are seen:
-    /// one that reports it, or is dropped, may do so before an operation beside it is seen to
-    /// return.
+    /// the policy's `Cx` can have reported, which only an operation of the session then shows. Of a
+    /// policy that is not the simulator's own it is not seen which operation ended last.
     fn waited_through_cx(&self, life: &Life, at: usize) -> bool {
         let last = self.appends.range(life.from..at).rfind(|(_, a)| a.agent == life.agent);
-        let Some((&append, last)) = last else { return false };
-        let interrupts =
-            last.events.iter().any(|event| matches!(&**event, Event::AgentInterrupted(_)));
-        let closed = self.w.seen[..append].iter().any(|seen| {
-            matches!(&seen.what,
-                What::Stopping { stop: Stopping::CloseInbox(a), .. } if *a == life.agent)
-        });
-        let waited = || {
-            self.between(life.from, at).any(|(i, what)| {
-                matches!(what, What::Awaited {
-                    agent, result: Outcome::Dropped | Outcome::Err(Error::Interrupted), ..
-                } if *agent == life.agent && self.at(i) == self.at(append))
-            })
+        let interrupts = |append: &Append| {
+            append.events.iter().any(|event| matches!(&**event, Event::AgentInterrupted(_)))
         };
-        interrupts
-            && closed
-            && self.entry(life.agent).is_some_and(|plan| match plan.policy {
-                PolicyPlan::Collaborative { .. } => true,
-                PolicyPlan::Moves(_) => waited(),
-                _ => false,
-            })
+        let waits = |plan: &AgentPlan| matches!(plan.policy, PolicyPlan::Collaborative { .. });
+        last.is_some_and(|(_, last)| interrupts(last))
+            && self.closes(life.agent, (life.phase, life.runtime), at).next().is_some()
+            && self.entry(life.agent).is_some_and(waits)
     }
 
     /// Where the operation that ended at `ended` began, if it is one of `calls`.
@@ -995,6 +1011,15 @@ impl Checker<'_> {
         }
         let begins = |(_, what): &(usize, &What)| matches!(what, What::Session { agent: a, op: o, .. } if (a, o) == (agent, op));
         self.between(0, ended).find(begins).map(|(at, _)| at)
+    }
+
+    /// The earliest moment that what a session shows once it was seen at `shown` to return, or its
+    /// policy to start, may be of.
+    fn shows_from(&self, shown: usize) -> usize {
+        match self.w.seen[shown].what {
+            What::SessionEnded { since, .. } => since,
+            _ => shown,
+        }
     }
 
     /// When the session of `agent` last had to show the history as it was, before `at`. `None` if
@@ -1489,20 +1514,7 @@ impl Checker<'_> {
                 (!interrupted && !self.resumes_interrupted(life))
                     .then(|| "interrupted-by-nobody".into())
             }
-            Error::UnansweredToolUses(_)
-                if self.is_moves(agent) && {
-                    // They may have been answered since.
-                    let failed = self.w.seen[..at].iter().rposition(|seen| {
-                        matches!(&seen.what, What::SessionEnded {
-                            agent: a, error: Some(Error::UnansweredToolUses(_)), ..
-                        } if *a == agent)
-                    });
-                    let history = replay(self.records_at(agent, failed.unwrap_or(at))).history;
-                    rules::check(&history).1 > 0
-                } =>
-            {
-                None
-            }
+            Error::UnansweredToolUses(_) if self.is_moves(agent) && self.left_open(agent, at) => None,
             Error::Provider(_)
                 if fired(
                     Io::Reply,
@@ -1559,6 +1571,23 @@ impl Checker<'_> {
             }
             _ => Some("unexplained".into()),
         }
+    }
+
+    /// Whether a call of `agent` was open at some moment of the latest operation of its session
+    /// that had failed by `at` because one was. It may have been answered since.
+    fn left_open(&self, agent: AgentId, at: usize) -> bool {
+        let failed = self.w.seen[..=at].iter().rposition(|seen| {
+            matches!(&seen.what, What::SessionEnded {
+                agent: a, error: Some(Error::UnansweredToolUses(_)), ..
+            } if *a == agent)
+        });
+        let Some(failed) = failed else { return false };
+        let begun = self.w.seen[..failed].iter().rposition(|seen| {
+            matches!((&seen.what, &self.w.seen[failed].what),
+                (What::Session { op, .. }, What::SessionEnded { op: ended, .. }) if op == ended)
+        });
+        let told = self.told_between(agent, begun.unwrap_or(failed), failed);
+        told.into_iter().any(|told| rules::check(&replay(told).history).1 > 0)
     }
 
     /// Whether `why` says that middleware of `agent` failed with the error of another.

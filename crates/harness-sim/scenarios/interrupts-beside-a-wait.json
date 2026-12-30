@@ -1,0 +1,83 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Background": [
+                {
+                  "Wait": 5000
+                },
+                {
+                  "AwaitDelivery": 0
+                },
+                {
+                  "Interrupt": {
+                    "to": "Me",
+                    "note": "Text"
+                  }
+                },
+                {
+                  "Interrupt": {
+                    "to": "Me",
+                    "note": "Text"
+                  }
+                },
+                {
+                  "AwaitDelivery": 5000
+                }
+              ]
+            }
+          },
+          {
+            "Beside": {
+              "op": "Step",
+              "stays": true,
+              "each": [
+                [
+                  {
+                    "Wait": 60
+                  }
+                ],
+                [
+                  {
+                    "CloseInbox": "Me"
+                  }
+                ]
+              ]
+            }
+          },
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "calls": [
+            {}
+          ]
+        },
+        {
+          "wait": 5000
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached",
+          "join": 10
+        }
+      }
+    ]
+  ]
+}

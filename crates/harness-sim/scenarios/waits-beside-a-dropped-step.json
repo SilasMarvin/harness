@@ -1,0 +1,115 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Background": [
+                {
+                  "AwaitDelivery": 5000
+                },
+                {
+                  "AwaitDelivery": 5000
+                }
+              ]
+            }
+          },
+          {
+            "StepFor": 10
+          },
+          {
+            "CallThenDispatch": 10
+          },
+          "IgnoreInterrupts"
+        ]
+      },
+      "reasons": true,
+      "instructions": 0,
+      "replies": [
+        {
+          "wait": 10
+        },
+        {
+          "wait": 10,
+          "stop": "MaxTokens"
+        }
+      ],
+      "tools_at_once": 3
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached",
+          "join": 10
+        }
+      },
+      {
+        "Wait": 20
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "None"
+        }
+      }
+    ],
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached",
+          "reserve": true
+        }
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 20
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "Text"
+        }
+      },
+      {
+        "CloseInbox": {
+          "Agent": 0
+        }
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "None"
+        }
+      }
+    ]
+  ],
+  "append_takes": 5
+}

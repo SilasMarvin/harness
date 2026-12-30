@@ -41,6 +41,7 @@ use crate::plan::Move;
 use crate::plan::Operation;
 use crate::plan::Reply;
 use crate::rules;
+use crate::world::Gone;
 use crate::world::Live;
 use crate::world::What;
 use crate::world::World;
@@ -131,7 +132,7 @@ pub struct Moves {
 
 /// Notes the end of a session call, or that it was dropped.
 struct Calling<'a> {
-    world: &'a World,
+    gone: &'a Gone<'a>,
     agent: AgentId,
     call: &'static str,
     op: u64,
@@ -141,11 +142,8 @@ struct Calling<'a> {
 impl Drop for Calling<'_> {
     fn drop(&mut self) {
         if !self.ended {
-            self.world.saw(What::SessionDropped {
-                agent: self.agent,
-                call: self.call,
-                op: self.op,
-            });
+            let (agent, call, op) = (self.agent, self.call, self.op);
+            self.gone.begins(What::SessionDropped { agent, call, op });
         }
     }
 }
@@ -159,13 +157,17 @@ impl Moves {
     ) -> Result<T> {
         let op = self.world.number();
         self.world.saw(What::Session { agent, call, op });
-        let run = std::pin::pin!(run);
-        // Dropped before `run`, so the drop is seen before what it causes.
-        let mut calling = Calling { world: &self.world, agent, call, op, ended: false };
-        let result = run.await;
+        let gone = Gone::new(&self.world);
+        let mut run = std::pin::pin!(run);
+        let mut calling = Calling { gone: &gone, agent, call, op, ended: false };
+        let (result, since) = std::future::poll_fn(|cx| {
+            let since = self.world.so_far();
+            run.as_mut().poll(cx).map(|result| (result, since))
+        })
+        .await;
         calling.ended = true;
         let error = result.as_ref().err().cloned();
-        self.world.saw(What::SessionEnded { agent, call, op, error });
+        self.world.saw(What::SessionEnded { agent, call, op, error, since });
         result
     }
 
@@ -381,10 +383,11 @@ impl Moves {
                 for _ in 0..*most {
                     let op = world.number();
                     world.saw(What::Session { agent, call: TRY, op });
+                    let since = world.so_far();
                     let tried = session.try_recv();
                     let error = tried.as_ref().err().cloned();
                     world.saw(What::Tried { agent, took: matches!(tried, Ok(Some(_))) });
-                    world.saw(What::SessionEnded { agent, call: TRY, op, error });
+                    world.saw(What::SessionEnded { agent, call: TRY, op, error, since });
                     let Some(delivery) = tried? else { break };
                     took(world, agent, &delivery);
                     let delivery = Taken::new(world.clone(), delivery);
