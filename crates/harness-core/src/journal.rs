@@ -320,8 +320,7 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
             Event::ToolCallUnparked(unparked) => Entry::Unparked(ids.number(&unparked.tool_use)),
             _ => Entry::Record,
         };
-        if entry != Entry::Record
-            && let Some(agent) = record.event.agent()
+        if let Some(agent) = record.event.agent()
             && *owner.get_or_insert(agent) != agent
         {
             return Err(Error::Journal(format!(
@@ -403,6 +402,7 @@ mod tests {
 
     use super::*;
     use crate::event::AgentFinished;
+    use crate::event::Custom;
     use crate::event::MessageAppended;
 
     #[test]
@@ -453,8 +453,16 @@ mod tests {
         };
         let agent = AgentId::new();
         assert_eq!(history([appended(agent), appended(agent)]).unwrap().len(), 2);
-        let err = history([appended(agent), appended(AgentId::new())]).unwrap_err();
-        assert!(matches!(err, Error::Journal(_)), "got: {err:?}");
+        let recorded = |agent| {
+            let data = serde_json::Value::Null;
+            record(Custom { agent, kind: "note".into(), data, durable: true })
+        };
+        assert_eq!(history([appended(agent), recorded(agent)]).unwrap().len(), 1);
+        let other = AgentId::new();
+        for records in [[appended(agent), appended(other)], [appended(agent), recorded(other)]] {
+            let err = history(records).unwrap_err();
+            assert!(matches!(err, Error::Journal(_)), "got: {err:?}");
+        }
     }
 
     fn record(event: impl Into<Event>) -> Record {
