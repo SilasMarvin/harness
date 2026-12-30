@@ -806,9 +806,10 @@ fn bound<'v>(schema: &'v Value, keyword: &str) -> Option<&'v Value> {
 }
 
 /// Whether `schema`, of an integer, says that it can be too large for a JavaScript number: its
-/// format is of 64 bits, and its bounds, if any, leave room.
+/// format is of 64 bits or more, or of a pointer's size, and its bounds, if any, leave room.
 fn may_exceed_number(schema: &Value) -> bool {
-    let wide = matches!(schema["format"].as_str(), Some("int64" | "uint64"));
+    let wide = ["int", "uint", "int64", "uint64", "int128", "uint128"];
+    let wide = schema["format"].as_str().is_some_and(|format| wide.contains(&format));
     let bounded = ["minimum", "maximum"].iter().all(|keyword| {
         schema[keyword].as_f64().is_some_and(|bound| bound.abs() <= MAX_SAFE_INTEGER as f64)
     });

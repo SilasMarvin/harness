@@ -394,7 +394,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     file_path: string;
     // Line number to start reading from (0-indexed)
     // @integer @minimum 0 @default 0
-    offset?: number;
+    offset?: number | bigint;
     // Maximum number of lines to read
     // @integer @minimum 1 @maximum 2000 @default 2000
     limit?: number;
@@ -454,7 +454,7 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     path: string;
     // The UTF-8 byte count written.
     // @integer @minimum 0
-    bytes_written: number;
+    bytes_written: number | bigint;
     // A unified diff from the file's previous contents to the written ones, labelled with the `file_path` the call gave, cut after 64 KiB with a notice. Null for a new file, and when the previous contents were not UTF-8 text within the file size limit.
     diff: string | null;
   }>;
@@ -559,6 +559,24 @@ fn a_type_that_holds_a_map_of_itself_type_checks() {
         let output = tsc(&file);
         let source = std::fs::read_to_string(&file).unwrap();
         assert!(output.status.success(), "{}\n{source}", String::from_utf8_lossy(&output.stdout));
+    }
+}
+
+/// The program gets an integer a JavaScript number would round as a `BigInt`.
+#[test]
+fn every_integer_of_64_bits_or_more_is_declared_as_one_that_may_be_a_bigint() {
+    for (name, schema) in [
+        ("i64", schemars::schema_for!(i64)),
+        ("u64", schemars::schema_for!(u64)),
+        ("isize", schemars::schema_for!(isize)),
+        ("usize", schemars::schema_for!(usize)),
+        ("i128", schemars::schema_for!(i128)),
+        ("u128", schemars::schema_for!(u128)),
+    ] {
+        let tool = Raw("size", json!({"type": "object"}), Some(schema.to_value()));
+        let description = description(vec![Arc::new(tool)]);
+        let section = section(&description, "size");
+        assert!(section.contains("Promise<number | bigint>"), "{name}: {section}");
     }
 }
 
