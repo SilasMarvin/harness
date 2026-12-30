@@ -598,9 +598,11 @@ impl Cx {
     /// lineage is this agent's [`lineage`](Self::lineage) with this agent prepended.
     ///
     /// Fails at [`execute`](crate::SpawnBuilder::execute) with [`Error::InvalidSpawn`] for
-    /// [`Lifetime::Call`](crate::Lifetime::Call) through the agent's own `Cx`, and, for a call or
-    /// agent that has ended, with [`Error::Cancelled`], or [`Error::ShutDown`] if the runtime's
-    /// shutdown ended it.
+    /// [`Lifetime::Call`](crate::Lifetime::Call) through the agent's own `Cx`. Once what is to end
+    /// the sub-agent has ended itself, the call or the agent, it fails with [`Error::Cancelled`],
+    /// or [`Error::ShutDown`] if the runtime's shutdown ended it. A
+    /// [`Lifetime::Detached`](crate::Lifetime::Detached) sub-agent runs under the runtime, so it
+    /// can be spawned through the `Cx` of a call or agent that has ended.
     ///
     /// Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt) or [`seed`](crate::SpawnBuilder::seed), then
