@@ -27,6 +27,9 @@ pub struct Plan {
     pub faults: Faults,
     #[serde(default)]
     pub recovery: Recovery,
+    /// What dropping its journal does.
+    #[serde(default)]
+    pub journal_dropped: Vec<Act>,
 }
 
 /// What the process does with the agents its journal holds open when it starts again after a crash.
@@ -70,6 +73,9 @@ pub struct AgentPlan {
     /// Its calls may park, and the parked ones stay open when it stops.
     #[serde(default)]
     pub keeps_parked: bool,
+    /// What dropping its policy does, once that has run.
+    #[serde(default)]
+    pub dropped: Vec<Act>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -150,6 +156,8 @@ pub enum To {
     Me,
     /// The endpoint the clients share, which answers requests.
     Clients,
+    /// Whoever has the inbox that [`Act::Spawn`] reserves under this number.
+    Slot(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +172,9 @@ pub enum Note {
 
 /// Something a client, a tool, a middleware or a policy does. One that makes no sense for whoever
 /// is asked to do it, such as a shutdown by a tool, does nothing.
+///
+/// Those that core has done by a waker or a destructor cannot wait: each is polled once and
+/// dropped, and `Panic` panics there.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Act {
     Wait(Micros),
@@ -207,7 +218,17 @@ pub enum Act {
         join: Option<Micros>,
         #[serde(default)]
         reserve: bool,
+        /// Into the inbox reserved under this number, by whoever names it first.
+        #[serde(default)]
+        into: Option<usize>,
+        /// By the second runtime; see [`Act::Resume`].
+        #[serde(default)]
+        elsewhere: bool,
     },
+    /// Reserves that inbox, if it is not.
+    Reserve(usize),
+    /// Drops that reservation.
+    Unreserve(usize),
     Join {
         agent: usize,
         wait: Micros,
@@ -235,6 +256,49 @@ pub enum Act {
     },
     Shutdown,
     DropHarness,
+    /// Drops it where the executor cannot spawn.
+    DropHarnessOutside,
+    /// Starts `act`, and `after` this long does `then` without polling it before going on with it.
+    Neglect {
+        act: Box<Act>,
+        #[serde(default)]
+        after: Micros,
+        #[serde(default)]
+        then: Vec<Act>,
+    },
+    /// Does `acts` while holding a value that does `dropped` when it is dropped.
+    Guarded {
+        #[serde(default)]
+        acts: Vec<Act>,
+        #[serde(default)]
+        dropped: Vec<Act>,
+    },
+    /// Polls `act` once, with a waker that does `woken` when it is woken and `dropped` when it is
+    /// dropped, and goes on with `act` after this long.
+    Hostile {
+        act: Box<Act>,
+        #[serde(default)]
+        woken: Vec<Act>,
+        #[serde(default)]
+        dropped: Vec<Act>,
+        #[serde(default)]
+        after: Micros,
+    },
+    /// Fails with an error that does these acts when it is dropped.
+    FailHolding(Vec<Act>),
+    /// Reads the snapshot and the usage of this agent, and the turn of the one it acts for.
+    Look(usize),
+    /// Receives events from a subscription of its own for this long.
+    Listen(Micros),
+    /// Does `acts` as soon as a subscription of its own yields the finish of `agent`, if it does
+    /// within `wait`.
+    OnFinish {
+        agent: usize,
+        wait: Micros,
+        acts: Vec<Act>,
+    },
+    /// Does these acts with the `Cx` of a test agent, and drops that.
+    TestAgent(Vec<Act>),
 }
 
 /// One step of a [`PolicyPlan::Moves`] policy.
@@ -469,6 +533,7 @@ impl Plan {
             let calls = agent.replies.iter().flat_map(|reply| &reply.calls);
             all(&agent.in_context)
                 && all(&agent.in_model)
+                && all(&agent.dropped)
                 && calls.into_iter().all(|call| all(&call.acts))
                 && moves.iter().all(|made| match made {
                     Move::Do(act) => act.is_valid(agents),
@@ -476,7 +541,17 @@ impl Plan {
                     _ => true,
                 })
         };
-        self.clients.iter().all(|acts| all(acts)) && self.agents.iter().all(agent)
+        self.clients.iter().all(|acts| all(acts))
+            && all(&self.journal_dropped)
+            && self.agents.iter().all(agent)
+    }
+
+    /// Whether some client does something in a second runtime.
+    pub fn has_second_runtime(&self) -> bool {
+        let elsewhere = |act: &Act| {
+            matches!(act, Act::Resume { elsewhere: true, .. } | Act::Spawn { elsewhere: true, .. })
+        };
+        self.clients.iter().flatten().any(|act| act.any(&elsewhere))
     }
 }
 
@@ -500,35 +575,51 @@ fn fields(value: &Value, at: String, paths: &mut Vec<String>) {
 }
 
 impl Act {
-    fn is_valid(&self, agents: usize) -> bool {
+    /// The acts it is made of.
+    fn parts(&self) -> Vec<&Act> {
         match self {
+            Act::Invoke(acts)
+            | Act::Background(acts)
+            | Act::Park { acts, .. }
+            | Act::FailHolding(acts)
+            | Act::OnFinish { acts, .. }
+            | Act::TestAgent(acts) => acts.iter().collect(),
+            Act::Neglect { act, then, .. } => std::iter::once(&**act).chain(then).collect(),
+            Act::Guarded { acts, dropped } => acts.iter().chain(dropped).collect(),
+            Act::Hostile { act, woken, dropped, .. } => {
+                std::iter::once(&**act).chain(woken).chain(dropped).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `is` holds of it or of an act it is made of.
+    pub fn any(&self, is: &dyn Fn(&Act) -> bool) -> bool {
+        is(self) || self.parts().into_iter().any(|act| act.any(is))
+    }
+
+    fn is_valid(&self, agents: usize) -> bool {
+        let names_nobody = |act: &Act| match act {
             Act::Send(to)
             | Act::Request { to, .. }
             | Act::Interrupt { to, .. }
             | Act::InterruptDelivery { to, .. }
             | Act::Cancel(to)
-            | Act::CloseInbox(to) => !matches!(to, To::Agent(agent) if *agent >= agents),
+            | Act::CloseInbox(to) => matches!(to, To::Agent(agent) if *agent >= agents),
             Act::Spawn { agent, .. }
             | Act::Join { agent, .. }
             | Act::Resume { agent, .. }
-            | Act::Abandon { agent } => *agent < agents,
-            Act::Invoke(acts) | Act::Background(acts) | Act::Park { acts, .. } => {
-                acts.iter().all(|act| act.is_valid(agents))
-            }
-            Act::Wait(_)
-            | Act::Record
-            | Act::Emit
-            | Act::RecordTooDeep
-            | Act::Sleep(_)
-            | Act::AwaitDelivery(_)
-            | Act::HoldToken
-            | Act::Fail
-            | Act::Panic
-            | Act::Shutdown
-            | Act::DropHarness => true,
-        }
+            | Act::OnFinish { agent, .. }
+            | Act::Look(agent)
+            | Act::Abandon { agent } => *agent >= agents,
+            _ => false,
+        };
+        !self.any(&names_nobody)
     }
 }
+
+/// How many inboxes a generated plan reserves under a number.
+const SLOTS: usize = 2;
 
 /// Times come from a short list, so that events meant to be unrelated often coincide.
 const TIMES: [Micros; 9] = [0, 0, 10, 10, 20, 50, 100, 1_000, 5_000];
@@ -567,8 +658,13 @@ impl Generator {
             give_up: self.maybe(12, Self::time),
             join: None,
             reserve: self.rng.one_in(6),
+            into: self.maybe(12, |g| g.rng.below(SLOTS)),
+            elsewhere: false,
         };
         clients[0].insert(0, first);
+        for acts in &mut clients {
+            self.try_again(acts);
+        }
         if self.rng.one_in(3) {
             clients.push(self.burst());
         }
@@ -582,7 +678,58 @@ impl Generator {
                 instructions: self.maybe(3, |g| g.rng.below(3) as u8),
                 prompt: self.rng.one_in(3),
             },
+            journal_dropped: self.maybe(25, Self::callback).unwrap_or_default(),
         }
+    }
+
+    /// Has some of the resumes that are given up followed by another at once.
+    fn try_again(&mut self, acts: &mut Vec<Act>) {
+        let given_up = |act: &Act| matches!(act, Act::Resume { give_up: Some(_), .. });
+        for at in (0..acts.len()).rev() {
+            if given_up(&acts[at]) && self.rng.one_in(2) {
+                let mut again = acts[at].clone();
+                if let Act::Resume { give_up, .. } = &mut again {
+                    *give_up = None;
+                }
+                acts.insert(at + 1, again);
+            }
+        }
+    }
+
+    /// What a waker or a destructor does.
+    fn callback(&mut self) -> Vec<Act> {
+        let agent = self.rng.below(self.agents);
+        let one = match self.rng.below(16) {
+            0..=5 => Act::Panic,
+            6 => Act::Emit,
+            7 if self.rng.one_in(2) => Act::TestAgent(vec![Act::Emit]),
+            7 => Act::Look(agent),
+            8 => Act::Cancel(To::Agent(agent)),
+            9 => Act::Interrupt { to: To::Agent(agent), note: self.note() },
+            10 | 11 => Act::Send(To::Agent(agent)),
+            12 => Act::CloseInbox(To::Agent(agent)),
+            13 => Act::Unreserve(self.rng.below(SLOTS)),
+            14 if self.rng.one_in(4) => Act::DropHarness,
+            14 => Act::Listen(0),
+            _ => Act::Resume {
+                agent,
+                give_up: None,
+                instructions: None,
+                prompt: false,
+                elsewhere: false,
+            },
+        };
+        vec![one]
+    }
+
+    /// Something that is polled with a waker which does something else.
+    fn hostile(&mut self, act: Act) -> Act {
+        let (mut woken, mut dropped) = (Vec::new(), Vec::new());
+        match self.rng.below(3) {
+            0 => dropped = self.callback(),
+            _ => woken = self.callback(),
+        }
+        Act::Hostile { act: act.into(), woken, dropped, after: self.time() }
     }
 
     fn schedule(&mut self) -> Schedule {
@@ -644,9 +791,18 @@ impl Generator {
             max_turns: self.maybe(8, |g| 1 + g.rng.below(3) as u32),
             compact_over: self.maybe(4, |g| 2 + g.rng.below(4)),
             in_context: self.maybe(12, |g| g.many(2, Self::tool_act)).unwrap_or_default(),
-            in_model: self.maybe(12, |g| g.many(2, Self::tool_act)).unwrap_or_default(),
+            in_model: self.maybe(12, Self::in_model).unwrap_or_default(),
             keeps_parked,
+            dropped: self.maybe(20, Self::callback).unwrap_or_default(),
         }
+    }
+
+    fn in_model(&mut self) -> Vec<Act> {
+        let mut acts = self.many(2, Self::tool_act);
+        if self.rng.one_in(4) {
+            acts.push(Act::FailHolding(self.callback()));
+        }
+        acts
     }
 
     fn reply(&mut self) -> Reply {
@@ -728,6 +884,8 @@ impl Generator {
             give_up: self.maybe(8, Self::time),
             join: self.maybe(2, Self::time),
             reserve: self.rng.one_in(6),
+            into: self.maybe(12, |g| g.rng.below(SLOTS)),
+            elsewhere: false,
         }
     }
 
@@ -739,7 +897,38 @@ impl Generator {
             self.depth -= 1;
             return Act::Park { acts, give_up: self.maybe(4, Self::time) };
         }
-        match self.rng.below(33) {
+        match self.rng.below(37) {
+            33 | 34 if self.depth < 2 => {
+                self.depth += 1;
+                let act = match self.rng.below(3) {
+                    0 => Act::Neglect {
+                        act: self.tool_act().into(),
+                        after: self.time(),
+                        then: self.many(2, Self::tool_act),
+                    },
+                    1 => Act::Guarded {
+                        acts: self.many(3, Self::tool_act),
+                        dropped: self.callback(),
+                    },
+                    _ => {
+                        let act = match self.rng.below(3) {
+                            0 => Act::Listen(self.time()),
+                            _ => self.tool_act(),
+                        };
+                        self.hostile(act)
+                    }
+                };
+                self.depth -= 1;
+                act
+            }
+            35 if self.rng.one_in(3) => Act::Look(self.rng.below(self.agents)),
+            35 if self.rng.one_in(2) => {
+                let to = To::Slot(self.rng.below(SLOTS));
+                match self.rng.below(3) {
+                    0 => Act::Request { to, wait: self.maybe(2, Self::time) },
+                    _ => Act::Send(to),
+                }
+            }
             0..=6 => Act::Wait(self.time()),
             7 | 8 => Act::Record,
             9 => Act::Emit,
@@ -794,10 +983,59 @@ impl Generator {
         acts
     }
 
+    fn resume(&mut self, agent: usize) -> Act {
+        Act::Resume {
+            agent,
+            give_up: self.maybe(6, Self::time),
+            instructions: self.maybe(3, |g| g.rng.below(3) as u8),
+            prompt: self.rng.one_in(2),
+            elsewhere: self.rng.one_in(8),
+        }
+    }
+
     fn client_act(&mut self) -> Act {
         let agent = self.rng.below(self.agents);
-        match self.rng.below(42) {
+        match self.rng.below(50) {
             40 | 41 => self.interrupt_delivery(),
+            42 | 43 => {
+                let act = match self.rng.below(4) {
+                    0 => self.client_act(),
+                    1 => Act::Abandon { agent },
+                    2 => self.resume(agent),
+                    _ => self.spawn(Lifetime::Detached),
+                };
+                let mut then = self.many(1, Self::client_act);
+                if self.rng.one_in(2) {
+                    then.push(Act::Shutdown);
+                }
+                Act::Neglect { act: act.into(), after: self.time(), then }
+            }
+            44 | 45 => {
+                let act = match self.rng.below(3) {
+                    0 => self.client_act(),
+                    _ => Act::Listen(5_000),
+                };
+                self.hostile(act)
+            }
+            46 => Act::OnFinish { agent, wait: 5_000, acts: vec![self.resume(agent)] },
+            47 => match self.rng.below(6) {
+                4 => Act::Reserve(self.rng.below(SLOTS)),
+                5 => Act::Look(agent),
+                0 => Act::Unreserve(self.rng.below(SLOTS)),
+                1 => Act::Request { to: To::Slot(self.rng.below(SLOTS)), wait: Some(self.time()) },
+                _ => Act::Send(To::Slot(self.rng.below(SLOTS))),
+            },
+            48 if self.rng.one_in(2) => Act::Spawn {
+                agent,
+                lifetime: Lifetime::Detached,
+                give_up: None,
+                join: None,
+                reserve: false,
+                into: Some(self.rng.below(SLOTS)),
+                elsewhere: self.rng.one_in(2),
+            },
+            48 => Act::DropHarnessOutside,
+            49 if self.rng.one_in(2) => Act::TestAgent(self.many(3, Self::tool_act)),
             0..=9 => Act::Wait(self.time()),
             10..=13 => self.spawn(Lifetime::Detached),
             14..=16 => Act::Send(To::Agent(agent)),
@@ -806,13 +1044,7 @@ impl Generator {
             25..=27 => Act::Cancel(To::Agent(agent)),
             28 | 29 => Act::CloseInbox(To::Agent(agent)),
             30 | 31 => Act::Join { agent, wait: 5_000 },
-            32..=35 => Act::Resume {
-                agent,
-                give_up: self.maybe(6, Self::time),
-                instructions: self.maybe(3, |g| g.rng.below(3) as u8),
-                prompt: self.rng.one_in(2),
-                elsewhere: self.rng.one_in(8),
-            },
+            32..=35 => self.resume(agent),
             36 => Act::Abandon { agent },
             37 | 38 => Act::Shutdown,
             _ => Act::DropHarness,

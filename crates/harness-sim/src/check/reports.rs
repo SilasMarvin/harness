@@ -41,6 +41,7 @@ impl Checker<'_> {
             self.drop_reasons(life, &mut found);
         }
         self.handles(&mut found);
+        self.running_snapshots(&mut found);
         for (check, tag, detail) in found {
             self.broke(check, tag, detail);
         }
@@ -99,9 +100,19 @@ impl Checker<'_> {
             match &seen.what {
                 What::Recorded { agent, number, ok } => {
                     let written = journaled.get(number).copied().flatten();
+                    let failed = || {
+                        self.appends.range(..i).any(|(_, append)| {
+                            append.agent == *agent
+                                && matches!(append.done, Some((done, false)) if done < i)
+                        })
+                    };
                     let good = match ok {
                         true => matches!(written, Some((done, true)) if done < i),
                         // Maybe one that an earlier life of the agent left in the background.
+                        false if self.is_test_agent(*agent) => {
+                            failed()
+                                || (0..2).any(|runtime| self.is_going_down(runtime, seen.phase, i))
+                        }
                         false => {
                             self.lives.iter().filter(|life| life.agent == *agent).any(|life| {
                                 life.failure.is_some_and(|failure| failure < i)
@@ -121,10 +132,13 @@ impl Checker<'_> {
                 }
                 What::Emitted { agent, number } => {
                     // Which of its runtimes the agent ran in is not known.
-                    let shut_down = self.lives.iter().any(|life| {
-                        (life.agent, life.phase) == (*agent, seen.phase)
-                            && self.is_going_down(life.runtime, life.phase, i)
-                    });
+                    let test = self.is_test_agent(*agent);
+                    let shut_down = test && self.is_going_down(0, seen.phase, i);
+                    let shut_down = shut_down
+                        || self.lives.iter().any(|life| {
+                            (life.agent, life.phase) == (*agent, seen.phase)
+                                && self.is_going_down(life.runtime, life.phase, i)
+                        });
                     let subscribed = !shut_down && self.done(seen.phase);
                     if subscribed && !telemetry.contains(number) || journaled.contains_key(number) {
                         let detail = format!(
@@ -479,6 +493,56 @@ impl Checker<'_> {
         }
     }
 
+    /// What a handle shows while its agent runs is the history as some write left it that had
+    /// returned before that moment or was under way, and the usage of the replies in it.
+    fn running_snapshots(&self, found: &mut Found) {
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let What::Looked { agent, start, since, model_calls, history, turn } = &seen.what
+            else {
+                continue;
+            };
+            let life = self.lives.iter().rfind(|life| life.asked == *start && life.kept);
+            // What a failed write kept is not shown.
+            let good = |life: &&Life| {
+                self.is_sound(life) && life.failure.is_none_or(|failure| failure > i)
+            };
+            let Some(life) = life.filter(good) else { continue };
+            // The agent may be suspended between the return of a write and showing it.
+            let moment = self
+                .w
+                .seen
+                .partition_point(|other| (other.phase, other.at) < (seen.phase, self.at(*since)));
+            let earliest = self.told_of(&self.records_at(*agent, moment), moment);
+            let mut appends: Vec<usize> = vec![earliest.last().map_or(0, |last| last.append)];
+            let known = earliest.len();
+            let latest = self.records_at(*agent, i);
+            appends.extend(latest.iter().skip(known).map(|record| record.append));
+            let is = |append: &usize| {
+                let state = replay(self.records_to(*agent, *append));
+                texts(&state.history) == texts(history) && state.turn == *turn
+            };
+            if !appends.iter().any(is) {
+                let detail = format!(
+                    "{} showed turn {turn} and {:?} at #{i}, which its journal never held since \
+                     #{since}",
+                    self.name(*agent),
+                    texts(history)
+                );
+                found.push(("snapshot", "running".into(), detail));
+            }
+            let (least, most) =
+                (self.completed(life, moment).count(), self.completed(life, i).count());
+            if !(least as u64..=most as u64).contains(model_calls) {
+                let detail = format!(
+                    "{} showed {model_calls} model calls at #{i}, and journaled {least} by \
+                     #{since} and {most} by then",
+                    self.name(*agent)
+                );
+                found.push(("usage", "running".into(), detail));
+            }
+        }
+    }
+
     /// What is wrong with a join of `life` that returned `result` at `at`.
     fn joined(
         &self,
@@ -555,6 +619,7 @@ impl Checker<'_> {
     /// `at`.
     pub(super) fn is_cancelled(&self, life: &Life, at: usize) -> bool {
         self.stops(life, at).iter().any(|(_, _, stop)| matches!(stop, Stopping::Cancel(_)))
+            || self.test_agent_stopped(life, at)
             || self.belonging_to(life).into_iter().any(|over| {
                 self.call_ended(over, at)
                     || over.agent != life.agent && over.ended.is_some_and(|ended| ended < at)

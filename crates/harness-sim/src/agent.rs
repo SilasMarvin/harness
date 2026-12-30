@@ -3,6 +3,7 @@
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -53,6 +54,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::act::Actor;
+use crate::act::Halt;
 use crate::act::took;
 use crate::plan::Act;
 use crate::plan::AgentPlan;
@@ -84,7 +86,8 @@ pub fn agent(
     let plan = &world.plan.agents[entry];
     let provider = SimProvider { world: world.clone(), runtime, entry, label: label.into() };
     let inner = policy(world, runtime, plan, label);
-    let policy = Watched { world: world.clone(), runtime, inner };
+    let dropped = plan.dropped.clone();
+    let policy = Watched { world: world.clone(), runtime, inner, dropped, held: Mutex::default() };
     let layer = Arc::new(Layer { world: world.clone(), runtime, entry });
     let mut agent = Agent::new(Arc::new(provider), Arc::new(policy))
         .name(label)
@@ -324,7 +327,10 @@ impl Layer {
     async fn act(&self, acts: &[Act], cx: &Cx, call: &LayerCall<'_>) -> Result<()> {
         let actor = Actor::holding(self.world.clone(), self.runtime, cx.clone());
         let actor = Actor { call: Some(call.number), ..actor };
-        actor.all(acts).await.map_err(|_| Error::Failed("sim: middleware failed".into()))
+        actor.all(acts).await.map_err(|halt| match halt {
+            Halt::Failed => Error::Failed("sim: middleware failed".into()),
+            Halt::With(error) => error,
+        })
     }
 
     fn call(&self, agent: AgentId) -> LayerCall<'_> {

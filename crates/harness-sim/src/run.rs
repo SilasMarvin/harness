@@ -2,6 +2,7 @@
 //! resume of every agent, to see that the journal it left is good.
 
 use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -24,11 +25,11 @@ use harness_core::Session;
 
 use crate::act;
 use crate::act::Actor;
+use crate::act::OnDrop;
 use crate::agent::race;
 use crate::check;
 use crate::check::Violation;
 use crate::journal::SimJournal;
-use crate::plan::Act;
 use crate::plan::Micros;
 use crate::plan::Plan;
 use crate::policy::live;
@@ -84,7 +85,7 @@ pub fn run(plan: &Plan) -> Run {
         }
         now = sim.now() + 1_000;
         panics.extend(sim.panics());
-        leave(&world);
+        leave(&world, &end);
         ends.push(end.clone());
         if end != End::Crashed {
             break;
@@ -101,16 +102,25 @@ pub fn run(plan: &Plan) -> Run {
     Run { world, violations, points }
 }
 
-/// Lets go of the process's runtimes, which hold the world.
-fn leave(world: &World) {
-    let left = world.with(|w| (std::mem::take(&mut w.runtimes), std::mem::take(&mut w.handles)));
-    drop(left);
+/// Lets go of the process's runtimes, which hold the world. A lock of theirs may be held for good
+/// after a deadlock.
+fn leave(world: &World, end: &End) {
+    let left = world.with(|w| {
+        let slots = std::mem::take(&mut w.slots);
+        (std::mem::take(&mut w.runtimes), std::mem::take(&mut w.handles), slots)
+    });
+    match end {
+        End::Deadlock { .. } => std::mem::forget(left),
+        _ => drop(left),
+    }
 }
 
 /// Starts `runtimes` runtimes that share the journal.
 fn start(world: &Arc<World>, runtimes: usize) {
     for runtime in 0..runtimes {
-        let journal = Arc::new(SimJournal { world: world.clone(), runtime });
+        let dropped =
+            OnDrop::new(Actor::client(world.clone(), runtime), &world.plan.journal_dropped);
+        let journal = Arc::new(SimJournal { world: world.clone(), runtime, _dropped: dropped });
         let held = Arc::downgrade(&journal);
         let harness = Harness::builder(journal).executor(Arc::new(world.sim())).build();
         let endpoint = Arc::new(harness.endpoint());
@@ -132,8 +142,7 @@ async fn process(world: Arc<World>, phase: usize) {
         0 => "the process starts".into(),
         _ => "the process starts again".into(),
     }));
-    let elsewhere = |act: &Act| matches!(act, Act::Resume { elsewhere: true, .. });
-    let runtimes = 1 + usize::from(world.plan.clients.iter().flatten().any(elsewhere));
+    let runtimes = 1 + usize::from(world.plan.has_second_runtime());
     start(&world, runtimes);
     let sim = world.sim();
     let clients = if phase == 0 { world.plan.clients.len() } else { 1 };
@@ -145,7 +154,10 @@ async fn process(world: Arc<World>, phase: usize) {
         sim.spawn_task(async move {
             let actor = Actor::client(world.clone(), 0);
             if phase == 0 {
-                let _ = actor.all(&world.plan.clients[client]).await;
+                for act in &world.plan.clients[client] {
+                    // A waker or a destructor of the simulator's own may panic in it.
+                    let _ = AssertUnwindSafe(actor.act(act)).catch_unwind().await;
+                }
             } else {
                 actor.recover().await;
             }
@@ -167,7 +179,10 @@ async fn process(world: Arc<World>, phase: usize) {
     sim.settled().await;
     for runtime in 0..runtimes {
         let harness = world.harness(runtime);
-        let live = harness.map_or(0, |h| quiet(|| h.live_agents().len()));
+        // A test agent is listed for as long as something holds its `Cx`.
+        let held = |agent: &AgentId| world.name(*agent).starts_with("test");
+        let live = harness.map_or_else(Vec::new, |h| quiet(|| h.live_agents()));
+        let live = live.iter().filter(|live| !held(&live.id)).count();
         let journal = world.with(|w| w.runtimes[runtime].journal.strong_count() > 0);
         world.saw(What::Quiet { runtime, unfinished: sim.unfinished(), live, journal });
     }
@@ -231,7 +246,7 @@ fn probe(world: &Arc<World>, now: Micros) -> Vec<Probe> {
     world.with(|w| w.faulty = false);
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
     let (probed, held) = (world.clone(), agents.clone());
-    sim.run(async move {
+    let end = sim.run(async move {
         start(&probed, 1);
         let harness = probed.harness(0).expect("just started");
         for agent in held {
@@ -243,7 +258,7 @@ fn probe(world: &Arc<World>, now: Micros) -> Vec<Probe> {
         drop(harness);
         probed.shutdown(0).await;
     });
-    leave(world);
+    leave(world, &end);
     world.with(|w| {
         w.records = records;
         w.seen.truncate(seen);

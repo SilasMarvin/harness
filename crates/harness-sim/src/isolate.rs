@@ -16,6 +16,8 @@ use std::time::Instant;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::sched::panic_message;
+
 /// Why a process returned nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Died {
@@ -49,7 +51,11 @@ fn fork(work: impl FnOnce(&mut File)) -> Child {
             // SAFETY: the call changes only when this process is killed.
             unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
             let work = std::panic::AssertUnwindSafe(|| work(&mut input));
-            let status = i32::from(std::panic::catch_unwind(work).is_err());
+            let done = std::panic::catch_unwind(work);
+            if let Err(panic) = &done {
+                eprintln!("a simulated process panicked: {}", panic_message(&**panic));
+            }
+            let status = i32::from(done.is_err());
             // SAFETY: the parent's exit handlers and buffers are not this process's to run.
             unsafe { libc::_exit(status) }
         }

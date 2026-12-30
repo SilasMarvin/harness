@@ -13,6 +13,11 @@ const SCENARIOS: &[(&str, &str)] = scenarios![
     "tools" "same-ids" "crash" "conversation" "sub-agents" "shutdown" "cancel" "steps"
     "dropped-step" "requests" "waiting" "layers" "compaction" "two-runtimes" "cycle" "interrupts"
     "deliveries" "invoked" "parked" "parked-stops" "interrupted-deliveries" "elsewhere" "watching"
+    "spawn-unpolled" "resume-unpolled" "abandon-unpolled" "dropped-outside-runtime"
+    "waker-panics-at-spawn" "waker-panics-at-unreserve" "reservation-of-spawner"
+    "reservation-of-ancestor" "reservation-after-failure" "reservation-elsewhere"
+    "waker-calls-back" "error-calls-back" "journal-drop-panics" "journal-drop-panics-at-drop"
+    "tool-drop-panics" "policy-drop-panics" "resume-again" "resume-on-finish" "test-agent"
 ];
 
 /// Each scenario and its name.

@@ -4,6 +4,8 @@ use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -21,12 +23,14 @@ use harness_core::ToolResult;
 use harness_core::text_content;
 
 use crate::act::Actor;
+use crate::act::OnDrop;
 use crate::act::await_delivery;
 use crate::act::took;
 use crate::agent::answered;
 use crate::agent::deep_message;
 use crate::agent::race;
 use crate::agent::user;
+use crate::plan::Act;
 use crate::plan::Micros;
 use crate::plan::Move;
 use crate::plan::Reply;
@@ -40,6 +44,9 @@ pub struct Watched {
     pub world: Arc<World>,
     pub runtime: usize,
     pub inner: Arc<dyn Policy>,
+    /// What dropping it does once it has run.
+    pub dropped: Vec<Act>,
+    pub held: Mutex<Option<OnDrop>>,
 }
 
 /// What `session` shows.
@@ -70,6 +77,12 @@ impl Policy for Watched {
         self.world.with(|w| w.tokens.insert(agent, token));
         let run = self.world.saw(What::PolicyStarted { runtime, agent, state: live(session) });
         self.world.with(|w| w.runs.insert(agent, run));
+        if !self.dropped.is_empty() {
+            let cx = session.cx().clone();
+            let actor = Actor::holding(self.world.clone(), runtime, cx);
+            let held = OnDrop::new(actor, &self.dropped);
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(held);
+        }
         let run = AssertUnwindSafe(self.inner.run(session)).catch_unwind().await;
         let state = live(session);
         let cause = session.cx().cancel_cause();

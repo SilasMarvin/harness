@@ -296,9 +296,11 @@ impl Checker<'_> {
                 };
                 let must_report = match op.call {
                     "recv" | WAIT => {
-                        let closed = self.closes(life.agent, life.phase, op.begun);
-                        let closed =
-                            closed.filter_map(|(_, done)| done).any(|done| done < op.begun);
+                        let mut closed = self.closes(life.agent, life.phase, op.begun);
+                        let closed = closed.any(|(begun, done)| {
+                            life.started.is_some_and(|started| begun > started)
+                                && done.is_some_and(|done| done < op.begun)
+                        });
                         if op.begun < it.ended || !closed {
                             break;
                         }

@@ -1,15 +1,22 @@
 //! Does the [`Act`]s of a plan: as a client, or with an agent's `Cx`.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::future::Either;
 use harness_core::AgentId;
 use harness_core::Cx;
 use harness_core::Delivery;
 use harness_core::Endpoint;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::InboxReservation;
 use harness_core::Lifetime;
 use harness_core::Result;
@@ -70,7 +77,91 @@ pub struct Actor {
 #[derive(Debug)]
 pub enum Halt {
     Failed,
+    With(Error),
 }
+
+/// Acts that code of core's has done, by a waker or a destructor. They cannot wait, so each is
+/// polled once and dropped.
+#[derive(Clone)]
+struct Callback {
+    actor: Actor,
+    acts: Vec<Act>,
+}
+
+impl Callback {
+    fn run(&self) {
+        let world = &self.actor.world;
+        for act in &self.acts {
+            // What a run leaves is dropped after its end.
+            if world.sim().ended() || !world.with(|w| w.faulty) {
+                return;
+            }
+            if !matches!(act, Act::Panic) {
+                let _ = self.actor.act(act).now_or_never();
+            } else if !std::thread::panicking() {
+                panic!("sim: a callback panicked");
+            }
+        }
+    }
+}
+
+/// Does its acts when it is dropped.
+pub struct OnDrop(Callback);
+
+impl OnDrop {
+    pub fn new(actor: Actor, acts: &[Act]) -> Self {
+        Self(Callback { actor, acts: acts.to_vec() })
+    }
+}
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        self.0.run();
+    }
+}
+
+impl std::fmt::Debug for OnDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnDrop")
+    }
+}
+
+/// An error that does something when it is dropped.
+#[derive(Debug)]
+struct Holding(#[expect(dead_code, reason = "held for its drop")] OnDrop);
+
+impl std::fmt::Display for Holding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sim: an error that holds something")
+    }
+}
+
+impl std::error::Error for Holding {}
+
+/// A waker that does something when it is woken and when its last clone is dropped.
+struct Hostile {
+    woken: Callback,
+    _dropped: OnDrop,
+}
+
+impl Wake for Hostile {
+    fn wake(self: Arc<Self>) {
+        self.woken.run();
+    }
+}
+
+/// Which inbox a spawned agent gets.
+#[derive(Clone, Copy)]
+enum Inbox {
+    Fresh,
+    /// One reserved just before, and sent something.
+    Reserved,
+    /// See [`Act::Spawn`].
+    Slot(usize),
+}
+
+/// Room in a subscription for all that a run emits.
+const ROOM: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
 
 /// Notes on drop that whoever waited for something stopped waiting.
 struct Waiting<'a> {
@@ -182,11 +273,44 @@ impl Actor {
                         self.world.stop(self.runtime, Stopping::CloseInbox(id), close);
                     }
                 }
-                Act::Spawn { agent, lifetime, give_up, join, reserve } => {
-                    let spawned = self.spawn(*agent, *lifetime, *give_up, *reserve).await;
+                Act::Spawn { agent, lifetime, give_up, join, reserve, into, elsewhere } => {
+                    let runtime = if *elsewhere && self.cx.is_none() { 1 } else { self.runtime };
+                    let by = Actor { runtime, ..self.clone() };
+                    let inbox = match into {
+                        Some(slot) => Inbox::Slot(*slot),
+                        None if *reserve => Inbox::Reserved,
+                        None => Inbox::Fresh,
+                    };
+                    let spawned = by.spawn(*agent, *lifetime, *give_up, inbox).await;
                     if let (Some(id), Some(wait)) = (spawned, join) {
                         self.join(id, *wait).await;
                     }
+                }
+                Act::Reserve(slot) => {
+                    if let Some(harness) = self.world.harness(self.runtime) {
+                        self.slot(*slot, || harness.reserve_inbox());
+                    }
+                }
+                Act::Look(agent) => {
+                    if let Some(cx) = &self.cx {
+                        let _ = cx.turn();
+                    }
+                    if let Some(Held { start, handle }) = self.held(To::Agent(*agent)) {
+                        let since = self.world.with(|w| w.seen.len());
+                        let (snapshot, usage) = (handle.snapshot(), handle.usage());
+                        self.world.saw(What::Looked {
+                            agent: handle.id(),
+                            start,
+                            since,
+                            model_calls: usage.model_calls,
+                            history: snapshot.history.clone(),
+                            turn: snapshot.turn,
+                        });
+                    }
+                }
+                Act::Unreserve(slot) => {
+                    let slot = self.world.with(|w| w.slots.remove(slot));
+                    drop(slot);
                 }
                 Act::Join { agent, wait } => {
                     if let Some(id) = self.agent(To::Agent(*agent)) {
@@ -239,7 +363,103 @@ impl Actor {
                 Act::DropHarness if self.cx.is_none() => {
                     drop(self.world.with(|w| w.runtimes[self.runtime].harness.take()));
                 }
-                Act::Shutdown | Act::DropHarness => {}
+                Act::DropHarnessOutside if self.cx.is_none() => {
+                    let harness = self.world.with(|w| w.runtimes[self.runtime].harness.take());
+                    if let Some(harness) = harness {
+                        harness.outside.store(true, Ordering::SeqCst);
+                    }
+                }
+                Act::Shutdown | Act::DropHarness | Act::DropHarnessOutside => {}
+                Act::Neglect { act, after, then } => {
+                    let begun = self.world.with(|w| w.seen.len());
+                    let patience = self.world.sim().wait(*after);
+                    match futures::future::select(self.act(act), patience).await {
+                        Either::Left((done, _)) => {
+                            done?;
+                            self.all(then).await?;
+                        }
+                        Either::Right(((), held)) => {
+                            self.world.saw(What::Unpolled { begun });
+                            self.all(then).await?;
+                            held.await?;
+                        }
+                    }
+                }
+                Act::Guarded { acts, dropped } => {
+                    let _guard = OnDrop::new(self.clone(), dropped);
+                    self.all(acts).await?;
+                }
+                Act::Hostile { act, woken, dropped, after } => {
+                    let woken = Callback { actor: self.clone(), acts: woken.clone() };
+                    let hostile = Hostile { woken, _dropped: OnDrop::new(self.clone(), dropped) };
+                    let hostile = Waker::from(Arc::new(hostile));
+                    let begun = self.world.with(|w| w.seen.len());
+                    let mut acting = self.act(act);
+                    let sim = self.world.sim();
+                    let polled = sim.hostile(|| {
+                        acting.poll_unpin(&mut std::task::Context::from_waker(&hostile))
+                    });
+                    drop(hostile);
+                    if let Poll::Ready(done) = polled {
+                        return done;
+                    }
+                    self.world.saw(What::Unpolled { begun });
+                    self.world.wait(*after).await;
+                    acting.await?;
+                }
+                Act::FailHolding(acts) => {
+                    let holding = Holding(OnDrop::new(self.clone(), acts));
+                    return Err(Halt::With(std::io::Error::other(holding).into()));
+                }
+                Act::Listen(patience) => {
+                    let Some(harness) = self.world.harness(self.runtime) else { return Ok(()) };
+                    let mut events = harness.subscribe(ROOM);
+                    drop(harness);
+                    let listened = async { while events.recv().await.is_ok() {} };
+                    race(listened, self.world.sim().wait(*patience)).await;
+                }
+                Act::OnFinish { agent, wait, acts } => {
+                    let Some(harness) = self.world.harness(self.runtime) else { return Ok(()) };
+                    let mut events = harness.subscribe(ROOM);
+                    drop(harness);
+                    let finish = async {
+                        while let Ok(event) = events.recv().await {
+                            if let Event::AgentFinished(finished) = &*event
+                                && self.agent(To::Agent(*agent)) == Some(finished.agent)
+                            {
+                                return Some(event);
+                            }
+                        }
+                        None
+                    };
+                    let finish = race(finish, self.world.sim().wait(*wait)).await.flatten();
+                    if let Some(event) = finish {
+                        self.world.saw(What::Noticed { event });
+                        self.all(acts).await?;
+                    }
+                }
+                Act::TestAgent(acts) => {
+                    let harness = self.world.harness(self.runtime);
+                    let Some(harness) = harness.filter(|_| self.cx.is_none()) else {
+                        return Ok(());
+                    };
+                    let cx = Cx::for_test(&harness);
+                    drop(harness);
+                    let agent = cx.agent_id();
+                    self.world.with(|w| {
+                        let name = format!("test{}", w.number());
+                        w.names.insert(agent, name)
+                    });
+                    let keeps = |act: &Act| matches!(act, Act::Background(_) | Act::Hostile { .. });
+                    let gone = !acts.iter().any(|act| act.any(&keeps));
+                    let actor = Actor::holding(self.world.clone(), self.runtime, cx);
+                    // Dropped before the actor, whether or not its acts panic.
+                    let _dropped = Waiting {
+                        world: &self.world,
+                        dropped: Some(What::TestAgentDropped { agent, gone }),
+                    };
+                    let _ = actor.all(acts).await;
+                }
             }
             Ok(())
         }
@@ -257,6 +477,7 @@ impl Actor {
             To::Parent => self.cx.as_ref().and_then(|cx| cx.lineage().parent()),
             To::Me => self.cx.as_ref().map(Cx::agent_id),
             To::Clients => Some(self.endpoint().id()),
+            To::Slot(slot) => self.world.with(|w| w.slots.get(&slot).map(|inbox| inbox.id())),
         }
     }
 
@@ -341,7 +562,7 @@ impl Actor {
         entry: usize,
         lifetime: Lifetime,
         give_up: Option<Micros>,
-        reserve: bool,
+        inbox: Inbox,
     ) -> Option<AgentId> {
         let world = &self.world;
         let harness = world.harness(self.runtime);
@@ -356,16 +577,32 @@ impl Actor {
         let messages = agent::seed(world, plan.seed);
         let instructions = plan.instructions.map(agent::instructions);
         let seed = instructions.into_iter().chain(messages.clone()).collect();
-        let spawn = world.saw(What::Spawning { label, parent, lifetime, call: self.call, seed });
+        let reserved = || match (&self.cx, &harness) {
+            (Some(cx), _) => cx.reserve_inbox(),
+            (None, Some(harness)) => harness.reserve_inbox(),
+            (None, None) => unreachable!("a client spawns through a harness"),
+        };
+        let slot = match inbox {
+            Inbox::Slot(slot) => Some(self.slot(slot, reserved)),
+            Inbox::Reserved | Inbox::Fresh => None,
+        };
+        let spawning = What::Spawning {
+            runtime: self.runtime,
+            label,
+            parent,
+            lifetime,
+            call: self.call,
+            seed,
+            into: slot.as_ref().map(|inbox| inbox.id()),
+        };
+        let spawn = world.saw(spawning);
         let dropped = What::Spawned { spawn, result: Outcome::Dropped };
         let waiting = Waiting { world, dropped: Some(dropped) };
         let execute = async {
-            let reservation: Option<InboxReservation> =
-                reserve.then(|| match (&self.cx, &harness) {
-                    (Some(cx), _) => cx.reserve_inbox(),
-                    (None, Some(harness)) => harness.reserve_inbox(),
-                    (None, None) => unreachable!("a client spawns through a harness"),
-                });
+            let reservation = match inbox {
+                Inbox::Reserved => Some(reserved()),
+                Inbox::Slot(_) | Inbox::Fresh => None,
+            };
             let mut builder = match (&self.cx, &harness) {
                 (Some(cx), _) => cx.spawn(agent, lifetime),
                 (None, Some(harness)) => harness.spawn(agent),
@@ -375,6 +612,9 @@ impl Actor {
             if let Some(reservation) = &reservation {
                 self.send_to(reservation.id());
                 builder = builder.inbox(reservation);
+            }
+            if let Some(slot) = &slot {
+                builder = builder.inbox(slot);
             }
             builder.execute().await
         };
@@ -390,6 +630,25 @@ impl Actor {
         world.with(|w| w.handles.push(Held { start: spawn, handle }));
         self.reach(self.runtime, id);
         Some(id)
+    }
+
+    /// What is reserved under the number `slot`, made by `reserve` if nothing is.
+    fn slot(
+        &self,
+        slot: usize,
+        reserve: impl FnOnce() -> InboxReservation,
+    ) -> Arc<InboxReservation> {
+        if let Some(inbox) = self.world.with(|w| w.slots.get(&slot).cloned()) {
+            return inbox;
+        }
+        let inbox = Arc::new(reserve());
+        let other = self.world.with(|w| {
+            w.names.insert(inbox.id(), format!("slot{slot}"));
+            w.slots.insert(slot, inbox.clone())
+        });
+        drop(other);
+        self.world.saw(What::Reserved { runtime: self.runtime, inbox: inbox.id() });
+        inbox
     }
 
     async fn resume(
@@ -467,6 +726,12 @@ impl Actor {
             Some(Err(error)) => Outcome::Err(error),
         };
         self.world.saw(What::Abandoned { abandon, agent: id, result });
+    }
+
+    /// The latest handle of the agent `to` names.
+    fn held(&self, to: To) -> Option<Held> {
+        let id = self.agent(to)?;
+        self.world.with(|w| w.handles.iter().rev().find(|held| held.handle.id() == id).cloned())
     }
 
     async fn join(&self, id: AgentId, wait: Micros) {

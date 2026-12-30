@@ -234,10 +234,16 @@ impl Lane {
         if was == simulated {
             return f();
         }
+        /// Ends the mode, also when a panic does.
+        struct Marked<'a>(&'a AtomicU64);
+        impl Drop for Marked<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         mode.fetch_add(1, Ordering::SeqCst);
-        let result = f();
-        mode.fetch_add(1, Ordering::SeqCst);
-        result
+        let _marked = Marked(mode);
+        f()
     }
 
     /// Give the lane the baton.

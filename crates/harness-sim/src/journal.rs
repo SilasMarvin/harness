@@ -13,6 +13,7 @@ use harness_core::Journal;
 use harness_core::Record;
 use harness_core::Result;
 
+use crate::act::OnDrop;
 use crate::plan::Fault;
 use crate::plan::Io;
 use crate::plan::Kept;
@@ -24,6 +25,7 @@ use crate::world::World;
 pub struct SimJournal {
     pub world: Arc<World>,
     pub runtime: usize,
+    pub _dropped: OnDrop,
 }
 
 pub fn failed(what: &str) -> Error {

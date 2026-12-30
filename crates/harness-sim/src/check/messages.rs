@@ -98,6 +98,10 @@ impl Checker<'_> {
             match &seen.what {
                 What::Sending { runtime, token, to, from }
                 | What::Requesting { runtime, token, to, from, .. } => {
+                    // No policy receives what a test agent is sent.
+                    if self.is_test_agent(*to) {
+                        continue;
+                    }
                     let request = match &seen.what {
                         What::Requesting { wait, blocks, .. } => {
                             Some(Request { wait: *wait, blocks: *blocks, result: None })
@@ -183,7 +187,7 @@ impl Checker<'_> {
             }
             let Some(ended) = message.ended.filter(|_| *request) else { continue };
             let over = self.at(ended) < seen.at;
-            let open = self.at(ended) > seen.at;
+            let open = self.at(ended) > seen.at && !self.polled_late(message.begun, Some(ended));
             if over && ended < i && !withdrawn || open && *withdrawn {
                 let detail =
                     format!("{name} received {token}, over at #{ended}, withdrawn: {withdrawn}");
@@ -442,8 +446,15 @@ impl Checker<'_> {
                     format!("{} was told at #{i} of a delivery nobody sent", self.name(agent))
                 }
                 None => {
+                    let asked = self.w.seen[..i].iter().rposition(|seen| {
+                        matches!(&seen.what, What::Session { agent: a, call: TRY, .. }
+                            if *a == agent)
+                    });
                     let missed = mine.find(|message| {
-                        let sent = message.request.is_none() || self.at(message.begun) < seen.at;
+                        let sent = match message.request {
+                            Some(_) => self.at(message.begun) < seen.at,
+                            None => message.ended < asked,
+                        };
                         sent && message.waits(i) && message.begun > self.has_inbox_from(life)
                     });
                     let Some(missed) = missed else { continue };
@@ -610,8 +621,10 @@ impl Checker<'_> {
         let begun = self.at(message.begun);
         let over = message.ended.map_or(Micros::MAX, |ended| self.at(ended));
         let good = self.ends.get(message.phase) == Some(&End::Done);
+        let polled = !self.polled_late(message.begun, message.ended);
         if let Some(wait) = request.wait
             && over > begun + wait
+            && polled
             && (message.ended.is_some() || good)
         {
             return wrong("late", format!("it could wait {wait}µs and was over at {over}µs"));
@@ -630,6 +643,7 @@ impl Checker<'_> {
         if let Some(finish) = life.and_then(|life| life.finish)
             && let Some((finished, _)) = self.appends[&finish].done
             && self.at(finished) < over
+            && polled
             && message.queued != Some(false)
             && (message.ended.is_some() || good)
         {
@@ -645,19 +659,27 @@ impl Checker<'_> {
         };
         let is_agent = requester.is_some();
         let explained = match error {
-            Error::TimedOut => request.wait.is_some_and(|wait| over == begun + wait),
+            Error::TimedOut => request.wait.is_some_and(|wait| match polled {
+                true => over == begun + wait,
+                false => over >= begun + wait,
+            }),
             Error::NoReply(to) => {
                 *to == message.to
                     && life.is_none_or(|life| {
                         life.finish.is_some_and(|finish| finish < ended) || life.ended.is_none()
                     })
             }
-            Error::Cancelled => requester.is_some_and(|life| {
-                !self.is_sound(life) || self.unexplained(life, ended, error).is_none()
-            }),
+            Error::Cancelled => {
+                self.is_test_agent(message.from)
+                    || requester.is_some_and(|life| {
+                        !self.is_sound(life) || self.unexplained(life, ended, error).is_none()
+                    })
+            }
             // Maybe one that an earlier life of the agent left in the background made it.
             Error::Closed => {
                 self.shared.contains(&message.from)
+                    || self.is_test_agent(message.from)
+                        && self.is_going_down(message.runtime, message.phase, ended)
                     || self.lives.iter().any(|life| {
                         (life.agent, life.phase) == (message.from, message.phase)
                             && life.ended.is_some_and(|policy_ended| policy_ended < ended)

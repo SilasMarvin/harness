@@ -313,6 +313,7 @@ impl Checker<'_> {
                     "cancelled" => {
                         let (_, cancelled) = stopped();
                         let by_other = cancelled
+                            || self.test_agent_stopped(life, at)
                             || self.belonging_to(life).into_iter().any(|over| {
                                 self.call_ended(over, at)
                                     || over.agent != life.agent
@@ -614,6 +615,9 @@ impl Checker<'_> {
             let Some(life) = self.life_of(agent, begun).filter(|life| self.is_sound(life)) else {
                 continue;
             };
+            if self.polled_late(begun, ended) {
+                continue;
+            }
             let end = ended.unwrap_or(self.end_of(life.phase) - 1);
             let over = self.belonging_to(life);
             let stop = self.between(begun, end).find(|(at, what)| {

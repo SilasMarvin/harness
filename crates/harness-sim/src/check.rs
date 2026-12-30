@@ -388,6 +388,29 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether `agent` is one that [`Cx::for_test`](harness_core::Cx::for_test) made, which has no
+    /// life of its own.
+    fn is_test_agent(&self, agent: AgentId) -> bool {
+        self.w.name(agent).starts_with("test")
+    }
+
+    /// Whether `life` belongs to a test agent that may have been stopped or dropped before `at`.
+    fn test_agent_stopped(&self, life: &Life, at: usize) -> bool {
+        self.belonging_to(life).into_iter().any(|life| {
+            life.lifetime != Lifetime::Detached
+                && life.parent.is_some_and(|parent| {
+                    self.is_test_agent(parent)
+                        && self.between(0, at).any(|(_, what)| match what {
+                            What::TestAgentDropped { agent, .. }
+                            | What::Stopping { stop: Stopping::Cancel(agent), .. } => {
+                                *agent == parent
+                            }
+                            _ => false,
+                        })
+                })
+        })
+    }
+
     fn entry(&self, agent: AgentId) -> Option<&AgentPlan> {
         let name = self.w.name(agent);
         let entry: usize = name.strip_prefix('a')?.split('.').next()?.parse().ok()?;
@@ -517,6 +540,13 @@ impl Checker<'_> {
         let done = |other: &Life| other.finish.and_then(|finish| self.appends[&finish].done);
         let over = earlier.filter_map(|other| done(other).map(|(done, _)| done)).max();
         over.map_or(life.asked, |over| over.max(life.asked))
+    }
+
+    /// Whether something that was begun at `begun` and ended at `ended` may have been over earlier,
+    /// as nobody polled it.
+    fn polled_late(&self, begun: usize, ended: Option<usize>) -> bool {
+        self.between(begun, ended.unwrap_or(self.w.seen.len()))
+            .any(|(_, what)| matches!(what, What::Unpolled { begun: since } if *since <= begun))
     }
 
     /// How the spawn or resume seen at `call` ended, and where.
@@ -863,6 +893,9 @@ impl Checker<'_> {
             else {
                 continue;
             };
+            if self.shared.contains(agent) {
+                continue;
+            }
             let asked = self.w.seen[..at]
                 .iter()
                 .rposition(|s| matches!(&s.what, What::Session { agent: a, .. } if a == agent));
@@ -1120,7 +1153,7 @@ impl Checker<'_> {
                     let over = self.belonging_to(life);
                     let finished = |l: &&Life| l.ended.is_some_and(|ended| ended < at);
                     let parent_finished = over[1..].iter().any(finished);
-                    if !over.into_iter().any(ended) {
+                    if !over.into_iter().any(ended) && !self.test_agent_stopped(life, at) {
                         wrong(
                             match shutdown {
                                 Some(_) => "cancelled-by-shutdown",
@@ -1136,6 +1169,7 @@ impl Checker<'_> {
                     let over = self.belonging_to(life);
                     let mut over = over[1..].iter();
                     match over.find(|l| l.ended.is_some_and(|ended| ended < at)) {
+                        None if self.test_agent_stopped(life, at) => {}
                         None => wrong("parent-finished", "its parent had not finished".into()),
                         Some(parent) => {
                             if let Some(by) = self.stopped_by(parent) {
@@ -1247,6 +1281,7 @@ impl Checker<'_> {
     /// Whether something other than an interrupt may have stopped the work of `life` before `at`.
     fn is_stopped(&self, life: &Life, at: usize) -> bool {
         !self.stops(life, at).is_empty()
+            || self.test_agent_stopped(life, at)
             || self.belonging_to(life).into_iter().any(|over| {
                 self.call_ended(over, at)
                     || over.agent != life.agent && over.ended.is_some_and(|ended| ended < at)
@@ -1372,6 +1407,7 @@ impl Checker<'_> {
                 None
             }
             Error::Journal(_) if failed || fired(Io::Load, &[]) => None,
+            Error::Io(why) if why.to_string().contains("sim:") => None,
             Error::Failed(why)
                 if why.contains("sim:")
                     || why.contains("no acceptable reply")
@@ -1679,6 +1715,13 @@ impl Checker<'_> {
                 }
                 End::Livelock => {
                     self.broke("livelock", "", "it runs on without end".into());
+                }
+                End::Deadlock { alone } => {
+                    let (tag, what) = match alone {
+                        true => ("own-lock", "a poll waits for a lock it holds itself"),
+                        false => ("cycle", "polls wait for each other's locks"),
+                    };
+                    self.broke("deadlock", tag, what.into());
                 }
             }
         }

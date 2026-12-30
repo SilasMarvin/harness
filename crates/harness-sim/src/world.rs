@@ -5,11 +5,15 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+use futures::FutureExt;
 use futures::future::AbortHandle;
 use futures::future::Abortable;
 use futures::future::Either;
@@ -22,6 +26,7 @@ use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::InboxReservation;
 use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::StopReason;
@@ -243,6 +248,7 @@ pub enum What {
         agent: AgentId,
     },
     Spawning {
+        runtime: usize,
         label: String,
         parent: Option<AgentId>,
         lifetime: Lifetime,
@@ -250,6 +256,8 @@ pub enum What {
         call: Option<u64>,
         /// The history it is to start with.
         seed: Vec<Arc<Message>>,
+        /// The id of the reservation it is to take, if one was made under a number.
+        into: Option<AgentId>,
     },
     Spawned {
         spawn: usize,
@@ -358,6 +366,34 @@ pub enum What {
     Received {
         runtime: usize,
         event: Arc<Event>,
+    },
+    /// A subscription made to look for it yielded this finish, before anything acts on it.
+    Noticed {
+        event: Arc<Event>,
+    },
+    /// Whoever began something since `begun` stops polling it, for now or for good.
+    Unpolled {
+        begun: usize,
+    },
+    /// An inbox is reserved under a number.
+    Reserved {
+        runtime: usize,
+        inbox: AgentId,
+    },
+    /// What a handle showed of its agent at some moment since `since`.
+    Looked {
+        agent: AgentId,
+        /// Where the spawn or resume of it was seen.
+        start: usize,
+        since: usize,
+        model_calls: u64,
+        history: Vec<Arc<Message>>,
+        turn: u32,
+    },
+    /// A test agent's `Cx` is dropped, the last one of it if it is `gone`.
+    TestAgentDropped {
+        agent: AgentId,
+        gone: bool,
     },
     /// The subscription yielded a telemetry event.
     Telemetry {
@@ -483,11 +519,14 @@ pub struct Owned {
     harness: Option<Harness>,
     world: Arc<World>,
     runtime: usize,
+    /// It is dropped where the executor cannot spawn.
+    pub outside: AtomicBool,
 }
 
 impl Owned {
     pub fn new(harness: Harness, world: Arc<World>, runtime: usize) -> Arc<Self> {
-        Arc::new(Self { harness: Some(harness), world, runtime })
+        let outside = AtomicBool::new(false);
+        Arc::new(Self { harness: Some(harness), world, runtime, outside })
     }
 }
 
@@ -502,7 +541,14 @@ impl Drop for Owned {
     fn drop(&mut self) {
         let what = What::Stopping { runtime: self.runtime, stop: Stopping::DropHarness };
         let stop = self.world.saw(what);
-        self.world.sim().hot(|| drop(self.harness.take()));
+        let sim = self.world.sim();
+        let harness = self.harness.take();
+        let dropped = AssertUnwindSafe(|| match self.outside.load(Ordering::SeqCst) {
+            true => sim.outside(|| sim.hot(|| drop(harness))),
+            false => sim.hot(|| drop(harness)),
+        });
+        // A waker or destructor of the simulator's own may panic in it, and this may run in one.
+        let _ = std::panic::catch_unwind(dropped);
         self.world.saw(What::Stopped { stop, ok: true });
     }
 }
@@ -529,6 +575,8 @@ pub struct State {
     /// Futures an [`Fault::Abandoned`] can drop, latest last.
     waits: Vec<(u64, AbortHandle)>,
     pub handles: Vec<Held>,
+    /// The inboxes reserved under a number; see [`Act::Spawn`](crate::plan::Act::Spawn).
+    pub slots: BTreeMap<usize, Arc<InboxReservation>>,
     /// The deliveries accepted for each agent, and the token each holds, as their senders know.
     pub accepted: BTreeMap<AgentId, Vec<(DeliveryId, String)>>,
     /// A token of each agent that runs.
@@ -566,11 +614,13 @@ impl World {
 
     /// Starts the process again on `sim`.
     pub fn begin(&self, sim: Sim, phase: usize) {
+        // What the last start left does nothing when it is dropped before this one begins.
+        let waits = self.with(|w| std::mem::take(&mut w.waits));
+        drop(waits);
         self.with(|w| {
             w.sim = Some(sim);
             w.phase = phase;
             w.in_flight.clear();
-            w.waits.clear();
             w.tokens.clear();
             for runtime in &mut w.runtimes {
                 runtime.down = false;
@@ -657,7 +707,12 @@ impl World {
                 }
             }
         };
-        self.with(|w| w.waits.retain(|(n, _)| *n != number));
+        // It may hold a waker, whose drop may do anything.
+        let wait = self.with(|w| {
+            let at = w.waits.iter().position(|(n, _)| *n == number)?;
+            Some(w.waits.remove(at))
+        });
+        drop(wait);
         output
     }
 
@@ -720,7 +775,8 @@ impl World {
             (Fault::Abandoned(at), _) if at == now => {
                 let wait = self.with(|w| w.waits.pop());
                 if let Some((_, abort)) = wait {
-                    abort.abort();
+                    // The future's waker may panic.
+                    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| abort.abort()));
                 }
             }
             _ => return,
@@ -802,7 +858,8 @@ impl World {
     pub async fn shutdown(self: &Arc<Self>, runtime: usize) {
         let Some(harness) = self.harness(runtime) else { return };
         let stop = self.saw(What::Stopping { runtime, stop: Stopping::Shutdown });
-        self.sim().hot_async(harness.shutdown()).await;
+        // A waker or a destructor of the simulator's own may panic in it.
+        let _ = AssertUnwindSafe(self.sim().hot_async(harness.shutdown())).catch_unwind().await;
         self.saw(What::Stopped { stop, ok: true });
     }
 
@@ -1097,6 +1154,20 @@ impl What {
                     received.agent().map_or(String::new(), |a| name(&a)),
                     event(received)
                 )
+            }
+            What::Noticed { event, .. } => {
+                let agent = event.agent().map_or(String::new(), |a| name(&a));
+                format!("notice  {agent}: its finish")
+            }
+            What::Unpolled { begun } => format!("what began since #{begun} is not polled"),
+            What::Reserved { runtime, inbox } => {
+                format!("reserve {} in runtime {runtime}", name(inbox))
+            }
+            What::Looked { agent, history, turn, .. } => {
+                format!("look    {} is at turn {turn} with {}", name(agent), brief(history))
+            }
+            What::TestAgentDropped { agent, gone } => {
+                format!("the test agent {} is dropped, gone: {gone}", name(agent))
             }
             What::Discarded { agent, token } => format!("discard {token} by {}", name(agent)),
             What::Lagging { runtime, events } => {

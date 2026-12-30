@@ -1,0 +1,22 @@
+{
+  "agents": [{"policy": {"Service": {"batch": false}}, "seed": "Empty"}],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached", "into": 0, "give_up": 0}},
+      {
+        "Neglect": {
+          "act": {"Request": {"to": {"Slot": 0}}},
+          "then": [
+            {
+              "Neglect": {
+                "act": {"Hostile": {"act": {"Listen": 5000}, "woken": ["Panic"], "after": 1000}},
+                "after": 0,
+                "then": [{"Unreserve": 0}]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  ]
+}

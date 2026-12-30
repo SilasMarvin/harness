@@ -249,6 +249,9 @@ impl Checker<'_> {
                 _ => None,
             });
             let good = match slept {
+                _ if self.polled_late(i, slept.map(|(at, _)| at)) => {
+                    slept.is_none_or(|(at, over)| !over || self.at(at) >= due)
+                }
                 Some((at, true)) => self.at(at) == due,
                 Some((at, false)) => self.at(at) <= due,
                 None => {

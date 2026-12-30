@@ -1,0 +1,9 @@
+{
+  "agents": [{"policy": {"Service": {"batch": false}}, "seed": "Empty"}],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"Hostile": {"act": {"Listen": 100}, "dropped": [{"TestAgent": ["Emit"]}], "after": 10}}
+    ]
+  ]
+}

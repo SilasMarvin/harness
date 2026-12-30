@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use harness_core::AgentId;
+use harness_core::CancelCause;
 use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Event;
@@ -35,6 +36,7 @@ impl Checker<'_> {
             self.writes_nothing_after_refusal(append, &mut found);
         }
         self.refused_starts(&mut found);
+        self.test_agents(&mut found);
         self.shutdowns(&mut found);
         for (check, tag, detail) in found {
             self.broke(check, tag, detail);
@@ -56,7 +58,17 @@ impl Checker<'_> {
             .collect();
         let mut wrong = |tag, detail| found.push(("start", tag, format!("{name}: {detail}")));
         match &self.w.seen[life.asked].what {
-            What::Spawning { parent, lifetime, call, seed, .. } => {
+            What::Spawning { runtime, parent, lifetime, call, seed, into, .. } => {
+                if into.is_some_and(|into| into != life.agent) {
+                    wrong("inbox", "it does not have the id of the inbox it was to take".into());
+                }
+                if *runtime != life.runtime {
+                    let detail = format!(
+                        "runtime {runtime} spawned it, and runtime {} has it",
+                        life.runtime
+                    );
+                    wrong("other-runtime", detail);
+                }
                 if texts(&history) != texts(seed) {
                     let detail =
                         format!("it starts with {:?}, not {:?}", texts(&history), texts(seed));
@@ -95,7 +107,11 @@ impl Checker<'_> {
                     );
                     wrong("spawned", detail);
                 }
-                if *lifetime == Lifetime::Call && call.is_none() && parent.is_some() {
+                let is_test = |agent: &AgentId| self.is_test_agent(*agent);
+                if *lifetime == Lifetime::Call
+                    && call.is_none()
+                    && parent.is_some_and(|parent| !is_test(&parent))
+                {
                     wrong(
                         "call",
                         "it belongs to a call, and its agent spawned it outside one".into(),
@@ -250,13 +266,14 @@ impl Checker<'_> {
         for (i, seen) in self.w.seen.iter().enumerate() {
             let (asked, agent, runtime, error) = match &seen.what {
                 What::Spawned { spawn, result: Outcome::Err(error) } => {
-                    let What::Spawning { parent, .. } = &self.w.seen[*spawn].what else { continue };
+                    let What::Spawning { runtime, parent, .. } = &self.w.seen[*spawn].what else {
+                        continue;
+                    };
                     let over = parent.and_then(|parent| self.life_of(parent, *spawn));
                     if over.is_some_and(|life| !self.is_sound(life)) {
                         continue;
                     }
-                    let runtime = over.map_or(0, |life| life.runtime);
-                    (*spawn, None, runtime, error)
+                    (*spawn, None, *runtime, error)
                 }
                 What::Resumed { resume, result: Outcome::Err(error) } => {
                     let What::Resuming { runtime, agent, .. } = &self.w.seen[*resume].what else {
@@ -313,8 +330,11 @@ impl Checker<'_> {
                     journal() || agent.is_some_and(|agent| self.shared.contains(&agent))
                 }
                 Error::InvalidSpawn(_) => match &self.w.seen[asked].what {
-                    What::Spawning { lifetime, call, parent, seed, .. } => {
-                        *lifetime == Lifetime::Call && call.is_none() && parent.is_some()
+                    What::Spawning { lifetime, call, parent, seed, into, .. } => {
+                        *lifetime == Lifetime::Call
+                            && call.is_none()
+                            && parent.is_some_and(|parent| !self.is_test_agent(parent))
+                            || into.is_some_and(|into| self.may_refuse_inbox(into, asked, i))
                             || rules::check(seed).0.is_some()
                             || seed.iter().any(|message| rules::is_too_deep(message))
                     }
@@ -355,21 +375,90 @@ impl Checker<'_> {
         }
     }
 
+    /// A sub-agent that belongs to a test agent is stopped with its last `Cx`.
+    fn test_agents(&self, found: &mut Found) {
+        for (dropped, what) in self.between(0, self.w.seen.len()) {
+            let What::TestAgentDropped { agent, gone: true } = what else { continue };
+            let left = self.sound().find(|life| {
+                let ran_on = life.ended.is_some_and(|ended| self.at(ended) > self.at(dropped));
+                let stopped = self.cause_of(life).is_some_and(|(_, cause, _)| {
+                    cause.is_some_and(|cause| cause != CancelCause::ShutDown)
+                });
+                let mine = life.parent == Some(*agent) && life.lifetime != Lifetime::Detached;
+                let down = self.is_going_down(life.runtime, life.phase, dropped);
+                mine && ran_on && !stopped && !down
+            });
+            if let Some(life) = left {
+                let detail = format!(
+                    "{} runs on after #{dropped}, where its test agent was dropped",
+                    self.name(life.agent)
+                );
+                found.push(("sub-agent-outlives-agent", "test", detail));
+            }
+        }
+    }
+
+    /// Whether the spawn seen at `asked`, which failed at `at`, may have found the reservation
+    /// `into` taken: by another spawn, or in the other runtime.
+    fn may_refuse_inbox(&self, into: AgentId, asked: usize, at: usize) -> bool {
+        let What::Spawning { runtime: by, .. } = self.w.seen[asked].what else { return false };
+        self.between(0, at).any(|(i, what)| match what {
+            What::Spawning { runtime, into: Some(other), .. } => {
+                i != asked && *other == into || *other == into && *runtime != by
+            }
+            What::Reserved { runtime, inbox } => *inbox == into && *runtime != by,
+            _ => false,
+        })
+    }
+
+    /// Where a subscriber of its runtime was first given the finish of `life`.
+    fn noticed(&self, life: &Life) -> Option<usize> {
+        let finish = &self.appends[&life.finish?];
+        let is_it = |event: &Arc<Event>| {
+            matches!(&**event, Event::AgentFinished(_))
+                && finish.events.iter().any(|of| Arc::ptr_eq(of, event))
+        };
+        self.between(finish.seen, self.w.seen.len()).find_map(|(i, what)| match what {
+            What::Received { event, .. } | What::Noticed { event, .. } => is_it(event).then_some(i),
+            _ => None,
+        })
+    }
+
     /// Whether something in `runtime` may have held the id of `agent` between `from` and `to`: a
-    /// run of it, or an earlier attempt to start or abandon it.
+    /// run of it, or an earlier attempt to start or abandon it. Nothing before its last finish
+    /// that a subscriber was given by then does, nor a resume that was dropped with no write, as
+    /// far as one may show as late as the moment of `to`.
     fn is_registered(&self, agent: AgentId, runtime: usize, from: usize, to: usize) -> bool {
         let phase = self.w.seen[from].phase;
+        let over = self.lives.iter().filter(|life| {
+            (life.agent, life.runtime, life.phase) == (agent, runtime, phase)
+                && self.noticed(life).is_some_and(|noticed| noticed < from)
+        });
+        let over = over.filter_map(|life| life.finish).max();
+        let is_over = |at: usize| over.is_some_and(|over| at <= over);
+        let given_up = |asked: usize| {
+            self.returned(asked).is_some_and(|(returned, how)| {
+                how == "dropped"
+                    && returned < from
+                    && !self.appends.range(asked..).any(|(at, append)| {
+                        (append.agent, append.runtime) == (agent, runtime)
+                            && self.at(*at) <= self.at(to)
+                    })
+            })
+        };
         let runs = self.lives.iter().any(|life| {
             (life.agent, life.runtime, life.phase) == (agent, runtime, phase)
                 && life.asked < to
+                && !is_over(life.from)
                 && life.finish.and_then(|finish| self.appends[&finish].done).is_none_or(|(d, _)| {
                     // Its id is let go some time after that.
                     d > from || self.at(d) == self.at(from)
                 })
         });
         // Whoever asked for a write may have dropped the start it is part of.
-        let writes = self.appends.range(..to).any(|(_, append)| {
+        let writes = self.appends.range(..to).any(|(at, append)| {
             (append.agent, append.runtime, append.phase) == (agent, runtime, phase)
+                && !is_over(*at)
                 && append.done.is_none_or(|(done, _)| done > from || self.at(done) == self.at(from))
         });
         let starting = self.between(0, to).any(|(i, what)| {
@@ -379,8 +468,12 @@ impl Checker<'_> {
                 What::Spawning { label, .. } => *label == self.w.name(agent),
                 _ => false,
             };
+            // One that has not returned may have waited for that finish.
+            let waited = self.returned(i).is_none_or(|(returned, _)| returned > from);
             asks && i != from
                 && self.w.seen[i].phase == phase
+                && (!is_over(i) || waited)
+                && !given_up(i)
                 && self.returned(i).is_none_or(|(returned, _)| {
                     returned > from || self.at(returned) == self.at(from)
                 })
@@ -406,7 +499,7 @@ impl Checker<'_> {
                 continue;
             };
             let name = self.name(*agent);
-            if name == "clients" {
+            if name == "clients" || self.is_test_agent(*agent) {
                 continue;
             }
             let runs = self.lives.iter().any(|life| {
@@ -414,7 +507,17 @@ impl Checker<'_> {
                     && life.started.is_some_and(|started| started < stop)
                     && life.ended.is_none_or(|ended| ended > i)
             });
-            let may_run = || self.is_registered(*agent, *runtime, stop, i);
+            // A resume that is given up may hold the agent for the rest of that moment.
+            let given_up = || {
+                self.between(0, i).any(|(asked, what)| {
+                    matches!(what, What::Resuming { agent: a, runtime: r, .. }
+                        if (a, r) == (agent, runtime))
+                        && self.returned(asked).is_some_and(|(returned, how)| {
+                            how == "dropped" && self.at(returned) == self.at(stop)
+                        })
+                })
+            };
+            let may_run = || self.is_registered(*agent, *runtime, stop, i) || given_up();
             let noted = match of {
                 Stopping::Interrupt(_, Some(note), _) => {
                     !note.tool_uses().is_empty() || rules::is_too_deep(note)
