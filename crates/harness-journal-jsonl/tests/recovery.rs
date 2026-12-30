@@ -52,7 +52,13 @@ fn spawned(agent: AgentId) -> Arc<Event> {
 }
 
 fn message(agent: AgentId, message: Message, stop: Option<StopReason>) -> Arc<Event> {
-    Arc::new(Event::from(MessageAppended { agent, message: Arc::new(message), usage: None, stop }))
+    Arc::new(Event::from(MessageAppended {
+        agent,
+        message: Arc::new(message),
+        usage: None,
+        stop,
+        counted: false,
+    }))
 }
 
 fn chat(steps: Vec<Step>) -> (Arc<ScriptedProvider>, Agent) {

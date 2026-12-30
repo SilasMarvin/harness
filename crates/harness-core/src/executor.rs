@@ -23,6 +23,11 @@ pub trait Executor: Send + Sync {
 /// uses it in one: spawning, resuming, abandoning, requesting and
 /// [`Cx::record`](crate::Cx::record) start a task or a timer where they are polled, and
 /// [`Cx::sleep`](crate::Cx::sleep) where it is called.
+///
+/// Of these, `Cx::sleep`, [`Cx::request`](crate::Cx::request) and
+/// [`Endpoint::request`](crate::Endpoint::request) set a timer, whatever the duration, and also
+/// panic in a runtime built without its time driver
+/// ([`enable_time`](tokio::runtime::Builder::enable_time)).
 pub struct TokioExecutor;
 
 impl Executor for TokioExecutor {

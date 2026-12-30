@@ -562,6 +562,57 @@ async fn an_interrupted_call_dropped_before_its_report_is_written_keeps_its_text
     check_settled(&harness, &journal).await;
 }
 
+/// The policy leaks the call instead, and returns.
+#[tokio::test]
+async fn an_interrupted_call_leaked_before_its_report_is_written_keeps_its_text() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, journal) =
+        faulty(move |_, events| is_mark(events).then(|| Fault::Hold(hold.clone())));
+    let writing = gate.clone();
+    let policy = policy(move |session| {
+        let gate = writing.clone();
+        async move {
+            let request = session.build_request().await?;
+            let cx = session.cx().clone();
+            let mut mark = Box::pin(cx.record(&Mark));
+            let mut call = Box::pin(session.call(request));
+            // It streams "partial" and stalls, while the record is being written.
+            for _ in 0..20 {
+                assert!(futures::poll!(call.as_mut()).is_pending());
+                let _ = futures::poll!(mark.as_mut());
+                tokio::task::yield_now().await;
+            }
+            gate.reached().await;
+            cx.interrupt(cx.agent_id(), None)?;
+            for _ in 0..5 {
+                assert!(futures::poll!(call.as_mut()).is_pending(), "its report is not written");
+                tokio::task::yield_now().await;
+            }
+            std::mem::forget(call);
+            done()
+        }
+        .boxed()
+    });
+    let steps = [Step::text("partial and more").stall_after("partial".len())];
+    let handle =
+        harness.spawn(Agent::new(provider(steps), policy)).prompt("go").execute().await.unwrap();
+    // The write ends once the policy has returned, which closes the inbox.
+    let me = harness.endpoint();
+    let id = handle.id();
+    let returned = async {
+        while me.send(id, text_content("still there?")).is_ok() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(SOON, returned).await.unwrap();
+    gate.open();
+    let joined = handle.join().await.map(|message| message.text());
+    let history = brief_history(&handle.snapshot().history);
+    assert_eq!(history, [r#"user "go""#, r#"assistant "partial""#], "{joined:?}");
+    check_settled(&harness, &journal).await;
+}
+
 #[tokio::test]
 async fn an_interrupt_as_a_step_writes_its_reply_fails_the_step_though_the_policy_also_waits() {
     let gate = Gate::new();

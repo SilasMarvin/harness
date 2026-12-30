@@ -36,6 +36,7 @@ use harness_core::RedactedThinking;
 use harness_core::StopReason;
 use harness_core::Thinking;
 use harness_core::ToolUse;
+use harness_core::Usage;
 use harness_core::text_content;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -537,8 +538,8 @@ pub struct Live {
     pub turn: u32,
     /// How many of its first messages a resume restored.
     pub restored: usize,
-    /// The latest reply's stop reason, and whether it ends the history.
-    pub last: Option<(StopReason, bool)>,
+    /// The latest reply's stop reason and usage, and whether it ends the history.
+    pub last: Option<(StopReason, Usage, bool)>,
     pub interrupted: bool,
     pub inbox_closed: bool,
 }

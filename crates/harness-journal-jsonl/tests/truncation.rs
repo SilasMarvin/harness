@@ -44,6 +44,7 @@ fn appended(agent: AgentId, message: Message) -> Arc<Event> {
         message: Arc::new(message),
         usage: None,
         stop: None,
+        counted: false,
     }))
 }
 

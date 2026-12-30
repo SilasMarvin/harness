@@ -58,7 +58,7 @@ fn custom<E: CustomEvent>(agent: AgentId, event: &E) -> Event {
 }
 
 fn appended(agent: AgentId, message: Message, stop: Option<StopReason>) -> Event {
-    MessageAppended { agent, message: Arc::new(message), usage: None, stop }.into()
+    MessageAppended { agent, message: Arc::new(message), usage: None, stop, counted: false }.into()
 }
 
 /// The events of `left`, whose first is the agent's first.

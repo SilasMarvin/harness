@@ -85,7 +85,13 @@ async fn a_history_ending_in_a_cut_off_reply_starts_interrupted() {
     let id = AgentId::new();
     let appended = |message: Message, stop: Option<StopReason>| {
         let message = Arc::new(message);
-        Arc::new(Event::from(MessageAppended { agent: id, message, usage: None, stop }))
+        Arc::new(Event::from(MessageAppended {
+            agent: id,
+            message,
+            usage: None,
+            stop,
+            counted: false,
+        }))
     };
     let spawned = AgentSpawned {
         agent: id,

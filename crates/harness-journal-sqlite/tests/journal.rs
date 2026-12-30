@@ -25,6 +25,7 @@ fn event(agent: AgentId) -> Arc<Event> {
         message,
         usage: None,
         stop: None,
+        counted: false,
     }))
 }
 fn finished(agent: AgentId) -> Arc<Event> {

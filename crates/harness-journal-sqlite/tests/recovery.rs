@@ -43,7 +43,13 @@ fn note(agent: AgentId, data: Value) -> Arc<Event> {
 }
 
 fn message(agent: AgentId, message: Message, stop: Option<StopReason>) -> Arc<Event> {
-    Arc::new(Event::from(MessageAppended { agent, message: Arc::new(message), usage: None, stop }))
+    Arc::new(Event::from(MessageAppended {
+        agent,
+        message: Arc::new(message),
+        usage: None,
+        stop,
+        counted: false,
+    }))
 }
 
 fn checkpoint(agent: AgentId, messages: Vec<Message>, turn: u32) -> Arc<Event> {

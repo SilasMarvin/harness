@@ -25,6 +25,7 @@ fn message(agent: AgentId, text: &str) -> Arc<Event> {
         message: Arc::new(Message::user(text)),
         usage: None,
         stop: None,
+        counted: false,
     }))
 }
 

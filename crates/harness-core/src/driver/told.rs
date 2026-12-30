@@ -41,7 +41,8 @@ impl Told {
     }
 
     /// What stops the agent now that the runtime shuts down: the shutdown, unless one of those
-    /// above it was told of another cause before, which it has not passed on yet.
+    /// above it was told of another cause before, which it has not passed on yet. The agent is told
+    /// of it, so that all below it find the same however late another cause is passed on.
     pub(super) fn cause_in_shutdown(self: &Arc<Self>) -> Cause {
         let mut below = Vec::new();
         let mut at = self.clone();
@@ -58,7 +59,8 @@ impl Told {
         };
         // Those below may have been told since they were read, by one that had heard the shutdown
         // before `found` reached it.
-        below.iter().find_map(|told| told.cause()).or(found).unwrap_or(Cause::ShutDown)
+        let cause = below.iter().find_map(|told| told.cause()).or(found);
+        *self.0.lock().cause.get_or_insert(cause.unwrap_or(Cause::ShutDown))
     }
 }
 
@@ -97,6 +99,17 @@ mod tests {
         assert_eq!(line[2].cause(), Some(Cause::ShutDown));
         assert_eq!(line[2].cause_in_shutdown(), Cause::ShutDown);
         assert_eq!(line[1].cause_in_shutdown(), Cause::Cancelled);
+    }
+
+    /// The oldest was cancelled before it could hear of the shutdown, and passes that on only once
+    /// the one below it has found the shutdown.
+    #[test]
+    fn a_shutdown_that_stops_an_agent_stops_all_below_it() {
+        let line = line();
+        assert_eq!(line[1].cause_in_shutdown(), Cause::ShutDown);
+        line[1].tell(Cause::Cancelled);
+        assert_eq!(line[1].cause(), Some(Cause::ShutDown));
+        assert_eq!(line[2].cause_in_shutdown(), Cause::ShutDown);
     }
 
     #[test]

@@ -250,8 +250,8 @@ struct Inner {
     /// What calls returned, until it is written, each with the newest request there was by then.
     returned: HashMap<(Ticket, CallId), (Answer, Ticket)>,
     recovered: HashMap<CallId, Answer>,
-    /// Requests that are answered, though what they brought may still be written, each with the
-    /// newest request there was by then.
+    /// Requests that failed, though what they brought may still be written, each with the newest
+    /// request there was by then.
     abandoned: Vec<(Ticket, Ticket)>,
     /// A write is in progress. While none is, none waits to be made.
     writing: bool,
@@ -1007,7 +1007,6 @@ impl Inner {
 
     fn reply(&mut self, op: Ticket, reply: harness_kernel::Reply, after: &mut After) {
         let asked = self.waiting.get(&op).map(|waiter| waiter.asked);
-        let dropped = reply == Err(harness_kernel::Error::Dropped);
         let reply = reply.map_err(|error| self.error(op, asked, error));
         after.release(self.failed.remove(&op));
         self.chains.remove(&op);
@@ -1017,10 +1016,10 @@ impl Inner {
         {
             self.push_work(Work::Policy(start), after);
         }
-        // What a dropped request brought, or streamed, may be in a write that waits for the one in
-        // progress.
+        // What a request that failed brought, or streamed, may be in a write that waits for the one
+        // in progress.
         let kept = self.given.contains_key(&op) || self.cut.contains_key(&op);
-        if dropped && self.writing && kept {
+        if reply.is_err() && self.writing && kept {
             self.abandoned.push((op, self.ticket));
         } else {
             let ended = reply.as_ref().err().cloned().unwrap_or_else(dropped_call);

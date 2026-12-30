@@ -636,3 +636,98 @@ async fn the_usage_of_an_appended_reply_counts_though_a_sample_follows_it() {
     let records: Vec<Record> = journal.load(handle.id()).try_collect().await.unwrap();
     assert_eq!(harness_core::usage(records), handle.usage());
 }
+
+/// What an agent's handle and its journal say its model calls used.
+async fn used(journal: &MemoryJournal, handle: &AgentHandle) -> [(u64, Usage); 2] {
+    let records: Vec<Record> = journal.load(handle.id()).try_collect().await.unwrap();
+    [handle.usage(), harness_core::usage(records)].map(|used| (used.model_calls, used.tokens))
+}
+
+/// `Session::append_reply`: "A model call is counted once".
+#[tokio::test]
+async fn a_reply_a_session_returned_is_counted_once_however_often_it_is_appended() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let kept: Arc<Mutex<Option<Outcome>>> = Arc::default();
+    let keeps = kept.clone();
+    let draws = policy(move |session| {
+        let keeps = keeps.clone();
+        async move {
+            let request = session.build_request().await?;
+            let (first, second) =
+                tokio::join!(session.sample(request.clone()), session.sample(request));
+            first?;
+            let mut best = second?;
+            session.append_reply(best.clone()).await?;
+            best.message = Arc::new(Message::assistant("edited"));
+            session.append_reply(best).await?;
+            let request = session.build_request().await?;
+            let called = session.call(request).await?;
+            session.append_reply(called).await?;
+            let last = session.last_reply().unwrap().outcome.clone();
+            session.append_reply(last.clone()).await?;
+            *keeps.lock().unwrap() = Some(last);
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let drawn = ["first", "second", "third"].map(|text| Step::text(text).usage(tokens(10)));
+    let handle = harness.spawn(Agent::new(provider(drawn), draws)).prompt("go");
+    let handle = handle.execute().await.unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(handle.snapshot().turn, 5);
+    assert_eq!(used(&journal, &handle).await, [(3, tokens(30)); 2]);
+
+    let another = policy(move |session| {
+        let kept = kept.clone();
+        async move {
+            let kept = kept.lock().unwrap().take().unwrap();
+            let own = Outcome::new(kept.message.clone(), kept.stop.clone(), kept.usage);
+            session.append_reply(kept).await?;
+            session.append_reply(own.clone()).await?;
+            session.append_reply(own).await?;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), another)).prompt("go");
+    let handle = handle.execute().await.unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(used(&journal, &handle).await, [(2, tokens(20)); 2]);
+}
+
+/// The reply is the last one of both, and appending it again counts nothing in either.
+#[tokio::test]
+async fn a_resumed_agent_has_the_last_reply_of_the_live_one_with_its_usage() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let seen: Arc<Mutex<Vec<(String, StopReason, Usage)>>> = Arc::default();
+    let agent = |resumed: bool| {
+        let seen = seen.clone();
+        let runs = policy(move |session| {
+            let seen = seen.clone();
+            async move {
+                if !resumed {
+                    let request = session.build_request().await?;
+                    let drawn = session.sample(request).await?;
+                    session.append_reply(drawn).await?;
+                }
+                let last = session.last_reply().unwrap().outcome.clone();
+                seen.lock().unwrap().push((last.message.text(), last.stop.clone(), last.usage));
+                session.append_reply(last).await?;
+                Ok(Arc::new(Message::assistant("done")))
+            }
+            .boxed()
+        });
+        Agent::new(provider([Step::text("drawn").usage(tokens(10))]), runs)
+    };
+    let live = harness.spawn(agent(false)).prompt("go").execute().await.unwrap();
+    live.join().await.unwrap();
+    let resumed = harness.resume(live.id(), agent(true)).execute().await.unwrap();
+    resumed.join().await.unwrap();
+    let last = ("drawn".to_string(), StopReason::EndTurn, tokens(10));
+    assert_eq!(*seen.lock().unwrap(), [last.clone(), last]);
+    assert_eq!(resumed.usage().model_calls, 0);
+    let [_, journaled] = used(&journal, &live).await;
+    assert_eq!(journaled, (1, tokens(10)));
+}

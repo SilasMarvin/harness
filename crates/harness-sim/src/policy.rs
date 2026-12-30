@@ -23,6 +23,7 @@ use harness_core::Session;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::text_content;
+use harness_core::without_bound_thinking;
 
 use crate::act::Actor;
 use crate::act::OnDrop;
@@ -59,7 +60,7 @@ pub fn live(session: &Session) -> Live {
     let history = session.history().to_vec();
     let last = session.last_reply().map(|reply| {
         let ends = history.last().is_some_and(|m| Arc::ptr_eq(m, &reply.outcome.message));
-        (reply.outcome.stop.clone(), ends)
+        (reply.outcome.stop.clone(), reply.outcome.usage, ends)
     });
     Live {
         last,
@@ -115,6 +116,8 @@ pub const TRY: &str = "try_recv";
 
 /// How the text of a reply begins that no model call of the agent gave.
 pub const ELSEWHERE: &str = "elsewhere ";
+/// Starts the text of such a reply that the policy drew with `sample`.
+pub const DRAWN: &str = "elsewhere drawn ";
 
 /// Makes the moves of a plan.
 pub struct Moves {
@@ -231,6 +234,20 @@ impl Moves {
         Outcome::new(Arc::new(Message::new(Role::Assistant, content)), stop, usage)
     }
 
+    /// Draw a reply to `request` and append it with a text of the policy's own, which still ends in
+    /// the call's number, and without the reasoning, which is bound to the text it had.
+    async fn append_sample(&self, session: &mut Session, request: ModelRequest) -> Result<()> {
+        let agent = session.cx().agent_id();
+        let mut drawn = self.call(agent, "sample", session.sample(request)).await?;
+        let mut message = Message::clone(&without_bound_thinking(&[drawn.message])[0]);
+        let number = drawn.usage.input_tokens;
+        if let Some(text) = message.content.iter_mut().find(|block| block.as_text().is_some()) {
+            *text = Block::text(format!("{DRAWN}{number}"));
+        }
+        drawn.message = Arc::new(message);
+        self.call(agent, "append_reply", session.append_reply(drawn)).await
+    }
+
     /// Append `reply` as that of a call made elsewhere, then dispatch its tool uses.
     async fn append_reply(&self, session: &mut Session, reply: &Reply) -> Result<()> {
         let agent = session.cx().agent_id();
@@ -289,6 +306,11 @@ impl Moves {
                     drawn?;
                 }
             }
+            Move::SampleThenAppend => {
+                let request = self.request(session).await?;
+                self.append_sample(session, request).await?;
+                self.call(agent, "dispatch", session.dispatch(self.at_once)).await?;
+            }
             Move::StepAndWatch(wait) => {
                 let request = self.call(agent, "build_request", session.build_request()).await?;
                 let cx = session.cx().clone();
@@ -299,9 +321,10 @@ impl Moves {
             }
             Move::Beside { op, give_up, each, first, stays } => {
                 let request = match op {
-                    Operation::Step | Operation::Call | Operation::Sample => {
-                        Some(self.request(session).await?)
-                    }
+                    Operation::Step
+                    | Operation::Call
+                    | Operation::Sample
+                    | Operation::SampleThenAppend => Some(self.request(session).await?),
                     _ => None,
                 };
                 let actor = Actor::holding(world.clone(), self.runtime, session.cx().clone());
@@ -418,6 +441,9 @@ impl Moves {
             }
             (Operation::Sample, Some(request)) => {
                 self.call(agent, "sample", session.sample(request)).await.map(drop)
+            }
+            (Operation::SampleThenAppend, Some(request)) => {
+                self.append_sample(session, request).await
             }
             (Operation::Dispatch, _) => {
                 self.call(agent, "dispatch", session.dispatch(self.at_once)).await

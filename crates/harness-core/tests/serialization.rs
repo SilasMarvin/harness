@@ -117,6 +117,7 @@ fn events_round_trip_with_stable_tags() {
                 message: Arc::new(Message::user("hi")),
                 usage: None,
                 stop: None,
+                counted: false,
             }),
         ),
         (
@@ -203,6 +204,7 @@ fn arc_message_round_trips_inside_message_appended() {
         message: m.clone(),
         usage: None,
         stop: None,
+        counted: false,
     };
     let event = Event::from(ev);
     let trait_obj: &Event = &event;
