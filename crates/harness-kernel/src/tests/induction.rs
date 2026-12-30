@@ -101,6 +101,7 @@ fn inputs(state: &State, last: u64) -> Vec<Input> {
         Request::Dispatch { max: 1 },
         Request::Context,
         Request::Call,
+        Request::Step,
         Request::Sample,
     ];
     next.extend(requests.map(|request| Input::Begin { op, request }));

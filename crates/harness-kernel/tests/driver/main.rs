@@ -347,8 +347,13 @@ async fn life(seed: u64) -> Journal {
             let work = async {
                 s.recv().await?;
                 s.push(vec![user("next")]).await?;
-                s.call("some", async { said(Role::Assistant, &[1, 2, 3], "reply") }).await?;
-                s.dispatch(2).await?;
+                let reply = async { said(Role::Assistant, &[1, 2, 3], "reply") };
+                if turn % 2 == 0 {
+                    s.step("some", reply, 2).await?;
+                } else {
+                    s.call("some", reply).await?;
+                    s.dispatch(2).await?;
+                }
                 s.call("", async { said(Role::Assistant, &[], "reply") }).await
             };
             timeout(some(turn) * 16, work).await.ok();

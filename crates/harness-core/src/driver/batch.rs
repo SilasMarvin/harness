@@ -13,6 +13,7 @@ use harness_kernel::Ticket;
 use super::Answer;
 use super::Failure;
 use super::Inner;
+use super::dropped_call;
 use super::ended_without_result;
 use crate::after::After;
 use crate::content::Message;
@@ -21,7 +22,6 @@ use crate::content::ToolResult;
 use crate::content::ToolUse;
 use crate::content::text_content;
 use crate::error::Error;
-use crate::error::Result;
 use crate::event::AgentFinished;
 use crate::event::AgentInterrupted;
 use crate::event::ContextCheckpoint;
@@ -67,6 +67,18 @@ pub(super) struct Batch {
     pub(super) starts: bool,
 }
 
+/// Core does not hold this part of what the kernel has it write. It is a defect of core's: the
+/// write counts as failed, since anything put in its place would be read as what happened.
+#[derive(Debug)]
+pub(super) struct Missing(&'static str);
+
+impl Missing {
+    pub(super) fn failure(&self) -> Failure {
+        let Self(what) = self;
+        Failure::of_core(Error::Journal(format!("core lost {what} before it was written")))
+    }
+}
+
 /// What an event of a write changes in what core keeps of the agent.
 pub(super) enum Change {
     Append(Arc<Message>, Option<LastReply>),
@@ -82,8 +94,8 @@ pub(super) enum Change {
 }
 
 impl Inner {
-    /// The events of `items`. What they change is left in `changes`.
-    pub(super) fn batch(&mut self, items: Vec<Item>, after: &mut After) -> Batch {
+    /// The events of `items`. What they change is left in `changes`, also on a failure.
+    pub(super) fn batch(&mut self, items: Vec<Item>, after: &mut After) -> Result<Batch, Missing> {
         let mut batch = Batch::default();
         let mut items = items.into_iter().peekable();
         while let Some(Item { entry, source }) = items.next() {
@@ -91,7 +103,7 @@ impl Inner {
                 Entry::Spawned { .. } => {
                     batch.starts = true;
                     self.start_written = true;
-                    let spawned = self.spawned.take().expect("an agent is spawned once");
+                    let spawned = self.spawned.take().ok_or(Missing("an agent's start"))?;
                     batch.add(spawned);
                     let recovers = |next: &Item| next.source == Source::Recovered;
                     if !items.peek().is_some_and(recovers) {
@@ -99,60 +111,76 @@ impl Inner {
                     }
                 }
                 Entry::Message { message: shape, .. } if source == Source::Recovered => {
-                    self.append_recovered(&shape.results, &mut batch);
+                    self.append_recovered(&shape.results, &mut batch)?;
                     let mut history = self.state.history().clone();
                     let entry = Entry::Message { message: shape, reply: false };
-                    if history.apply(&entry).is_ok() {
-                        self.reinstruct(history, &mut batch);
-                    }
+                    let applied = history.apply(&entry);
+                    applied.map_err(|_| Missing("a history the recovered results follow"))?;
+                    self.reinstruct(history, &mut batch);
                 }
                 Entry::Message { message: shape, .. } => {
-                    self.append(&shape.results, source, &mut batch);
+                    self.append(&shape.results, source, &mut batch)?;
                 }
                 Entry::Checkpoint(checkpoint) => {
-                    let Source::Given(op) = source else { continue };
-                    let Body::Context(messages) = self.given(op) else { continue };
+                    let Body::Context(messages) = self.given(source)? else {
+                        return Err(Missing("a checkpoint's messages"));
+                    };
                     self.replace(messages, checkpoint.turns, &checkpoint, &mut batch);
                 }
                 Entry::Interrupted { note } => {
                     batch.add(AgentInterrupted { agent: self.id, note });
                 }
                 Entry::Parked(call) => {
-                    let tool_use = self.ids.name(call).to_string();
+                    let tool_use = self.name(call)?;
                     batch.add(ToolCallParked { agent: self.id, tool_use });
                 }
                 Entry::Unparked(call) => {
-                    let tool_use = self.ids.name(call).to_string();
+                    let tool_use = self.name(call)?;
                     batch.add(ToolCallUnparked { agent: self.id, tool_use });
                 }
-                Entry::Record => {
-                    let Source::Given(op) = source else { continue };
-                    match self.given(op) {
-                        Body::Event(event) => batch.add(event),
-                        Body::Sample(outcome) => self.completed(op, &outcome, &mut batch),
-                        _ => {}
+                Entry::Record => match (self.given(source)?, source) {
+                    (Body::Event(event), _) => batch.add(event),
+                    (Body::Sample(outcome), Source::Given(op))
+                        if self.model_calls.contains_key(&op) =>
+                    {
+                        self.completed(op, &outcome, &mut batch);
                     }
-                }
+                    _ => return Err(Missing("a recorded event")),
+                },
                 Entry::Finished { cause } => {
                     self.finishing = true;
+                    // Nothing is written after it, so none of them completes.
+                    self.fail_model_calls(&dropped_call(), after);
                     batch.add(self.finished(cause, after));
                 }
             }
         }
-        batch
+        Ok(batch)
     }
 
-    /// The next of what request `op` brought.
-    fn given(&mut self, op: Ticket) -> Body {
-        let given = self.given.get_mut(&op).and_then(|given| given.pop_front());
-        given.expect("the kernel has each thing a request brought written once")
+    /// The next of what the request `source` names brought.
+    fn given(&mut self, source: Source) -> Result<Body, Missing> {
+        let given = match source {
+            Source::Given(op) | Source::Interrupt(op) => self.given.get_mut(&op),
+            _ => None,
+        };
+        given.and_then(|given| given.pop_front()).ok_or(Missing("what a request brought"))
+    }
+
+    fn name(&self, call: CallId) -> Result<String, Missing> {
+        self.ids.name(call).map(str::to_string).ok_or(Missing("the id of a tool use"))
     }
 
     /// Append the message `source` names, which answers `results`.
-    fn append(&mut self, results: &[CallId], source: Source, batch: &mut Batch) {
+    fn append(
+        &mut self,
+        results: &[CallId],
+        source: Source,
+        batch: &mut Batch,
+    ) -> Result<(), Missing> {
         let agent = self.id;
         match source {
-            Source::Given(op) | Source::Interrupt(op) => match self.given(op) {
+            Source::Given(op) | Source::Interrupt(op) => match self.given(source)? {
                 Body::Reply { outcome, measured } => {
                     self.append_reply(&outcome, Some(outcome.usage), measured, batch);
                     self.completed(op, &outcome, batch);
@@ -166,31 +194,34 @@ impl Inner {
                     });
                     self.changes.push(Change::Append(message, None));
                 }
-                Body::Context(_) | Body::Sample(_) | Body::Event(_) => {}
+                Body::Context(_) | Body::Sample(_) | Body::Event(_) => {
+                    return Err(Missing("a message"));
+                }
             },
             Source::Cut(op) => {
-                let text = self.cut.remove(&op).unwrap_or_default();
+                let text = self.cut.remove(&op).ok_or(Missing("a reply cut off"))?;
                 let message = Arc::new(Message::assistant(text));
                 let outcome = Outcome::new(message, StopReason::Interrupted, Usage::default());
                 self.append_reply(&outcome, None, false, batch);
             }
             Source::Returned { dispatch, call } => {
-                let answer = self.returned.remove(&(dispatch, call));
-                let lost = || (text_content("cancelled"), true);
-                self.append_result(call, answer.map_or_else(lost, |(answer, _)| answer), batch);
+                let returned = self.returned.remove(&(dispatch, call));
+                let (answer, _) = returned.ok_or(Missing("a tool call's result"))?;
+                self.append_result(call, answer, batch)?;
             }
             Source::Cancelled => {
                 for call in results {
-                    self.append_result(*call, (text_content("cancelled"), true), batch);
+                    self.append_result(*call, (text_content("cancelled"), true), batch)?;
                 }
             }
             Source::Unknown => {
                 for call in results {
-                    self.append_result(*call, (text_content(UNKNOWN_OUTCOME), true), batch);
+                    self.append_result(*call, (text_content(UNKNOWN_OUTCOME), true), batch)?;
                 }
             }
-            Source::Recovered | Source::Agent => {}
+            Source::Recovered | Source::Agent => return Err(Missing("a message")),
         }
+        Ok(())
     }
 
     fn append_reply(
@@ -222,10 +253,14 @@ impl Inner {
     }
 
     /// Append the result of `call`, one the policy dispatched.
-    fn append_result(&mut self, call: CallId, (content, is_error): Answer, batch: &mut Batch) {
+    fn append_result(
+        &mut self,
+        call: CallId,
+        (content, is_error): Answer,
+        batch: &mut Batch,
+    ) -> Result<(), Missing> {
         let agent = self.id;
-        let id = self.ids.name(call).to_string();
-        let name = self.tool_use(call).map(|tool_use| tool_use.name.clone()).unwrap_or_default();
+        let ToolUse { id, name, .. } = self.tool_use(call).ok_or(Missing("a tool use"))?.clone();
         let result = ToolResult { id: id.clone(), content: content.clone(), is_error };
         let message = Arc::new(Message::tool_results(vec![result]));
         let appended = message.clone();
@@ -233,21 +268,24 @@ impl Inner {
         self.changes.push(Change::Append(message, None));
         let origin = ToolCallOrigin::Model;
         batch.add(ToolCallCompleted { agent, tool_use: id, name, content, is_error, origin });
+        Ok(())
     }
 
-    fn append_recovered(&mut self, calls: &[CallId], batch: &mut Batch) {
+    fn append_recovered(&mut self, calls: &[CallId], batch: &mut Batch) -> Result<(), Missing> {
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
+            // Without one its tool recovered nothing.
             let answer = self.recovered.remove(call);
             let (content, is_error) =
                 answer.unwrap_or_else(|| (text_content(UNKNOWN_OUTCOME), true));
-            let id = self.ids.name(*call).to_string();
+            let id = self.name(*call)?;
             results.push(ToolResult { id, content, is_error });
         }
         let message = Arc::new(Message::tool_results(results));
         let appended = message.clone();
         batch.add(MessageAppended { agent: self.id, message: appended, usage: None, stop: None });
         self.changes.push(Change::Append(message, None));
+        Ok(())
     }
 
     /// Put the instructions a resume brought at the head of the history, in the resume's own
@@ -418,7 +456,7 @@ impl Inner {
 
     /// The tool use `call` answers, which the history holds.
     pub(super) fn tool_use(&self, call: CallId) -> Option<&ToolUse> {
-        let id = self.ids.name(call);
+        let id = self.ids.name(call)?;
         let asked = self.live.history.iter().rev().filter(|m| m.role == Role::Assistant);
         asked.flat_map(|m| m.tool_uses()).find(|tool_use| tool_use.id == id)
     }
@@ -444,6 +482,86 @@ pub(crate) fn with_instructions(
 }
 
 /// `result` as the agent reports it, unless its message nests too deep.
-pub(super) fn checked_result(result: Result<Arc<Message>>) -> Result<Arc<Message>> {
+pub(super) fn checked_result(result: Result<Arc<Message>, Error>) -> Result<Arc<Message>, Error> {
     result.and_then(|message| crate::depth::checked_message(message, "the policy's result"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Cx;
+    use crate::Harness;
+    use crate::NoopJournal;
+    use crate::driver::Asked;
+    use crate::driver::start_pump;
+    use crate::event::CustomEvent;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Mark;
+
+    impl CustomEvent for Mark {
+        const KIND: &'static str = "batch.mark";
+    }
+
+    /// The kernel asks for each of these only of what the driver holds.
+    #[tokio::test]
+    async fn nothing_is_made_up_for_what_is_missing() {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let cx = Cx::for_test(&harness);
+        let message = |results: &[CallId]| Entry::Message {
+            message: harness_kernel::Message {
+                role: harness_kernel::Role::Tool,
+                uses: Vec::new(),
+                results: results.to_vec(),
+            },
+            reply: false,
+        };
+        let checkpoint = harness_kernel::Checkpoint {
+            messages: Vec::new(),
+            turns: 0,
+            reply: false,
+            interrupted: false,
+        };
+        let missing = [
+            (message(&[]), Source::Given(9)),
+            (message(&[]), Source::Interrupt(9)),
+            (message(&[]), Source::Cut(9)),
+            (message(&[]), Source::Agent),
+            (message(&[9]), Source::Returned { dispatch: 9, call: 9 }),
+            (message(&[9]), Source::Cancelled),
+            (message(&[9]), Source::Unknown),
+            (message(&[9]), Source::Recovered),
+            (Entry::Checkpoint(checkpoint), Source::Given(9)),
+            (Entry::Record, Source::Given(9)),
+            (Entry::Parked(9), Source::Agent),
+            (Entry::Unparked(9), Source::Agent),
+            (Entry::Spawned { resumed: false }, Source::Agent),
+        ];
+        let reply = Arc::new(Message::assistant("sampled"));
+        let sample = Body::Sample(Outcome::new(reply, StopReason::EndTurn, Usage::default()));
+        cx.driver().inner.lock().given.insert(8, [sample].into());
+        let missing = missing.into_iter().chain([(Entry::Record, Source::Given(8))]);
+        for (entry, source) in missing {
+            let item = Item { entry, source };
+            let made = cx.driver().with(|inner, after| inner.batch(vec![item.clone()], after));
+            assert!(made.is_err(), "{item:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_content_is_missing_fails_the_agents_journal() {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let mut events = harness.subscribe(std::num::NonZeroUsize::MAX);
+        let cx = Cx::for_test(&harness);
+        let record = |op, _: &mut _| harness_kernel::Input::Record { op };
+        let written = cx.driver().ask(Asked::Record, Vec::new(), record);
+        start_pump(cx.driver());
+        let written = written.await;
+        assert!(
+            matches!(&written, Err(Error::Journal(why)) if why.contains("core lost")),
+            "{written:?}"
+        );
+        assert!(matches!(cx.record(&Mark).await, Err(Error::Journal(_))));
+        assert!(events.try_recv().unwrap().is_none(), "nothing was written");
+    }
 }

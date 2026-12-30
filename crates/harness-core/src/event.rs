@@ -87,7 +87,8 @@ impl ContextCheckpoint {
     pub const VERSION: u32 = 1;
 }
 
-/// Durable: an agent's policy returned and the agent stopped running.
+/// Durable: an agent's policy returned and the agent stopped running. It is the last event of the
+/// agent's run, telemetry included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentFinished {
     /// The agent the event belongs to.

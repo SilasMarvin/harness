@@ -73,6 +73,8 @@ pub struct State {
     dropped: bool,
     /// The latest operation, if it is a call that replied with calls open.
     landed: Option<Ticket>,
+    /// The operation begun last is a [`Request::Step`].
+    stepping: bool,
     /// Operations waiting for `op`, oldest first.
     pending: Vec<Pending>,
     samples: Vec<Sample>,
@@ -271,6 +273,7 @@ impl State {
             op: Op::None,
             dropped: false,
             landed: None,
+            stepping: false,
             pending: Vec::new(),
             samples: Vec::new(),
             calls: Vec::new(),

@@ -236,17 +236,22 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
 /// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
 pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
     let mut used = AgentUsage::default();
-    // A reply's usage, until the agent's next record shows whether a completion follows it.
+    // A reply's usage, until the agent's next record shows whether its own completion follows it.
+    // A completion without a turn is a sample's.
     let mut replies: HashMap<AgentId, Usage> = HashMap::new();
     for record in records {
         let Some(agent) = record.event.agent() else { continue };
         let reply = replies.remove(&agent);
-        if let Event::ModelCallCompleted(completed) = &*record.event {
-            used.add(completed.usage);
-            continue;
-        }
-        if let Some(usage) = reply {
+        let completed = match &*record.event {
+            Event::ModelCallCompleted(completed) => Some(completed),
+            _ => None,
+        };
+        let counted = completed.is_some_and(|completed| completed.turn.is_some());
+        if let Some(usage) = reply.filter(|_| !counted) {
             used.add(usage);
+        }
+        if let Some(completed) = completed {
+            used.add(completed.usage);
         }
         if let Event::MessageAppended(MessageAppended { usage: Some(usage), .. }) = &*record.event {
             replies.insert(agent, *usage);
@@ -507,6 +512,13 @@ mod tests {
             (1, 11),
             "a reply the records end with"
         );
+    }
+
+    #[test]
+    fn a_reply_without_a_completion_counts_though_a_samples_follows_it() {
+        let agent = AgentId::new();
+        let used = usage([reply(agent, tokens(10)), completed(agent, None, tokens(100))]);
+        assert_eq!((used.model_calls, used.tokens.input_tokens), (2, 110));
     }
 
     #[test]

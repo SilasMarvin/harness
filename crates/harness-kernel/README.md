@@ -26,6 +26,7 @@ sends `Input::Drop`.
 | `checkpoint_context` | sends `Begin` with an empty push until one is answered at once, so that nothing is changing the history, then in the same lock compares the history with the one the policy saw and sends `Begin` with the checkpoint |
 | `build_request`, `call`, `sample` | sends `Begin`; on `Run`, runs the middleware chain in the same future until it ends or `Abort` stops it; sends `ContextEnded` or `ModelEnded` and awaits the reply |
 | `dispatch` | sends `Begin` and awaits the reply, while each `StartCall` runs as a task and ends with `CallEnded` |
+| `step` | does what `call` does, but with `Step`, then in the same poll what `dispatch` does |
 | `recv` | sends `Receive` with `Ready`, awaits the reply, then sends `Take` in the same poll |
 | `try_recv` | sends `Receive` with `Take`, which replies at once |
 | `wait_for_delivery` | sends `Receive` with `Ready` for the policy, with `Peek` for a tool |
@@ -82,6 +83,8 @@ Stops and interrupts:
 - The first cause is recorded before anything is told to stop, and everything is told that one.
 - Work ends when the report of its interrupt is queued, or when the policy waits for input
   (`Receive` with `Ready`) with no operation in progress. The deliveries taken by then are served.
+  A step counts as one operation: from its `Step` until its dispatch ends, or until it is dropped.
+  After a `Call` the policy is free to wait, as for an approval, before it dispatches.
   Such a wait forgets a pending interrupt, but for one that finds the inbox closed: it reports the
   interrupt instead, once a dropped operation has settled.
 - The agent then rests, and an interrupt finds no work, until the policy takes a delivery or begins

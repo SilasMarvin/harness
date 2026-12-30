@@ -15,6 +15,7 @@ use futures::TryStreamExt;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::after::After;
 use crate::agent::Agent;
 use crate::agent::AgentHandle;
 use crate::content::Message;
@@ -54,6 +55,7 @@ use crate::session::Session;
 use crate::subscription::Event;
 use crate::terminal::ContextUpdateTerminal;
 use crate::tool::ToolSet;
+use crate::watched::Signal;
 
 /// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
 /// Cancelling the spawning agent cancels a sub-agent of any lifetime but `Detached`.
@@ -211,6 +213,18 @@ pub(crate) struct Resume {
     after: Option<u64>,
 }
 
+/// Someone waits for a spawn, until this is dropped.
+#[derive(Default)]
+struct Waited(Arc<Signal>);
+
+impl Drop for Waited {
+    fn drop(&mut self) {
+        let mut after = After::default();
+        self.0.fire(&mut after);
+        after.run();
+    }
+}
+
 /// Runs the runtime's spawn middleware, then the child agent's, then [`start`]. Fails with
 /// [`Error::ShutDown`] once the runtime is shutting down. Stops waiting as soon as what would end
 /// the new agent does: an agent that has started by then runs on, to be stopped by the same.
@@ -229,6 +243,7 @@ async fn run_spawn(
     let (live, live_agent_count) = runtime.reserve_live();
     let parents = parent.under.as_ref().map(|under| (under.driver().clone(), under.stopped()));
     let failed = Arc::<OnceLock<_>>::default();
+    let waited = Waited::default();
     let req = SpawnReq {
         agent,
         seed,
@@ -242,6 +257,7 @@ async fn run_spawn(
         under: parent.under,
         runtime: runtime.clone(),
         live,
+        over: waited.0.clone(),
         failed: failed.clone(),
     };
     let stop_error = |parent: &Driver| {
@@ -274,7 +290,9 @@ async fn run_spawn(
     }
 }
 
-/// Starts the agent `req` describes. Returns once its spawn is journaled and its policy runs.
+/// Starts the agent `req` describes. Returns once its spawn is journaled and its policy runs. Once
+/// nobody waits for the spawn, as when a middleware runs this on a task of its own, it is given up
+/// as a dropped one is.
 pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
     let SpawnReq {
         agent,
@@ -286,6 +304,7 @@ pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
         parent_usage,
         live_agent_count: _,
         failed: _,
+        over,
         inbox,
         under,
         runtime,
@@ -352,9 +371,17 @@ pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
         live,
         running: runtime.enter()?,
     };
+    if over.is_fired() {
+        return Err(Error::Cancelled);
+    }
     let started = driver.launch(&runtime, launch, under)?;
     start_pump(&driver);
-    if let Err(error) = started.await {
+    let started = tokio::select! {
+        biased;
+        started = started => started,
+        () = over.wait() => return Err(Error::Cancelled),
+    };
+    if let Err(error) = started {
         // So that its id is free again when this returns.
         driver.over.wait().await;
         return Err(error);

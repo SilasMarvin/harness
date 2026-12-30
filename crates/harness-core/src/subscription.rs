@@ -215,6 +215,10 @@ impl<'de> Deserialize<'de> for Event {
 /// A slow subscriber never blocks agents. Its queue holds the capacity it was subscribed with;
 /// when it overflows, the subscription misses events, telemetry before durable events and oldest
 /// first, and next receives a [`Lagged`] saying how many. Dropping it unsubscribes.
+///
+/// An agent's [`AgentFinished`] is the last event of its run: nothing of the agent is sent after
+/// it, whatever still holds its [`Cx`](crate::Cx). The events of a later run of it, once it is
+/// resumed, begin with an [`AgentSpawned`].
 pub struct Events {
     queue: Arc<Queue>,
 }
@@ -404,11 +408,6 @@ pub(crate) struct EventBus {
 impl EventBus {
     pub(crate) fn new() -> Self {
         Self { subscribers: parking_lot::Mutex::new(Some(Vec::new())) }
-    }
-
-    /// Queue `ev` for every live subscription, and wake their subscribers.
-    pub(crate) fn emit(&self, ev: Arc<Event>) {
-        self.push(ev).wake();
     }
 
     /// Queue `ev` for every live subscription, and leave it to `after` to wake their subscribers.
@@ -610,12 +609,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_subscription_sees_only_later_events_and_ends_after_close() {
         let bus = EventBus::new();
-        bus.emit(ev());
+        bus.push(ev()).wake();
         let mut events = bus.subscribe(cap(4));
         let later = ev();
-        bus.emit(later.clone());
+        bus.push(later.clone()).wake();
         bus.close();
-        bus.emit(ev());
+        bus.push(ev()).wake();
         assert!(Arc::ptr_eq(&events.recv().await.unwrap(), &later));
         assert!(matches!(events.recv().await, Err(Error::Closed)));
         assert!(
@@ -631,7 +630,7 @@ mod tests {
         let bus = EventBus::new();
         let kept = bus.subscribe(cap(4));
         drop(bus.subscribe(cap(4)));
-        bus.emit(ev());
+        bus.push(ev()).wake();
         assert_eq!(bus.subscribers.lock().as_ref().unwrap().len(), 1);
         drop(kept);
     }

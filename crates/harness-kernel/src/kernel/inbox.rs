@@ -145,10 +145,10 @@ impl State {
         }
     }
 
-    /// The policy is in an operation it has not dropped.
+    /// The policy is in an operation it has not dropped, or between the two of a step.
     pub(super) fn is_engaged(&self) -> bool {
         let working = match self.op {
-            Op::None => false,
+            Op::None => self.stepping && self.landed.is_some(),
             Op::Reporting { .. } => !self.telling.is_empty(),
             _ => !self.dropped,
         };

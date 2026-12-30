@@ -25,6 +25,7 @@ use common::yields;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use harness_core::Agent;
+use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Executor;
@@ -33,6 +34,7 @@ use harness_core::Lifetime;
 use harness_core::Role;
 use harness_core::TokioExecutor;
 use harness_core::ToolValue;
+use harness_core::event::CustomEvent;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
 
@@ -195,4 +197,30 @@ async fn an_agent_whose_write_is_lost_ends() {
         assert!(matches!(ended, Err(Error::AgentTaskFailed(_))), "write {held}: {ended:?}");
         returns("the shutdown", harness.shutdown()).await;
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Mark;
+
+impl CustomEvent for Mark {
+    const KIND: &'static str = "lost_tasks.mark";
+}
+
+/// The write of its record is lost after its last `Cx` is gone.
+#[tokio::test]
+async fn a_test_agent_whose_write_is_lost_ends() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let memory = Arc::new(MemoryJournal::new());
+    let journal = FaultyJournal::new(&memory, move |_, _| Some(Fault::Hold(hold.clone())));
+    let executor = Arc::new(Loses { lost: 0, polls: 500, spawned: AtomicUsize::new(0) });
+    let harness = Harness::builder(journal).executor(executor).build();
+    let cx = Cx::for_test(&harness);
+    let mut record = async move { cx.record(&Mark).await }.boxed();
+    assert!(futures::poll!(record.as_mut()).is_pending());
+    gate.reached().await;
+    drop(record);
+    assert_eq!(harness.live_agents().len(), 1, "its write is still being made");
+    returns("the shutdown", harness.shutdown()).await;
+    assert!(harness.live_agents().is_empty());
 }

@@ -64,10 +64,15 @@ impl Terminal<ModelCall> for ModelCallTerminal {
     async fn run(&self, req: ModelCallReq) -> Result<Outcome> {
         let ModelCallReq { request, provider, turn: _, cx } = req;
         let agent = cx.agent_id();
-        let (call, attempt) = cx.next_attempt();
         let model = provider.model().to_string();
-        cx.telemetry(ModelAttemptStarted { agent, call, attempt, model });
-        let rt = cx.runtime().clone();
+        let driver = cx.driver().clone();
+        // Not for a middleware that kept `next` until its call had ended.
+        let started = driver.start_in(cx.scope(), || {
+            let (call, attempt) = cx.next_attempt();
+            let started = ModelAttemptStarted { agent, call, attempt, model };
+            ((call, attempt), started.into())
+        });
+        let (call, attempt) = started.map_err(|_| Error::Cancelled)?;
         let state = cx.call_state().cloned();
         let stop = cx.stop().clone();
         let failed = FailedAttempt { state: state.clone(), attempt, stop: Some(stop.clone()) };
@@ -84,7 +89,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
                     Event::from(ToolInputDelta { agent, call, tool_use, name, json })
                 }
             };
-            rt.events.emit(Arc::new(event));
+            driver.publish(event);
         };
 
         let streamed = run_provider_stream(provider, request, &stop, on_delta).await;
@@ -174,6 +179,10 @@ pub(crate) struct ToolCallTerminal;
 #[async_trait]
 impl Terminal<ToolCall> for ToolCallTerminal {
     async fn run(&self, req: ToolCallReq) -> Result<ToolValue, ToolError> {
+        // As when a middleware kept `next` until its call had ended.
+        if req.cx.stop().signal().is_fired() {
+            return Err(Error::Cancelled.into());
+        }
         if !fits(&req.input, MAX_DEPTH) {
             dismantle(req.input);
             return Err(ToolError::message(format!(

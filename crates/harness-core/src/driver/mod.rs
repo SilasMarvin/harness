@@ -241,7 +241,7 @@ struct Inner {
 
     /// What a request brought, until the kernel asks for it to be written.
     given: HashMap<Ticket, VecDeque<Body>>,
-    /// The text a model call had streamed when it ended.
+    /// The text a model call had streamed when it ended, if it is worth keeping.
     cut: HashMap<Ticket, String>,
     /// The error a middleware chain ended with.
     failed: HashMap<Ticket, Failure>,
@@ -294,6 +294,8 @@ struct Inner {
     /// An agent that [`Cx::for_test`](crate::Cx::for_test) made. Its spawn is not journaled, and
     /// it does not finish.
     test: bool,
+    /// The last [`Cx`](crate::Cx) of such an agent is gone. It is over once its writes are made.
+    left: bool,
     held: Option<Held>,
     reserved: Option<LiveReservation>,
     running: Option<Running>,
@@ -311,6 +313,8 @@ struct Inner {
     over: bool,
     /// Those who wait for its end have been told.
     ended: bool,
+    /// Nothing more of it is published: its finish was, or it ended without one.
+    silent: bool,
 }
 
 impl Driver {
@@ -360,6 +364,7 @@ impl Driver {
                 recovery: Arc::default(),
                 listed: false,
                 test: false,
+                left: false,
                 held: None,
                 reserved: None,
                 running: None,
@@ -370,6 +375,7 @@ impl Driver {
                 failure: None,
                 over: false,
                 ended: false,
+                silent: false,
             };
             Self {
                 id,
@@ -387,7 +393,13 @@ impl Driver {
     /// Change the agent under its lock, then do what that leaves to do.
     fn with<T>(&self, change: impl FnOnce(&mut Inner, &mut After) -> T) -> T {
         let mut after = After::default();
-        let result = change(&mut self.inner.lock(), &mut after);
+        let mut inner = self.inner.lock();
+        let result = change(&mut inner, &mut after);
+        // Nothing waits to be written.
+        if !inner.writing {
+            inner.forget_before(Ticket::MAX, &mut after);
+        }
+        drop(inner);
         after.run();
         result
     }
@@ -584,11 +596,12 @@ impl Driver {
         self.finished.until(|result| result.as_deref().cloned()).await
     }
 
-    /// The operation's middleware chain ended with `end`, which brings `bodies`, or with `error`.
+    /// The operation's middleware chain ended with what it brings, or with an error. `text`: what
+    /// to keep of a model call if an interrupt cut it off.
     pub(crate) fn chain_ended(
         &self,
         op: Ticket,
-        text: String,
+        text: Option<String>,
         ended: Result<Vec<Body>>,
         input: impl FnOnce(&mut Ids) -> Input,
     ) {
@@ -600,7 +613,7 @@ impl Driver {
                 Ok(bodies) => _ = inner.given.insert(op, bodies.into()),
                 Err(error) => _ = inner.failed.insert(op, error),
             }
-            inner.cut.insert(op, text);
+            inner.cut.extend(text.map(|text| (op, text)));
             let input = input(&mut inner.ids);
             inner.step(input, after);
         });
@@ -613,6 +626,30 @@ impl Driver {
             let started = crate::event::ModelCallStarted { agent: inner.id, call, turn };
             inner.emit(started, after);
         });
+    }
+
+    /// Send subscribers `event`, which is of this agent. False, sending nothing, once it is
+    /// silent.
+    pub(crate) fn publish(&self, event: impl Into<Event>) -> bool {
+        self.with(|inner, after| {
+            inner.emit(event, after);
+            !inner.silent
+        })
+    }
+
+    /// Start something in `scope`, which publishes the event that `start` returns. Fails, starting
+    /// nothing, if the scope is stopped.
+    pub(crate) fn start_in<T>(
+        &self,
+        scope: ScopeId,
+        start: impl FnOnce() -> (T, Event),
+    ) -> Result<T, Cause> {
+        self.with(|inner, after| {
+            inner.check_open(scope, after)?;
+            let (started, event) = start();
+            inner.emit(event, after);
+            Ok(started)
+        })
     }
 
     /// The policy returned `result`, or panicked.
@@ -652,13 +689,16 @@ impl Driver {
     }
 
     /// The same, for an agent that [`Cx::for_test`](crate::Cx::for_test) made. Its sub-agents are
-    /// told to stop.
+    /// told to stop. A write asked for is made first.
     pub(crate) fn end_test(self: &Arc<Self>) {
         self.with(|inner, after| {
             inner.hear(after);
             inner.scopes.stop(ROOT, Cause::ParentFinished, after);
+            inner.left = true;
+            if !inner.writing {
+                after.end(self.clone());
+            }
         });
-        self.end();
     }
 
     pub(crate) fn end_with(self: &Arc<Self>, after: &mut After) {
@@ -672,9 +712,8 @@ impl Driver {
         inner.over = true;
         inner.listed = false;
         inner.state_closed(after);
-        for (_, (call, turn)) in std::mem::take(&mut inner.model_calls) {
-            inner.model_call_failed(call, turn, &dropped_call(), after);
-        }
+        inner.fail_model_calls(&dropped_call(), after);
+        inner.silent = true;
         let result = inner.result.clone().unwrap_or_else(|| Err(ended_without_result()));
         let (held, untaken) = (inner.held.take(), std::mem::take(&mut inner.untaken));
         // Before anyone learns of the end, as is its id below.
@@ -881,8 +920,13 @@ impl Inner {
                 if self.test && starts {
                     self.owed.push_back(Input::Written(Written::Durable));
                 } else {
-                    let batch = self.batch(items, after);
-                    self.push_work(Work::Write(batch), after);
+                    match self.batch(items, after) {
+                        Ok(batch) => self.push_work(Work::Write(batch), after),
+                        Err(missing) => {
+                            self.lose_changes(missing.failure(), after);
+                            self.owed.push_back(Input::Written(Written::Failed));
+                        }
+                    }
                 }
             }
             Effect::Reply { op, reply } => self.reply(op, reply, after),
@@ -951,8 +995,10 @@ impl Inner {
         {
             self.push_work(Work::Policy(start), after);
         }
-        // What a dropped request brought may be in a write that waits for the one in progress.
-        if dropped && self.writing && self.given.contains_key(&op) {
+        // What a dropped request brought, or streamed, may be in a write that waits for the one in
+        // progress.
+        let kept = self.given.contains_key(&op) || self.cut.contains_key(&op);
+        if dropped && self.writing && kept {
             self.abandoned.push((op, self.ticket));
         } else {
             let ended = reply.as_ref().err().cloned().unwrap_or_else(dropped_call);
@@ -978,8 +1024,8 @@ impl Inner {
         use harness_kernel::Error as Kernel;
         Failure::of_core(match error {
             Kernel::Failed => {
-                let failed = self.failed.remove(&op);
-                return failed.unwrap_or_else(|| Failure::of_core(Error::Cancelled));
+                let unknown = || Error::Failed("the operation failed without an error".into());
+                return self.failed.remove(&op).unwrap_or_else(|| Failure::of_core(unknown()));
             }
             Kernel::Journal | Kernel::AlreadyJournaled | Kernel::Stale => {
                 let broken = || Error::Journal("a write broke a rule of the history".into());
@@ -1052,7 +1098,19 @@ impl Inner {
     }
 
     fn emit(&mut self, event: impl Into<Event>, after: &mut After) {
+        if self.silent {
+            return;
+        }
         self.rt.events.queue(Arc::new(event.into()), after);
+    }
+
+    /// The model calls that have not completed failed with `error`.
+    fn fail_model_calls(&mut self, error: &Failure, after: &mut After) {
+        let mut calls: Vec<_> = self.model_calls.drain().map(|(_, call)| call).collect();
+        calls.sort_unstable();
+        for (call, turn) in calls {
+            self.model_call_failed(call, turn, error, after);
+        }
     }
 
     fn model_call_failed(

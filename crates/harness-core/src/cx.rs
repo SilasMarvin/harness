@@ -427,6 +427,10 @@ impl Cx {
     /// interrupt once an async method of the session returns, so the first
     /// [`checkpoint_context`](crate::Session::checkpoint_context) after it may be refused with
     /// [`Error::StaleCheckpoint`]. Cancel-safe.
+    ///
+    /// A policy that selects over a [`Session::step`](crate::Session::step) and this must poll the
+    /// step first, as with `biased` in `tokio::select!`: polled before the step begins, this ends
+    /// the work on the deliveries received so far.
     pub async fn wait_for_delivery(&self) -> Result<()> {
         let how = if self.own { Receive::Ready } else { Receive::Peek };
         let driver = &self.inner.driver;
@@ -435,10 +439,10 @@ impl Cx {
 
     /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent, never
     /// journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON, or its JSON
-    /// nests more than 127 levels deep.
+    /// nests more than 127 levels deep, and with [`Error::Closed`] once the agent has finished.
     pub fn emit<E: CustomEvent>(&self, event: &E) -> Result<()> {
-        self.telemetry(self.custom(event, false)?);
-        Ok(())
+        let event = self.custom(event, false)?;
+        if self.driver().publish(event) { Ok(()) } else { Err(Error::Closed) }
     }
 
     /// Journal `event` as a durable [`Custom`] event of this agent, then send it to subscribers.
@@ -504,9 +508,9 @@ impl Cx {
         Ok(Custom { agent: self.agent_id(), kind: E::KIND.to_string(), data, durable })
     }
 
-    /// Send an event the runtime built for this agent.
+    /// Send an event the runtime built for this agent, unless the agent has finished.
     pub(crate) fn telemetry(&self, event: impl Into<Event>) {
-        self.runtime().events.emit(Arc::new(event.into()));
+        self.driver().publish(event);
     }
 
     /// Call the tool `name` from `tools` with `input` through this agent's tool chain, as a tool
@@ -565,7 +569,7 @@ impl Cx {
             origin: origin.clone(),
         });
         let mut completed = InvokeCompletion {
-            rt: self.runtime().clone(),
+            driver: driver.clone(),
             event: Some(ToolCallCompleted {
                 agent: self.agent_id(),
                 tool_use: id.clone(),
@@ -594,9 +598,11 @@ impl Cx {
     /// lineage is this agent's [`lineage`](Self::lineage) with this agent prepended.
     ///
     /// Fails at [`execute`](crate::SpawnBuilder::execute) with [`Error::InvalidSpawn`] for
-    /// [`Lifetime::Call`](crate::Lifetime::Call) through the agent's own `Cx`, and, for a call or
-    /// agent that has ended, with [`Error::Cancelled`], or [`Error::ShutDown`] if the runtime's
-    /// shutdown ended it.
+    /// [`Lifetime::Call`](crate::Lifetime::Call) through the agent's own `Cx`. Once what is to end
+    /// the sub-agent has ended itself, the call or the agent, it fails with [`Error::Cancelled`],
+    /// or [`Error::ShutDown`] if the runtime's shutdown ended it. A
+    /// [`Lifetime::Detached`](crate::Lifetime::Detached) sub-agent runs under the runtime, so it
+    /// can be spawned through the `Cx` of a call or agent that has ended.
     ///
     /// Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt) or [`seed`](crate::SpawnBuilder::seed), then
@@ -608,7 +614,7 @@ impl Cx {
     /// Build a `Cx` for testing a `Tool` outside an agent. The returned `Cx` belongs to a "test
     /// agent" that has an inbox and can be cancelled, but no session or policy, and never finishes.
     /// Requests made through it receive their replies. Its id is unregistered when the last clone
-    /// drops.
+    /// drops, once every event it was asked to [`record`](Self::record) by then is journaled.
     ///
     /// The test agent is a root agent. Sub-agents spawned from this `Cx` have it as their parent.
     /// The `Cx` stands for a tool call that lasts as long as the test agent, so a sub-agent
@@ -657,7 +663,7 @@ impl<F: FnOnce(Ticket) -> Input> Drop for Unpark<'_, F> {
 /// Sends an invoked call's [`ToolCallCompleted`] once: from its result, or as `cancelled` if the
 /// call is dropped first.
 struct InvokeCompletion {
-    rt: Arc<RuntimeShared>,
+    driver: Arc<Driver>,
     event: Option<ToolCallCompleted>,
 }
 
@@ -665,14 +671,14 @@ impl InvokeCompletion {
     fn finish(&mut self, result: &Result<ToolValue, ToolError>) {
         let Some(mut event) = self.event.take() else { return };
         (event.content, event.is_error) = answer(result.clone());
-        self.rt.events.emit(Arc::new(event.into()));
+        self.driver.publish(event);
     }
 }
 
 impl Drop for InvokeCompletion {
     fn drop(&mut self) {
         if let Some(event) = self.event.take() {
-            self.rt.events.emit(Arc::new(event.into()));
+            self.driver.publish(event);
         }
     }
 }
