@@ -30,6 +30,7 @@ use common::provider;
 use common::run_inline;
 use common::starts;
 use common::tool;
+use common::yields;
 use futures::FutureExt;
 use harness_core::Agent;
 use harness_core::AgentHandle;
@@ -414,6 +415,10 @@ impl CustomEvent for Mark {
     const KIND: &'static str = "mark";
 }
 
+fn done() -> harness_core::Result<Arc<Message>> {
+    Ok(Arc::new(Message::assistant("done")))
+}
+
 #[tokio::test]
 async fn no_model_is_called_after_a_failed_write() {
     let provider = provider([Step::text("1"), Step::text("2"), Step::text("3")]);
@@ -472,6 +477,90 @@ async fn a_wait_during_a_step_does_not_take_the_steps_interrupt() {
     handle.join().await.unwrap();
     let events = brief(&journal.events_of(handle.id()));
     assert!(events.contains(&"interrupted".into()), "{events:?}");
+    check_settled(&harness, &journal).await;
+}
+
+#[tokio::test]
+async fn an_interrupt_as_a_step_writes_its_reply_fails_the_step_though_the_policy_also_waits() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, journal) = faulty(move |_, events| {
+        let reply = matches!(&*events[0], Event::MessageAppended(m) if m.stop.is_some());
+        reply.then(|| Fault::Hold(hold.clone()))
+    });
+    let ran = Arc::new(AtomicBool::new(false));
+    let runs = ran.clone();
+    let act = tool("act", move |_, _| {
+        runs.store(true, SeqCst);
+        async { Ok(ToolValue::text("acted")) }.boxed()
+    });
+    let stepped = Arc::new(Mutex::new(None));
+    let result = stepped.clone();
+    let policy = policy(move |session| {
+        let result = result.clone();
+        async move {
+            let request = session.build_request().await?;
+            let cx = session.cx().clone();
+            let step = tokio::select! {
+                biased;
+                step = session.step(request, ONE) => step.map(drop),
+                _ = cx.wait_for_delivery() => panic!("nothing is delivered"),
+            };
+            *result.lock().unwrap() = Some(step);
+            done()
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([calls("act", &["a"])]), policy).tool(act);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    gate.reached().await;
+    handle.interrupt(None).unwrap();
+    gate.open();
+    handle.join().await.unwrap();
+    let stepped = stepped.lock().unwrap().take().unwrap();
+    assert!(matches!(stepped, Err(Error::Interrupted)), "{stepped:?}");
+    assert!(!ran.load(SeqCst), "the interrupted step ran its tool");
+    check_settled(&harness, &journal).await;
+}
+
+/// The policy waits for the next delivery from after the step that serves this one began.
+#[tokio::test]
+async fn an_interrupt_of_a_delivery_reaches_the_step_that_serves_it_though_the_policy_also_waits() {
+    let (harness, journal) = faulty(|_, _| None);
+    let running = Gate::new();
+    let runs = running.clone();
+    let act = tool("act", move |_, _| {
+        let runs = runs.clone();
+        async move {
+            runs.hold().await;
+            Ok(ToolValue::text("acted"))
+        }
+        .boxed()
+    });
+    let policy = policy(move |session| {
+        async move {
+            session.recv().await?;
+            let request = session.build_request().await?;
+            let cx = session.cx().clone();
+            let step = tokio::select! {
+                biased;
+                step = session.step(request, ONE) => step.map(drop),
+                _ = cx.wait_for_delivery() => panic!("nothing else is delivered"),
+            };
+            assert!(matches!(step, Err(Error::Interrupted)), "{step:?}");
+            done()
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([calls("act", &["a"])]), policy).tool(act);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let delivery = harness.endpoint().send(handle.id(), text_content("work")).unwrap();
+    running.reached().await;
+    handle.interrupt_delivery(delivery, None).unwrap();
+    yields().await;
+    running.open();
+    let joined = handle.join().await;
+    assert!(joined.is_ok(), "{joined:?}");
     check_settled(&harness, &journal).await;
 }
 

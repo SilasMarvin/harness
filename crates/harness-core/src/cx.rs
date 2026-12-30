@@ -427,6 +427,10 @@ impl Cx {
     /// interrupt once an async method of the session returns, so the first
     /// [`checkpoint_context`](crate::Session::checkpoint_context) after it may be refused with
     /// [`Error::StaleCheckpoint`]. Cancel-safe.
+    ///
+    /// A policy that selects over a [`Session::step`](crate::Session::step) and this must poll the
+    /// step first, as with `biased` in `tokio::select!`: polled before the step begins, this ends
+    /// the work on the deliveries received so far.
     pub async fn wait_for_delivery(&self) -> Result<()> {
         let how = if self.own { Receive::Ready } else { Receive::Peek };
         let driver = &self.inner.driver;
