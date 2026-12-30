@@ -45,7 +45,9 @@
 //! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the file already holds
 //! a record of that agent, and a resume's fails with [`Error::StaleResume`] when the agent has a
 //! newer record than the resume read. Only one process can open the file, so this does not let
-//! several live processes claim ids; use the SQLite journal for that.
+//! several live processes claim ids; use the SQLite journal for that. For the same reason give an
+//! open journal to one [`Harness`](harness_core::Harness) at a time: two that share it can both
+//! resume an agent.
 
 mod recover;
 mod storage;

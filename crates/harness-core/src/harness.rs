@@ -214,13 +214,15 @@ impl Harness {
     /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called. With a journal
     /// several runtimes share, it fails with [`Error::Journal`] when the journal refuses to finish
     /// an agent another runtime holds, or has finished since this read the agent's records, as the
-    /// SQLite journal does.
+    /// SQLite journal does. Dropping the future once the write was asked for does not stop it, and
+    /// `id` stays registered until it ends.
     pub async fn abandon(&self, id: AgentId) -> Result<()> {
         crate::spawn::abandon(&self.shared, id).await
     }
 
-    /// The agents running in this runtime, sorted by id. An agent is listed from when its
-    /// `AgentSpawned` is journaled until its `AgentFinished` is. The list is a snapshot: an agent
+    /// The agents running in this runtime, sorted by id. An agent is listed, and can be
+    /// reached by its id, by the time its spawn or resume returns, until its `AgentFinished` is
+    /// journaled. A subscriber may see its `AgentSpawned` before. The list is a snapshot: an agent
     /// may finish, or start or stop waiting for input, as soon as it is returned. A
     /// [`Cx::for_test`](crate::Cx::for_test) agent is listed too.
     pub fn live_agents(&self) -> Vec<LiveAgent> {

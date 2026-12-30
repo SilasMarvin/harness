@@ -51,8 +51,10 @@ async fn a_reply_and_a_timeout_at_once_agree_on_which_came_first() {
     }
 }
 
-/// Runs `at_timeout` as a timer ends, before whoever waits for it learns of that.
-struct Interposes(Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>);
+type AtTimeout = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+/// Runs what it holds as a timer ends, before whoever waits for that learns of it.
+struct Interposes(Arc<AtTimeout>);
 
 impl Executor for Interposes {
     fn spawn(&self, task: BoxFuture<'static, ()>) {
@@ -74,7 +76,7 @@ impl Executor for Interposes {
 
 #[tokio::test]
 async fn a_reply_that_arrives_as_the_timer_ends_is_returned() {
-    let at_timeout = Arc::new(Mutex::new(None));
+    let at_timeout = Arc::<AtTimeout>::default();
     let executor = Arc::new(Interposes(at_timeout.clone()));
     let harness = Harness::builder(Arc::new(MemoryJournal::new())).executor(executor).build();
     let (asker, answerer) = (harness.endpoint(), harness.endpoint());

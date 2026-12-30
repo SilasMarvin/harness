@@ -18,9 +18,9 @@ pub enum Error {
     Cancelled,
 
     /// The agent was interrupted ([`AgentHandle::interrupt`](crate::AgentHandle::interrupt)):
-    /// the session call that failed with it ended without finishing its work, and the session
-    /// journals the interrupt ([`AgentInterrupted`](crate::event::AgentInterrupted)). What the
-    /// agent does next is up to its policy.
+    /// the session call or wait that failed with it ended without finishing its work. The interrupt
+    /// is journaled ([`AgentInterrupted`](crate::event::AgentInterrupted)) by then. What the agent
+    /// does next is up to its policy.
     #[error("interrupted by request")]
     Interrupted,
 

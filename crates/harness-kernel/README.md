@@ -22,7 +22,8 @@ sends `Input::Drop`.
 |---|---|
 | Spawn | sends `Spawn` from a task the runtime owns, and starts the policy on the reply |
 | Resume | reads the journal and sends `Resume`; answers each `Recover` once the tool has recovered or given up; appends the first `Write` as a claim, see below |
-| `push`, `checkpoint_context` | sends `Begin` and awaits the reply |
+| `push` | sends `Begin` and awaits the reply |
+| `checkpoint_context` | sends `Begin` with an empty push until one is answered at once, so that nothing is changing the history, then in the same lock compares the history with the one the policy saw and sends `Begin` with the checkpoint |
 | `build_request`, `call`, `sample` | sends `Begin`; on `Run`, runs the middleware chain in the same future until it ends or `Abort` stops it; sends `ContextEnded` or `ModelEnded` and awaits the reply |
 | `dispatch` | sends `Begin` and awaits the reply, while each `StartCall` runs as a task and ends with `CallEnded` |
 | `recv` | sends `Receive` with `Ready`, awaits the reply, then sends `Take` in the same poll |

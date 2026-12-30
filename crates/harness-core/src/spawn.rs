@@ -373,6 +373,9 @@ impl<'a> SpawnBuilder<'a> {
     /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, with
     /// [`Error::AlreadyJournaled`] when the journal already holds records of the reservation's id,
     /// and as [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent.
+    ///
+    /// Dropping the future gives the spawn up. If its write had been asked for, the agent is
+    /// cancelled as it starts and finishes, and its id is registered until then.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { spawner, agent, seed, inbox } = self;
         let inbox = inbox.map(InboxReservation::share);
@@ -434,6 +437,14 @@ impl<'a> ResumeBuilder<'a> {
     /// Also fails with [`Error::StaleResume`], journaling nothing, when another runtime sharing
     /// the journal wrote to the agent or removed it after this resume read it; resuming again
     /// reads its current records.
+    ///
+    /// All a resume appends is one write. If that fails with an [`Error::Journal`], the journal may
+    /// hold it nevertheless, and nothing more is written: another runtime may have resumed the
+    /// agent by then. The agent stays open, and resuming it again is allowed; if the write was
+    /// kept, the seed is then in the history twice.
+    ///
+    /// Dropping the future gives the resume up. If its write had been asked for, the agent is
+    /// cancelled as it starts and finishes, and its id is registered until then.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { harness, id, agent, seed } = self;
         let shared = &harness.shared;

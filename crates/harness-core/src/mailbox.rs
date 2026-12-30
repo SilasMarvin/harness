@@ -196,7 +196,8 @@ impl EndpointInbox {
 /// [`Error::AlreadyJournaled`], consumes it. Once an agent has taken it, spawning into it again
 /// fails with [`Error::InvalidSpawn`]. Dropping the reservation before an
 /// agent takes it closes it, unregisters the id, and fails requests sent to it with
-/// [`Error::NoReply`], and reports each delivery still queued in it as a [`DeliveryDropped`];
+/// [`Error::NoReply`], and reports each delivery still queued in it as a
+/// [`DeliveryDropped`](crate::event::DeliveryDropped);
 /// after that, dropping it does nothing.
 pub struct InboxReservation {
     reservation: Arc<Reservation>,

@@ -99,7 +99,8 @@ async fn an_edit_reaches_the_navigator_and_its_note_the_drivers_next_turn() {
         Step::text("ok"),
     ]));
     // The navigator starts once the driver has made its second call, which waits for the
-    // navigator's note. So the note comes during that call, and the driver's next turn is its third.
+    // navigator's note. So the note comes during that call, and the driver's next turn is its
+    // third.
     let reviewed = navigator.clone();
     let held = gate(&driver, 1, Arc::new(move || reviewed.calls() >= 2));
     let called = held.clone();

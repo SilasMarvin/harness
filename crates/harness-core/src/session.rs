@@ -381,8 +381,9 @@ impl Session {
     ///
     /// Fails with [`Error::UnansweredToolUses`] before calling the model if the history ends with
     /// tool uses that [`dispatch`](Self::dispatch) has not answered, and with [`Error::Failed`],
-    /// appending nothing, for a reply that would leave the history invalid: two of its tool uses
-    /// share an id, it holds a tool result, or it nests more than 127 levels deep.
+    /// appending nothing, for a reply that would leave the history invalid: it is not an assistant
+    /// message, two of its tool uses share an id, it holds a tool result, or it nests more than 127
+    /// levels deep.
     ///
     /// Dropping the future stops the call. A reply whose write had been asked for is appended
     /// nevertheless, and as nobody has seen its tool uses, they are answered with `cancelled`

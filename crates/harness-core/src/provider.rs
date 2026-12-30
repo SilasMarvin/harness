@@ -445,13 +445,13 @@ pub struct ModelRequest {
 /// # What a reply must hold
 ///
 /// The content of [`ProviderEvent::Done`] becomes an assistant message of the agent's history. The
-/// agent runs its tool uses and sends the message back in later requests, so a provider must
+/// agent runs its tool uses and sends the message back in later requests. Core fails the call,
+/// journaling nothing, if two tool uses of the content share an id, if it holds a
+/// [`ToolResult`](crate::ToolResult), or if it nests more than 127 levels deep. The provider must
 /// guarantee what only it can check, and fail the call with a [`ProviderEvent::Error`] otherwise:
 ///
-/// - The content is the assistant's: it has no [`ToolResult`](crate::ToolResult), nor anything the
-///   provider would refuse in an assistant message of a later request.
-/// - Each [`ToolUse`](crate::ToolUse) has a name and an id that is not empty and that no other tool
-///   use of the reply has.
+/// - The content has nothing the provider would refuse in an assistant message of a later request.
+/// - Each [`ToolUse`](crate::ToolUse) has a name and an id that is not empty.
 /// - No tool use was cut off. When the model was stopped before it finished, as by the output token
 ///   limit, its last call may lack arguments even if what arrived is valid JSON, so such a reply
 ///   holds no tool use that may be incomplete.

@@ -210,7 +210,7 @@ pub struct MessageAppended {
     pub stop: Option<StopReason>,
 }
 
-/// Durable: a session call reported an interrupt of the agent's work
+/// Durable: an interrupt stopped the agent's work, which a session call or a wait then reports
 /// ([`Error::Interrupted`](crate::Error::Interrupted)). It is journaled together with what the
 /// interrupt left in the history, in one append and after it: the `cancelled` results of the tool
 /// calls it stopped, the reply it cut off, and its note. A resumed agent with nothing appended

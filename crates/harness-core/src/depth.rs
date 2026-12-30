@@ -117,7 +117,9 @@ pub(crate) fn to_value(value: &(impl Serialize + ?Sized)) -> serde_json::Result<
 pub(crate) fn drop_deep<T: Send + 'static>(value: T) {
     let mut value = Some(value);
     if let Some(value) = (&mut value as &mut dyn Any).downcast_mut::<Option<Value>>() {
-        value.take().map(dismantle);
+        if let Some(value) = value.take() {
+            dismantle(value);
+        }
     } else {
         // The type is a tool's own, so it cannot be taken apart. A thread with a large stack
         // drops what a stack can.
