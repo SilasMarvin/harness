@@ -1,0 +1,59 @@
+{
+  "agents": [
+    {
+      "policy": "Chat",
+      "instructions": 0,
+      "tools_at_once": 2,
+      "replies": [
+        {
+          "wait": 10,
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ],
+              "recovers": true
+            },
+            {
+              "acts": [
+                {
+                  "Wait": 20
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Join": {
+          "agent": 0,
+          "wait": 5000
+        }
+      },
+      {
+        "Resume": {
+          "agent": 0,
+          "instructions": 1,
+          "prompt": true
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "reply a0 0": "SameIds"
+    }
+  }
+}

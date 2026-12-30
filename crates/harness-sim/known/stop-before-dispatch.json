@@ -1,0 +1,38 @@
+{
+  "faults": {
+    "Listed": {
+      "append a0 2": {
+        "Cancel": "End"
+      }
+    }
+  },
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "PushUser",
+          {
+            "CallThenDispatch": 0
+          }
+        ]
+      },
+      "replies": [
+        {
+          "calls": [
+            {}
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

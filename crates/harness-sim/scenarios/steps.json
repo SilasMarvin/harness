@@ -1,0 +1,84 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "IgnoreInterrupts",
+          "PushUser",
+          {
+            "CallThenDispatch": 10
+          },
+          "CallSampleDispatch",
+          "Compact",
+          {
+            "StepAndWatch": 10
+          },
+          "Step",
+          {
+            "Do": "Record"
+          },
+          {
+            "Sample": 2
+          },
+          {
+            "Receive": 20
+          }
+        ]
+      },
+      "tools_at_once": 1,
+      "replies": [
+        {
+          "wait": 10,
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "wait": 10,
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "wait": 10,
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "faults": {
+    "Listed": {
+      "tool a0 1": {
+        "Cancel": "Start"
+      }
+    }
+  },
+  "agents": [
+    {
+      "policy": "Chat",
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 0,
+                    "lifetime": "call"
+                  }
+                }
+              ]
+            },
+            {}
+          ]
+        }
+      ],
+      "tools_at_once": 2
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Collaborative": {
+          "finish": false
+        }
+      },
+      "tools_at_once": 2,
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Request": {
+                    "to": {
+                      "Agent": 1
+                    },
+                    "wait": 20
+                  }
+                }
+              ]
+            },
+            {
+              "acts": [
+                "Emit",
+                "Emit",
+                "Emit",
+                "Emit",
+                {
+                  "Request": {
+                    "to": "Clients",
+                    "wait": 10
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "policy": {
+        "Service": {
+          "batch": false
+        }
+      },
+      "seed": "Empty",
+      "replies": [
+        {
+          "wait": 20
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 1,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Join": {
+          "agent": 0,
+          "wait": 5000
+        }
+      }
+    ]
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "agents": [
+    {
+      "policy": "Chat",
+      "compact_over": 2,
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": []
+            },
+            {
+              "acts": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}
