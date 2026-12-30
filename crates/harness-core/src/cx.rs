@@ -384,10 +384,12 @@ impl Cx {
     /// [`Error::TimedOut`] once `timeout` expires, [`Error::Cancelled`] if this agent is
     /// cancelled, and [`Error::Closed`] if this agent finishes first. A reply that arrives after
     /// the request failed is refused, and its sender's `reply` fails with
-    /// [`Error::RequestWithdrawn`]. Fails at once with [`Error::RequestToSelf`] when `to` is this
-    /// agent, with [`Error::RequestCycle`] when it would close a cycle of waiting agents, as that
-    /// error defines waiting, and with [`Error::Failed`] for content that nests more than 127
-    /// levels deep.
+    /// [`Error::RequestWithdrawn`]. Fails at once, sending nothing, with [`Error::RequestToSelf`]
+    /// when `to` is this agent, with [`Error::Closed`] once this agent has finished, with
+    /// [`Error::Unreachable`] when nothing at `to` accepts deliveries, with
+    /// [`Error::RequestCycle`] when it would close a cycle of waiting agents, as that error
+    /// defines waiting, and with [`Error::Failed`] for content that nests more than 127 levels
+    /// deep.
     pub async fn request(
         &self,
         to: AgentId,
