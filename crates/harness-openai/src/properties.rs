@@ -28,6 +28,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::OpenAI;
+use crate::ReasoningField;
 use crate::streaming::Reply;
 
 fn below(tc: &TestCase, end: usize) -> usize {
@@ -305,7 +306,12 @@ static PROVIDER: LazyLock<OpenAI> =
 fn a_history_is_sent_whole_or_refused(tc: TestCase) {
     let (messages, marks) = draw_history(&tc);
     let request = ModelRequest { messages, tools: Vec::new(), params: ModelParams::new() };
-    let provider = OpenAI { tool_result_images: tc.draw(gs::booleans()), ..PROVIDER.clone() };
+    let reasoning_field = match tc.draw(gs::booleans()) {
+        false => ReasoningField::ReasoningContent,
+        true => ReasoningField::Reasoning,
+    };
+    let tool_result_images = tc.draw(gs::booleans());
+    let provider = OpenAI { tool_result_images, reasoning_field, ..PROVIDER.clone() };
     let wire = match provider.build_wire(&request) {
         Ok(wire) => serde_json::to_value(wire).unwrap(),
         Err(e) => return assert_eq!(e.kind, ProviderErrorKind::Unsupported),
