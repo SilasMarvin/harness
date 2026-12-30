@@ -87,7 +87,9 @@ Stops and interrupts:
   A step counts as one operation: from its `Step` until its dispatch ends, or until it is dropped.
   After a `Call` the policy is free to wait, as for an approval, before it dispatches.
   Such a wait forgets a pending interrupt, but for one that finds the inbox closed: it reports the
-  interrupt instead, once a dropped operation has settled.
+  interrupt instead, once a dropped operation has settled. If the operation was dropped with its
+  report queued already, the policy has given up hearing of the interrupt, and the wait is told
+  `Closed`.
 - The agent then rests, and an interrupt finds no work, until the policy takes a delivery or begins
   an operation. Without either it rests no longer once its wait is answered `Closed`, or the last of
   its waits is dropped before it returned. A wait that finds a delivery queued takes the place of

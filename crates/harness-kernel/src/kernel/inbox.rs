@@ -68,7 +68,9 @@ impl State {
     /// End the current work, as the policy is about to wait for input, unless an operation is at
     /// it. True if `op` learns of an interrupt instead, once nothing else changes the history:
     /// whoever closed the inbox may interrupt the work that is left, and the policy is to hear of
-    /// it before it reads `Closed` as a clean end.
+    /// it before it reads `Closed` as a clean end. That holds until the report is queued. A policy
+    /// that dropped the operation the report was for has given up hearing of it, and reads
+    /// `Closed`.
     fn end_work(&mut self, op: Ticket, out: &mut Vec<Effect>) -> bool {
         if self.is_engaged() {
             return false;
