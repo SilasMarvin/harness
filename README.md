@@ -142,6 +142,7 @@ as they stream.
 | [`harness-skills`](crates/harness-skills) | Named skills for harness-core agents: descriptions in the system message, bodies loaded on demand. |
 | [`harness-anthropic`](crates/harness-anthropic) | A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs. |
 | [`harness-openai`](crates/harness-openai) | A harness-core provider for the OpenAI Chat Completions API and compatible APIs. |
+| [`harness-provider-http`](crates/harness-provider-http) | The HTTP half of a harness-core provider: sends a request and reads the reply the server streams back. |
 | [`harness-journal-jsonl`](crates/harness-journal-jsonl) | A durable harness-core journal in one JSONL file, held by one process at a time. |
 | [`harness-journal-sqlite`](crates/harness-journal-sqlite) | A durable harness-core journal in SQLite that several processes can share and consumers can follow. |
 | [`harness-testing`](crates/harness-testing) | Test support for code built on harness-core: a scripted provider, an in-memory journal, test tools and subscription helpers. |

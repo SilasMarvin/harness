@@ -14,7 +14,7 @@ The types first, then the words the docs use for what they do.
 | `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for deliveries, and when it is done. |
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
 | `Cx` | The agent's view of the runtime: its id, lineage, cancel token, messaging, custom events, and spawning of sub-agents. The policy holds the agent's own (`Session::cx`); each tool call, model call and context update gets one of its own. |
-| `Provider` | A model API with one model and one output token limit (Anthropic, OpenAI, or a scripted test provider). A different model or limit is a different provider. |
+| `Provider` | A model API with one model and one output token limit (Anthropic, OpenAI, or a scripted test provider). A different model or limit is a different provider. `harness-provider-http` does the HTTP and streaming for one. |
 | `Tool` | Something the model can call, over Rust types from which its input and output schemas are derived. A call returns a `ToolValue` (JSON, a content block such as an image, or a list of them), or a `ToolError`. |
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time. |
 | Middleware | A layer around one of four operations: spawning an agent, updating its history before a model call, calling the model, or calling a tool. |
@@ -91,6 +91,7 @@ flowchart LR
     subgraph reference["Reference crates (optional; use only core's public API)"]
         direction TB
         providers["harness-anthropic, harness-openai<br/>Providers"]
+        providerhttp["harness-provider-http<br/>The HTTP half of a provider:<br/>requests, streams, errors"]
         policies["harness-policies<br/>Chat, StructuredOutput,<br/>Service, Collaborative"]
         tools["harness-tools<br/>ReadFileTool, WriteFileTool,<br/>EditTool, BashTool, TaskTool"]
         codemode["harness-codemode<br/>CodeTool; embeds guest.wasm,<br/>built from its guest/"]
@@ -100,6 +101,7 @@ flowchart LR
     end
     testing["harness-testing<br/>scripted provider, memory journal,<br/>test tools and helpers"]
     core["harness-core<br/>runtime, traits, guarantees"]
+    providers --> providerhttp
     examples --> reference
     reference --> core
     testing --> core

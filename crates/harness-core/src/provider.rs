@@ -164,6 +164,10 @@ pub struct ProviderError {
     pub status: Option<u16>,
     /// Human-readable detail.
     pub message: String,
+    /// How long the provider asked to wait before another attempt, if it said. An earlier attempt
+    /// is likely to fail the same way. It does not make the error
+    /// [retryable](Self::is_retryable).
+    pub retry_after: Option<std::time::Duration>,
 }
 
 impl ProviderError {
@@ -172,7 +176,7 @@ impl ProviderError {
 
     /// An error of `kind`.
     pub fn new(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, status: None, message: message.into() }
+        Self { kind, status: None, message: message.into(), retry_after: None }
     }
 
     /// Whether an identical request may succeed later: the kind is
@@ -437,12 +441,30 @@ pub struct ModelRequest {
 
 /// A model backend, configured with one model and its output limit: a different model or limit
 /// is a different provider.
+///
+/// # What a reply must hold
+///
+/// The content of [`ProviderEvent::Done`] becomes an assistant message of the agent's history. The
+/// agent runs its tool uses and sends the message back in later requests, so a provider must
+/// guarantee what only it can check, and fail the call with a [`ProviderEvent::Error`] otherwise:
+///
+/// - The content is the assistant's: it has no [`ToolResult`](crate::ToolResult), nor anything the
+///   provider would refuse in an assistant message of a later request.
+/// - Each [`ToolUse`](crate::ToolUse) has a name and an id that is not empty and that no other tool
+///   use of the reply has.
+/// - No tool use was cut off. When the model was stopped before it finished, as by the output token
+///   limit, its last call may lack arguments even if what arrived is valid JSON, so such a reply
+///   holds no tool use that may be incomplete.
+/// - A tool use's `input` is a JSON object. Arguments the model finished that are not one are kept
+///   as a JSON string of the text it wrote, which fails the call and shows the model its mistake.
+///   The provider must then accept that input in a request, in a form its API takes.
+/// - The reply is whole. A response that ends early is an error, never a shorter reply.
 pub trait Provider: Send + Sync {
     /// The model every request is sent to.
     fn model(&self) -> &str;
 
     /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
-    /// yields a [`ProviderEvent::Error`].
+    /// yields a [`ProviderEvent::Error`]. Dropping it abandons the call.
     fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent>;
 }
 

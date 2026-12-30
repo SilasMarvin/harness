@@ -18,12 +18,11 @@ use harness_core::RedactedThinking;
 use harness_core::StopReason;
 use harness_core::Thinking;
 use harness_core::ToolUse;
+use harness_provider_http::parse_tool_input;
 use serde::Deserialize as _;
 use serde_json::Map;
 use serde_json::Value;
 
-use crate::reader::Room;
-use crate::reader::tool_input;
 use crate::wire::ContentBlock;
 use crate::wire::ContentDelta;
 use crate::wire::ErrorPayload;
@@ -40,17 +39,9 @@ pub(crate) struct Reply {
     tool_uses: HashSet<String>,
     stop_reason: Option<String>,
     usage: harness_core::Usage,
-    room: Room,
 }
 
-#[cfg(test)]
-impl Reply {
-    pub(crate) fn with_room(room: Room) -> Self {
-        Self { room, ..Self::default() }
-    }
-}
-
-impl crate::reader::Reply for Reply {
+impl harness_provider_http::Reply for Reply {
     fn read(
         &mut self,
         data: &str,
@@ -87,7 +78,6 @@ impl crate::reader::Reply for Reply {
                         self.blocks.len()
                     )));
                 }
-                self.room.take(data.len())?;
                 let block = StreamingBlock::start(content_block)?;
                 if let Body::ToolUse { id, .. } = &block.body
                     && !self.tool_uses.insert(id.clone())
@@ -98,7 +88,7 @@ impl crate::reader::Reply for Reply {
             }
             StreamEvent::ContentBlockDelta { index, delta } => {
                 let block = open_block(&mut self.blocks, index, "content_block_delta")?;
-                deltas.extend(block.body.apply(delta, &mut self.room)?);
+                deltas.extend(block.body.apply(delta)?);
             }
             StreamEvent::ContentBlockStop { index, incomplete } => {
                 open_block(&mut self.blocks, index, "content_block_stop")?.complete = !incomplete;
@@ -278,19 +268,13 @@ fn citations_unsupported() -> ProviderError {
 
 impl Body {
     /// Add `delta` to the block, returning what it streams.
-    fn apply(
-        &mut self,
-        delta: ContentDelta,
-        room: &mut Room,
-    ) -> Result<Option<Delta>, ProviderError> {
+    fn apply(&mut self, delta: ContentDelta) -> Result<Option<Delta>, ProviderError> {
         match (self, delta) {
             (Body::Text(s), ContentDelta::TextDelta { text }) => {
-                room.take(text.len())?;
                 s.push_str(&text);
                 Ok(Some(Delta::Text(text)))
             }
             (Body::Thinking { text, .. }, ContentDelta::ThinkingDelta { thinking }) => {
-                room.take(thinking.len())?;
                 text.push_str(&thinking);
                 Ok(Some(Delta::Thinking(thinking)))
             }
@@ -301,7 +285,6 @@ impl Body {
                 Ok(None)
             }
             (Body::Thinking { signature, .. }, ContentDelta::SignatureDelta { signature: sig }) => {
-                room.take(sig.len())?;
                 *signature = Some(sig);
                 Ok(None)
             }
@@ -309,7 +292,6 @@ impl Body {
                 Body::ToolUse { id, name, partial_json, .. },
                 ContentDelta::InputJsonDelta { partial_json: json },
             ) => {
-                room.take(json.len())?;
                 partial_json.push_str(&json);
                 Ok((!json.is_empty()).then(|| Delta::ToolInput {
                     tool_use: id.clone(),
@@ -321,7 +303,6 @@ impl Body {
                 Body::Other { partial_json, .. },
                 ContentDelta::InputJsonDelta { partial_json: json },
             ) => {
-                room.take(json.len())?;
                 partial_json.push_str(&json);
                 Ok(None)
             }
@@ -367,12 +348,18 @@ impl Body {
             // their concatenated `partial_json` is the real input.
             Body::ToolUse { id, name, input, partial_json } => {
                 let json = if partial_json.is_empty() { input.to_string() } else { partial_json };
-                Block::ToolUse(ToolUse { id, input: tool_input(&name, &json)?, name })
+                Block::ToolUse(ToolUse { id, name, input: parse_tool_input(&json) })
             }
             Body::Other { mut data, partial_json } => {
                 if !partial_json.is_empty() {
-                    let name = data.get("name").and_then(Value::as_str).unwrap_or_default();
-                    let input = tool_input(name, &partial_json)?;
+                    let input = parse_tool_input(&partial_json);
+                    // The API runs these tools itself, and takes the block back only as it sent it.
+                    if !input.is_object() {
+                        return Err(ProviderError::new(
+                            ProviderErrorKind::Server,
+                            "a server tool's input is not a JSON object",
+                        ));
+                    }
                     data.insert("input".into(), input);
                 }
                 Custom::deserialize(Value::Object(data))

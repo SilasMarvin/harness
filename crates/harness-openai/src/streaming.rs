@@ -14,10 +14,9 @@ use harness_core::ProviderEvent;
 use harness_core::StopReason;
 use harness_core::Thinking;
 use harness_core::ToolUse;
+use harness_provider_http::parse_tool_input;
 use serde_json::Value;
 
-use crate::reader::Room;
-use crate::reader::tool_input;
 use crate::wire::StreamChunk;
 use crate::wire::StreamDelta;
 use crate::wire::ToolCallDelta;
@@ -31,17 +30,9 @@ pub(crate) struct Reply {
     calls: Calls,
     finish_reason: Option<String>,
     usage: Usage,
-    room: Room,
 }
 
-#[cfg(test)]
-impl Reply {
-    pub(crate) fn with_room(room: Room) -> Self {
-        Self { room, ..Self::default() }
-    }
-}
-
-impl crate::reader::Reply for Reply {
+impl harness_provider_http::Reply for Reply {
     fn read(
         &mut self,
         data: &str,
@@ -89,19 +80,17 @@ impl Reply {
             }
         }
         if let Some(thinking) = delta.reasoning_content {
-            self.room.take(thinking.len())?;
             self.thinking.push_str(&thinking);
             deltas.push(Delta::Thinking(thinking));
         }
         for (piece, text) in [(delta.content, &mut self.text), (delta.refusal, &mut self.refusal)] {
             if let Some(piece) = piece {
-                self.room.take(piece.len())?;
                 text.push_str(&piece);
                 deltas.push(Delta::Text(piece));
             }
         }
         for call in delta.tool_calls {
-            deltas.extend(self.calls.read(call, &mut self.room)?);
+            deltas.extend(self.calls.read(call)?);
         }
         Ok(())
     }
@@ -165,11 +154,7 @@ impl Calls {
     /// The piece is for the call with its `index`; without one, for the call with its `id`, or
     /// for the call the last piece was for if it has neither. A piece whose `id` is not that
     /// call's begins a new one, as when a server gives every call the same index.
-    fn read(
-        &mut self,
-        piece: ToolCallDelta,
-        room: &mut Room,
-    ) -> Result<Option<Delta>, ProviderError> {
+    fn read(&mut self, piece: ToolCallDelta) -> Result<Option<Delta>, ProviderError> {
         if let Some(kind) = piece.kind.filter(|k| !matches!(k.as_str(), "" | "function")) {
             return Err(ProviderError::unsupported(format!(
                 "tool call of type `{kind}` in model output"
@@ -187,7 +172,6 @@ impl Calls {
             .filter(|&at| id.is_none() || self.calls[at].id.is_none() || self.calls[at].id == id)
             .unwrap_or(self.calls.len());
         if at == self.calls.len() {
-            room.take(size_of::<PendingCall>())?;
             self.calls.push(PendingCall::default());
         }
         self.current = Some(at);
@@ -198,13 +182,11 @@ impl Calls {
         if let Some(id) = id
             && call.id.is_none()
         {
-            room.take(id.len())?;
             self.by_id.insert(id.clone(), at);
             call.id = Some(id);
         }
         let name = piece.function.name.unwrap_or_default();
         let arguments = piece.function.arguments.unwrap_or_default();
-        room.take(name.len() + arguments.len())?;
         call.name.push_str(&name);
         call.arguments.push_str(&arguments);
         Ok(call.unstreamed())
@@ -228,7 +210,7 @@ impl Calls {
             let input = if arguments.trim().is_empty() && *stop == StopReason::ToolUse {
                 Value::Object(Default::default())
             } else {
-                tool_input(&name, &arguments)?
+                parse_tool_input(&arguments)
             };
             Ok(ToolUse { id, name, input })
         });

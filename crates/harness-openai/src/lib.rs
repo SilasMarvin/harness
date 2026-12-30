@@ -15,8 +15,6 @@
 //! # }
 //! ```
 
-mod http;
-mod reader;
 mod streaming;
 mod wire;
 
@@ -32,6 +30,8 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Role;
 use harness_core::ToolChoice;
+use harness_provider_http::stream_reply;
+use harness_provider_http::tool_input_object;
 use reqwest::Client;
 use serde_json::Map;
 use serde_json::Value;
@@ -71,9 +71,11 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 ///
 /// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
 /// for any reason but `EndTurn` or `ToolUse`, such as the output token limit, has none, since its
-/// last call may lack arguments. A finished reply whose tool arguments are not a JSON object fails
-/// the call with a retryable error. So does a response that ends before `data: [DONE]`. Output the
-/// provider has no block for, such as audio or citations, fails the call as unsupported.
+/// last call may lack arguments. Finished arguments that are not a JSON object are kept as a string
+/// of the text the model wrote, and sent back as `{"raw_arguments": "<text>"}`, since some
+/// compatible servers take only an object. A response that ends before `data: [DONE]` fails the
+/// call with a retryable error. Output the provider has no block for, such as audio or citations,
+/// fails the call as unsupported.
 ///
 /// Every [`ModelParams`] field is sent (`stop_sequences` as `stop`, `disable_thinking` as
 /// `"reasoning_effort": "none"`, each `extra` entry as a top-level request field), and the
@@ -251,9 +253,12 @@ impl OpenAIBuilder {
         self
     }
 
-    /// Send requests with `client` instead of the default one. The default client sets no
-    /// connect, read or total timeout, so a stalled connection or stream waits indefinitely; pass
-    /// a client with timeouts to bound it.
+    /// Send requests with `client` instead of the default one, which follows no redirects and sets
+    /// no connect, read or total timeout, so a stalled connection or stream waits indefinitely.
+    ///
+    /// How `client` behaves is the caller's to configure. Unless it is built with
+    /// [`Policy::none`](reqwest::redirect::Policy::none), it follows redirects, which can send
+    /// the prompt to another host.
     pub fn http_client(mut self, client: Client) -> Self {
         self.http_client = Some(client);
         self
@@ -266,7 +271,7 @@ impl OpenAIBuilder {
         let model = self.model.ok_or(BuildError::MissingModel)?;
         let client = match self.http_client {
             Some(client) => client,
-            None => Client::builder().build().map_err(BuildError::HttpClient)?,
+            None => harness_provider_http::client().map_err(BuildError::HttpClient)?,
         };
         Ok(OpenAI {
             client,
@@ -311,7 +316,7 @@ fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
                         kind: ToolCallKind::Function,
                         function: ToolCallFunction {
                             name: tu.name.clone(),
-                            arguments: tool_arguments(&tu.input),
+                            arguments: tool_input_object(&tu.input).to_string(),
                         },
                     }),
                     Block::Text(_)
@@ -329,14 +334,6 @@ fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
             };
             Ok(vec![wire::Message::Assistant { content, reasoning_content, tool_calls }])
         }
-    }
-}
-
-/// A string input holds raw arguments that were not a JSON object, sent back verbatim.
-fn tool_arguments(input: &Value) -> String {
-    match input {
-        Value::String(raw) => raw.clone(),
-        other => other.to_string(),
     }
 }
 
@@ -431,7 +428,7 @@ impl Provider for OpenAI {
         };
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let request = self.client.post(&url).bearer_auth(&self.api_key).json(&wire);
-        http::stream(request, Reply::default(), classify)
+        stream_reply(request, Reply::default(), classify)
     }
 }
 
