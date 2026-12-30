@@ -223,11 +223,36 @@ pub struct AgentInterrupted {
     pub note: bool,
 }
 
+/// Durable: a tool call waits, in [`Cx::parked`](crate::Cx::parked), for something outside its
+/// agent before it does what it guards. If the agent keeps parked calls
+/// ([`Agent::keep_parked_calls`](crate::Agent::keep_parked_calls)) and its run ends without a
+/// [`ToolCallUnparked`] or a result for the call, a resumed agent runs the call again rather than
+/// recovering it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallParked {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// The tool use the call answers.
+    pub tool_use: String,
+}
+
+/// Durable: a parked tool call no longer waits. What the wait guarded runs only after this, so from
+/// here on the call may have taken effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallUnparked {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// The tool use the call answers.
+    pub tool_use: String,
+}
+
 /// Telemetry: a tool call started running through the tool chain, as [`Session::dispatch`]
 /// runs one answering the model and [`Cx::invoke_tool`] runs one a tool, policy or middleware
-/// makes. Every one ends with exactly one [`ToolCallCompleted`]. A dispatched call waiting for the
-/// concurrency limit has not started; one the dispatch stops before it starts never does, and ends
-/// with only a [`ToolCallCompleted`].
+/// makes. Every one ends with exactly one [`ToolCallCompleted`], but for a dispatched call whose
+/// result is not appended: one whose agent's journal failed, or one that stays parked when the
+/// agent stops ([`ToolCallParked`]). A dispatched call waiting for the concurrency limit has not
+/// started; one the dispatch stops before it starts never does, and ends with only a
+/// [`ToolCallCompleted`].
 ///
 /// [`Session::dispatch`]: crate::Session::dispatch
 /// [`Cx::invoke_tool`]: crate::Cx::invoke_tool

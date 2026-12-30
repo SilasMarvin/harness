@@ -18,6 +18,8 @@ use crate::content::Json;
 use crate::content::ToolUse;
 use crate::content::render_text;
 use crate::cx::Cx;
+use crate::depth::drop_deep;
+use crate::depth::to_value;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
@@ -207,12 +209,11 @@ impl ToolValue {
         }
     }
 
-    /// The value as a program calling the tool receives it. Fails if a block cannot be
-    /// serialized.
-    pub fn to_json(&self) -> serde_json::Result<Value> {
+    /// The value as a program calling the tool receives it.
+    pub fn to_json(&self) -> Value {
         match self {
-            ToolValue::Json(value) => Ok(value.clone()),
-            ToolValue::Block(block) => serde_json::to_value(block),
+            ToolValue::Json(value) => value.clone(),
+            ToolValue::Block(block) => block.to_json(),
             ToolValue::Parts(parts) => parts.iter().map(Part::to_json).collect(),
         }
     }
@@ -237,11 +238,11 @@ impl Part {
         }
     }
 
-    /// The part as a program receives it. Fails if a block cannot be serialized.
-    pub fn to_json(&self) -> serde_json::Result<Value> {
+    /// The part as a program receives it.
+    pub fn to_json(&self) -> Value {
         match self {
-            Part::Json(value) => Ok(value.clone()),
-            Part::Block(block) => serde_json::to_value(block),
+            Part::Json(value) => value.clone(),
+            Part::Block(block) => block.to_json(),
         }
     }
 }
@@ -292,9 +293,13 @@ impl<T: Serialize + JsonSchema + Send + 'static> ToolOutput for T {
         output_schema_for::<T>()
     }
     fn into_value(self) -> Result<ToolValue, ToolError> {
-        serde_json::to_value(self)
-            .map(ToolValue::Json)
-            .map_err(|e| ToolError::message(format!("the result is not JSON: {e}")))
+        match to_value(&self) {
+            Ok(value) => Ok(ToolValue::Json(value)),
+            Err(e) => {
+                drop_deep(self);
+                Err(ToolError::message(format!("the result is not JSON: {e}")))
+            }
+        }
     }
 }
 

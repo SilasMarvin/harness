@@ -24,6 +24,7 @@ use serde::de::Error as _;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::after::After;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentFinished;
@@ -42,7 +43,9 @@ use crate::event::ModelCallStarted;
 use crate::event::TextDelta;
 use crate::event::ThinkingDelta;
 use crate::event::ToolCallCompleted;
+use crate::event::ToolCallParked;
 use crate::event::ToolCallStarted;
+use crate::event::ToolCallUnparked;
 use crate::event::ToolInputDelta;
 use crate::event::UnknownEvent;
 use crate::id::AgentId;
@@ -109,6 +112,8 @@ events! {
     ToolInputDelta = "tool_input_delta",
     MessageAppended = "message_appended",
     AgentInterrupted = "interrupted",
+    ToolCallParked = "tool_call_parked",
+    ToolCallUnparked = "tool_call_unparked",
     ToolCallStarted = "tool_call_started",
     ToolCallCompleted = "tool_call_completed",
     ModelCallCompleted = "model_call_completed",
@@ -134,6 +139,8 @@ impl Event {
             | Event::ToolInputDelta(ToolInputDelta { agent, .. })
             | Event::MessageAppended(MessageAppended { agent, .. })
             | Event::AgentInterrupted(AgentInterrupted { agent, .. })
+            | Event::ToolCallParked(ToolCallParked { agent, .. })
+            | Event::ToolCallUnparked(ToolCallUnparked { agent, .. })
             | Event::ToolCallStarted(ToolCallStarted { agent, .. })
             | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
             | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
@@ -146,10 +153,10 @@ impl Event {
     }
 
     /// Whether the runtime journals this event. The durable events are [`AgentSpawned`],
-    /// [`ContextCheckpoint`], [`MessageAppended`], [`AgentInterrupted`], [`ModelCallCompleted`],
-    /// [`AgentFinished`], a [`Custom`] event recorded with [`Cx::record`](crate::Cx::record), and
-    /// an [`Unknown`](Event::Unknown) event, which was journaled by another build. Every other
-    /// event is telemetry.
+    /// [`ContextCheckpoint`], [`MessageAppended`], [`AgentInterrupted`], [`ToolCallParked`],
+    /// [`ToolCallUnparked`], [`ModelCallCompleted`], [`AgentFinished`], a [`Custom`] event recorded
+    /// with [`Cx::record`](crate::Cx::record), and an [`Unknown`](Event::Unknown) event, which was
+    /// journaled by another build. Every other event is telemetry.
     pub fn is_durable(&self) -> bool {
         match self {
             Event::AgentSpawned(_)
@@ -157,6 +164,8 @@ impl Event {
             | Event::AgentFinished(_)
             | Event::MessageAppended(_)
             | Event::AgentInterrupted(_)
+            | Event::ToolCallParked(_)
+            | Event::ToolCallUnparked(_)
             | Event::ModelCallCompleted(_)
             | Event::Unknown(_) => true,
             Event::Custom(custom) => custom.durable,
@@ -310,6 +319,19 @@ impl Release {
     }
 }
 
+/// An event was queued. What that leaves to do, for each subscription.
+#[must_use]
+pub(crate) struct Emitted(Vec<(Arc<Queue>, Release)>);
+
+impl Emitted {
+    /// Wake the subscribers. Call it once no lock is held.
+    pub(crate) fn wake(self) {
+        for (_queue, release) in self.0 {
+            release.run();
+        }
+    }
+}
+
 impl Queue {
     fn new(cap: NonZeroUsize) -> Self {
         Self {
@@ -365,9 +387,18 @@ impl EventBus {
         Self { subscribers: parking_lot::Mutex::new(Some(Vec::new())) }
     }
 
-    /// Queue `ev` for every live subscription, forgetting dropped ones. Does nothing once closed.
-    /// Subscribers are woken, and the queues and events released, after the lock is.
+    /// Queue `ev` for every live subscription, and wake their subscribers.
     pub(crate) fn emit(&self, ev: Arc<Event>) {
+        self.push(ev).wake();
+    }
+
+    /// Queue `ev` for every live subscription, and leave it to `after` to wake their subscribers.
+    pub(crate) fn queue(&self, ev: Arc<Event>, after: &mut After) {
+        after.emitted(self.push(ev));
+    }
+
+    /// Queue `ev` for every live subscription, forgetting dropped ones. Does nothing once closed.
+    fn push(&self, ev: Arc<Event>) -> Emitted {
         let mut pushed = Vec::new();
         if let Some(subscribers) = self.subscribers.lock().as_mut() {
             subscribers.retain(|queue| match queue.upgrade() {
@@ -379,9 +410,7 @@ impl EventBus {
                 None => false,
             });
         }
-        for (_queue, release) in pushed {
-            release.run();
-        }
+        Emitted(pushed)
     }
 
     /// A subscription to every event emitted from now on, queueing up to `capacity` of them; one

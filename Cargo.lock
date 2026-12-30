@@ -841,6 +841,7 @@ dependencies = [
  "async-trait",
  "base64",
  "futures",
+ "harness-kernel",
  "harness-testing",
  "hegeltest",
  "parking_lot",

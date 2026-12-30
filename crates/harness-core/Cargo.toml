@@ -11,6 +11,7 @@ keywords = ["llm", "agent", "ai", "runtime", "async"]
 categories = ["asynchronous", "development-tools"]
 
 [dependencies]
+harness-kernel = { workspace = true }
 tokio        = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util   = { workspace = true }
 futures      = { workspace = true }

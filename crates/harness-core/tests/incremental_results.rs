@@ -469,23 +469,34 @@ fn two_echoes() -> Arc<ScriptedProvider> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_call_is_reported_started_when_its_chain_starts() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    let agent =
-        Agent::new(two_echoes(), Arc::new(ToolLoopAt(NonZeroUsize::MIN))).tool(Arc::new(EchoTool));
-    harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
-    let events = harness_testing::drain_events(events, 1, Duration::from_secs(3)).await;
-    let calls: Vec<(&str, &str)> = events
-        .iter()
-        .filter_map(|e| match e.as_ref() {
-            Event::ToolCallStarted(e) => Some(("started", e.tool_use.as_str())),
-            Event::ToolCallCompleted(e) => Some(("completed", e.tool_use.as_str())),
-            _ => None,
-        })
-        .collect();
-    let one_at_a_time =
-        [("started", "a"), ("completed", "a"), ("started", "b"), ("completed", "b")];
-    assert_eq!(calls, one_at_a_time);
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_uses(vec![
+            ("a", "gated", json!({"label":"slow"})),
+            ("b", "echo", json!({"text":"b"})),
+        ]),
+        Step::text("done"),
+    ]));
+    let gated = Arc::new(Gated::default());
+    let agent = Agent::new(provider, Arc::new(ToolLoopAt(NonZeroUsize::MIN)))
+        .tool(gated.clone())
+        .tool(Arc::new(EchoTool));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(next_started(&mut events).await, "a");
+    let waited = tokio::time::timeout(Duration::from_millis(20), next_started(&mut events)).await;
+    assert!(waited.is_err(), "`b` waits for `a`");
+    gated.release.notify_one();
+    assert_eq!(next_started(&mut events).await, "b");
+    handle.join().await.unwrap();
     harness.shutdown().await;
+}
+
+async fn next_started(events: &mut harness_core::Events) -> String {
+    loop {
+        if let Event::ToolCallStarted(started) = events.recv().await.unwrap().as_ref() {
+            return started.tool_use.clone();
+        }
+    }
 }
 
 async fn held_result_append_survives_stop(shutdown: bool) {
@@ -498,9 +509,13 @@ async fn held_result_append_survives_stop(shutdown: bool) {
     });
     let _release = ReleaseAppend(journal.clone());
     let harness = Harness::builder(journal.clone()).build();
-    let provider = two_echoes();
-    let agent = Agent::new(provider.clone(), Arc::new(ToolLoopAt(NonZeroUsize::MIN)))
-        .tool(Arc::new(EchoTool));
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::tool_uses(vec![("a", "echo", json!({"text":"a"})), ("b", "pending", json!({}))]),
+        Step::text("done"),
+    ]));
+    let agent = Agent::new(provider.clone(), Arc::new(ToolLoop))
+        .tool(Arc::new(EchoTool))
+        .tool(Arc::new(Pending));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let reached =
         tokio::time::timeout(Duration::from_secs(2), journal.entered.notified()).await.is_ok();
@@ -703,13 +718,13 @@ async fn no_more_calls_run_at_once_than_the_concurrency_limit() {
     assert_eq!(gated.calls.lock().unwrap().len(), 3);
 }
 
-/// Drops its first dispatch once the fast call's result is in, then dispatches again.
-struct Redispatch;
+/// Drops its dispatch once the fast call's result is in, then calls the model again.
+struct DropsDispatch;
 
 #[async_trait]
-impl harness_core::Policy for Redispatch {
+impl harness_core::Policy for DropsDispatch {
     fn name(&self) -> std::borrow::Cow<'static, str> {
-        "Redispatch".into()
+        "DropsDispatch".into()
     }
 
     async fn run(&self, session: &mut harness_core::Session) -> Result<Arc<harness_core::Message>> {
@@ -722,14 +737,13 @@ impl harness_core::Policy for Redispatch {
         .await;
         assert!(first.is_err(), "the slow call holds the first dispatch");
         assert_eq!(session.unanswered_tool_uses().len(), 1);
-        session.dispatch(NonZeroUsize::new(16).unwrap()).await?;
         let request = session.build_request().await?;
         Ok(session.call(request).await?.message)
     }
 }
 
 #[tokio::test]
-async fn a_dispatch_dropped_between_results_leaves_them_and_runs_only_the_rest_again() {
+async fn a_dispatch_dropped_between_results_keeps_them_and_answers_the_rest() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let gated = Arc::new(Gated::default());
     let provider = Arc::new(ScriptedProvider::new([
@@ -739,19 +753,15 @@ async fn a_dispatch_dropped_between_results_leaves_them_and_runs_only_the_rest_a
         ]),
         Step::text("done"),
     ]));
-    let agent = Agent::new(provider.clone(), Arc::new(Redispatch)).tool(gated.clone());
+    let agent = Agent::new(provider.clone(), Arc::new(DropsDispatch)).tool(gated.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-    while gated.calls.lock().unwrap().len() < 3 {
-        tokio::task::yield_now().await;
-    }
-    gated.release.notify_one();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     harness.shutdown().await;
-    assert_eq!(*gated.calls.lock().unwrap(), ["fast", "slow", "slow"]);
+    assert_eq!(*gated.calls.lock().unwrap(), ["fast", "slow"]);
     let history = &provider.requests()[1].messages;
     check_tool_pairing(history).unwrap();
     assert_eq!(
         results(history),
-        [("c1".into(), "fast".into(), false), ("c2".into(), "slow".into(), false)]
+        [("c1".into(), "fast".into(), false), ("c2".into(), "cancelled".into(), true)]
     );
 }

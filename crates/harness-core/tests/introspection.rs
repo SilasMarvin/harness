@@ -165,8 +165,9 @@ async fn live_agents_lists_each_agent_with_its_parent_name_and_lifetime() {
     assert_eq!(seen, expected, "spawn middleware sees the lifetime");
 }
 
-/// A journal whose appends wait until released, after saying they have arrived, and then fail.
+/// A journal whose appends fail, the first once released, after saying it has arrived.
 struct HeldFailingJournal {
+    held: std::sync::atomic::AtomicBool,
     arrived: Notify,
     release: Notify,
 }
@@ -174,8 +175,10 @@ struct HeldFailingJournal {
 #[async_trait]
 impl Journal for HeldFailingJournal {
     async fn append(&self, _events: &[Arc<Event>]) -> Result<()> {
-        self.arrived.notify_one();
-        self.release.notified().await;
+        if self.held.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
         Err(Error::Journal("refused".into()))
     }
     fn load(&self, _agent: AgentId) -> futures::stream::BoxStream<'static, Result<Record>> {
@@ -188,7 +191,8 @@ impl Journal for HeldFailingJournal {
 
 #[tokio::test]
 async fn an_agent_is_not_listed_before_its_spawn_is_journaled() {
-    let journal = Arc::new(HeldFailingJournal { arrived: Notify::new(), release: Notify::new() });
+    let (arrived, release) = (Notify::new(), Notify::new());
+    let journal = Arc::new(HeldFailingJournal { held: true.into(), arrived, release });
     let harness = Arc::new(Harness::builder(journal.clone()).build());
     let spawn = tokio::spawn({
         let harness = harness.clone();

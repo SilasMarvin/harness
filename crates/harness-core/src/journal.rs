@@ -1,22 +1,26 @@
-use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::stream::BoxStream;
+use harness_kernel::Entry;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::Error;
 use crate::content::Message;
-use crate::content::Role;
+use crate::event::ContextCheckpoint;
 use crate::event::CustomEvent;
-use crate::event::MessageAppended;
+use crate::harness::panic_message;
 use crate::id::AgentId;
 use crate::provider::AgentUsage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
 use crate::session::LastReply;
 use crate::session::Outcome;
+use crate::shape::Ids;
+use crate::shape::broken;
 use crate::subscription::Event;
 
 /// One journaled event. The journal assigns `seq` and `ts_millis` when it appends the event.
@@ -195,13 +199,13 @@ pub trait ConsumerCursors: Send + Sync {
 /// An agent's history rebuilt from its records as resuming it rebuilds it: the messages of its
 /// `MessageAppended` events, in order, where each
 /// [`ContextCheckpoint`](crate::event::ContextCheckpoint) replaces the messages before it with its
-/// own. Pass one agent's records, as [`Journal::load`] or [`Journal::load_resume`] return them;
-/// every other event is ignored. A resume then answers any tool uses the history ends with, with
+/// own. Pass one agent's records, as [`Journal::load`] or [`Journal::load_resume`] return them. A
+/// resume then answers any tool uses the history ends with, with
 /// the results their tools recover ([`Tool::recover`](crate::Tool::recover)) or `unknown outcome`,
 /// which this does not add.
 ///
-/// Fails with [`Error::Journal`] for messages or checkpoints of more than one agent, or a
-/// checkpoint a resume would refuse.
+/// Fails with [`Error::Journal`] for records of more than one agent, or a history a resume would
+/// refuse.
 pub fn history(records: impl IntoIterator<Item = Record>) -> Result<Vec<Arc<Message>>, Error> {
     let records: Vec<Record> = records.into_iter().collect();
     Ok(replay(&records, None)?.history)
@@ -218,107 +222,123 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
     })
 }
 
-/// What the model calls recorded in `records` used: each journaled
-/// [`ModelCallCompleted`](crate::event::ModelCallCompleted), and for a reply journaled without one
-/// (written before model calls were journaled, or by an append that persisted only the message)
-/// the usage on its [`MessageAppended`](crate::event::MessageAppended). Pass records from
-/// [`Journal::load`] or [`JournalRead::scan`], of one agent or many, each agent's in sequence
-/// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
+/// What the model calls recorded in `records` used: the sum of their
+/// [`ModelCallCompleted`](crate::event::ModelCallCompleted)s, as
+/// [`AgentHandle::usage`](crate::AgentHandle::usage) counts them. A reply appended with
+/// [`Session::append_reply`](crate::Session::append_reply) made no model call. Pass records from
+/// [`Journal::load`] or [`JournalRead::scan`], of one agent or many; not
+/// [`Journal::load_resume`], which leaves out what came before a context checkpoint.
 pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
     let mut used = AgentUsage::default();
-    // A reply's usage, until the agent's next record shows whether a completion follows it.
-    let mut replies: HashMap<AgentId, Usage> = HashMap::new();
     for record in records {
-        let Some(agent) = record.event.agent() else { continue };
-        let reply = replies.remove(&agent);
         if let Event::ModelCallCompleted(completed) = &*record.event {
             used.add(completed.usage);
-            continue;
         }
-        if let Some(usage) = reply {
-            used.add(usage);
-        }
-        if let Event::MessageAppended(MessageAppended { usage: Some(usage), .. }) = &*record.event {
-            replies.insert(agent, *usage);
-        }
-    }
-    for usage in replies.into_values() {
-        used.add(usage);
     }
     used
 }
 
-/// An agent's model context rebuilt from its records: its history, latest reply, lifetime turn
-/// count, and whether its latest work ended in an interrupt with nothing appended since.
+/// What an agent's records say of it: the entries the kernel resumes it from, and the messages and
+/// reply they stand for.
 pub(crate) struct Replay {
+    pub(crate) ids: Ids,
+    pub(crate) entries: Vec<Entry>,
     pub(crate) history: Vec<Arc<Message>>,
     pub(crate) last_reply: Option<LastReply>,
-    pub(crate) turn: u32,
-    pub(crate) interrupted: bool,
 }
 
-/// Rebuild the model context of `agent`, or of the agent the first message or checkpoint belongs
-/// to when `agent` is `None`. Only model context: custom policy events are ignored. A restored
-/// reply does not measure the history, since nothing records what request produced it.
+/// Read `agent`, or the agent the first record of a history belongs to when `agent` is `None`, from
+/// its records. Fails if they break a rule of the history. A restored reply does not measure the
+/// history, since nothing records what request produced it.
 pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Replay, Error> {
     let mut owner = agent;
-    let mut owned_by = |id: AgentId| *owner.get_or_insert(id) == id;
+    let mut ids = Ids::default();
+    let mut entries = Vec::with_capacity(records.len());
     let mut history = Vec::new();
     let mut last_reply = None;
-    let mut turn = 0_u32;
-    let mut interrupted = false;
     for record in records {
-        if let Event::AgentInterrupted(interrupt) = &*record.event {
-            if !owned_by(interrupt.agent) {
-                return Err(Error::Journal("foreign interrupt in agent journal".into()));
+        let entry = match &*record.event {
+            Event::AgentSpawned(spawned) => Entry::Spawned { resumed: spawned.resumed },
+            Event::AgentFinished(_) => Entry::Finished { cause: None },
+            Event::MessageAppended(appended) => {
+                let message = appended.message.clone();
+                history.push(message.clone());
+                if let Some(stop) = appended.stop.clone() {
+                    let usage = appended.usage.unwrap_or_default();
+                    last_reply = Some(restored_reply(message, stop, usage));
+                }
+                let message = ids.shape(&appended.message);
+                Entry::Message { message, reply: appended.stop.is_some() }
             }
-            interrupted = true;
-        } else if let Event::MessageAppended(appended) = &*record.event {
-            if !owned_by(appended.agent) {
-                return Err(Error::Journal("foreign message in agent journal".into()));
+            Event::ContextCheckpoint(checkpoint) => {
+                if checkpoint.version != ContextCheckpoint::VERSION {
+                    return Err(Error::Journal(format!(
+                        "unsupported context checkpoint version {}",
+                        checkpoint.version
+                    )));
+                }
+                history = checkpoint.messages.clone();
+                last_reply =
+                    checkpoint.last_stop.clone().zip(history.last()).map(|(stop, last)| {
+                        let usage = checkpoint.last_usage.unwrap_or_default();
+                        restored_reply(last.clone(), stop, usage)
+                    });
+                Entry::Checkpoint(harness_kernel::Checkpoint {
+                    messages: ids.shapes(&checkpoint.messages),
+                    turns: checkpoint.turn,
+                    reply: checkpoint.last_stop.is_some(),
+                    interrupted: checkpoint.interrupted,
+                })
             }
-            interrupted = false;
-            if appended.message.role == Role::Assistant {
-                turn = turn
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Journal("turn counter exhausted".into()))?;
-            }
-            history.push(appended.message.clone());
-            if let Some(stop) = &appended.stop {
-                last_reply = Some(restored_reply(
-                    appended.message.clone(),
-                    stop.clone(),
-                    appended.usage.unwrap_or_default(),
-                ));
-            }
-        } else if let Event::ContextCheckpoint(checkpoint) = &*record.event {
-            if checkpoint.version != crate::event::ContextCheckpoint::VERSION {
-                return Err(Error::Journal(format!(
-                    "unsupported context checkpoint version {}",
-                    checkpoint.version
-                )));
-            }
-            let retained_turns =
-                checkpoint.messages.iter().filter(|m| m.role == Role::Assistant).count();
-            if !owned_by(checkpoint.agent) || (checkpoint.turn as usize) < retained_turns {
-                return Err(Error::Journal("invalid context checkpoint metadata".into()));
-            }
-            crate::checkpoint::validate(
-                &checkpoint.messages,
-                &checkpoint.messages,
-                checkpoint.last_stop.as_ref(),
-            )
-            .map_err(|e| Error::Journal(e.to_string()))?;
-            turn = checkpoint.turn;
-            last_reply = checkpoint.last_stop.clone().map(|stop| {
-                let message = checkpoint.messages.last().expect("validated non-empty").clone();
-                restored_reply(message, stop, checkpoint.last_usage.unwrap_or_default())
-            });
-            history = checkpoint.messages.clone();
-            interrupted = checkpoint.interrupted;
+            Event::AgentInterrupted(interrupted) => Entry::Interrupted { note: interrupted.note },
+            Event::ToolCallParked(parked) => Entry::Parked(ids.number(&parked.tool_use)),
+            Event::ToolCallUnparked(unparked) => Entry::Unparked(ids.number(&unparked.tool_use)),
+            _ => Entry::Record,
+        };
+        if entry != Entry::Record
+            && let Some(agent) = record.event.agent()
+            && *owner.get_or_insert(agent) != agent
+        {
+            return Err(Error::Journal(format!(
+                "record {} belongs to agent {agent}, among those of another",
+                record.seq
+            )));
+        }
+        entries.push(entry);
+    }
+    if let Err(invalid) = harness_kernel::replay(&entries) {
+        return Err(Error::Journal(format!(
+            "record {} breaks a rule of the history: {}",
+            records[invalid.at].seq,
+            broken(invalid.rule)
+        )));
+    }
+    Ok(Replay { ids, entries, history, last_reply })
+}
+
+/// Append `events`, which are durable, to `journal`. Whatever stops it is an [`Error::Journal`], or
+/// the error with which the journal refuses an agent's spawn.
+pub(crate) async fn append(
+    journal: Arc<dyn Journal>,
+    events: Vec<Arc<Event>>,
+) -> Result<(), Error> {
+    let append = async { journal.append(&events).await };
+    match AssertUnwindSafe(append).catch_unwind().await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e @ (Error::AlreadyJournaled(_) | Error::StaleResume(_)))) => Err(e),
+        Ok(Err(e)) => Err(journal_error(e)),
+        Err(panic) => {
+            Err(Error::Journal(format!("journal write panicked: {}", panic_message(&panic))))
         }
     }
-    Ok(Replay { history, last_reply, turn, interrupted })
+}
+
+/// `error`, which a journal returned, as an [`Error::Journal`].
+pub(crate) fn journal_error(error: Error) -> Error {
+    match error {
+        Error::Journal(_) => error,
+        other => Error::Journal(other.to_string()),
+    }
 }
 
 fn restored_reply(message: Arc<Message>, stop: StopReason, usage: Usage) -> LastReply {
@@ -356,6 +376,7 @@ mod tests {
 
     use super::*;
     use crate::event::AgentFinished;
+    use crate::event::MessageAppended;
 
     #[test]
     fn unregistered_tag_loads_as_unknown_and_saves_back_unchanged() {
@@ -454,31 +475,14 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_without_a_completion_counts_its_own_usage() {
+    fn a_reply_made_elsewhere_counts_no_model_call() {
         let agent = AgentId::new();
-        let used = usage([prompt(agent), reply(agent, tokens(10)), prompt(agent)]);
-        assert_eq!((used.model_calls, used.tokens.total()), (1, 11));
-        let used = usage([prompt(agent), reply(agent, tokens(10))]);
-        assert_eq!(
-            (used.model_calls, used.tokens.total()),
-            (1, 11),
-            "a reply the records end with"
-        );
-    }
-
-    #[test]
-    fn interleaved_agents_pair_each_reply_with_its_own_agents_next_record() {
-        let (a, b) = (AgentId::new(), AgentId::new());
         let used = usage([
-            reply(a, tokens(10)),
-            reply(b, tokens(20)),
-            completed(a, Some(1), tokens(10)),
-            prompt(b),
-            reply(b, tokens(30)),
-            completed(b, Some(2), tokens(30)),
+            completed(agent, None, tokens(10)),
+            reply(agent, tokens(10)),
+            reply(agent, tokens(20)),
         ]);
-        assert_eq!(used.model_calls, 3);
-        assert_eq!(used.tokens.input_tokens, 60);
+        assert_eq!((used.model_calls, used.tokens.input_tokens), (1, 10));
     }
 
     #[test]

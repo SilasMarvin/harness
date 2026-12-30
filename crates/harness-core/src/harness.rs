@@ -5,10 +5,11 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::agent::Agent;
-use crate::cancel::CancelScope;
 use crate::error::Error;
 use crate::error::Result;
 use crate::executor::Executor;
@@ -44,27 +45,37 @@ pub(crate) struct RuntimeShared {
     pub(crate) tool_terminal: Arc<dyn Terminal<ToolCall>>,
     pub(crate) events: Arc<EventBus>,
     pub(crate) live_agents: Arc<AtomicUsize>,
-    /// Every agent's scope descends from it. Shutdown cancels its token without marking it.
-    pub(crate) root: CancelScope,
+    /// Cancelled by a shutdown, so that no spawn chain under the runtime runs on.
+    pub(crate) stopping: CancellationToken,
     /// Replaced once shutdown has stopped every agent, so the runtime no longer holds the
     /// journal.
     journal: parking_lot::RwLock<Arc<dyn Journal>>,
     pub(crate) router: Arc<Router>,
-    /// Running agents and shielded journal writes, drained before the event bus closes.
+    /// The tasks of every agent, and the spawns in progress, which a shutdown waits for.
     pub(crate) tasks: TaskTracker,
-    pub(crate) shutting_down: AtomicBool,
+    /// Set before anything is told of the shutdown. Every agent reads it before its kernel takes
+    /// an input, so nothing a shutdown causes can reach an agent as another cause.
+    shutting_down: AtomicBool,
 }
 
 impl RuntimeShared {
-    pub(crate) fn reserve_inbox(&self) -> InboxReservation {
-        InboxReservation::reserve(self.router.clone(), Some(Arc::downgrade(&self.events)))
+    pub(crate) fn reserve_inbox(self: &Arc<Self>) -> InboxReservation {
+        InboxReservation::new(self, AgentId::new()).expect("a fresh id is never registered")
     }
 
-    pub(crate) fn reserve_inbox_at(&self, id: AgentId) -> Result<InboxReservation> {
+    pub(crate) fn reserve_inbox_at(self: &Arc<Self>, id: AgentId) -> Result<InboxReservation> {
         if self.is_shutting_down() {
             return Err(Error::ShutDown);
         }
-        InboxReservation::adopt(self.router.clone(), id, Some(Arc::downgrade(&self.events)))
+        InboxReservation::new(self, id)
+    }
+
+    /// Keep a shutdown waiting until the token is dropped. Fails with [`Error::ShutDown`] once one
+    /// has begun.
+    pub(crate) fn enter(&self) -> Result<TaskTrackerToken> {
+        // Both use one atomic, so a shutdown either waits for the token or is seen here.
+        let running = self.tasks.token();
+        if self.tasks.is_closed() { Err(Error::ShutDown) } else { Ok(running) }
     }
 
     /// What the runtime's tasks run on.
@@ -238,7 +249,7 @@ impl Harness {
     pub fn endpoint(&self) -> Endpoint {
         let endpoint = Endpoint::new(self.shared.router.clone());
         if self.shared.is_shutting_down() {
-            endpoint.shared().close();
+            endpoint.close();
         }
         endpoint
     }
@@ -276,8 +287,9 @@ impl Harness {
 
     fn stop_agents(&self) {
         self.shared.shutting_down.store(true, Ordering::SeqCst);
-        self.shared.root.token.cancel();
         self.shared.tasks.close();
+        self.shared.router.shut_down();
+        self.shared.stopping.cancel();
     }
 }
 
@@ -290,6 +302,8 @@ impl Drop for Harness {
                 shared.tasks.wait().await;
                 shared.stopped();
             }));
+        } else if self.shared.tasks.is_empty() {
+            self.shared.stopped();
         }
     }
 }
@@ -355,7 +369,7 @@ impl HarnessBuilder {
             tool_terminal: Arc::new(ToolCallTerminal),
             events,
             live_agents,
-            root: CancelScope::new(),
+            stopping: CancellationToken::new(),
             journal: parking_lot::RwLock::new(self.journal),
             router: Arc::new(Router::new(self.executor)),
             tasks: TaskTracker::new(),
