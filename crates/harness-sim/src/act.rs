@@ -299,10 +299,10 @@ impl Actor {
                 Act::Record | Act::Emit => {
                     let Some(cx) = &self.cx else { return Ok(()) };
                     let (agent, number) = (cx.agent_id(), self.world.number());
-                    let mark = Mark { number };
+                    let (runtime, mark) = (self.runtime, Mark { number });
                     if matches!(act, Act::Emit) {
                         let error = cx.emit(&mark).err();
-                        self.world.saw(What::Emitted { agent, number, error });
+                        self.world.saw(What::Emitted { runtime, agent, number, error });
                         return Ok(());
                     }
                     let mut recording = std::pin::pin!(cx.record(&mark));
@@ -315,7 +315,7 @@ impl Actor {
                     };
                     self.world.refused("record", &recorded);
                     let ok = recorded.is_ok();
-                    self.world.saw(What::Recorded { agent, number, ok });
+                    self.world.saw(What::Recorded { runtime, agent, number, ok });
                 }
                 Act::RecordTooDeep => {
                     let Some(cx) = &self.cx else { return Ok(()) };

@@ -196,7 +196,7 @@ impl Checker<'_> {
                 What::Recording { agent, number } => {
                     self.asked_records(*agent, *number, i, journaled.contains_key(number), found);
                 }
-                What::Recorded { agent, number, ok } => {
+                What::Recorded { runtime, agent, number, ok } => {
                     let written = journaled.get(number).copied().flatten();
                     let failed = || {
                         self.appends.range(..i).any(|(_, append)| {
@@ -208,8 +208,7 @@ impl Checker<'_> {
                         true => matches!(written, Some((done, true)) if done < i),
                         // Maybe one that an earlier life of the agent left in the background.
                         false if self.is_test_agent(*agent) => {
-                            failed()
-                                || (0..2).any(|runtime| self.is_going_down(runtime, seen.phase, i))
+                            failed() || self.is_going_down(*runtime, seen.phase, i)
                         }
                         false => {
                             self.lives.iter().filter(|life| life.agent == *agent).any(|life| {
@@ -228,15 +227,16 @@ impl Checker<'_> {
                         found.push(("record", String::new(), detail));
                     }
                 }
-                What::Emitted { agent, number, error: Some(error) } => {
+                What::Emitted { runtime, agent, number, error: Some(error) } => {
                     // One whose journal failed may have ended with no finish.
                     let over = |life: &Life| {
                         (life.agent, life.phase) == (*agent, seen.phase)
                             && life.finish.or(life.failure).is_some_and(|over| over < i)
                     };
                     // A shutdown ends a test agent.
-                    let test =
-                        || self.is_test_agent(*agent) && self.is_going_down(0, seen.phase, i);
+                    let test = || {
+                        self.is_test_agent(*agent) && self.is_going_down(*runtime, seen.phase, i)
+                    };
                     let over = matches!(error, Error::Closed)
                         && (self.lives.iter().any(over) || test() || self.shared.contains(agent));
                     if !over || telemetry.contains(number) || journaled.contains_key(number) {
@@ -250,16 +250,10 @@ impl Checker<'_> {
                         found.push(("emit", "refused".into(), detail));
                     }
                 }
-                What::Emitted { agent, number, error: None } => {
-                    // Which of its runtimes the agent ran in is not known.
-                    let test = self.is_test_agent(*agent);
-                    let shut_down = test && self.is_going_down(0, seen.phase, i);
-                    let shut_down = shut_down
-                        || self.lives.iter().any(|life| {
-                            (life.agent, life.phase) == (*agent, seen.phase)
-                                && self.is_going_down(life.runtime, life.phase, i)
-                        });
-                    let subscribed = !shut_down && self.done(seen.phase);
+                What::Emitted { runtime, agent, number, error: None } => {
+                    // A subscription ends with its runtime.
+                    let subscribed =
+                        !self.is_going_down(*runtime, seen.phase, i) && self.done(seen.phase);
                     if subscribed && !telemetry.contains(number) || journaled.contains_key(number) {
                         let detail = format!(
                             "{}: mark {number}, emitted at #{i}, was received: {}, journaled: {}",

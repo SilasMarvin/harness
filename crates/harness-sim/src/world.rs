@@ -213,6 +213,7 @@ pub enum What {
     },
     /// `Cx::record` of the mark `number` returned.
     Recorded {
+        runtime: usize,
         agent: AgentId,
         number: u64,
         ok: bool,
@@ -224,6 +225,7 @@ pub enum What {
     },
     /// `Cx::emit` of the mark `number` returned.
     Emitted {
+        runtime: usize,
         agent: AgentId,
         number: u64,
         error: Option<Error>,
