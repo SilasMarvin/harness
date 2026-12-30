@@ -1,0 +1,236 @@
+//! A policy written against core alone, and the wrapper that watches every policy.
+
+use std::borrow::Cow;
+use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures::FutureExt;
+use harness_core::AgentId;
+use harness_core::Error;
+use harness_core::Message;
+use harness_core::Policy;
+use harness_core::Result;
+use harness_core::Role;
+use harness_core::Session;
+use harness_core::ToolResult;
+use harness_core::text_content;
+
+use crate::act::Actor;
+use crate::agent::race;
+use crate::agent::user;
+use crate::plan::Micros;
+use crate::plan::Move;
+use crate::rules;
+use crate::world::Live;
+use crate::world::What;
+use crate::world::World;
+
+/// Notes what the session holds when the policy starts and when it returns.
+pub struct Watched {
+    pub world: Arc<World>,
+    pub runtime: usize,
+    pub inner: Arc<dyn Policy>,
+}
+
+pub fn live(session: &Session) -> Live {
+    let history = session.history().to_vec();
+    let last = session.last_reply().map(|reply| {
+        let ends = history.last().is_some_and(|m| Arc::ptr_eq(m, &reply.outcome.message));
+        (reply.outcome.stop.clone(), ends)
+    });
+    Live {
+        last,
+        turn: session.cx().turn(),
+        restored: session.restored_len(),
+        interrupted: session.is_interrupted(),
+        history,
+    }
+}
+
+#[async_trait]
+impl Policy for Watched {
+    fn name(&self) -> Cow<'static, str> {
+        self.inner.name()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let (runtime, agent) = (self.runtime, session.cx().agent_id());
+        self.world.saw(What::PolicyStarted { runtime, agent, state: live(session) });
+        let run = AssertUnwindSafe(self.inner.run(session)).catch_unwind().await;
+        let state = live(session);
+        let cause = session.cx().cancel_cause();
+        let (result, panic) = match run {
+            Ok(result) => (result, None),
+            Err(panic) => (Err(Error::AgentTaskFailed("sim: a panic".into())), Some(panic)),
+        };
+        let panicked = panic.is_some();
+        let seen = result.clone();
+        self.world.saw(What::PolicyEnded { runtime, agent, state, result: seen, cause, panicked });
+        match panic {
+            Some(panic) => std::panic::resume_unwind(panic),
+            None => result,
+        }
+    }
+}
+
+/// Makes the moves of a plan.
+pub struct Moves {
+    pub world: Arc<World>,
+    pub runtime: usize,
+    pub moves: Vec<Move>,
+    pub at_once: NonZeroUsize,
+}
+
+/// Notes the end of a session call, or that it was dropped.
+struct Calling<'a> {
+    world: &'a World,
+    agent: AgentId,
+    call: &'static str,
+    ended: bool,
+}
+
+impl Drop for Calling<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.world.saw(What::SessionDropped { agent: self.agent, call: self.call });
+        }
+    }
+}
+
+impl Moves {
+    async fn call<T>(
+        &self,
+        agent: AgentId,
+        call: &'static str,
+        run: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.world.saw(What::Session { agent, call });
+        let run = std::pin::pin!(run);
+        // Dropped before `run`, so the drop is seen before what it causes.
+        let mut calling = Calling { world: &self.world, agent, call, ended: false };
+        let result = run.await;
+        calling.ended = true;
+        let error = result.as_ref().err().cloned();
+        self.world.saw(What::SessionEnded { agent, call, error });
+        result
+    }
+
+    async fn step(&self, session: &mut Session) -> Result<()> {
+        let agent = session.cx().agent_id();
+        let request = self.call(agent, "build_request", session.build_request()).await?;
+        self.call(agent, "step", session.step(request, self.at_once)).await?;
+        Ok(())
+    }
+
+    async fn push(&self, session: &mut Session, message: Message) -> Result<()> {
+        let agent = session.cx().agent_id();
+        self.call(agent, "push", session.push(message)).await
+    }
+
+    async fn receive(&self, session: &mut Session, patience: Micros) -> Result<()> {
+        let agent = session.cx().agent_id();
+        let received = self.call(agent, "recv", session.recv());
+        let delivery = match race(received, self.world.sim().wait(patience)).await {
+            Some(delivery) => delivery?,
+            None => return Ok(()),
+        };
+        let token = delivery.text();
+        self.world.saw(What::Took { agent, token: token.clone() });
+        if delivery.is_request() && !crate::rng::hash_str(&token).is_multiple_of(3) {
+            let ok = session.cx().reply(&delivery, text_content(format!("re {token}"))).is_ok();
+            self.world.saw(What::Replied { token: token.clone(), ok });
+        }
+        self.push(session, user(token)).await
+    }
+
+    async fn make(&self, session: &mut Session, made: &Move) -> Result<()> {
+        let (world, agent) = (&self.world, session.cx().agent_id());
+        match made {
+            Move::Step => self.step(session).await?,
+            Move::StepFor(patience) => {
+                let patience = world.sim().wait(*patience);
+                if let Some(stepped) = race(self.step(session), patience).await {
+                    stepped?;
+                }
+            }
+            Move::CallThenDispatch(wait) => {
+                let request = self.call(agent, "build_request", session.build_request()).await?;
+                self.call(agent, "call", session.call(request)).await?;
+                let cancelled = session.cx().cancel_token();
+                if race(cancelled.cancelled(), world.wait(*wait)).await.is_some() {
+                    return Err(Error::Cancelled);
+                }
+                self.call(agent, "dispatch", session.dispatch(self.at_once)).await?;
+            }
+            Move::CallSampleDispatch => {
+                let request = self.call(agent, "build_request", session.build_request()).await?;
+                self.call(agent, "call", session.call(request.clone())).await?;
+                match self.call(agent, "sample", session.sample(request)).await {
+                    Ok(_) | Err(Error::Interrupted) => {}
+                    Err(error) => return Err(error),
+                }
+                self.call(agent, "dispatch", session.dispatch(self.at_once)).await?;
+            }
+            Move::Sample(n) => {
+                let request = self.call(agent, "build_request", session.build_request()).await?;
+                let draw = |_| self.call(agent, "sample", session.sample(request.clone()));
+                for drawn in futures::future::join_all((0..*n).map(draw)).await {
+                    drawn?;
+                }
+            }
+            Move::StepAndWatch(wait) => {
+                let request = self.call(agent, "build_request", session.build_request()).await?;
+                let cx = session.cx().clone();
+                let watch = race(cx.wait_for_delivery(), world.wait(*wait));
+                let step = self.call(agent, "step", session.step(request, self.at_once));
+                futures::join!(step, watch).0?;
+            }
+            Move::Receive(patience) => self.receive(session, *patience).await?,
+            Move::PushUser => {
+                let text = format!("prompt {}", world.number());
+                self.push(session, user(text)).await?;
+            }
+            Move::PushOrphanResult => {
+                let content = text_content("orphan");
+                let result = ToolResult { id: "orphan".into(), content, is_error: false };
+                let _ = self.push(session, Message::tool_results(vec![result])).await;
+            }
+            Move::PushEmptyResults => {
+                let _ = self.push(session, Message::new(Role::Tool, Vec::new())).await;
+            }
+            Move::Compact => {
+                if let Some(kept) = rules::compact(session.history()) {
+                    self.call(agent, "checkpoint", session.checkpoint_context(kept)).await?;
+                }
+            }
+            Move::IgnoreInterrupts => {}
+            Move::Do(act) => {
+                let actor = Actor::holding(world.clone(), self.runtime, session.cx().clone());
+                let _ = actor.act(act).await;
+            }
+            Move::Panic => panic!("sim: the policy panicked"),
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Policy for Moves {
+    fn name(&self) -> Cow<'static, str> {
+        "Moves".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let ignores = self.moves.contains(&Move::IgnoreInterrupts);
+        for made in &self.moves {
+            match self.make(session, made).await {
+                Err(Error::Interrupted) if ignores => {}
+                made => made?,
+            }
+        }
+        let last = session.history().iter().rfind(|m| m.role == Role::Assistant).cloned();
+        Ok(last.unwrap_or_else(|| Arc::new(Message::assistant("done"))))
+    }
+}

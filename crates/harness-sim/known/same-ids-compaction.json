@@ -1,0 +1,31 @@
+{
+  "faults": {
+    "Listed": {
+      "reply a0 0": "SameIds"
+    }
+  },
+  "agents": [
+    {
+      "policy": "Chat",
+      "replies": [
+        {
+          "calls": [
+            {},
+            {}
+          ]
+        }
+      ],
+      "compact_over": 0
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

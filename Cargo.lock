@@ -962,6 +962,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-sim"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "harness-core",
+ "harness-policies",
+ "harness-testing",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "harness-skills"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,21 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "PushOrphanResult"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

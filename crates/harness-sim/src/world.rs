@@ -1,0 +1,929 @@
+//! The state one run shares: the journal's records, which operations have happened and how each
+//! went wrong, and everything seen so far, in order. The checks and the trace read only that.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+
+use futures::future::AbortHandle;
+use futures::future::Abortable;
+use futures::future::Either;
+use harness_core::AgentHandle;
+use harness_core::AgentId;
+use harness_core::CancelCause;
+use harness_core::Content;
+use harness_core::Endpoint;
+use harness_core::Error;
+use harness_core::Event;
+use harness_core::Harness;
+use harness_core::Lifetime;
+use harness_core::Message;
+use harness_core::StopReason;
+use harness_core::ToolUse;
+use harness_core::text_content;
+
+use crate::plan::At;
+use crate::plan::Fault;
+use crate::plan::Faults;
+use crate::plan::Io;
+use crate::plan::Kept;
+use crate::plan::Micros;
+use crate::plan::Note;
+use crate::plan::Plan;
+use crate::rng::chance;
+use crate::rng::hash;
+use crate::rng::hash_str;
+use crate::sched::Sim;
+use crate::sched::quiet;
+
+/// The most acts a run does.
+const MOST_ACTS: u32 = 400;
+/// The most agents a run starts, so that agents which spawn each other stop.
+const MOST_AGENTS: u32 = 12;
+
+/// Something seen, when, and since which start of the process.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub at: Micros,
+    pub phase: usize,
+    pub what: What,
+}
+
+#[derive(Clone, Debug)]
+pub enum What {
+    Note(String),
+    /// An operation starts, with what is about to go wrong with it.
+    Io {
+        key: String,
+        fault: Option<Fault>,
+    },
+    /// `Journal::append` is called.
+    Append {
+        runtime: usize,
+        agent: AgentId,
+        events: Vec<Arc<Event>>,
+    },
+    /// The first `kept` events of the append seen at `append` are in the journal.
+    Kept {
+        append: usize,
+        kept: usize,
+    },
+    /// The append seen at `append` returned.
+    Appended {
+        append: usize,
+        ok: bool,
+    },
+    PolicyStarted {
+        runtime: usize,
+        agent: AgentId,
+        state: Live,
+    },
+    PolicyEnded {
+        runtime: usize,
+        agent: AgentId,
+        state: Live,
+        result: Result<Arc<Message>, Error>,
+        cause: Option<CancelCause>,
+        panicked: bool,
+    },
+    /// A policy of the simulator's own calls its session.
+    Session {
+        agent: AgentId,
+        call: &'static str,
+    },
+    SessionEnded {
+        agent: AgentId,
+        call: &'static str,
+        error: Option<Error>,
+    },
+    /// It dropped the call before it ended.
+    SessionDropped {
+        agent: AgentId,
+        call: &'static str,
+    },
+    /// The agent asked its context middleware for a history to send.
+    ContextUpdate {
+        agent: AgentId,
+    },
+    /// The provider is called.
+    ModelCall {
+        agent: AgentId,
+        messages: Vec<Arc<Message>>,
+    },
+    ToolStarted {
+        agent: AgentId,
+        call: u64,
+        tool_use: Option<String>,
+        invoked: bool,
+    },
+    /// `None` when the tool was dropped before it returned.
+    ToolEnded {
+        agent: AgentId,
+        call: u64,
+        result: Option<Result<String, String>>,
+        /// Its token was cancelled by then.
+        stopped: bool,
+    },
+    /// A call of the simulator's context or model middleware ended: it returned or panicked, or
+    /// was dropped.
+    LayerEnded {
+        call: u64,
+        returned: bool,
+    },
+    /// A token a tool handed out, looked at some time after the tool ended.
+    Token {
+        agent: AgentId,
+        call: u64,
+        cancelled: bool,
+    },
+    /// `Cx::record` returned.
+    Recorded {
+        agent: AgentId,
+        ok: bool,
+    },
+    Recovering {
+        agent: AgentId,
+    },
+    Recovered {
+        agent: AgentId,
+    },
+    Spawning {
+        label: String,
+        parent: Option<AgentId>,
+        lifetime: Lifetime,
+        /// The call of a tool or of middleware it is spawned under.
+        call: Option<u64>,
+    },
+    Spawned {
+        spawn: usize,
+        result: Outcome<AgentId>,
+    },
+    Resuming {
+        runtime: usize,
+        agent: AgentId,
+    },
+    Resumed {
+        resume: usize,
+        result: Outcome<()>,
+    },
+    /// `Harness::abandon` returned.
+    Abandoned {
+        agent: AgentId,
+        result: Outcome<()>,
+    },
+    /// Right after a spawn or a resume returned: whether the agent can be reached.
+    Reachable {
+        agent: AgentId,
+        reached: bool,
+    },
+    /// Some time after the subscription saw the agent's `AgentSpawned`.
+    Listed {
+        agent: AgentId,
+        listed: bool,
+    },
+    Stopping {
+        runtime: usize,
+        stop: Stopping,
+    },
+    /// The operation seen at `stop` returned.
+    Stopped {
+        stop: usize,
+        ok: bool,
+    },
+    Sent {
+        token: String,
+        to: AgentId,
+        from: AgentId,
+    },
+    Requesting {
+        token: String,
+        to: AgentId,
+    },
+    Answered {
+        token: String,
+        result: Outcome<String>,
+    },
+    Replied {
+        token: String,
+        ok: bool,
+    },
+    Took {
+        agent: AgentId,
+        token: String,
+    },
+    Received {
+        runtime: usize,
+        event: Arc<Event>,
+    },
+    /// Every subscription event has been received.
+    SubscriptionEnded {
+        runtime: usize,
+    },
+    /// The runtime has shut down and nothing can run.
+    Quiet {
+        runtime: usize,
+        unfinished: usize,
+        live: usize,
+    },
+    Used {
+        agent: AgentId,
+        model_calls: u64,
+        input_tokens: u64,
+    },
+    Phase(String),
+}
+
+impl What {
+    /// By how much it changes the number of tools that are recovering a call.
+    pub fn recovering(&self) -> i32 {
+        match self {
+            What::Recovering { .. } => 1,
+            What::Recovered { .. } => -1,
+            _ => 0,
+        }
+    }
+}
+
+/// How something someone waited for ended.
+#[derive(Clone, Debug)]
+pub enum Outcome<T> {
+    Ok(T),
+    Err(Error),
+    /// Whoever waited dropped it.
+    Dropped,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stopping {
+    Cancel(AgentId),
+    Interrupt(AgentId, Option<Arc<Message>>),
+    CloseInbox(AgentId),
+    Shutdown,
+    /// The last handle on the `Harness` is dropped.
+    DropHarness,
+}
+
+/// What a session shows of its agent.
+#[derive(Clone, Debug)]
+pub struct Live {
+    pub history: Vec<Arc<Message>>,
+    pub turn: u32,
+    /// How many of its first messages a resume restored.
+    pub restored: usize,
+    /// The latest reply's stop reason, and whether it ends the history.
+    pub last: Option<(StopReason, bool)>,
+    pub interrupted: bool,
+}
+
+/// One record of the simulated journal.
+#[derive(Clone, Debug)]
+pub struct Stored {
+    pub seq: u64,
+    pub at: Micros,
+    pub event: Arc<Event>,
+    /// Where the append that wrote it was seen.
+    pub append: usize,
+    pub phase: usize,
+}
+
+pub struct Runtime {
+    pub harness: Option<Arc<Owned>>,
+    pub endpoint: Arc<Endpoint>,
+    down: bool,
+}
+
+impl Runtime {
+    pub fn new(harness: Option<Arc<Owned>>, endpoint: Arc<Endpoint>) -> Self {
+        Self { harness, endpoint, down: false }
+    }
+}
+
+/// A `Harness`, and a note of when it is dropped.
+pub struct Owned {
+    harness: Option<Harness>,
+    world: Arc<World>,
+    runtime: usize,
+}
+
+impl Owned {
+    pub fn new(harness: Harness, world: Arc<World>, runtime: usize) -> Arc<Self> {
+        Arc::new(Self { harness: Some(harness), world, runtime })
+    }
+}
+
+impl std::ops::Deref for Owned {
+    type Target = Harness;
+    fn deref(&self) -> &Harness {
+        self.harness.as_ref().expect("held until it is dropped")
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let what = What::Stopping { runtime: self.runtime, stop: Stopping::DropHarness };
+        let stop = self.world.saw(what);
+        self.world.sim().hot(|| drop(self.harness.take()));
+        self.world.saw(What::Stopped { stop, ok: true });
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    sim: Option<Sim>,
+    pub phase: usize,
+    pub runtimes: Vec<Runtime>,
+    pub seen: Vec<Seen>,
+    pub records: Vec<Stored>,
+    next_seq: u64,
+    counts: BTreeMap<String, u32>,
+    /// Every operation that could go wrong, in order.
+    pub operations: Vec<String>,
+    pub fired: BTreeMap<String, Fault>,
+    /// Faults happen.
+    pub faulty: bool,
+    pub names: BTreeMap<AgentId, String>,
+    /// The latest agent of each entry of the plan.
+    pub latest: Vec<Option<AgentId>>,
+    started: u32,
+    in_flight: BTreeMap<usize, Vec<Arc<Event>>>,
+    /// Futures an [`Fault::Abandoned`] can drop, latest last.
+    waits: Vec<(u64, AbortHandle)>,
+    pub handles: Vec<(usize, AgentHandle)>,
+    numbers: u64,
+    acts: u32,
+}
+
+pub struct World {
+    pub plan: Plan,
+    state: Mutex<State>,
+}
+
+impl World {
+    pub fn new(plan: Plan) -> Arc<Self> {
+        let latest = vec![None; plan.agents.len()];
+        let state = State { latest, faulty: true, ..State::default() };
+        Arc::new(Self { plan, state: Mutex::new(state) })
+    }
+
+    /// Reads or changes the state, with no scheduling point meanwhile.
+    pub fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        quiet(|| f(&mut self.lock()))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn sim(&self) -> Sim {
+        self.with(|w| w.sim.clone().expect("a phase is running"))
+    }
+
+    /// Starts the process again on `sim`.
+    pub fn begin(&self, sim: Sim, phase: usize) {
+        self.with(|w| {
+            w.sim = Some(sim);
+            w.phase = phase;
+            w.in_flight.clear();
+            w.waits.clear();
+            for runtime in &mut w.runtimes {
+                runtime.down = false;
+            }
+        });
+    }
+
+    /// Notes `what`, unless the process has stopped, and returns where.
+    pub fn saw(&self, what: What) -> usize {
+        self.with(|w| w.saw(what))
+    }
+
+    pub fn note(&self, note: impl FnOnce() -> String) {
+        quiet(|| self.saw(What::Note(note())));
+    }
+
+    pub fn number(&self) -> u64 {
+        self.with(|w| w.number())
+    }
+
+    /// Counts one more act. Whether it may be done: a middleware that sends its agent a message at
+    /// each context update keeps the agent going for as long as it does.
+    pub fn may_act(&self) -> bool {
+        self.with(|w| {
+            w.acts += 1;
+            w.acts <= MOST_ACTS
+        })
+    }
+
+    pub fn name(&self, id: AgentId) -> String {
+        self.with(|w| w.name(id))
+    }
+
+    /// The name for one more agent of entry `agent` of the plan, or `None` if there are enough.
+    pub fn new_agent(&self, agent: usize) -> Option<String> {
+        self.with(|w| {
+            if w.started >= MOST_AGENTS {
+                return None;
+            }
+            w.started += 1;
+            Some(match w.count(&format!("agent {agent}")) {
+                0 => format!("a{agent}"),
+                n => format!("a{agent}.{n}"),
+            })
+        })
+    }
+
+    pub async fn wait(&self, micros: Micros) {
+        if micros > 0 {
+            self.sim().wait(micros).await;
+        }
+    }
+
+    /// Runs `future` unless it takes longer than `patience` or a fault drops it, and `None` then.
+    pub async fn until<T>(
+        &self,
+        patience: Option<Micros>,
+        future: impl Future<Output = T>,
+    ) -> Option<T> {
+        let (abort, registration) = AbortHandle::new_pair();
+        let number = self.with(|w| {
+            let number = w.number();
+            w.waits.push((number, abort));
+            number
+        });
+        let future = Box::pin(Abortable::new(future, registration));
+        let output = match patience {
+            None => future.await.ok(),
+            Some(patience) => {
+                let timer = Box::pin(self.sim().wait(patience));
+                match futures::future::select(future, timer).await {
+                    Either::Left((output, _)) => output.ok(),
+                    Either::Right(((), _)) => None,
+                }
+            }
+        };
+        self.with(|w| w.waits.retain(|(n, _)| *n != number));
+        output
+    }
+
+    /// Starts an operation of `agent`, named `who`, and returns what is wrong with it. What
+    /// happens at its start has happened.
+    pub async fn start(
+        self: &Arc<Self>,
+        io: Io,
+        runtime: usize,
+        who: &str,
+        agent: Option<AgentId>,
+    ) -> Option<Fault> {
+        let fault = self.with(|w| {
+            if !w.faulty {
+                return None;
+            }
+            let kind = format!("{} {who}", io.name());
+            let key = format!("{kind} {}", w.count(&kind));
+            let fault = fault_at(&self.plan.faults, io, &key);
+            w.operations.push(key.clone());
+            if let Some(fault) = fault {
+                w.fired.insert(key.clone(), fault);
+            }
+            w.saw(What::Io { key, fault });
+            fault
+        });
+        match fault {
+            Some(Fault::Slow(before, _)) => self.wait(before).await,
+            Some(Fault::Crash(_)) if io != Io::Append => self.crash(),
+            Some(cut) => self.cut(cut, At::Start, runtime, agent).await,
+            None => {}
+        }
+        fault
+    }
+
+    /// What happens at the end of an operation that `start` returned `fault` for.
+    pub async fn end(
+        self: &Arc<Self>,
+        fault: Option<Fault>,
+        runtime: usize,
+        agent: Option<AgentId>,
+    ) {
+        match fault {
+            Some(Fault::Slow(_, after)) => self.wait(after).await,
+            Some(cut) => self.cut(cut, At::End, runtime, agent).await,
+            None => {}
+        }
+    }
+
+    async fn cut(self: &Arc<Self>, fault: Fault, now: At, runtime: usize, agent: Option<AgentId>) {
+        match (fault, agent) {
+            (Fault::Cancel(at), Some(agent)) if at == now => self.cancel(runtime, agent),
+            (Fault::Interrupt(at), Some(agent)) if at == now => {
+                self.interrupt(runtime, agent, Note::Text)
+            }
+            (Fault::Shutdown(at), _) if at == now => {
+                let world = self.clone();
+                self.sim().spawn_task(async move { world.shutdown(runtime).await });
+            }
+            (Fault::Abandoned(at), _) if at == now => {
+                let wait = self.with(|w| w.waits.pop());
+                if let Some((_, abort)) = wait {
+                    abort.abort();
+                }
+            }
+            _ => return,
+        }
+        // Long enough for it to be noticed.
+        self.wait(10).await;
+    }
+
+    /// The process dies. An append under way may have kept any prefix of its events.
+    pub fn crash(&self) {
+        self.with(|w| {
+            for (append, events) in std::mem::take(&mut w.in_flight) {
+                let random = hash(&[self.plan.schedule.seed, append as u64]);
+                let kept = random as usize % (events.len() + 1);
+                w.keep(append, &events[..kept]);
+            }
+            w.saw(What::Note("the process dies".into()));
+        });
+        self.sim().crash();
+    }
+
+    fn endpoint(&self, runtime: usize) -> Arc<Endpoint> {
+        self.with(|w| w.runtimes[runtime].endpoint.clone())
+    }
+
+    pub fn cancel(&self, runtime: usize, agent: AgentId) {
+        let endpoint = self.endpoint(runtime);
+        self.stop(runtime, Stopping::Cancel(agent), || endpoint.cancel(agent).is_ok());
+    }
+
+    pub fn interrupt(&self, runtime: usize, agent: AgentId, note: Note) {
+        let endpoint = self.endpoint(runtime);
+        let note = self.content(note);
+        let stop = Stopping::Interrupt(
+            agent,
+            note.clone().map(|note| Arc::new(Message::new(harness_core::Role::User, note))),
+        );
+        self.stop(runtime, stop, || endpoint.interrupt(agent, note).is_ok());
+    }
+
+    /// Runs `f`, which does `stop`, noting when it starts and ends.
+    pub fn stop(&self, runtime: usize, stop: Stopping, f: impl FnOnce() -> bool) {
+        let stop = self.saw(What::Stopping { runtime, stop });
+        let ok = self.sim().hot(f);
+        self.saw(What::Stopped { stop, ok });
+    }
+
+    pub async fn shutdown(self: &Arc<Self>, runtime: usize) {
+        let Some(harness) = self.harness(runtime) else { return };
+        let stop = self.saw(What::Stopping { runtime, stop: Stopping::Shutdown });
+        self.sim().hot_async(harness.shutdown()).await;
+        self.saw(What::Stopped { stop, ok: true });
+    }
+
+    pub fn harness(&self, runtime: usize) -> Option<Arc<Owned>> {
+        self.with(|w| w.runtimes[runtime].harness.clone())
+    }
+
+    fn content(&self, note: Note) -> Option<Content> {
+        quiet(|| match note {
+            Note::None => None,
+            Note::Text => Some(text_content(format!("note {}", self.number()))),
+            Note::Call => {
+                let id = format!("note {}", self.number());
+                let input = serde_json::json!({});
+                Some(vec![ToolUse { id, name: "act".into(), input }.into()])
+            }
+        })
+    }
+
+    /// The trace: a line for everything seen.
+    pub fn trace(&self) -> String {
+        let w = self.lock();
+        let mut trace = String::new();
+        for (i, seen) in w.seen.iter().enumerate() {
+            let line = seen.what.line(&w);
+            let _ = writeln!(trace, "{i:>4} {:>7}µs  {line}", seen.at);
+        }
+        w.with_names(trace)
+    }
+}
+
+fn fault_at(faults: &Faults, io: Io, key: &str) -> Option<Fault> {
+    let (seed, rates) = match faults {
+        Faults::Listed(faults) => return faults.get(key).copied(),
+        Faults::Drawn { seed, rates } => (*seed, rates),
+    };
+    let draw = |of: u64| hash(&[seed, hash_str(key), of]);
+    let pick = |faults: &[Fault]| faults[draw(9) as usize % faults.len()];
+    let cuts = io.cuts();
+    let (crashes, stops): (Vec<_>, Vec<_>) =
+        cuts.into_iter().partition(|cut| matches!(cut, Fault::Crash(_)));
+    if chance(draw(0), rates.failure(io)) {
+        Some(pick(&io.failures()))
+    } else if chance(draw(1), rates.crash) {
+        Some(pick(&crashes))
+    } else if chance(draw(2), rates.stop) {
+        Some(pick(&stops))
+    } else {
+        None
+    }
+}
+
+impl State {
+    pub fn saw(&mut self, what: What) -> usize {
+        let Some(sim) = &self.sim else { return 0 };
+        if !sim.ended() {
+            self.seen.push(Seen { at: sim.now(), phase: self.phase, what });
+        }
+        self.seen.len().saturating_sub(1)
+    }
+
+    /// The number of times this was called with `kind` before.
+    fn count(&mut self, kind: &str) -> u32 {
+        let count = self.counts.entry(kind.into()).or_default();
+        *count += 1;
+        *count - 1
+    }
+
+    /// How many model calls `agent` has made, counting this one from 0.
+    pub fn model_call(&mut self, agent: &str) -> usize {
+        self.count(&format!("model call {agent}")) as usize
+    }
+
+    pub fn number(&mut self) -> u64 {
+        self.numbers += 1;
+        self.numbers
+    }
+
+    pub fn name(&self, id: AgentId) -> String {
+        let known = self.names.get(&id).cloned();
+        known.unwrap_or_else(|| "nobody".into())
+    }
+
+    /// `text` with every id replaced by its name.
+    pub fn with_names(&self, mut text: String) -> String {
+        for (id, name) in &self.names {
+            let id = id.to_string();
+            if text.contains(&id) {
+                text = text.replace(&id, name);
+            }
+        }
+        text
+    }
+
+    pub fn is_down(&self, runtime: usize) -> bool {
+        self.runtimes[runtime].down
+    }
+
+    pub fn take_down(&mut self, runtime: usize) {
+        self.runtimes[runtime].down = true;
+    }
+
+    pub fn begin_append(&mut self, runtime: usize, events: &[Arc<Event>]) -> usize {
+        let agent = events[0].agent().expect("a journaled event belongs to an agent");
+        for event in events {
+            if let Event::AgentSpawned(spawned) = &**event
+                && let Some(name) = &spawned.name
+            {
+                self.names.insert(agent, name.clone());
+                let entry = name.trim_start_matches('a').split('.').next().unwrap_or_default();
+                if let Ok(entry) = entry.parse::<usize>()
+                    && !spawned.resumed
+                {
+                    self.latest[entry] = Some(agent);
+                }
+            }
+        }
+        let append = self.saw(What::Append { runtime, agent, events: events.to_vec() });
+        self.in_flight.insert(append, events.to_vec());
+        append
+    }
+
+    /// Puts `events`, the first of those of the append seen at `append`, in the journal.
+    pub fn keep(&mut self, append: usize, events: &[Arc<Event>]) {
+        self.in_flight.remove(&append);
+        let Some(sim) = &self.sim else { return };
+        if sim.ended() {
+            return;
+        }
+        let at = sim.now();
+        for event in events {
+            self.next_seq += 1;
+            let (seq, event, phase) = (self.next_seq, event.clone(), self.phase);
+            self.records.push(Stored { seq, at, event, append, phase });
+        }
+        self.saw(What::Kept { append, kept: events.len() });
+    }
+
+    /// Reads the journal back as a new process does, from its JSON.
+    pub fn reload(&mut self) {
+        for record in &mut self.records {
+            let json = serde_json::to_string(&*record.event).expect("an event is JSON");
+            record.event = Arc::new(serde_json::from_str(&json).expect("an event reads back"));
+        }
+    }
+
+    pub fn open_agents(&self) -> Vec<AgentId> {
+        let mut open: Vec<(AgentId, bool)> = Vec::new();
+        for record in &self.records {
+            let Some(agent) = record.event.agent() else { continue };
+            let at = open.iter().position(|(a, _)| *a == agent).unwrap_or_else(|| {
+                open.push((agent, false));
+                open.len() - 1
+            });
+            match &*record.event {
+                Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => open[at].1 = true,
+                Event::AgentFinished(_) => open[at].1 = false,
+                _ => {}
+            }
+        }
+        open.into_iter().filter(|(_, open)| *open).map(|(agent, _)| agent).collect()
+    }
+
+    pub fn agents(&self) -> Vec<AgentId> {
+        let mut seen = BTreeSet::new();
+        self.records.iter().filter_map(|r| r.event.agent()).filter(|a| seen.insert(*a)).collect()
+    }
+}
+
+/// `history` in short: a letter for each message's role, with its text or its tool ids.
+fn brief(history: &[Arc<Message>]) -> String {
+    history.iter().map(|m| message(m)).collect::<Vec<_>>().join(" ")
+}
+
+pub fn message(message: &Message) -> String {
+    let mut parts = Vec::new();
+    for block in &message.content {
+        if let Some(call) = block.as_tool_use() {
+            parts.push(format!("call {}", call.id));
+        } else if let Some(result) = block.as_tool_result() {
+            let text = harness_core::render_text(&result.content);
+            let text: String = text.chars().take(40).collect();
+            parts.push(format!("result {}={text:?}", result.id));
+        } else if let Some(text) = block.as_text() {
+            parts.push(format!("{:?}", text.text));
+        }
+    }
+    format!("{:?}[{}]", message.role, parts.join(", ")).to_lowercase()
+}
+
+pub fn event(event: &Event) -> String {
+    match event {
+        Event::AgentSpawned(s) => {
+            let kind = if s.resumed { "Spawned(resumed)" } else { "Spawned" };
+            format!("{kind} {}", s.policy)
+        }
+        Event::ContextCheckpoint(c) => format!("Checkpoint {}", brief(&c.messages)),
+        Event::AgentFinished(f) => match &f.error {
+            Some(error) => format!("Finished {:?}, cause {:?}", error, f.cancel_cause),
+            None => format!("Finished ok, cause {:?}", f.cancel_cause),
+        },
+        Event::MessageAppended(m) => match &m.stop {
+            Some(stop) => format!("Reply({stop}) {}", message(&m.message)),
+            None => format!("Message {}", message(&m.message)),
+        },
+        other => other.tag().to_string(),
+    }
+}
+
+impl<T> Outcome<T> {
+    fn line(&self, ok: impl FnOnce(&T) -> String) -> String {
+        match self {
+            Outcome::Ok(value) => ok(value),
+            Outcome::Err(error) => format!("error: {error}"),
+            Outcome::Dropped => "dropped by its caller".into(),
+        }
+    }
+}
+
+impl What {
+    fn line(&self, w: &State) -> String {
+        let name = |id: &AgentId| w.name(*id);
+        let events =
+            |events: &[Arc<Event>]| events.iter().map(|e| event(e)).collect::<Vec<_>>().join("; ");
+        match self {
+            What::Note(note) => note.clone(),
+            What::Io { key, fault: None } => format!("io      {key}"),
+            What::Io { key, fault: Some(fault) } => format!("io      {key}   FAULT {fault:?}"),
+            What::Append { runtime, agent, events: appended } => {
+                format!("append  {} (runtime {runtime}): {}", name(agent), events(appended))
+            }
+            What::Kept { append, kept } => format!("kept    {kept} of append #{append}"),
+            What::Appended { append, ok } => {
+                format!("append #{append} {}", if *ok { "acknowledged" } else { "failed" })
+            }
+            What::PolicyStarted { agent, state, .. } => {
+                format!("policy  {} starts with {}", name(agent), brief(&state.history))
+            }
+            What::PolicyEnded { agent, result, cause, panicked, .. } => {
+                let result = match result {
+                    _ if *panicked => "panicked".into(),
+                    Ok(answer) => message(answer),
+                    Err(error) => format!("error: {error}"),
+                };
+                format!("policy  {} returns {result}, cause {cause:?}", name(agent))
+            }
+            What::Session { agent, call } => format!("session {} {call}", name(agent)),
+            What::SessionEnded { agent, call, error } => match error {
+                Some(error) => format!("session {} {call} failed: {error}", name(agent)),
+                None => format!("session {} {call} returned", name(agent)),
+            },
+            What::SessionDropped { agent, call } => {
+                format!("session {} {call} dropped by the policy", name(agent))
+            }
+            What::ContextUpdate { agent } => format!("context {} updates", name(agent)),
+            What::ModelCall { agent, messages } => {
+                format!("model   {} called with {}", name(agent), brief(messages))
+            }
+            What::ToolStarted { agent, call, tool_use, invoked } => {
+                let how = if *invoked { "invoked" } else { "called" };
+                format!("tool    {} {how}, tool use {tool_use:?}, call {call}", name(agent))
+            }
+            What::LayerEnded { call, returned } => {
+                format!("layer   call {call} {}", if *returned { "returned" } else { "dropped" })
+            }
+            What::ToolEnded { agent, call, result, stopped } => {
+                let stopped = if *stopped { ", its token cancelled" } else { "" };
+                format!("tool    {} call {call} ended: {result:?}{stopped}", name(agent))
+            }
+            What::Token { agent, call, cancelled } => {
+                let is = if *cancelled { "is" } else { "is NOT" };
+                format!("tool    {} call {call}'s token {is} cancelled", name(agent))
+            }
+            What::Recovering { agent } => format!("tool    {} recovers a call", name(agent)),
+            What::Recovered { agent } => format!("tool    {} recovered a call", name(agent)),
+            What::Spawning { label, parent, lifetime, call } => {
+                let by = parent.map_or("a client".into(), |p| name(&p));
+                let call = call.map_or(String::new(), |c| format!(" in call {c}"));
+                format!("spawn   {label} by {by}{call}, lifetime {lifetime:?}")
+            }
+            What::Spawned { spawn, result } => {
+                format!("spawn #{spawn} returned: {}", result.line(name))
+            }
+            What::Resuming { runtime, agent } => {
+                format!("resume  {} in runtime {runtime}", name(agent))
+            }
+            What::Resumed { resume, result } => {
+                format!("resume #{resume} returned: {}", result.line(|()| "ok".into()))
+            }
+            What::Abandoned { agent, result } => {
+                format!("abandon of {} returned: {}", name(agent), result.line(|()| "ok".into()))
+            }
+            What::Reachable { agent, reached } => {
+                format!("agent   {} reachable: {reached}", name(agent))
+            }
+            What::Listed { agent, listed } => format!("agent   {} listed: {listed}", name(agent)),
+            What::Stopping { runtime, stop } => match stop {
+                Stopping::Cancel(agent) => format!("cancel  {}", name(agent)),
+                Stopping::Interrupt(agent, note) => {
+                    let note = note.as_ref().map(|n| message(n));
+                    format!("interrupt {} with note {note:?}", name(agent))
+                }
+                Stopping::CloseInbox(agent) => format!("close the inbox of {}", name(agent)),
+                Stopping::Shutdown => format!("shutdown of runtime {runtime}"),
+                Stopping::DropHarness => format!("runtime {runtime} is dropped"),
+            },
+            What::Stopped { stop, ok } => {
+                format!("stop #{stop} returned{}", if *ok { "" } else { ": unreachable" })
+            }
+            What::Sent { token, to, from } => {
+                format!("send    {token} from {} to {}", name(from), name(to))
+            }
+            What::Requesting { token, to } => format!("request {token} to {}", name(to)),
+            What::Answered { token, result } => {
+                format!("request {token} ended: {}", result.line(Clone::clone))
+            }
+            What::Replied { token, ok } => {
+                format!("reply to {token} {}", if *ok { "accepted" } else { "refused" })
+            }
+            What::Recorded { agent, ok: true } => format!("record  by {}", name(agent)),
+            What::Recorded { agent, .. } => format!("record  by {} failed", name(agent)),
+            What::Took { agent, token } => format!("took    {token} by {}", name(agent)),
+            What::Received { event: received, .. } => {
+                let agent = received.agent().map_or(String::new(), |a| name(&a));
+                format!("event   {agent}: {}", event(received))
+            }
+            What::SubscriptionEnded { runtime } => {
+                format!("the subscription of runtime {runtime} ended")
+            }
+            What::Quiet { runtime, unfinished, live } => format!(
+                "runtime {runtime} is quiet: {unfinished} tasks unfinished, {live} agents listed"
+            ),
+            What::Used { agent, model_calls, .. } => {
+                format!("usage   {}: {model_calls} model calls", name(agent))
+            }
+            What::Phase(phase) => format!("──── {phase}"),
+        }
+    }
+}
+
+/// How many of `events` an append that keeps `kept` has written.
+pub fn kept(kept: Kept, events: usize) -> usize {
+    match kept {
+        Kept::None => 0,
+        Kept::Part => events / 2,
+        Kept::All => events,
+    }
+}
