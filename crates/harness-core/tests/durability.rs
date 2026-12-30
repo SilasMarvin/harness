@@ -13,6 +13,7 @@ use common::SlowTool;
 use common::ToolLoop;
 use common::ToolLoopAt;
 use common::UNKNOWN_OUTCOME;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
@@ -171,6 +172,49 @@ async fn a_failed_message_write_fails_the_agent_before_its_next_step() {
     assert!(matches!(result, Err(Error::Journal(_))), "got: {:?}", result.map(|m| m.text()));
     assert_eq!(provider.calls(), 1, "the agent stops at the failed write");
     harness.shutdown().await;
+}
+
+/// A journal another process has taken over: it takes a spawn, and refuses every other append with
+/// the error it would refuse a start with.
+struct TakenOver(MemoryJournal, fn(AgentId) -> Error);
+
+#[async_trait]
+impl Journal for TakenOver {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        match &*events[0] {
+            Event::AgentSpawned(_) => self.0.append(events).await,
+            event => Err(self.1(event.agent().unwrap())),
+        }
+    }
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
+        self.0.load(agent)
+    }
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.0.agents()
+    }
+}
+
+#[tokio::test]
+async fn a_failed_write_that_starts_no_agent_is_a_journal_error_whatever_it_failed_with() {
+    for refusal in [Error::StaleResume, Error::AlreadyJournaled] {
+        let memory = MemoryJournal::new();
+        let open = crashed_run(&memory, vec![Message::user("go")]).await;
+        let harness = Harness::builder(Arc::new(TakenOver(memory, refusal))).build();
+        let pushes = common::policy(|session| {
+            async move {
+                let pushed = session.push(Message::user("more")).await;
+                assert!(matches!(pushed, Err(Error::Journal(_))), "{pushed:?}");
+                pushed.map(|()| unreachable!())
+            }
+            .boxed()
+        });
+        let agent = Agent::new(common::provider([]), pushes);
+        let handle = harness.spawn(agent).execute().await.unwrap();
+        let joined = handle.join().await;
+        assert!(matches!(joined, Err(Error::Journal(_))), "{joined:?}");
+        let abandoned = harness.abandon(open).await;
+        assert!(matches!(abandoned, Err(Error::Journal(_))), "{abandoned:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

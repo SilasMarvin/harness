@@ -340,16 +340,18 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
     Ok(Replay { ids, entries, history, last_reply })
 }
 
-/// Append `events`, which are durable, to `journal`. Whatever stops it is an [`Error::Journal`], or
-/// the error with which the journal refuses an agent's spawn.
+/// Append `events`, which are durable, to `journal`. Whatever stops it is an [`Error::Journal`],
+/// but for the error with which the journal refuses the [`AgentSpawned`](Event::AgentSpawned) among
+/// them.
 pub(crate) async fn append(
     journal: Arc<dyn Journal>,
     events: Vec<Arc<Event>>,
 ) -> Result<(), Error> {
+    let starts = events.iter().any(|event| matches!(**event, Event::AgentSpawned(_)));
     let appended = foreign::run(|| journal.append(&events)).await;
     match appended {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(e @ (Error::AlreadyJournaled(_) | Error::StaleResume(_)))) => Err(e),
+        Ok(Err(e @ (Error::AlreadyJournaled(_) | Error::StaleResume(_)))) if starts => Err(e),
         Ok(Err(e)) => Err(journal_error(e)),
         Err(panic) => Err(Error::Journal(format!("journal write panicked: {panic}"))),
     }
