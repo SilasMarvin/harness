@@ -387,13 +387,14 @@ theorem Acceptable.effects {log es : List Event} {a : Nat} (k : Acceptable log a
 
 /-- The interrupts that the state knows of were accepted. -/
 def Vouched (s : State) : Prop :=
-  ∀ a, s.interrupt.map (·.op) = some a ∨ a ∈ s.untold → Acceptable s.log a
+  ∀ a, s.interrupt.map (·.op) = some a ∨ a ∈ s.untold ∨ .reported a ∈ s.thens →
+    Acceptable s.log a
 
 theorem Vouched.act (k : Vouched s) (w : Answers s h) (p : Posted i s h) (d : Numbered s)
     (x : Act i n m s h s' h') (hi : i.isInterrupt = false) : Vouched s' := by
   obtain ⟨es, hl, he, -⟩ := x.chains
-  have key : ∀ a, s'.interrupt.map (·.op) = some a ∨ a ∈ s'.untold →
-      (s.interrupt.map (·.op) = some a ∨ a ∈ s.untold) ∨
+  have key : ∀ a, s'.interrupt.map (·.op) = some a ∨ a ∈ s'.untold ∨ .reported a ∈ s'.thens →
+      (s.interrupt.map (·.op) = some a ∨ a ∈ s.untold ∨ .reported a ∈ s.thens) ∨
         ∃ m ∈ s.marks, m.interrupt.op = a ∧ m.delivery = s.taken := by
     clear hl he k w p d es
     acts x
@@ -468,24 +469,19 @@ theorem Reaped.step {a : Nat} (ha : a ∉ s.untold) (g : Good s) (c : i.Counted)
     subst hd
     exact Reaped.act (s := s.arrive _) (fun h => absurd h ha) x hi
 
-theorem Vouched.step (k : Vouched s) (l : Ledger .deliver s none) (g : Good s) (c : i.Counted) :
-    Vouched (s.step i) := by
-  obtain ⟨es, hl, he⟩ := g.logs c
-  have up : ∀ {a}, Acceptable s.log a → Acceptable (s.log ++ [.input i]) a := by
-    rintro a ⟨h1, h2⟩
-    refine ⟨admitted_append h1 _, ?_⟩
-    obtain ⟨x, hx⟩ := brought_admitted h1
-    rw [brought_append, hx, taken_append]
-    rw [hx] at h2
-    exact h2.imp id fun ⟨d, note, h3, h4⟩ => ⟨d, note, h3, by omega⟩
-  rcases step_eq s i with ⟨-, h⟩ | ⟨hs, h⟩ <;> rw [h]
-  · exact fun a h => (up (k a h)).effects (es := [_]) (by simp [Event.isEffect])
-  have ka : Vouched (s.arrive i) := fun a h => up (k a h)
+theorem Acceptable.input {log : List Event} {a : Nat} (k : Acceptable log a) (i : Input) :
+    Acceptable (log ++ [.input i]) a := by
+  obtain ⟨h1, h2⟩ := k
+  refine ⟨admitted_append h1 _, ?_⟩
+  obtain ⟨x, hx⟩ := brought_admitted h1
+  rw [brought_append, hx, taken_append]
+  rw [hx] at h2
+  exact h2.imp id fun ⟨d, note, h3, h4⟩ => ⟨d, note, h3, by omega⟩
+
+theorem Vouched.take (k : Vouched s) (l : Ledger .deliver s none) (g : Good s) (c : i.Counted)
+    (hs : ¬ s.Stale i) : Vouched ((s.arrive i).take i) := by
+  have ka : Vouched (s.arrive i) := fun a h => (k a h).input i
   have ht := l.take g c hs
-  suffices Vouched ((s.arrive i).take i) from
-    ((g.take c hs).settle_held (P := fun t h => Ledger .deliver t h ∧ Vouched t) ⟨ht, this⟩
-      fun g p x => ⟨p.1.act g.sound g.apart rfl x, p.2.act p.1.answers p.1.posted p.1.numbered x
-        rfl⟩).2
   by_cases hi : i.isInterrupt = true
   · have hm := take_met (s.arrive i) hi
     have hb := fun t => l.posted.brings (i := i) hs (t := t)
@@ -503,8 +499,8 @@ theorem Vouched.step (k : Vouched s) (l : Ledger .deliver s none) (g : Good s) (
       have ho := ht.answers.owes (t := op) (by
         simp [owed, abort, abortSamples, abortOp, abortCalls_eq, sayAll])
       intro a h
-      have h : op = a ∨ a ∈ s.untold := by
-        simpa [abort, abortSamples, abortOp, abortCalls_eq, sayAll, State.arrive] using h
+      have h : op = a ∨ a ∈ s.untold ∨ .reported a ∈ s.thens := by
+        simpa [abort, abortSamples, abortOp, abortCalls_eq, sayAll, State.arrive, thens] using h
       rcases h with rfl | h
       · refine ⟨ho.1, ?_⟩
         rw [hu, brought_effects hes, taken_append]
@@ -527,6 +523,14 @@ theorem Vouched.step (k : Vouched s) (l : Ledger .deliver s none) (g : Good s) (
     exact ⟨la.act (g.sound.arrive _ _) (g.apart.arrive _ (Stale.grows hs)) hi x,
       ka.act la.answers la.posted la.numbered x hi⟩
 
+theorem Vouched.step (k : Vouched s) (l : Ledger .deliver s none) (g : Good s) (c : i.Counted) :
+    Vouched (s.step i) := by
+  rcases step_eq s i with ⟨-, h⟩ | ⟨hs, h⟩ <;> rw [h]
+  · exact fun a h => ((k a h).input i).effects (es := [_]) (by simp [Event.isEffect])
+  exact ((g.take c hs).settle_held (P := fun t h => Ledger .deliver t h ∧ Vouched t)
+    ⟨l.take g c hs, k.take l g c hs⟩ fun g p x =>
+      ⟨p.1.act g.sound g.apart rfl x, p.2.act p.1.answers p.1.posted p.1.numbered x rfl⟩).2
+
 theorem Exclusive.step (x : Exclusive s) (k : Ledger .deliver s none) (g : Good s)
     (c : i.Counted) : Exclusive (s.step i) := by
   have k' := k.step g c
@@ -543,7 +547,7 @@ theorem Exclusive.step (x : Exclusive s) (k : Ledger .deliver s none) (g : Good 
     · rw [← hl] at h
       subst h
       have hn : a ∉ s.untold := fun h => by
-        have h1 := x.known a (.inr h)
+        have h1 := x.known a (.inr (.inl h))
         refine ha.2 _ _ _ hl ⟨h1.1, fun h2 => ha.1.unanswered ?_, h1.2⟩
         rw [hl, replies_append]
         exact List.mem_append_left _ h2
@@ -602,7 +606,7 @@ theorem Exclusive.new (keepParked : Bool) : Exclusive (.new keepParked) := by
     obtain ⟨es, h⟩ := hf.prefix
     obtain rfl : first = [] := (List.append_eq_nil_iff.mp h.symm).1
     simpa [admitted] using ha.1.taken
-  exact ⟨fun a h => by simp [State.new] at h, fun _ _ hf ha => absurd ha (none hf),
+  exact ⟨fun a h => by simp [State.new, thens] at h, fun _ _ hf ha => absurd ha (none hf),
     fun _ _ _ _ _ hf ha => absurd ha (none hf)⟩
 
 /-- What every step keeps of what the state and the log say of interrupts. -/

@@ -324,7 +324,8 @@ theorem receive_queued (op : U64) (how : io.Receive) (hp : g.phase = .Running)
 
 /-- Work that ends without a report is at rest, or goes on. -/
 theorem walk_endWork {i : Input} {s t : State} {op : Nat} (hp : s.phase = .running)
-    (hh : ∀ x, h = some x → i = .receive x.op .ready) (he : s.endWork op = (false, t)) :
+    (hh : ∀ x, h = some x → i = .receive x.op .ready) (hs : h.isSome)
+    (he : s.endWork op = (false, t)) :
     Acts i 0 0 s h t h ∧ t.phase = .running := by
   unfold State.endWork at he
   split at he
@@ -333,7 +334,7 @@ theorem walk_endWork {i : Input} {s t : State} {op : Nat} (hp : s.phase = .runni
     · simp at he
     · obtain rfl := (Prod.mk.inj he).2
       exact ⟨(Act.rest hp (by simpa using ‹¬ s.isEngaged = true›)
-        (by simpa using ‹¬ s.keepsInterrupt = true›) hh).one, hp⟩
+        (by simpa using ‹¬ s.keepsInterrupt = true›) hh (.inl hs)).one, hp⟩
 
 theorem receive (op : U64) (how : io.Receive)
     (f : Fit past (View.state past g out) (some ⟨op.val, [], none, none⟩) 4) :
@@ -355,7 +356,7 @@ theorem receive (op : U64) (how : io.Receive)
       | true => exact ⟨g', w, by simp, by simp⟩
       | false =>
         obtain ⟨a, hr⟩ := walk_endWork (i := .receive op.val .ready)
-          (h := some ⟨op.val, [], none, none⟩) (by simp [hp]) (by rintro x ⟨⟩; rfl) h5
+          (h := some ⟨op.val, [], none, none⟩) (by simp [hp]) (by rintro x ⟨⟩; rfl) rfl h5
         have f' := f.free a
         have hp' : g'.phase = .Running := by
           rw [state_phase] at hr

@@ -1,6 +1,7 @@
 //! State that futures wait on, and the signals built on it. The wakers of those futures belong to
 //! whoever polls them, so waking them is left to an [`After`], one at a time.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::future::poll_fn;
@@ -125,6 +126,11 @@ impl Signal {
     }
 }
 
+thread_local! {
+    /// This thread is cancelling tokens.
+    static CANCELS: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Tells an agent, or one call of it, to stop.
 ///
 /// Core waits on `signal`, never on a token it gives out. A [`CancellationToken`] wakes whoever
@@ -138,6 +144,8 @@ pub(crate) struct Stop {
     signal: Signal,
     /// The parent of the tokens given out.
     tokens: OnceLock<CancellationToken>,
+    /// Someone cancels `tokens`, or has.
+    cancelling: AtomicBool,
     /// A waker panicked as `tokens` was cancelled.
     poisoned: AtomicBool,
 }
@@ -154,13 +162,22 @@ impl Stop {
         }
     }
 
-    /// Cancel the tokens given out.
+    /// Cancel the tokens given out, or wait until whoever is at it has.
+    ///
+    /// A waker that one of them wakes may do this in turn, with the lock of its tokens held. It
+    /// waits for no other: that may be the same lock, or that of someone who waits for this one.
     pub(crate) fn cancel_tokens(&self) {
-        if let Some(tokens) = self.tokens.get()
-            && contained(|| tokens.cancel()).is_err()
-        {
+        let Some(tokens) = self.tokens.get() else { return };
+        let in_waker = CANCELS.get();
+        let begun = self.cancelling.swap(true, Ordering::SeqCst);
+        if begun && in_waker || self.poisoned.load(Ordering::SeqCst) {
+            return;
+        }
+        CANCELS.set(true);
+        if contained(|| tokens.cancel()).is_err() {
             self.poisoned.store(true, Ordering::SeqCst);
         }
+        CANCELS.set(in_waker);
     }
 
     /// A new token, cancelled by the stop.

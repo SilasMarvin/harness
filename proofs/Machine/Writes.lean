@@ -377,6 +377,19 @@ theorem Ordered.step_ind {P : State → Prop} (o : Ordered s) (g : Good s) (c : 
       exact ⟨⟨p.1.1.act p.1.2 g hw a, fun hf => (p.1.2 hf).act g.queued g.sound a hf⟩,
         act g p.1.1 hw p.2 a⟩
 
+/-- So it is once the input has been taken. -/
+theorem Ordered.take (o : Ordered s) (g : Good s) (c : i.Counted) (fresh : ¬ s.Stale i) :
+    Ordered ((s.arrive i).take i) := by
+  refine ⟨o.drained.take g c fresh, ?_⟩
+  refine (Good.take_ind (P := fun t _ => Disciplined t ∧ (i.fails = false → Drained t)) g c fresh
+    (fun hw => ⟨o.disciplined.input i _ hw, fun _ => o.drained⟩) ?_ fun g hw p a =>
+      ⟨p.1.act p.2 g hw a, fun hf => (p.2 hf).act g.queued g.sound a hf⟩).1
+  intro d w n m t h hi hw a ht
+  subst hi
+  refine ⟨o.disciplined.answer g hw a ht, fun hf => ?_⟩
+  exact Drained.act (s := s.arrive (.written d)) o.drained
+    (g.queued.arrive _ _) (g.sound.arrive _ _) a hf
+
 theorem Ordered.step (o : Ordered s) (g : Good s) (c : i.Counted) : Ordered (s.step i) :=
   (o.step_ind (P := fun _ => True) g c (fun _ _ => trivial) (fun _ _ _ _ => trivial)
     fun _ _ _ _ _ => trivial).1

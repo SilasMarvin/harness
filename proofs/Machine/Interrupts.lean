@@ -6,6 +6,8 @@ import Machine.Asks
 
 namespace Machine
 
+open History
+
 /-- The input that brought the ticket `op`. The kernel refuses a ticket that it saw before, so the
 first counts. -/
 def brought (log : List Event) (op : Nat) : Option Input := log.findSome? fun
@@ -47,10 +49,37 @@ def ToldOf (log : List Event) (by_ : Nat) : Prop :=
   ∃ past op rest, log = past ++ .effect (.reply op (.error .interrupted)) :: rest ∧
     Learns past op by_
 
-/-- The policy is between the two operations of a step: that was answered, and nothing began or was
-dropped since. -/
-def Between (log : List Event) : Prop := ∃ op, asked log op = some .step ∧
-  Open (fun e => ∃ reply, e = .effect (.reply op reply))
-    (fun e => e = .input (.drop op) ∨ ∃ other request, e = .input (.begin other request)) log
+/-- An operation that the policy asked for has no answer. One that is dropped is answered `Dropped`
+at once. -/
+def InProgress (log : List Event) : Prop := ∃ op request,
+  brought log op = some (.begin op request) ∧ op ∈ admitted log ∧ op ∉ replies log
+
+/-- The policy is between the two operations of a step: that was answered `Completed` with some of
+its calls left open, no operation was asked for since, and the step was not dropped. `base` is the
+journal the agent continues. -/
+def Between (log : List Event) : Prop := ∃ op before after base,
+  brought log op = some (.begin op .step) ∧
+    log = before ++ .effect (.reply op (.ok .completed)) :: after ∧
+    Continues log base ∧ openCalls (origin base) (later base ++ durable log) ≠ [] ∧
+    .input (.drop op) ∉ after ∧
+    ∀ other request, brought log other = some (.begin other request) → other ∈ admitted log →
+      other ∈ admitted before
+
+/-- Another wait for input than `op` has no answer, and another interrupt than `interrupt` is
+accepted: the wait is told of that. -/
+def OtherTold (log : List Event) (op interrupt : Nat) : Prop := ∃ other older,
+  other ≠ op ∧ brought log other = some (.receive other .ready) ∧ other ∈ admitted log ∧
+    other ∉ replies log ∧ older ≠ interrupt ∧ Accepted log older
+
+/-- The policy came to rest: it waits for input, the inbox is open, and no operation is in
+progress. -/
+def AtRest (log : List Event) : Prop :=
+  (∃ op, brought log op = some (.receive op .ready) ∧ op ∈ admitted log ∧ op ∉ replies log) ∧
+    ¬ InProgress log ∧ .input .closeInbox ∉ log
+
+/-- The work an interrupt was to end is over without it: the policy returned, a stop was recorded, a
+write failed, or the policy came to rest just now. -/
+def WorkEnded (past : List Event) : Prop :=
+  .input .returned ∈ past ∨ recorded past ≠ none ∨ Failed past ∨ AtRest past
 
 end Machine

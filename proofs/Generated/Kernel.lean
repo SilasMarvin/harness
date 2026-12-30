@@ -5457,7 +5457,7 @@ def kernel.write.State.returned_loop2.body
   match o with
   | none => ok (done out)
   | some op =>
-    let out1 ← kernel.tell out op (core.result.Result.Err io.Error.Dropped)
+    let out1 ← kernel.tell out op (core.result.Result.Err io.Error.Closed)
     ok (cont (iter1, out1))
 
 /-- [harness_kernel::kernel::write::{harness_kernel::kernel::State}::returned]: loop 2:

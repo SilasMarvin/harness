@@ -65,9 +65,11 @@ use harness_core::middleware::SpawnReq;
 ///   lineage places them in trees this runtime ran.
 /// - Calls billed but still in flight when the process stopped, and failed calls, are not counted,
 ///   by the journal or by `Budget`.
-/// - `Budget` counts what reaches its layer of the model chain and the journal what the agent's
-///   session received, so the two differ only when a model middleware outside `Budget` changes
-///   [`Outcome::usage`].
+/// - `Budget` counts every reply that reaches its layer of the model chain, and the journal only
+///   what the agent's session took. The journal is behind by a reply that arrived as the agent was
+///   cancelled or interrupted, or that the session refused
+///   ([`Session::call`](harness_core::Session::call)). The two differ too when a model middleware
+///   outside `Budget` fails a reply or changes its [`Outcome::usage`].
 #[derive(Debug)]
 pub struct Budget {
     max_depth: Option<u32>,

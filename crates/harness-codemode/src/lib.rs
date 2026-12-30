@@ -151,9 +151,9 @@
 //! ([`ToolValue::to_json`](harness_core::ToolValue::to_json)): JSON as itself, an image as
 //! `{type: "image", media_type, data}`, and a list as an array. An integer beyond ±(2^53 − 1),
 //! which a JavaScript number would round, such as a 64-bit id, is a `BigInt`, and the types of
-//! 64-bit integers say so. `===` tells it from the number it equals, and mixing the two in
-//! arithmetic throws. In arguments, output and the program's own `JSON.stringify`, a `BigInt` is a
-//! JSON integer; one that 64 bits do not hold throws there.
+//! integers of 64 bits or more say so. `===` tells it from the number it equals, and mixing the two
+//! in arithmetic throws. In arguments, output and the program's own `JSON.stringify`, a `BigInt` is
+//! a JSON integer; one that 64 bits do not hold throws there.
 //!
 //! The program adds output with `text(value)`, `image(image)`, `console.log(...)` and its return
 //! value, and can end early with `exit()`. Strings are added as they are and other values as JSON,

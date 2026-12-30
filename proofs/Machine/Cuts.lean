@@ -312,6 +312,7 @@ theorem Linked.act_other (k : Linked i s h) (r : Ran i s h) (g : Sound s)
     unfold Goes at k4
     have g1 := g.telling
     have g2 := g.done
+    have g3 : i.reports = true → i.drops = false := Input.reports_drops
     acts a <;> try grind [St.without]
 
 /-- The chains that run and were not told to stop. -/

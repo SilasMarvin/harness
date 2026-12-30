@@ -14,6 +14,7 @@ use harness_core::Message;
 use harness_core::Record;
 use harness_core::Role;
 use harness_core::StopReason;
+use harness_core::without_bound_thinking;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -556,14 +557,15 @@ impl Checker<'_> {
     }
 
     /// Where the inbox of `life` was there at the latest: once whoever starts it had asked, and an
-    /// earlier life was over.
+    /// earlier start was over.
     fn has_inbox_from(&self, life: &Life) -> usize {
-        let earlier = self.lives.iter().filter(|other| {
-            (other.agent, other.phase, other.runtime) == (life.agent, life.phase, life.runtime)
-                && other.from < life.from
+        // The writes of what was there before include those of a start that failed, which had an
+        // inbox and left no life.
+        let before = self.appends.range(..life.from).map(|(_, append)| append);
+        let before = before.filter(|append| {
+            (append.agent, append.phase, append.runtime) == (life.agent, life.phase, life.runtime)
         });
-        let done = |other: &Life| other.finish.and_then(|finish| self.appends[&finish].done);
-        let over = earlier.filter_map(|other| done(other).map(|(done, _)| done)).max();
+        let over = before.filter_map(|append| append.done.map(|(done, _)| done)).max();
         over.map_or(life.asked, |over| over.max(life.asked))
     }
 
@@ -855,10 +857,11 @@ impl Checker<'_> {
                 let name = self.name(life.agent);
                 let excused = life.failure.is_some_and(|failure| failure < at);
                 let excused = excused || self.waited_through_cx(life, at);
-                // A receive waits for no write, so what an operation before it left may be
-                // journaled as it returns and not show yet.
+                // Neither a receive nor a push that is refused for its content waits for a write.
+                // So what an operation before it left may be journaled as it returns, and not show
+                // yet.
                 let agrees = |told: &[&Stored]| differs(state, told, &latest, excused).is_none();
-                let received = self.received_from(shown).is_some_and(|from| {
+                let received = self.begun(shown, &["recv", REFUSED_PUSH]).is_some_and(|from| {
                     let before = (0..from).rfind(|seen| self.at(*seen) < self.at(from));
                     (before.map_or(0, |before| before + 1)..=from)
                         .any(|told| agrees(&self.told_of(&records, told)))
@@ -869,6 +872,19 @@ impl Checker<'_> {
                 {
                     let detail = format!("{name} at #{at}: {difference}");
                     found.push(("live-state", String::new(), detail));
+                }
+                // A close may have come before the start, while the inbox was reserved.
+                let mut closes = self.closes(life.agent, (life.phase, life.runtime), at);
+                let may_be = closes.next().is_some();
+                let from = self.has_inbox_from(life);
+                let mut closes = self.closes(life.agent, (life.phase, life.runtime), at);
+                // What is shown was read a little before it is seen here.
+                let earlier = |done: usize| self.at(done) < self.at(at);
+                let closed = closes.any(|(begun, done)| begun > from && done.is_some_and(earlier));
+                if state.inbox_closed && !may_be || !state.inbox_closed && closed {
+                    let detail =
+                        format!("{name} at #{at}: its inbox is closed: {}", state.inbox_closed);
+                    found.push(("inbox-closed", String::new(), detail));
                 }
                 let restored = state.restored;
                 let most = if life.resumed { state.history.len() } else { 0 };
@@ -990,11 +1006,14 @@ impl Checker<'_> {
             })
     }
 
-    /// Where the `recv` that ended at `ended` began, if one did.
-    fn received_from(&self, ended: usize) -> Option<usize> {
-        let What::SessionEnded { agent, call: "recv", op, .. } = &self.w.seen[ended].what else {
+    /// Where the operation that ended at `ended` began, if it is one of `calls`.
+    fn begun(&self, ended: usize, calls: &[&str]) -> Option<usize> {
+        let What::SessionEnded { agent, call, op, .. } = &self.w.seen[ended].what else {
             return None;
         };
+        if !calls.contains(call) {
+            return None;
+        }
         let begins = |(_, what): &(usize, &What)| matches!(what, What::Session { agent: a, op: o, .. } if (a, o) == (agent, op));
         self.between(0, ended).find(begins).map(|(at, _)| at)
     }
@@ -1102,24 +1121,27 @@ impl Checker<'_> {
                         // An interrupt's note may have followed the request that it samples, or
                         // sends though something else had the report of that interrupt. It may
                         // be written before the request is seen to be built.
-                        let noted = |built: usize| {
-                            self.appends_of(life).any(|(at, append)| {
-                                let is_it =
-                                    |e: &Arc<Event>| matches!(&**e, Event::AgentInterrupted(_));
-                                at < i
-                                    && (at >= built || self.at(at) == self.at(built))
-                                    && append.events.iter().any(is_it)
-                            })
-                        };
-                        let sampled = built.filter(|built| samples || noted(*built));
                         let request = texts(messages);
+                        let is_note = |e: &Arc<Event>| matches!(&**e, Event::AgentInterrupted(_));
+                        let was_built = built.is_some_and(|built| {
+                            let since = |at: usize| at >= built || self.at(at) == self.at(built);
+                            let mut notes = self
+                                .appends_of(life)
+                                .filter(|(at, append)| {
+                                    *at < i && since(*at) && append.events.iter().any(is_note)
+                                })
+                                .map(|(at, _)| at)
+                                .peekable();
+                            (samples || notes.peek().is_some())
+                                && (at(built) == request || notes.any(|note| at(note) == request))
+                        });
                         // A policy may send a request again.
                         let again =
                             sent.replace(request.clone()).is_some_and(|sent| sent == request);
                         if life.failure.is_none_or(|failure| failure > i)
                             && !again
                             && at(i) != request
-                            && sampled.is_none_or(|built| at(built) != request)
+                            && !was_built
                         {
                             let detail =
                                 format!("{name}: the request at #{i} is not the journaled history");
@@ -1270,13 +1292,27 @@ impl Checker<'_> {
                     }
                 },
                 None => {
-                    let missed = stops.iter().any(|(begun, done, stop)| {
-                        matches!(stop, Stopping::Cancel(a) if *a == life.agent)
-                            && *begun > life.from
-                            && done.is_some_and(|done| done < ended)
+                    let over = self.belonging_to(life);
+                    let missed = stops.iter().find(|(begun, done, stop)| match stop {
+                        // It reaches every descendant before it returns, and those that start
+                        // later.
+                        Stopping::Cancel(a) => {
+                            let of = |life: &&Life| life.agent == *a && *begun > life.from;
+                            over.iter().any(of) && done.is_some_and(|done| done < ended)
+                        }
+                        Stopping::Shutdown => self.at(*begun) < self.at(ended),
+                        _ => false,
                     });
-                    if missed {
-                        wrong("none", "it was cancelled before its policy returned".into());
+                    let finished = |life: &&&Life| {
+                        life.ended.is_some_and(|parent| self.at(parent) < self.at(ended))
+                    };
+                    if let Some((begun, _, stop)) = missed {
+                        let detail =
+                            format!("{stop:?} at #{begun} came before its policy returned");
+                        wrong("none", detail);
+                    } else if let Some(parent) = over[1..].iter().find(finished) {
+                        let detail = format!("{} finished before it", self.name(parent.agent));
+                        wrong("none-of-parent", detail);
                     }
                 }
                 _ => {}
@@ -1496,6 +1532,14 @@ impl Checker<'_> {
             {
                 None
             }
+            // `reasoning` checks each refusal.
+            Error::Provider(_)
+                if self.between(life.from, at).any(|(_, what)| {
+                    matches!(what, What::RefusedReasoning { agent: a, .. } if *a == agent)
+                }) =>
+            {
+                None
+            }
             Error::UnexpectedStop(stop) if replied(stop) => None,
             Error::BudgetExceeded { .. }
                 if self.entry(agent).is_some_and(|entry| entry.max_turns.is_some()) =>
@@ -1503,7 +1547,7 @@ impl Checker<'_> {
                 None
             }
             Error::Closed
-                if self.closes(agent, life.phase, at).next().is_some()
+                if self.closes(agent, (life.phase, life.runtime), at).next().is_some()
                     || life.ended.is_some_and(|ended| ended < at) =>
             {
                 None
@@ -1912,7 +1956,16 @@ impl Checker<'_> {
                     continue;
                 }
             };
+            let first = live.history.first().filter(|m| m.role == Role::System);
+            // They leave out the reasoning bound to those before, unless a parked call puts them
+            // off.
+            let instructed = probe
+                .instructions
+                .is_some_and(|new| first.is_some_and(|first| first.text() == new));
             let (mut was, mut is) = (texts(&expected.history), texts(&live.history));
+            if instructed {
+                was = texts(&without_bound_thinking(&expected.history));
+            }
             if probe.instructions.is_some() {
                 for (history, texts) in [(&expected.history, &mut was), (&live.history, &mut is)] {
                     if history.first().is_some_and(|m| m.role == Role::System) {

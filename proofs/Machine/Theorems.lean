@@ -10,6 +10,7 @@ import Machine.Refine.Step
 import Machine.Reports
 import Machine.Rests
 import Machine.Starts
+import Machine.Unreported
 import Machine.Window
 
 /-!
@@ -312,6 +313,50 @@ theorem one_interrupt (r : Run keepParked run g) (b : Bounded (View.log run))
   have h := k.exclusive.lone first more a other (by simpa using hm) (by simpa using hf) ha ho
   simp only [Refine.between_log] at h
   exact h.resolve_right fun h => h.elim untold fun h => h.2 told
+
+/-- An interrupt that was accepted before the input `i` is answered `Reported`, or `Ignored` once
+the work it was to end is over without it. That is so if the policy returned, a stop was recorded, a
+write failed, or the policy came to rest: it waits for input, the inbox is open, and no operation is
+in progress. By `one_reply` the interrupt is answered at most once, and once the agent is over it is
+answered. -/
+theorem interrupt_answered (r : Run keepParked run g) (b : Bounded (View.log run))
+    {first more rest : List Event} {i : Input} {a : Nat} {reply : Reply}
+    (e : View.log run = first ++ .input i :: more ++ .effect (.reply a reply) :: rest)
+    (ha : Accepted first a) :
+    reply = .ok .reported ∨ reply = .ok .ignored ∧ WorkEnded (first ++ .input i :: more) :=
+  (r.model (P := fun s => s.Outside ∧ s.Dismissing) b ⟨.new _, .new _⟩
+    fun _ _ k c p => ⟨p.1.step k.good c, p.2.step p.1 k.good c⟩).2.2 first i more a reply rest
+      (by simpa using e) ha
+
+/-- A wait for input that is answered on a closed inbox while an interrupt is accepted is told
+`Interrupted`. It may be told `Ready` or `Closed` instead only
+
+- while something else is there to report the interrupt: an operation the policy has not dropped is
+  in progress, the policy is between the two operations of a step, or another wait has no answer yet
+  and is told of another interrupt, or
+- when the report of that interrupt is already queued: whatever is said of the interrupt from then
+  on is `Reported`, unless a write fails.
+
+This is about a policy that runs: the start is completed, and it has not returned. -/
+theorem wait_answered (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {wait a : Nat} {reply : Reply}
+    (e : View.log run = past ++ .effect (.reply wait reply) :: rest)
+    (hr : reply = .ok .ready ∨ reply = .error .closed)
+    (hw : brought past wait = some (.receive wait .ready))
+    (closed : .input .closeInbox ∈ past)
+    (started : ∃ op, .effect (.reply op (.ok .completed)) ∈ past)
+    (running : .input .returned ∉ past) (ha : Accepted past a) :
+    InProgress past ∨ Between past ∨ OtherTold past wait a ∨
+      ∀ other, .effect (.reply a other) ∈ View.log run →
+        other = .ok .reported ∨ Failed (View.log run) := by
+  have k := (r.model (P := State.Waiting) b (.new _) fun _ _ k c p => p.step k.good c).2
+  have h := k.heeding past wait reply rest a (by simpa using e) hr hw closed running started ha
+  rcases h with (h | h | h) | h
+  · exact .inl h
+  · exact .inr (.inl h)
+  · exact .inr (.inr (.inl h))
+  · exact .inr (.inr (.inr fun other h1 => by
+      simpa using h.said k.outside.ledger.answers (r := other) (by simpa using h1)))
 
 /-! ## 7. Calls -/
 

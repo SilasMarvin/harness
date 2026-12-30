@@ -508,18 +508,18 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     simp only [‹s.calls = _›]
     simp only [List.map_append, List.map_cons, List.sum_append, List.sum_cons] at h2 ⊢
     rcases hκ with rfl | rfl <;> simp only [Bool.false_eq_true, ite_false] <;> omega
-  case park call before after _ _ _ _ _ _ _ _ =>
+  case park call before after _ _ _ _ _ _ _ _ _ =>
     have := callsLoad_same s.history.opened (a := before ++ { call with
       waiting := true, parked := true, writes := call.writes + 1 } :: after)
       (b := before ++ call :: after) (by simp) (by simp [Call.load])
     simp only [‹s.calls = _›, this, List.map_append, List.map_cons, List.sum_append, List.sum_cons]
     simp; omega
-  case parkAgain call before after _ _ _ _ _ _ _ _ =>
+  case parkAgain call before after _ _ _ _ _ _ _ _ _ =>
     have := callsLoad_same s.history.opened (a := before ++ { call with waiting := true } :: after)
       (b := before ++ call :: after) (by simp) (by simp [Call.load])
     simp only [‹s.calls = _›, this, List.map_append, List.map_cons, List.sum_append, List.sum_cons]
     simp [Event.load]; omega
-  case unpark call before after _ _ _ _ _ _ =>
+  case unpark call before after _ _ _ _ _ _ _ =>
     have := callsLoad_same s.history.opened (a := before ++ { call with
       waiting := false, parked := false, writes := call.writes + 1 } :: after)
       (b := before ++ call :: after) (by simp) (by simp [Call.load])
@@ -542,7 +542,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     have h2 := length_le_sum s.samples (·.load) (by intro x; unfold Sample.load; split <;> omega)
     have h5 := logLoad_map κ s.samples (fun x => Event.effect (.reply x.op (.error .dropped)))
       (fun _ => rfl)
-    have h6 := logLoad_map κ s.telling (fun x => Event.effect (.reply x (.error .dropped)))
+    have h6 := logLoad_map κ s.telling (fun x => Event.effect (.reply x (.error .closed)))
       (fun _ => rfl)
     have h7 := lastRest_length s
     simp only [h5, h6]
@@ -559,7 +559,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
   case ask op request _ _ _ =>
     have := Pending.load_le ⟨op, request, false⟩
     simp; omega
-  case next p _ _ _ _ | nextDropped p _ _ _ _ _ | nextForgotten p _ _ _ _ _ =>
+  case next p _ _ _ _ _ | nextDropped p _ _ _ _ _ | nextForgotten p _ _ _ _ _ =>
     have := p.load_le
     simp only [‹s.pending = _›, List.map_cons, List.sum_cons]
     simp_all [Op.load] <;> omega

@@ -876,7 +876,7 @@ def returned (s : State) : State :=
     let s := ({ s with pending := dropAll s.pending, samples := [], telling := [] } : State).sayAll
       ((s.pending.filter (!·.dropped)).map (fun p => .reply p.op (.error .dropped)) ++
         s.samples.map (fun x => .reply x.op (.error .dropped)) ++
-        s.telling.map fun op => .reply op (.error .dropped))
+        s.telling.map fun op => .reply op (.error .closed))
     let s := match s.op with
       | .context op _ | .call op _ | .dispatch op _ | .writing op => s.dropOp op
       | .none | .reporting _ => s

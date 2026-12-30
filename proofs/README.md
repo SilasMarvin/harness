@@ -61,6 +61,8 @@ which is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean).
 | An interrupt answered `Reported` is in the write acknowledged right before, with an answer to every open call, and is reported once | `interrupt_reported` |
 | An operation is told `Interrupted` only once the report of an interrupt is durable: of the one that cut it, or else of the one acknowledged just now | `interrupted_learns` |
 | From the time an interrupt is accepted until somebody is told of it, no second one is, but for one of a delivery taken since | `one_interrupt` |
+| An accepted interrupt is answered `Reported`. It is answered `Ignored` only if the policy returned, a stop was recorded, a write failed, or the policy came to rest with the inbox open | `interrupt_answered` |
+| On a closed inbox a wait for input is told of an accepted interrupt. It is told `Ready` or `Closed` only while something else reports it, an operation in progress or the rest of a step or another wait, or once the report is queued | `wait_answered` |
 | A call is started when the durable journal leaves it open, and while it does not run | `call_starts` |
 | A result written for a call is what it returned after `StartCall`, or the kernel's own, or in a message the agent pushed or was seeded with, and the call does not run then. The journal holds at most one for each tool use | `call_results` |
 | The calls that run at any time are of one dispatch, and no more than its `max`, or one if that is 0. Parked calls count. They start in the order of their tool uses, with none left out and none twice | `calls_limited`, `calls_in_order` |
@@ -139,6 +141,8 @@ reaches it.
 | `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
 | `Machine/Accepted.lean`, `Machine/Cuts.lean`, `Machine/Learns.lean` | Which interrupts were accepted, what each cut, and who is told of it |
 | `Machine/Ledger.lean`, `Machine/Window.lean` | What a step keeps of that, and that one interrupt is accepted at a time |
+| `Machine/Placed.lean`, `Machine/Excused.lean`, `Machine/Ignored.lean` | Which input brought each ticket that the state holds, and why an accepted interrupt is answered `Ignored` |
+| `Machine/Landed.lean`, `Machine/Unreported.lean` | Why the policy is between the two operations of a step, and what a wait for input is told while an interrupt is accepted |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 

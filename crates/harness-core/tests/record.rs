@@ -399,7 +399,30 @@ async fn recording_after_shutdown_fails_rather_than_journaling_nowhere() {
     let cx = Cx::for_test(&harness);
     harness.shutdown().await;
     let result = cx.record(&checkpoint("late")).await;
-    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains("shut down")), "{result:?}");
+    assert!(matches!(&result, Err(Error::Closed)), "{result:?}");
+}
+
+/// What it asked for before is written, and the shutdown waits for that.
+#[tokio::test]
+async fn a_test_agent_records_nothing_more_once_a_shutdown_has_begun() {
+    let journal = Arc::new(MemoryJournal::new());
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let faulty = FaultyJournal::new(&journal, move |_, _| Some(Fault::Hold(hold.clone())));
+    let harness = Harness::builder(faulty).build();
+    let cx = Cx::for_test(&harness);
+    let (first, second) = (checkpoint("first"), checkpoint("second"));
+    let mut before = Box::pin(cx.record(&first));
+    assert!(futures::poll!(before.as_mut()).is_pending());
+    let mut shutdown = Box::pin(harness.shutdown());
+    assert!(futures::poll!(shutdown.as_mut()).is_pending());
+    gate.open();
+    gate.open();
+    let after = cx.record(&second).await;
+    assert!(matches!(&after, Err(Error::Closed)), "{after:?}");
+    before.await.unwrap();
+    shutdown.await;
+    assert_eq!(journaled(&journal, cx.agent_id()).len(), 1);
 }
 
 #[tokio::test]

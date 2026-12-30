@@ -87,10 +87,11 @@ Stops and interrupts:
   A step counts as one operation: from its `Step` until its dispatch ends, or until it is dropped.
   After a `Call` the policy is free to wait, as for an approval, before it dispatches.
   Such a wait forgets a pending interrupt, but for one that finds the inbox closed: it reports the
-  interrupt instead, once a dropped operation has settled.
-  A wait beside an operation that was not dropped does neither, even if that operation learns of
-  another interrupt or of none: it may be answered `Closed` or `Ready`, and the interrupt stays
-  pending for the next operation or wait.
+  interrupt instead, once a dropped operation has settled. If the operation was dropped with its
+  report queued already, the policy has given up hearing of the interrupt, and the wait is told
+  `Closed`. A wait beside an operation that was not dropped does neither, even if that operation
+  learns of another interrupt or of none: it may be answered `Closed` or `Ready`, and the interrupt
+  stays pending for the next operation or wait.
 - The agent then rests, and an interrupt finds no work, until the policy takes a delivery or begins
   an operation. Without either it rests no longer once its wait is answered `Closed`, or the last of
   its waits is dropped before it returned. A wait that finds a delivery queued takes the place of
@@ -105,7 +106,8 @@ Stops and interrupts:
   not, as it belongs to the work that follows.
 - A sample learns of the interrupt that cut it, and of no other.
 - A stop, a failed write or the return of the policy answers at once every interrupt whose report is
-  not already queued.
+  not already queued. The return also ends every wait with `Closed`, one that was to be told of an
+  interrupt included.
 - Cancels and interrupts answer parked calls, and so does a dropped dispatch, whether its calls end
   before the policy returns or after. If the agent keeps parked calls, they stay open in two cases:
   a shutdown is recorded before the calls of the dispatch have ended, dropped or not, or the policy

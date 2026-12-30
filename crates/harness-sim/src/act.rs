@@ -1,11 +1,13 @@
 //! Does the [`Act`]s of a plan: as a client, or with an agent's `Cx`.
 
 use std::cell::Cell;
-use std::num::NonZeroUsize;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
+use std::task::RawWaker;
+use std::task::RawWakerVTable;
 use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
@@ -41,6 +43,7 @@ use crate::rules;
 use crate::sched::Sim;
 use crate::world::Held;
 use crate::world::Outcome;
+use crate::world::ROOM;
 use crate::world::Stopping;
 use crate::world::What;
 use crate::world::World;
@@ -172,16 +175,50 @@ impl std::fmt::Display for Holding {
 
 impl std::error::Error for Holding {}
 
-/// A waker that does something when it is woken and when its last clone is dropped.
+/// Behind a waker that does something when it is woken, and each time a clone of it is dropped:
+/// one that acted only with its last clone would show nothing of a drop while another is held.
 struct Hostile {
     woken: Callback,
-    _dropped: OnDrop,
+    dropped: Callback,
 }
 
-impl Wake for Hostile {
-    fn wake(self: Arc<Self>) {
-        self.woken.run();
+impl Hostile {
+    /// Runs `f` with the waker, of which this is no clone.
+    fn with<T>(self: Arc<Self>, f: impl FnOnce(&Waker) -> T) -> T {
+        let data = Arc::as_ptr(&self).cast();
+        // SAFETY: `HOSTILE` upholds the `RawWaker` contract for a pointer to an `Arc`'s value, of
+        // which each clone owns a count. This one owns none, is never dropped, and `self` outlives
+        // it.
+        let waker = ManuallyDrop::new(unsafe { Waker::from_raw(RawWaker::new(data, &HOSTILE)) });
+        f(&waker)
     }
+}
+
+static HOSTILE: RawWakerVTable =
+    RawWakerVTable::new(clone_hostile, wake_hostile, wake_hostile_by_ref, drop_hostile);
+
+unsafe fn clone_hostile(data: *const ()) -> RawWaker {
+    // SAFETY: `data` points to the value of an `Arc` that is alive.
+    unsafe { Arc::increment_strong_count(data.cast::<Hostile>()) };
+    RawWaker::new(data, &HOSTILE)
+}
+
+unsafe fn wake_hostile(data: *const ()) {
+    // SAFETY: as in `drop_hostile`.
+    let hostile = unsafe { Arc::from_raw(data.cast::<Hostile>()) };
+    hostile.woken.run();
+}
+
+unsafe fn wake_hostile_by_ref(data: *const ()) {
+    // SAFETY: `data` points to the value of an `Arc` that is alive.
+    let hostile = unsafe { &*data.cast::<Hostile>() };
+    hostile.woken.run();
+}
+
+unsafe fn drop_hostile(data: *const ()) {
+    // SAFETY: `data` points to the value of an `Arc`, of which this call owns a count.
+    let hostile = unsafe { Arc::from_raw(data.cast::<Hostile>()) };
+    hostile.dropped.run();
 }
 
 /// A task that whoever wakes it polls on the spot.
@@ -213,9 +250,6 @@ enum Inbox {
     /// See [`Act::Spawn`].
     Slot(usize),
 }
-
-/// Room in a subscription for all that a run emits.
-const ROOM: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
 
 /// Notes on drop that whoever waited for something stopped waiting.
 struct Waiting<'a> {
@@ -490,15 +524,17 @@ impl Actor {
                 }
                 Act::Hostile { act, woken, dropped, after } => {
                     let woken = Callback { actor: self.clone(), acts: woken.clone(), alone: false };
-                    let hostile = Hostile { woken, _dropped: OnDrop::new(self.clone(), dropped) };
-                    let hostile = Waker::from(Arc::new(hostile));
+                    let dropped =
+                        Callback { actor: self.clone(), acts: dropped.clone(), alone: false };
+                    let hostile = Arc::new(Hostile { woken, dropped });
                     let begun = self.world.with(|w| w.seen.len());
                     let mut acting = self.act(act);
                     let sim = self.world.sim();
                     let polled = sim.hostile(|| {
-                        acting.poll_unpin(&mut std::task::Context::from_waker(&hostile))
+                        hostile.with(|waker| {
+                            acting.poll_unpin(&mut std::task::Context::from_waker(waker))
+                        })
                     });
-                    drop(hostile);
                     if let Poll::Ready(done) = polled {
                         return done;
                     }

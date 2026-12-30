@@ -72,7 +72,7 @@ theorem _root_.Machine.Act.tellings (a : Act i n m s h s' h') (g : Sound s)
   have g1 := g.reported
   have plain := fun op (r : Reply) (hr : r.plain = true) => isTold_reply (op := op) hr
   cases a
-  case tellLate => exact .late rfl ‹_› ⟨‹_›, ‹_›⟩ ‹_› ‹_› ‹_› rfl
+  case tellLate => exact .late rfl ‹_› ⟨‹_›, ‹_›⟩ (Input.reports_drops ‹_›) ‹_› ‹_› rfl
   case reported op _ _ hw =>
     refine .report (g1 op (by simp [thens, hw])) ?_ rfl rfl rfl rfl rfl
     simp [tell, say, endReport, sayAll, landWrite]

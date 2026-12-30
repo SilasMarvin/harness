@@ -83,7 +83,7 @@ theorem Kinds.act (k : Kinds s h) (a : Act i n m s h s' h') : Kinds s' h' := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> generalize s'.log = log at *
   · clear h3 h4 h5
     acts a
-    case next p _ _ _ _ => intro x hx r hr; cases hx; cases hr; exact h2 p (by simp [*])
+    case next p _ _ _ _ _ => intro x hx r hr; cases hx; cases hr; exact h2 p (by simp [*])
     case dropWaiting => intro x hx r hr; split at hx <;> cases hx; exact absurd hr (by simp)
     all_goals first
       | exact h1

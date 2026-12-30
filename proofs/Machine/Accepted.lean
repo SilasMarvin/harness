@@ -9,11 +9,6 @@ namespace Machine
 
 open History
 
-/-- The input is an interrupt. -/
-def Input.isInterrupt : Input → Bool
-  | .interrupt _ _ | .interruptDelivery _ _ _ => true
-  | _ => false
-
 theorem brought_append (a b : List Event) (t : Nat) :
     brought (a ++ b) t = (brought a t).or (brought b t) := by simp [brought, List.findSome?_append]
 

@@ -8,6 +8,7 @@ use harness_core::Role;
 use harness_core::ToolResult;
 use harness_core::depth::MAX_DEPTH;
 use harness_core::depth::fits;
+use harness_core::without_bound_thinking;
 use harness_testing::check_tool_pairing;
 use serde_json::Value;
 
@@ -95,7 +96,8 @@ pub fn is_too_deep(message: &Message) -> bool {
 }
 
 /// `history` with its older part replaced by a summary, as a context middleware compacts it: cut
-/// where no call is open, so that it is as valid as `history` is. `None` if nothing can go.
+/// where no call is open, so that it is as valid as `history` is, and without the reasoning bound
+/// to what went. `None` if nothing can go.
 pub fn compact(history: &[Arc<Message>]) -> Option<Vec<Arc<Message>>> {
     let system = usize::from(history.first().is_some_and(|m| m.role == Role::System));
     let cut = (system + 1..history.len().saturating_sub(1)).rev().find(|&at| {
@@ -104,7 +106,7 @@ pub fn compact(history: &[Arc<Message>]) -> Option<Vec<Arc<Message>>> {
     })?;
     let mut kept = history[..system].to_vec();
     kept.push(Arc::new(Message::user("summary")));
-    kept.extend_from_slice(&history[cut..]);
+    kept.extend(without_bound_thinking(&history[cut..]));
     Some(kept)
 }
 

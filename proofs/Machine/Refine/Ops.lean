@@ -204,7 +204,7 @@ theorem begin_landed (op : U64) (request : io.Request) {messages : List Msg}
         simpa [rules.History.impl.open, h2, History.View.history] using this
       · obtain ⟨ps, hl, f⟩ := f
         have a := Act.startDispatch (i := .deliver)
-          (h := ⟨op.val, messages, some (.dispatch max.val), none⟩) max.val rfl
+          (h := ⟨op.val, messages, some (.dispatch max.val), none⟩) max.val rfl rfl
           (s := { View.state past g out with pending := ps })
           (by simp [View.state, hw]) (by simp [View.state, hp]) (by simpa using h1) free
           (by simp [View.state, ‹g.landed = none›])

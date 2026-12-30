@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Check that a power loss takes nothing a journal acknowledged; needs strace"
+set -euo pipefail
+
+REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+cd "${REPO_ROOT}"
+
+# The thousands of small files it makes and syncs take minutes on a disk.
+export TMPDIR="${TMPDIR:-/dev/shm}"
+cargo test -p harness-journal-jsonl -p harness-journal-sqlite --test power_loss -- --ignored

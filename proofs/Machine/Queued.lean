@@ -390,7 +390,7 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     · rw [hi] at hx; simp [SameCall, mem_without, hx]
     · simp only [enqueue, forgetCalls, List.mem_filter]
       grind
-  case park dispatch id _ call before after _ _ _ _ _ _ _ _ =>
+  case park dispatch id _ call before after _ _ _ _ _ _ _ _ _ =>
     have hq : s.calls = before ++ call :: after := ‹_›
     have hi : call.id = id := ‹_›
     have he : call.ended = false := ‹_›
@@ -402,7 +402,7 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
       grind), ?_⟩
     refine .at (hq ▸ r) (hq ▸ k.callsDistinct) (fun x hx => ?_) fun _ => ⟨h1.1, by simp [hi]⟩
     rw [hi] at hx; simp [SameCall, hx]
-  case parkAgain dispatch id _ call before after _ _ _ _ _ _ _ _ =>
+  case parkAgain dispatch id _ call before after _ _ _ _ _ _ _ _ _ =>
     have hq : s.calls = before ++ call :: after := ‹_›
     have hi : call.id = id := ‹_›
     have he : call.ended = false := ‹_›
@@ -410,7 +410,7 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     refine ⟨last, c, r.sub ?_⟩
     simp only [tell, say, hq, List.mem_append, List.mem_cons]
     grind
-  case unpark dispatch id _ call before after _ _ _ _ _ _ =>
+  case unpark dispatch id _ call before after _ _ _ _ _ _ _ =>
     have hq : s.calls = before ++ call :: after := ‹_›
     have hi : call.id = id := ‹_›
     have he : call.ended = false := ‹_›

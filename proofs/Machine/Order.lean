@@ -160,7 +160,7 @@ theorem closed_act (o : InOrder s) (k : Sound s) (a : Act i n m s h s' h')
     obtain ⟨-, rfl⟩ := result_next.mp (all_one h2)
     simp only [enqueue, forgetCalls, List.mem_filter, List.mem_append, List.mem_cons, mem_without]
     grind
-  case park dispatch id _ call before after _ _ _ _ _ _ _ _ =>
+  case park dispatch id _ call before after _ _ _ _ _ _ _ _ _ =>
     have hq : s.calls = before ++ call :: after := ‹_›
     intro last c
     obtain ⟨m, h1, h2⟩ := c.unsnoc
@@ -171,7 +171,7 @@ theorem closed_act (o : InOrder s) (k : Sound s) (a : Act i n m s h s' h')
       grind
     simp only [enqueue, h4, List.mem_append, List.mem_cons]
     grind
-  case unpark dispatch id _ call before after _ _ _ _ _ _ =>
+  case unpark dispatch id _ call before after _ _ _ _ _ _ _ =>
     have hq : s.calls = before ++ call :: after := ‹_›
     intro last c
     obtain ⟨m, h1, h2⟩ := c.unsnoc
@@ -182,7 +182,7 @@ theorem closed_act (o : InOrder s) (k : Sound s) (a : Act i n m s h s' h')
       grind
     simp only [enqueue, h4, List.mem_append, List.mem_cons]
     grind
-  case parkAgain dispatch id _ call before after _ _ _ _ _ _ _ _ =>
+  case parkAgain dispatch id _ call before after _ _ _ _ _ _ _ _ _ =>
     have hq : s.calls = before ++ call :: after := ‹_›
     intro last c
     have := k1 hf' last c

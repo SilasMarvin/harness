@@ -1,0 +1,78 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "StepOnly": "Finish"
+          },
+          {
+            "StepOnly": "Missing"
+          },
+          "Step"
+        ]
+      },
+      "tools_at_once": 2,
+      "replies": [
+        {
+          "calls": [
+            {
+              "tool": "Act",
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            },
+            {
+              "tool": "Finish",
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            },
+            {
+              "tool": "Act",
+              "acts": []
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "tool": "Finish",
+              "acts": []
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "tool": "Act",
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            },
+            {
+              "tool": "Missing",
+              "acts": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

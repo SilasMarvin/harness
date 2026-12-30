@@ -53,14 +53,27 @@ theorem endOp_of (hd : s.dropped = false) (op : Nat) (r : Reply) :
 
 /-! ### Stopping work -/
 
-theorem walk_tell {op : Nat} {ms : List Msg} {b : Option Nat} {r : Reply} (hr : r.plain = true)
-    (hc : r.isClosed = false) : Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op r) none :=
-  (Act.tell r hr (by rintro rfl; simp [Reply.isClosed, Error.isClosed] at hc)).one
+theorem walk_tell {op : Nat} {ms : List Msg} {b : Option Nat} {r : Reply} (hr : r.bare = true) :
+    Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op r) none :=
+  (Act.tell r (Reply.bare_plain hr) (.bare hr)).one
 
-/-- `Closed` answers anything but a wait for input that would miss an interrupt. -/
-theorem walk_closed {op : Nat} {ms : List Msg} {b : Option Nat} (hc : ¬ s.Missed i op) :
+/-- `Closed` answers what the input asks for, but no wait for input that would miss an interrupt. -/
+theorem walk_closed {op : Nat} {ms : List Msg} {b : Option Nat} (hi : i.ticket = some op)
+    (hc : ¬ s.Missed i op) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.error .closed)) none :=
-  (Act.tell _ rfl fun _ => hc).one
+  (Act.tell _ rfl ⟨fun _ => ⟨hi, hc⟩, by simp, by simp⟩).one
+
+/-- `Completed` is said once the agent runs. -/
+theorem walk_completed {op : Nat} {ms : List Msg} {b : Option Nat}
+    (hp : s.phase ≠ .new ∧ s.phase ≠ .starting) :
+    Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.ok .completed)) none :=
+  (Act.tell _ rfl ⟨by simp, fun _ => hp, by simp⟩).one
+
+/-- `Ignored` answers the interrupt that the input brought. -/
+theorem walk_ignored {op : Nat} {ms : List Msg} {b : Option Nat} (hi : i.isInterrupt = true)
+    (ht : i.ticket = some op) :
+    Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.ok .ignored)) none :=
+  (Act.tell _ rfl ⟨by simp, by simp, fun _ => ⟨hi, ht⟩⟩).one
 
 theorem walk_abort {cause : Cause} (hc : s.Halts cause) : Acts i 0 0 s none (s.abort cause) none :=
   ((Act.abortOp cause hc).one.then (Act.abortSamples (s := s.abortOp cause) cause hc).one).then
@@ -75,7 +88,9 @@ theorem walk_interruptWork {op : Nat} {note : Option Msg} {b : Option Nat}
     Acts i 0 0 s (some ⟨op, note.toList, q, b⟩) (s.interruptWork ⟨op, note⟩) none := by
   unfold interruptWork
   split
-  · exact walk_tell rfl rfl
+  · have : i.isInterrupt = true ∧ i.ticket = some op := by
+      rcases hi with ⟨rfl, -⟩ | ⟨_, rfl, -⟩ <;> exact ⟨rfl, rfl⟩
+    exact walk_ignored this.1 this.2
   · exact (Act.interrupt (h := ⟨op, _, q, b⟩) hi (by simp_all) h1 h2 h3 h4 rfl
       h5).one.then
       (Act.abortCalls _ (.inl (.inr ⟨rfl, .inr (by cases s.op <;> rfl)⟩))).one
@@ -89,11 +104,11 @@ theorem walk_interruptDelivery (k : Sound s) {op delivery : Nat} {note : Option 
     Acts i 0 0 s (some ⟨op, note.toList, q, b⟩) (s.interruptDelivery op delivery note) none := by
   unfold interruptDelivery
   split
-  · exact walk_tell rfl rfl
+  · exact walk_tell rfl
   split
-  · exact walk_tell rfl rfl
+  · exact walk_tell rfl
   split
-  · exact walk_tell rfl rfl
+  · exact walk_ignored (by rw [hi]; rfl) (by rw [hi]; rfl)
   rename_i h1 h2 h3
   simp only [not_or, Decidable.not_not, not_le, not_lt] at h2 h3
   have h4 := k.rested
@@ -108,12 +123,12 @@ theorem walk_interruptDelivery (k : Sound s) {op delivery : Nat} {note : Option 
 
 /-! ### The inbox -/
 
-theorem walk_deliver : Acts i 1 0 s none s.deliver none := by
+theorem walk_deliver (hi : i = .deliver) : Acts i 1 0 s none s.deliver none := by
   by_cases h : s.inboxClosed ∨ s.queued = maxDelivery
   · simpa only [deliver, h, ite_true] using (Act.refused _).one
   · rw [deliver_eq s h]
     simp only [not_or, Bool.not_eq_true] at h
-    exact (Act.deliver h.1 h.2).one
+    exact (Act.deliver hi h.1 h.2).one
 
 theorem walk_closeInbox (hi : i = .closeInbox) : Acts i 0 0 s none s.closeInbox none := by
   unfold closeInbox
@@ -193,17 +208,17 @@ theorem walk_receiveQueued {op : Nat} {ms : List Msg} {b : Option Nat} {how : Re
       split <;> rfl
   split
   · split
-    · exact Act.wake.one.then (walk_closed (by
+    · exact Act.wake.one.then (walk_closed (by rw [hi]; rfl) (by
         simp [Missed, wake, keepsInterrupt] at hm ⊢; exact hm))
-    · exact walk_closed hm
+    · exact walk_closed (by rw [hi]; rfl) hm
   split
-  · exact walk_tell rfl rfl
+  · exact walk_tell rfl
   · rename_i h1 h2 h3
     exact (Act.wait (h := ⟨op, ms, q, b⟩) how hi hp (hf h3).1 (hf h3).2
       (.inl ⟨h1, by simpa using h2, h3⟩)).one
 
 theorem walk_report (k : Sound s) {op : Nat} {ms : List Msg} {b : Option Nat} {text : Bool}
-    (hd : i.drops = false) (hp : s.phase = .running) (hf : s.failed = false)
+    (hd : i.reports = true) (hp : s.phase = .running) (hf : s.failed = false)
     (hs : s.stop = none) (ho : s.op = .none)
     (hi : s.interrupt.isSome) (ht : text = true → s.history.opened = [] ∧
         s.history.turns ≠ maxTurns)
@@ -233,16 +248,16 @@ theorem walk_receive {op : Nat} {ms : List Msg} {how : Receive}
     unfold refuses at he
     split at he
     · cases he
-      exact walk_closed fun hm => ‹s.phase ≠ .running› hm.2.1
+      exact walk_closed (by rw [hi]; rfl) fun hm => ‹s.phase ≠ .running› hm.2.1
     split at he
     · simp at he
     split at he
     · cases he
-      exact walk_tell rfl rfl
+      exact walk_tell rfl
     · cases hs : s.stop <;> simp only [hs, Option.map_none, Option.map_some, reduceCtorEq,
         Option.some.injEq] at he
       subst he
-      exact walk_tell rfl rfl
+      exact walk_tell rfl
   rename_i he
   obtain ⟨hp, hf⟩ := hr he
   split
@@ -259,7 +274,7 @@ theorem walk_receive {op : Nat} {ms : List Msg} {how : Receive}
         (.inr ⟨rfl, by simpa using h1, h2⟩)).one
     · simp only [h1, h2, ite_true, Bool.false_eq_true, ite_false]
       exact (Act.rest hp (by simpa using h1) (by simpa using h2)
-        (by rintro x ⟨⟩; exact hw ▸ hi)).one.then
+        (by rintro x ⟨⟩; exact hw ▸ hi) (.inl rfl)).one.then
         (walk_receiveQueued hi hp (fun _ => hf) fun hm => by
           have := hm.2.2.2
           simp [rest, forgetInterrupt, keepsInterrupt] at this)

@@ -1,0 +1,8 @@
+{
+  "agents": [{"policy": {"Moves": [{"Receive": 50}]}}],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached", "elsewhere": true}}, {"Resume": {"agent": 0}}],
+    [{"Wait": 10}, {"CloseInbox": {"Agent": 0}}]
+  ],
+  "faults": {"Listed": {"load a0 0": {"Slow": [0, 100]}}}
+}

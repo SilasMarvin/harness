@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -19,17 +20,21 @@ use futures::future::Abortable;
 use futures::future::Either;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::CancelCause;
 use harness_core::Content;
 use harness_core::DeliveryId;
 use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::Event;
+use harness_core::Events;
 use harness_core::Harness;
 use harness_core::InboxReservation;
 use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::RedactedThinking;
 use harness_core::StopReason;
+use harness_core::Thinking;
 use harness_core::ToolUse;
 use harness_core::text_content;
 use serde_json::Value;
@@ -57,6 +62,9 @@ const MOST_AGENTS: u32 = 12;
 
 /// The capacity of a subscription that cannot hold what a run emits.
 pub const SMALL: usize = 4;
+
+/// The queue of a subscription that is to miss nothing.
+pub const ROOM: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
 
 /// Something seen, when, and since which start of the process.
 #[derive(Clone, Debug)]
@@ -133,11 +141,23 @@ pub enum What {
         agent: AgentId,
         call: u64,
     },
+    /// The policy is about to make a request that lets the model call only these tools.
+    Offering {
+        agent: AgentId,
+        tools: Vec<String>,
+    },
     /// The provider is called.
     ModelCall {
         agent: AgentId,
+        /// The number that the text of its reply holds.
+        answer: u64,
         messages: Vec<Arc<Message>>,
         tools: Vec<String>,
+    },
+    /// The provider refuses a request that sends back reasoning it bound to something else.
+    RefusedReasoning {
+        agent: AgentId,
+        why: String,
     },
     /// A stream yields a provider's error.
     StreamFailed {
@@ -348,6 +368,13 @@ pub enum What {
         settled: bool,
         agents: Vec<AgentId>,
     },
+    /// The model's tool uses whose calls the cancelled agent was reported to start after the
+    /// cancel seen at `stop` had returned.
+    StartedAfter {
+        stop: usize,
+        agent: AgentId,
+        tool_uses: Vec<String>,
+    },
     Sending {
         runtime: usize,
         token: String,
@@ -513,6 +540,7 @@ pub struct Live {
     /// The latest reply's stop reason, and whether it ends the history.
     pub last: Option<(StopReason, bool)>,
     pub interrupted: bool,
+    pub inbox_closed: bool,
 }
 
 /// One record of the simulated journal.
@@ -544,12 +572,14 @@ pub struct Runtime {
     pub endpoint: Arc<Endpoint>,
     pub journal: Weak<SimJournal>,
     down: bool,
+    /// For each cancel, where it was seen, the agent and a subscription made when it returned.
+    pub cancelled: Vec<(usize, AgentId, Events)>,
 }
 
 impl Runtime {
     pub fn new(harness: Arc<Owned>, endpoint: Arc<Endpoint>, journal: Weak<SimJournal>) -> Self {
         let used = Arc::downgrade(&harness);
-        Self { harness: Some(harness), used, endpoint, journal, down: false }
+        Self { harness: Some(harness), used, endpoint, journal, down: false, cancelled: Vec::new() }
     }
 }
 
@@ -847,6 +877,10 @@ impl World {
         if !ok {
             return;
         }
+        if let Some(harness) = self.harness(runtime) {
+            let events = quiet(|| harness.subscribe(ROOM));
+            self.with(|w| w.runtimes[runtime].cancelled.push((stop, agent, events)));
+        }
         let tokens = self.with(|w| w.tokens.clone());
         let left = self.uncancelled(stop, false, tokens);
         if !left.is_empty() {
@@ -1134,6 +1168,10 @@ pub fn message(message: &Message) -> String {
             parts.push(format!("result {}={text:?}", result.id));
         } else if let Some(text) = block.as_text() {
             parts.push(format!("{:?}", text.text));
+        } else if let Block::Thinking(Thinking { signature: Some(signed), .. })
+        | Block::RedactedThinking(RedactedThinking { data: signed }) = block
+        {
+            parts.push(format!("reasoning {}", &signed[..signed.len().min(4)]));
         }
     }
     format!("{:?}[{}]", message.role, parts.join(", ")).to_lowercase()
@@ -1207,6 +1245,9 @@ impl What {
             What::LayerStarted { agent, call } => {
                 format!("layer   {} call {call}", name(agent))
             }
+            What::RefusedReasoning { agent, why } => {
+                format!("model   {} refuses: {why}", name(agent))
+            }
             What::StreamFailed { agent } => format!("stream  {} yields an error", name(agent)),
             What::Streamed { agent, text } => format!("stream  {}: {text:?}", name(agent)),
             What::Invoked { agent, result, .. } => {
@@ -1224,6 +1265,9 @@ impl What {
                 let agents: Vec<_> = agents.iter().map(name).collect();
                 let when = if *settled { "leaves" } else { "left" };
                 format!("cancel #{stop} {when} running: {agents:?}")
+            }
+            What::StartedAfter { stop, agent, tool_uses } => {
+                format!("after cancel #{stop}, {} started {tool_uses:?}", name(agent))
             }
             What::Joined { agent, result, .. } => match result {
                 Ok(answer) => format!("joined  {}: {}", name(agent), message(answer)),
@@ -1256,6 +1300,7 @@ impl What {
             What::Lagging { runtime, events } => {
                 format!("a small subscription of runtime {runtime} yielded {} events", events.len())
             }
+            What::Offering { agent, tools } => format!("{} offers {tools:?}", name(agent)),
             What::ModelCall { agent, messages, .. } => {
                 format!("model   {} called with {}", name(agent), brief(messages))
             }

@@ -200,7 +200,7 @@ theorem returned (f : Fit past (View.state past g out) none 3) :
         simp [kernel.write.State.returned_loop1.body, hn, kernel.tell, hp]) g1.samples o2 (by omega)
   have l6 := congrArg List.length h6
   simp only [List.length_append, List.length_map] at l6
-  obtain ⟨o4, h7, h8⟩ := push_vec (fun x : U64 => .Reply x (.Err .Dropped))
+  obtain ⟨o4, h7, h8⟩ := push_vec (fun x : U64 => .Reply x (.Err .Closed))
     (body := fun (it, w) => kernel.write.State.returned_loop2.body it w)
     (by intro it w hn; simp [kernel.write.State.returned_loop2.body, hn])
     (by intro it it' w w' x hn hp

@@ -263,7 +263,7 @@ def leave (s : State) : State :=
     log := s.log ++ ((s.waits.map fun w => .effect (.reply w.op (.error .closed))) ++
       (s.pending.filter (!·.dropped)).map (fun p => .effect (.reply p.op (.error .dropped))) ++
       s.samples.map (fun x => .effect (.reply x.op (.error .dropped))) ++
-      s.telling.map (fun op => .effect (.reply op (.error .dropped))) ++
+      s.telling.map (fun op => .effect (.reply op (.error .closed))) ++
       if s.dropped then [] else s.op.ticket.toList.map fun op =>
           .effect (.reply op (.error .dropped))) }
 
@@ -332,10 +332,6 @@ def Error.isClosed : Error → Bool
   | .closed => true
   | _ => false
 
-def Reply.isClosed : Reply → Bool
-  | .error e => e.isClosed
-  | _ => false
-
 /-- An answer with nothing to it: the actions that give the others say when. -/
 def Reply.plain : Reply → Bool
   | .ok .reported | .ok .ready | .ok (.took _) | .error .interrupted => false
@@ -346,24 +342,65 @@ pending. -/
 def State.Missed (i : Input) (s : State) (op : Nat) : Prop :=
   i = .receive op .ready ∧ s.phase = .running ∧ s.isEngaged = false ∧ s.keepsInterrupt = true
 
+/-- The input is an interrupt. -/
+def Input.isInterrupt : Input → Bool
+  | .interrupt _ _ | .interruptDelivery _ _ _ => true
+  | _ => false
+
+/-- The answers that say something of the agent or of an interrupt. The actions that give them say
+when. -/
+def Reply.bare : Reply → Bool
+  | .ok .completed | .ok .ignored | .error .closed => false
+  | r => r.plain
+
+/-- When the ticket in hand may get the answer `r`. -/
+structure State.May (i : Input) (s : State) (op : Nat) (r : Reply) : Prop where
+  closed : r = .error .closed → i.ticket = some op ∧ ¬ s.Missed i op
+  completed : r = .ok .completed → s.phase ≠ .new ∧ s.phase ≠ .starting
+  ignored : r = .ok .ignored → i.isInterrupt = true ∧ i.ticket = some op
+
+theorem Reply.bare_plain {r : Reply} (h : r.bare = true) : r.plain = true := by
+  unfold Reply.bare at h
+  split at h <;> first | exact h | simp at h
+
+theorem State.May.bare {i : Input} {s : State} {op : Nat} {r : Reply} (h : r.bare = true) :
+    s.May i op r := by
+  constructor <;> rintro rfl <;> simp [Reply.bare] at h
+
+/-- The chain of the operation or sample `op` ended. -/
+def Input.ends (op : Nat) : Input → Prop
+  | .contextEnded other _ | .modelEnded other _ _ => other = op
+  | _ => False
+
 /-- The kernel goes on with its work after any input. The actions of that name the input `.deliver`,
 or `.childrenClosed` where none of them hands the journal a write. -/
 def Input.goesOn : Input → Bool
   | .deliver | .childrenClosed => true
   | _ => false
 
+/-- An operation may learn of an interrupt: its chain ended, or the kernel goes on with its work. -/
+def Input.reports : Input → Bool
+  | .contextEnded _ _ | .modelEnded _ _ _ => true
+  | i => i.goesOn
+
 /-- The policy no longer waits for an operation, or for any. -/
 def Input.drops : Input → Bool
   | .drop _ | .returned => true
   | _ => false
 
-theorem Input.goesOn_drops {i : Input} (h : i.goesOn = true) : i.drops = false := by
-  cases i <;> simp [Input.goesOn, Input.drops] at h ⊢
+theorem Input.goesOn_reports {i : Input} (h : i.goesOn = true) : i.reports = true := by
+  cases i <;> simp [Input.goesOn, Input.reports] at h ⊢
+
+theorem Input.reports_drops {i : Input} (h : i.reports = true) : i.drops = false := by
+  cases i <;> simp [Input.goesOn, Input.reports, Input.drops] at h ⊢
+
+theorem Input.reports_ticket {i : Input} (h : i.reports = true) : i.ticket = none := by
+  cases i <;> simp [Input.goesOn, Input.reports, Input.ticket] at h ⊢
 
 inductive Act (i : Input) : Nat → Nat → State → Option Held → State → Option Held → Prop
   -- Answers
   | tell {s : State} {h : Held} (r : Reply) : r.plain = true →
-    (r = .error .closed → ¬ s.Missed i h.op) →
+    s.May i h.op r →
     Act i 0 0 s (some h) (s.tell h.op r) none
   | refused {s : State} (e : Error) : Act i 1 0 s none (s.say (.refused e)) none
   -- Starts
@@ -385,7 +422,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     Act i 0 0 s none
       (({ s with resume := none } : State).enqueue (resumeItems r) (.resumed r.op)) none
   -- The inbox
-  | deliver {s : State} : s.inboxClosed = false → s.queued ≠ maxDelivery →
+  | deliver {s : State} : i = .deliver → s.inboxClosed = false → s.queued ≠ maxDelivery →
     Act i 1 0 s none { s with
       queued := s.queued + 1
       waits := []
@@ -407,10 +444,11 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       if s.resting ∧ how = .ready then [h.op] else [] } : State).tell h.op (.ok .ready)) none
   | rest {s : State} {h : Option Held} : s.phase = .running → s.isEngaged = false →
     s.keepsInterrupt = false → (∀ x, h = some x → i = .receive x.op .ready) →
+    h.isSome ∨ i.goesOn = true ∧ s.waitsForInput = true →
     Act i 0 0 s h s.rest h
   | wake {s : State} {h : Option Held} : Act i 0 0 s h s.wake h
   /-- A wait for input is to learn of an interrupt. -/
-  | takeWait {s : State} {w : Wait} {rest : List Wait} : s.waits = w :: rest →
+  | takeWait {s : State} {w : Wait} {rest : List Wait} : i.goesOn = true → s.waits = w :: rest →
     s.phase = .running → s.inboxClosed = true →
     s.interrupt.isSome ∧ s.op = .none ∨ (∃ x, s.op = .reporting x) →
     Act i 0 0 s none { s with waits := rest } (some ⟨w.op, [], none, none⟩)
@@ -471,7 +509,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     Act i 1 0 s (some (Pending.held ⟨op, request, false⟩))
       { s.wake with pending := s.pending ++ [⟨op, request, false⟩] } none
   /-- The oldest pending operation begins. -/
-  | next {s : State} {p : Pending} {rest : List Pending} : s.pending = p :: rest →
+  | next {s : State} {p : Pending} {rest : List Pending} : i.goesOn = true → s.pending = p :: rest →
     p.dropped = false → s.Free p.request →
     Act i 0 0 s none { s with
       pending := rest, landed := none, stepping := decide (p.request = .step) } (some p.held)
@@ -497,7 +535,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       s.interrupt = none →
     s.Free .sample → s.landed = none → s.Unasked h.op →
     Act i 0 0 s (some h) (s.startSample h.op) none
-  | startDispatch {s : State} {h : Held} (max : Nat) : h.request = some (.dispatch max) →
+  | startDispatch {s : State} {h : Held} (max : Nat) : i.goesOn = true →
+      h.request = some (.dispatch max) →
       s.resting = false → s.phase = .running → s.failed = false →
     s.Free (.dispatch max) → s.landed = none → s.history.opened ≠ [] →
     Act i 0 0 s (some h) { s with op := .dispatch h.op max } none
@@ -511,11 +550,12 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     Act i 2 0 s none { s with op := .none } (some ⟨op, messages, none, none⟩)
   /-- After a stop, only what was still pending writes. -/
   | writeLast {s : State} {h : Held} {items : List Item} {landed : Bool} :
+      h.request.isSome ∧ i.goesOn = true ∨ i.ends h.op →
       s.resting = false → s.stop = none ∨ h.request.isSome ∧ landed = false → s.phase = .running →
       s.failed = false →
     s.op = .none → s.samples = [] → s.landed = none → Checked s h items landed →
     Act i 0 0 s (some h) (s.writeLast h.op items (.ok .completed) landed) none
-  | report {s : State} {h : Held} {interrupt : Interrupt} (text : Bool) : i.drops = false →
+  | report {s : State} {h : Held} {interrupt : Interrupt} (text : Bool) : i.reports = true →
     s.phase = .running →
     s.failed = false → s.stop = none → s.op = .none → s.dropped = false →
     s.interrupt = some interrupt →
@@ -536,18 +576,18 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
     Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ x.op) }
       (some ⟨x.op, messages, none, x.by_⟩)
   /-- One more is to learn of the interrupt that is being reported. -/
-  | tellAlso {s : State} {h : Held} {x : Nat} : i.drops = false → s.phase = .running →
+  | tellAlso {s : State} {h : Held} {x : Nat} : i.reports = true → s.phase = .running →
     s.failed = false →
     s.stop = none → s.op = .reporting x →
     h.by_ = none ∧ s.interrupt = none ∧ s.telling ≠ [] ∨ h.by_ = some x →
     Act i 0 0 s (some h) { s with telling := s.telling ++ [h.op] } none
   /-- The interrupt that cut the sample was reported before. -/
-  | tellLate {s : State} {h : Held} {x : Nat} : i.drops = false → s.phase = .running →
+  | tellLate {s : State} {h : Held} {x : Nat} : i.reports = true → s.phase = .running →
     s.failed = false →
     s.stop = none → h.by_ = some x → s.interrupt.map (·.op) ≠ some x → s.op ≠ .reporting x →
     Act i 0 0 s (some h) (({ s with untold := St.without s.untold x } : State).tell h.op
       (.error .interrupted)) none
-  | recordSample {s : State} {h : Held} : s.resting = false → s.phase = .running →
+  | recordSample {s : State} {h : Held} : i.ends h.op → s.resting = false → s.phase = .running →
     s.failed = false → s.stop = none → s.op = .none → s.landed = none → s.interrupt = none →
     s.Unasked h.op →
     Act i 1 0 s (some h) (({ s with
@@ -602,6 +642,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       State).enqueue [⟨results [id], source⟩] (.call id none)).forgetCalls none
   | park {s : State} {h : Held} {dispatch id max : Nat} {call : Call}
     {before after : List Call} :
+    i = .park h.op dispatch id →
     s.keepParked = true → s.op = .dispatch dispatch max → s.calls = before ++ call :: after →
     call.id = id → call.ended = false →
     call.cut = false → call.waiting = false → call.parked = false →
@@ -610,6 +651,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       State).enqueue [agent (.parked id)] (.call id (some h.op))) none
   | parkAgain {s : State} {h : Held} {dispatch id max : Nat} {call : Call}
     {before after : List Call} :
+    i = .park h.op dispatch id →
     s.keepParked = true → s.op = .dispatch dispatch max → s.calls = before ++ call :: after →
     call.id = id → call.ended = false →
     call.cut = false → call.waiting = false → call.parked = true →
@@ -617,6 +659,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       State).tell h.op (.ok .completed)) none
   | unpark {s : State} {h : Held} {dispatch id max : Nat} {call : Call}
     {before after : List Call} :
+    i = .unpark h.op dispatch id →
     s.op = .dispatch dispatch max → s.calls = before ++ call :: after → call.id = id →
     call.ended = false →
     call.cut = false → call.waiting = true →

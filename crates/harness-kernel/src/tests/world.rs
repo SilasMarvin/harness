@@ -261,10 +261,10 @@ impl World {
         for effect in &effects {
             let Effect::Reply { op, reply } = effect else { continue };
             let asked = before.asked.get(op).map(|asked| &asked.want);
-            // A wait on a closed inbox may be there for the report of an interrupt.
-            let waits = before.closed && asked == Some(&Want::Receive(Receive::Ready));
+            // One that is there for the report of an interrupt is told what the waits there are.
             let left = input == Input::Returned
-                && (matches!(asked, Some(Want::Op(_))) || waits && *reply != Err(Error::Closed));
+                && matches!(asked, Some(Want::Op(_)))
+                && *reply != Err(Error::Closed);
             let dropped = left || input == Input::Drop(*op);
             ensure!(
                 (*reply == Err(Error::Dropped)) == dropped,
@@ -956,6 +956,8 @@ impl World {
                 ensure!(self.failed && !self.refused, "a journal error without one: {asked:?}");
             }
             (_, Err(Error::Dropped)) => {}
+            // The policy has dropped what it waited for.
+            (Want::Op(_), Err(Error::Closed)) if self.returned => {}
             (Want::Interrupt, Ok(Outcome::Reported)) => {
                 ensure!(self.reports() > asked.reports, "{op} reported, and not journaled");
                 self.reported = op;

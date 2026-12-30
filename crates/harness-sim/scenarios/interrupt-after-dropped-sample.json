@@ -1,0 +1,16 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {"Beside": {"op": "Sample", "give_up": 15, "each": [["Record"], [{"Interrupt": {"to": "Me", "note": "Text"}}]]}},
+          {"Beside": {"op": "Dispatch", "give_up": 10, "each": [[{"Interrupt": {"to": "Me", "note": "Text"}}]]}},
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}]],
+  "append_takes": 100,
+  "faults": {"Listed": {"model a0 0": {"Slow": [20, 0]}}}
+}

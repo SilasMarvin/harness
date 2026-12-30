@@ -30,7 +30,6 @@ use crate::driver::ROOT;
 use crate::driver::ScopeId;
 use crate::driver::answer;
 use crate::driver::checked_value;
-use crate::driver::start_pump;
 use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
@@ -385,10 +384,12 @@ impl Cx {
     /// [`Error::TimedOut`] once `timeout` expires, [`Error::Cancelled`] if this agent is
     /// cancelled, and [`Error::Closed`] if this agent finishes first. A reply that arrives after
     /// the request failed is refused, and its sender's `reply` fails with
-    /// [`Error::RequestWithdrawn`]. Fails at once with [`Error::RequestToSelf`] when `to` is this
-    /// agent, with [`Error::RequestCycle`] when it would close a cycle of waiting agents, as that
-    /// error defines waiting, and with [`Error::Failed`] for content that nests more than 127
-    /// levels deep.
+    /// [`Error::RequestWithdrawn`]. Fails at once, sending nothing, with [`Error::RequestToSelf`]
+    /// when `to` is this agent, with [`Error::Closed`] once this agent has finished, with
+    /// [`Error::Unreachable`] when nothing at `to` accepts deliveries, with
+    /// [`Error::RequestCycle`] when it would close a cycle of waiting agents, as that error
+    /// defines waiting, and with [`Error::Failed`] for content that nests more than 127 levels
+    /// deep.
     pub async fn request(
         &self,
         to: AgentId,
@@ -421,11 +422,11 @@ impl Cx {
     }
 
     /// Wait until this agent's inbox holds a delivery, consuming nothing. Fails with
-    /// [`Error::Closed`] once the inbox is closed and drained, and with [`Error::Cancelled`] if
-    /// this agent is cancelled first. Through the agent's own `Cx`, as its policy holds, it is a
-    /// wait for input and fails with [`Error::Interrupted`] as
-    /// [`Session::recv`](crate::Session::recv) does. The session's history shows the note of that
-    /// interrupt once an async method of the session returns, so the first
+    /// [`Error::Closed`] once the inbox is closed and drained or the agent's policy has returned,
+    /// and with [`Error::Cancelled`] if this agent is cancelled first. Through the agent's own
+    /// `Cx`, as its policy holds, it is a wait for input and fails with [`Error::Interrupted`]
+    /// as [`Session::recv`](crate::Session::recv) does. The session's history shows the note of
+    /// that interrupt once an async method of the session returns, so the first
     /// [`checkpoint_context`](crate::Session::checkpoint_context) after it may be refused with
     /// [`Error::StaleCheckpoint`]. Cancel-safe.
     ///
@@ -456,14 +457,12 @@ impl Cx {
     ///
     /// Fails with [`Error::Serde`] if `event` cannot be represented as JSON, or its JSON nests more
     /// than 127 levels deep, and with [`Error::Closed`] once the agent has finished: its policy has
-    /// returned, and so have the calls and sub-agents it started.
+    /// returned, and so have the calls and sub-agents it started. An agent made by
+    /// [`for_test`](Self::for_test) never finishes, and this fails so once a shutdown of the
+    /// harness has begun.
     pub async fn record<E: CustomEvent>(&self, event: &E) -> Result<()> {
         let body = Body::Event(self.custom(event, true)?);
-        let driver = &self.inner.driver;
-        let recorded = driver.ask(Asked::Record, vec![body], |op, _| Input::Record { op });
-        // An agent made by `for_test` has a pump only while it records.
-        start_pump(driver);
-        recorded.await.map(drop)
+        self.inner.driver.record(body)?.await.map(drop)
     }
 
     /// Run `wait`, a wait for something outside the agent, such as a person's approval, with the

@@ -156,7 +156,7 @@ theorem begin_next {x : kernel.Pending} {ps : List Pending}
       simp only [state_phase] at this
       cases h : g.phase <;> simp [h] at this ⊢
     have f1 := f.free (Act.one (Act.next (i := .deliver) (p := View.pending ⟨op, request, false⟩)
-      (rest := ps) (by simp [hq]) rfl free))
+      (rest := ps) rfl (by simp [hq]) rfl free))
     obtain ⟨g', o', h3, h4⟩ := begin (past := past) (g := g) (out := out) op request
       (messages := (View.pending ⟨op, request, false⟩).held.messages) ⟨ps, by simp [hq], f1⟩
       (f.good.sound.awake_waiting (p := View.pending ⟨op, request, false⟩) (by simp) rfl) hp free
@@ -263,7 +263,7 @@ theorem advance (f : Fit past (View.state past g out) none 5)
           obtain ⟨g6, o6, h12, h13⟩ := rest (past := past) (f5.small.le (by omega))
           refine ⟨g6, o6, by simp [h12], by simp [h13], ?_⟩
           have hp := f5.good.sound.waited fun h => by rw [waitsForInput, h] at hw; simp at hw
-          have := f5.free (Act.one (Act.rest (i := .deliver) hp he hk (by simp)))
+          have := f5.free (Act.one (Act.rest (i := .deliver) hp he hk (by simp) (.inr ⟨rfl, hw⟩)))
           rw [← h13] at this
           exact this.small.le (by omega)
   unfold kernel.write.State.advance State.advance

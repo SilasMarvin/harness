@@ -218,7 +218,10 @@ impl<'de> Deserialize<'de> for Event {
 ///
 /// An agent's [`AgentFinished`] is the last event of its run: nothing of the agent is sent after
 /// it, whatever still holds its [`Cx`](crate::Cx). The events of a later run of it, once it is
-/// resumed, begin with an [`AgentSpawned`].
+/// resumed, begin with an [`AgentSpawned`]. The one event outside any run is a
+/// [`DeliveryDropped`]: all that a resume or [`abandon`](crate::Harness::abandon) which fails, or a
+/// dropped [`InboxReservation`](crate::InboxReservation), publishes is one for each delivery that
+/// was sent to it.
 pub struct Events {
     queue: Arc<Queue>,
 }
