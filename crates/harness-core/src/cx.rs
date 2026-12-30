@@ -287,8 +287,10 @@ impl Cx {
     /// what a hand-written waker does when a token wakes it is limited:
     ///
     /// - If it polls its task on the spot, that may use the token it waited on, and call into core,
-    ///   for a new token too. It deadlocks if it drops another token of the same call given out
-    ///   before, or uses one in any other way.
+    ///   for a new token too. It may deadlock if it drops any other token that core gave out
+    ///   before, or uses one in any other way: always if that is of the same call, and if it is of
+    ///   another call or agent, where a waker of that one's does the same to a token of this one's
+    ///   as both are cancelled.
     /// - It must not panic: the other tokens of the call may then never be cancelled, and dropping
     ///   one of those may panic.
     pub fn cancel_token(&self) -> CancellationToken {
