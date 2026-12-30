@@ -17,9 +17,12 @@ use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Lifetime;
 use harness_core::Limit;
+use harness_core::Message;
 use harness_core::NoopJournal;
 use harness_core::Outcome;
+use harness_core::Policy;
 use harness_core::Role;
+use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
@@ -580,6 +583,40 @@ async fn a_budget_rebuilt_from_the_journal_rejects_after_restart() {
         "got: {result:?}"
     );
     assert_eq!(provider.calls(), 1, "80 spent before the restart admits one more call");
+    harness.shutdown().await;
+}
+
+/// Draws two replies and appends the second.
+struct SecondOfTwo;
+
+#[async_trait]
+impl Policy for SecondOfTwo {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SecondOfTwo".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        session.sample(request.clone()).await?;
+        let drawn = session.sample(request).await?;
+        let message = drawn.message.clone();
+        session.append_reply(drawn).await?;
+        Ok(message)
+    }
+}
+
+#[tokio::test]
+async fn a_budget_rebuilt_from_the_journal_counts_a_drawn_reply_that_was_appended_once() {
+    let journal = Arc::new(MemoryJournal::new());
+    let budget = Arc::new(Budget::new());
+    let harness = Harness::builder(journal.clone()).layer_model(budget.clone()).build();
+    let drawn = ["a", "b"].map(|text| Step::text(text).usage(usage(30, 10)));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(drawn)), Arc::new(SecondOfTwo));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(budget.tokens_spent(), 80);
+    assert_eq!(handle.usage().tokens.total(), 80);
+    assert_eq!(spent(journal.as_ref()).await, 80);
     harness.shutdown().await;
 }
 

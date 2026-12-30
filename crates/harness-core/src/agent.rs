@@ -162,8 +162,9 @@ impl AgentHandle {
 
     /// Cancel the agent and its descendants. When this returns, each of them that was running has
     /// been told, and the [tokens](crate::Cx::cancel_token) of its [`Cx`](crate::Cx) and of its
-    /// calls in progress are cancelled, whoever else was stopping it. Only a waker that such a
-    /// token wakes does not wait here for tokens that another is cancelling.
+    /// calls in progress are cancelled, whoever else was stopping it: this waits for the wakers
+    /// that another is running to cancel them, so hold no lock here that such a waker takes. Only a
+    /// waker that such a token wakes does not wait here for tokens that another is cancelling.
     pub fn cancel(&self) {
         self.driver.cancel();
     }
@@ -237,7 +238,8 @@ impl AgentHandle {
     }
 
     /// What the agent's model calls have used since it was spawned or resumed: every call through
-    /// its session that returned a reply, appended or sampled, and not its sub-agents' calls, which
+    /// its session that returned a reply, appended or sampled, once, and every reply made elsewhere
+    /// that [`append_reply`](crate::Session::append_reply) counts. Not its sub-agents' calls, which
     /// [`usage_with_descendants`](Self::usage_with_descendants) adds. Once [`join`](Self::join)
     /// has returned, the total.
     pub fn usage(&self) -> AgentUsage {

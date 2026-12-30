@@ -1,0 +1,15 @@
+{
+  "agents": [
+    {
+      "policy": {"Moves": [
+        "SampleThenAppend", "Step",
+        {"Beside": {"op": "SampleThenAppend", "each": [["Record"]]}}
+      ]},
+      "replies": [{"calls": [{"acts": [{"Wait": 5}]}]}]
+    }
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 5},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}}]
+  ]
+}

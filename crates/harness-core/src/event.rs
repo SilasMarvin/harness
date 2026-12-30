@@ -209,6 +209,11 @@ pub struct MessageAppended {
     /// Why the model stopped, for a message a model call produced; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<StopReason>,
+    /// Whether `usage` was counted before, so that it is not added to what has been used: the
+    /// message is a reply that a session had returned and
+    /// [`Session::append_reply`](crate::Session::append_reply) appended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub counted: bool,
 }
 
 /// Durable: an interrupt stopped the agent's work, which a session call or a wait then reports

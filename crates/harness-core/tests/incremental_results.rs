@@ -189,6 +189,7 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
             message: Arc::new(message),
             usage: None,
             stop: None,
+            counted: false,
         }))
     }));
     journal.append(&events).await.unwrap();

@@ -14,6 +14,7 @@ use harness_core::Message;
 use harness_core::Record;
 use harness_core::Role;
 use harness_core::StopReason;
+use harness_core::Usage;
 use harness_core::without_bound_thinking;
 use serde::Deserialize;
 use serde::Serialize;
@@ -27,6 +28,7 @@ use crate::plan::Micros;
 use crate::plan::Move;
 use crate::plan::Plan;
 use crate::plan::PolicyPlan;
+use crate::policy::DRAWN;
 use crate::policy::ELSEWHERE;
 use crate::policy::REFUSED_PUSH;
 use crate::policy::TRY;
@@ -90,7 +92,7 @@ struct Replayed {
     history: Vec<Arc<Message>>,
     sources: Vec<Source>,
     turn: u32,
-    last: Option<(StopReason, bool)>,
+    last: Option<(StopReason, Usage, bool)>,
     interrupted: bool,
     /// The first rule its history ever broke, how that message came in, and the append it was in.
     broken: Option<(String, usize)>,
@@ -128,11 +130,11 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
                 if message.role == Role::Assistant {
                     state.turn += 1;
                 }
-                if let Some((_, ends)) = &mut state.last {
+                if let Some((.., ends)) = &mut state.last {
                     *ends = false;
                 }
                 if let Some(stop) = &appended.stop {
-                    state.last = Some((stop.clone(), true));
+                    state.last = Some((stop.clone(), appended.usage.unwrap_or_default(), true));
                 }
                 state.history.push(message.clone());
                 state.sources.push(source);
@@ -140,7 +142,8 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
             }
             Event::ContextCheckpoint(checkpoint) => {
                 state.turn = checkpoint.turn;
-                state.last = checkpoint.last_stop.clone().map(|stop| (stop, true));
+                let usage = checkpoint.last_usage.unwrap_or_default();
+                state.last = checkpoint.last_stop.clone().map(|stop| (stop, usage, true));
                 state.interrupted = checkpoint.interrupted;
                 state.history = checkpoint.messages.clone();
                 state.sources = vec![Source::Checkpoint; state.history.len()];
@@ -174,9 +177,14 @@ impl Replayed {
     }
 }
 
-/// Whether `message` is a reply that the simulator's policy did not get from its model.
+/// Whether `message` is a reply that the simulator's policy appended with `append_reply`.
 fn is_elsewhere(message: &Message) -> bool {
     message.role == Role::Assistant && message.text().starts_with(ELSEWHERE)
+}
+
+/// Whether `message` is one of those that the policy drew from its model.
+fn is_drawn(message: &Message) -> bool {
+    is_elsewhere(message) && message.text().starts_with(DRAWN)
 }
 
 fn texts(history: &[Arc<Message>]) -> Vec<String> {
@@ -1601,7 +1609,7 @@ impl Checker<'_> {
         else {
             return false;
         };
-        state.interrupted || state.last == Some((StopReason::Interrupted, true))
+        state.interrupted || matches!(state.last, Some((StopReason::Interrupted, _, true)))
     }
 
     /// No more interrupts are journaled than were made.

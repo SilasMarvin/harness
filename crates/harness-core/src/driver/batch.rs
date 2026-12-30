@@ -188,7 +188,9 @@ impl Inner {
             Source::Given(op) | Source::Interrupt(op) => match self.given(source)? {
                 Body::Reply { outcome, measured } => {
                     self.append_reply(&outcome, Some(outcome.usage), measured, batch);
-                    self.completed(op, &outcome, batch);
+                    if !outcome.counted {
+                        self.completed(op, &outcome, batch);
+                    }
                 }
                 Body::Message(message) => {
                     batch.add(MessageAppended {
@@ -196,6 +198,7 @@ impl Inner {
                         message: message.clone(),
                         usage: None,
                         stop: None,
+                        counted: false,
                     });
                     self.changes.push(Change::Append(message, None));
                 }
@@ -241,10 +244,12 @@ impl Inner {
             message: outcome.message.clone(),
             usage,
             stop: Some(outcome.stop.clone()),
+            counted: outcome.counted,
         });
         let measures_context = measured && outcome.usage.total() > 0;
-        let reply = LastReply { outcome: outcome.clone(), measures_context };
-        self.changes.push(Change::Append(outcome.message.clone(), Some(reply)));
+        let outcome = Outcome { counted: true, ..outcome.clone() };
+        let reply = LastReply { outcome, measures_context };
+        self.changes.push(Change::Append(reply.outcome.message.clone(), Some(reply)));
     }
 
     /// The model call that `op` made, or whose reply it brought, completed with `outcome`.
@@ -269,7 +274,13 @@ impl Inner {
         let result = ToolResult { id: id.clone(), content: content.clone(), is_error };
         let message = Arc::new(Message::tool_results(vec![result]));
         let appended = message.clone();
-        batch.add(MessageAppended { agent, message: appended, usage: None, stop: None });
+        batch.add(MessageAppended {
+            agent,
+            message: appended,
+            usage: None,
+            stop: None,
+            counted: false,
+        });
         self.changes.push(Change::Append(message, None));
         let origin = ToolCallOrigin::Model;
         batch.add(ToolCallCompleted { agent, tool_use: id, name, content, is_error, origin });
@@ -288,7 +299,13 @@ impl Inner {
         }
         let message = Arc::new(Message::tool_results(results));
         let appended = message.clone();
-        batch.add(MessageAppended { agent: self.id, message: appended, usage: None, stop: None });
+        batch.add(MessageAppended {
+            agent: self.id,
+            message: appended,
+            usage: None,
+            stop: None,
+            counted: false,
+        });
         self.changes.push(Change::Append(message, None));
         Ok(())
     }

@@ -15,6 +15,7 @@ use serde_json::Value;
 use super::Append;
 use super::Checker;
 use super::Life;
+use super::is_drawn;
 use super::is_elsewhere;
 use super::replay;
 use super::texts;
@@ -847,7 +848,9 @@ impl Checker<'_> {
         self.appends_of(life).filter(told).flat_map(|(_, append)| {
             append.events.iter().filter_map(|event| match &**event {
                 Event::ModelCallCompleted(completed) => Some(completed.usage),
-                Event::MessageAppended(m) if is_elsewhere(&m.message) => m.usage,
+                Event::MessageAppended(m) if is_elsewhere(&m.message) && !is_drawn(&m.message) => {
+                    m.usage
+                }
                 _ => None,
             })
         })
