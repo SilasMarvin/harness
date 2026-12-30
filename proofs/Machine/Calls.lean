@@ -96,7 +96,7 @@ theorem note_results {msg : Msg} (h : checkNote (some msg) = .ok ()) : msg.resul
 
 /-- What the kernel answers itself, or was given. -/
 theorem sourced_checked {x : Held} {items : List Item} {landed : Bool}
-    (c : Checked s x items landed) (b : s.Brought x) : ∀ y ∈ items, ∀ call,
+    (c : Checked i s x items landed) (b : s.Brought x) : ∀ y ∈ items, ∀ call,
       y.entry.answers call → ResultFrom s.log call y.source := by
   have given : ∀ m ∈ x.messages, ∀ call ∈ m.results, ResultFrom s.log call (.given x.op) :=
     fun m hm call hc => (b m hm).elim fun _ k => .given k.1 k.2 hc
@@ -106,7 +106,7 @@ theorem sourced_checked {x : Held} {items : List Item} {landed : Bool}
     obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hy
     exact given m hm call hc
   | checkpoint => intro y hy call hc; cases List.mem_singleton.mp hy; exact hc.elim
-  | reply hm => intro y hy call hc; cases List.mem_singleton.mp hy; exact given _ hm call hc
+  | reply _ hm => intro y hy call hc; cases List.mem_singleton.mp hy; exact given _ hm call hc
 
 theorem sourced_give {x : Held} (b : s.Brought x) : ∀ y ∈ give x.op x.messages, ∀ call,
     y.entry.answers call → ResultFrom s.log call y.source := by
@@ -183,16 +183,11 @@ theorem Sourced.act (k : Sourced s h) (q : Queued s) (hi : i ≠ .deliver → .i
       rcases hm m h with ⟨ms, rfl, h⟩ | ⟨text, rfl⟩
       · exact ⟨_, hi (by simp), .context h⟩
       · exact ⟨_, hi (by simp), .reply⟩
-    have samples : ∀ op messages, (∀ m ∈ messages, ∃ text, i = .modelEnded op (some m) text) →
-        ∀ by_, s'.Brought ⟨op, messages, none, by_⟩ := by
-      intro op messages hm by_
-      refine up _ fun m h => ?_
-      obtain ⟨text, rfl⟩ := hm m h
-      exact ⟨_, hi (by simp), .reply⟩
+    have samples : ∀ op by_, s'.Brought ⟨op, [], none, by_⟩ := by simp [Brought]
     clear up
     cases a
-    case chainEnded => intro x hx; cases hx; exact ends _ _ _ ‹_› ‹_›
-    case takeSample => intro x hx; cases hx; exact samples _ _ ‹_› _
+    case chainEnded _ _ _ hm _ ho _ => intro x hx; cases hx; exact ends _ _ _ ho hm.1
+    case takeSample => intro x hx; cases hx; exact samples _ _
     case next => intro x hx; cases hx; exact h2 _ (by simp [*])
     case dropWaiting => intro x hx; split at hx <;> cases hx; exact empty _
     all_goals first
