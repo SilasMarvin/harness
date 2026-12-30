@@ -72,8 +72,10 @@ impl Agent {
     /// [bound](crate::without_bound_thinking) to what was there, and journals the result as a
     /// [`ContextCheckpoint`](crate::event::ContextCheckpoint) before the seed; while calls it left
     /// [parked](crate::Cx::parked) are open, that waits for the first
-    /// [`Session::build_request`](crate::Session::build_request) after they are answered. An agent
-    /// resumed without instructions keeps the history's own.
+    /// [`Session::build_request`](crate::Session::build_request) after they are answered. An empty
+    /// restored history has nothing to replace: they become its first message, as in a spawn, and
+    /// the agent no longer [reads as interrupted](crate::Session::is_interrupted) if it did. An
+    /// agent resumed without instructions keeps the history's own.
     pub fn instructions(mut self, text: impl Into<String>) -> Self {
         self.instructions = Some(text.into());
         self

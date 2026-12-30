@@ -20,6 +20,7 @@ use common::provider;
 use common::waiting;
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentHandle;
@@ -715,4 +716,43 @@ impl Middleware<Spawn> for SpawnsHeld {
         self.0.hold().await;
         next.run(req).await
     }
+}
+
+/// Interrupts itself before anything is in its history, and reports whether it is interrupted.
+struct InterruptedAtFirst;
+
+#[async_trait]
+impl Policy for InterruptedAtFirst {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "InterruptedAtFirst".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        if !session.is_interrupted() && session.restored_len() == 0 {
+            session.cx().interrupt(session.cx().agent_id(), None)?;
+            assert!(matches!(session.build_request().await, Err(Error::Interrupted)));
+        }
+        Ok(Arc::new(Message::assistant(session.is_interrupted().to_string())))
+    }
+}
+
+/// `Agent::instructions`: given to an agent without a history on a resume, they are its first
+/// message, and it does not read as interrupted any more.
+#[tokio::test]
+async fn instructions_given_on_resume_to_an_agent_without_a_history_are_its_first_message() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let agent = Agent::new(provider([]), Arc::new(InterruptedAtFirst));
+    let first = harness.spawn(agent.clone()).execute().await.unwrap();
+    assert_eq!(first.join().await.unwrap().text(), "true");
+    let instructed = agent.clone().instructions("be brief");
+    for (agent, interrupted) in [(agent, "true"), (instructed, "false")] {
+        let resumed = harness.resume(first.id(), agent).execute().await.unwrap();
+        assert_eq!(resumed.join().await.unwrap().text(), interrupted);
+    }
+    assert!(checkpoints(&journal, first.id()).is_empty());
+    let records: Vec<Record> = journal.load(first.id()).try_collect().await.unwrap();
+    let history = harness_core::history(records).unwrap();
+    assert_eq!(texts(&history), [(Role::System, "be brief".into())]);
+    harness.shutdown().await;
 }
