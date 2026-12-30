@@ -22,7 +22,10 @@
 //!
 //! While a journal is open the database is several files: the database, its `-wal`, which holds
 //! the newest records, and its `-shm`. Copy or move them only when every journal is closed. WAL
-//! mode needs all of a database's processes on one machine.
+//! mode needs all of a database's processes on one machine. Two more hold no records:
+//! `<database>-turns`, an empty file every journal opens, and the directory `<database>-owners`,
+//! made when a journal first spawns an agent. Both are used by the locks described below and stay
+//! when every journal is closed; delete them only then.
 //!
 //! Opening fails for a file that is not a database, and leaves it as it was. Opening a SQLite
 //! database that holds something else adds this journal's tables to it.
@@ -32,7 +35,10 @@
 //! Several journals, in this process or others, may append to one file, as long as each agent
 //! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds that
 //! agent until it appends the agent's `AgentFinished` or is dropped, so a second runtime spawning,
-//! resuming or finishing the agent meanwhile fails. An `AgentFinished` for an agent whose last
+//! resuming or finishing the agent meanwhile fails. An `AgentFinished` is the last thing a runtime
+//! writes for an agent, so a journal no longer holds the agent after an append with one that
+//! failed either: this journal can spawn, resume or finish the agent at once, and others can once
+//! this one has committed anything. An `AgentFinished` for an agent whose last
 //! record is already its `AgentFinished` fails too, so an agent finishes once however many runtimes
 //! close it out.
 //!
@@ -50,11 +56,13 @@
 //! A journal records the agents it holds in the database under an owner id, and holds an
 //! exclusive advisory lock on the owner file `<database>-owners/<id>.lock`. An agent is held while
 //! its owner's file is locked, so the operating system releases a crashed process's agents. A
-//! deleted owner file reads as released, so leave them alone while journals are open. Each
-//! journal that has spawned an agent keeps one file open, however many agents it runs. On Unix an
+//! deleted owner file reads as released, so leave them alone while journals are open. On Unix an
 //! owner file is removed when its journal drops, or when a claim finds that its journal crashed;
 //! elsewhere it stays, one empty file per journal that spawned. Where the platform does not
 //! support file locks, opening a journal fails.
+//!
+//! Besides what SQLite opens, a journal keeps `<database>-turns` open and, once it has spawned an
+//! agent, its owner file, however many agents it runs.
 //!
 //! # Reading and following
 //!
@@ -127,6 +135,9 @@ struct Owners {
     /// Which file was there when the journal opened.
     file: FileId,
     held: Mutex<Option<Owner>>,
+    /// Agents whose `AgentFinished` could not be appended. This journal no longer holds them, but
+    /// `harness_running` may still say so. Changed only while the connection is locked.
+    released: Mutex<HashSet<AgentId>>,
     turns: Turns,
 }
 
@@ -182,6 +193,27 @@ struct Owner {
 }
 
 impl Owners {
+    /// Begin a transaction as [`Turns::begin`] does, in which no agent in `released` is held.
+    fn begin<'a>(&self, db: &'a Connection) -> Result<rusqlite::Transaction<'a>, Error> {
+        let tx = self.turns.begin(db)?;
+        let me = self.held();
+        for agent in &*self.released.lock() {
+            tx.execute(
+                "DELETE FROM harness_running WHERE agent = ?1 AND owner = ?2",
+                params![agent.to_string(), me],
+            )
+            .map_err(error)?;
+        }
+        Ok(tx)
+    }
+
+    /// Commit `tx`, which [`begin`](Self::begin) began.
+    fn commit(&self, tx: rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+        tx.commit()?;
+        self.released.lock().clear();
+        Ok(())
+    }
+
     /// Fails if the database is no longer the file at its path. SQLite goes on writing to a file
     /// that has been deleted or replaced, and nothing written there would be found again.
     fn check_in_place(&self) -> Result<(), Error> {
@@ -551,7 +583,8 @@ impl SqliteJournal {
             .map_err(error)?;
             tx.commit().map_err(error)?;
             let (head, _) = watch::channel(Ok(head_of(&db)?));
-            let owners = Owners { path, file, held: Mutex::new(None), turns };
+            let owners =
+                Owners { path, file, held: Mutex::default(), released: Mutex::default(), turns };
             Ok::<_, Error>((Arc::new(Inner { db: Mutex::new(db), head }), Arc::new(owners)))
         })
         .await
@@ -573,7 +606,7 @@ impl SqliteJournal {
     pub async fn remove_agent(&self, agent: AgentId) -> Result<u64, Error> {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {
-            let tx = owners.turns.begin(db)?;
+            let tx = owners.begin(db)?;
             owners.check_not_running(&tx, agent)?;
             match last_event(&tx, agent)?.as_deref() {
                 None => return Err(Error::NotJournaled(agent)),
@@ -588,7 +621,7 @@ impl SqliteJournal {
             let removed = tx
                 .execute("DELETE FROM harness_records WHERE agent = ?1", [agent.to_string()])
                 .map_err(error)?;
-            tx.commit().map_err(error)?;
+            owners.commit(tx).map_err(error)?;
             Ok(removed as u64)
         })
         .await
@@ -610,7 +643,7 @@ impl SqliteJournal {
     pub async fn remove_superseded(&self, agent: AgentId) -> Result<u64, Error> {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {
-            let tx = owners.turns.begin(db)?;
+            let tx = owners.begin(db)?;
             let removed = tx
                 .execute(
                     "DELETE FROM harness_records WHERE agent = ?1
@@ -621,7 +654,7 @@ impl SqliteJournal {
                     [agent.to_string()],
                 )
                 .map_err(error)?;
-            tx.commit().map_err(error)?;
+            owners.commit(tx).map_err(error)?;
             Ok(removed as u64)
         })
         .await
@@ -701,6 +734,72 @@ async fn poll(weak: Weak<Inner>, interval: Duration) {
     }
 }
 
+/// The events of one append, checked as far as they can be without the database.
+struct Batch {
+    /// Each event's agent and JSON.
+    events: Vec<(String, String)>,
+    spawned: Vec<Spawned>,
+}
+
+/// What an `AgentSpawned` claims.
+struct Spawned {
+    agent: AgentId,
+    resumed: bool,
+    after: Option<u64>,
+}
+
+impl Batch {
+    fn of(events: &[Arc<Event>]) -> Result<Self, Error> {
+        let mut batch = Self { events: Vec::with_capacity(events.len()), spawned: Vec::new() };
+        let mut earlier = HashSet::new();
+        for event in events {
+            let agent =
+                event.agent().ok_or_else(|| error("journal event must belong to an agent"))?;
+            if !event.is_durable() {
+                return Err(error("journal event must be durable"));
+            }
+            if let Event::AgentSpawned(event) = &**event {
+                if !event.resumed && earlier.contains(&agent) {
+                    return Err(Error::AlreadyJournaled(agent));
+                }
+                if event.after.is_some() && earlier.contains(&agent) {
+                    return Err(Error::StaleResume(agent));
+                }
+                batch.spawned.push(Spawned { agent, resumed: event.resumed, after: event.after });
+            }
+            earlier.insert(agent);
+            batch.events.push((agent.to_string(), event.to_json()?));
+        }
+        Ok(batch)
+    }
+
+    /// Append the events, of which those of `finished` hold an `AgentFinished`, in one transaction.
+    /// Returns the last sequence.
+    fn append(self, owners: &Owners, db: &Connection, finished: &[AgentId]) -> Result<u64, Error> {
+        owners.check_in_place()?;
+        let tx = owners.begin(db)?;
+        for Spawned { agent, resumed, after } in &self.spawned {
+            let newest = newest_seq(&tx, *agent)?;
+            if !resumed && newest.is_some() {
+                return Err(Error::AlreadyJournaled(*agent));
+            }
+            if after.is_some() && *after != newest {
+                return Err(Error::StaleResume(*agent));
+            }
+        }
+        let spawned: Vec<AgentId> = self.spawned.iter().map(|spawned| spawned.agent).collect();
+        owners.update(&tx, &spawned, finished)?;
+        let head = insert(&tx, self.events)?;
+        owners.commit(tx).map_err(|e| {
+            error(format!(
+                "{}: commit failed, and opening the journal again may find its events: {e}",
+                owners.path.display()
+            ))
+        })?;
+        Ok(head)
+    }
+}
+
 #[async_trait]
 impl Journal for SqliteJournal {
     /// See the [crate docs](crate#what-an-append-guarantees) for what this guarantees.
@@ -710,62 +809,21 @@ impl Journal for SqliteJournal {
     /// `AgentFinished` of an agent another journal holds, and once the largest sequence number is
     /// taken.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
-        let mut spawned = Vec::new();
-        let mut claims = Vec::new();
-        let mut finished = Vec::new();
-        let mut earlier = HashSet::new();
-        let events = events
-            .iter()
-            .map(|event| {
-                let agent =
-                    event.agent().ok_or_else(|| error("journal event must belong to an agent"))?;
-                if !event.is_durable() {
-                    return Err(error("journal event must be durable"));
-                }
-                match &**event {
-                    Event::AgentSpawned(event) => {
-                        if !event.resumed && earlier.contains(&agent) {
-                            return Err(Error::AlreadyJournaled(agent));
-                        }
-                        if event.after.is_some() && earlier.contains(&agent) {
-                            return Err(Error::StaleResume(agent));
-                        }
-                        spawned.push(agent);
-                        claims.push((agent, event.resumed, event.after));
-                    }
-                    Event::AgentFinished(_) => finished.push(agent),
-                    _ => {}
-                }
-                earlier.insert(agent);
-                Ok((agent.to_string(), event.to_json()?))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
         if events.is_empty() {
             return Ok(());
         }
+        let is_finish = |event: &&Arc<Event>| matches!(&***event, Event::AgentFinished(_));
+        let finished: Vec<AgentId> =
+            events.iter().filter(is_finish).filter_map(|event| event.agent()).collect();
+        let batch = Batch::of(events);
         let owners = self.owners.clone();
         run(self.inner.clone(), move |inner, db| {
-            owners.check_in_place()?;
-            let tx = owners.turns.begin(db)?;
-            for (agent, resumed, after) in claims {
-                let newest = newest_seq(&tx, agent)?;
-                if !resumed && newest.is_some() {
-                    return Err(Error::AlreadyJournaled(agent));
-                }
-                if after.is_some() && after != newest {
-                    return Err(Error::StaleResume(agent));
-                }
+            let appended = batch.and_then(|batch| batch.append(&owners, db, &finished));
+            match appended {
+                Ok(head) => publish(inner, Ok(Some(head))),
+                Err(_) => owners.released.lock().extend(finished),
             }
-            owners.update(&tx, &spawned, &finished)?;
-            let committed = insert(&tx, events)?;
-            tx.commit().map_err(|e| {
-                error(format!(
-                    "{}: commit failed, and opening the journal again may find its events: {e}",
-                    owners.path.display()
-                ))
-            })?;
-            publish(inner, Ok(Some(committed)));
-            Ok(())
+            appended.map(drop)
         })
         .await
     }
@@ -864,7 +922,7 @@ impl ConsumerCursors for SqliteJournal {
         let name = name.to_owned();
         let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {
-            let tx = owners.turns.begin(db)?;
+            let tx = owners.begin(db)?;
             let limit = head_of(&tx)?.map_or(0, |n| n + 1);
             if next_seq > limit {
                 return Err(error("cursor exceeds committed head plus one"));
@@ -882,7 +940,7 @@ impl ConsumerCursors for SqliteJournal {
                     |r| r.get(0),
                 )
                 .map_err(error)?;
-            tx.commit().map_err(error)?;
+            owners.commit(tx).map_err(error)?;
             Ok(stored)
         })
         .await
