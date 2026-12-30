@@ -52,8 +52,9 @@ answered, which is in [`Machine/Outstanding.lean`](Machine/Outstanding.lean), of
 is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), of dropped dispatches and calls to the
 model, which is in [`Machine/Drops.lean`](Machine/Drops.lean), when an operation begins and what it
 does, which is in [`Machine/Turns.lean`](Machine/Turns.lean), what its reply says and when that was
-decided, which is in [`Machine/Verdicts.lean`](Machine/Verdicts.lean), and which entries do what was
-asked for, which is in [`Machine/Enacts.lean`](Machine/Enacts.lean).
+decided, which is in [`Machine/Verdicts.lean`](Machine/Verdicts.lean), which entries do what was
+asked for, which is in [`Machine/Enacts.lean`](Machine/Enacts.lean), and how an agent ends, which is
+in [`Machine/Endings.lean`](Machine/Endings.lean).
 
 | | Theorems |
 |---|---|
@@ -85,6 +86,8 @@ asked for, which is in [`Machine/Enacts.lean`](Machine/Enacts.lean).
 | The calls of a dropped dispatch, and those that the reply of a dropped call to the model asks for, are answered before an operation begins that was asked for later: the answer is durable by then. A failed write is the exception, and for a dispatch a shutdown, which leaves parked calls open | `dropped_answers_first`, `dropped_reply_answers_first` |
 | The reply to an operation names the first of these that applied when its end was decided: the stop, the interrupt, its own result. That is when its chain ended, when its calls had and what they returned was durable, or when its turn came if it started nothing. What comes later changes the reply only if it is a failed write: then the reply is `Journal`. A push, a checkpoint and a dispatch that finds no call open in the journal when its turn comes are never told of a stop or an interrupt: they always get their own result. A dispatch whose turn comes after the stop, with calls open, starts none and is told `Stopped`. `Dropped` is said once the policy dropped the operation or returned, `Closed` if the operation is refused as it is asked for, or the policy returned | `reply_names` |
 | `Completed` is said only of what is done. Right before it, in the same step, the journal acknowledged as durable the write that holds it: the spawn or the resume with its seed, the messages of a push, the checkpoint, the reply of a call to the model or of a step, the record of a sample or of usage, that a call is parked or no longer is. It is said without a write in four cases only: an empty push, a chain for the context that changed nothing, a dispatch once no call is open in the durable journal, and a call that was parked when it started | `completed_durable` |
+| When `Finished` is written, all else has ended: the policy returned, the kernel asked the children to close after that, and they closed, and no chain and no call runs. If the journal failed the write of the spawn, no policy ran, and `Finished` follows that | `finished_last` |
+| `Over` says `journaled` once `Finished` is durable. It is said without only if the journal refused the spawn, failed the finish, failed or refused the resume, or if a resume was stopped before anything was written | `over_finished` |
 
 The hypotheses of `stopped_ends` are the driver's part: that it goes on answering, and that the
 policy returns. The kernel cannot make either happen. An answer to a write is `Written`, to a chain
@@ -96,6 +99,26 @@ The code has one more limit here: a list holds at most `usize::MAX` items. The t
 runs whose inputs are together no larger than a 32nd of that. The size counts each input, each
 message and journal entry in one, and each call that these ask for. On a 64-bit machine no driver
 reaches it.
+
+What the theorems do not say, of what the kernel's
+[README](../crates/harness-kernel/README.md) promises:
+
+- That a dropped push, checkpoint or model reply takes effect if its write was already asked for,
+  and that writes are made in the order they were asked for.
+- That `Dropped`, and the answers a stop or the return of the policy gives, come at once, and that
+  the return drops the operations that have not begun.
+- Which deliveries the work in progress serves, when the agent rests, and when a wait is rightly
+  told `Closed`. Why an interrupt that was never accepted is `Ignored`, and that another is accepted
+  once somebody was told of the last.
+- That parked calls do stay open in the two cases the README lists, and which cause `CloseChildren`
+  carries.
+- That a failed resume is in the journal whole or not at all, and that what is refused as `Invalid`
+  breaks the rule, at the position, that the error names.
+
+`reply_names` is weaker than its row where an operation was dropped. A dropped operation counts as
+answered, though its calls may still be stopping. So a dispatch behind it may be said to have found
+a call open that is answered before the dispatch begins, and `FoundNone` allows that answer to be
+written.
 
 ## What is assumed
 
@@ -129,7 +152,7 @@ reaches it.
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |
-| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Outstanding.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean`, `Machine/Turns.lean`, `Machine/Verdicts.lean`, `Machine/Enacts.lean` | The inputs and effects of a run, and what a log of them says |
+| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Outstanding.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean`, `Machine/Turns.lean`, `Machine/Verdicts.lean`, `Machine/Enacts.lean`, `Machine/Endings.lean` | The inputs and effects of a run, and what a log of them says |
 | `Machine/View.lean` | How a value of the translated types reads as one of the model's |
 | `Machine/Theorems.lean` | The theorems about the code |
 | `Machine/Model.lean` | The state machine over plain lists, with a log of what passed |
@@ -168,6 +191,7 @@ reaches it.
 | `Machine/Speaks.lean`, `Machine/Reasons.lean`, `Machine/Reasoning.lean`, `Machine/Concluding.lean` | Which replies an action gives or puts off, and why each says what applied when it was decided |
 | `Machine/Passing.lean`, `Machine/Finding.lean`, `Machine/Founded.lean` | Which dispatches found a call open when their turn came |
 | `Machine/Paying.lean`, `Machine/Parking.lean`, `Machine/Paid.lean`, `Machine/Settling.lean` | What each write is for, and why what is told to be done is durable |
+| `Machine/Ended.lean` | Why the finish is written last, and why the agent is over |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 

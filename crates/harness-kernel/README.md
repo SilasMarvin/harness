@@ -70,7 +70,7 @@ Writes:
 
 Operations:
 
-- One runs at a time, in the order they began, but for samples, which run together.
+- One runs at a time, in the order of their `Begin`, but for samples, which run together.
 - When several things end an operation, its reply names the first of these that applied when its
   end was decided: the stop, the interrupt, its own result. That is when its chain has ended, when
   its calls have and what they returned is durable, or, if it had started neither, when its turn

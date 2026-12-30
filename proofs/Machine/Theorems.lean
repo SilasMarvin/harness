@@ -5,6 +5,7 @@ import Machine.Calls
 import Machine.Carried
 import Machine.Cleared
 import Machine.Deliveries
+import Machine.Ended
 import Machine.Ends
 import Machine.Finishes
 import Machine.Founded
@@ -27,7 +28,7 @@ import Machine.Window
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
 `Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `Turns`, `Verdicts`, `Enacts`,
-`View` and this file.
+`Endings`, `View` and this file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -878,7 +879,7 @@ theorem reply_names (r : Run keepParked run g) (b : Bounded (View.log run)) :
     · obtain ⟨c, hc⟩ := h2 rfl; exact absurd hc (h1 c)
     · exact .inr (.inl ⟨⟨max, hq⟩, rfl, h2, h3⟩)
 
-/-! ### 12. What is done -/
+/-! ### 12. What is done, and the end -/
 
 /-- `Completed` is said only of what is done: the entries that enact the request became durable with
 the write that the journal acknowledged right before, in the same step. It is said without a write
@@ -893,5 +894,23 @@ theorem completed_durable (r : Run keepParked run g) (b : Bounded (View.log run)
   have k := (r.model (P := State.Settling) b (.new _) fun _ _ k c p => p.step k.good c).2
   obtain ⟨base, j, p⟩ := k.pledged
   exact ⟨base, by simpa using j.continues, fun past rest op e => p past op rest (by simpa using e)⟩
+
+/-- When the kernel writes `Finished`, all else has ended: the policy returned, the kernel asked
+after that to close the children, and they closed; no chain and no call runs. Only if the journal
+failed the write of the spawn did no policy run, and no child. -/
+theorem finished_last (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    EachWrite (fun past items => ∀ cause, .finished cause ∈ items.map (·.entry) → AllEnded past)
+      (View.log run) := by
+  have k := (r.model (P := State.Ended) b (.new _) fun _ _ k c p => p.step k.good c).2
+  simpa [State.FinishesLast] using k.finishes
+
+/-- The kernel says `Over` with `journaled` once `Finished` is durable. It says it without only for
+the reasons that `Unfinished` lists. -/
+theorem over_finished (r : Run keepParked run g) (b : Bounded (View.log run))
+    (past rest : List Event) (journaled : Bool)
+    (h : View.log run = past ++ .effect (.over journaled) :: rest) :
+    Overs past journaled := by
+  have k := (r.model (P := State.Ended) b (.new _) fun _ _ k c p => p.step k.good c).2
+  exact k.ending.overs past journaled rest (by simpa using h)
 
 end Machine
