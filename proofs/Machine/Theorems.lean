@@ -1,5 +1,6 @@
 import History.Theorems
 import Machine.Answers
+import Machine.Calls
 import Machine.Finishes
 import Machine.Refine.Step
 import Machine.Reports
@@ -278,5 +279,36 @@ theorem interrupt_reported (r : Run keepParked run g) (b : Bounded (View.log run
     have h6 := State.reported_owed (Refine.between (View.log run) g) op
     simp only [Refine.between_log, List.count_append] at h3 h4
     omega
+
+/-! ## 7. Calls -/
+
+/-- A call is started when the durable entries leave it open, and while it does not run. -/
+theorem call_starts (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧ ∀ past dispatch call rest,
+      View.log run = past ++ .effect (.startCall dispatch call) :: rest →
+        call ∈ History.openCalls (origin base) (later base ++ durable past) ∧
+          ∀ other, (other, call) ∉ running past := by
+  obtain ⟨-, t, k⟩ := r.model (P := fun s => s.Tracked none ∧ s.Started) b
+    ⟨.new _, .new_kernel _⟩ fun _ _ k c p => ⟨p.1.step k.good c, p.2.step k.good c⟩
+  obtain ⟨base, j, o⟩ := k.opened
+  exact ⟨base, by simpa using j.continues, fun past d c rest e =>
+    ⟨o past d c rest (by simpa using e), t.starts past d c rest (by simpa using e)⟩⟩
+
+/-- A result that is written for a call is what the call returned after `StartCall`, or in a message
+that the agent gave, or an answer of the kernel's own; and the call does not run then. The journal
+holds one result at most for each use of a tool. -/
+theorem call_results (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    EachWrite (fun past items => ∀ item ∈ items, ∀ call, item.entry.answers call →
+        ResultFrom past call item.source ∧ ∀ dispatch, (dispatch, call) ∉ running past)
+      (View.log run) ∧
+    ∀ past first mid second rest call,
+      durable (View.log run) = past ++ first :: mid ++ second :: rest →
+        first.answers call → second.answers call → ∃ use ∈ mid, use.uses call := by
+  have t := (r.model (P := fun s => s.Tracked none) b (.new _)
+    fun _ _ k c p => p.step k.good c).2
+  obtain ⟨base, -, -, -, h, -⟩ := writes_legal r b
+  refine ⟨by simpa using t.writes, fun past first mid second rest call e h1 h2 => ?_⟩
+  rw [e] at h
+  exact History.one_result (past := later base ++ past) (by simpa [Extends] using h) h1 h2
 
 end Machine

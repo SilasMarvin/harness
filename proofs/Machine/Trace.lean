@@ -140,6 +140,42 @@ structure Reports (base durable : List Entry) (op : Nat) (items : List Item) : P
     ∃ item ∈ items, item.entry.answers call
   closed : openCalls (origin base) (later base ++ (durable ++ items.map (·.entry))) = []
 
+/-- The calls that run, each with its dispatch: those that were started and have not ended. -/
+def running (log : List Event) : List (Nat × Nat) := log.foldl (init := []) fun calls e =>
+  match e with
+  | .effect (.startCall dispatch call) => calls ++ [(dispatch, call)]
+  | .input (.callEnded dispatch call _) => calls.filter (· ≠ (dispatch, call))
+  | _ => calls
+
+/-- The input brings the message `m` under the ticket `op`: with a request, or as what its chain
+returned. -/
+inductive Input.Brings (op : Nat) (m : Msg) : Input → Prop
+  | spawn {seed : List Msg} : m ∈ seed → Brings op m (.spawn op seed)
+  | resume {journal : List Entry} {seed : List Msg} : m ∈ seed →
+    Brings op m (.resume op journal seed)
+  | push {messages : List Msg} : m ∈ messages → Brings op m (.begin op (.push messages))
+  | checkpoint {messages : List Msg} : m ∈ messages →
+    Brings op m (.begin op (.checkpoint messages))
+  | context {messages : List Msg} : m ∈ messages →
+    Brings op m (.contextEnded op (.replace messages))
+  | reply {text : Bool} : Brings op m (.modelEnded op (some m) text)
+  | note : Brings op m (.interrupt op (some m))
+  | noteOf {delivery : Nat} : Brings op m (.interruptDelivery op delivery (some m))
+
+/-- Where a result for `call` may come from, after `past`. -/
+inductive ResultFrom (past : List Event) (call : Nat) : Source → Prop
+  /-- The call was running and returned. -/
+  | returned {dispatch : Nat} {before after : List Event} :
+    past = before ++ .input (.callEnded dispatch call .returned) :: after →
+    (dispatch, call) ∈ running before → ResultFrom past call (.returned dispatch call)
+  /-- The agent gave a message with it. -/
+  | given {op : Nat} {i : Input} {m : Msg} : .input i ∈ past → i.Brings op m → call ∈ m.results →
+    ResultFrom past call (.given op)
+  /-- The kernel answers the call itself. -/
+  | cancelled : ResultFrom past call .cancelled
+  | unknown : ResultFrom past call .unknown
+  | recovered : ResultFrom past call .recovered
+
 /-- What a write that finishes the agent says. `base` is the journal the agent continues. -/
 structure Finishing (keepParked : Bool) (base : List Entry) (past : List Event)
     (items : List Item) : Prop where
