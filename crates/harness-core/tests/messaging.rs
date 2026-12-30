@@ -496,6 +496,39 @@ async fn wait_for_delivery_fails_once_the_inbox_is_closed_and_drained() {
     harness.shutdown().await;
 }
 
+/// Reports whether its inbox is closed before the close, with a delivery queued, and drained.
+struct Watches;
+
+#[async_trait]
+impl Policy for Watches {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Watches".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let mut seen = vec![session.is_inbox_closed()];
+        let cx = session.cx().clone();
+        cx.send(cx.agent_id(), text("queued"))?;
+        seen.push(session.is_inbox_closed());
+        cx.close_inbox(cx.agent_id())?;
+        seen.push(session.is_inbox_closed());
+        let queued = session.recv().await?;
+        assert_eq!(render_text(queued.content()), "queued");
+        seen.push(session.is_inbox_closed());
+        assert!(matches!(session.recv().await, Err(Error::Closed)));
+        Ok(Arc::new(Message::assistant(format!("{seen:?}"))))
+    }
+}
+
+/// `Session::is_inbox_closed`: "it takes no more deliveries, though those queued before the close
+/// are still received".
+#[tokio::test]
+async fn a_session_says_its_inbox_is_closed_while_deliveries_are_still_queued() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let handle = harness.spawn(agent(Watches)).execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "[false, false, true, true]");
+}
+
 #[tokio::test]
 async fn delivery_to_an_unknown_or_finished_agent_fails() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
