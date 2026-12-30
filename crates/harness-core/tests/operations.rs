@@ -211,6 +211,39 @@ async fn an_interrupt_of_a_delivery_reaches_the_work_that_serves_it_alone() {
 }
 
 #[tokio::test]
+async fn an_interrupt_reaches_the_work_for_a_delivery_sent_before_the_spawn() {
+    let (harness, journal) = harness();
+    let endpoint = harness.endpoint();
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
+    let [_, second] = ["one", "two"].map(|text| endpoint.send(id, text_content(text)).unwrap());
+    let early = endpoint.interrupt_delivery(id, second, None);
+    assert!(matches!(early, Err(Error::Unreachable(_))), "{early:?}");
+    let gate = common::Gate::new();
+    let held = gate.clone();
+    let serves = policy(move |session| {
+        let gate = held.clone();
+        async move {
+            gate.hold().await;
+            let mut stopped = Vec::new();
+            for _ in 0..2 {
+                session.recv().await?;
+                stopped.push(matches!(session.build_request().await, Err(Error::Interrupted)));
+            }
+            Ok(Arc::new(Message::assistant(format!("{stopped:?}"))))
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([]), serves);
+    let handle = harness.spawn(agent).inbox(&reservation).execute().await.unwrap();
+    gate.reached().await;
+    handle.interrupt_delivery(second, None).unwrap();
+    gate.open();
+    assert_eq!(handle.join().await.unwrap().text(), "[false, true]");
+    check_settled(&harness, &journal).await;
+}
+
+#[tokio::test]
 async fn an_interrupt_of_a_delivery_the_agent_never_accepted_fails() {
     let (harness, _) = harness();
     let one = harness.spawn(serving()).execute().await.unwrap();

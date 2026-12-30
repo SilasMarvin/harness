@@ -453,3 +453,81 @@ async fn instructions_are_applied_once_whichever_operation_is_dropped() {
         assert_eq!(checkpoints, 1, "operation {dropped} dropped after {polls} polls");
     }
 }
+
+/// Each resume brings other instructions, which wait for the call. Until it is answered the policy
+/// can sample, and nothing that changes the history is taken.
+#[tokio::test]
+async fn a_call_stays_parked_through_run_after_run() {
+    let run = parked(true).await;
+    run.harness.shutdown().await;
+    let id = run.handle.id();
+    let used = |input_tokens| Usage { input_tokens, ..Usage::default() };
+    let looks_first = policy(|session| {
+        async move {
+            assert_eq!(session.restored_len(), 2);
+            assert_eq!((session.cx().turn(), session.history().len()), (1, 2));
+            let reply = session.last_reply().expect("it was restored").outcome.clone();
+            assert_eq!(reply.stop, StopReason::ToolUse);
+            let request = harness_core::ModelRequest {
+                messages: vec![Arc::new(Message::user("aside"))],
+                tools: Vec::new(),
+                params: Default::default(),
+            };
+            let sampled = session.sample(request).await?;
+            for refused in [
+                session.append_reply(sampled).await,
+                session.checkpoint_context(Vec::new()).await,
+                session.build_request().await.map(drop),
+                session.push(Message::user("more")).await,
+            ] {
+                assert!(matches!(refused, Err(Error::UnansweredToolUses(_))), "{refused:?}");
+            }
+            session.dispatch(ONE).await?;
+            assert_eq!(session.tool_results(&reply).len(), 1);
+            let request = session.build_request().await?;
+            Ok(session.call(request).await?.message)
+        }
+        .boxed()
+    });
+    for (run_number, instructions) in [(2, "be brief"), (3, "be verbose"), (4, "be exact")] {
+        if run_number == 4 {
+            run.approved.add_permits(1);
+        }
+        let harness = Harness::builder(run.journal.clone()).build();
+        let steps = [Step::text("aside").usage(used(5)), Step::text("done").usage(used(7))];
+        let agent = Agent::new(provider(steps), looks_first.clone())
+            .tool(guarded(&run.state, &run.approved))
+            .instructions(instructions)
+            .keep_parked_calls();
+        let handle = harness.resume(id, agent).execute().await.unwrap();
+        while run.state.started.load(SeqCst) < run_number {
+            tokio::task::yield_now().await;
+        }
+        if run_number < 4 {
+            assert!(!run.state.acted.load(SeqCst));
+            harness.shutdown().await;
+            assert!(matches!(handle.join().await, Err(Error::ShutDown)));
+            assert_eq!(handle.usage().tokens, used(5));
+            continue;
+        }
+        assert_eq!(handle.join().await.unwrap().text(), "done");
+        check_settled(&harness, &run.journal).await;
+        assert_eq!(
+            common::brief_history(&handle.snapshot().history),
+            [
+                r#"system "be exact""#,
+                r#"user "go""#,
+                "assistant calls a",
+                r#"tool a="acted""#,
+                r#"assistant "done""#
+            ]
+        );
+    }
+    let events = run.journal.events_of(id);
+    let count = |tag: &str| events.iter().filter(|event| event.tag() == tag).count();
+    assert_eq!((count("tool_call_parked"), count("tool_call_unparked")), (1, 1));
+    assert_eq!(count("context_checkpoint"), 1, "only the last instructions were applied");
+    let records = run.journal.records().into_iter();
+    let usage = harness_core::usage(records.filter(|record| record.event.agent() == Some(id)));
+    assert_eq!((usage.model_calls, usage.tokens), (5, used(3 * 5 + 7)));
+}

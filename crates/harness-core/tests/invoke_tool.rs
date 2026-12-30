@@ -633,3 +633,136 @@ async fn an_invoked_call_returns_once_its_sub_agents_have_finished() {
     assert!(spawned.lock().unwrap().is_some());
     assert_eq!(answer.text(), "true");
 }
+
+/// What a layer did in a call of one kind: the depth and the tool use that the tool it called saw,
+/// and the answer to its request.
+#[derive(Clone, Debug, PartialEq)]
+struct Work {
+    kind: &'static str,
+    depth: u32,
+    tool_use: Option<String>,
+    answer: String,
+}
+
+/// Calls a tool, spawns two sub-agents and asks `asked`, in each call it wraps.
+struct Busy {
+    asked: AgentId,
+    log: Mutex<Vec<Work>>,
+}
+
+impl Busy {
+    async fn work(&self, kind: &'static str, cx: &Cx) {
+        let seen = Arc::new(Mutex::new(None));
+        let sees = seen.clone();
+        let nested = common::tool("nested", move |_, cx| {
+            let id = cx.tool_use_id().map(str::to_string);
+            *sees.lock().unwrap() = Some((cx.tool_depth(), id));
+            Box::pin(async { Ok(ToolValue::text("ok")) })
+        });
+        let tools = Arc::new(ToolSet::new(vec![nested]).unwrap());
+        cx.invoke_tool(tools, "nested", json!({})).await.unwrap();
+        let usage = Usage { input_tokens: 1, ..Usage::default() };
+        let helper = common::looping([Step::text("helped").usage(usage)]);
+        let helper = cx.spawn(helper, Lifetime::Call).prompt("go").execute().await.unwrap();
+        helper.join().await.unwrap();
+        let left = Agent::new(common::provider([]), common::waiting());
+        cx.spawn(left, Lifetime::Call).execute().await.unwrap();
+        let second = std::time::Duration::from_secs(1);
+        let answer = cx.request(self.asked, text_content(kind), second).await.unwrap();
+        let (depth, tool_use) = seen.lock().unwrap().take().unwrap();
+        self.log.lock().unwrap().push(Work { kind, depth, tool_use, answer: answer.text() });
+    }
+}
+
+#[async_trait]
+impl Middleware<ContextUpdate> for Busy {
+    async fn handle(
+        &self,
+        req: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        self.work("context", &req.cx).await;
+        next.run(req).await
+    }
+}
+
+#[async_trait]
+impl Middleware<ModelCall> for Busy {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        self.work("model", &req.cx).await;
+        next.run(req).await
+    }
+}
+
+#[async_trait]
+impl Middleware<ToolCall> for Busy {
+    async fn handle(&self, req: ToolCallReq, next: Next<ToolCall>) -> Result<ToolValue, ToolError> {
+        if req.name != "nested" {
+            self.work("tool", &req.cx).await;
+        }
+        next.run(req).await
+    }
+}
+
+#[tokio::test]
+async fn what_a_layer_calls_spawns_and_asks_belongs_to_the_call_it_wraps() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let answers = common::policy(|session| {
+        Box::pin(async move {
+            while let Ok(asked) = session.recv().await {
+                let answer = format!("{} heard", asked.text());
+                session.cx().reply(&asked, text_content(answer))?;
+            }
+            Ok(Arc::new(Message::assistant("closed")))
+        })
+    });
+    let answers = Agent::new(common::provider([]), answers);
+    let answers = harness.spawn(answers).execute().await.unwrap();
+    let busy = Arc::new(Busy { asked: answers.id(), log: Mutex::default() });
+    let used = |input_tokens| Usage { input_tokens, ..Usage::default() };
+    let steps =
+        [common::calls("ok", &["c1"]).usage(used(100)), Step::text("done").usage(used(100))];
+    let agent = common::looping(steps)
+        .tool(common::ok_tool())
+        .layer_context(busy.clone())
+        .layer_model(busy.clone())
+        .layer_tool(busy.clone());
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(handle.usage().tokens, used(200));
+    assert_eq!(handle.usage_with_descendants().tokens, used(205));
+    answers.close_inbox();
+    common::check_settled(&harness, &journal).await;
+
+    let log = busy.log.lock().unwrap().clone();
+    let work = |kind, depth, tool_use: Option<&str>| Work {
+        kind,
+        depth,
+        tool_use: tool_use.map(str::to_string),
+        answer: format!("{kind} heard"),
+    };
+    let expected = [
+        work("context", 0, None),
+        work("model", 0, None),
+        work("tool", 1, Some("c1")),
+        work("context", 0, None),
+        work("model", 0, None),
+    ];
+    assert_eq!(log, expected);
+    let spawned_for = |record: &Record| match &*record.event {
+        Event::AgentSpawned(s) if s.lineage.parent() == Some(handle.id()) => {
+            Some(s.tool_use.clone())
+        }
+        _ => None,
+    };
+    let spawned: Vec<_> = journal.records().iter().filter_map(spawned_for).collect();
+    let expected = expected.iter().flat_map(|work| [work.tool_use.clone(), work.tool_use.clone()]);
+    assert_eq!(spawned, expected.collect::<Vec<_>>());
+    let invoked = tool_calls(&mut events).await.into_iter().filter_map(|(kind, _, origin)| {
+        let ToolCallOrigin::Invoked { parent_call } = origin else { return None };
+        (kind == "started").then_some(parent_call)
+    });
+    assert!(invoked.eq([None, None, Some("c1".to_string()), None, None]));
+}

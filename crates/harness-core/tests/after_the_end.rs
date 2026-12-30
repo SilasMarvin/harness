@@ -436,3 +436,54 @@ async fn a_spawn_that_has_ended_starts_no_agent() {
         assert!(journal.records().is_empty());
     }
 }
+
+/// The write of any of an agent's events fails, having kept them or not.
+#[tokio::test]
+async fn a_model_call_ends_with_one_event_and_counts_if_it_completed_whichever_write_fails() {
+    let used = |input_tokens| harness_core::Usage { input_tokens, ..Default::default() };
+    for (failing, kept) in (2..=9).flat_map(|append| [(append, true), (append, false)]) {
+        let journal = FaultyJournal::new(&Arc::new(MemoryJournal::new()), move |append, _| {
+            let fault = if kept { Fault::FailOnceStored } else { Fault::Fail };
+            (append == failing).then_some(fault)
+        });
+        let harness = Harness::builder(journal.clone()).build();
+        let mut events = harness.subscribe(common::cap(100));
+        let samples_first = policy(|session| {
+            async move {
+                let request = session.build_request().await?;
+                let sampled = session.sample(request).await?;
+                session.append_reply(sampled).await?;
+                session.push(Message::user("next")).await?;
+                let request = session.build_request().await?;
+                session.step(request, ONE).await?;
+                let request = session.build_request().await?;
+                Ok(session.call(request).await?.message)
+            }
+            .boxed()
+        });
+        let steps = [
+            Step::text("sampled").usage(used(1)),
+            calls("ok", &["a", "b"]).usage(used(2)),
+            Step::text("done").usage(used(4)),
+        ];
+        let agent = Agent::new(provider(steps), samples_first).tool(common::ok_tool());
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let failed = matches!(handle.join().await, Err(Error::Journal(_)));
+        assert!(failed, "append {failing} of {}", journal.appends());
+        harness.shutdown().await;
+        let (mut running, mut completed) = (Vec::new(), 0);
+        while let Ok(event) = events.recv().await {
+            match &*event {
+                Event::ModelCallStarted(started) => running.push(started.call),
+                Event::ModelCallCompleted(ended) => {
+                    assert_eq!(running.pop(), Some(ended.call));
+                    completed += ended.usage.input_tokens;
+                }
+                Event::ModelCallFailed(ended) => assert_eq!(running.pop(), Some(ended.call)),
+                _ => {}
+            }
+        }
+        assert!(running.is_empty(), "append {failing}: {running:?} did not end");
+        assert_eq!(handle.usage().tokens, used(completed), "append {failing}");
+    }
+}
