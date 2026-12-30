@@ -308,6 +308,83 @@ declare const tools: {
     assert_eq!(section(&description, "everything"), expected);
 }
 
+/// Its input has a flattened enum, whose schema holds `properties` beside a `oneOf`.
+struct Notify;
+
+#[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct Notice {
+    subject: String,
+    #[serde(flatten)]
+    target: Target,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "via")]
+#[allow(dead_code)]
+enum Target {
+    Email { address: String },
+    Phone { number: String },
+}
+
+impl Tool for Notify {
+    type Input = Notice;
+    type Output = String;
+    fn name(&self) -> &str {
+        "notify"
+    }
+    fn description(&self) -> &str {
+        "Notify someone."
+    }
+    async fn call(&self, _input: Notice, _cx: Cx) -> harness_core::Result<String, ToolError> {
+        Ok(String::new())
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+/// An enum over structs, whose schema holds each tag beside a `$ref`.
+#[derive(JsonSchema)]
+#[serde(tag = "kind")]
+#[allow(dead_code)]
+enum Move {
+    To(Point),
+    By(Point),
+}
+
+#[test]
+fn the_tag_beside_a_reference_is_declared() {
+    let schema = schemars::schema_for!(Move).to_value();
+    let description = description(vec![Arc::new(Raw("move", schema, None))]);
+    let section = section(&description, "move");
+    assert!(section.contains(r#"kind: "To""#) && section.contains(r#"kind: "By""#), "{section}");
+}
+
+#[test]
+fn the_properties_beside_a_union_are_declared() {
+    let description = description(vec![
+        Arc::new(Notify),
+        Arc::new(Raw(
+            "find",
+            json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}, "email": {"type": "string"}},
+                "anyOf": [{"required": ["id"]}, {"required": ["email"]}],
+            }),
+            None,
+        )),
+    ]);
+    let notify = section(&description, "notify");
+    assert!(notify.contains("subject: string;"), "{notify}");
+    let find = section(&description, "find");
+    assert!(find.contains("id?: string;") && find.contains("email?: string;"), "{find}");
+}
+
 #[test]
 fn the_reference_tools_declare_their_configured_limits_and_results() {
     let description = description(corpus()[1..5].to_vec());
@@ -542,6 +619,16 @@ fn schema(rng: &mut Rng, depth: usize, definitions: &[String]) -> Value {
             object
         }
     };
+    if !leaf
+        && rng.below(3) == 0
+        && let (Some(fields), Value::Object(more)) =
+            (schema.as_object_mut(), self::schema(rng, depth - 1, definitions))
+    {
+        // Keywords of both apply, such as `properties` beside a `$ref`.
+        more.into_iter().for_each(|(keyword, value)| {
+            fields.entry(keyword).or_insert(value);
+        });
+    }
     if let Some(fields) = schema.as_object_mut() {
         if rng.below(3) == 0 {
             fields.insert("description".into(), json!(rng.pick(AWKWARD)));

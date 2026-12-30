@@ -64,9 +64,11 @@ pub enum Message {
     },
     Assistant {
         content: AssistantContent,
-        /// Text of the message's `Thinking` blocks, in the field compatible servers stream it in.
+        /// Text of the message's `Thinking` blocks, in this field or in `reasoning`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
     },

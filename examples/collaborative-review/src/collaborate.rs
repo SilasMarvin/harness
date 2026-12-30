@@ -8,11 +8,9 @@ use harness_core::Block;
 use harness_core::Cx;
 use harness_core::Lifetime;
 use harness_core::Message;
-use harness_core::ModelParams;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::Tool;
-use harness_core::ToolChoice;
 use harness_core::ToolError;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Collaborative;
@@ -158,7 +156,6 @@ fn build_agent(
     let cwd = std::env::current_dir().map_err(ToolError::message)?;
     Ok(Agent::new(provider, policy)
         .name(name)
-        .params(ModelParams::new().tool_choice(ToolChoice::Required))
         .tool(Arc::new(BroadcastTool::new(vec![peer])))
         .tool(Arc::new(FinishReviewTool))
         .tool(Arc::new(
@@ -206,6 +203,7 @@ mod tests {
     use harness_core::Message;
     use harness_core::NoopJournal;
     use harness_core::Role;
+    use harness_core::ToolChoice;
     use harness_core::ToolUse;
     use harness_testing::PreservedThinking;
     use harness_testing::ScriptedProvider;
@@ -285,6 +283,20 @@ mod tests {
         assert!(text.contains("--- Agent 1 ---"), "got: {text}");
         assert!(text.contains("--- Agent 2 ---"), "got: {text}");
         harness.shutdown().await;
+    }
+
+    /// Some models refuse a request that forces a tool.
+    #[tokio::test]
+    async fn a_reviewer_is_not_forced_to_use_a_tool() {
+        let finish = Step::tool_use("f", "finish_review", json!({ "summary": "Fine." }));
+        let provider = Arc::new(ScriptedProvider::new([finish.clone(), finish]));
+        let tool = ReviewTool::new(provider.clone(), DEFAULT_REVIEW_SYSTEM_PROMPT);
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        tool.invoke(json!({ "task": "review it" }), Cx::for_test(&harness)).await.unwrap();
+        harness.shutdown().await;
+        for request in provider.requests() {
+            assert_eq!(request.params.tool_choice, ToolChoice::Auto);
+        }
     }
 
     #[tokio::test]
