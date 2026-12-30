@@ -131,8 +131,10 @@ impl Session {
     /// The agent's history as it was when the last of this session's async methods returned, with a
     /// value or an error. One that was dropped may still append to the agent's history, which shows
     /// here once the next has returned, as does the note of an interrupt that a wait through
-    /// [`cx`](Self::cx) reported. [`AgentHandle::snapshot`](crate::AgentHandle::snapshot) and
-    /// [`Cx::turn`] are of the moment.
+    /// [`cx`](Self::cx) reported. A [`recv`](Self::recv) that a cancel or shutdown ends does not
+    /// wait for that append, which then may show only later.
+    /// [`AgentHandle::snapshot`](crate::AgentHandle::snapshot) and [`Cx::turn`] are of the
+    /// moment.
     pub fn history(&self) -> &[Arc<Message>] {
         &self.shown().history
     }
