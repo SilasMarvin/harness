@@ -72,6 +72,30 @@ async fn a_permanent_failure_is_not_retried_and_attempts_are_bounded() {
     harness.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_wait_a_provider_asks_for_is_kept_or_the_error_returned() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let run = async |asked| {
+        let mut busy = ProviderError::new(ProviderErrorKind::RateLimited, "slow down");
+        busy.retry_after = Some(Duration::from_secs(asked));
+        let steps = vec![Step::provider_error(busy), Step::text("ok")];
+        let provider = Arc::new(ScriptedProvider::new(steps));
+        let retry = Retry::new(
+            NonZeroU32::new(3).unwrap(),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+        );
+        let agent =
+            Agent::new(provider.clone(), Arc::new(Chat::new(turns()))).layer_model(Arc::new(retry));
+        let started = tokio::time::Instant::now();
+        let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
+        (result.is_ok(), provider.calls(), started.elapsed().as_secs())
+    };
+    assert_eq!(run(30).await, (true, 2, 30));
+    assert_eq!(run(61).await, (false, 1, 0));
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_during_the_backoff_ends_the_call_without_retrying() {
     let overloaded = ProviderError::new(ProviderErrorKind::Overloaded, "busy");
