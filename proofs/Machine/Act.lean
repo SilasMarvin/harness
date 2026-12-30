@@ -624,7 +624,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       (∃ reply text, i = .modelEnded op reply text ∧ s.op = .call op cut) ∨ i = .drop op →
     s.op = .context op cut ∨ s.op = .call op cut → s.dropped = false →
     (∀ m ∈ messages, (∃ ms, i = .contextEnded op (.replace ms) ∧ m ∈ ms) ∨
-      ∃ text, i = .modelEnded op (some m) text) →
+      ∃ text, i = .modelEnded op (some m) text) ∧
+      (∀ m text, i = .modelEnded op (some m) text → m ∈ messages) →
     Act i 2 0 s none { s with op := .none } (some ⟨op, messages, none, none⟩)
   /-- After a stop, only what was still pending writes. -/
   | writeLast {s : State} {h : Held} {items : List Item} {landed : Bool} :
@@ -649,11 +650,11 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       telling := s.telling ++ [h.op]
       queue := s.queue ++ [⟨s.reportItems interrupt h.op text, .reported interrupt.op⟩] } none
   -- Samples
-  | takeSample {s : State} {x : Sample} (messages : List Msg) :
+  /-- Its reply is not journaled, so it is not in hand. -/
+  | takeSample {s : State} {x : Sample} :
     (∃ reply text, i = .modelEnded x.op reply text) → x ∈ s.samples → x.ended = false →
-    (∀ m ∈ messages, ∃ text, i = .modelEnded x.op (some m) text) →
     Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ x.op) }
-      (some ⟨x.op, messages, none, x.by_⟩)
+      (some ⟨x.op, [], none, x.by_⟩)
   /-- One more is to learn of the interrupt that is being reported. -/
   | tellAlso {s : State} {h : Held} {x : Nat} : i.reports = true → s.phase = .running →
     s.failed = false →
@@ -668,7 +669,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       (.error .interrupted)) none
   | recordSample {s : State} {h : Held} : i.ends h.op → s.resting = false → s.phase = .running →
     s.failed = false → s.stop = none → s.op = .none → s.landed = none → s.interrupt = none →
-    s.Unasked h.op →
+    s.Unasked h.op ∧ h.messages = [] ∧ (∃ m text, i = .modelEnded h.op (some m) text) →
     Act i 1 0 s (some h) (({ s with
       samples := s.samples ++ [⟨h.op, false, none, true⟩] } :
       State).enqueue [⟨.record, .given h.op⟩] (.sampled h.op)) none

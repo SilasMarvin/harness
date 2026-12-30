@@ -1,4 +1,5 @@
 import Machine.Passing
+import Machine.Paying
 
 /-!
 # Which dispatches found a call open
@@ -170,17 +171,6 @@ theorem Finding.sparing {base : List Entry} (k : Finding base .deliver s none)
     obtain ⟨d, m, h⟩ := w.sound.dispatch_of (hn ▸ hv)
     exact other d (by simp [h, Op.ticket])
   | done d r l => exact other d (by simp [w.sound.done d r l (hn ▸ hv), Op.ticket])
-
-theorem _root_.Machine.Act.wrote (a : Act i n m s h s' h') {items : List Item}
-    (hl : s'.log = s.log ++ [.effect (.write items)]) :
-    i = .deliver ∧ h = none ∧ ∃ v rest, s.queue = v :: rest ∧ v.items = items := by
-  acts a
-  case write => simp at hl; grind
-  all_goals
-    simp only [List.append_assoc, List.append_cancel_left_eq, List.self_eq_append_right] at hl
-    first
-    | (simp at hl; done)
-    | (have hm := hl ▸ List.mem_singleton.mpr rfl; grind)
 
 theorem Finding.reported_act {base : List Entry} (k : Finding base i s h)
     (a : Act i n m s h s' h') : ∀ w ∈ s'.queue, ∀ x, w.next = .reported x →

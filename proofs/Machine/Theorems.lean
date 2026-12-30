@@ -4,10 +4,10 @@ import Machine.Before
 import Machine.Calls
 import Machine.Carried
 import Machine.Cleared
-import Machine.Founded
 import Machine.Deliveries
 import Machine.Ends
 import Machine.Finishes
+import Machine.Founded
 import Machine.Limit
 import Machine.Over
 import Machine.Prompt
@@ -15,6 +15,7 @@ import Machine.Refine.Step
 import Machine.Reports
 import Machine.Rests
 import Machine.Sequence
+import Machine.Settling
 import Machine.Starts
 import Machine.Unreported
 import Machine.Wakes
@@ -25,8 +26,8 @@ import Machine.Window
 
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
-`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `Turns`, `Verdicts`, `View` and this
-file.
+`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `Turns`, `Verdicts`, `Enacts`,
+`View` and this file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -876,5 +877,21 @@ theorem reply_names (r : Run keepParked run g) (b : Bounded (View.log run)) :
     · cases h
     · obtain ⟨c, hc⟩ := h2 rfl; exact absurd hc (h1 c)
     · exact .inr (.inl ⟨⟨max, hq⟩, rfl, h2, h3⟩)
+
+/-! ### 12. What is done -/
+
+/-- `Completed` is said only of what is done: the entries that enact the request became durable with
+the write that the journal acknowledged right before, in the same step. It is said without a write
+only where the request needs none: `Stands` lists the four cases. `base` is the journal the agent
+continues. -/
+theorem completed_durable (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧ ∀ (past rest : List Event) (op : Nat),
+      View.log run = past ++ .effect (.reply op (.ok .completed)) :: rest →
+        ∃ input, brought past op = some input ∧
+          ((∃ items, JustDurable past items ∧ Enacts past op items input) ∨
+            Stands base past op input) := by
+  have k := (r.model (P := State.Settling) b (.new _) fun _ _ k c p => p.step k.good c).2
+  obtain ⟨base, j, p⟩ := k.pledged
+  exact ⟨base, by simpa using j.continues, fun past rest op e => p past op rest (by simpa using e)⟩
 
 end Machine

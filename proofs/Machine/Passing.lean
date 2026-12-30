@@ -94,7 +94,7 @@ theorem _root_.Machine.Act.passes (a : Act i n m s h s' h') {t : Nat}
     · exact .inl (.inl hp)
     · exact .inl (.inr (.inl hp))
     · rw [hi] at hr; cases hr
-  case takeSample x _ hi hn hm hx =>
+  case takeSample x hi hn hx =>
     rcases hp with hp | hp | ⟨hr, _, hp, rfl, -⟩
     · exact .inl (.inl hp)
     · exact .inl (.inr (.inl hp))

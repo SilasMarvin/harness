@@ -386,7 +386,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     have := unstarted_new s.calls hn (c := ⟨id, false, false, decide (id ∈ s.history.parked), false,
       0⟩) h1 h2
     rcases hκ with rfl | rfl <;> simp [callsLoad, Call.load, Event.load] at this ⊢ <;> omega
-  case takeSample x _ _ _ _ _ =>
+  case takeSample x _ _ _ =>
     have := sum_filter_lt ‹x ∈ _› (·.op ≠ x.op) (·.load) (by simp)
     have : 1 ≤ x.load := by unfold Sample.load; split <;> omega
     simp at *; omega

@@ -358,7 +358,8 @@ theorem walk_contextEnded (k : Sound s) {op : Nat} {how : ContextEnd}
   have why : (∃ how, i = .contextEnded running how ∧ s.op = .context running cut) ∨
       (∃ reply text, i = .modelEnded running reply text ∧ s.op = .call running cut) ∨
       i = .drop running := .inl ⟨how, hi, ho⟩
-  have start := fun ms h => (Act.chainEnded (i := i) ms why (.inl ho) hd h).one
+  have start := fun ms h => (Act.chainEnded (i := i) ms why (.inl ho) hd
+    ⟨h, by simp [hi]⟩).one
   have told : ∀ r : Reply, r.plain = true → (r = .ok .completed → how = .same) →
       ({ s with op := .none } : State).Judges none r →
       Acts i 2 0 s none (s.endOp running r) none := by
@@ -378,7 +379,7 @@ theorem walk_contextEnded (k : Sound s) {op : Nat} {how : ContextEnd}
   · rename_i hs hx
     rw [← report_op (op' := .none) hx]
     exact (start [] (by simp)).trans
-      (walk_report (k.act (.chainEnded (i := i) [] why (.inl ho) hd (by simp)))
+      (walk_report (k.act (.chainEnded (i := i) [] why (.inl ho) hd (by simp [hi])))
         (by rw [hi]; rfl) hp hf hs rfl hx
           (by simp) (.inl rfl))
   rename_i hs hx
@@ -460,8 +461,7 @@ theorem walk_sampleEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option 
     · rfl
     · exact absurd (this (by simp [hl])).2 (List.ne_nil_of_mem hx1)
   have hd : i.reports = true := by rw [hi]; rfl
-  have act := Act.takeSample (i := i) reply.toList ⟨_, _, hi⟩ hx1 he
-    (fun m hm => ⟨text, by simp at hm; simp [hi, hm]⟩)
+  have act := Act.takeSample (i := i) ⟨_, _, hi⟩ hx1 he
   have a := act.one
   have told : ∀ r : Reply, r.plain = true → r ≠ .ok .completed →
       ({ s with samples := s.samples.filter (·.op ≠ x.op) } : State).Judges none r →
@@ -495,12 +495,12 @@ theorem walk_sampleEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option 
     · rename_i ho
       exact (a.trans (Act.tellAlso
         (s := { s with samples := s.samples.filter (·.op ≠ x.op) })
-        (h := ⟨x.op, reply.toList, none, x.by_⟩) hd hp hf hst ho (.inr hn)).one).weaken
+        (h := ⟨x.op, [], none, x.by_⟩) hd hp hf hst ho (.inr hn)).one).weaken
         (by omega) (by omega)
     · rename_i h1 h2
       exact (a.trans (Act.tellLate
         (s := { s with samples := s.samples.filter (·.op ≠ x.op) })
-        (h := ⟨x.op, reply.toList, none, x.by_⟩) hd hp hf hst hn h1 h2).one).weaken
+        (h := ⟨x.op, [], none, x.by_⟩) hd hp hf hst hn h1 h2).one).weaken
         (by omega) (by omega)
   rename_i hb
   obtain ⟨-, h1, h2⟩ := hu (by simp [canBeInterrupted, hst, hf, hp]) x hx1 he hb
@@ -511,10 +511,10 @@ theorem walk_sampleEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option 
   split
   · exact told _ rfl (by simp [invalid]) (.inr ⟨hf, .inr ⟨rfl, .inr (.inr ⟨rfl, own⟩)⟩⟩)
   · exact a.trans (Act.recordSample
-      (s := { s with samples := s.samples.filter (·.op ≠ x.op) }) (h := ⟨x.op, _, none, _⟩)
+      (s := { s with samples := s.samples.filter (·.op ≠ x.op) }) (h := ⟨x.op, [], none, _⟩)
       (by rw [hi]; rfl) (k.awake_sampling (List.ne_nil_of_mem hx1)) hp hf
-      hst h2 hl h1 ⟨(p.samples x hx1).1, fun w hw e => (p.pending w hw).2 x hx1 e.symm,
-        by simp⟩).one
+      hst h2 hl h1 ⟨⟨(p.samples x hx1).1, fun w hw e => (p.pending w hw).2 x hx1 e.symm,
+        by simp⟩, rfl, _, _, hi⟩).one
 
 theorem walk_modelEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option Msg} {text : Bool}
     (hi : i = .modelEnded op reply text) :
@@ -537,14 +537,18 @@ theorem walk_modelEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option M
   have why : (∃ how, i = .contextEnded running how ∧ s.op = .context running cut) ∨
       (∃ reply text, i = .modelEnded running reply text ∧ s.op = .call running cut) ∨
       i = .drop running := .inr (.inl ⟨reply, text, hi, ho⟩)
-  have start := fun ms h => ((Act.chainEnded (i := i) ms why (.inr ho) hd h).one).weaken
-    (n' := 3) (m' := 0) (by omega) (by omega)
+  have mine : (∀ m ∈ reply.toList, (∃ ms, i = .contextEnded running (.replace ms) ∧ m ∈ ms) ∨
+      ∃ text, i = .modelEnded running (some m) text) ∧
+      ∀ m text, i = .modelEnded running (some m) text → m ∈ reply.toList := by
+    subst hi; simp
+  have act := Act.chainEnded (i := i) reply.toList why (.inr ho) hd mine
+  have start := act.one.weaken (n' := 3) (m' := 0) (by omega) (by omega)
   have told : ∀ r : Reply, r.plain = true → r ≠ .ok .completed →
       ({ s with op := .none } : State).Judges none r →
       Acts i 3 0 s none (s.endOp running r) none := by
     intro r hr hn hj
     rw [endOp_of hd]
-    exact (start [] (by simp)).trans (walk_judged hr (.inr (by rw [hi]; rfl))
+    exact start.trans (walk_judged hr (.inr (by rw [hi]; rfl))
       (fun _ => by simp [hp]) (absurd · hn) hj)
   unfold endChain
   split
@@ -556,8 +560,8 @@ theorem walk_modelEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option M
   split
   · rename_i hs hx
     rw [← report_op (op' := .none) hx]
-    exact (start [] (by simp)).trans
-      (walk_report (k.act (.chainEnded (i := i) [] why (.inr ho) hd (by simp)))
+    exact start.trans
+      (walk_report (k.act act)
         (by rw [hi]; rfl) hp hf hs rfl hx
         (fun _ => ⟨k.chain _ _ (.inr ho), k.turn _ _ ho⟩) (.inl rfl))
   rename_i hs hx
@@ -570,8 +574,7 @@ theorem walk_modelEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option M
   split
   · exact own _ rfl (by simp [invalid]) rfl
   · rename_i m _ after hm
-    refine Acts.trans (n' := 0) (m' := 0)
-      (start [m] fun x hx => .inr ⟨text, by simp at hx; simp [hi, hx]⟩) ?_
+    refine Acts.trans (n' := 0) (m' := 0) start ?_
     rw [← writeLast_op (op' := .none)]
     exact (Act.writeLast (s := { s with op := .none }) (h := ⟨running, [m], none, none⟩)
       (.inr (by rw [hi]; rfl))
@@ -634,7 +637,7 @@ theorem walk_dropOp (k : Sound s) {op : Nat} (hi : i = .drop op) :
     intro cut ho
     obtain ⟨-, hd⟩ := k'.working ho
     rw [endOp_of hd]
-    have b := (Act.chainEnded [] (.inr (.inr hi)) ho hd (by simp)).one
+    have b := (Act.chainEnded [] (.inr (.inr hi)) ho hd (by simp [hi])).one
     exact ((a.trans b).trans (walk_dropped (by rw [hi]; rfl))).weaken
       (by omega) (by omega)
   by_cases hr : op ∈ t.roused

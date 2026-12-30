@@ -274,7 +274,7 @@ theorem Decides.held_act (k : Decides i s h) (w : Within i s h)
       · exact absurd rfl hi
       · exact absurd rfl hi
       · exact .inl rfl
-  case takeSample y ms hi he _ hy =>
+  case takeSample y hi he hy =>
     cases hx
     obtain ⟨_, _, rfl⟩ := hi
     obtain ⟨q, h1, h2⟩ := k.samples y hy

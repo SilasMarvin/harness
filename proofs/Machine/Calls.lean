@@ -183,16 +183,11 @@ theorem Sourced.act (k : Sourced s h) (q : Queued s) (hi : i ≠ .deliver → .i
       rcases hm m h with ⟨ms, rfl, h⟩ | ⟨text, rfl⟩
       · exact ⟨_, hi (by simp), .context h⟩
       · exact ⟨_, hi (by simp), .reply⟩
-    have samples : ∀ op messages, (∀ m ∈ messages, ∃ text, i = .modelEnded op (some m) text) →
-        ∀ by_, s'.Brought ⟨op, messages, none, by_⟩ := by
-      intro op messages hm by_
-      refine up _ fun m h => ?_
-      obtain ⟨text, rfl⟩ := hm m h
-      exact ⟨_, hi (by simp), .reply⟩
+    have samples : ∀ op by_, s'.Brought ⟨op, [], none, by_⟩ := by simp [Brought]
     clear up
     cases a
-    case chainEnded => intro x hx; cases hx; exact ends _ _ _ ‹_› ‹_›
-    case takeSample => intro x hx; cases hx; exact samples _ _ ‹_› _
+    case chainEnded _ _ _ hm _ ho _ => intro x hx; cases hx; exact ends _ _ _ ho hm.1
+    case takeSample => intro x hx; cases hx; exact samples _ _
     case next => intro x hx; cases hx; exact h2 _ (by simp [*])
     case dropWaiting => intro x hx; split at hx <;> cases hx; exact empty _
     all_goals first
