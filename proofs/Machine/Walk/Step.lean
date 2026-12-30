@@ -729,7 +729,9 @@ theorem walk_durable (hi : i = .written .durable) (hf : s.Fresh i) :
       split
       · exact one _ _ (.landedUnheard hi hf hw ho ‹_›) (by omega) rfl
       · exact one _ _ (.landed hi hf hw ho (by simp_all)) (by omega) rfl
-    · exact one _ _ (.done hi hf hw) (by omega) rfl
+    · rename_i hn
+      refine one _ _ (.done hi hf hw fun hl => ?_) (by omega) rfl
+      exact Classical.byContradiction fun ho => hn ⟨hl, ho⟩
   · exact one _ _ (.sampled hi hf hw) (by omega) (by simp [endSample_eq])
   · exact one _ _ (.recorded hi hf hw) (by omega) rfl
   · rename_i call op

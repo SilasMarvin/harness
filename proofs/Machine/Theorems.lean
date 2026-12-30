@@ -6,6 +6,7 @@ import Machine.Deliveries
 import Machine.Ends
 import Machine.Finishes
 import Machine.Limit
+import Machine.Over
 import Machine.Refine.Step
 import Machine.Reports
 import Machine.Rests
@@ -19,7 +20,7 @@ import Machine.Window
 
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
-`Io`, `Trace`, `Asks`, `Interrupts`, `Drops`, `View` and this file.
+`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `View` and this file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -560,6 +561,34 @@ theorem asks_bounded (r : Run keepParked run g) (b : Bounded (View.log run))
   rw [Refine.between_log, e] at h1
   obtain ⟨rfl, -, rfl⟩ := split_unique (p := (·.isStopped)) h1.symm rfl h2 h3
   omega
+
+/-- A stopped agent ends, provided the driver answers what it is asked for and the policy returns.
+
+- While something the kernel asked for is outstanding, there is an input that answers it.
+- However the driver behaves, it can give no more answers than this: one for each thing it was asked
+  for before the stop, and one for each that `asks_bounded` allows after it.
+- Once nothing is outstanding, and the policy has returned or never began to run, `Over` was
+  returned. This is about an agent that wrote something. One that is stopped before it is started
+  stays as it is. -/
+theorem stopped_ends (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {cause : History.Cause}
+    (e : View.log run = past ++ .effect (.stopped cause) :: rest) :
+    (¬ Answered.All (View.log run) → ∃ i : Input, i.Answers (View.log run)) ∧
+      answers (View.log run) ≤
+        asks past + 26 * steps past + (running past).length + requests rest ∧
+      (Answered.All (View.log run) → ¬ PolicyRuns (View.log run) →
+        (∃ items, .effect (.write items) ∈ View.log run) →
+          ∃ journaled, .effect (.over journaled) ∈ View.log run) := by
+  refine ⟨can_answer, ?_, fun a p ⟨items, h⟩ => ?_⟩
+  · have h1 := answers_asks (View.log run)
+    have h2 := asks_bounded r b e
+    have h3 : asks (View.log run) = asks past + asks rest := by
+      rw [e]; simp [asks, Event.isAsk]
+    omega
+  · rcases (nothing_stalls r b a).1 with h1 | h1 | h1
+    · exact absurd h (h1 items)
+    · exact absurd h1 p
+    · exact h1
 
 /-! ## 10. What runs is told to stop -/
 

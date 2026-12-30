@@ -101,7 +101,8 @@ theorem _root_.Machine.Act.queues (a : Act i n m s h s' h') (hf : s'.failed = fa
 theorem _root_.Machine.Act.adds (a : Act i n m s h s' h') (hf : s'.failed = false)
     (hi : i.fails = true → s.writing = none) (hn : s.phase ≠ .new)
     (hd : s.writing = none → (book s.log).flight = none) :
-    ∃ es, Adds s s' es := by
+    ∃ es, Adds s s' es ∧ (es = [] ∨ ∃ w, s'.queue = s.queue ++ [w]) ∧
+      ∀ w, s'.queue = s.queue ++ [w] → es = w.entries := by
   by_cases hw : s'.writing = s.writing
   · obtain ⟨⟨es, hl, hq⟩, hh⟩ := a.quiet hw
     have hb : book s'.log = book s.log := by rw [hl, book_quiet hq]
@@ -111,14 +112,23 @@ theorem _root_.Machine.Act.adds (a : Act i n m s h s' h') (hf : s'.failed = fals
       · exact absurd h hn
     have hnow : s'.now = s.now := by simp only [now, hw, hh]
     rcases a.queues hf with h1 | ⟨w, h1, -⟩ | ⟨h1, h2⟩
-    · exact ⟨[], by simp [coming, hb, h1], fun last hc => ⟨last, by rwa [hnow, h1] at hc, rfl⟩⟩
-    · refine ⟨w.entries, by simp [coming, hb, h1], fun last hc => ?_⟩
+    · exact ⟨[], ⟨by simp [coming, hb, h1], fun last hc => ⟨last, by rwa [hnow, h1] at hc, rfl⟩⟩,
+        .inl rfl, by simp [h1]⟩
+    · refine ⟨w.entries, ⟨by simp [coming, hb, h1], fun last hc => ?_⟩, .inr ⟨w, h1⟩,
+        fun v hv => ?_⟩
+      rotate_left
+      · simp only [h1, List.append_cancel_left_eq, List.cons.injEq, and_true] at hv
+        rw [hv]
       rw [hnow, h1] at hc
       exact chain_append hc
     · exact absurd (hw.trans h1) h2
   · rcases a.moves hw (fun h => absurd h hn) with
       ⟨w, rest, after, h1, h2, h3, h4, h5, -, -, h7, h8⟩ | ⟨-, h2, -, ⟨es, hl, hq⟩, -, w, h3, h4⟩
-    · refine ⟨[], ?_, fun last hc => ⟨last, ?_, rfl⟩⟩
+    · refine ⟨[], ⟨?_, fun last hc => ⟨last, ?_, rfl⟩⟩, .inl rfl, fun v hv => ?_⟩
+      rotate_right
+      · have := congrArg List.length hv
+        simp [h2, h8] at this
+        omega
       · simp [coming, h7, h8, h2, book_snoc, Book.after, hd h1, Write.entries]
       · rw [h8] at hc
         rw [show s.now = s.history by simp [now, h1], h2]
@@ -135,7 +145,8 @@ theorem _root_.Machine.Act.adds (a : Act i n m s h s' h') (hf : s'.failed = fals
         · simp [hi rfl] at h3
         · simp [hi rfl] at h3
       have hnow : s'.now = s.now := by simp [now, h2, h3, hh]
-      exact ⟨[], by simp [coming, hb, hq'], fun last hc => ⟨last, by rwa [hnow, hq'] at hc, rfl⟩⟩
+      exact ⟨[], ⟨by simp [coming, hb, hq'], fun last hc => ⟨last, by rwa [hnow, hq'] at hc, rfl⟩⟩,
+        .inl rfl, by simp [hq']⟩
 
 end State
 end Machine

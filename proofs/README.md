@@ -47,8 +47,9 @@ What the theorems do not say:
 `State::new` and gives `step` any inputs whatsoever, one after the other. The theorems name only the
 inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean) and
 [`Machine/Trace.lean`](Machine/Trace.lean) describe over plain lists and numbers, and what the
-kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean), of interrupts, which
-is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), and of dropped dispatches, which is in
+kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean), what of that was
+answered, which is in [`Machine/Outstanding.lean`](Machine/Outstanding.lean), of interrupts, which is
+in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), and of dropped dispatches, which is in
 [`Machine/Drops.lean`](Machine/Drops.lean).
 
 | | Theorems |
@@ -74,12 +75,12 @@ is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), and of dropped dispa
 | After a stop or a failed write no chain and no call starts | `nothing_starts` |
 | After a stop or a failed write every chain and call that runs has been told to stop, and so has every call of a dropped dispatch and of a policy that has returned. The same holds while an accepted interrupt has no answer. Each is told once, while it runs, with the cause that is recorded if one is | `told_to_stop`, `interrupt_stops`, `dropped_told`, `told_once` |
 | After a stop the kernel asks for a bounded number of things: at most 26 for each input before it, one for each call that runs, and one for each operation or record that is requested later | `asks_bounded` |
+| A stopped agent ends. While something it asked for is outstanding, some input answers it. The driver can give no more such answers than it was asked for things before the stop and `asks_bounded` allows after it. Once nothing is outstanding and the policy has returned or never ran, an agent that wrote anything is over | `stopped_ends` |
 
-`nothing_stalls` and `asks_bounded` together are the progress of a stopped agent. Each thing the
-kernel asks for ends with one input: a write with `Written`, a chain with `ContextEnded`,
-`ModelEnded` or `Drop`, a call with `CallEnded`, a recovery with `Recovered`, and closing the
-children with `ChildrenClosed`. So under a driver that gives these, and a policy that returns, there
-is a last one, and then the agent is over. The bound is far above what a run needs. An agent that is
+The hypotheses of `stopped_ends` are the driver's part: that it goes on answering, and that the policy
+returns. The kernel cannot make either happen. An answer to a write is `Written`, to a chain
+`ContextEnded`, `ModelEnded` or `Drop`, to a call `CallEnded`, to a recovery `Recovered`, and to
+closing the children `ChildrenClosed`. The bound is far above what a run needs. An agent that is
 stopped before it is started stays as it is, and refuses to start.
 
 The code has one more limit here: a list holds at most `usize::MAX` items. The theorems are about
@@ -119,7 +120,7 @@ reaches it.
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |
-| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean` | The inputs and effects of a run, and what a log of them says |
+| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Outstanding.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean` | The inputs and effects of a run, and what a log of them says |
 | `Machine/View.lean` | How a value of the translated types reads as one of the model's |
 | `Machine/Theorems.lean` | The theorems about the code |
 | `Machine/Model.lean` | The state machine over plain lists, with a log of what passed |
@@ -141,6 +142,7 @@ reaches it.
 | `Machine/Told.lean`, `Machine/Aborts.lean`, `Machine/Tells.lean` | Why what runs is told to stop, and once |
 | `Machine/Heard.lean`, `Machine/Hears.lean`, `Machine/Dropped.lean` | What the log says of what runs, was told to stop or was dropped |
 | `Machine/Winds.lean`, `Machine/Ends.lean` | How much the kernel may still ask for after a stop |
+| `Machine/Over.lean` | Why the driver can answer whatever is outstanding, and no more often than it was asked |
 | `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
 | `Machine/Accepted.lean`, `Machine/Cuts.lean`, `Machine/Learns.lean` | Which interrupts were accepted, what each cut, and who is told of it |
 | `Machine/Ledger.lean`, `Machine/Window.lean` | What a step keeps of that, and that one interrupt is accepted at a time |

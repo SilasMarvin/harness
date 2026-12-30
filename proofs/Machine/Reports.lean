@@ -173,7 +173,7 @@ theorem _root_.Machine.Act.reporting (a : Act i n m s h s' h') (k : Reporting s)
     simp [Event.isReport]
   case tell r hr _ => exact ⟨_, rfl, .inl (by
     simp [isReport_reply (op := _) (show r ≠ .ok .reported by rintro rfl; cases hr)])⟩
-  case done op r l _ _ hw =>
+  case done op r l _ _ _ hw =>
     have := isReport_reply (op := op) (h1 op r l (by simp [hw]))
     exact ⟨_, rfl, .inl (by
       rcases Bool.eq_false_or_eq_true s.dropped with hd | hd <;> simp [hd, this])⟩
