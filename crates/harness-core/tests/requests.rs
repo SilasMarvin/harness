@@ -183,3 +183,30 @@ async fn a_request_ends_however_its_recipient_does() {
         assert!(matches!(answer, Err(Error::NoReply(_))), "{end}: {answer:?}");
     }
 }
+
+#[tokio::test]
+async fn a_request_that_outlives_its_agent_ends_with_it() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let endpoint = harness.endpoint();
+    let (to, (sent, received)) = (endpoint.id(), tokio::sync::oneshot::channel());
+    let sent = Mutex::new(Some(sent));
+    let policy = policy(move |session| {
+        let (cx, sent) = (session.cx().clone(), sent.lock().unwrap().take().unwrap());
+        async move {
+            tokio::spawn(async move {
+                let ended = cx.request(to, text_content("hello?"), Duration::MAX).await;
+                sent.send(ended.map(|reply| reply.text())).unwrap();
+            });
+            session.recv().await?;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), policy)).execute().await.unwrap();
+    let request = endpoint.recv().await.unwrap();
+    endpoint.send(handle.id(), text_content("finish")).unwrap();
+    handle.join().await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), received).await.unwrap().unwrap();
+    assert!(matches!(ended, Err(Error::Closed)), "{ended:?}");
+    assert!(request.is_withdrawn());
+}

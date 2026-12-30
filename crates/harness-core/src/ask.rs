@@ -9,10 +9,10 @@ use std::task::Waker;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::content::Content;
+use crate::driver::Driver;
 use crate::error::Error;
 use crate::error::Result;
 use crate::id::AgentId;
@@ -106,7 +106,7 @@ impl Drop for Withdraw {
 pub(crate) enum Requester<'a> {
     /// An agent, whose stop ends the wait with [`Error::Cancelled`] and whose finish ends it with
     /// [`Error::Closed`]. Its wait counts toward a cycle if `blocks`.
-    Agent { id: AgentId, stopped: &'a CancellationToken, over: &'a CancellationToken, blocks: bool },
+    Agent { driver: &'a Driver, blocks: bool },
     /// An endpoint.
     Endpoint(AgentId),
 }
@@ -119,11 +119,11 @@ pub(crate) async fn request(
     content: Content,
     timeout: Duration,
 ) -> Result<Delivery> {
-    let (me, ends, blocks) = match requester {
-        Requester::Agent { id, stopped, over, blocks } => (id, Some((stopped, over)), blocks),
+    let (me, agent, blocks) = match requester {
+        Requester::Agent { driver, blocks } => (driver.id, Some(driver), blocks),
         Requester::Endpoint(id) => (id, None, false),
     };
-    if ends.is_some_and(|(_, over)| over.is_cancelled()) {
+    if agent.is_some_and(|agent| agent.over.is_cancelled()) {
         return Err(Error::Closed);
     }
     let route = router.route(to)?;
@@ -132,15 +132,16 @@ pub(crate) async fn request(
     let ask = Ask::new(wait);
     let _withdraw = Withdraw(ask.clone());
     route.deliver(Delivery::request(me, content, ask.clone()))?;
-    let (stopped, over) = match ends {
-        Some((stopped, over)) => (stopped.clone(), over.clone()),
-        None => (CancellationToken::new(), CancellationToken::new()),
+    let ended = async {
+        let Some(agent) = agent else { return std::future::pending().await };
+        // Cancelled by the agent's finish too.
+        agent.stopped.cancelled().await;
+        agent.stop_cause().map_or(Error::Closed, |_| Error::Cancelled)
     };
     let failure = tokio::select! {
         biased;
         () = ask.answered() => None,
-        () = stopped.cancelled() => Some(Error::Cancelled),
-        () = over.cancelled() => Some(Error::Closed),
+        error = ended => Some(error),
         () = gone.cancelled() => Some(Error::NoReply(to)),
         () = router.executor.sleep(timeout) => Some(Error::TimedOut),
     };

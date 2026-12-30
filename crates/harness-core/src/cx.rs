@@ -380,8 +380,7 @@ impl Cx {
         }
         let id = self.agent_id();
         let blocks = AGENT_TASK.try_with(|agent| *agent == id).unwrap_or(false);
-        let Driver { stopped, over, .. } = &*self.inner.driver;
-        let me = Requester::Agent { id, stopped, over, blocks };
+        let me = Requester::Agent { driver: &self.inner.driver, blocks };
         request(me, &self.runtime().router, to, content, timeout).await
     }
 

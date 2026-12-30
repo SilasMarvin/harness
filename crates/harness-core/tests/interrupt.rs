@@ -823,9 +823,10 @@ impl Middleware<ContextUpdate> for JoinHangingSubAgent {
     ) -> Result<Vec<Arc<Message>>> {
         let provider = Arc::new(ScriptedProvider::new([Step::tool_use("h", "hang", json!({}))]));
         let sub = Agent::new(provider, Arc::new(ToAnswer)).tool(self.hang.clone());
-        let sub = input.cx.spawn(sub, Lifetime::Call).prompt("work").execute().await?;
-        *self.spawned.lock().unwrap() = Some(sub.id());
-        sub.join().await?;
+        let reserved = input.cx.reserve_inbox();
+        *self.spawned.lock().unwrap() = Some(reserved.id());
+        let sub = input.cx.spawn(sub, Lifetime::Call).prompt("work").inbox(&reserved);
+        sub.execute().await?.join().await?;
         next.run(input).await
     }
 }

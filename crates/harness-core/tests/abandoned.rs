@@ -42,6 +42,10 @@ use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::UnansweredCall;
 use harness_core::event::CustomEvent;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_core::text_content;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
@@ -543,4 +547,52 @@ async fn a_request_to_an_inbox_never_spawned_into_ends_at_shutdown() {
     let request = endpoint.request(late.id(), text_content("hello?"), Duration::MAX);
     let ended = tokio::time::timeout(Duration::from_secs(5), request).await.unwrap();
     assert!(matches!(ended, Err(Error::Unreachable(_))), "{ended:?}");
+}
+
+/// Spawn middleware that never lets an agent named `held` start.
+struct Holds(Arc<Gate>);
+
+#[async_trait]
+impl Middleware<Spawn> for Holds {
+    async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> harness_core::Result<AgentHandle> {
+        if req.name() == Some("held") {
+            self.0.hold().await;
+        }
+        next.run(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_spawn_held_in_middleware_ends_with_what_would_end_its_agent() {
+    let held = || looping([Step::text("never")]).name("held");
+    let gate = Gate::new();
+    let journal = Arc::new(MemoryJournal::new());
+    let layer = Arc::new(Holds(gate.clone()));
+    let harness = Harness::builder(journal.clone()).layer_spawn(layer).build();
+    let spawner = policy(move |session| {
+        async move {
+            let spawned = session.cx().spawn(held(), Lifetime::Agent).prompt("go").execute().await;
+            Ok(Arc::new(Message::assistant(format!("{:?}", spawned.err()))))
+        }
+        .boxed()
+    });
+    let parent = harness.spawn(Agent::new(provider([]), spawner)).execute().await.unwrap();
+    gate.reached().await;
+    parent.cancel();
+    let joined = tokio::time::timeout(Duration::from_secs(5), parent.join()).await.unwrap();
+    assert_eq!(joined.unwrap().text(), "Some(Cancelled)");
+
+    let spawn = harness.spawn(held()).prompt("go").execute();
+    let shutdown = async {
+        gate.reached().await;
+        harness.shutdown().await;
+    };
+    let both = async { tokio::join!(spawn, shutdown).0 };
+    let spawned = tokio::time::timeout(Duration::from_secs(5), both).await.unwrap();
+    assert!(matches!(spawned.err(), Some(Error::ShutDown)));
+
+    let late = harness.spawn(held()).prompt("go").execute().await;
+    assert!(matches!(late.err(), Some(Error::ShutDown)));
+    assert!(gate.reached().now_or_never().is_none(), "no middleware sees a spawn after it");
+    check_settled(&harness, &journal).await;
 }

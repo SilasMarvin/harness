@@ -84,7 +84,7 @@ use crate::tool::ToolSet;
 pub(crate) struct Driver {
     pub(crate) id: AgentId,
     pub(crate) rt: Arc<RuntimeShared>,
-    /// Cancelled once the agent is stopped.
+    /// Cancelled once the agent is stopped, or its policy has returned.
     pub(crate) stopped: CancellationToken,
     /// Cancelled once nothing more happens to the agent, or its reservation is dropped.
     pub(crate) over: CancellationToken,
