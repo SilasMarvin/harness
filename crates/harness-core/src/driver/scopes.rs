@@ -234,6 +234,8 @@ impl Hold {
     fn release(self, after: &mut After) {
         {
             let mut inner = self.driver.inner.lock();
+            // First, since a stop from above came before this end.
+            inner.hear(after);
             if let Some(agent) = self.agent {
                 let agents = &mut inner.scopes.get(self.scope).agents;
                 if let Some(at) = agents.iter().position(|other| other.inbox == agent) {
@@ -504,6 +506,16 @@ mod tests {
             live: rt.reserve_live().0,
             running: rt.track(),
         }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_what_a_scope_holds_comes_after_a_stop_from_above() {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let cx = Cx::for_test(&harness);
+        let held = cx.driver().hold(ROOT).unwrap_or_else(|_| panic!("it runs"));
+        cx.driver().told.tell(Cause::ParentFinished);
+        drop(held);
+        assert_eq!(cx.driver().inner.lock().state.stop(), Some(Cause::ParentFinished));
     }
 
     #[tokio::test]
