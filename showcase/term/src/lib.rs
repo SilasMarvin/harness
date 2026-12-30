@@ -182,16 +182,23 @@ pub async fn ask(prompt: &str) -> Option<String> {
     (read > 0).then_some(line)
 }
 
-/// A fresh git repository in the temp directory holding a copy of the showcase ledger, committed
-/// under the identity `name`; its canonical path.
+/// A fresh git repository in the temp directory holding a copy of the showcase ledger, committed;
+/// its canonical path. Commits in it are made as `name`, without the hooks and signatures the user
+/// has for their own.
 pub fn fixture(name: &str) -> anyhow::Result<PathBuf> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ledger");
     let dir = tempfile::Builder::new().prefix(&format!("{name}-")).tempdir()?.keep();
     copy_dir(&source, &dir)?;
-    let (user, email) = (format!("user.name={name}"), format!("user.email={name}@localhost"));
-    let identity = ["-c", &user, "-c", &email];
-    for args in [&["init", "-q"][..], &["add", "-A"], &["commit", "-qm", "ledger"]] {
-        let out = Command::new("git").arg("-C").arg(&dir).args(identity).args(args).output()?;
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", name],
+        &["config", "user.email", &format!("{name}@localhost")],
+        &["config", "core.hooksPath", "/dev/null"],
+        &["config", "commit.gpgSign", "false"],
+        &["add", "-A"],
+        &["commit", "-qm", "ledger"],
+    ] {
+        let out = Command::new("git").arg("-C").arg(&dir).args(args).output()?;
         anyhow::ensure!(
             out.status.success(),
             "git {}: {}",
@@ -458,6 +465,20 @@ mod tests {
         let author = git(&["log", "-1", "--format=%an"]).unwrap();
         assert_eq!(String::from_utf8_lossy(&author.stdout).trim(), "showcase-term");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Runs the test above again, since the settings come from the environment.
+    #[test]
+    fn a_user_whose_commits_need_a_signature_gets_a_fixture() {
+        let settings = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(&settings, "[commit]\ngpgSign = true\n[gpg]\nprogram = false\n").unwrap();
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::fixture_is_a_committed_copy"])
+            .env("GIT_CONFIG_GLOBAL", settings.path())
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && output.contains("1 passed"), "{output}");
     }
 
     #[test]
