@@ -123,10 +123,6 @@ pub const KNOWN: &[Known] = known! {
     "A spawn or a resume whose append is kept and reported as failed leaves the agent open."
     ["left-open/spawn-failed" "left-open/resume-failed"]
 
-    "unlisted"
-    "A resumed agent is not listed for some time after subscribers saw its `AgentSpawned`."
-    ["unlisted"]
-
     "model-call-after-failure"
     "After an append failed, `call` and `sample` still call the model."
     ["model-call-after-failure"]

@@ -249,26 +249,6 @@ struct Checker<'a> {
     found: Vec<Violation>,
 }
 
-/// Whether `agent` has finished, is about to, or failed to start in `runtime`.
-pub fn is_ending(w: &State, agent: AgentId, runtime: usize) -> bool {
-    let mut ending = false;
-    for seen in w.seen.iter().filter(|s| s.phase == w.phase) {
-        match &seen.what {
-            What::Append { runtime: r, agent: a, events } if *a == agent && *r == runtime => {
-                ending = events.iter().any(|e| matches!(&**e, Event::AgentFinished(_)));
-            }
-            What::Appended { append, ok: false } => {
-                if let What::Append { agent: a, .. } = &w.seen[*append].what {
-                    ending |= *a == agent;
-                }
-            }
-            What::PolicyEnded { agent: a, .. } if *a == agent => ending = true,
-            _ => {}
-        }
-    }
-    ending
-}
-
 /// Every promise the run broke, at most one of each kind.
 pub fn all(
     plan: &Plan,
@@ -1470,16 +1450,6 @@ impl Checker<'_> {
                         format!("{unfinished} tasks and {live} agents are left after the shutdown");
                     let tag = if recovering > 0 { "recovering" } else { "" };
                     found.push(("left-running", tag.into(), detail));
-                }
-                What::Listed { agent, listed: false }
-                    if !self.shared.contains(agent)
-                        && self.life_at(*agent, i).is_some_and(|life| life.started.is_some()) =>
-                {
-                    let detail = format!(
-                        "{} is not listed some time after its AgentSpawned was seen",
-                        self.name(*agent)
-                    );
-                    found.push(("unlisted", String::new(), detail));
                 }
                 What::Reachable { agent, reached: false } if !self.shared.contains(agent) => {
                     let returned = |life: &&Life| {

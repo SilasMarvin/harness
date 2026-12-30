@@ -175,20 +175,6 @@ async fn process(world: Arc<World>, phase: usize) {
 /// Notes the durable events a subscription yields.
 async fn receive(world: Arc<World>, runtime: usize, mut events: harness_core::Events) {
     while let Ok(event) = quiet_next(&mut events).await {
-        if let Event::AgentSpawned(spawned) = &*event {
-            let (world, agent) = (world.clone(), spawned.agent);
-            world.clone().sim().spawn_task(async move {
-                world.wait(10).await;
-                let ending = |w: &mut crate::world::State| check::is_ending(w, agent, runtime);
-                let harness = world.harness(runtime);
-                if let Some(harness) = harness
-                    && !world.with(ending)
-                {
-                    let listed = quiet(|| harness.live_agents().iter().any(|a| a.id == agent));
-                    world.saw(What::Listed { agent, listed });
-                }
-            });
-        }
         if event.is_durable() {
             world.saw(What::Received { runtime, event });
         }

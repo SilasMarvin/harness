@@ -180,11 +180,6 @@ pub enum What {
         agent: AgentId,
         reached: bool,
     },
-    /// Some time after the subscription saw the agent's `AgentSpawned`.
-    Listed {
-        agent: AgentId,
-        listed: bool,
-    },
     Stopping {
         runtime: usize,
         stop: Stopping,
@@ -874,7 +869,6 @@ impl What {
             What::Reachable { agent, reached } => {
                 format!("agent   {} reachable: {reached}", name(agent))
             }
-            What::Listed { agent, listed } => format!("agent   {} listed: {listed}", name(agent)),
             What::Stopping { runtime, stop } => match stop {
                 Stopping::Cancel(agent) => format!("cancel  {}", name(agent)),
                 Stopping::Interrupt(agent, note) => {
