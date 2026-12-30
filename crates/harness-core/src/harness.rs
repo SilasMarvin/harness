@@ -328,10 +328,13 @@ impl Harness {
     /// shutdown, and so does a policy, tool or middleware of one of these agents that awaits it: it
     /// waits for itself, and neither returns. A spawn, resume or [`abandon`](Self::abandon) that
     /// has not come that far is not waited for, polled or not: it journals nothing and fails
-    /// with [`Error::ShutDown`]. The one future of a caller's that is waited for is that of
-    /// [`Cx::invoke_tool`](crate::Cx::invoke_tool), which runs its tool: its agent finishes once
-    /// the future has or is dropped, so one that is kept and not polled blocks shutdown, also
-    /// where the code that keeps it is outside the agent.
+    /// with [`Error::ShutDown`].
+    ///
+    /// Two futures of a caller's are waited for, so one that is kept and not polled blocks
+    /// shutdown until it is dropped. That of [`Cx::invoke_tool`](crate::Cx::invoke_tool) runs its
+    /// tool, and its agent finishes once the future has, also where the code that keeps it is
+    /// outside the agent. That of an operation of a [`Session`](crate::Session) holds up the
+    /// operations after it, and so a policy that awaits one of those.
     ///
     /// Shutdown is not a cancel: an agent it stops reports
     /// [`CancelCause::ShutDown`](crate::CancelCause::ShutDown) from

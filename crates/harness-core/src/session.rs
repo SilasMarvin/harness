@@ -58,7 +58,10 @@ use crate::watched::Stop;
 /// `checkpoint_context`) run one at a time, but for samples, which run together. Any of them may be
 /// dropped at any point, as under a timeout, and the session goes on: work that is running is
 /// stopped, a write that has been asked for takes effect, and the next operation waits until that
-/// is settled. Each method says what else dropping it leaves. After a failed journal write, which
+/// is settled. Each method says what else dropping it leaves. One that is neither polled nor
+/// dropped, as after [`std::mem::forget`], is not over: every operation after it waits, through a
+/// cancel or a shutdown too, and so does whoever waits for the agent to finish, until the policy
+/// returns. After a failed journal write, which
 /// may still have committed, every later operation fails with its [`Error::Journal`] rather than
 /// let the history and the journal diverge; resume the agent to continue from its journal.
 ///
