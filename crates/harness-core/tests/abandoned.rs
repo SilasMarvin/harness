@@ -1,7 +1,6 @@
 //! What is left when a future is dropped, a policy gives up or a write fails: every call is
 //! answered, every agent that started finishes, and the next run is not disturbed.
 
-#[allow(dead_code)]
 mod common;
 
 use std::sync::Arc;

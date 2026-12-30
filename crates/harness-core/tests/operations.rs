@@ -1,7 +1,6 @@
 //! Replies made elsewhere, interrupts of one delivery, timers, values nested too deep, and what a
 //! sub-agent reports when it is stopped.
 
-#[allow(dead_code)]
 mod common;
 
 use std::sync::Arc;

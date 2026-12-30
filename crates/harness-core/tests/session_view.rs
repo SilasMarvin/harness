@@ -1,6 +1,5 @@
 //! What a session shows of its agent's history: it changes only as an operation returns.
 
-#[allow(dead_code)]
 mod common;
 
 use std::ops::RangeInclusive;

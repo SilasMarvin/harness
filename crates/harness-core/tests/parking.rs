@@ -1,6 +1,5 @@
 //! Tool calls parked while they wait for something outside the agent.
 
-#[allow(dead_code)]
 mod common;
 
 use std::sync::Arc;

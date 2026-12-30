@@ -16,6 +16,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
 use std::task::Context;
@@ -31,6 +32,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -39,6 +41,7 @@ use harness_core::Executor;
 use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Message;
+use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Role;
@@ -46,7 +49,14 @@ use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
+use harness_core::ToolUse;
 use harness_core::ToolValue;
+use harness_core::Usage;
+use harness_core::event::CustomEvent;
+use harness_core::middleware::ContextUpdate;
+use harness_core::middleware::ContextUpdateReq;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
 use harness_core::render_text;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -426,6 +436,98 @@ pub async fn drop_after<T>(polls: usize, future: impl Future<Output = T>) -> Opt
         tokio::task::yield_now().await;
     }
     None
+}
+
+/// Suspend a few times.
+pub async fn yields() {
+    for _ in 0..2 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Replaces the history once, taking several polls.
+pub struct Compacts(AtomicBool);
+
+impl Compacts {
+    /// Replaces it if `once`, and never otherwise.
+    pub fn new(once: bool) -> Self {
+        Self(AtomicBool::new(!once))
+    }
+}
+
+#[async_trait]
+impl Middleware<ContextUpdate> for Compacts {
+    async fn handle(
+        &self,
+        req: ContextUpdateReq,
+        _: Next<ContextUpdate>,
+    ) -> harness_core::Result<Vec<Arc<Message>>> {
+        yields().await;
+        if self.0.swap(true, SeqCst) {
+            return Ok(req.history);
+        }
+        Ok(vec![Arc::new(Message::user("compacted"))])
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Mark;
+
+impl CustomEvent for Mark {
+    const KIND: &'static str = "mark";
+}
+
+fn reply() -> Outcome {
+    let tool_use = ToolUse { id: "elsewhere".into(), name: "ok".into(), input: json!({}) };
+    let message = Message::new(Role::Assistant, vec![Block::from(tool_use)]);
+    Outcome::new(Arc::new(message), StopReason::ToolUse, Usage::default())
+}
+
+/// The async methods a policy can call and drop.
+pub const OPERATIONS: [&str; 11] = [
+    "push",
+    "checkpoint_context",
+    "build_request",
+    "call",
+    "append_reply",
+    "sample",
+    "step",
+    "dispatch",
+    "recv",
+    "wait_for_delivery",
+    "record",
+];
+
+/// Run `operation` of `session`, dropped after `polls` polls. Whether it returned.
+pub async fn operate(
+    session: &mut Session,
+    operation: &str,
+    polls: usize,
+) -> harness_core::Result<bool> {
+    let request = session.build_request();
+    if operation == "build_request" {
+        return drop_after(polls, request).await.transpose().map(|request| request.is_some());
+    }
+    let request = request.await?;
+    let summary = vec![Arc::new(Message::user("summary"))];
+    let cx = session.cx().clone();
+    if operation == "dispatch" {
+        session.call(request.clone()).await?;
+    }
+    let returned = match operation {
+        "push" => drop_after(polls, session.push(Message::user("pushed"))).await,
+        "checkpoint_context" => drop_after(polls, session.checkpoint_context(summary)).await,
+        "call" => drop_after(polls, session.call(request)).await.map(|r| r.map(drop)),
+        "append_reply" => drop_after(polls, session.append_reply(reply())).await,
+        "sample" => drop_after(polls, session.sample(request)).await.map(|r| r.map(drop)),
+        "step" => drop_after(polls, session.step(request, ONE)).await.map(|r| r.map(drop)),
+        "dispatch" => drop_after(polls, session.dispatch(ONE)).await,
+        "recv" => drop_after(polls, session.recv()).await.map(|r| r.map(drop)),
+        "wait_for_delivery" => drop_after(polls, cx.wait_for_delivery()).await,
+        "record" => drop_after(polls, cx.record(&Mark)).await,
+        _ => unreachable!(),
+    };
+    returned.transpose().map(|returned| returned.is_some())
 }
 
 /// Runs each task on a thread of its own. Waking a task polls it before the wake returns, unless

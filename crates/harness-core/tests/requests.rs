@@ -1,6 +1,5 @@
 //! A request returns the reply exactly if the `reply` that sent it succeeded.
 
-#[allow(dead_code)]
 mod common;
 
 use std::sync::Arc;

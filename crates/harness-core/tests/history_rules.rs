@@ -1,7 +1,6 @@
 //! Nothing gets into a history that would make it invalid provider input, and so refused by a
 //! resume or a later checkpoint.
 
-#[allow(dead_code)]
 mod common;
 
 use std::sync::Arc;
