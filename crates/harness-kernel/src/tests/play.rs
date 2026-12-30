@@ -19,8 +19,10 @@ pub fn tool(results: &[u64]) -> Message {
 /// Which inputs a run draws from.
 #[derive(Clone, Copy, Default)]
 pub struct Menu {
-    /// Session operations other than samples, and how their chains end.
+    /// Session operations other than steps and samples, and how their chains end.
     pub ops: bool,
+    /// The calls of steps, and how they end.
+    pub steps: bool,
     pub samples: bool,
     /// Dispatches with these limits, and how calls end.
     pub dispatch: &'static [usize],
@@ -109,6 +111,9 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
                 if !open.is_empty() {
                     begin(Request::Push(vec![tool(&open[..1])]));
                 }
+            }
+            if menu.steps {
+                begin(Request::Step);
             }
             for max in menu.dispatch {
                 begin(Request::Dispatch { max: *max });

@@ -33,6 +33,7 @@ use crate::rules::Rule;
 impl State {
     pub(super) fn begin(&mut self, op: Ticket, request: Request, out: &mut Vec<Effect>) {
         self.landed = None;
+        self.stepping = matches!(request, Request::Step);
         if self.failed {
             tell(out, op, Err(Error::Journal));
             return;
@@ -48,7 +49,7 @@ impl State {
                     self.dispatch(out);
                 }
             }
-            Request::Context | Request::Call | Request::Sample => {
+            Request::Context | Request::Call | Request::Step | Request::Sample => {
                 if let Some(cause) = self.stop {
                     tell(out, op, Err(Error::Stopped(cause)));
                 } else if self.interrupt.is_some() {

@@ -153,7 +153,7 @@ impl State {
         }
         fields!(
             writing keep_parked phase history stop failed ticket resume queue op dropped landed
-            pending samples calls queued taken inbox_closed waits resting roused served interrupt
+            stepping pending samples calls queued taken inbox_closed waits resting roused served interrupt
             untold marks telling children_closed
         )
     }

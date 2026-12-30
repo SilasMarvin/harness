@@ -438,6 +438,17 @@ impl Session {
         self.model(Request::Call, streamed, model).await
     }
 
+    pub async fn step(
+        &mut self,
+        streamed: &str,
+        model: impl Future<Output = Said>,
+        max: usize,
+    ) -> Done<()> {
+        self.model(Request::Step, streamed, model).await?;
+        // Without an await in between, a drop cannot leave the policy at work.
+        self.dispatch(max).await
+    }
+
     pub async fn sample(&self, model: impl Future<Output = Said>) -> Done<()> {
         self.model(Request::Sample, "", model).await
     }

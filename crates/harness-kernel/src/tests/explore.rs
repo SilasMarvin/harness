@@ -186,6 +186,24 @@ fn waits_beside_a_dispatch() {
     explore("waits beside a dispatch", &dispatching(false, 1), menu, 6);
 }
 
+/// What comes between a step's reply and its dispatch finds the policy at work.
+#[test]
+fn waits_beside_a_step() {
+    let menu = Menu {
+        steps: true,
+        dispatch: &[1],
+        inbox: true,
+        interrupts: true,
+        drops: true,
+        stops: &[Cause::ShutDown],
+        ..Menu::default()
+    };
+    let mut world = running(false, vec![user()]);
+    let ended = Input::ModelEnded { op: 2, reply: Some(assistant(&[1])), text: false };
+    play(&mut world, [request(2, Request::Step), ended]);
+    explore("waits beside a step", &world, menu, 6);
+}
+
 #[test]
 fn starts() {
     let menu = Menu {
