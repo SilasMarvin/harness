@@ -18,7 +18,8 @@ pub struct Turns {
     /// What a reply cut off at the output token limit does.
     pub on_max_tokens: OnMaxTokens,
     /// The most model calls one pass of the loop makes. A reply that would need one more fails the
-    /// pass with [`Error::BudgetExceeded`] for [`Limit::TurnsPerLoop`]. `None` sets no cap.
+    /// pass with [`Error::BudgetExceeded`] for [`Limit::TurnsPerLoop`]. A resumed agent starts a
+    /// new pass. `None` sets no cap.
     pub max_turns: Option<NonZeroU32>,
     /// The most tool calls run at a time for one reply.
     pub max_tool_concurrency: NonZeroUsize,
@@ -46,15 +47,20 @@ pub const CONTINUE_PROMPT: &str =
     "Your reply was cut off at the output token limit. Continue from where it stopped.";
 
 /// Step the session until the model answers, reading each outcome with a [`TurnLoop`] under
-/// `turns`, and return the final reply. Each request is passed to `shape` before it is sent, as to
-/// add a message or narrow its tools; only the request changes, not the history. Pass `|_| {}` to
-/// send requests as built.
+/// `turns`, and return the final reply. It goes on from where the history was left, as
+/// [`TurnLoop::resume`] does, so a history that ends with a finished reply returns that reply
+/// without calling the model. Each request is passed to `shape` before it is sent, as to add a
+/// message or narrow its tools; only the request changes, not the history. Pass `|_| {}` to send
+/// requests as built.
 pub async fn run_until_end_turn(
     session: &mut Session,
     turns: &Turns,
     mut shape: impl FnMut(&mut ModelRequest),
 ) -> Result<Arc<Message>> {
-    let mut pass = TurnLoop::new(turns);
+    let (mut pass, left) = TurnLoop::resume(turns, session).await?;
+    if let Some((reply, Action::Finish)) = left {
+        return Ok(reply);
+    }
     loop {
         let mut request = session.build_request().await?;
         shape(&mut request);
@@ -78,6 +84,30 @@ impl<'a> TurnLoop<'a> {
     /// A pass that has taken no steps.
     pub fn new(turns: &'a Turns) -> Self {
         Self { turns, taken: 0, cut_off_in_a_row: 0 }
+    }
+
+    /// A pass that goes on from the history `session` holds, which an agent may have been stopped
+    /// at any point of. It first [dispatches](Session::dispatch) the tool uses left unanswered,
+    /// such as calls the agent [kept parked](harness_core::Agent::keep_parked_calls). If the
+    /// history then ends with a model reply, that reply is this pass's first step: it is returned
+    /// with what [`next_action`](Self::next_action) says of it, and an error of `next_action` is
+    /// returned as this one's. `None` means there is no such reply, so the model is to be called.
+    ///
+    /// Cut-off replies that were already continued with [`OnMaxTokens::Continue`]'s prompt count
+    /// toward its bound.
+    pub async fn resume(
+        turns: &'a Turns,
+        session: &mut Session,
+    ) -> Result<(Self, Option<(Arc<Message>, Action)>)> {
+        session.dispatch(turns.max_tool_concurrency).await?;
+        let mut pass = Self::new(turns);
+        let last = last_message_reply(session).cloned();
+        if let OnMaxTokens::Continue { prompt, .. } = &turns.on_max_tokens {
+            pass.cut_off_in_a_row = continued(session, prompt, last.is_some());
+        }
+        let Some(reply) = last else { return Ok((pass, None)) };
+        let action = pass.next_action(session, &reply).await?;
+        Ok((pass, Some((reply.message, action))))
     }
 
     /// Read `outcome`, this pass's latest step; [`Session::step`] has already answered its tool
@@ -124,6 +154,36 @@ impl<'a> TurnLoop<'a> {
     }
 }
 
+/// The latest model reply, if it is the last message of the history.
+fn last_message_reply(session: &Session) -> Option<&Outcome> {
+    let reply = &session.last_reply()?.outcome;
+    session.history().last().filter(|last| Arc::ptr_eq(last, &reply.message)).map(|_| reply)
+}
+
+/// How many cut-off replies in a row, each followed by `prompt`, the history ends with, apart from
+/// a last message that is a reply itself.
+fn continued(session: &Session, prompt: &str, ends_in_reply: bool) -> u32 {
+    let history = session.history();
+    let mut rest = &history[..history.len() - usize::from(ends_in_reply)];
+    let finished = |message: &Arc<Message>| {
+        session.last_reply().is_some_and(|reply| {
+            Arc::ptr_eq(&reply.outcome.message, message)
+                && reply.outcome.stop != StopReason::MaxTokens
+        })
+    };
+    let mut continued = 0;
+    while let [before @ .., reply, asked] = rest
+        && reply.role == Role::Assistant
+        && !finished(reply)
+        && asked.role == Role::User
+        && asked.text() == prompt
+    {
+        continued += 1;
+        rest = before;
+    }
+    continued
+}
+
 /// What a policy should do after a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -163,7 +223,8 @@ pub enum Start {
         new_input: bool,
     },
     /// The history ends with a model reply that stopped short: its stop reason is `MaxTokens`,
-    /// `Refusal`, `Other`, or a `ToolUse` with no tool uses.
+    /// `Refusal`, `Other`, or a `ToolUse` with no tool uses. [`TurnLoop::resume`] says whether a
+    /// pass under some [`Turns`] goes on from it.
     Failed(StopReason),
     /// The history's latest work ended in an interrupt and nothing was added since
     /// ([`Session::is_interrupted`]), or it ends with a reply an interrupt cut off.
@@ -180,16 +241,14 @@ pub fn start(session: &Session) -> Start {
     if session.is_interrupted() {
         return Start::Interrupted;
     }
-    if let (Some(last), Some(reply)) = (history.last(), session.last_reply())
-        && Arc::ptr_eq(last, &reply.outcome.message)
-    {
-        if reply.outcome.stop == StopReason::Interrupted {
+    if let Some(reply) = last_message_reply(session) {
+        if reply.stop == StopReason::Interrupted {
             return Start::Interrupted;
         }
-        match action(&reply.outcome.stop, !last.tool_uses().is_empty()) {
-            Ok(Action::Finish) => return Start::Answered(last.clone()),
+        match action(&reply.stop, !reply.tool_uses().is_empty()) {
+            Ok(Action::Finish) => return Start::Answered(reply.message.clone()),
             Ok(Action::Continue) => {}
-            Err(_) => return Start::Failed(reply.outcome.stop.clone()),
+            Err(_) => return Start::Failed(reply.stop.clone()),
         }
     }
     let new_input = history.iter().skip(session.restored_len()).any(|m| m.role != Role::System);
